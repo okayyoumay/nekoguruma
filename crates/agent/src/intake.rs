@@ -553,7 +553,7 @@ enum Prepared {
         link: LinkConfig,
         writes: bool,
         /// The program, for the journal's standing after the run.
-        program: Box<Program>,
+        program: Arc<Program>,
     },
     Identification {
         plan: Box<CheckedPlan>,
@@ -601,11 +601,12 @@ impl Worker {
                 next = self.next_job() => next,
             };
             let key = next.key();
-            let vci = match &next {
-                Entry::Taken(instruction) => instruction.instruction().vci.0.as_str(),
-                Entry::Held(_) => "",
+            let span = match &next {
+                Entry::Taken(instruction) => {
+                    crate::logging::job_span(&key, &instruction.instruction().vci.0)
+                }
+                Entry::Held(_) => crate::logging::job_span_without_vci(&key),
             };
-            let span = crate::logging::job_span(&key, vci);
             self.serve(next, &key).instrument(span).await;
         }
     }
@@ -697,6 +698,16 @@ impl Worker {
             Ok(prepared) => prepared,
             Err(ending) => return mode.pre_run(ending),
         };
+        // With the program loaded, a begun journal that only the program could read has its
+        // standing (ADR-513 item 9).
+        let refined = match self.refine(instruction, key, mode, &prepared).await {
+            Ok(refined) => refined,
+            Err(ending) => return ending,
+        };
+        let mode = refined.as_ref().unwrap_or(mode);
+        if refined.is_some() && self.expired(mode.deadline) {
+            return Ending::expired();
+        }
         self.run_job(instruction, key, prepared, mode).await
     }
 
@@ -1503,6 +1514,7 @@ fn prepare(
         job = job.with_artifact(hash, artifact);
     }
     if let Err(error) = check_job(&job, policy::build_ceiling()) {
+        tracing::warn!(external = external(&error), "the job is refused");
         // A run that fails before anything is sent: the mapping of the ending is the run's
         // (ADR-475).
         return Err(
@@ -1520,7 +1532,7 @@ fn prepare(
         )
     })?;
     // One program per job, copied for the journal's standing after the run.
-    let program = Box::new(job.program().clone());
+    let program = Arc::new(job.program().clone());
     Ok(Prepared::Program {
         job: Box::new(job),
         link,

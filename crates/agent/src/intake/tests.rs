@@ -1794,10 +1794,11 @@ async fn a_job_that_would_start_from_its_first_instruction_past_its_deadline_is_
     assert!(rig.objects.fetches().is_empty());
 }
 
-/// A job whose run would go on from its journal is not expired by a deadline that has passed: it
-/// is fetched and handled, and a failure before its run leaves it open.
+/// A begun journal that only the program can read, and that it reads as a plain start, restarts
+/// the program from its first instruction: the start deadline judges it once the program has
+/// loaded, and a job past it is `expired` with nothing sent.
 #[tokio::test(start_paused = true)]
-async fn a_begun_job_that_only_the_program_can_read_is_not_expired_and_is_run() {
+async fn a_begun_journal_the_program_reads_as_a_plain_start_is_judged_by_the_deadline() {
     let read = reading_document();
     let rig = Rig::holding_jobs(|held| {
         held.progressed(1);
@@ -1806,13 +1807,48 @@ async fn a_begun_job_that_only_the_program_can_read_is_not_expired_and_is_run() 
         vec![held.record(&spec)]
     });
     rig.objects.has(&read);
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(rig.ended(1).await, state("expired", None));
+    // It was fetched and prepared (the program had to load), and no worker was looked for.
     assert_eq!(rig.objects.fetches(), vec![job_id(1)]);
+    assert_eq!(rig.vcis.found.load(Ordering::SeqCst), 0);
+}
+
+/// The same journal within its deadline goes on to the run, and a failure before the run leaves
+/// the job open.
+#[tokio::test(start_paused = true)]
+async fn a_begun_plain_start_within_its_deadline_is_run_and_stays_open_on_a_transient_failure() {
+    let read = reading_document();
+    let rig = Rig::holding_jobs(|held| {
+        held.progressed(1);
+        vec![held.record(&Spec::new(1, JobKind::Acquire, &[&read]))]
+    });
+    rig.objects.has(&read);
+    tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(rig.vcis.found.load(Ordering::SeqCst), 1);
     // The worker does not launch, which a later attempt may not meet: the job stays open, and a
     // job that had begun has no `received` event to repeat.
     assert!(rig.events(1).await.is_empty());
     assert_eq!(rig.attempts.count(&job_id(1), 1, Some(0)), 1);
+}
+
+/// A begun journal that the program does not read as clean (here a request that may have reached
+/// the ECU, with no checkpoint after it) is not judged by a deadline that has passed: it is run.
+#[tokio::test(start_paused = true)]
+async fn a_begun_journal_the_program_does_not_read_as_clean_is_not_judged_by_the_deadline() {
+    let read = reading_document();
+    let rig = Rig::holding_jobs(|held| {
+        held.journal(1, |journal| {
+            journal.commit_run_start(at(0, 0), b"state").unwrap();
+            journal.commit_request(at(0, 1)).unwrap();
+        });
+        let mut spec = Spec::new(1, JobKind::Acquire, &[&read]);
+        spec.deadline_in = 0;
+        vec![held.record(&spec)]
+    });
+    rig.objects.has(&read);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(rig.vcis.found.load(Ordering::SeqCst), 1);
+    assert!(rig.events(1).await.is_empty());
 }
 
 /// A job that is not held any more is dropped without an event: its end is recorded, or the ledger
@@ -1997,4 +2033,90 @@ fn the_probe_reads_a_journal_without_the_program() {
     let progressed = probe(5);
     assert!(progressed.exists && progressed.begun);
     assert_eq!(progressed.standing, None);
+}
+
+/// A journal directory that cannot be resolved is a failure before the run that a later attempt
+/// may not meet: the job, taken as not begun, ends as a first run does.
+#[tokio::test(start_paused = true)]
+async fn an_unusable_journal_directory_ends_a_held_job_as_a_first_run_does() {
+    let rig = Rig::new();
+    let read = reading_document();
+    let spec = Spec::new(1, JobKind::Acquire, &[&read]);
+    let envelope = spec.seal(&rig.signer);
+    rig.ledger.record(&job_id(1), 1, &envelope).unwrap();
+    let (mut worker, _stop) = rig.worker();
+    worker.parts.journal_dir = Arc::new(|| Err(std::io::Error::other("scripted")));
+    let held = HeldJob {
+        job_id: job_id(1),
+        generation: 1,
+        envelope,
+    };
+    let ending = worker.resume(&held, &key_of(1, 1)).await;
+    assert!(
+        matches!(
+            &ending,
+            Ending::Ended {
+                state: JobState::PreconditionFailed {
+                    code: FailureCode::Internal,
+                    ..
+                },
+                ..
+            }
+        ),
+        "{ending:?}"
+    );
+    assert_eq!(rig.attempts.count(&job_id(1), 1, None), 0);
+}
+
+/// A journal that cannot be read for an I/O reason leaves the job open and counts the attempt, so
+/// that a journal that never reads ends the job after five.
+#[tokio::test(start_paused = true)]
+async fn a_journal_that_never_reads_is_counted_and_ends_the_job_after_five_attempts() {
+    let rig = Rig::new();
+    let read = reading_document();
+    let spec = Spec::new(1, JobKind::Acquire, &[&read]);
+    let envelope = spec.seal(&rig.signer);
+    rig.ledger.record(&job_id(1), 1, &envelope).unwrap();
+    // A directory where the journal file belongs: opening it works and reading it fails.
+    let journal = Held {
+        signer: &rig.signer,
+        ledger: &rig.ledger,
+        outcomes: &rig.outcomes,
+        attempts: &rig.attempts,
+        journal: &rig.journal,
+    };
+    journal.run_started(1);
+    for entry in std::fs::read_dir(&rig.journal).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "journal")
+        {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+    }
+    let (worker, _stop) = rig.worker();
+    let held = HeldJob {
+        job_id: job_id(1),
+        generation: 1,
+        envelope,
+    };
+    for _ in 0..5 {
+        let ending = worker.resume(&held, &key_of(1, 1)).await;
+        assert!(matches!(ending, Ending::Open), "{ending:?}");
+    }
+    assert_eq!(rig.attempts.count(&job_id(1), 1, None), 5);
+    let ending = worker.resume(&held, &key_of(1, 1)).await;
+    assert!(
+        matches!(
+            &ending,
+            Ending::Ended {
+                state: JobState::NeedsOnSiteRecovery { .. },
+                ..
+            }
+        ),
+        "{ending:?}"
+    );
+    assert!(rig.objects.fetches().is_empty());
 }

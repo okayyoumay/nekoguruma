@@ -137,9 +137,20 @@ impl RunMode {
         match ending {
             Ending::Transient(_) => Ending::Open,
             Ending::Ended {
-                state: JobState::Failed { code, .. } | JobState::PreconditionFailed { code, .. },
+                state:
+                    JobState::Failed { code, detail, .. }
+                    | JobState::PreconditionFailed { code, detail, .. },
                 result: None,
-            } => Ending::state(ended_by_standing(true, self.standing.as_ref(), code)),
+            } => {
+                // The detail is the agent's own fixed word or log-safe text; the ending sent is
+                // the standing's, so this is where the failure is told.
+                tracing::warn!(
+                    code = code.wire_name(),
+                    detail,
+                    "a held job that had begun failed before its run; it ends by its journal's standing"
+                );
+                Ending::state(ended_by_standing(true, self.standing.as_ref(), code))
+            }
             other => other,
         }
     }
@@ -157,15 +168,27 @@ impl Worker {
             return Ending::Dropped;
         }
         // The standing is read before the checks that can refuse the job, which end by it.
-        let probe = match self.probe_journal(key).await {
-            Ok(probe) => probe,
+        let dir = match self.journal_dir().await {
+            Ok(dir) => dir,
             Err(error) => {
-                tracing::warn!(
-                    error = &error as &dyn std::error::Error,
-                    "the job's journal cannot be read; the job stays open"
-                );
-                return Ending::Open;
+                // A directory that is unusable is a transient failure before the run (item 11),
+                // and nothing is known of the journal: the job is taken as not begun.
+                let unknown = RunMode {
+                    resume: false,
+                    begun: false,
+                    standing: None,
+                    deadline: None,
+                };
+                return unknown.pre_run(Ending::transient(
+                    FailureCode::Internal,
+                    "the journal directory is unusable",
+                    &error,
+                ));
             }
+        };
+        let probe = match self.probe_journal(dir, key).await {
+            Ok(probe) => probe,
+            Err(error) => return self.journal_unreadable(key, &error).await,
         };
         let trust = &self.parts.resume.trust;
         let instruction =
@@ -187,6 +210,7 @@ impl Worker {
                 }
             };
         let named = instruction.instruction();
+        crate::logging::record_vci(&tracing::Span::current(), &named.vci.0);
         self.parts.marks.raise(named.issued_at);
         if let Err(ending) = self.sync_marks().await {
             return ending;
@@ -233,10 +257,77 @@ impl Worker {
             && self.parts.outcomes.standing(key).is_none()
     }
 
-    /// Reads the job's journal on a blocking task. A read that fails for an I/O reason is an
-    /// error; any other failure is the journal's standing.
-    async fn probe_journal(&self, key: &JobKey) -> Result<Probe, std::io::Error> {
-        let dir = self.journal_dir().await?;
+    /// A journal that could not be read for an I/O reason leaves the job open, and the attempt is
+    /// counted against the last baseline recorded for it, so a journal that never reads does not
+    /// hold the job for ever (ADR-513 items 8 and 14): the bound ends it by the standing, which a
+    /// journal that cannot be read does not give.
+    async fn journal_unreadable(&self, key: &JobKey, error: &std::io::Error) -> Ending {
+        tracing::warn!(
+            error = error as &dyn std::error::Error,
+            "the job's journal cannot be read; the job stays open"
+        );
+        let attempts = &self.parts.resume.attempts;
+        let baseline = attempts.last_baseline(&key.job_id.0, key.generation);
+        if attempts.count(&key.job_id.0, key.generation, baseline) >= MAX_ATTEMPTS {
+            tracing::warn!("a held job made no progress in its attempts; it ends");
+            return Ending::state(ended_by_standing(true, None, FailureCode::Internal));
+        }
+        self.record_attempt(key, baseline).await;
+        Ending::Open
+    }
+
+    /// With the program loaded: the standing of a begun journal that only the program could read.
+    /// A clean one restarts the program from its first instruction, so the start deadline judges
+    /// it from here on (ADR-513 item 9). `None` when the mode stands as it is.
+    pub(super) async fn refine(
+        &self,
+        instruction: &VerifiedInstruction,
+        key: &JobKey,
+        mode: &RunMode,
+        prepared: &Prepared,
+    ) -> Result<Option<RunMode>, Ending> {
+        let Prepared::Program { program, .. } = prepared else {
+            return Ok(None);
+        };
+        if !mode.begun || mode.standing.is_some() {
+            return Ok(None);
+        }
+        let dir = match self.journal_dir().await {
+            Ok(dir) => dir,
+            Err(error) => {
+                return Err(mode.pre_run(Ending::transient(
+                    FailureCode::Internal,
+                    "the journal directory is unusable",
+                    &error,
+                )));
+            }
+        };
+        let (program, key) = (Arc::clone(program), key.clone());
+        let span = tracing::Span::current();
+        let standing = tokio::task::spawn_blocking(move || {
+            span.in_scope(|| JournalStanding::read(&dir, &key, &program, false))
+        })
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "the journal's standing could not be read; the job stays open"
+            );
+            Ending::Open
+        })?;
+        let deadline = (standing == JournalStanding::Clean)
+            .then_some(instruction.instruction().start_deadline);
+        Ok(Some(RunMode {
+            resume: mode.resume,
+            begun: true,
+            standing: Some(standing),
+            deadline,
+        }))
+    }
+
+    /// Reads the job's journal in `dir` on a blocking task. A read that fails for an I/O reason is
+    /// an error; any other failure is the journal's standing.
+    async fn probe_journal(&self, dir: PathBuf, key: &JobKey) -> Result<Probe, std::io::Error> {
         let key = key.clone();
         let span = tracing::Span::current();
         tokio::task::spawn_blocking(move || span.in_scope(|| read_probe(&dir, &key)))
@@ -266,7 +357,13 @@ impl Worker {
                 );
                 Err(Ending::Open)
             }
-            Err(_) => Err(Ending::Open),
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "the issue-time mark's write task failed; the held job stays open"
+                );
+                Err(Ending::Open)
+            }
         }
     }
 
@@ -308,7 +405,13 @@ impl Worker {
                 );
                 false
             }
-            Err(_) => false,
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "the attempt's write task failed; the held job stays open"
+                );
+                false
+            }
         }
     }
 }

@@ -153,8 +153,11 @@ throughout.
   that cannot be recorded are each one `warn` saying the job stays open (the error's own text, no
   path); the job is held again at the next start. A job that made no progress in five attempts is
   one `warn`, "a held job made no progress in its attempts", before it ends. A failure before the
-  run is the existing "the job cannot start" `warn`, for a job that has begun too; whether it ends
-  the job or leaves it open is not logged apart from that.
+  run is the existing "the job cannot start" `warn` (or, for `check_job`, "the job is refused" with
+  the error's `external` text), for a job that has begun too; when a begun job's permanent failure
+  is replaced by its journal's standing, one more `warn` says so with the failure's code and detail.
+  A background task of the dequeue that fails to join (the mark's or the attempt's write) is a `warn`
+  too. The held job's span carries the VCI (`external`) from the verified instruction on.
 
 - **The control channel session** (`agent::control`, ADR-471): the entries hold a failure
   class, an HTTP status, a close code and the heartbeat interval. They never hold the token, the

@@ -12147,6 +12147,69 @@ def main():
         }
     }
 
+    /// The first-step hook of a resume is called once, after the link is open and before the
+    /// restart's own checks: a hook that says `Go` lets the resume go on (here it ends in the
+    /// restart's own identity refusal), and one that says `Expired` ends the job in
+    /// `StartDeadlinePassed` with nothing sent, no resume counted and the journal as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resumes_first_step_hook_decides_whether_it_begins() {
+        let program = plain_steps(&[(0x22, Unsafe), (0x22, Safe)]);
+        for begin in [Begin::Go, Begin::Expired] {
+            let dir = journal_dir("resume-first-step");
+            let content = job_content(&program, None).unwrap();
+            cancelled_after_as(&program, &dir, Some(TARGET_VIN), 0x22, &content);
+            let before = Journal::read(&dir, &job_key()).unwrap();
+            let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hook: FirstStep = {
+                let called = Arc::clone(&called);
+                Box::new(move || {
+                    called.fetch_add(1, Ordering::SeqCst);
+                    begin
+                })
+            };
+            let mut setup = file_setup(&dir);
+            setup.sources = crate::inputs::ServiceSources::default();
+            let (client, calls) = fake_worker(false).await;
+            let JobRun {
+                result,
+                guards: _guards,
+                ..
+            } = resume_program_journaled(
+                client,
+                &LinkConfig::iso15765(0x7E0, 0x7E8),
+                Job::from(program.clone()),
+                JobLimits::default(),
+                setup,
+                vci_only_guards("resume-first-step"),
+                Some(hook),
+            )
+            .await;
+            assert_eq!(called.load(Ordering::SeqCst), 1, "{begin:?}");
+            let after = Journal::read(&dir, &job_key()).unwrap();
+            match begin {
+                Begin::Go => assert!(
+                    matches!(
+                        result,
+                        Err(JobError::OnSiteInterventionRequired(
+                            OnSiteReason::ProcedureIdentityNotEstablished
+                        ))
+                    ),
+                    "{result:?}"
+                ),
+                Begin::Expired => {
+                    assert!(
+                        matches!(result, Err(JobError::StartDeadlinePassed)),
+                        "{result:?}"
+                    );
+                    assert_eq!(after, before, "the journal is as it was");
+                    assert_eq!(after.resume_total(), 0);
+                    assert!(!calls.lock().unwrap().contains(&"StartComPrimitive"));
+                }
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
     /// A source the document declares in a shape the agent cannot read refuses the job at the
     /// check, before a worker is reached.
     #[tokio::test(flavor = "multi_thread")]

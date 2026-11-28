@@ -184,6 +184,14 @@ impl ResumeAttempts {
             .map_or(0, |streak| streak.length)
     }
 
+    /// The baseline of the newest record of the job, `None` when it has none or its newest
+    /// attempt began with no journal. From memory.
+    pub fn last_baseline(&self, job_id: &str, generation: u64) -> Option<u64> {
+        self.streaks()
+            .get(&(job_id.to_owned(), generation))
+            .and_then(|streak| streak.baseline)
+    }
+
     fn streaks(&self) -> std::sync::MutexGuard<'_, Streaks> {
         self.inner.streaks.lock().unwrap_or_else(|e| e.into_inner())
     }

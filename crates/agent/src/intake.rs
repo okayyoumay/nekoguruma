@@ -83,7 +83,7 @@ use crate::policy;
 use crate::received_jobs::HeldJob;
 use crate::result_json::{ResultJsonError, vm_state_json};
 use crate::runner::{
-    Begin, FirstStep, Job, JobLimits, JobRun, check_job, resume_program_journaled,
+    Begin, FirstStep, Job, JobError, JobLimits, JobRun, check_job, resume_program_journaled,
     run_program_journaled,
 };
 use crate::uploader::SharedLedger;
@@ -1193,7 +1193,8 @@ impl Worker {
         };
         // A run that ended before the loop saw its first step still began: `running` comes
         // before its end.
-        if !announced && started.try_recv().is_ok() {
+        let began_now = announced || started.try_recv().is_ok();
+        if !announced && began_now {
             self.report_running(key).await;
         }
         match joined {
@@ -1214,6 +1215,19 @@ impl Worker {
                     worker_end,
                 } = run;
                 log_run_end(&comm_log, &worker_end);
+                // A begun job whose run failed before its first step (a link that did not open,
+                // a journal in use) is a transient failure before the run (ADR-513 item 11).
+                if let Err(error) = &result
+                    && !began_now
+                    && !mode.first_run()
+                    && !matches!(error, JobError::StartDeadlinePassed)
+                {
+                    tracing::warn!(
+                        external = external(error),
+                        "the resumed run failed before its first step; the job stays open"
+                    );
+                    return Ending::Open;
+                }
                 // The journal is read on a blocking thread.
                 let span = tracing::Span::current();
                 // The standing does not decide an `Ok` run's outcome, so a read that fails

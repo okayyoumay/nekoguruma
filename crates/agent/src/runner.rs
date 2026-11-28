@@ -1449,6 +1449,15 @@ fn run_job<C: WorkerApi>(
             run_on(program, &mut host, limits, cancelled, Some(&mut journal))
         }
         Some(JournalMode::Resume(setup)) => {
+            let opened = match resume_journal.expect("opened above for a resumed job") {
+                // A caller with a first-step hook treats a failure before the first step as one
+                // a later attempt may not meet (ADR-513 item 11): an I/O fault of the open ends
+                // the run here, before the hook, rather than reading as an unreadable journal.
+                Err(JournalError::Io(error)) if first_step.is_some() => {
+                    return Err(JobError::Journal(JournalError::Io(error)));
+                }
+                opened => opened,
+            };
             if let Some(first_step) = first_step
                 && first_step() == Begin::Expired
             {
@@ -1459,7 +1468,7 @@ fn run_job<C: WorkerApi>(
                 &mut host,
                 limits,
                 cancelled,
-                resume_journal.expect("opened above for a resumed job"),
+                opened,
                 setup.sources,
                 setup.vin.as_ref(),
                 setup.intended_software_version.as_deref(),

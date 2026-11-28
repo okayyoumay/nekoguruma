@@ -875,27 +875,27 @@ fn the_t2_t3_read_check_is_listed_for_t1_to_t3_and_refused_on_t0() {
     );
 }
 
-/// The timing check: listed for a T2 profile only, refused on T0, T1 and T3, and it fails
-/// without a profile.
+/// The timing check: listed for T1 and T2 profiles, refused on T0 and T3, and it fails without
+/// a profile.
 #[test]
-fn the_t2_timing_check_is_listed_for_t2_and_refused_elsewhere() {
+fn the_t2_timing_check_is_listed_for_t1_and_t2_and_refused_elsewhere() {
     assert!(CHECKS.contains(&T2_TIMING_CHECK));
     assert_eq!(T2_TIMING_CHECK.name, "hw_t2_timing");
-    let t2 = parse(&profile("T2", "")).unwrap();
-    assert_eq!(
-        listing(&t2, &[T2_TIMING_CHECK]),
-        "hw_t2_timing: permitted\n"
-    );
-    assert_eq!(start(&T2_TIMING_CHECK, Ok(t2.clone())), Ok(t2));
+    for profile in [parse(&t1("")).unwrap(), parse(&profile("T2", "")).unwrap()] {
+        assert_eq!(
+            listing(&profile, &[T2_TIMING_CHECK]),
+            "hw_t2_timing: permitted\n"
+        );
+        assert_eq!(start(&T2_TIMING_CHECK, Ok(profile.clone())), Ok(profile));
+    }
     let t0 = parse(T0_PROFILE).unwrap();
-    let t1 = parse(&t1("")).unwrap();
     let t3 = parse(&profile("T3", "")).unwrap();
-    for profile in [t0, t1, t3] {
+    for profile in [t0, t3] {
         let class = profile.class;
         assert_eq!(
             listing(&profile, &[T2_TIMING_CHECK]),
             format!(
-                "hw_t2_timing: refused: the check runs on [T2], not on the profile's {class:?}\n"
+                "hw_t2_timing: refused: the check runs on [T1, T2], not on the profile's {class:?}\n"
             )
         );
         assert!(matches!(

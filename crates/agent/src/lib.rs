@@ -84,6 +84,7 @@ pub mod received_jobs;
 pub mod registration;
 pub mod restart;
 pub mod result_json;
+pub mod resume_attempts;
 pub mod runner;
 pub mod send_receive;
 pub mod server_http;

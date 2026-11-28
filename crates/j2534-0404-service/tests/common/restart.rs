@@ -547,6 +547,7 @@ impl Env {
             JobLimits::default(),
             spec.journal_setup(&self.journal_dir()),
             guards,
+            None,
         )
         .await;
         let link_unconfirmed = guards.link_unconfirmed();

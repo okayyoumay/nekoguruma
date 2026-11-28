@@ -448,6 +448,7 @@ fn job_intake(
     fx: &Fixture,
     outbox: &SharedOutbox,
     marks: &IssueMark,
+    ledger: &ReceivedJobs,
     clock: &Arc<TestClock>,
 ) -> (Arc<crate::intake::JobIntake>, crate::intake::Handle) {
     let uploads = fx.dir.path().join("uploads");
@@ -467,6 +468,13 @@ fn job_intake(
         clock: clock.clone(),
         outcomes: crate::outcome_record::OutcomeRecord::open_in(&fx.registration_dir(), AGENT_ID)
             .unwrap(),
+        resume: crate::intake::Resume::for_test(
+            ledger.clone(),
+            &fx.registration_dir(),
+            AGENT_ID,
+            fx.key.public_key(),
+            Vec::new(),
+        ),
     })
 }
 
@@ -731,7 +739,7 @@ impl Env {
         let ledger = open_ledger(&fx, opts.ledger_probe);
         let clock = TestClock::at(DEVICE_NOW);
         let (session_intake, job_intake): (Arc<dyn Intake>, _) = if opts.job_intake {
-            let (job_intake, handle) = job_intake(&fx, &outbox, &marks, &clock);
+            let (job_intake, handle) = job_intake(&fx, &outbox, &marks, &ledger, &clock);
             (job_intake, Some(handle))
         } else {
             (intake.clone(), None)

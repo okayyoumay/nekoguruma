@@ -8,6 +8,10 @@
 //! the control channel's connections (a connection that ends does not end a job, and `take` is
 //! not called again for a job it was called for).
 //!
+//! A job a restarted agent holds (its record in the received-jobs ledger has no end in the outcome
+//! record) is queued at the start, ahead of every job the channel takes, and is checked again
+//! before the checks below ([`resume`], ADR-513).
+//!
 //! A job is served in this order (ADR-511 item 2), and the first step that fails decides:
 //!
 //! 1. the start deadline, judged as the channel judges it ([`IssueMark::judge`]): a job past it
@@ -32,7 +36,8 @@
 //! does not load is `preconditionFailed` with `jobRefused`, a VCI that is not found or whose
 //! worker does not launch `linkNotOpened`.
 //!
-//! `running` is reported once, when the run's first-step hook fires. A run's end is mapped by
+//! `running` is reported when the run's first-step hook fires, for every run that begins (ADR-513
+//! item 10). A run's end is mapped by
 //! [`crate::job_report::outcome`]; nothing terminal is reported while the agent stops, except a
 //! run that ended `Ok`, whose `completed` is reported and recorded (ADR-511 item 6). Only that run
 //! enqueues its result in the upload ledger, before the end is recorded: the order of an end is
@@ -75,8 +80,12 @@ use crate::oplog::external;
 use crate::outbox::Kind as EventKind;
 use crate::outcome_record::{OutcomeRecord, RecordError};
 use crate::policy;
+use crate::received_jobs::HeldJob;
 use crate::result_json::{ResultJsonError, vm_state_json};
-use crate::runner::{Begin, FirstStep, Job, JobLimits, JobRun, check_job, run_program_journaled};
+use crate::runner::{
+    Begin, FirstStep, Job, JobLimits, JobRun, check_job, resume_program_journaled,
+    run_program_journaled,
+};
 use crate::uploader::SharedLedger;
 use crate::vci_shell::{ShellRun, VciLookup, VciShell, VciShellError, WorkerEnd, run_on_vci};
 
@@ -159,6 +168,8 @@ pub struct Parts {
     pub marks: IssueMark,
     pub clock: Arc<dyn Clock>,
     pub outcomes: OutcomeRecord,
+    /// What the agent needs to run the jobs it held at its start again.
+    pub resume: Resume,
 }
 
 impl std::fmt::Debug for Parts {
@@ -180,9 +191,27 @@ struct QueueState {
     /// Taken, and the channel has not yet said its `received` event is appended.
     awaiting: Vec<VerifiedInstruction>,
     /// Served in this order.
-    ready: VecDeque<VerifiedInstruction>,
+    ready: VecDeque<Entry>,
     /// The serving task has ended: nothing is taken any more.
     closed: bool,
+}
+
+/// What the queue holds: a job the channel took, or one the ledger held at the start.
+enum Entry {
+    Taken(Box<VerifiedInstruction>),
+    Held(HeldJob),
+}
+
+impl Entry {
+    fn key(&self) -> JobKey {
+        match self {
+            Entry::Taken(instruction) => job_key(instruction),
+            Entry::Held(held) => JobKey {
+                job_id: JobId(held.job_id.clone()),
+                generation: held.generation,
+            },
+        }
+    }
 }
 
 impl Queue {
@@ -222,7 +251,7 @@ impl Intake for JobIntake {
         });
         if let Some(position) = held {
             let instruction = state.awaiting.remove(position);
-            state.ready.push_back(instruction);
+            state.ready.push_back(Entry::Taken(Box::new(instruction)));
             drop(state);
             self.queue.ready.notify_one();
         }
@@ -302,8 +331,14 @@ impl Drop for Ended {
 }
 
 /// Starts the intake task. Needs a running tokio runtime with several threads (a run needs one).
-pub fn start(parts: Parts) -> (Arc<JobIntake>, Handle) {
+pub fn start(mut parts: Parts) -> (Arc<JobIntake>, Handle) {
     let queue = Arc::new(Queue::default());
+    // The held jobs are served first, in the ledger's order (ADR-513 item 1).
+    queue.lock().ready.extend(
+        std::mem::take(&mut parts.resume.held)
+            .into_iter()
+            .map(Entry::Held),
+    );
     let (stop_tx, stop_rx) = watch::channel(false);
     let (done_tx, done_rx) = watch::channel(false);
     let worker = Worker {
@@ -339,9 +374,15 @@ enum Ending {
         state: JobState,
         result: Option<Vec<u8>>,
     },
+    /// A failure before the run that a later attempt may not meet. A job that has not begun ends
+    /// in `state`; one that has begun is left open ([`RunMode::pre_run`], ADR-513 item 11).
+    Transient(JobState),
     /// Nothing terminal is reported: the agent stops, or the outcome says the job is open or
     /// another run's.
     Open,
+    /// The job is not held any more (it ended, or a later generation took its place): nothing is
+    /// reported or recorded, and nothing stays open.
+    Dropped,
 }
 
 impl Ending {
@@ -366,17 +407,34 @@ impl Ending {
         })
     }
 
+    /// A failure before the run that a later attempt may not meet again.
+    fn transient(
+        code: FailureCode,
+        why: &'static str,
+        cause: &(dyn std::error::Error + 'static),
+    ) -> Self {
+        Ending::Transient(Self::precondition_state(code, why, cause))
+    }
+
     /// A failure before the run: `why` is the detail and the log's word, the cause goes to the log.
     fn precondition(
         code: FailureCode,
         why: &'static str,
         cause: &(dyn std::error::Error + 'static),
     ) -> Self {
+        Ending::state(Self::precondition_state(code, why, cause))
+    }
+
+    fn precondition_state(
+        code: FailureCode,
+        why: &'static str,
+        cause: &(dyn std::error::Error + 'static),
+    ) -> JobState {
         tracing::warn!(why, external = external(cause), "the job cannot start");
-        Ending::state(JobState::PreconditionFailed {
+        JobState::PreconditionFailed {
             code,
             detail: why.to_owned(),
-        })
+        }
     }
 }
 
@@ -443,8 +501,8 @@ impl StartGate {
     }
 }
 
-/// The hook a run calls at its first step: it judges the start `deadline` itself, as the channel
-/// does (the mark and the clock, both in memory, so the job thread does no I/O), and cuts the job
+/// The hook a run calls at its first step: it judges the start `deadline` itself (none for a job
+/// whose run continues from its journal, ADR-513 item 9), as the channel does (the mark and the clock, both in memory, so the job thread does no I/O), and cuts the job
 /// at `gate` when it has passed; otherwise it asks `gate` whether the job may begin. It reports the
 /// beginning on `first_step`. The supervisor's poll of the deadline is only what cancels a wait
 /// that has no first step to judge it.
@@ -453,10 +511,12 @@ fn first_step_hook(
     first_step: mpsc::UnboundedSender<()>,
     marks: IssueMark,
     clock: Arc<dyn Clock>,
-    deadline: u64,
+    deadline: Option<u64>,
 ) -> FirstStep {
     Box::new(move || {
-        let begin = if matches!(marks.judge(&*clock, deadline), Verdict::Expired { .. }) {
+        let begin = if deadline.is_some_and(|deadline| {
+            matches!(marks.judge(&*clock, deadline), Verdict::Expired { .. })
+        }) {
             // The result does not matter: a job that was already cut stays cut, and one that
             // began cannot reach here, since the hook runs once.
             gate.cut();
@@ -482,7 +542,8 @@ struct Watched {
     /// Cancels the job itself: only a stop sets it.
     job_cancel: Arc<AtomicBool>,
     started: mpsc::UnboundedReceiver<()>,
-    deadline: u64,
+    /// The start deadline, `None` for a job that is not judged by it.
+    deadline: Option<u64>,
 }
 
 /// What a job is run as, after the checks.
@@ -539,15 +600,19 @@ impl Worker {
                 () = self.stop.requested() => break,
                 next = self.next_job() => next,
             };
-            let key = job_key(&next);
-            let span = crate::logging::job_span(&key, &next.instruction().vci.0);
+            let key = next.key();
+            let vci = match &next {
+                Entry::Taken(instruction) => instruction.instruction().vci.0.as_str(),
+                Entry::Held(_) => "",
+            };
+            let span = crate::logging::job_span(&key, vci);
             self.serve(next, &key).instrument(span).await;
         }
     }
 
     /// The next job the channel has released, waiting for one. While it waits, ends that could not
     /// be appended are tried again.
-    async fn next_job(&self) -> VerifiedInstruction {
+    async fn next_job(&self) -> Entry {
         loop {
             let ready = self.queue.ready.notified();
             if let Some(next) = self.queue.lock().ready.pop_front() {
@@ -609,67 +674,91 @@ impl Worker {
             .push((key, state));
     }
 
-    async fn serve(&self, instruction: VerifiedInstruction, key: &JobKey) {
-        let instruction = Arc::new(instruction);
-        let ending = self.handle(&instruction, key).await;
+    async fn serve(&self, entry: Entry, key: &JobKey) {
+        let ending = match entry {
+            Entry::Taken(instruction) => {
+                let mode = RunMode::first(instruction.instruction().start_deadline);
+                self.handle(&Arc::new(*instruction), key, &mode).await
+            }
+            Entry::Held(held) => self.resume(&held, key).await,
+        };
         self.finish(key, ending).await;
     }
 
-    async fn handle(&self, instruction: &Arc<VerifiedInstruction>, key: &JobKey) -> Ending {
-        let named = instruction.instruction();
-        let deadline = named.start_deadline;
+    /// The checks of ADR-511 item 2 and the run, for a job whose way to start is `mode`. A failure
+    /// before the run ends as `mode` says ([`RunMode::pre_run`]).
+    async fn handle(
+        &self,
+        instruction: &Arc<VerifiedInstruction>,
+        key: &JobKey,
+        mode: &RunMode,
+    ) -> Ending {
+        let prepared = match self.prepare_job(instruction, mode).await {
+            Ok(prepared) => prepared,
+            Err(ending) => return mode.pre_run(ending),
+        };
+        self.run_job(instruction, key, prepared, mode).await
+    }
+
+    async fn prepare_job(
+        &self,
+        instruction: &Arc<VerifiedInstruction>,
+        mode: &RunMode,
+    ) -> Result<Prepared, Ending> {
+        let deadline = mode.deadline;
         if self.stop.is_set() {
-            return Ending::Open;
+            return Err(Ending::Open);
         }
         if self.expired(deadline) {
-            return Ending::expired();
+            return Err(Ending::expired());
         }
-        let plan_bytes = match shape(instruction, &*self.parts.plans) {
-            Ok(plan) => plan,
-            Err(ending) => return ending,
-        };
-        let fetched = match self.fetch(instruction, deadline).await {
-            Ok(fetched) => fetched,
-            Err(ending) => return ending,
-        };
-        let (documents, raw) = match self
+        let plan_bytes = shape(instruction, &*self.parts.plans)?;
+        let fetched = self.fetch(instruction, deadline).await?;
+        let (documents, raw) = self
             .read_documents(instruction, plan_bytes.is_some(), deadline)
-            .await
-        {
-            Ok(held) => held,
-            Err(ending) => return ending,
-        };
-        let artifact = match self.read_artifact(instruction, &fetched).await {
-            Ok(artifact) => artifact,
-            Err(ending) => return ending,
-        };
+            .await?;
+        let artifact = self.read_artifact(instruction, &fetched).await?;
         // The checks load the documents and the plan, which is work for a blocking thread.
+        let first_run = mode.first_run();
         let checked = {
             let instruction = Arc::clone(instruction);
             let span = tracing::Span::current();
             tokio::task::spawn_blocking(move || {
-                span.in_scope(|| prepare(&instruction, documents, plan_bytes, &raw, artifact))
+                span.in_scope(|| {
+                    prepare(
+                        &instruction,
+                        documents,
+                        plan_bytes,
+                        &raw,
+                        artifact,
+                        first_run,
+                    )
+                })
             })
             .await
         };
-        let prepared = match checked {
-            Ok(Ok(prepared)) => prepared,
-            Ok(Err(ending)) => return ending,
-            Err(_) => return Ending::panicked(),
-        };
-        self.run_job(instruction, key, prepared, deadline).await
+        match checked {
+            Ok(prepared) => prepared,
+            Err(_) => Err(Ending::panicked()),
+        }
     }
 
     /// Whether the start deadline has passed, judged as the channel judges it.
-    fn expired(&self, deadline: u64) -> bool {
-        matches!(
-            self.parts.marks.judge(&*self.parts.clock, deadline),
-            Verdict::Expired { .. }
-        )
+    /// A job that no deadline judges (`None`) is never past it.
+    fn expired(&self, deadline: Option<u64>) -> bool {
+        deadline.is_some_and(|deadline| {
+            matches!(
+                self.parts.marks.judge(&*self.parts.clock, deadline),
+                Verdict::Expired { .. }
+            )
+        })
     }
 
-    /// Resolves once the start deadline has passed.
-    async fn deadline_passed(&self, deadline: u64) {
+    /// Resolves once the start deadline has passed; never for a job that no deadline judges.
+    async fn deadline_passed(&self, deadline: Option<u64>) {
+        if deadline.is_none() {
+            std::future::pending::<()>().await;
+        }
         while !self.expired(deadline) {
             tokio::time::sleep(DEADLINE_POLL).await;
         }
@@ -680,7 +769,7 @@ impl Worker {
     async fn fetch(
         &self,
         instruction: &VerifiedInstruction,
-        deadline: u64,
+        deadline: Option<u64>,
     ) -> Result<Vec<Fetched>, Ending> {
         loop {
             let round = self.parts.objects.fetch_all(instruction, FETCH_ATTEMPTS);
@@ -699,7 +788,7 @@ impl Worker {
                     return Err(Ending::rejected("the server refused an object"));
                 }
                 FetchClass::Local => {
-                    return Err(Ending::precondition(
+                    return Err(Ending::transient(
                         FailureCode::Internal,
                         "an object cannot be fetched",
                         &error,
@@ -718,7 +807,7 @@ impl Worker {
 
     /// The wait between two rounds with a server that did not answer (ADR-504 item 7); the stop
     /// and the start deadline end it.
-    async fn wait_unavailable(&self, deadline: u64) -> Result<(), Ending> {
+    async fn wait_unavailable(&self, deadline: Option<u64>) -> Result<(), Ending> {
         tokio::select! {
             biased;
             () = self.stop.requested() => Err(Ending::Open),
@@ -734,7 +823,7 @@ impl Worker {
         &self,
         instruction: &VerifiedInstruction,
         keep_bytes: bool,
-        deadline: u64,
+        deadline: Option<u64>,
     ) -> Result<(Vec<JobDocument>, Vec<([u8; 32], Vec<u8>)>), Ending> {
         let named = &instruction.instruction().document_hashes;
         let mut documents = Vec::with_capacity(named.len());
@@ -760,7 +849,7 @@ impl Worker {
                         return Err(Ending::rejected("the server refused a document"));
                     }
                     FetchClass::Local => {
-                        return Err(Ending::precondition(
+                        return Err(Ending::transient(
                             FailureCode::Internal,
                             "a document cannot be read",
                             &error,
@@ -823,7 +912,7 @@ impl Worker {
             .find(|object| object.kind == ObjectKind::Artifact)
             .map(|object| object.path.clone())
         else {
-            return Err(Ending::precondition(
+            return Err(Ending::transient(
                 FailureCode::Internal,
                 "the artifact is not in the cache",
                 &ArtifactMissing,
@@ -838,12 +927,12 @@ impl Worker {
         match artifact {
             Ok(Ok(artifact)) => Ok(Some((hash, artifact))),
             // The agent's own cache: a read that fails is its fault, not the job's data.
-            Ok(Err(error)) => Err(Ending::precondition(
+            Ok(Err(error)) => Err(Ending::transient(
                 FailureCode::Internal,
                 "the artifact cannot be read",
                 &error,
             )),
-            Err(error) => Err(Ending::precondition(
+            Err(error) => Err(Ending::transient(
                 FailureCode::Internal,
                 "the artifact's read failed",
                 &error,
@@ -857,9 +946,10 @@ impl Worker {
         instruction: &VerifiedInstruction,
         key: &JobKey,
         prepared: Prepared,
-        deadline: u64,
+        mode: &RunMode,
     ) -> Ending {
         let named = instruction.instruction();
+        let deadline = mode.deadline;
         // The lookup reads the registration definitions, the directory is probed and the log's
         // directory is made: one blocking section.
         let identifies = matches!(prepared, Prepared::Identification { .. });
@@ -872,7 +962,7 @@ impl Worker {
             span.in_scope(|| {
                 let route = vcis.find(&vci).map_err(|error| shell_ending(&error))?;
                 let dir = journal_dir().map_err(|error| {
-                    Ending::precondition(
+                    Ending::transient(
                         FailureCode::Internal,
                         "the journal directory is unusable",
                         &error,
@@ -882,7 +972,7 @@ impl Worker {
                     .then(|| CommLogSetup::for_run_key(dir.clone(), log_key))
                     .transpose()
                     .map_err(|error| {
-                        Ending::precondition(
+                        Ending::transient(
                             FailureCode::Internal,
                             "the communication log's directory is unusable",
                             &error,
@@ -894,7 +984,7 @@ impl Worker {
         .await;
         let (route, dir, comm_log) = match found {
             Ok(Ok(found)) => found,
-            Ok(Err(ending)) => return ending,
+            Ok(Err(ending)) => return mode.pre_run(ending),
             Err(_) => return Ending::panicked(),
         };
         let shell = VciShell {
@@ -935,6 +1025,7 @@ impl Worker {
                     intended_software_version: None,
                 };
                 let job = job.with_cancel(job_cancel);
+                let resume = mode.resume;
                 let run = run_on_vci(
                     shell,
                     writes,
@@ -945,25 +1036,40 @@ impl Worker {
                             result,
                             guards,
                             comm_log,
-                        } = run_program_journaled(
-                            source,
-                            &link,
-                            job,
-                            JobLimits::default(),
-                            setup,
-                            guards,
-                            Some(first),
-                        )
-                        .await;
+                        } = if resume {
+                            resume_program_journaled(
+                                source,
+                                &link,
+                                job,
+                                JobLimits::default(),
+                                setup,
+                                guards,
+                                Some(first),
+                            )
+                            .await
+                        } else {
+                            run_program_journaled(
+                                source,
+                                &link,
+                                job,
+                                JobLimits::default(),
+                                setup,
+                                guards,
+                                Some(first),
+                            )
+                            .await
+                        };
                         (result, guards, comm_log)
                     },
                 );
                 let standing_key = key.clone();
+                let first_run = mode.first_run();
                 self.supervise(
                     key,
                     run,
                     watched,
-                    move || JournalStanding::read(&dir, &standing_key, &program, true),
+                    mode,
+                    move || JournalStanding::read(&dir, &standing_key, &program, first_run),
                     |state: &VmState| vm_state_json(state),
                 )
                 .await
@@ -997,6 +1103,7 @@ impl Worker {
                     key,
                     run,
                     watched,
+                    mode,
                     || JournalStanding::Clean,
                     |report: &IdentificationReport| {
                         serde_json::to_string(report).map_err(ResultJsonError::Encode)
@@ -1019,6 +1126,7 @@ impl Worker {
         key: &JobKey,
         run: impl Future<Output = Result<ShellRun<T>, VciShellError>> + Send + 'static,
         watched: Watched,
+        mode: &RunMode,
         standing: impl FnOnce() -> JournalStanding + Send + 'static,
         to_json: impl FnOnce(&T) -> Result<String, ResultJsonError>,
     ) -> Ending {
@@ -1087,7 +1195,7 @@ impl Worker {
                     Ending::Open
                 }
             }
-            Ok(Err(error)) => shell_ending(&error),
+            Ok(Err(error)) => mode.pre_run(shell_ending(&error)),
             Ok(Ok(run)) => {
                 let ShellRun {
                     result,
@@ -1112,7 +1220,7 @@ impl Worker {
                     }
                     Err(_) => return Ending::panicked(),
                 };
-                match job_report::outcome(&result, true, &standing) {
+                match job_report::outcome(&result, mode.first_run(), &standing) {
                     JobOutcome::Terminal(JobState::Completed) => {
                         let value = result.as_ref().ok();
                         let bytes = value.map(to_json).and_then(|json| match json {
@@ -1156,8 +1264,10 @@ impl Worker {
     /// record's `reported`. While the agent stops nothing terminal is reported, except `completed`.
     /// An end that is neither recorded nor appended is kept in memory and tried again.
     async fn finish(&self, key: &JobKey, ending: Ending) {
-        let Ending::Ended { state, result } = ending else {
-            return;
+        let (state, result) = match ending {
+            Ending::Ended { state, result } => (state, result),
+            Ending::Transient(state) => (state, None),
+            Ending::Open | Ending::Dropped => return,
         };
         if self.stop.is_set() && state != JobState::Completed {
             return;
@@ -1341,6 +1451,7 @@ fn prepare(
     plan_bytes: Option<Vec<u8>>,
     raw: &[([u8; 32], Vec<u8>)],
     artifact: Option<([u8; 32], Artifact)>,
+    first_run: bool,
 ) -> Result<Prepared, Ending> {
     let named = instruction.instruction();
     if let Some(plan_bytes) = plan_bytes {
@@ -1392,10 +1503,10 @@ fn prepare(
         job = job.with_artifact(hash, artifact);
     }
     if let Err(error) = check_job(&job, policy::build_ceiling()) {
-        // The job's first run that fails before anything is sent: the mapping of the ending is
-        // the run's (ADR-475).
+        // A run that fails before anything is sent: the mapping of the ending is the run's
+        // (ADR-475).
         return Err(
-            match job_report::outcome::<VmState>(&Err(error), true, &JournalStanding::Clean) {
+            match job_report::outcome::<VmState>(&Err(error), first_run, &JournalStanding::Clean) {
                 JobOutcome::Terminal(state) => Ending::state(state),
                 JobOutcome::Open | JobOutcome::None => Ending::Open,
             },
@@ -1421,15 +1532,20 @@ fn prepare(
 /// How a failure of the VCI shell ends the job.
 fn shell_ending(error: &VciShellError) -> Ending {
     match error {
-        VciShellError::UnknownVci { .. }
-        | VciShellError::AmbiguousVci { .. }
-        | VciShellError::Lookup { .. }
-        | VciShellError::Launch(_) => Ending::precondition(
+        VciShellError::UnknownVci { .. } | VciShellError::AmbiguousVci { .. } => {
+            Ending::precondition(
+                FailureCode::LinkNotOpened,
+                "the VCI cannot be reached",
+                error,
+            )
+        }
+        // The definitions may be readable, and the worker may launch, at a later attempt.
+        VciShellError::Lookup { .. } | VciShellError::Launch(_) => Ending::transient(
             FailureCode::LinkNotOpened,
             "the VCI cannot be reached",
             error,
         ),
-        VciShellError::Guards(_) | VciShellError::GuardsTask(_) => Ending::precondition(
+        VciShellError::Guards(_) | VciShellError::GuardsTask(_) => Ending::transient(
             FailureCode::Internal,
             "the job's locks cannot be taken",
             error,
@@ -1470,6 +1586,10 @@ impl Ending {
         })
     }
 }
+
+mod resume;
+use resume::RunMode;
+pub use resume::{Resume, Trust};
 
 #[cfg(test)]
 mod tests;

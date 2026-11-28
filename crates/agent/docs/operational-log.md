@@ -141,6 +141,21 @@ throughout.
     count cut and nothing of the content. The file's open at the start is otherwise not logged:
     a corrupt one ends `ngr-agent connect` with its message and exit 1.
 
+- **The jobs a restarted agent holds** (`agent::intake`, ADR-513): the entries are under the job's
+  span, so they carry the job ID and the generation, and nothing else of the instruction: never an
+  operator ID, an owner ID, a VIN or a byte of the envelope. A job that is not held any more at its
+  dequeue (it ended, or the ledger holds a later generation) is one `debug` entry, "the job is not
+  held any more", and no event. A recorded instruction that no longer verifies is the gate's
+  refusal entry (`agent::instruction`, with the coarse reason) and one `warn`, "the recorded
+  instruction no longer verifies" with the reason's name, or "names another job than its record";
+  an operator that is not allowed any more is one `warn`. A journal that cannot be read for an I/O
+  reason, a mark that cannot be written, a `received` event that cannot be appended and an attempt
+  that cannot be recorded are each one `warn` saying the job stays open (the error's own text, no
+  path); the job is held again at the next start. A job that made no progress in five attempts is
+  one `warn`, "a held job made no progress in its attempts", before it ends. A failure before the
+  run is the existing "the job cannot start" `warn`, for a job that has begun too; whether it ends
+  the job or leaves it open is not logged apart from that.
+
 - **The control channel session** (`agent::control`, ADR-471): the entries hold a failure
   class, an HTTP status, a close code and the heartbeat interval. They never hold the token, the
   challenge, the nonce or the proof, an HTTP body, a message's text, a `commandId`, or the reason

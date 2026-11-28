@@ -173,6 +173,15 @@ impl ReceivedJobs {
         Self::open_inner(dir, agent_id, probe, false).map(|(ledger, _)| ledger)
     }
 
+    /// [`ReceivedJobs::open_held_in`] in the agent's registration directory for `mode`.
+    pub fn open_held(
+        mode: OperatingMode,
+        agent_id: &str,
+        ended: impl Fn(&str, u64) -> bool,
+    ) -> Result<(ReceivedJobs, Vec<HeldJob>), LedgerError> {
+        Self::open_held_in(&private_subdir(mode, record::DIR_NAME)?, agent_id, ended)
+    }
+
     /// [`ReceivedJobs::open_in`] that also returns the held jobs: for each job ID, the record of
     /// its highest generation, in the order those records lie in the file, unless `ended` says the
     /// job's end is recorded. `ended` gets the job ID and that generation. [`ReceivedJobs::highest`]

@@ -1164,9 +1164,15 @@ impl JournalState {
     /// a journal written before run starts existed (ADR-272) holds without one. A journal that
     /// was only created, or holds a resume and nothing else, reads as not begun.
     pub fn begun(&self) -> bool {
+        self.run_started || self.holds_progress()
+    }
+
+    /// Whether the journal records progress that only a run makes: a completed step, an intent, a
+    /// transfer or a first request. A journal that holds none restarts the program from its first
+    /// instruction and loses nothing.
+    pub fn holds_progress(&self) -> bool {
         let facts = &self.facts;
-        self.run_started
-            || facts.last_step.is_some()
+        facts.last_step.is_some()
             || facts.last_intent.is_some()
             || facts.transfer.is_some()
             || facts.first_request.is_some()

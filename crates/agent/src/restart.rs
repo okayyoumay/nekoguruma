@@ -403,6 +403,24 @@ pub struct Confirmation {
     pub after_passive_retry: bool,
 }
 
+/// The decision a journal holds whatever the program is, `None` when it holds none. A declared
+/// failure is final: it is checked before anything that could restart the job (ADR-280). So is an
+/// identity abort (ADR-286), even with a transfer open at a recovery-required point, and so is a
+/// run's stop on the step limit or on a refused instruction (ADR-288).
+pub(crate) fn decided(facts: &RecoveryFacts) -> Option<RestartDecision> {
+    if let Some(failure) = &facts.procedure_failed {
+        return Some(RestartDecision::Failed {
+            at: failure.at,
+            code: failure.code.clone(),
+            detail: failure.detail.clone(),
+        });
+    }
+    if let Some(identity) = facts.identity_mismatch {
+        return Some(RestartDecision::Aborted { identity });
+    }
+    facts.run_stopped.clone().map(RestartDecision::Stopped)
+}
+
 /// Decides how the job of `program` goes on, from its journal as `Journal::read` (or
 /// `Journal::open`) gave it. No journal at all (`JournalError::NotFound`) is a plain start only
 /// for a program with no flash recovery plan, no `RecoveryRequired` section and no primitive that
@@ -434,22 +452,8 @@ pub fn classify(
         }
     };
     let facts = &state.facts;
-    // A declared failure is final: it is checked before anything that could restart the job
-    // (ADR-280).
-    if let Some(failure) = &facts.procedure_failed {
-        return RestartDecision::Failed {
-            at: failure.at,
-            code: failure.code.clone(),
-            detail: failure.detail.clone(),
-        };
-    }
-    // So is an identity abort (ADR-286), even with a transfer open at a recovery-required point.
-    if let Some(identity) = facts.identity_mismatch {
-        return RestartDecision::Aborted { identity };
-    }
-    // So is a run's stop on the step limit or on a refused instruction (ADR-288).
-    if let Some(stopped) = &facts.run_stopped {
-        return RestartDecision::Stopped(stopped.clone());
+    if let Some(decided) = decided(facts) {
+        return decided;
     }
     let interrupted_at = interruption_point(facts);
     if let Some(at) = interrupted_at

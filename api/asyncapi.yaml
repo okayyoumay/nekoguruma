@@ -453,9 +453,10 @@ components:
                   intake refuses an instruction it has acknowledged (ADR-511 item 3); it does not send
                   instructionKeyRetired. operatorNotAllowed is the agent's: it
                   refused a verified job because its operator is not one the agent allows, with no detail
-                  (5.3, 6.6, ADR-483). instructionNoLongerVerifies is an agent's code, for a job the agent holds whose
-                  recorded instruction no longer verifies, with no detail (ADR-513); the server keeps it as
-                  it keeps the agent's other codes. Only internal asserts a fault of the diagnostic system
+                  (5.3, 6.6, ADR-483); a restarted agent sends it too, for a job it holds whose operator is not
+                  allowed any more (ADR-513). instructionNoLongerVerifies is an agent's code, for a job the agent
+                  holds whose recorded instruction no longer verifies, with no detail (ADR-513); the agent sends
+                  it from a restart, and the server keeps it as it keeps the agent's other codes. Only internal asserts a fault of the diagnostic system
                   (the agent's, or the server's when it ends a job whose instruction is too large to send);
                   exchangeFailed asserts neither a fault of the vehicle nor of the system, which the
                   communication log tells apart (8.11).

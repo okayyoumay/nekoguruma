@@ -1216,11 +1216,13 @@ impl Worker {
                 } = run;
                 log_run_end(&comm_log, &worker_end);
                 // A begun job whose run failed before its first step (a link that did not open,
-                // a journal in use) is a transient failure before the run (ADR-513 item 11).
+                // a journal in use) is a transient failure before the run (ADR-513 item 11). A
+                // refusal every resume would meet again ends by the standing, below.
                 if let Err(error) = &result
                     && !began_now
                     && !mode.first_run()
                     && !matches!(error, JobError::StartDeadlinePassed)
+                    && !job_report::repeats_on_every_resume(error)
                 {
                     tracing::warn!(
                         external = external(error),

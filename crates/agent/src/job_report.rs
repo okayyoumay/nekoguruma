@@ -369,7 +369,7 @@ fn on_site(reason: &OnSiteReason) -> JobState {
 /// Whether `error` is a refusal that the next resume of the same job would meet again: it comes
 /// from the program, the job's data or the agent's configuration, not from the vehicle, the
 /// link or the moment, so leaving the job open would only repeat it until the resume limit.
-fn repeats_on_every_resume(error: &JobError) -> bool {
+pub(crate) fn repeats_on_every_resume(error: &JobError) -> bool {
     match error {
         JobError::Program(_)
         | JobError::Vm { .. }

@@ -547,22 +547,34 @@ whose VCI belongs to the other worker, and a set debug-only override of the libr
 
 ## The T2 timing check
 
-`hw_t2_timing` (`ngr_hw_checks::T2_TIMING_CHECK`, declared for T2 only, no operation beyond
-reads) records a bench ECU's session timing beside the values `sim-ecu` uses (ISO 14229-2 (2021)
-9.2), so the simulator can be checked against a real ECU. The harness lists it for a T2 profile
-and refuses it on T0, T1 and T3, and the test fails without `NGR_HW_PROFILE`. It has a test
+`hw_t2_timing` (`ngr_hw_checks::T2_TIMING_CHECK`, declared for T1 and T2, no operation beyond
+reads) records the session timing of the stand-in ECU or a bench ECU beside the values `sim-ecu`
+uses (ISO 14229-2 (2021) 9.2), so the simulator can be checked against a real ECU. The harness
+lists it for a T1 or T2 profile and refuses it on T0 and T3, and the test fails without
+`NGR_HW_PROFILE`. On T1 the ECU is simulated, so the P2 and P2* it reports are the
+configuration's. The operator starts `ngr-stand-in-ecu` as described under "The profile", with
+`--config crates/diag-frontend/examples/end-to-end/ecu.json` (no response delay, and no P2 or P2*
+of its own, so it reports `sim-ecu`'s defaults) and without `--state`: with a state file every
+response waits for the file's write and rename, which would count as latency (and an existing state
+file replaces the configuration). The check does not start or stop it. The latency the VCI
+measured runs on the VCI's clock from the request's transmit done to the response, so it covers the far side of the VCI, which on T1
+with no configured delay is the stand-in host's turnaround (its CAN adapter, the kernel's ISO-TP, the
+stand-in's poll loop and `sim-ecu`'s exchange): an upper bound on what the ECU side adds, not the
+VCI's own share. The VCI's own delays show in the agent's round trip beyond it, which design 8.11
+("On one clock") keeps on a separate clock, so the two are reported side by side and not
+subtracted. Comparing a T1 run with a T2 run of the same VCI separates what the bench ECU adds. It has a test
 beside each worker, `crates/j2534-0404-service/tests/hw_t2_timing.rs` for a J2534 VCI and
 `crates/iso22900-service/tests/hw_t2_timing.rs` for a D-PDU API VCI; each refuses a profile
 whose VCI belongs to the other worker and a set debug-only override of the library lookup, as the
 read check's tests do. The body is `checks::t2_timing::run`, over the guarded handle and the
-profile's link, and CI runs it against `sim-vci` behind `j2534-0404-service`
-(`tests/t2_timing_check.rs`), with the simulated ECU configured to a P2 and P2* other than
-`sim-ecu`'s defaults.
+profile's link, and CI runs it against `sim-vci` behind `j2534-0404-service` and against
+`iso22900-mock` behind `iso22900-service` (`tests/t2_timing_check.rs` in both), for a T1 and a
+T2 profile, with the simulated ECU configured to a P2 and P2* other than `sim-ecu`'s defaults.
 
 - **What it sends.** DiagnosticSessionControl for the default session, whose positive response
   carries the server's P2 in 1 ms units and P2* in 10 ms units (ISO 14229-1 (2026) 9.2), then
   TesterPresent with its response not suppressed (9.7), `checks::t2_timing::SAMPLES` requests in
-  all. Both are on the T2 and T3 read-only list, so the guard passes them.
+  all. Both are on the read-only list of T2 and T3, and T1 passes every request, so the guard passes them on each.
 - **What it records.** The reported P2 and P2* beside `sim-ecu`'s defaults
   (`DEFAULT_P2_SERVER_MAX_MS`, `DEFAULT_P2_STAR_SERVER_MAX_MS`), each marked when it differs, the
   agent's round trip of each request, and the latency the VCI measured for each (ADR-356). The

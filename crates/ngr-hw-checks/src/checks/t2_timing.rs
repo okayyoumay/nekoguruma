@@ -1,12 +1,13 @@
-//! `hw_t2_timing` (design 13.5, ADR-275): on a bench ECU, the session timing the ECU reports and
+//! `hw_t2_timing` (design 13.5, ADR-275): on the stand-in ECU or a bench ECU, the session timing the ECU reports and
 //! the round trips of a few requests through the VCI, compared with the values `sim-ecu` uses
 //! (ISO 14229-2 (2021) 9.2), so the simulator's timing can be checked against a real ECU.
 //!
 //! The check asks for the default session (DiagnosticSessionControl, sub-function 0x01): the
 //! positive response carries the server's P2 in 1 ms units and its P2* in 10 ms units (ISO
 //! 14229-1 (2026) 9.2, its session parameter record), the form `sim-ecu` answers in. It then
-//! sends TesterPresent (9.7) a few times. Both requests are on the guard's read-only list, so
-//! the check declares no operation.
+//! sends TesterPresent (9.7) a few times. On T2 and T3 both requests are on the guard's read-only
+//! list; on T1 the guard passes every request, so the check is read-only because it sends only
+//! these two fixed requests (`10 01`, `3E 00`). It declares no operation.
 //!
 //! The round trips are the agent's times: they start before the RPC and include the worker and
 //! the event path, so they are reported, never judged against P2 (design 8.11 "Timing judged").

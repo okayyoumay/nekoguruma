@@ -2,7 +2,7 @@
 // ADR-073 and ADR-282.
 #![cfg(debug_assertions)]
 //! The part of `hw_t2_timing` that needs no hardware (design 13.5, ADR-275): the check's body
-//! (`ngr_hw_checks::checks::t2_timing`) runs on the harness's guarded handle for a T2 profile,
+//! (`ngr_hw_checks::checks::t2_timing`) runs on the harness's guarded handle for a T1 and a T2 profile,
 //! through `j2534-0404-service`, against the simulated ECU behind `sim-vci`. The ECU is
 //! configured with a P2 and P2* other than `sim-ecu`'s defaults, so the test shows the reported
 //! values come from the ECU's answer through the worker and the VCI, and that the comparison with
@@ -41,9 +41,11 @@ fn long_size() -> u8 {
     }
 }
 
-/// A T2 profile on `sim-vci` with the example ECU's link.
-const PROFILE: &str = r#"
-class = "T2"
+/// A profile of `class` on `sim-vci` with the example ECU's link.
+fn profile_text(class: &str) -> String {
+    format!(
+        r#"
+class = "{class}"
 
 [vci]
 api = "j2534-0404"
@@ -64,7 +66,9 @@ response_id = 0x7E8
 functional_id = 0x7DF
 id_bits = 11
 addressing = "normal"
-"#;
+"#
+    )
+}
 
 /// The simulated ECU's configuration: the end-to-end example's, with its own P2 and P2*.
 fn ecu_config(path: &Path) {
@@ -103,8 +107,6 @@ fn the_timing_check_reads_the_ecu_s_p2_and_p2_star_through_the_guard() {
         std::env::remove_var("NGR_SIM_ECU_STATE");
         std::env::remove_var("VCI_SERVICE_INSECURE_NO_AUTH");
     }
-    let profile = parse(PROFILE).expect("the profile is valid");
-
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -112,97 +114,104 @@ fn the_timing_check_reads_the_ecu_s_p2_and_p2_star_through_the_guard() {
     runtime
         .block_on(async {
             tokio::time::timeout(Duration::from_secs(120), async {
-                let worker = WorkerProcess::launch(
-                    Path::new(env!("CARGO_BIN_EXE_j2534-0404-service")),
-                    ServiceKind::J2534V0404,
-                    LIBRARY_NAME,
-                    OperatingMode::User,
-                    &LaunchOptions {
-                        startup_timeout: Duration::from_secs(20),
-                        request_timeout: Duration::from_secs(5),
-                        long_size: Some(long_size()),
-                        ..LaunchOptions::default()
-                    },
-                )
-                .await
-                .expect("worker should launch");
-                let mut client = worker
-                    .connect(&ConnectOptions::default())
+                for class in ["T1", "T2"] {
+                    let profile = parse(&profile_text(class)).expect("the profile is valid");
+                    let worker = WorkerProcess::launch(
+                        Path::new(env!("CARGO_BIN_EXE_j2534-0404-service")),
+                        ServiceKind::J2534V0404,
+                        LIBRARY_NAME,
+                        OperatingMode::User,
+                        &LaunchOptions {
+                            startup_timeout: Duration::from_secs(20),
+                            request_timeout: Duration::from_secs(5),
+                            long_size: Some(long_size()),
+                            ..LaunchOptions::default()
+                        },
+                    )
                     .await
-                    .expect("client should connect");
-                // The harness holds the module, as `open_device` leaves it for a hardware run.
-                let module = client
-                    .get_module_ids(GetModuleIdsRequest {})
-                    .await
-                    .expect("the worker lists its module")
-                    .into_inner()
-                    .module_id_list
-                    .and_then(|list| list.module_data.into_iter().next())
-                    .and_then(|module| module.module_handle)
-                    .expect("one module");
-                client
-                    .module_connect(ModuleConnectRequest {
-                        module_handle: Some(module),
-                    })
-                    .await
-                    .expect("the module connects");
+                    .expect("worker should launch");
+                    let mut client = worker
+                        .connect(&ConnectOptions::default())
+                        .await
+                        .expect("client should connect");
+                    // The harness holds the module, as `open_device` leaves it for a hardware run.
+                    let module = client
+                        .get_module_ids(GetModuleIdsRequest {})
+                        .await
+                        .expect("the worker lists its module")
+                        .into_inner()
+                        .module_id_list
+                        .and_then(|list| list.module_data.into_iter().next())
+                        .and_then(|module| module.module_handle)
+                        .expect("one module");
+                    client
+                        .module_connect(ModuleConnectRequest {
+                            module_handle: Some(module),
+                        })
+                        .await
+                        .expect("the module connects");
 
-                let Setup::Link { vci, .. } = &profile.setup else {
-                    unreachable!("a T2 profile has one link")
-                };
-                let mut guard = RunGuard::start_in(&profile, "hw_t2_timing", root.join("reports"));
-                let mut handle = GuardedHandle::attach(
-                    &profile,
-                    vci,
-                    client,
-                    module,
-                    HandleOptions::default(),
-                    &guard,
-                )
-                .await
-                .expect("the handle opens the profile's link");
-                let [cll] = *handle.links() else {
-                    panic!("one link, not {:?}", handle.links());
-                };
-                let outcome = run(&mut handle, cll).await.expect("the check passes");
-                assert_eq!(
-                    outcome.reported,
-                    SessionTiming {
-                        p2_ms: 25,
-                        p2_star_ms: 2_000
-                    }
-                );
-                assert_eq!(outcome.simulator, SessionTiming::simulator());
-                assert!(!outcome.matches_simulator());
-                assert_eq!(outcome.samples.len(), SAMPLES);
-                assert_eq!(outcome.margin, Some(Duration::from_micros(500)));
-                for sample in &outcome.samples {
-                    // `sim-vci` gives no start of message for a single frame, so the latency runs
-                    // to the response's end, which a response within P2 proves on time.
-                    let (latency, by) = sample.latency.unwrap_or_else(|| {
-                        panic!("the VCI measured {}: {sample:?}", sample.request)
-                    });
-                    assert_eq!(by, MeasuredBy::VciTxDoneToRxEnd, "{sample:?}");
-                    assert!(latency < Duration::from_millis(25), "{sample:?}");
-                    assert_eq!(sample.judgement, Judgement::WithinP2, "{sample:?}");
-                }
-                let summary = outcome.summary();
-                assert!(
-                    summary.contains("P2 25 ms (sim-ecu 50 ms, differs)"),
-                    "{summary}"
-                );
-                assert!(
-                    summary.contains("(vci_tx_done_to_rx_end), within P2"),
-                    "{summary}"
-                );
-                drop(handle);
-                guard.pass();
-                assert!(guard.run_teardown().is_empty(), "the link and module close");
-                drop(guard);
-                worker
-                    .stop(Duration::from_secs(5))
+                    let Setup::Link { vci, .. } = &profile.setup else {
+                        unreachable!("a T1 or T2 profile has one link")
+                    };
+                    let mut guard = RunGuard::start_in(
+                        &profile,
+                        "hw_t2_timing",
+                        root.join(format!("reports-{class}")),
+                    );
+                    let mut handle = GuardedHandle::attach(
+                        &profile,
+                        vci,
+                        client,
+                        module,
+                        HandleOptions::default(),
+                        &guard,
+                    )
                     .await
-                    .expect("the worker stops");
+                    .expect("the handle opens the profile's link");
+                    let [cll] = *handle.links() else {
+                        panic!("one link, not {:?}", handle.links());
+                    };
+                    let outcome = run(&mut handle, cll).await.expect("the check passes");
+                    assert_eq!(
+                        outcome.reported,
+                        SessionTiming {
+                            p2_ms: 25,
+                            p2_star_ms: 2_000
+                        }
+                    );
+                    assert_eq!(outcome.simulator, SessionTiming::simulator());
+                    assert!(!outcome.matches_simulator());
+                    assert_eq!(outcome.samples.len(), SAMPLES);
+                    assert_eq!(outcome.margin, Some(Duration::from_micros(500)));
+                    for sample in &outcome.samples {
+                        // `sim-vci` gives no start of message for a single frame, so the latency runs
+                        // to the response's end, which a response within P2 proves on time.
+                        let (latency, by) = sample.latency.unwrap_or_else(|| {
+                            panic!("the VCI measured {}: {sample:?}", sample.request)
+                        });
+                        assert_eq!(by, MeasuredBy::VciTxDoneToRxEnd, "{sample:?}");
+                        assert!(latency < Duration::from_millis(25), "{sample:?}");
+                        assert_eq!(sample.judgement, Judgement::WithinP2, "{sample:?}");
+                    }
+                    let summary = outcome.summary();
+                    assert!(
+                        summary.contains("P2 25 ms (sim-ecu 50 ms, differs)"),
+                        "{summary}"
+                    );
+                    assert!(
+                        summary.contains("(vci_tx_done_to_rx_end), within P2"),
+                        "{summary}"
+                    );
+                    drop(handle);
+                    guard.pass();
+                    assert!(guard.run_teardown().is_empty(), "the link and module close");
+                    drop(guard);
+                    worker
+                        .stop(Duration::from_secs(5))
+                        .await
+                        .expect("the worker stops");
+                }
             })
             .await
         })

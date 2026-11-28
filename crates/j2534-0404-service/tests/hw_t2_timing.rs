@@ -1,9 +1,10 @@
-//! `hw_t2_timing` (design 13.5, ADR-275): on the T2 profile `NGR_HW_PROFILE` names, a bench ECU on
-//! a J2534 VCI, the check reads the P2 and P2* the ECU reports and times a few requests,
+//! `hw_t2_timing` (design 13.5, ADR-275): on the T1 or T2 profile `NGR_HW_PROFILE` names, the
+//! stand-in ECU (started by the operator) or a bench ECU on a J2534 VCI, the check reads the P2 and P2* the ECU reports and times a few requests,
 //! compared with the values `sim-ecu` uses (`ngr_hw_checks::checks::t2_timing`), through
 //! `j2534-0404-service` and the vendor's library on the harness's guarded handle (ADR-334). It sends
-//! DiagnosticSessionControl for the default session and TesterPresent only, both on the guard's
-//! read-only list.
+//! DiagnosticSessionControl for the default session and TesterPresent only (`10 01`, `3E 00`): on
+//! T2 both are on the guard's read-only list, and on T1, where the guard passes every request,
+//! the check is read-only because it sends nothing else.
 //!
 //! The test is ignored: it needs the attached hardware, a hardware profile and the vendor's
 //! registration (design 7.1.1), and CI never runs it. It does not use the debug-only `NGR_J2534_DEFINITION_DIR` override,

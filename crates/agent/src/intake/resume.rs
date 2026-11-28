@@ -292,17 +292,32 @@ impl Worker {
         };
         let (program, key) = (Arc::clone(program), key.clone());
         let span = tracing::Span::current();
-        let standing = tokio::task::spawn_blocking(move || {
-            span.in_scope(|| JournalStanding::read(&dir, &key, &program, false))
+        let read = tokio::task::spawn_blocking(move || {
+            span.in_scope(|| match Journal::read(&dir, &key) {
+                // An I/O fault says nothing of the journal: the job stays open (item 8), and
+                // its attempt is already recorded.
+                Err(JournalError::Io(error)) => Err(error),
+                journal => Ok(JournalStanding::of(&program, journal.as_ref(), false)),
+            })
         })
-        .await
-        .map_err(|error| {
-            tracing::warn!(
-                error = &error as &dyn std::error::Error,
-                "the journal's standing could not be read; the job stays open"
-            );
-            Ending::Open
-        })?;
+        .await;
+        let standing = match read {
+            Ok(Ok(standing)) => standing,
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "the job's journal cannot be read; the job stays open"
+                );
+                return Err(Ending::Open);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "the journal's standing could not be read; the job stays open"
+                );
+                return Err(Ending::Open);
+            }
+        };
         let deadline = (standing == JournalStanding::Clean)
             .then_some(instruction.instruction().start_deadline);
         Ok(Some(RunMode {

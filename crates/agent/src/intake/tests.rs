@@ -2035,10 +2035,10 @@ fn the_probe_reads_a_journal_without_the_program() {
     assert_eq!(progressed.standing, None);
 }
 
-/// A journal directory that cannot be resolved is a failure before the run that a later attempt
-/// may not meet: the job, taken as not begun, ends as a first run does.
+/// A journal directory that cannot be resolved says nothing of the journal, which may hold an
+/// interrupted run: the job stays open, nothing is recorded as its end, and the attempt counts.
 #[tokio::test(start_paused = true)]
-async fn an_unusable_journal_directory_ends_a_held_job_as_a_first_run_does() {
+async fn an_unusable_journal_directory_leaves_a_held_job_open_and_counts_the_attempt() {
     let rig = Rig::new();
     let read = reading_document();
     let spec = Spec::new(1, JobKind::Acquire, &[&read]);
@@ -2052,20 +2052,8 @@ async fn an_unusable_journal_directory_ends_a_held_job_as_a_first_run_does() {
         envelope,
     };
     let ending = worker.resume(&held, &key_of(1, 1)).await;
-    assert!(
-        matches!(
-            &ending,
-            Ending::Ended {
-                state: JobState::PreconditionFailed {
-                    code: FailureCode::Internal,
-                    ..
-                },
-                ..
-            }
-        ),
-        "{ending:?}"
-    );
-    assert_eq!(rig.attempts.count(&job_id(1), 1, None), 0);
+    assert!(matches!(ending, Ending::Open), "{ending:?}");
+    assert_eq!(rig.attempts.count(&job_id(1), 1, None), 1);
 }
 
 /// A journal that cannot be read for an I/O reason leaves the job open and counts the attempt, so

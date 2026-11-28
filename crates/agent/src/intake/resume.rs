@@ -170,21 +170,9 @@ impl Worker {
         // The standing is read before the checks that can refuse the job, which end by it.
         let dir = match self.journal_dir().await {
             Ok(dir) => dir,
-            Err(error) => {
-                // A directory that is unusable is a transient failure before the run (item 11),
-                // and nothing is known of the journal: the job is taken as not begun.
-                let unknown = RunMode {
-                    resume: false,
-                    begun: false,
-                    standing: None,
-                    deadline: None,
-                };
-                return unknown.pre_run(Ending::transient(
-                    FailureCode::Internal,
-                    "the journal directory is unusable",
-                    &error,
-                ));
-            }
+            // Nothing is known of the journal, which may hold an interrupted run: the job stays
+            // open and the attempt is counted, as for a journal that does not read (item 8).
+            Err(error) => return self.journal_unreadable(key, &error).await,
         };
         let probe = match self.probe_journal(dir, key).await {
             Ok(probe) => probe,

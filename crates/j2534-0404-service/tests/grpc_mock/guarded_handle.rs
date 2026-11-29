@@ -1400,8 +1400,7 @@ async fn a_raw_monitor_returns_the_expected_frame_and_buffers_the_others() {
     let chatter = can_frame(0x123, &[0x0D]);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = std::sync::Arc::clone(&stop);
-    // Opened before the task starts: finding the library walks the target directory, which would
-    // delay the first frame past the drain's window.
+    // Opened before the task starts, so the first frame is not delayed by loading the library.
     let backdoor = MockBackdoor::open();
     let noise = tokio::spawn(async move {
         while !stopped.load(std::sync::atomic::Ordering::Relaxed) {

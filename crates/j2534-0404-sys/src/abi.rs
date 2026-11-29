@@ -110,7 +110,8 @@ impl J2534Api0404 {
     /// the library's initialisation code, and the library must stay loaded for as long as the
     /// returned value (it is unloaded when that is dropped). Every method then requires what the
     /// J2534 entry point of its name requires of its arguments: each pointer is null or valid for
-    /// the reads and writes that entry point makes.
+    /// the reads and writes that entry point makes, and every out-pointer and output structure must
+    /// be initialised, because the 8-byte path reads it before the call to widen its value.
     pub unsafe fn with_long_size<P: AsRef<OsStr>>(
         path: P,
         long_size: LongSize,
@@ -142,14 +143,14 @@ impl J2534Api0404 {
 
     pub unsafe fn PassThruOpen(&self, pName: *mut c_void, pDeviceID: *mut u32) -> c_long {
         // SAFETY: `pName` and `pDeviceID` are passed on unchanged, so the caller's guarantees for
-        // `PassThruOpen` (`pDeviceID` null or valid for a write of one `u32`) are the callee's.
-        // `self.inner` holds the library `with_long_size` loaded for this width, so each symbol has
-        // the signature that variant declares, and the library stays loaded while `self` is
-        // borrowed.
+        // `PassThruOpen` (`pDeviceID` null or valid for a read and a write of one `u32`) are the
+        // callee's. `self.inner` holds the library `with_long_size` loaded for this width, so each
+        // symbol has the signature that variant declares, and the library stays loaded while `self`
+        // is borrowed.
         unsafe { dispatch!(self.PassThruOpen(pName, pDeviceID)) }
     }
     pub unsafe fn PassThruClose(&self, DeviceID: u32) -> c_long {
-        // SAFETY: `DeviceID` are plain values and no pointer is involved. `self.inner` holds the
+        // SAFETY: `DeviceID` is a plain value and no pointer is involved. `self.inner` holds the
         // library `with_long_size` loaded for this width, so each symbol has the signature that
         // variant declares, and the library stays loaded while `self` is borrowed.
         unsafe { dispatch!(self.PassThruClose(DeviceID)) }
@@ -162,17 +163,17 @@ impl J2534Api0404 {
         BaudRate: u32,
         pChannelID: *mut u32,
     ) -> c_long {
-        // SAFETY: `pChannelID` are passed on unchanged, so the caller's guarantees for
-        // `PassThruConnect` (`pChannelID` null or valid for a write of one `u32`) are the callee's.
-        // `self.inner` holds the library `with_long_size` loaded for this width, so each symbol has
-        // the signature that variant declares, and the library stays loaded while `self` is
-        // borrowed. The other arguments are plain values.
+        // SAFETY: `pChannelID` is passed on unchanged, so the caller's guarantees for
+        // `PassThruConnect` (`pChannelID` null or valid for a read and a write of one `u32`) are
+        // the callee's. `self.inner` holds the library `with_long_size` loaded for this width, so
+        // each symbol has the signature that variant declares, and the library stays loaded while
+        // `self` is borrowed. The other arguments are plain values.
         unsafe {
             dispatch!(self.PassThruConnect(DeviceID, ProtocolID, Flags, BaudRate, pChannelID))
         }
     }
     pub unsafe fn PassThruDisconnect(&self, ChannelID: u32) -> c_long {
-        // SAFETY: `ChannelID` are plain values and no pointer is involved. `self.inner` holds the
+        // SAFETY: `ChannelID` is a plain value and no pointer is involved. `self.inner` holds the
         // library `with_long_size` loaded for this width, so each symbol has the signature that
         // variant declares, and the library stays loaded while `self` is borrowed.
         unsafe { dispatch!(self.PassThruDisconnect(ChannelID)) }
@@ -214,9 +215,9 @@ impl J2534Api0404 {
     ) -> c_long {
         // SAFETY: `pMsg` and `pMsgID` are passed on unchanged, so the caller's guarantees for
         // `PassThruStartPeriodicMsg` (`pMsg` valid for a read of one message and `pMsgID` for a
-        // write of a `u32`) are the callee's. `self.inner` holds the library `with_long_size`
-        // loaded for this width, so each symbol has the signature that variant declares, and the
-        // library stays loaded while `self` is borrowed.
+        // read and a write of a `u32`) are the callee's. `self.inner` holds the library
+        // `with_long_size` loaded for this width, so each symbol has the signature that variant
+        // declares, and the library stays loaded while `self` is borrowed.
         unsafe { dispatch!(self.PassThruStartPeriodicMsg(ChannelID, pMsg, pMsgID, TimeInterval)) }
     }
     pub unsafe fn PassThruStopPeriodicMsg(&self, ChannelID: u32, MsgID: u32) -> c_long {
@@ -236,10 +237,10 @@ impl J2534Api0404 {
     ) -> c_long {
         // SAFETY: `pMaskMsg`, `pPatternMsg`, `pFlowControlMsg` and `pFilterID` are passed on
         // unchanged, so the caller's guarantees for `PassThruStartMsgFilter` (the three messages
-        // valid for reads of one message each, or null, and `pFilterID` for a write of a `u32`) are
-        // the callee's. `self.inner` holds the library `with_long_size` loaded for this width, so
-        // each symbol has the signature that variant declares, and the library stays loaded while
-        // `self` is borrowed.
+        // valid for reads of one message each, or null, and `pFilterID` for a read and a write of a
+        // `u32`) are the callee's. `self.inner` holds the library `with_long_size` loaded for this
+        // width, so each symbol has the signature that variant declares, and the library stays
+        // loaded while `self` is borrowed.
         unsafe {
             dispatch!(self.PassThruStartMsgFilter(
                 ChannelID,
@@ -293,7 +294,7 @@ impl J2534Api0404 {
         }
     }
     pub unsafe fn PassThruGetLastError(&self, pErrorDescription: *mut c_char) -> c_long {
-        // SAFETY: `pErrorDescription` are passed on unchanged, so the caller's guarantees for
+        // SAFETY: `pErrorDescription` is passed on unchanged, so the caller's guarantees for
         // `PassThruGetLastError` (null or a buffer of the 80 bytes J2534-1 gives the description;
         // the library writes at most that many) are the callee's. `self.inner` holds the library
         // `with_long_size` loaded for this width, so each symbol has the signature that variant
@@ -386,6 +387,26 @@ mod long64 {
         pub ipv4_address: [u8; 4],
         pub ethernet_pin_config: Ul,
     }
+
+    // The shadow structures have the layout of the J2534 structures with an 8-byte `unsigned long`.
+    const _: () = {
+        assert!(
+            size_of::<Msg>() == 4176,
+            "message: six 8-byte fields and 4128 data bytes"
+        );
+        assert!(
+            size_of::<RepeatSetup>() == 12544,
+            "two 8-byte fields and three messages"
+        );
+        assert!(
+            size_of::<NdisInfo>() == 240,
+            "226 bytes of fields, then padding to 8 and the last field"
+        );
+        assert!(size_of::<Param>() == 24, "three 8-byte fields");
+        assert!(size_of::<ConfigList>() == 16, "a count and a pointer");
+        assert!(size_of::<ByteArray>() == 16, "a count and a pointer");
+        assert!(size_of::<ParamList>() == 16, "a count and a pointer");
+    };
 
     // Values coming back from the library are narrowed to the 32-bit API above it.
     // J2534 values are defined within 32 bits, so the high half is expected to be zero.
@@ -483,6 +504,13 @@ mod long64 {
 
     #[allow(non_snake_case, reason = "the methods mirror the C entry point names")]
     impl Api {
+        /// Loads the library at `path` and looks up every `PassThru*` entry point.
+        ///
+        /// # Safety
+        /// `path` must name a J2534 v04.04 library whose `unsigned long` is 8 bytes wide, so that
+        /// each exported symbol has the signature of the matching `Fns` field. Loading runs the
+        /// library's initialisation code. The returned value owns the library, which is unloaded
+        /// when it is dropped.
         pub unsafe fn new<P: AsRef<OsStr>>(path: P) -> Result<Self, libloading::Error> {
             // SAFETY: `lib` is the library just loaded, and the caller of `new` guarantees each
             // exported `PassThru*` symbol has the signature of the `Fns` field `sym!` assigns it
@@ -660,7 +688,7 @@ mod long64 {
             };
             // SAFETY: `pNumMsgs` is non-null (checked above) and the caller guarantees it is valid
             // for a write of a `u32`.
-            unsafe { *pNumMsgs = n(num) };
+            unsafe { *pNumMsgs = (num as usize).min(count) as u32 };
             status
         }
 
@@ -788,14 +816,20 @@ mod long64 {
             // has the `FIoctl` signature by `new`'s guarantee.
             let call = |i: *mut c_void, o: *mut c_void| unsafe { (self.f.ioctl)(h, id, i, o) };
             // SAFETY: `pInput` and `pOutput` are null or, for the IOCTL ID matched, the structures
-            // `PassThruIoctl`'s caller guarantees: each arm hands them to the helper that reads
-            // them as that structure (which needs null or validity, as `with_config_list`,
-            // `with_byte_array`, `with_param_list`, `out_u32` and `opt_msg` document) or checks
-            // them with `as_ref` and `as_mut` before it dereferences them. Every 64-bit structure
-            // passed on is a local `Box` or `Vec` that outlives the call, laid out as the library's
-            // 8-byte `unsigned long` requires (`Msg` 4176 bytes, `NdisInfo` with the same field
-            // order as the 32-bit structure), and an ID this module cannot convert is refused with
-            // `ERR_NOT_SUPPORTED` unless both pointers are null.
+            // `PassThruIoctl`'s caller guarantees, which are those the `j2534-0404` wrapper sends
+            // for that ID: each arm hands them to the helper that reads them as that structure
+            // (`with_config_list`, `with_byte_array`, `with_param_list`, `out_u32` or `opt_msg`,
+            // which document what they need: null, or valid) or, for the message, NDIS and
+            // repeat-setup structures, converts them after `as_ref` or `as_mut`. Those two only
+            // check for null; that the pointer is valid comes from the caller. IOCTL_BECOME_MASTER
+            // takes the same `SBYTE_ARRAY` route as the other byte-array inputs, the structure the
+            // wrapper sends today; J2534-2 clause 11.3.3.2 (Table 32) instead has its input point
+            // to a single poll ID byte, so this arm does not match the clause and is left as it is
+            // until the wrapper changes. Every 64-bit structure passed on is a local `Box` or `Vec`
+            // that outlives the call, laid out as the library's 8-byte `unsigned long` requires
+            // (`Msg` 4176 bytes, `NdisInfo` with the same field order as the 32-bit structure), and
+            // an ID this module cannot convert is refused with `ERR_NOT_SUPPORTED` unless both
+            // pointers are null.
             unsafe {
                 match IoctlID {
                     IOCTL_GET_CONFIG
@@ -1047,6 +1081,8 @@ mod long64 {
         use super::*;
 
         const BIG: Ul = 0xDEAD_BEEF_0000_0000;
+        /// A message protocol the fake `write_msgs` answers with more messages than it was given.
+        const OVERCOUNT: Ul = 99;
 
         unsafe extern "C" fn open(_: *mut c_void, id: *mut Ul) -> c_long {
             // SAFETY: `id` is the 64-bit slot `out_u32` passes, the address of its local `v`, and
@@ -1088,6 +1124,13 @@ mod long64 {
             0
         }
         unsafe extern "C" fn write_msgs(_: Ul, m: *mut Msg, num: *mut Ul, _: Ul) -> c_long {
+            // SAFETY: `m` is the `Vec<Msg>` of the one message `PassThruWriteMsgs` converted, and
+            // `num` is the address of the local `Ul` it passes, valid for one write.
+            if unsafe { (*m).protocol_id } == OVERCOUNT {
+                // SAFETY: `num` is valid for one write, as above.
+                unsafe { *num = 5 };
+                return 0;
+            }
             // SAFETY: `m` is the `Vec<Msg>` of the one message `PassThruWriteMsgs` converted for
             // the test's `num` of 1.
             let msg = unsafe { &*m };
@@ -1283,6 +1326,17 @@ mod long64 {
             // SAFETY: `tx` is one initialised message and `num` is 1, a live local valid for a read
             // and a write of a `u32`.
             assert_eq!(unsafe { api.PassThruWriteMsgs(9, &mut tx, &mut num, 0) }, 0);
+
+            // A library that reports more messages written than it was given is held to the count.
+            let mut over = msg(OVERCOUNT as u32, 0, &[1]);
+            let mut num = 1u32;
+            assert_eq!(
+                // SAFETY: `over` is one initialised message and `num` is 1, a live local valid for
+                // a read and a write of a `u32`.
+                unsafe { api.PassThruWriteMsgs(9, &mut over, &mut num, 0) },
+                0
+            );
+            assert_eq!(num, 1);
 
             let mut id = 0u32;
             assert_eq!(

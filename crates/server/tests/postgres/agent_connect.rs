@@ -524,7 +524,15 @@ pub(crate) struct Agent {
     pub(crate) child: Option<Child>,
     pub(crate) log: std::path::PathBuf,
     /// The agent is the leader of a process group of its own, which holds its worker: a drop and
-    /// [`Agent::kill_group`] end the whole group.
+    /// [`Agent::kill_group`] end the whole group. Only Unix has process groups, so nothing reads
+    /// it elsewhere.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            dead_code,
+            reason = "process groups are a Unix facility; only Unix reads it"
+        )
+    )]
     pub(crate) leads_group: bool,
 }
 

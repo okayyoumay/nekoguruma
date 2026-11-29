@@ -724,6 +724,11 @@ fn event_queue_empty() -> T_PDU_ERROR {
     E_PDU_ERROR::PDU_ERR_EVENT_QUEUE_EMPTY
 }
 
+/// Whether `item_type` is one of the IO item types, the types `PDUIoCtl` gives its data items.
+fn is_io_item_type(item_type: E_PDU_IT) -> bool {
+    matches!(item_type.0, 4096..=4101 | 6144..=6147)
+}
+
 unsafe fn set_out<T: Copy>(ptr: *mut T, value: T) -> T_PDU_ERROR {
     if ptr.is_null() {
         invalid_parameters()
@@ -1925,6 +1930,12 @@ exported_fn!(PDUIoCtl(_h_mod: UNUM32, _h_cll: UNUM32, io_ctl_command_id: T_PDU_I
             unsafe { (*p_input_data).ItemType }
         };
 
+        // The item handed out is a `PDU_DATA_ITEM` of this type, which `PDUDestroyItem` frees by
+        // type, so a type that names another kind of item is refused with no output.
+        if !is_io_item_type(input_type) {
+            return invalid_parameters();
+        }
+
         let output_ptr = match input_type {
             E_PDU_IT::PDU_IT_IO_PROG_VOLTAGE => {
                 let payload = Box::new(PDU_IO_PROG_VOLTAGE_DATA {
@@ -2399,7 +2410,7 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
     match item_type {
         E_PDU_IT::PDU_IT_MODULE_ID => {
             let item = p_item.cast::<PDU_MODULE_ITEM>();
-            // SAFETY: `ItemType` says the caller passes an item that `make_module_item` allocated:
+            // SAFETY: `ItemType` names an item that only `make_module_item` allocates:
             // a `Box<PDU_MODULE_ITEM>` whose `pModuleData` is a `Vec` with length and capacity
             // `NumEntries`, which `mem::forget` released. The caller frees an item once.
             unsafe {
@@ -2413,29 +2424,12 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
                 }
             }
         }
-        E_PDU_IT::PDU_IT_RSC_STATUS => {
-            let item = p_item.cast::<PDU_RSC_STATUS_ITEM>();
-            // SAFETY: this mock allocates no resource-status item, so the caller must pass one
-            // built the way the others are: a `Box<PDU_RSC_STATUS_ITEM>` whose
-            // `pResourceStatusData` is a `Vec` with length and capacity `NumEntries`. The caller
-            // frees an item once.
-            unsafe {
-                let item = Box::from_raw(item);
-                if !item.pResourceStatusData.is_null() {
-                    let _ = Vec::from_raw_parts(
-                        item.pResourceStatusData,
-                        item.NumEntries as usize,
-                        item.NumEntries as usize,
-                    );
-                }
-            }
-        }
         E_PDU_IT::PDU_IT_RSC_ID => {
             let item = p_item.cast::<PDU_RSC_ID_ITEM>();
-            // SAFETY: `ItemType` says the caller passes an item that `make_resource_id_item`
-            // allocated: a `Box<PDU_RSC_ID_ITEM>` whose entry array and each entry's ID array are
-            // `Vec`s with length and capacity equal to their counts, which `mem::forget` released.
-            // The caller frees an item once.
+            // SAFETY: `ItemType` names an item that only `make_resource_id_item` allocates: a
+            // `Box<PDU_RSC_ID_ITEM>` whose entry array and each entry's ID array are `Vec`s with
+            // length and capacity equal to their counts, which `mem::forget` released. The caller
+            // frees an item once.
             unsafe {
                 let item = Box::from_raw(item);
                 if !item.pResourceIdDataArray.is_null() {
@@ -2458,10 +2452,9 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
         }
         E_PDU_IT::PDU_IT_RSC_CONFLICT => {
             let item = p_item.cast::<PDU_RSC_CONFLICT_ITEM>();
-            // SAFETY: `ItemType` says the caller passes an item that `make_conflict_item`
-            // allocated: a `Box<PDU_RSC_CONFLICT_ITEM>` whose `pRscConflictData` is a `Vec` with
-            // length and capacity `NumEntries`, which `mem::forget` released. The caller frees an
-            // item once.
+            // SAFETY: `ItemType` names an item that only `make_conflict_item` allocates: a
+            // `Box<PDU_RSC_CONFLICT_ITEM>` whose `pRscConflictData` is a `Vec` with length and
+            // capacity `NumEntries`, which `mem::forget` released. The caller frees an item once.
             unsafe {
                 let item = Box::from_raw(item);
                 if !item.pRscConflictData.is_null() {
@@ -2475,9 +2468,9 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
         }
         E_PDU_IT::PDU_IT_UNIQUE_RESP_ID_TABLE => {
             let item = p_item.cast::<PDU_UNIQUE_RESP_ID_TABLE_ITEM>();
-            // SAFETY: `ItemType` says the caller passes an item that `make_unique_resp_table_item`
-            // allocated: a `Box<PDU_UNIQUE_RESP_ID_TABLE_ITEM>` whose entry array is a `Vec` with
-            // length and capacity `NumEntries` and whose entries' `pParams` are null or `Vec`s of
+            // SAFETY: `ItemType` names an item that only `make_unique_resp_table_item` allocates: a
+            // `Box<PDU_UNIQUE_RESP_ID_TABLE_ITEM>` whose entry array is a `Vec` with length and
+            // capacity `NumEntries` and whose entries' `pParams` are null or `Vec`s of
             // `NumParamItems`. The caller frees an item once.
             unsafe {
                 let item = Box::from_raw(item);
@@ -2501,7 +2494,7 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
         }
         E_PDU_IT::PDU_IT_RESULT => {
             let item = p_item.cast::<PDU_EVENT_ITEM>();
-            // SAFETY: `ItemType` says the caller passes an item that `make_event_item` allocated
+            // SAFETY: `ItemType` names an item that only `make_event_item` allocates
             // for a result: a `Box<PDU_EVENT_ITEM>` whose `pData` is a `Box<PDU_RESULT_DATA>`; its
             // data bytes are a boxed slice of `NumDataBytes`, each flag field a boxed array of
             // `NumFlagBytes` bytes, the extra info a `Box<PDU_EXTRA_INFO>` with boxed header and
@@ -2549,7 +2542,7 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
         }
         E_PDU_IT::PDU_IT_STATUS => {
             let item = p_item.cast::<PDU_EVENT_ITEM>();
-            // SAFETY: `ItemType` says the caller passes an item that `make_event_item` allocated
+            // SAFETY: `ItemType` names an item that only `make_event_item` allocates
             // for a status: a `Box<PDU_EVENT_ITEM>` whose `pData` is a `Box<T_PDU_STATUS>`. The
             // caller frees an item once.
             unsafe {
@@ -2561,7 +2554,7 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
         }
         E_PDU_IT::PDU_IT_ERROR => {
             let item = p_item.cast::<PDU_EVENT_ITEM>();
-            // SAFETY: `ItemType` says the caller passes an item that `make_event_item` allocated
+            // SAFETY: `ItemType` names an item that only `make_event_item` allocates
             // for an error: a `Box<PDU_EVENT_ITEM>` whose `pData` is a `Box<PDU_ERROR_DATA>`. The
             // caller frees an item once.
             unsafe {
@@ -2571,22 +2564,12 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
                 }
             }
         }
-        E_PDU_IT::PDU_IT_INFO => {
-            let item = p_item.cast::<PDU_EVENT_ITEM>();
-            // SAFETY: `make_event_item` builds no information item, so the caller must pass one
-            // laid out like a result item: a `Box<PDU_EVENT_ITEM>` whose `pData` is a
-            // `Box<PDU_RESULT_DATA>`; this arm frees `pData` itself and not the buffers it points
-            // to. The caller frees an item once.
-            unsafe {
-                let item = Box::from_raw(item);
-                if !item.pData.is_null() {
-                    let _ = Box::from_raw(item.pData.cast::<PDU_RESULT_DATA>());
-                }
-            }
-        }
+        // No export of this mock allocates a resource-status or an information item (the status
+        // query fills an item the caller owns), so there is no layout to free: refuse them.
+        E_PDU_IT::PDU_IT_RSC_STATUS | E_PDU_IT::PDU_IT_INFO => return invalid_parameters(),
         E_PDU_IT::PDU_IT_PARAM => {
             let item = p_item.cast::<PDU_PARAM_ITEM>();
-            // SAFETY: `ItemType` says the caller passes an item that `make_param_item` allocated: a
+            // SAFETY: `ItemType` names an item that only `make_param_item` allocates: a
             // `Box<PDU_PARAM_ITEM>` whose `pComParamData` is a `Box<u32>`. The caller frees an item
             // once.
             unsafe {
@@ -2596,12 +2579,14 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
                 }
             }
         }
-        _ => {
-            // SAFETY: the only other items this mock allocates are the data items `PDUIoCtl`
-            // builds: a `Box<PDU_DATA_ITEM>` whose `pData` is a box of the payload that item
-            // type names (a byte-array payload for every type without its own), and the vehicle
-            // ID request's preselection string is static and not freed here. The caller frees an
-            // item once.
+        item_type if is_io_item_type(item_type) => {
+            // SAFETY: only IO item types reach this arm, and `PDUIoCtl` builds exactly those as a
+            // `Box<PDU_DATA_ITEM>` whose `pData` is a box of the payload that item type names: the
+            // programming voltage, event queue property or vehicle ID request payload for its own
+            // type, and a byte-array payload for every other IO type. The byte-array payload's own
+            // `pData` and the vehicle ID request's `pDestinationAddresses` are always null, so
+            // nothing hangs off them, and its preselection string is static and not freed. The
+            // caller frees an item once.
             unsafe {
                 let item = Box::from_raw(p_item.cast::<PDU_DATA_ITEM>());
                 if !item.pData.is_null() {
@@ -2624,6 +2609,9 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
                 }
             }
         }
+        // An item of any other type is not one this mock allocated; freeing it could free the
+        // wrong layout.
+        _ => return invalid_parameters(),
     }
 
     no_error()

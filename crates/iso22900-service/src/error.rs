@@ -56,6 +56,19 @@ pub fn map_resolve_error(error: ResolveError) -> Status {
     }
 }
 
+/// The plain `invalid_argument` status for a value the caller supplied that broke a rule of the
+/// API, so no native call was made (ADR-105 item 4); `None` for every other error. The reason is a
+/// fixed text, safe to return (ADR-089). A refused `StartComPrimitive` gains its `ErrorDetail` and
+/// refusal reason from `vci_service_interface::start_refusal` (ADR-350).
+pub(crate) fn invalid_argument_status(error: &DPduApiError) -> Option<Status> {
+    match error {
+        DPduApiError::InvalidArgument(reason) => Some(Status::invalid_argument(format!(
+            "invalid request: {reason}"
+        ))),
+        _ => None,
+    }
+}
+
 /// Builds the `(code, message, ErrorDetail)` parts for a failed native
 /// D-PDU API call (see ADR-105). Every failure that reaches the native API
 /// has an ISO 22900-2 `PDUError` return code to report:
@@ -96,6 +109,9 @@ fn runtime_error_parts(error: &DPduApiError) -> (Code, String, ErrorDetail) {
     reason = "mostly used as the function handed to `Result::map_err`, which passes the error by value"
 )]
 pub fn map_runtime_error(error: DPduApiError) -> Status {
+    if let Some(status) = invalid_argument_status(&error) {
+        return status;
+    }
     let (code, message, detail) = runtime_error_parts(&error);
     status_with_error_detail(code, message, &detail)
 }

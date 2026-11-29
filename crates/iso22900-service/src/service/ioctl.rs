@@ -18,7 +18,10 @@ use vci_service_interface::{
     reason = "used as the function handed to `Result::map_err`, which passes the error by value"
 )]
 fn map_runtime_error(error: DPduApiError) -> Status {
-    Status::internal(format!("ISO22900 call failed: {error}"))
+    // A request that broke a rule of the API (for example an address whose length does not match
+    // its IP version) never reached the library.
+    crate::error::invalid_argument_status(&error)
+        .unwrap_or_else(|| Status::internal(format!("ISO22900 call failed: {error}")))
 }
 
 pub(super) fn ioctl_input_to_owned(input_data: DataItem) -> Result<OwnedDataItem, Status> {

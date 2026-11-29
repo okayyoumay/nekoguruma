@@ -159,6 +159,7 @@ Conversion is in `service/convert.rs`.
 | `DPduApiError::PduStatus(PDU_ERR_RESOURCE_BUSY)` | `RESOURCE_EXHAUSTED` |
 | `DPduApiError::PduStatus(PDU_ERR_INVALID_PARAMETERS)` | `INVALID_ARGUMENT` |
 | `DPduApiError::PduStatus(PDU_ERR_SHARING_VIOLATION)` | `ALREADY_EXISTS` |
+| `DPduApiError::InvalidArgument` (a vehicle ID request destination address whose length does not match its IP version, or whose version is not 4 or 6; ISO 22900-2:2022, clause 10.1.4.3.7) | `INVALID_ARGUMENT` |
 | Other `PduStatus` | `INTERNAL` |
 | `ResolveError::NotFound` (no root description file entry for the name) | `NOT_FOUND` |
 | Other `ResolveError` (no or unreadable root description file, invalid entry) | `INTERNAL` |
@@ -168,7 +169,14 @@ A refused `StartComPrimitive` names its refusal reason in its `ErrorDetail` (ADR
 worker's own `INVALID_ARGUMENT` checks (the operation type, an oversized tag) carry one with
 `PDU_ERR_INVALID_PARAMETERS` and `INVALID_PARAMETERS`, a library's `PDU_ERR_INVALID_PARAMETERS`
 is `INVALID_PARAMETERS` and its `PDU_ERR_TX_QUEUE_FULL` is `QUEUE_FULL`
-(`vci_service_interface::start_refusal`). An error event item passes on the library's additional
+(`vci_service_interface::start_refusal`). A `StartComPrimitive` expected response whose mask and
+pattern differ in length is not refused: the worker cuts both to the shorter length before the call
+(the J2534 worker compares the first `min(mask, pattern)` bytes, ADR-100), since the D-PDU API has
+one byte count for both (ISO 22900-2:2022, clause 10.1.4.19); the library's own refusal of unequal
+lengths stays as a last guard. A vehicle ID request IOCTL whose destination address does not match
+its IP version (4 bytes for version 4, 16 for version 6, clause 10.1.4.3.7), or whose version is
+neither, is refused `INVALID_ARGUMENT` before the library is called, as a plain status without an
+`ErrorDetail` (ADR-105 item 4). An error event item passes on the library's additional
 error code, `PDU_ERROR_DATA.ExtraErrorInfoId` (ISO 22900-2:2022 D.4.2), as
 `ErrorData.extra_error_info` in the event item's `error_data`, with the code's name in
 `ErrorData.extra_error_info_name` (ADR-351). The names come from the `ERROR_CODE` elements of the

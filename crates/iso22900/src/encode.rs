@@ -437,7 +437,10 @@ pub(crate) struct EncodedComPrimitiveControl {
 }
 
 impl EncodedComPrimitiveControl {
-    pub(crate) fn new_owned(control: ComPrimitiveControl) -> Self {
+    /// Encodes `control`. An expected response whose mask and pattern differ in length is
+    /// refused: ISO 22900-2:2022, clause 10.1.4.19, has one byte count for both, so the library
+    /// reads that many bytes from each.
+    pub(crate) fn new_owned(control: ComPrimitiveControl) -> Result<Self, DPduApiError> {
         let ComPrimitiveControl {
             time,
             send_cycles,
@@ -446,6 +449,14 @@ impl EncodedComPrimitiveControl {
             tx_flags,
             expected_responses,
         } = control;
+        if expected_responses
+            .iter()
+            .any(|resp| resp.mask.len() != resp.pattern.len())
+        {
+            return Err(DPduApiError::InvalidArgument(
+                "an expected response's mask and pattern differ in length",
+            ));
+        }
         let flags = EncodedFlagData::from_bytes(tx_flags.bytes);
 
         let n = expected_responses.len();
@@ -515,14 +526,14 @@ impl EncodedComPrimitiveControl {
                 response_ffi.as_mut_ptr()
             },
         };
-        Self {
+        Ok(Self {
             ffi,
             _flags: flags,
             _response_ffi: response_ffi,
             _masks_data: masks_data,
             _patterns_data: patterns_data,
             _unique_resp_ids_data: unique_resp_ids_data,
-        }
+        })
     }
 }
 
@@ -864,6 +875,55 @@ mod tests {
         assert!(unsafe { (*meta).pStructArray }.is_null());
     }
 
+    fn control_with_response(mask: Vec<u8>, pattern: Vec<u8>) -> ComPrimitiveControl {
+        ComPrimitiveControl {
+            time: 0,
+            send_cycles: 1,
+            receive_cycles: 1,
+            temp_param_update: 0,
+            tx_flags: crate::FlagData::default(),
+            expected_responses: vec![crate::ExpectedResponse {
+                response_type: 0,
+                acceptance_id: 1,
+                mask,
+                pattern,
+                unique_response_ids: vec![],
+            }],
+        }
+    }
+
+    #[test]
+    fn control_refuses_a_mask_and_pattern_of_different_lengths() {
+        for (mask, pattern) in [(8, 0), (0, 8), (2, 3), (3, 2)] {
+            let result = EncodedComPrimitiveControl::new_owned(control_with_response(
+                vec![0xFF; mask],
+                vec![0; pattern],
+            ));
+            assert!(
+                matches!(result, Err(DPduApiError::InvalidArgument(_))),
+                "mask {mask}, pattern {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_accepts_a_mask_and_pattern_of_equal_lengths() {
+        for len in [0, 1, 8] {
+            let encoded = EncodedComPrimitiveControl::new_owned(control_with_response(
+                vec![0xFF; len],
+                vec![0; len],
+            ))
+            .expect("equal lengths");
+            let responses = encoded.ffi.pExpectedResponseArray;
+            assert!(!responses.is_null());
+            // SAFETY: `responses` is the one-entry array `encoded` owns and keeps alive.
+            let first = unsafe { &*responses };
+            assert_eq!(first.NumMaskPatternBytes as usize, len);
+            assert_eq!(first.pMaskData.is_null(), len == 0);
+            assert_eq!(first.pPatternData.is_null(), len == 0);
+        }
+    }
+
     #[test]
     fn encoded_com_primitive_control_keeps_nested_pointers_after_move() {
         let control = ComPrimitiveControl {
@@ -883,7 +943,7 @@ mod tests {
             }],
         };
 
-        let encoded = EncodedComPrimitiveControl::new_owned(control);
+        let encoded = EncodedComPrimitiveControl::new_owned(control).expect("equal lengths");
         let flag_ptr_before = encoded.ffi.TxFlag.pFlagData;
         let exp_ptr_before = encoded.ffi.pExpectedResponseArray;
         assert!(!flag_ptr_before.is_null());

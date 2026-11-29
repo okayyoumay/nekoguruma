@@ -383,10 +383,29 @@ impl OwnedDataItem {
 
     /// Builds an IO vehicle-id-request data item.
     ///
-    /// Returns an error when preselection text contains interior NUL bytes.
+    /// Returns an error when preselection text contains interior NUL bytes, or when a destination
+    /// address has an unknown IP version or a length other than its version's (4 bytes for
+    /// version 4, 16 for version 6; ISO 22900-2:2022, clause 10.1.4.3.7), since the library
+    /// reads exactly that many bytes.
     pub fn from_vehicle_id_request(
         data: crate::IoVehicleIdRequestData,
     ) -> Result<Self, DPduApiError> {
+        for addr in &data.destination_addresses {
+            let expected = match addr.ip_version {
+                4 => 4,
+                6 => 16,
+                _ => {
+                    return Err(DPduApiError::InvalidArgument(
+                        "a destination address has an unknown IP version",
+                    ));
+                }
+            };
+            if addr.address.len() != expected {
+                return Err(DPduApiError::InvalidArgument(
+                    "a destination address's length does not match its IP version",
+                ));
+            }
+        }
         let preselection = match data.preselection_value {
             Some(value) => Some(CString::new(value).map_err(DPduApiError::InvalidShortName)?),
             None => None,
@@ -594,23 +613,22 @@ impl OwnedDataItem {
                         let len = match addr.IpVersion {
                             4 => 4,
                             6 => 16,
-                            _ => 0,
-                        };
-                        let bytes = if len == 0 {
-                            Vec::new()
-                        } else {
-                            unsafe {
-                                ffi_slice(addr.pAddress.cast::<u8>(), len, "ip address bytes")
+                            _ => {
+                                return Err(DPduApiError::InvalidArgument(
+                                    "a destination address has an unknown IP version",
+                                ));
                             }
-                            .map(|s| s.to_vec())
-                            .unwrap_or_default()
                         };
-                        crate::IoIpAddrInfo {
+                        let bytes = unsafe {
+                            ffi_slice(addr.pAddress.cast::<u8>(), len, "ip address bytes")
+                        }?
+                        .to_vec();
+                        Ok(crate::IoIpAddrInfo {
                             ip_version: addr.IpVersion,
                             address: bytes,
-                        }
+                        })
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, DPduApiError>>()?;
 
                 Self::from_vehicle_id_request(crate::IoVehicleIdRequestData {
                     preselection_mode: data.PreselectionMode,
@@ -738,11 +756,55 @@ impl Borrow<BorrowedDataItem> for OwnedDataItem {
     }
 }
 
+impl BorrowedDataItem {
+    /// Copies the item into storage of its own.
+    ///
+    /// Fails when the item's payload cannot be copied: a null array pointer with a non-zero count,
+    /// or a destination address with an IP version other than 4 or 6. A library returns such an
+    /// item only if it is broken, so callers that handle library output should use this and not
+    /// [`ToOwned::to_owned`].
+    pub fn try_to_owned(&self) -> Result<OwnedDataItem, DPduApiError> {
+        OwnedDataItem::from_borrowed(self)
+    }
+
+    /// The IP versions of a vehicle ID request's destination addresses, for messages.
+    fn destination_ip_versions(&self) -> Vec<UNUM32> {
+        if self.0.ItemType != E_PDU_IT::PDU_IT_IO_VEHICLE_ID_REQUEST {
+            return Vec::new();
+        }
+        let Ok(data) = self.data::<PDU_IO_VEHICLE_ID_REQUEST>() else {
+            return Vec::new();
+        };
+        // SAFETY: as for the other reads of this item's arrays.
+        unsafe {
+            ffi_slice(
+                data.pDestinationAddresses,
+                data.NumDestinationAddresses,
+                "vehicle id destination addresses",
+            )
+        }
+        .map(|addresses| addresses.iter().map(|addr| addr.IpVersion).collect())
+        .unwrap_or_default()
+    }
+}
+
 impl ToOwned for BorrowedDataItem {
     type Owned = OwnedDataItem;
 
+    /// Copies the item into storage of its own.
+    ///
+    /// # Panics
+    /// Panics when the item cannot be copied (see [`BorrowedDataItem::try_to_owned`]); the message
+    /// names the item type and, for a vehicle ID request, its destination IP versions. Use
+    /// `try_to_owned` for an item a library returned.
     fn to_owned(&self) -> Self::Owned {
-        OwnedDataItem::from_borrowed(self).expect("data item is not cloneable")
+        self.try_to_owned().unwrap_or_else(|error| {
+            panic!(
+                "cannot copy data item of type {:?} (destination IP versions {:?}): {error}",
+                self.item_type(),
+                self.destination_ip_versions()
+            )
+        })
     }
 }
 
@@ -806,6 +868,129 @@ mod tests {
         });
 
         assert!(matches!(result, Err(DPduApiError::InvalidShortName(_))));
+    }
+
+    fn vehicle_id_with_address(
+        ip_version: UNUM32,
+        len: usize,
+    ) -> Result<OwnedDataItem, DPduApiError> {
+        OwnedDataItem::from_vehicle_id_request(crate::IoVehicleIdRequestData {
+            preselection_mode: 0,
+            preselection_value: None,
+            combination_mode: 0,
+            vehicle_discovery_time: 0,
+            destination_addresses: vec![crate::IoIpAddrInfo {
+                ip_version,
+                address: vec![0; len],
+            }],
+        })
+    }
+
+    #[test]
+    fn vehicle_id_constructor_accepts_the_address_length_of_each_ip_version() {
+        for (version, len) in [(4, 4), (6, 16)] {
+            let owned = vehicle_id_with_address(version, len).expect("a matching length");
+            let data = owned
+                .as_ref()
+                .data::<PDU_IO_VEHICLE_ID_REQUEST>()
+                .expect("vehicle id payload");
+            assert_eq!(data.NumDestinationAddresses, 1);
+        }
+        let none = OwnedDataItem::from_vehicle_id_request(crate::IoVehicleIdRequestData {
+            preselection_mode: 0,
+            preselection_value: None,
+            combination_mode: 0,
+            vehicle_discovery_time: 0,
+            destination_addresses: vec![],
+        });
+        assert!(none.is_ok(), "no destination address is allowed");
+    }
+
+    #[test]
+    fn vehicle_id_constructor_refuses_a_length_that_does_not_match_the_ip_version() {
+        for (version, len) in [
+            (4, 0),
+            (4, 3),
+            (4, 5),
+            (4, 16),
+            (6, 0),
+            (6, 4),
+            (6, 15),
+            (6, 17),
+        ] {
+            let result = vehicle_id_with_address(version, len);
+            assert!(
+                matches!(result, Err(DPduApiError::InvalidArgument(_))),
+                "version {version}, {len} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn vehicle_id_constructor_refuses_an_unknown_ip_version() {
+        for version in [0, 5, 7] {
+            for len in [0, 4, 16] {
+                let result = vehicle_id_with_address(version, len);
+                assert!(
+                    matches!(result, Err(DPduApiError::InvalidArgument(_))),
+                    "version {version}, {len} bytes"
+                );
+            }
+        }
+    }
+
+    /// A vehicle ID request item as a library might return it, with one destination address.
+    fn borrowed_vehicle_id(addresses: &mut [PDU_IP_ADDR_INFO]) -> Box<PDU_IO_VEHICLE_ID_REQUEST> {
+        Box::new(PDU_IO_VEHICLE_ID_REQUEST {
+            PreselectionMode: 0,
+            PreselectionValue: std::ptr::null_mut(),
+            CombinationMode: 0,
+            VehicleDiscoveryTime: 0,
+            NumDestinationAddresses: addresses.len() as UNUM32,
+            pDestinationAddresses: addresses.as_mut_ptr(),
+        })
+    }
+
+    #[test]
+    fn copying_a_borrowed_vehicle_id_request_refuses_a_library_address_it_cannot_read() {
+        let mut bytes = [0u8; 4];
+        // An IP version that is neither 4 nor 6, with a readable buffer.
+        let mut unknown = [PDU_IP_ADDR_INFO {
+            IpVersion: 0,
+            pAddress: bytes.as_mut_ptr(),
+        }];
+        // A version-4 address whose pointer is null.
+        let mut null_address = [PDU_IP_ADDR_INFO {
+            IpVersion: 4,
+            pAddress: std::ptr::null_mut(),
+        }];
+        // A well-formed address.
+        let mut fine = [PDU_IP_ADDR_INFO {
+            IpVersion: 4,
+            pAddress: bytes.as_mut_ptr(),
+        }];
+        for (name, addresses, ok) in [
+            ("version 0", &mut unknown, false),
+            ("null address", &mut null_address, false),
+            ("version 4 with 4 bytes", &mut fine, true),
+        ] {
+            let mut meta = borrowed_vehicle_id(addresses);
+            let borrowed = BorrowedDataItem(PDU_DATA_ITEM {
+                ItemType: E_PDU_IT::PDU_IT_IO_VEHICLE_ID_REQUEST,
+                pData: (&mut *meta as *mut PDU_IO_VEHICLE_ID_REQUEST).cast(),
+            });
+            let result = borrowed.try_to_owned();
+            assert_eq!(result.is_ok(), ok, "{name}: {:?}", result.err());
+            if !ok {
+                assert!(
+                    matches!(
+                        result,
+                        Err(DPduApiError::InvalidArgument(_) | DPduApiError::NullPointer(_))
+                    ),
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]

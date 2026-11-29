@@ -1201,6 +1201,10 @@ emitted when a receive phase's window closes short of the required matches
 `expected_response_array` with `num_receive_cycles > 0` is not a
 fire-and-forget shortcut — nothing can ever match, so the phase runs out its
 window and ends in `PDU_ERR_EVT_RX_TIMEOUT` instead (ADR-058).
+An expected response's `mask_data` and `pattern_data` may differ in length: both workers compare
+the first `min(mask, pattern)` bytes, and an empty side compares none, so it matches any response
+(ADR-100; for the D-PDU API, which has one byte count for both, ISO 22900-2:2022, clause
+10.1.4.19, the worker cuts the longer array to the shorter before the call).
 
 **COP Response Attribution and Unbound Frames (ADR-100).** Every received
 frame is attributed to at most one outstanding ComPrimitive, per ISO

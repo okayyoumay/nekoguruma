@@ -144,7 +144,7 @@ fn agent(exe: &Path, args: &[&str], input: &str) -> Output {
         let mut stdin = child.stdin.take().expect("piped");
         let _ = stdin.write_all(input.as_bytes());
     }
-    let output = child.wait_with_output().expect("ngr-agent ends");
+    let output = ngr_server_harness::process::wait_output(child, LIMIT);
     assert!(
         output.status.success(),
         "ngr-agent {args:?} failed ({}): {}",
@@ -378,7 +378,17 @@ fn a_session_run_with_a_harness_supply_runs_jobs_from_the_web_api_through_the_gu
         .await;
         assert_eq!(reply.status, 202, "{} {}", reply.head, reply.body);
         let first = reply.json_field("jobId");
-        let ended = until_ended(&pg, &first, &["completed", "failed", "preconditionFailed"]).await;
+        let ended = until_ended(
+            &pg,
+            &first,
+            &[
+                "completed",
+                "failed",
+                "preconditionFailed",
+                "needsOnSiteRecovery",
+            ],
+        )
+        .await;
         assert_eq!(
             ended.0,
             "completed",

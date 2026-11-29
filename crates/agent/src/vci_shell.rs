@@ -535,21 +535,59 @@ mod tests {
         }
     }
 
-    /// Whether another job takes the VCI's lock within 200 ms (a free lock is taken at once,
-    /// and released again here).
+    /// Whether another job could take the VCI's locks now: one attempt, released again here.
     fn lock_is_free(locks: &Path) -> bool {
-        let setup = GuardSetup {
+        JobGuards::try_take(&GuardSetup {
             dir: locks.to_path_buf(),
             vci: "vci-a".to_owned(),
-        };
+        })
+        .expect("the probe prepares the lock directory")
+        .is_some()
+    }
+
+    /// A cancel set while the supply gives its worker ends the run before the job, with the
+    /// locks given back and nothing stopped: the worker is the supply's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_during_the_supply_gives_the_locks_back_and_runs_no_job() {
+        struct CancellingSupply {
+            inner: OwnSupply,
+            cancel: Arc<AtomicBool>,
+        }
+        impl WorkerSupply for CancellingSupply {
+            type Source = worker_host::client::WorkerClient;
+
+            async fn supply(
+                &self,
+                vci: &str,
+                route: &VciRoute,
+                mode: OperatingMode,
+            ) -> Result<Supplied<Self::Source>, VciShellError> {
+                self.cancel.store(true, Ordering::Relaxed);
+                self.inner.supply(vci, route, mode).await
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let locks = dir.path().join("locks");
         let cancel = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&cancel);
-        let taking = std::thread::spawn(move || {
-            JobGuards::take_vci_only(&setup, Duration::from_millis(1), &flag).is_ok()
-        });
-        std::thread::sleep(Duration::from_millis(200));
-        cancel.store(true, Ordering::Relaxed);
-        taking.join().expect("the probe's thread does not panic")
+        let supply = CancellingSupply {
+            inner: OwnSupply::default(),
+            cancel: Arc::clone(&cancel),
+        };
+        let ended = run_on_vci_with(
+            &supply,
+            shell(locks.clone()),
+            false,
+            cancel,
+            |_source, _facts, _guards| never(),
+        )
+        .await;
+        assert!(
+            matches!(ended, Err(VciShellError::Cancelled)),
+            "{:?}",
+            ended.map(|run| run.worker_end)
+        );
+        assert_eq!(supply.inner.calls.load(Ordering::SeqCst), 1);
+        assert!(lock_is_free(&locks), "the locks were given back");
     }
 
     /// A worker the supply owns runs the job under the VCI's lock and is not stopped by the

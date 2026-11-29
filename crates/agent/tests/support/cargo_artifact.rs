@@ -19,12 +19,14 @@
 //!   the target directory (`<target dir>/<triple>/<profile>/...`). The target directory's root is
 //!   the parent of `CARGO_TARGET_TMPDIR`, which every layout keeps at the root, and the triple is
 //!   the first directory below it with three or more `-`-separated parts (a profile name is not).
-//! - Features: none are passed. The nested Cargo resolves the features of the one package it
-//!   builds (`-p <package>`), not of the workspace, so it reuses the test's own build only when
-//!   that resolution gives the package the features the workspace build gave it. It does for
-//!   `ngr-agent` and for `sim-vci`, whose dev-dependency entry in
-//!   `crates/j2534-0404-service/Cargo.toml` asks for none; a dependency entry that asks for
-//!   features needs the same `--features` here. Where the resolution differs, the nested build
+//! - Features: those [`FEATURES`] names for the package. The nested Cargo resolves the features
+//!   of the one package it builds (`-p <package>`), not of the workspace, so it reuses the test's
+//!   own build only when that resolution gives the package the features the workspace build gave
+//!   it. `agent` gets `harness-worker`, which `ngr-hw-checks` turns on for every build that
+//!   includes it (the workspace's, and those of the worker packages, whose tests depend on it;
+//!   ADR-515); `sim-vci`, whose dev-dependency entry in `crates/j2534-0404-service/Cargo.toml`
+//!   asks for none, gets none. A dependency entry that asks for features needs the same entry in
+//!   [`FEATURES`]. Where the resolution differs, the nested build
 //!   compiles the package and its dependencies again and replaces (removes, then links) the
 //!   files in `<target dir>/<profile>`, which tests that run in parallel may be starting.
 //!
@@ -134,6 +136,9 @@ fn build(package: &str, artifact: Artifact, isolated: bool) -> PathBuf {
     path
 }
 
+/// The features the nested build turns on for a package: those the test's own build gives it.
+pub const FEATURES: &[(&str, &[&str])] = &[("agent", &["harness-worker"])];
+
 /// The directory below the target directory's root that holds [`build_artifact_isolated`]'s builds.
 const ISOLATED_DIR: &str = "nested-artifacts";
 
@@ -159,6 +164,9 @@ pub fn cargo_args(
     match artifact {
         Artifact::Bin(name) => args.extend(["--bin".to_owned(), name.to_owned()]),
         Artifact::Cdylib => args.push("--lib".to_owned()),
+    }
+    if let Some((_, features)) = FEATURES.iter().find(|(name, _)| *name == package) {
+        args.extend(["--features".to_owned(), features.join(",")]);
     }
     if release {
         args.push("--release".to_owned());

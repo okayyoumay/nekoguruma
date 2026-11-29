@@ -87,7 +87,7 @@ static ALLOCATOR: Tracking = Tracking;
 struct Outcome {
     ioctl: E_PDU_ERROR,
     /// The item type of the output, `None` when no output was written.
-    output_type: Option<u32>,
+    output_type: Option<E_PDU_IT>,
     /// The result of `PDUDestroyItem`, `None` when there was nothing to destroy.
     destroy: Option<E_PDU_ERROR>,
     live_after: usize,
@@ -96,12 +96,12 @@ struct Outcome {
 
 /// Issues the command `id` with an input item of type `input` (none: no input item), destroys
 /// the output item, and reports what the allocator saw. The calls allocate nothing else.
-fn run(id: u32, input: Option<u32>) -> Outcome {
+fn run(id: E_PDU_IT, input: Option<E_PDU_IT>) -> Outcome {
     // Only one run records at a time, as the ledger is shared.
     static SERIAL: Mutex<()> = Mutex::new(());
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut input_item = input.map(|item_type| PDU_DATA_ITEM {
-        ItemType: E_PDU_IT(item_type),
+        ItemType: item_type,
         pData: ptr::null_mut(),
     });
     let input_ptr = input_item.as_mut().map_or(ptr::null_mut(), ptr::from_mut);
@@ -111,13 +111,13 @@ fn run(id: u32, input: Option<u32>) -> Outcome {
     TRACKING.with(|t| t.set(true));
     // SAFETY: `input_ptr` is null or points to the live `input_item`, and `output` is a live
     // local valid for one pointer write.
-    let ioctl = unsafe { PDUIoCtl(1001, 3001, E_PDU_IT(id), input_ptr, &mut output) };
+    let ioctl = unsafe { PDUIoCtl(1001, 3001, id, input_ptr, &mut output) };
     let (output_type, destroy) = if output.is_null() {
         (None, None)
     } else {
         // SAFETY: `PDUIoCtl` returned success and stored `output`, a data item it allocated that
         // is still live.
-        let output_type = unsafe { (*output).ItemType.0 };
+        let output_type = unsafe { (*output).ItemType };
         // SAFETY: `output` is that item, passed once and not used afterwards.
         let destroy = unsafe { PDUDestroyItem(output.cast::<PDU_ITEM>()) };
         (Some(output_type), Some(destroy))
@@ -135,15 +135,27 @@ fn run(id: u32, input: Option<u32>) -> Outcome {
 }
 
 /// The IO item types: `PDU_IT_IO_UNUM32` through `PDU_IT_IO_TLS_CERTIFICATE`, and the vehicle
-/// ID request through the entity status.
-const IO_ITEM_TYPES: [u32; 10] = [4096, 4097, 4098, 4099, 4100, 4101, 6144, 6145, 6146, 6147];
+/// ID request through the entity status. The values are written inside `E_PDU_IT` so that they
+/// take the integer type each target's bindings give it (`c_uint`, or `c_int` for MSVC).
+const IO_ITEM_TYPES: [E_PDU_IT; 10] = [
+    E_PDU_IT(4096),
+    E_PDU_IT(4097),
+    E_PDU_IT(4098),
+    E_PDU_IT(4099),
+    E_PDU_IT(4100),
+    E_PDU_IT(4101),
+    E_PDU_IT(6144),
+    E_PDU_IT(6145),
+    E_PDU_IT(6146),
+    E_PDU_IT(6147),
+];
 
 #[test]
 fn every_io_item_is_freed_with_the_layout_it_was_allocated_with() {
     for id in IO_ITEM_TYPES {
         for input in [None, Some(id)] {
             let outcome = run(id, input);
-            let what = format!("command {id}, input {input:?}");
+            let what = format!("command {id:?}, input {input:?}");
             assert_eq!(outcome.ioctl, E_PDU_ERROR::PDU_STATUS_NOERROR, "{what}");
             assert_eq!(outcome.output_type, Some(id), "{what}");
             assert_eq!(
@@ -164,9 +176,9 @@ fn every_io_item_is_freed_with_the_layout_it_was_allocated_with() {
 /// With an input item the output has the input's type, whatever the command id says.
 #[test]
 fn an_input_item_decides_the_output_type() {
-    let outcome = run(4100, Some(6144));
+    let outcome = run(E_PDU_IT(4100), Some(E_PDU_IT(6144)));
     assert_eq!(outcome.ioctl, E_PDU_ERROR::PDU_STATUS_NOERROR);
-    assert_eq!(outcome.output_type, Some(6144));
+    assert_eq!(outcome.output_type, Some(E_PDU_IT(6144)));
     assert_eq!(outcome.live_after, 0);
     assert!(outcome.bad_frees.is_empty(), "{:?}", outcome.bad_frees);
 }
@@ -177,10 +189,12 @@ fn an_input_item_decides_the_output_type() {
 fn a_command_that_is_not_an_io_item_type_is_refused_with_no_output() {
     for id in [
         0, 4095, 4102, 4352, 4608, 4864, 4865, 4866, 4867, 5120, 5376, 5632, 5888, 6148,
-    ] {
+    ]
+    .map(E_PDU_IT)
+    {
         for input in [None, Some(id)] {
             let outcome = run(id, input);
-            let what = format!("command {id}, input {input:?}");
+            let what = format!("command {id:?}, input {input:?}");
             assert_eq!(
                 outcome.ioctl,
                 E_PDU_ERROR::PDU_ERR_INVALID_PARAMETERS,
@@ -195,7 +209,7 @@ fn a_command_that_is_not_an_io_item_type_is_refused_with_no_output() {
 /// An input item of a non-IO type is refused too, for any command id.
 #[test]
 fn an_input_item_that_is_not_an_io_item_is_refused_with_no_output() {
-    let outcome = run(4100, Some(4864));
+    let outcome = run(E_PDU_IT(4100), Some(E_PDU_IT(4864)));
     assert_eq!(outcome.ioctl, E_PDU_ERROR::PDU_ERR_INVALID_PARAMETERS);
     assert_eq!(outcome.output_type, None);
     assert_eq!(outcome.live_after, 0);

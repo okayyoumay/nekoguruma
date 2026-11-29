@@ -34,8 +34,6 @@ use vci_service_interface::{GetModuleIdsRequest, ModuleConnectRequest};
 use worker_host::client::ConnectOptions;
 use worker_host::service::{LaunchOptions, OperatingMode, ServiceKind, WorkerProcess};
 
-#[path = "common/artifacts.rs"]
-mod artifacts;
 #[path = "../../agent/tests/support/cargo_artifact.rs"]
 mod cargo_artifact;
 #[path = "common/fictional_ecm.rs"]
@@ -207,7 +205,7 @@ fn a_session_run_with_a_harness_supply_runs_jobs_from_the_web_api_through_the_gu
     );
     let agent_exe =
         cargo_artifact::build_artifact("agent", cargo_artifact::Artifact::Bin("ngr-agent"));
-    let sim_vci = artifacts::sim_vci_path();
+    let sim_vci = cargo_artifact::build_artifact("sim-vci", cargo_artifact::Artifact::Cdylib);
     let rustfs = rustfs_bin();
 
     let temp = tempfile::tempdir().expect("temporary directory");

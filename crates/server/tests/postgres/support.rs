@@ -300,9 +300,10 @@ pub fn refused_url(password: &str) -> (ClosedPort, String) {
 
 /// The `[object_server]` table of a configuration file in `dir`: the fake object server
 /// (`src/bin/ngr-fake-object-server.rs`), a data directory `object-server` and a credentials
-/// directory `credentials` (made here) in `dir`, and a free port. A literal string, since a
-/// Windows path holds backslashes.
-pub fn object_server_table(dir: &Path) -> String {
+/// directory `credentials` (made here) in `dir`, and a free port other than `http_port` (two
+/// ports picked one after the other can be the same, and the server refuses a configuration in
+/// which they are). A literal string, since a Windows path holds backslashes.
+pub fn object_server_table(dir: &Path, http_port: Option<u16>) -> String {
     let credentials = dir.join("credentials");
     std::fs::create_dir_all(&credentials).expect("a credentials directory");
     #[cfg(unix)]
@@ -316,7 +317,9 @@ pub fn object_server_table(dir: &Path) -> String {
         fake_binary(dir).display(),
         dir.join("object-server").display(),
         credentials.display(),
-        free_port()
+        std::iter::repeat_with(free_port)
+            .find(|port| Some(*port) != http_port)
+            .expect("an endless sequence of free ports holds one other than the server's")
     )
 }
 

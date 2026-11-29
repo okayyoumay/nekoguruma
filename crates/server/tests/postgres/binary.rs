@@ -69,7 +69,7 @@ fn write_config_with(dir: &Path, port: u16, database_url: &str, key: &Path) -> s
              {}\
              [database]\nurl = \"{database_url}\"\nconnect_timeout_secs = 2\n",
             key.display(),
-            crate::support::object_server_table(dir)
+            crate::support::object_server_table(dir, Some(port))
         ),
     )
     .unwrap();

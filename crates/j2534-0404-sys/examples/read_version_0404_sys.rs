@@ -62,7 +62,7 @@ fn main() {
     let mut dll = [0; 80];
     let mut api_version = [0; 80];
     // SAFETY: `firmware`, `dll` and `api_version` are live 80-byte arrays, the buffer size J2534-1
-    // gives the version strings, so the library writes inside each; `device_id` is the ID
+    // 7.2.12 gives the version strings, so the library writes inside each; `device_id` is the ID
     // `PassThruOpen` returned above.
     let version_status = unsafe {
         api.PassThruReadVersion(

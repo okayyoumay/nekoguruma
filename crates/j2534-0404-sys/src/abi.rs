@@ -280,10 +280,10 @@ impl J2534Api0404 {
     ) -> c_long {
         // SAFETY: `pFirmwareVersion`, `pDllVersion` and `pApiVersion` are passed on unchanged, so
         // the caller's guarantees for `PassThruReadVersion` (each null or a buffer of the 80 bytes
-        // J2534-1 gives the version strings; the library writes at most that many, `char` having no
-        // `unsigned long` width) are the callee's. `self.inner` holds the library `with_long_size`
-        // loaded for this width, so each symbol has the signature that variant declares, and the
-        // library stays loaded while `self` is borrowed.
+        // J2534-1 7.2.12 gives the version strings; the library writes at most that many, `char`
+        // having no `unsigned long` width) are the callee's. `self.inner` holds the library
+        // `with_long_size` loaded for this width, so each symbol has the signature that variant
+        // declares, and the library stays loaded while `self` is borrowed.
         unsafe {
             dispatch!(self.PassThruReadVersion(
                 DeviceID,
@@ -295,10 +295,10 @@ impl J2534Api0404 {
     }
     pub unsafe fn PassThruGetLastError(&self, pErrorDescription: *mut c_char) -> c_long {
         // SAFETY: `pErrorDescription` is passed on unchanged, so the caller's guarantees for
-        // `PassThruGetLastError` (null or a buffer of the 80 bytes J2534-1 gives the description;
-        // the library writes at most that many) are the callee's. `self.inner` holds the library
-        // `with_long_size` loaded for this width, so each symbol has the signature that variant
-        // declares, and the library stays loaded while `self` is borrowed.
+        // `PassThruGetLastError` (null or a buffer of the 80 bytes J2534-1 7.2.13 gives the
+        // description; the library writes at most that many) are the callee's. `self.inner` holds
+        // the library `with_long_size` loaded for this width, so each symbol has the signature that
+        // variant declares, and the library stays loaded while `self` is borrowed.
         unsafe { dispatch!(self.PassThruGetLastError(pErrorDescription)) }
     }
     pub unsafe fn PassThruIoctl(
@@ -788,15 +788,16 @@ mod long64 {
             c: *mut c_char,
         ) -> c_long {
             // SAFETY: `a`, `b` and `c` are passed on unchanged: the caller guarantees each is null
-            // or a buffer of the 80 bytes J2534-1 gives the version strings, and the library writes
-            // at most that many `char`s, whose size does not depend on `unsigned long`.
+            // or a buffer of the 80 bytes J2534-1 7.2.12 gives the version strings, and the library
+            // writes at most that many `char`s, whose size does not depend on `unsigned long`.
             // `self.f.read_version` has the `FVersion` signature by `new`'s guarantee.
             unsafe { (self.f.read_version)(DeviceID.into(), a, b, c) }
         }
         pub unsafe fn PassThruGetLastError(&self, p: *mut c_char) -> c_long {
             // SAFETY: `p` is passed on unchanged: the caller guarantees it is null or a buffer of
-            // the 80 bytes J2534-1 gives the description, and the library writes at most that many
-            // `char`s. `self.f.last_error` has the `FLastError` signature by `new`'s guarantee.
+            // the 80 bytes J2534-1 7.2.13 gives the description, and the library writes at most
+            // that many `char`s. `self.f.last_error` has the `FLastError` signature by `new`'s
+            // guarantee.
             unsafe { (self.f.last_error)(p) }
         }
 

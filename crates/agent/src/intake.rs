@@ -1302,8 +1302,13 @@ impl Worker {
                 if cut && !stopping {
                     Ending::expired()
                 } else {
-                    // A wait for the locks that reached its bound counts as an attempt.
-                    Ending::Open
+                    // A wait for the locks that reached its bound never held them: it is before
+                    // the locks, and its attempt record is reused (ADR-513 item 14).
+                    if lock_timed_out {
+                        Ending::OpenBeforeLock
+                    } else {
+                        Ending::Open
+                    }
                 }
             }
             Ok(Err(error)) => mode.pre_run(shell_ending(&error)),
@@ -1316,7 +1321,7 @@ impl Worker {
                 log_run_end(&comm_log, &worker_end);
                 if lock_timed_out && matches!(result, Err(JobError::StartDeadlinePassed)) {
                     tracing::warn!("the locks were not free within the bound; the job stays open");
-                    return Ending::Open;
+                    return Ending::OpenBeforeLock;
                 }
                 // A begun job whose run failed before its first step (a link that did not open,
                 // a journal in use) is a transient failure before the run (ADR-513 item 11). A

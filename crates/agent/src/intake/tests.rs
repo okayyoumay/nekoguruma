@@ -2234,10 +2234,10 @@ async fn a_job_the_channel_took_comes_back_as_a_held_job_that_passes_the_resume_
     assert_eq!(rig.attempts.count(&job_id(1), 1, None), 1);
 }
 
-/// The wait for the locks of a job no deadline judges is bounded: it ends open, and the attempt
-/// that waited is counted, since the locks were asked for.
+/// The wait for the locks of a job no deadline judges is bounded: it ends open before the locks,
+/// so the queue-again in the same process reuses the attempt record and writes no new one.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_wait_for_the_locks_of_a_job_no_deadline_judges_is_bounded() {
+async fn the_wait_for_the_locks_of_a_job_no_deadline_judges_is_bounded_and_not_counted_again() {
     let read = reading_document();
     let mut held_job = None;
     let rig = Rig::holding(
@@ -2257,12 +2257,15 @@ async fn the_wait_for_the_locks_of_a_job_no_deadline_judges_is_bounded() {
     let (mut worker, _stop) = rig.worker();
     worker.lock_wait = Duration::from_secs(1);
     let started = std::time::Instant::now();
-    for attempt in 1..=2 {
-        let ending = worker.resume(&held_job, &key_of(1, 1)).await;
-        assert!(matches!(ending, Ending::Open), "{ending:?}");
-        assert_eq!(rig.attempts.count(&job_id(1), 1, Some(0)), attempt);
+    for _ in 0..2 {
+        worker
+            .serve(Entry::Held(held_job.clone()), &key_of(1, 1))
+            .await;
+        // The first dequeue wrote the record; the second reused it.
+        assert_eq!(rig.attempts.count(&job_id(1), 1, Some(0)), 1);
     }
     assert!(started.elapsed() < Duration::from_secs(30));
     assert_eq!(rig.vcis.found.load(Ordering::SeqCst), 2);
+    assert!(rig.events(1).await.is_empty());
     drop(locks);
 }

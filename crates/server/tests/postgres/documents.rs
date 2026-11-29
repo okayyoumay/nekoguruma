@@ -14,6 +14,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use diag_ir::IR_SCHEMA_VERSION;
 use diag_ir::declaration::{EcuDocumentT, EcuVariantT, encode_ecu_document};
+use ngr_server_harness::http::{Reply, document_name, host_header};
 use server::documents::{MAX_BYTES, MAX_CONCURRENT};
 use server::local_guard::pinned_origin;
 use server::operator_session::{COOKIE_NAME, Holder, fingerprint};
@@ -25,9 +26,8 @@ use tokio::net::TcpStream;
 
 use crate::downloads::{get, pin_of, url_of};
 use crate::redeem::{capture, json};
-use crate::serving::{Reply, host_header};
 use crate::storage::content;
-use crate::uploads::{Fail, Fx, With, begin_for, hex};
+use crate::uploads::{Fail, Fx, With, begin_for};
 
 // ---------------------------------------------------------------------------------------------
 // Documents
@@ -65,10 +65,6 @@ pub(crate) fn document_of(total: usize) -> Vec<u8> {
             std::cmp::Ordering::Less => pad += total - bytes.len(),
         }
     }
-}
-
-pub(crate) fn name_of(bytes: &[u8]) -> String {
-    hex(&Sha256::digest(bytes))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -136,7 +132,7 @@ impl Lab {
     }
 
     async fn store(&self, bytes: &[u8]) -> Reply {
-        put_as(&self.fx, &self.worker, &name_of(bytes), bytes).await
+        put_as(&self.fx, &self.worker, &document_name(bytes), bytes).await
     }
 
     /// Nothing was stored and nothing was asked of the store.
@@ -286,61 +282,11 @@ fn good_head(fx: &Fx, who: &Operator, name: &str, len: usize) -> String {
 /// has read everything) and reads the answer until the server closes. With `half_close` the
 /// write side is shut after the body.
 async fn exchange_bytes(fx: &Fx, head: String, body: &[u8], half_close: bool) -> Reply {
-    exchange_bytes_at(fx.u.s.addr, head, body, half_close).await
-}
-
-async fn exchange_bytes_at(addr: SocketAddr, head: String, body: &[u8], half_close: bool) -> Reply {
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    let (mut read, mut write) = stream.split();
-    let writing = async {
-        let _ = write.write_all(head.as_bytes()).await;
-        let _ = write.write_all(body).await;
-        if half_close {
-            let _ = write.shutdown().await;
-        }
-    };
-    let reading = async {
-        let mut buf = Vec::new();
-        let _ = read.read_to_end(&mut buf).await;
-        buf
-    };
-    let (_, buf) = tokio::time::timeout(Duration::from_secs(60), async {
-        tokio::join!(writing, reading)
-    })
-    .await
-    .expect("the server answers and closes the connection");
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-    let status = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| panic!("no status line in {text:?}"));
-    Reply {
-        status,
-        head: head.to_owned(),
-        body: body.to_owned(),
-    }
+    ngr_server_harness::http::exchange_bytes(fx.u.s.addr, &head, body, half_close).await
 }
 
 async fn put_as(fx: &Fx, who: &Operator, name: &str, bytes: &[u8]) -> Reply {
     exchange_bytes(fx, good_head(fx, who, name, bytes.len()), bytes, false).await
-}
-
-/// Stores `bytes` under their own name through the route of the server at `addr`, as the
-/// operator whose session `cookie` is: for the tests of other routes that need a stored
-/// document (the job creation's check, ADR-501).
-pub(crate) async fn put_document(addr: SocketAddr, cookie: &str, bytes: &[u8]) -> Reply {
-    let head = head_at(
-        addr,
-        "PUT",
-        &name_of(bytes),
-        Some(cookie),
-        Some(&pinned_origin(addr.port())),
-        OCTETS,
-        &format!("Content-Length: {}", bytes.len()),
-    );
-    exchange_bytes_at(addr, head, bytes, false).await
 }
 
 /// A request that has sent its head and `declared` bytes of body it never finishes: it holds a
@@ -380,7 +326,7 @@ fn stored(r: &Reply, status: u16, name: &str, what: &str) {
 
 /// A name that is a digest but belongs to no body of these tests.
 fn other_name() -> String {
-    name_of(b"another body")
+    document_name(b"another body")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -557,7 +503,7 @@ async fn the_bound_is_16_mib_inclusive() {
     // Exactly the bound passes the length rules and is judged as a document: these bytes are
     // not one.
     let body = content(5, MAX_BYTES);
-    let name = name_of(&body);
+    let name = document_name(&body);
     let r = put_as(fx, &lab.worker, &name, &body).await;
     problem(
         &r,
@@ -769,15 +715,27 @@ async fn a_body_that_does_not_hash_to_its_name_is_refused_even_when_the_name_is_
     let lab = Lab::new(With::Fake).await;
     let fx = &lab.fx;
     let (a, b) = (doc("a"), doc("b"));
-    let r = put_as(fx, &lab.worker, &name_of(&b), &a).await;
-    problem(&r, 400, Some("DIGEST_MISMATCH"), &name_of(&b), "no row");
+    let r = put_as(fx, &lab.worker, &document_name(&b), &a).await;
+    problem(
+        &r,
+        400,
+        Some("DIGEST_MISMATCH"),
+        &document_name(&b),
+        "no row",
+    );
     lab.assert_untouched("R9").await;
     // With a row under the name, the answer is the same: it is not a 200.
     let r = lab.store(&b).await;
     assert_eq!(r.status, 201, "{}", r.head);
     let before = lab.calls();
-    let r = put_as(fx, &lab.worker, &name_of(&b), &a).await;
-    problem(&r, 400, Some("DIGEST_MISMATCH"), &name_of(&b), "a row");
+    let r = put_as(fx, &lab.worker, &document_name(&b), &a).await;
+    problem(
+        &r,
+        400,
+        Some("DIGEST_MISMATCH"),
+        &document_name(&b),
+        "a row",
+    );
     assert_eq!(lab.calls(), before);
     assert_eq!(lab.rows().await, "1");
     lab.finish().await;
@@ -789,7 +747,7 @@ async fn a_second_store_answers_200_and_touches_nothing() {
     let lab = Lab::new(With::Fake).await;
     let fx = &lab.fx;
     let bytes = doc("twice");
-    let name = name_of(&bytes);
+    let name = document_name(&bytes);
     let r = lab.store(&bytes).await;
     stored(&r, 201, &name, "first");
     let (calls, audits) = (lab.calls(), lab.audits().await);
@@ -804,7 +762,7 @@ async fn a_second_store_answers_200_and_touches_nothing() {
 
     // No parse: a row that exists for bytes that are no document answers 200 for them.
     let junk = b"not a document".to_vec();
-    let junk_name = name_of(&junk);
+    let junk_name = document_name(&junk);
     sqlx::query(
         "INSERT INTO ir_documents (tenant_id, digest, extension_id, schema_version, \
              variant_name, source_format, storage_key) \
@@ -860,13 +818,13 @@ async fn only_a_document_the_loader_accepts_is_stored() {
         ("text", b"{\"a\":1}".to_vec()),
     ];
     for (what, bytes) in &cases {
-        let name = name_of(bytes);
+        let name = document_name(bytes);
         let r = put_as(fx, &lab.worker, &name, bytes).await;
         problem(&r, 400, Some("INVALID_IR_DOCUMENT"), &name, what);
     }
     // A flipped last byte may or may not break a document; either way the answer is one of the
     // two, and a refusal stores nothing.
-    let name = name_of(&flipped);
+    let name = document_name(&flipped);
     let r = put_as(fx, &lab.worker, &name, &flipped).await;
     assert!(matches!(r.status, 201 | 400), "{}", r.head);
     let stored_rows = if r.status == 201 { "1" } else { "0" };
@@ -875,7 +833,7 @@ async fn only_a_document_the_loader_accepts_is_stored() {
         lab.assert_untouched("R11").await;
     }
     let r = lab.store(&valid).await;
-    stored(&r, 201, &name_of(&valid), "a document");
+    stored(&r, 201, &document_name(&valid), "a document");
     lab.finish().await;
 }
 
@@ -888,7 +846,7 @@ async fn without_a_store_the_route_is_unavailable() {
     let lab = Lab::new(With::Nothing).await;
     let bytes = doc("nostore");
     let r = lab.store(&bytes).await;
-    problem(&r, 503, None, &name_of(&bytes), "no store");
+    problem(&r, 503, None, &document_name(&bytes), "no store");
     assert_eq!(lab.rows().await, "0");
     assert_eq!(lab.audits().await, "0");
     // The store is wanted only after the earlier rows: a body that is no document is 400 and a
@@ -899,10 +857,10 @@ async fn without_a_store_the_route_is_unavailable() {
         &r,
         400,
         Some("INVALID_IR_DOCUMENT"),
-        &name_of(&junk),
+        &document_name(&junk),
         "R11 before R13",
     );
-    let name = name_of(&bytes);
+    let name = document_name(&bytes);
     sqlx::query(
         "INSERT INTO ir_documents (tenant_id, digest, extension_id, schema_version, \
              variant_name, source_format, storage_key) \
@@ -924,7 +882,7 @@ async fn a_failed_begin_stores_nothing() {
     let lab = Lab::new(With::Fake).await;
     let wrap = &lab.fx.wrap;
     let bytes = doc("begin");
-    let name = name_of(&bytes);
+    let name = document_name(&bytes);
     wrap.fail_begin(Some(Fail::Io));
     let r = lab.store(&bytes).await;
     problem(&r, 503, None, &name, "begin fails");
@@ -947,7 +905,7 @@ async fn a_failed_part_aborts_the_upload() {
     let lab = Lab::new(With::Fake).await;
     let wrap = &lab.fx.wrap;
     let bytes = doc("part");
-    let name = name_of(&bytes);
+    let name = document_name(&bytes);
     wrap.fail_put(Some(Fail::Io));
     let r = lab.store(&bytes).await;
     problem(&r, 503, None, &name, "the part fails");
@@ -983,7 +941,7 @@ async fn no_row_without_a_read_back() {
     let lab = Lab::new(With::Fake).await;
     let wrap = &lab.fx.wrap;
     let bytes = doc("complete");
-    let name = name_of(&bytes);
+    let name = document_name(&bytes);
     // A mismatch (the store has deleted the object already), another failure, and a failure with
     // a delete that fails too: each is 503, the key is deleted again, and no row is written.
     for (fail, delete_fails) in [
@@ -1019,7 +977,7 @@ async fn a_stored_document_has_its_row_its_columns_and_its_audit_record() {
     let lab = Lab::new(With::Fake).await;
     let fx = &lab.fx;
     let bytes = doc("row");
-    let name = name_of(&bytes);
+    let name = document_name(&bytes);
     let r = lab.store(&bytes).await;
     stored(&r, 201, &name, "stored");
 
@@ -1067,7 +1025,7 @@ async fn two_racing_stores_leave_one_row_and_one_object() {
     let lab = Lab::new(With::Real).await;
     let fx = &lab.fx;
     let bytes = doc("race");
-    let name = name_of(&bytes);
+    let name = document_name(&bytes);
     // Both have begun their uploads before either records its row.
     fx.wrap.hold_begins(2);
     let (a, b) = tokio::join!(lab.store(&bytes), lab.store(&bytes));
@@ -1120,7 +1078,7 @@ async fn a_key_another_table_holds_is_never_inserted() {
     *wrap.begin_key.lock().unwrap() = Some(ObjectKey::parse(&held).unwrap());
     let bytes = doc("held");
     let r = lab.store(&bytes).await;
-    problem(&r, 500, None, &name_of(&bytes), "an artifact's key");
+    problem(&r, 500, None, &document_name(&bytes), "an artifact's key");
     assert_eq!(lab.rows().await, "0");
     assert_eq!(lab.audits().await, "0");
     assert!(
@@ -1141,13 +1099,13 @@ async fn a_key_another_table_holds_is_never_inserted() {
     );
     *wrap.begin_key.lock().unwrap() = Some(ObjectKey::parse(&held).unwrap());
     let r = lab.store(&bytes).await;
-    problem(&r, 500, None, &name_of(&bytes), "a job object's key");
+    problem(&r, 500, None, &document_name(&bytes), "a job object's key");
     assert_eq!(lab.rows().await, "0");
     assert!(wrap.deleted().is_empty());
 
     // With a fresh key the same bytes are stored.
     let r = lab.store(&bytes).await;
-    stored(&r, 201, &name_of(&bytes), "a fresh key");
+    stored(&r, 201, &document_name(&bytes), "a fresh key");
     lab.finish().await;
 }
 
@@ -1158,13 +1116,18 @@ async fn a_key_another_document_holds_is_never_inserted_or_deleted() {
     let fx = &lab.fx;
     let wrap = &fx.wrap;
     let first = doc("first");
-    stored(&lab.store(&first).await, 201, &name_of(&first), "the first");
+    stored(
+        &lab.store(&first).await,
+        201,
+        &document_name(&first),
+        "the first",
+    );
     let held = wrap.issued().remove(0);
     // `begin` reissues the key of the first document's object.
     *wrap.begin_key.lock().unwrap() = Some(ObjectKey::parse(&held).unwrap());
     let second = doc("second");
     let r = lab.store(&second).await;
-    problem(&r, 500, None, &name_of(&second), "a document's key");
+    problem(&r, 500, None, &document_name(&second), "a document's key");
     assert_eq!(lab.rows().await, "1");
     assert_eq!(lab.audits().await, "1");
     assert!(
@@ -1199,7 +1162,7 @@ async fn a_key_another_table_holds_is_not_deleted_when_the_digest_was_stored_mea
     *wrap.begin_key.lock().unwrap() = Some(ObjectKey::parse(&held).unwrap());
     let barrier = wrap.hold_begins(2);
     let bytes = doc("meanwhile");
-    let name = name_of(&bytes);
+    let name = document_name(&bytes);
     let winner = async {
         // The request has begun (it is at the barrier) when another store commits the digest.
         while wrap.issued().is_empty() {
@@ -1234,7 +1197,7 @@ async fn a_failed_record_rolls_the_row_back_and_deletes_the_object() {
     let lab = Lab::new(With::Fake).await;
     let fx = &lab.fx;
     let bytes = doc("rollback");
-    let name = name_of(&bytes);
+    let name = document_name(&bytes);
     // The audit insert fails after the row's insert: the transaction rolls back.
     sqlx::raw_sql(
         "CREATE FUNCTION refuse_audit() RETURNS trigger LANGUAGE plpgsql AS \
@@ -1272,7 +1235,7 @@ async fn a_digest_is_stored_per_tenant() {
     assert_eq!(bob.tenant, other_tenant);
 
     let bytes = doc("shared");
-    let name = name_of(&bytes);
+    let name = document_name(&bytes);
     let r = lab.store(&bytes).await;
     stored(&r, 201, &name, "the first tenant");
     let r = put_as(fx, &bob, &name, &bytes).await;
@@ -1305,7 +1268,7 @@ async fn a_stored_document_reads_back_byte_identical() {
     let fx = &lab.fx;
     for bytes in [doc("small"), document_of(MAX_BYTES)] {
         assert!(bytes.len() <= MAX_BYTES);
-        let name = name_of(&bytes);
+        let name = document_name(&bytes);
         let r = lab.store(&bytes).await;
         stored(&r, 201, &name, "stored");
         let key = fx

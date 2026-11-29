@@ -2,15 +2,13 @@
 //! a throwaway PostgreSQL. Tests may run as root, so refusals are provoked by what the file holds
 //! or by which key the row records, never by an unreadable mode.
 
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-
+use ngr_server_harness::postgres::TestPostgres;
 use server::config::{Config, Database, Http, InstructionKeyConfig, Profile};
 use server::instruction_key::KeyError;
 use server::{Server, StartError};
 use shared_crypto::{Signer, SigningKey};
-
-use crate::support::TestPostgres;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const LIMIT: Duration = Duration::from_secs(30);
 

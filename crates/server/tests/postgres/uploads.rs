@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ngr_server_harness::http::{Reply, exchange};
 use server::Server;
 use server::config::Http;
 use server::object_server::ObjectServer;
@@ -26,7 +27,7 @@ use tokio::sync::{Barrier, Notify, Semaphore};
 use crate::control::{nonce_line, token};
 use crate::redeem::World;
 use crate::redeem::{Agent, bytes_of, capture, json};
-use crate::serving::{Reply, Running, exchange};
+use crate::serving::Running;
 use crate::session::{Up, audience_of};
 use crate::storage::{MIB, content, put_answer, sha256};
 use crate::support::{Answered, assert_unproved};

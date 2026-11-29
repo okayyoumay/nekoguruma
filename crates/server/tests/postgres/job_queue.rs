@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::SinkExt;
+use ngr_server_harness::postgres::TestPostgres;
 use server::Server;
 use server::config::{Config, Database, Http, InstructionKeyConfig, Profile};
 use server::job_queue::{Settings, TAKE_SQL};
@@ -25,7 +26,6 @@ use crate::control::{second_agent, text, token};
 use crate::redeem::{World, capture, instruction_key, json};
 use crate::serving::Running;
 use crate::session::Up;
-use crate::support::TestPostgres;
 
 pub(crate) const PERIOD: Duration = Duration::from_millis(50);
 /// A lease no test waits for.
@@ -155,7 +155,7 @@ async fn second_server(u: &Up, lease: Duration) -> Running {
     Running::spawn(server)
 }
 
-pub(crate) async fn session_token(reply: crate::serving::Reply) -> String {
+pub(crate) async fn session_token(reply: ngr_server_harness::http::Reply) -> String {
     assert_eq!(reply.status, 200, "{}", reply.head);
     json(&reply)["token"].as_str().unwrap().to_owned()
 }

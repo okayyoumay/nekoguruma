@@ -2115,6 +2115,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ngr-server-harness"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "libc",
+ "serde_json",
+ "sha2 0.11.1",
+ "sqlx",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ngr-stand-in-ecu"
 version = "0.1.0"
 dependencies = [
@@ -3127,6 +3140,7 @@ dependencies = [
  "jiff",
  "libc",
  "ngr-pinned-tls",
+ "ngr-server-harness",
  "postcard",
  "rusty-s3",
  "serde",

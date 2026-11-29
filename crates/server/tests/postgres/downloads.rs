@@ -9,6 +9,7 @@
 use std::time::Duration;
 
 use ngr_pinned_tls::CertPin;
+use ngr_server_harness::http::Reply;
 use rusty_s3::{Bucket, Credentials as S3Credentials, S3Action, UrlStyle};
 use server::storage::{GET_URL_EXPIRY, MultipartStore, ObjectKey};
 use server::uploads::PART_BYTES;
@@ -16,7 +17,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::control::{nonce_line, token};
 use crate::redeem::{Agent, bytes_of, capture, json};
-use crate::serving::Reply;
 use crate::storage::{content, put, sha256};
 use crate::support::assert_unproved;
 use crate::uploads::{Call, Fail, Fx, With, bad_nonce_lines, hex, problem, v4};
@@ -200,7 +200,7 @@ async fn the_body_is_bounded_and_read_before_anything_else() {
         "POST {PATH} HTTP/1.1\r\n{}\r\nContent-Type: application/json\r\nContent-Length: 4097\r\n\r\n",
         fx.u.s.host()
     );
-    let r = crate::serving::exchange(fx.u.s.addr, &raw).await;
+    let r = ngr_server_harness::http::exchange(fx.u.s.addr, &raw).await;
     problem(&r, 413, "declared");
     // A body that does not arrive: 408 after 5 seconds.
     let raw = format!(
@@ -208,7 +208,7 @@ async fn the_body_is_bounded_and_read_before_anything_else() {
         fx.u.s.host()
     );
     let started = std::time::Instant::now();
-    let r = crate::serving::exchange(fx.u.s.addr, &raw).await;
+    let r = ngr_server_harness::http::exchange(fx.u.s.addr, &raw).await;
     problem(&r, 408, "late");
     assert!(started.elapsed() >= Duration::from_secs(5));
     fx.finish().await;
@@ -288,7 +288,7 @@ async fn no_live_token_is_one_401() {
         fx.u.s.host(),
         good.len()
     );
-    let r = crate::serving::exchange(fx.u.s.addr, &raw).await;
+    let r = ngr_server_harness::http::exchange(fx.u.s.addr, &raw).await;
     problem(&r, 401, "another scheme");
     assert_eq!(r.body, none.body);
     fx.finish().await;
@@ -1062,7 +1062,7 @@ async fn no_download_answer_before_the_token_carries_a_proof() {
          Content-Length: 0\r\n\r\n",
         line[0]
     );
-    let r = crate::serving::exchange(fx.u.s.addr, &host).await;
+    let r = ngr_server_harness::http::exchange(fx.u.s.addr, &host).await;
     assert_eq!(r.status, 421, "{}", r.head);
     assert_unproved(&r, "guard");
     // The body that does not arrive.
@@ -1072,7 +1072,7 @@ async fn no_download_answer_before_the_token_carries_a_proof() {
         fx.u.s.host(),
         line[0]
     );
-    let r = crate::serving::exchange(fx.u.s.addr, &slow).await;
+    let r = ngr_server_harness::http::exchange(fx.u.s.addr, &slow).await;
     problem(&r, 408, "no body");
     assert_unproved(&r, "no body");
     // The agent's row: revoked.

@@ -8,33 +8,17 @@
 //! the ones that need what only the real program does.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use ngr_server_harness::ports::free_port;
+use ngr_server_harness::server::rustfs_bin;
 use server::config::ObjectServerConfig;
 use server::object_server::credentials::{ACCESS_KEY_FILE, SECRET_KEY_FILE};
 use server::object_server::tls::{CERTIFICATE_FILE, KEY_FILE};
 use server::object_server::{ObjectServer, Tuning};
 
 use crate::redeem::capture;
-use crate::support::{free_port, pinned_get};
-
-/// The pinned binary, or a panic that names the script that fetches it.
-pub(crate) fn rustfs_bin() -> PathBuf {
-    let Some(path) = std::env::var_os("NGR_TEST_RUSTFS_BIN") else {
-        panic!(
-            "NGR_TEST_RUSTFS_BIN is not set: the server's tests start the pinned RustFS; run \
-             scripts/fetch-rustfs.sh and set the variable to the path it prints"
-        );
-    };
-    let path = PathBuf::from(path);
-    assert!(
-        path.is_file(),
-        "NGR_TEST_RUSTFS_BIN is {} but that is no file; run scripts/fetch-rustfs.sh",
-        path.display()
-    );
-    path
-}
+use crate::support::pinned_get;
 
 pub(crate) struct Real {
     _dir: tempfile::TempDir,
@@ -73,7 +57,7 @@ impl Real {
     /// something answers on the port). The port that was used is kept in `config`.
     pub(crate) async fn start(&mut self) -> ObjectServer {
         let (result, port) = tokio::time::timeout(
-            Duration::from_secs(60 * crate::support::PORT_ATTEMPTS as u64),
+            Duration::from_secs(60 * ngr_server_harness::ports::PORT_ATTEMPTS as u64),
             crate::support::start_object_server(&self.config, &Tuning::default()),
         )
         .await
@@ -336,14 +320,15 @@ async fn the_certificate_pin_survives_a_restart_and_changes_with_new_files() {
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_killed_server_takes_the_real_child_with_it() {
-    let pg = crate::support::TestPostgres::start();
+    let pg = ngr_server_harness::postgres::TestPostgres::start();
     let dir = tempfile::tempdir().unwrap();
     // The server starts the real binary: the configuration names it in place of the fake.
-    let fake = crate::support::fake_binary(dir.path())
+    let fake = crate::support::binaries()
+        .object_server_copy(dir.path())
         .display()
         .to_string();
     let (mut child, _port, _) =
-        crate::binary::start_server_with(dir.path(), &pg, Duration::from_secs(60), |path| {
+        crate::support::binaries().start_with(dir.path(), &pg, Duration::from_secs(60), |path| {
             let text = std::fs::read_to_string(path)
                 .unwrap()
                 .replace(&fake, &rustfs_bin().display().to_string());

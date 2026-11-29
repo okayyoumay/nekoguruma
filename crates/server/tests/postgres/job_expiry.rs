@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use ngr_server_harness::postgres::TestPostgres;
 use server::Server;
 use server::config::{Config, Database, Http, InstructionKeyConfig, Profile};
 use server::job_expiry::{EXPIRE_SQL, Settings, expire};
@@ -21,7 +22,6 @@ use crate::job_queue::{
 use crate::redeem::{capture, instruction_key};
 use crate::serving::Running;
 use crate::session::Up;
-use crate::support::TestPostgres;
 
 const PERIOD: Duration = Duration::from_millis(50);
 const VIN_A: &str = "1HGCM82633A004352";

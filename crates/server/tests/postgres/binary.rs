@@ -1,14 +1,20 @@
 //! `ngr-server` as a process: usage and start failures, health over TCP against a throwaway
 //! PostgreSQL, a start that the database refuses, and the signal stop.
 
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(unix)]
+use std::net::TcpStream;
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::Path;
+#[cfg(unix)]
+use std::process::Command;
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant};
+
 use ngr_server_harness::ports::free_port;
 use ngr_server_harness::postgres::{TestPostgres, random_password};
 use ngr_server_harness::process::{log_tail, wait_exit, wait_output};
-use std::io::Write;
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
 
 use crate::support::{binaries, refused_url};
 

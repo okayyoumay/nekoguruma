@@ -2,12 +2,13 @@
 //! listener binds, a second start is a no-op, a changed or unknown migration refuses the start
 //! without hanging, and two servers starting at once both succeed (ADR-458).
 
+use std::time::Duration;
+
 use ngr_server_harness::postgres::TestPostgres;
 use server::config::{Config, Database, Http, InstructionKeyConfig, Profile};
 use server::db::{self, DbError};
 use server::{Server, StartError};
 use sqlx::migrate::{Migration, MigrationType, Migrator};
-use std::time::Duration;
 
 /// Longer than any start below should take; a hang fails the test instead of the run.
 const LIMIT: Duration = Duration::from_secs(30);

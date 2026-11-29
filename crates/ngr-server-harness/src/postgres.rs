@@ -272,10 +272,6 @@ impl Drop for TestPostgres {
     }
 }
 
-/// A loopback port that nothing listens on. The socket is bound and never listens, and it holds
-/// the port for as long as the value lives, so no other test process can take it and every
-/// connection to it is refused. A port bound and then released could be taken meanwhile. Keep
-
 /// 32 random hex digits.
 pub fn random_password() -> String {
     let mut bytes = [0u8; 16];

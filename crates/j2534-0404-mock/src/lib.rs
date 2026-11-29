@@ -7175,7 +7175,20 @@ pub fn write_definition(dir: &Path, name: &str, library: &Path) -> Result<PathBu
 }
 
 /// Locate the built mock shared library under the Cargo target directory.
+///
+/// Finding it walks the whole target directory, so the path is found once per process and then
+/// returned from memory; a failed search is not remembered and runs again on the next call.
 pub fn mock_library_path() -> Result<PathBuf, std::io::Error> {
+    static FOUND: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(path) = FOUND.get() {
+        return Ok(path.clone());
+    }
+    let path = locate_mock_library()?;
+    Ok(FOUND.get_or_init(|| path).clone())
+}
+
+/// The walk behind [`mock_library_path`].
+fn locate_mock_library() -> Result<PathBuf, std::io::Error> {
     if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from) {
         if let Some(found) = search_directory(&target_dir) {
             return Ok(found);

@@ -1064,10 +1064,9 @@ async fn two_handles_on_one_run_are_torn_down_in_reverse_order() {
     let reports = Reports::new();
     let mut run = RunGuard::start_in(&profile, "hw_guarded_handle", reports.dir());
     // Markers between the handles' steps tell how many modules were closed when they ran.
-    let library = j2534_0404_mock::mock_library_path().expect("the mock");
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let marker = |name: &'static str, run: &RunGuard| {
-        let backdoor = MockBackdoor::open(&library);
+        let backdoor = MockBackdoor::open();
         let seen = std::sync::Arc::clone(&seen);
         run.teardown()
             .register(name, move || {
@@ -1399,11 +1398,11 @@ async fn a_raw_monitor_returns_the_expected_frame_and_buffers_the_others() {
     assert_eq!(gone, Err(HandleError::NoResponse));
     // A link that keeps receiving never goes quiet: the drain says so instead of returning.
     let chatter = can_frame(0x123, &[0x0D]);
-    let library = j2534_0404_mock::mock_library_path().expect("the mock");
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = std::sync::Arc::clone(&stop);
+    // Opened before the task starts, so the first frame is not delayed by loading the library.
+    let backdoor = MockBackdoor::open();
     let noise = tokio::spawn(async move {
-        let backdoor = MockBackdoor::open(&library);
         while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
             backdoor.inject_rx(MOCK_CHANNEL_ID, &chatter, j2534_0404::ISO15765);
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;

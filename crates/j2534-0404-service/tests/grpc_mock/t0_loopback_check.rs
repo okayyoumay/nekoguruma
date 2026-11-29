@@ -74,11 +74,10 @@ fn relay(
     tokio::task::JoinHandle<()>,
     Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let library = j2534_0404_mock::mock_library_path().expect("the mock");
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
     let task = tokio::spawn(async move {
-        let backdoor = MockBackdoor::open(&library);
+        let backdoor = MockBackdoor::open();
         let mut relayed = [0usize; 2];
         while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
             for (at, channel) in [(0usize, MOCK_CHANNEL_ID), (1, MOCK_CHANNEL_ID + 1)] {
@@ -452,10 +451,9 @@ async fn the_loopback_check_passes_between_a_vci_end_and_a_socketcan_end() {
     )
     .await
     .expect("the VCI end opens");
-    let library = j2534_0404_mock::mock_library_path().expect("the mock");
     let bus = MockChannelBus {
         read: server.backdoor.written_count(MOCK_CHANNEL_ID),
-        backdoor: MockBackdoor::open(&library),
+        backdoor: MockBackdoor::open(),
     };
     let mut can = GuardedSocketCan::with_bus(&profile, 0, Box::new(bus))
         .expect("endpoint 0 is the SocketCAN end");
@@ -488,7 +486,7 @@ async fn a_socketcan_end_is_given_exactly_when_the_profile_has_one() {
     let socketcan = socketcan_end();
     let bus = MockChannelBus {
         read: 0,
-        backdoor: MockBackdoor::open(&j2534_0404_mock::mock_library_path().expect("the mock")),
+        backdoor: MockBackdoor::open(),
     };
     let mut can = GuardedSocketCan::with_bus(&socketcan, 0, Box::new(bus)).unwrap();
     let error = run_check(
@@ -546,7 +544,7 @@ async fn a_socketcan_end_of_another_interface_is_refused() {
     .expect("the VCI end opens");
     let bus = MockChannelBus {
         read: 0,
-        backdoor: MockBackdoor::open(&j2534_0404_mock::mock_library_path().expect("the mock")),
+        backdoor: MockBackdoor::open(),
     };
     let mut can = GuardedSocketCan::with_bus(&other, 0, Box::new(bus)).unwrap();
     let written = server.backdoor.write_msgs_count();
@@ -595,7 +593,7 @@ async fn the_loopback_check_passes_under_extended_addressing_with_six_byte_paylo
         "{message}"
     );
     // The frames carried the address byte after the identifier.
-    let backdoor = MockBackdoor::open(&j2534_0404_mock::mock_library_path().unwrap());
+    let backdoor = MockBackdoor::open();
     assert_eq!(
         backdoor.written_data(MOCK_CHANNEL_ID, 0)[..5],
         [0, 0, 1, 0x23, 0x55]
@@ -630,7 +628,7 @@ async fn echoes_are_skipped_by_the_monitor() {
         .raw_listen(cll)
         .await
         .expect("the monitor is kept");
-    let backdoor = MockBackdoor::open(&j2534_0404_mock::mock_library_path().unwrap());
+    let backdoor = MockBackdoor::open();
     let frame = can_frame(0x124, &[0x07]);
     for status in [0x0000_0001u32, 0x0000_0008] {
         backdoor.inject_rx_with_status(MOCK_CHANNEL_ID, &frame, j2534_0404::ISO15765, status);
@@ -677,7 +675,7 @@ async fn echoes_are_skipped_by_the_monitor() {
 #[serial]
 async fn a_transmit_error_fails_the_check_as_a_send_failure() {
     let mut opened = open_two_modules().await;
-    let backdoor = MockBackdoor::open(&j2534_0404_mock::mock_library_path().unwrap());
+    let backdoor = MockBackdoor::open();
     backdoor.set_write_msgs_error(Some(j2534_0404::ERR_FAILED as std::os::raw::c_long));
     let facts = facts();
     let error = run_check(

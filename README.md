@@ -28,7 +28,7 @@ Cargo workspace corresponding to the design document `docs/system-architecture.m
 | `sim-vci` | cdylib exposing J2534 (mock) | 13.4 |
 | `sim-ecu` | Simulation of UDS responses and flash state transitions, and the configuration and state files of a simulated ECU | 13.4 |
 | `ngr-stand-in-ecu` | The `ngr-stand-in-ecu` binary: serves `sim-ecu` over a Linux SocketCAN interface through the kernel's ISO-TP sockets, the stand-in ECU of the T1 hardware checks | 13.5 |
-| `ngr-server-harness` | Starts the server as a deployment runs it, for the server's tests and the hardware checks: a throwaway PostgreSQL, the `ngr-server` binary as a child process with its bundled object server, and a client for the Web API. Links no part of `server` (ADR-514) | 13.4, 13.5 |
+| `ngr-server-harness` | Starts the server as a deployment runs it, for the server's tests and for the hardware checks to share: a throwaway PostgreSQL, the `ngr-server` binary as a child process with its bundled object server, and a client for the Web API. Links no part of `server` (ADR-514) | 13.4, 13.5 |
 | `ngr-hw-checks` | Harness of the optional real-hardware checks: the hardware profile, check declarations and their listing, opening the profile's device through a worker with the module match (ADR-275), the guarded handle for checks and the agent's runner (ADR-333, ADR-334), and the check bodies (the T0 loopback) | 13.5 |
 
 ## License

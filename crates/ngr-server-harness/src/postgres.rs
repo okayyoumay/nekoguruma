@@ -20,7 +20,6 @@ use crate::ports::free_port;
 const EXE: &str = std::env::consts::EXE_SUFFIX;
 
 /// A running PostgreSQL cluster that belongs to one test.
-#[derive(Debug)]
 pub struct TestPostgres {
     dir: tempfile::TempDir,
     /// A directory for the server's instruction key file, which the server account owns (the
@@ -261,6 +260,17 @@ impl TestPostgres {
     }
 }
 
+/// Leaves out the superuser's password, so a panic message that shows the value shows no secret.
+impl std::fmt::Debug for TestPostgres {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestPostgres")
+            .field("dir", &self.dir.path())
+            .field("port", &self.port)
+            .field("running", &self.running)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for TestPostgres {
     fn drop(&mut self) {
         if std::thread::panicking() {
@@ -332,8 +342,8 @@ fn highest_installed() -> Option<PathBuf> {
 }
 
 /// `Some((uid, gid))` of the `postgres` account when the tests run as root, since PostgreSQL
-/// refuses to run as root; `None` otherwise. The ids come from the `id` command, which keeps the
-/// helper free of `unsafe` and of a libc binding.
+/// refuses to run as root; `None` otherwise. The ids come from the `id` command, so no
+/// `unsafe` call is needed to look the account up.
 #[cfg(unix)]
 fn root_identity() -> Option<(u32, u32)> {
     let id = |args: &[&str]| -> Option<u32> {

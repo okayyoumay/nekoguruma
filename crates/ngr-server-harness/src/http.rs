@@ -26,12 +26,6 @@ impl Reply {
         })
     }
 
-    /// The body as JSON; panics, showing the answer, when it is none.
-    pub fn json(&self) -> serde_json::Value {
-        serde_json::from_str(&self.body)
-            .unwrap_or_else(|e| panic!("the body is no JSON ({e}): {} {}", self.head, self.body))
-    }
-
     /// Splits a whole answer as read from the connection.
     fn parse(buf: &[u8]) -> Reply {
         let text = String::from_utf8_lossy(buf).into_owned();
@@ -111,7 +105,13 @@ pub async fn exchange_bytes(addr: SocketAddr, head: &str, body: &[u8], half_clos
 
 /// A request to the server at `addr` with `headers` (each without its line end) and `body`,
 /// closing the connection after the answer, with its `Content-Length`.
-fn request(addr: SocketAddr, method: &str, path: &str, headers: &[String], body: &str) -> String {
+pub fn request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[String],
+    body: &str,
+) -> String {
     let mut raw = format!(
         "{method} {path} HTTP/1.1\r\n{}\r\nConnection: close\r\n",
         host_header(addr)
@@ -146,16 +146,26 @@ pub async fn login(addr: SocketAddr, name: &str, password: &str) -> String {
         .to_owned()
 }
 
-/// The request that creates a job from `body` (JSON) as the operator whose session `cookie` is,
-/// with the idempotency key `key`: the pinned Origin, JSON, the key and the session.
-pub fn job_request(addr: SocketAddr, cookie: &str, key: &str, body: &str) -> String {
-    let headers = [
+/// The headers of a complete job request as the operator whose session `cookie` is, with the
+/// idempotency key `key`: the pinned Origin, JSON, the key and the session.
+pub fn job_headers(addr: SocketAddr, cookie: &str, key: &str) -> Vec<String> {
+    vec![
         format!("Origin: {}", pinned_origin(addr.port())),
         "Content-Type: application/json".to_owned(),
         format!("Idempotency-Key: {key}"),
         format!("Cookie: {cookie}"),
-    ];
-    request(addr, "POST", "/api/v1/jobs", &headers, body)
+    ]
+}
+
+/// The request that creates a job from `body` (JSON), with [`job_headers`].
+pub fn job_request(addr: SocketAddr, cookie: &str, key: &str, body: &str) -> String {
+    request(
+        addr,
+        "POST",
+        "/api/v1/jobs",
+        &job_headers(addr, cookie, key),
+        body,
+    )
 }
 
 /// Creates a job (`POST /api/v1/jobs`) as [`job_request`] builds it.

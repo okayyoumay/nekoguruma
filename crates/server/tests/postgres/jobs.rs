@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ngr_server_harness::http::{Reply, exchange, job_request, post_job};
+use ngr_server_harness::http::{Reply, exchange, job_headers, job_request, post_job, request};
 use serde_json::{Value, json};
 use server::config::Http;
 use server::jobs::body_hash;
@@ -55,29 +55,6 @@ pub(crate) fn password() -> &'static str {
 
 fn origin(addr: SocketAddr) -> String {
     pinned_origin(addr.port())
-}
-
-fn raw(addr: SocketAddr, method: &str, path: &str, headers: &[String], body: &str) -> String {
-    let mut raw = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n",
-        addr.port()
-    );
-    for header in headers {
-        raw.push_str(header);
-        raw.push_str("\r\n");
-    }
-    raw.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
-    raw
-}
-
-/// The headers of a job request that is complete: the pinned Origin, JSON, the key, the session.
-fn job_headers(addr: SocketAddr, cookie: &str, key: &str) -> Vec<String> {
-    vec![
-        format!("Origin: {}", origin(addr)),
-        "Content-Type: application/json".to_owned(),
-        format!("Idempotency-Key: {key}"),
-        format!("Cookie: {cookie}"),
-    ]
 }
 
 pub(crate) async fn login(addr: SocketAddr, name: &str) -> String {
@@ -498,7 +475,7 @@ async fn the_layer_answers_before_the_body_and_a_wrong_method_needs_no_session()
     let body = lab.body(&json!({}));
     let cookie = lab.login("alice").await;
     let post = |headers: Vec<String>, body: &str| {
-        let raw = raw(addr, "POST", "/api/v1/jobs", &headers, body);
+        let raw = request(addr, "POST", "/api/v1/jobs", &headers, body);
         async move { exchange(addr, &raw).await }
     };
     let json_type = "Content-Type: application/json".to_owned();
@@ -580,7 +557,7 @@ async fn the_layer_answers_before_the_body_and_a_wrong_method_needs_no_session()
 
     // L4: a wrong method is a 405 that names POST, with no session.
     for method in ["GET", "PUT"] {
-        let r = exchange(addr, &raw(addr, method, "/api/v1/jobs", &[], "")).await;
+        let r = exchange(addr, &request(addr, method, "/api/v1/jobs", &[], "")).await;
         assert_eq!(r.status, 405, "{method}: {}", r.head);
         assert_eq!(r.header("allow"), Some("POST"), "{method}");
     }

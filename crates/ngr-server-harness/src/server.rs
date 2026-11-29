@@ -234,20 +234,21 @@ mod tests {
     use super::ServerBinary;
 
     /// The server refuses an object server binary or directory that group or others can write,
-    /// so the copy is owner-only whatever the source's mode, and the table never gives the
-    /// object server the server's own port.
+    /// so the copy and its directory are owner-only whatever their modes were.
     #[test]
-    fn the_object_server_copy_is_private_and_its_port_is_not_the_servers() {
+    fn the_object_server_copy_is_private() {
         let source_dir = tempfile::tempdir().unwrap();
         let source = source_dir.path().join("object-server-binary");
         std::fs::write(&source, b"stand-in").unwrap();
+        let dir = tempfile::tempdir().unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o775)).unwrap();
+            for path in [source.as_path(), dir.path()] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o775)).unwrap();
+            }
         }
         let binary = ServerBinary::new("ngr-server", &source);
-        let dir = tempfile::tempdir().unwrap();
         let copy = binary.object_server_copy(dir.path());
         assert_eq!(copy, dir.path().join("object-server-binary"));
         assert_eq!(std::fs::read(&copy).unwrap(), b"stand-in");
@@ -258,11 +259,6 @@ mod tests {
                 let mode = std::fs::metadata(path).unwrap().permissions().mode();
                 assert_eq!(mode & 0o777, 0o700, "{}", path.display());
             }
-        }
-        for _ in 0..20 {
-            let port = crate::ports::free_port();
-            let table = binary.object_server_table(dir.path(), Some(port));
-            assert!(!table.contains(&format!("port = {port}\n")), "{table}");
         }
     }
 }

@@ -45,8 +45,10 @@ binary, and how the agent's session takes a client while a release agent stays a
    file and its own start-up, with the object server it starts as its child (ADR-491). The caller
    names both binaries (`ServerBinary::new`): the server's tests pass the ones Cargo built for
    them (`ngr-server` and the fake object server), and a hardware check passes the server it was
-   given and the pinned RustFS. The client writes the origin the local profile pins itself; a
-   test of the server's checks that it equals `server::local_guard::pinned_origin`.
+   given and the pinned RustFS. The client writes the origin the local profile pins itself, and
+   a test of the server's checks that it equals `server::local_guard::pinned_origin`.
+   `TestPostgres::pool` builds its sqlx pool directly, lazily and with a five-second wait for a
+   connection, as the server's tests built it through `server::db::pool_lazy`.
 
 3. **Helpers that need the `server` crate stay in the server's tests.** These are the server run
    inside the test process (`serving::Running`), the users and sessions written through the
@@ -72,8 +74,10 @@ binary, and how the agent's session takes a client while a release agent stays a
 - Running the binary rather than linking the crate means a check cannot reach into the server's
   state; what it needs it gets through the Web API or through the binary's own commands
   (`ngr-server user`, `ngr-server registration-code`).
-- The origin the client writes is the one place the harness restates the server's behaviour; the
-  equality test of item 2 fails when the two part.
+- The harness restates a few things the server or its fake object server does: the pinned
+  origin (item 2's test compares it), and the log lines and the exit status 98 by which a lost
+  port is told from another end, which the server's start tests exercise whenever a port is
+  lost.
 - The feature of item 4 widens only builds of `ngr-hw-checks`. Cargo unifies features within one
   build, so a command that builds `ngr-hw-checks` and `agent` together (`--workspace` among
   them) builds the agent with the feature on. A build of the agent alone (`-p agent`, the

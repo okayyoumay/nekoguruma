@@ -153,6 +153,7 @@ impl Fixture {
         Agent {
             child: Some(child),
             log,
+            leads_group: false,
         }
     }
 
@@ -522,6 +523,33 @@ impl Fixture {
 pub(crate) struct Agent {
     pub(crate) child: Option<Child>,
     pub(crate) log: std::path::PathBuf,
+    /// The agent is the leader of a process group of its own, which holds its worker: a drop and
+    /// [`Agent::kill_group`] end the whole group. Only Unix has process groups, so nothing reads
+    /// it elsewhere.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            dead_code,
+            reason = "process groups are a Unix facility; only Unix reads it"
+        )
+    )]
+    pub(crate) leads_group: bool,
+}
+
+/// Sends SIGKILL to the process group `pid` leads.
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "libc FFI with no safe std equivalent: `killpg` sends a signal (ADR-502)"
+)]
+fn kill_process_group(pid: u32) -> std::io::Result<()> {
+    let group = i32::try_from(pid).expect("a process ID fits in pid_t");
+    // SAFETY: `killpg` takes a process group ID and a signal number and touches no memory.
+    if unsafe { libc::killpg(group, libc::SIGKILL) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 impl Agent {
@@ -569,6 +597,25 @@ impl Agent {
         child.wait().unwrap();
     }
 
+    /// Kills the process and everything it started (SIGKILL to its process group) and waits for
+    /// it, as a power loss would: the agent must have been started in a group of its own
+    /// (`leads_group`). If the group cannot be signalled the agent alone is killed and reaped
+    /// before the test fails.
+    #[cfg(unix)]
+    pub(crate) fn kill_group(&mut self) {
+        assert!(
+            self.leads_group,
+            "the agent was not started in a group of its own"
+        );
+        let mut child = self.child.take().unwrap();
+        if let Err(error) = kill_process_group(child.id()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the kill of the agent's process group failed: {error}");
+        }
+        child.wait().unwrap();
+    }
+
     pub(crate) fn running(&mut self) -> bool {
         self.child
             .as_mut()
@@ -579,6 +626,13 @@ impl Agent {
 impl Drop for Agent {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
+            // A test that failed leaves neither the agent nor its worker running; the agent alone
+            // is killed when its group cannot be.
+            #[cfg(unix)]
+            if self.leads_group && kill_process_group(child.id()).is_ok() {
+                let _ = child.wait();
+                return;
+            }
             let _ = child.kill();
             let _ = child.wait();
         }

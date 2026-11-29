@@ -1413,7 +1413,15 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   both created through the route, on the real agent, the real worker and the simulators with the
   bundled object server: each job's stored events and result object, one `jobCreated` audit row
   each, the second job created only after the first's lock is freed, and the coding the write job
-  changed in the simulated ECU.
+  changed in the simulated ECU. It also kills the agent and its worker (SIGKILL to their process
+  group) while an `acquire` job waits for a response-pending VIN read, with the run started and
+  journaled, and starts `connect` again: the agent finds the job in its received-jobs ledger, goes
+  on from the journal in its default journal directory and the job completes, with `running`
+  reported by both runs, no second `received`, the same journal file extended and its result
+  stored (ADR-513). The acquisition's reads are declared safe to repeat, so the restarted run is a
+  plain start from a clean journal; the same program without that declaration ends
+  `needsOnSiteRecovery` (an unconfirmed request) after the same kill, and a checkpoint resume is not
+  covered end to end here.
   `agent_events.rs` (database; the pure rule, the strict device-time check and the event's
   derivation are unit tests in `src/agent_events.rs`, the queue's split, grouping, bound and
   failure in `src/job_queue.rs`, and the hub's slot and scoped close in `src/hub.rs`) covers the

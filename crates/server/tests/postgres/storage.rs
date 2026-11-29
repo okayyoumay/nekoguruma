@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 use ngr_pinned_tls::CertPin;
+use ngr_server_harness::postgres::TestPostgres;
 use server::config::{Config, Database, Http, InstructionKeyConfig, Profile};
 use server::object_server::ObjectServer;
 use server::storage::{MultipartStore, ObjectKey, S3Store, S3Tuning, StoreError, Upload};
@@ -16,7 +17,6 @@ use tokio::io::AsyncReadExt;
 
 use crate::object_server_rustfs::Real;
 use crate::redeem::capture;
-use crate::support::TestPostgres;
 
 pub(crate) const MIB: usize = 1024 * 1024;
 
@@ -41,7 +41,10 @@ pub(crate) async fn put(url: &str, pin: &CertPin, body: Vec<u8>) -> (u16, Option
 
 /// A PUT of `body` to the URL of a part-URL answer `r` (a 200), trusting the certificate its
 /// `certificatePin` names.
-pub(crate) async fn put_answer(r: &crate::serving::Reply, body: Vec<u8>) -> (u16, Option<String>) {
+pub(crate) async fn put_answer(
+    r: &ngr_server_harness::http::Reply,
+    body: Vec<u8>,
+) -> (u16, Option<String>) {
     assert_eq!(r.status, 200, "{}", r.head);
     let answer = crate::redeem::json(r);
     let pin = CertPin::from_hex(answer["certificatePin"].as_str().unwrap()).expect("a pin");
@@ -486,7 +489,7 @@ fn server_config(pg: &TestPostgres, real: &Real) -> Config {
 /// lost to another process; the port that served is kept in `real`.
 async fn start_whole(pg: &TestPostgres, real: &mut Real) -> server::Server {
     let (result, port) = tokio::time::timeout(
-        Duration::from_secs(90 * crate::support::PORT_ATTEMPTS as u64),
+        Duration::from_secs(90 * ngr_server_harness::ports::PORT_ATTEMPTS as u64),
         crate::support::retry_on_lost_port(
             |port| {
                 let mut config = server_config(pg, real);

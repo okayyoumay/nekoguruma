@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use std::sync::Arc;
 
+use ngr_server_harness::http::{exchange, host_header};
+use ngr_server_harness::postgres::TestPostgres;
 use server::config::{Config, Database, Http, InstructionKeyConfig, Profile};
 use server::{InstructionKey, Server, db};
 use shared_crypto::SigningKey;
@@ -15,56 +17,13 @@ use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::support::{ClosedPort, TestPostgres};
+use crate::support::ClosedPort;
 
 /// A key made in memory, for the tests that do not start from the database.
 fn test_key() -> Arc<InstructionKey> {
     Arc::new(InstructionKey::from_signer(Arc::new(
         SigningKey::generate().unwrap(),
     )))
-}
-
-pub(crate) struct Reply {
-    pub(crate) status: u16,
-    pub(crate) head: String,
-    pub(crate) body: String,
-}
-
-impl Reply {
-    pub(crate) fn header(&self, name: &str) -> Option<&str> {
-        self.head.lines().skip(1).find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.eq_ignore_ascii_case(name).then_some(v.trim())
-        })
-    }
-}
-
-/// The `Host` header line of a request to the server at `addr`.
-pub(crate) fn host_header(addr: std::net::SocketAddr) -> String {
-    format!("Host: 127.0.0.1:{}", addr.port())
-}
-
-/// Sends `raw` (a full request head ending in a blank line, plus any body) and reads the answer
-/// until the server closes the connection.
-pub(crate) async fn exchange(addr: std::net::SocketAddr, raw: &str) -> Reply {
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(raw.as_bytes()).await.unwrap();
-    let mut buf = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
-        .await
-        .expect("the server closes the connection after the answer");
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-    let status = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| panic!("no status line in {text:?}"));
-    Reply {
-        status,
-        head: head.to_owned(),
-        body: body.to_owned(),
-    }
 }
 
 fn request(method: &str, target: &str, headers: &[String]) -> String {

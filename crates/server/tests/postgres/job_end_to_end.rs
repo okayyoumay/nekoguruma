@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use diag_ir::{Value, VmState};
+use ngr_server_harness::http::{document_name, post_job, put_document};
 use server::Server;
 use server::config::Http;
 use server::job_queue::Settings;
@@ -37,8 +38,7 @@ use sim_ecu::persist::load_ecu_state;
 use crate::agent_connect::Agent;
 use crate::agent_register::ngr_agent_binary::cargo_artifact::{Artifact, build_artifact_isolated};
 use crate::agent_register::{AgentEnv, fingerprint, run, text};
-use crate::documents::{name_of, put_document};
-use crate::jobs::{add_user, login, password, post_to};
+use crate::jobs::{add_user, login, password};
 use crate::redeem::{World, json};
 use crate::serving::Running;
 use crate::storage::{read_all, sha256};
@@ -448,14 +448,14 @@ fn request(kind: &str, agent_id: &str, document: &[u8]) -> String {
         "agentId": agent_id,
         "vciId": LIBRARY_NAME,
         "vin": VIN,
-        "irDigests": [name_of(document)],
+        "irDigests": [document_name(document)],
     })
     .to_string()
 }
 
 /// Creates a job through the route and returns its ID.
 async fn create(lab: &Lab, cookie: &str, key: &str, body: &str) -> String {
-    let reply = post_to(lab.addr(), cookie, key, body).await;
+    let reply = post_job(lab.addr(), cookie, key, body).await;
     assert_eq!(reply.status, 202, "{} {}", reply.head, reply.body);
     json(&reply)["jobId"].as_str().unwrap().to_owned()
 }

@@ -1,0 +1,24 @@
+[package]
+name = "ngr-server-harness"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Test and hardware-check support (ADR-514): it runs the server's binary and links no part of the
+# `server` crate.
+[dependencies]
+getrandom.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tempfile = "3"
+tokio.workspace = true
+
+# Unix only: the SIGTERM of `process::KillOnDrop::stop_with_sigterm`.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

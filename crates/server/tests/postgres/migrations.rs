@@ -4,12 +4,11 @@
 
 use std::time::Duration;
 
+use ngr_server_harness::postgres::TestPostgres;
 use server::config::{Config, Database, Http, InstructionKeyConfig, Profile};
 use server::db::{self, DbError};
 use server::{Server, StartError};
 use sqlx::migrate::{Migration, MigrationType, Migrator};
-
-use crate::support::TestPostgres;
 
 /// Longer than any start below should take; a hang fails the test instead of the run.
 const LIMIT: Duration = Duration::from_secs(30);

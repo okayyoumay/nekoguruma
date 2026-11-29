@@ -30,6 +30,7 @@ members = [
     "crates/sim-ecu",
     "crates/ngr-hw-checks",
     "crates/ngr-stand-in-ecu",
+    "crates/ngr-server-harness",
 ]
 
 [workspace.package]
@@ -75,6 +76,7 @@ shared-crypto = { path = "crates/shared-crypto" }
 diag-ir = { path = "crates/diag-ir" }
 vendor-manifest = { path = "crates/vendor-manifest" }
 sim-ecu = { path = "crates/sim-ecu" }
+ngr-server-harness = { path = "crates/ngr-server-harness" }
 j2534-defs = { path = "crates/j2534-defs" }
 worker-host = { path = "crates/worker-host" }
 iso22900 = { path = "crates/iso22900" }

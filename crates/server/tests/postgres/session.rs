@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use ngr_server_harness::http::{Reply, exchange};
 use server::config::Http;
 use server::job_queue::Settings;
 use server::local_guard::pinned_origin;
@@ -18,7 +19,7 @@ use shared_crypto::{SigningKey, random_32};
 use shared_proto::{AgentId, NONCE_HEADER};
 
 use crate::redeem::{Agent, Flaky, World, bytes_of, capture, dead, high_s, instruction_key, json};
-use crate::serving::{Reply, Running, exchange};
+use crate::serving::Running;
 use crate::support::{Answered, assert_unproved};
 
 const CHALLENGE: &str = "/api/v1/agent/challenge";

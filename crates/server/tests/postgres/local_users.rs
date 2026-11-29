@@ -18,6 +18,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use shared_crypto::random_32;
 
+use ngr_server_harness::http::{Reply, exchange};
+use ngr_server_harness::postgres::TestPostgres;
 use server::config::Http;
 use server::local_guard::pinned_origin;
 use server::local_user::{self, Hasher, LOCAL_TENANT_ID, NewUser, ROLES, UserError};
@@ -26,8 +28,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 use crate::redeem::{capture, dead, instruction_key, json};
-use crate::serving::{Reply, Running, exchange};
-use crate::support::TestPostgres;
+use crate::serving::Running;
 
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -1482,7 +1483,8 @@ mod command {
     use server::db;
 
     use super::{LIMIT, filler, password};
-    use crate::support::{TestPostgres, refused_url};
+    use crate::support::refused_url;
+    use ngr_server_harness::postgres::TestPostgres;
 
     fn write_config(dir: &Path, database_url: &str) -> PathBuf {
         let path = dir.join("ngr-server.toml");
@@ -1493,7 +1495,7 @@ mod command {
                  {}\
                  [database]\nurl = \"{database_url}\"\nconnect_timeout_secs = 2\n",
                 dir.join("instruction.key").display(),
-                crate::support::object_server_table(dir, None)
+                crate::support::binaries().object_server_table(dir, None)
             ),
         )
         .unwrap();
@@ -1594,7 +1596,7 @@ mod command {
         // U1, U2, U3. The URL points at nothing and standard input would hold a password: the
         // exit code 2 and the speed show that parsing stopped first.
         let dir = tempfile::tempdir().unwrap();
-        let (_closed, url) = refused_url(&crate::support::random_password());
+        let (_closed, url) = refused_url(&ngr_server_harness::postgres::random_password());
         let config = write_config(dir.path(), &url);
         let config = config.to_str().unwrap();
         let cases: Vec<Vec<&str>> = vec![
@@ -1770,7 +1772,7 @@ mod command {
     #[test]
     fn a_terminal_on_standard_input_is_exit_2_with_a_hint() {
         let dir = tempfile::tempdir().unwrap();
-        let (_closed, url) = refused_url(&crate::support::random_password());
+        let (_closed, url) = refused_url(&ngr_server_harness::postgres::random_password());
         let config = write_config(dir.path(), &url);
         for sub in ["add", "set-password"] {
             let mut line = format!(
@@ -1802,7 +1804,7 @@ mod command {
     fn a_value_that_is_not_utf8_is_a_usage_error() {
         use std::os::unix::ffi::OsStrExt;
         let dir = tempfile::tempdir().unwrap();
-        let (_closed, url) = refused_url(&crate::support::random_password());
+        let (_closed, url) = refused_url(&ngr_server_harness::postgres::random_password());
         let config = write_config(dir.path(), &url);
         let bad = std::ffi::OsStr::from_bytes(&[0xff, 0xfe]);
         let output = Command::new(env!("CARGO_BIN_EXE_ngr-server"))
@@ -1946,7 +1948,7 @@ mod command {
         assert!(output.stdout.is_empty());
 
         // A database that is down: the URL and password are not shown.
-        let secret = crate::support::random_password();
+        let secret = ngr_server_harness::postgres::random_password();
         let (_closed, url) = refused_url(&secret);
         let config = write_config(dir.path(), &url);
         for sub in ["add", "set-password", "disable"] {

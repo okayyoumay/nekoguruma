@@ -1268,9 +1268,9 @@ a new migration file rebuilds the crate. How migrations are written and applied 
 ## Tests
 
 - `cargo test -p server` needs the machine's PostgreSQL server binaries (`initdb`, `pg_ctl`):
-  the database tests start a throwaway cluster per test through the helper in
-  `tests/postgres/support.rs`, with password authentication on 127.0.0.1 and no Unix socket,
-  stopped when the test ends. The binaries are looked up in the directory `NGR_TEST_PG_BIN`,
+  the database tests start a throwaway cluster per test through `ngr-server-harness`'s
+  `postgres::TestPostgres` (ADR-514), with password authentication on 127.0.0.1 and no Unix
+  socket, stopped when the test ends. The binaries are looked up in the directory `NGR_TEST_PG_BIN`,
   then on `PATH`, then in the highest `/usr/lib/postgresql/<version>/bin`, then in `PGBIN`; a
   missing PostgreSQL fails the test and never skips it. When the tests run as root, the helper
   runs PostgreSQL as the `postgres` account, which then needs access to the temporary directory

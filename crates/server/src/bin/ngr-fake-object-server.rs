@@ -131,7 +131,7 @@ fn main() {
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
             // The tests pick a port that was free a moment before, and tell this end (a lost
             // port, worth another try) from any other by the status; it matches
-            // `LOST_PORT_EXIT` in the tests' `support.rs`.
+            // `ngr_server_harness::ports::LOST_PORT_EXIT`.
             eprintln!("cannot bind {address}: {error}");
             std::process::exit(98);
         }

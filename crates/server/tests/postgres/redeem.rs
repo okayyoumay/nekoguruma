@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use ngr_server_harness::http::{Reply, exchange};
+use ngr_server_harness::postgres::TestPostgres;
 use server::config::Http;
 use server::registration::{self, IssueRequest};
 use server::{InstructionKey, Server, db};
@@ -21,8 +23,7 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use tracing_subscriber::fmt::MakeWriter;
 
-use crate::serving::{Reply, Running, exchange};
-use crate::support::TestPostgres;
+use crate::serving::Running;
 
 pub(crate) const LIMIT: Duration = Duration::from_secs(30);
 

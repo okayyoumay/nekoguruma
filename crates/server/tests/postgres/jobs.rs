@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ngr_server_harness::http::{Reply, exchange, job_headers, job_request, post_job, request};
 use serde_json::{Value, json};
 use server::config::Http;
 use server::jobs::body_hash;
@@ -31,7 +32,7 @@ use crate::agent_events::say;
 use crate::control::{open, quiet_for};
 use crate::job_queue::{DELIVERED, LONG, SENT, ack, command, reject, row, settings, until_row};
 use crate::redeem::{Agent, Flaky, World, capture, instruction_key, json};
-use crate::serving::{Reply, Running, exchange};
+use crate::serving::Running;
 use crate::session::{audience_of, get_challenge, proof, send_session, session_body};
 
 const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -56,57 +57,8 @@ fn origin(addr: SocketAddr) -> String {
     pinned_origin(addr.port())
 }
 
-fn raw(addr: SocketAddr, method: &str, path: &str, headers: &[String], body: &str) -> String {
-    let mut raw = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n",
-        addr.port()
-    );
-    for header in headers {
-        raw.push_str(header);
-        raw.push_str("\r\n");
-    }
-    raw.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
-    raw
-}
-
-/// The headers of a job request that is complete: the pinned Origin, JSON, the key, the session.
-fn job_headers(addr: SocketAddr, cookie: &str, key: &str) -> Vec<String> {
-    vec![
-        format!("Origin: {}", origin(addr)),
-        "Content-Type: application/json".to_owned(),
-        format!("Idempotency-Key: {key}"),
-        format!("Cookie: {cookie}"),
-    ]
-}
-
-fn raw_job(addr: SocketAddr, cookie: &str, key: &str, body: &str) -> String {
-    raw(
-        addr,
-        "POST",
-        "/api/v1/jobs",
-        &job_headers(addr, cookie, key),
-        body,
-    )
-}
-
-pub(crate) async fn post_to(addr: SocketAddr, cookie: &str, key: &str, body: &str) -> Reply {
-    exchange(addr, &raw_job(addr, cookie, key, body)).await
-}
-
 pub(crate) async fn login(addr: SocketAddr, name: &str) -> String {
-    let body = json!({ "username": name, "password": password() }).to_string();
-    let headers = [
-        format!("Origin: {}", origin(addr)),
-        "Content-Type: application/json".to_owned(),
-    ];
-    let r = exchange(addr, &raw(addr, "POST", "/api/v1/login", &headers, &body)).await;
-    assert_eq!(r.status, 200, "{}", r.head);
-    r.header("set-cookie")
-        .expect("Set-Cookie")
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned()
+    ngr_server_harness::http::login(addr, name, password()).await
 }
 
 fn assert_problem(r: &Reply, status: u16, what: &str) {
@@ -347,7 +299,7 @@ impl Lab {
     }
 
     async fn post(&self, cookie: &str, key: &str, body: &str) -> Reply {
-        post_to(self.addr(), cookie, key, body).await
+        post_job(self.addr(), cookie, key, body).await
     }
 
     /// Runs a statement that changes rows, as the superuser.
@@ -509,7 +461,7 @@ fn spawn_post(
     key: &str,
     body: &str,
 ) -> tokio::task::JoinHandle<Reply> {
-    let raw = raw_job(addr, cookie, key, body);
+    let raw = job_request(addr, cookie, key, body);
     tokio::spawn(async move { exchange(addr, &raw).await })
 }
 
@@ -523,7 +475,7 @@ async fn the_layer_answers_before_the_body_and_a_wrong_method_needs_no_session()
     let body = lab.body(&json!({}));
     let cookie = lab.login("alice").await;
     let post = |headers: Vec<String>, body: &str| {
-        let raw = raw(addr, "POST", "/api/v1/jobs", &headers, body);
+        let raw = request(addr, "POST", "/api/v1/jobs", &headers, body);
         async move { exchange(addr, &raw).await }
     };
     let json_type = "Content-Type: application/json".to_owned();
@@ -605,7 +557,7 @@ async fn the_layer_answers_before_the_body_and_a_wrong_method_needs_no_session()
 
     // L4: a wrong method is a 405 that names POST, with no session.
     for method in ["GET", "PUT"] {
-        let r = exchange(addr, &raw(addr, method, "/api/v1/jobs", &[], "")).await;
+        let r = exchange(addr, &request(addr, method, "/api/v1/jobs", &[], "")).await;
         assert_eq!(r.status, 405, "{method}: {}", r.head);
         assert_eq!(r.header("allow"), Some("POST"), "{method}");
     }
@@ -1142,7 +1094,7 @@ async fn two_servers_on_one_database_make_one_job_for_one_key() {
     let body = lab.body(&json!({}));
     let (a, b) = tokio::join!(
         lab.post(&first_cookie, "k", &body),
-        post_to(second, &second_cookie, "k", &body)
+        post_job(second, &second_cookie, "k", &body)
     );
     assert_eq!(job_id(&a), job_id(&b));
     lab.assert_jobs(1, "K11").await;
@@ -1731,7 +1683,7 @@ async fn creations_at_once_for_one_vehicle_make_one_job_on_one_server_or_two() {
     let body = lab.body(&json!({ "vin": VIN }));
     let (a, b) = tokio::join!(
         lab.post(&c1, "k-a", &body),
-        post_to(second, &c2, "k-b", &body)
+        post_job(second, &c2, "k-b", &body)
     );
     let mut statuses = [a.status, b.status];
     statuses.sort();
@@ -2587,12 +2539,12 @@ async fn a_document_stored_through_the_route_can_be_named_by_a_job() {
     let lab = Lab::new().await;
     let cookie = lab.login("alice").await;
     let bytes = crate::documents::doc("job");
-    let digest = crate::documents::name_of(&bytes);
+    let digest = ngr_server_harness::http::document_name(&bytes);
     let body = lab.body(&json!({ "irDigests": [digest] }));
     let r = lab.post(&cookie, "k", &body).await;
     assert_problem(&r, 422, "before the store");
     assert_eq!(json(&r)["code"], "DOCUMENT_NOT_STORED");
-    let stored = crate::documents::put_document(lab.addr(), &cookie, &bytes).await;
+    let stored = ngr_server_harness::http::put_document(lab.addr(), &cookie, &bytes).await;
     assert_eq!(stored.status, 201, "{} {}", stored.head, stored.body);
     let id = job_id(&lab.post(&cookie, "k", &body).await);
     assert_eq!(

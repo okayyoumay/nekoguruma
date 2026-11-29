@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::{SinkExt, StreamExt};
+use ngr_server_harness::http::{Reply, exchange};
 use server::hub::{INBOX_CAPACITY, Inbound};
 use server::{Delivery, SendError};
 use shared_crypto::random_32;
@@ -26,7 +27,6 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{WebSocketStream, client_async};
 
 use crate::redeem::{Agent, capture, dead, instruction_key, json};
-use crate::serving::{Reply, exchange};
 use crate::session::{Up, audience_of};
 use crate::support::{Answered, assert_unproved};
 

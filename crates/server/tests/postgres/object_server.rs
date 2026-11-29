@@ -10,6 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ngr_server_harness::ports::free_port;
+use ngr_server_harness::postgres::TestPostgres;
 use server::config::{Config, Database, Http, InstructionKeyConfig, ObjectServerConfig, Profile};
 use server::object_server::credentials::{ACCESS_KEY_FILE, SECRET_KEY_FILE};
 use server::object_server::tls::{CERTIFICATE_FILE, KEY_FILE};
@@ -18,9 +20,7 @@ use server::storage::{S3Tuning, StoreError};
 use server::{RunError, Server, StartError};
 
 use crate::redeem::{Captured, capture};
-use crate::support::{
-    TestPostgres, free_port, object_port_lost, retry_on_lost_port, start_object_server,
-};
+use crate::support::{object_port_lost, retry_on_lost_port, start_object_server};
 
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -60,7 +60,7 @@ impl Fixture {
         private(&credentials);
         Fixture {
             config: ObjectServerConfig {
-                binary: crate::support::fake_binary(dir.path()),
+                binary: crate::support::binaries().object_server_copy(dir.path()),
                 data_dir: data,
                 credentials_dir: credentials,
                 port: Some(free_port()),
@@ -338,7 +338,11 @@ async fn a_writable_binary_directory_is_refused_and_a_symbolic_link_is_followed(
     std::fs::create_dir(&open).unwrap();
     std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o770)).unwrap();
     let copy = open.join("fake");
-    std::fs::copy(crate::support::fake_binary(fx.dir.path()), &copy).unwrap();
+    std::fs::copy(
+        crate::support::binaries().object_server_copy(fx.dir.path()),
+        &copy,
+    )
+    .unwrap();
     let mut config = fx.config.clone();
     config.binary = copy;
     let error = refused(start_at(&config, &tuning(2000, 500)).await);
@@ -350,7 +354,11 @@ async fn a_writable_binary_directory_is_refused_and_a_symbolic_link_is_followed(
     assert!(fx.credential_names().is_empty());
 
     let link = fx.dir.path().join("link");
-    std::os::unix::fs::symlink(crate::support::fake_binary(fx.dir.path()), &link).unwrap();
+    std::os::unix::fs::symlink(
+        crate::support::binaries().object_server_copy(fx.dir.path()),
+        &link,
+    )
+    .unwrap();
     config.binary = link;
     let server = start_at(&config, &tuning(5000, 1000)).await.unwrap();
     assert!(fx.pid().is_some());
@@ -1494,11 +1502,11 @@ fn the_commands_never_touch_the_object_server() {
     let pg = TestPostgres::start();
     let dir = tempfile::tempdir().unwrap();
     let data = steer(dir.path(), "");
-    let path = crate::binary::write_config(dir.path(), free_port(), &pg.url());
+    let path = crate::support::binaries().write_config(dir.path(), free_port(), &pg.url());
     let run = |args: &[&str]| {
-        let mut command = crate::binary::server(args);
+        let mut command = crate::support::binaries().command(args);
         command.stderr(std::process::Stdio::piped());
-        crate::binary::wait_output(command.spawn().unwrap(), Duration::from_secs(60))
+        ngr_server_harness::process::wait_output(command.spawn().unwrap(), Duration::from_secs(60))
     };
     let config = path.to_str().unwrap();
     run(&[
@@ -1539,14 +1547,14 @@ fn the_commands_never_touch_the_object_server() {
 fn lost_port_end(status: std::process::ExitStatus, log_path: &Path, attempt: usize) -> bool {
     let log = std::fs::read_to_string(log_path).unwrap_or_default();
     assert!(
-        status.code() == Some(1) && crate::support::log_shows_lost_port(&log),
+        status.code() == Some(1) && ngr_server_harness::ports::log_shows_lost_port(&log),
         "the server ended unexpectedly ({status}):\n{}",
-        crate::binary::log_tail(&log)
+        ngr_server_harness::process::log_tail(&log)
     );
     assert!(
-        attempt < crate::support::PORT_ATTEMPTS,
+        attempt < ngr_server_harness::ports::PORT_ATTEMPTS,
         "a port was lost in all {attempt} attempts; the last log:\n{}",
-        crate::binary::log_tail(&log)
+        ngr_server_harness::process::log_tail(&log)
     );
     eprintln!("a port was lost (attempt {attempt}); trying new ports");
     true
@@ -1566,11 +1574,11 @@ fn the_server_listens_only_after_the_object_server_is_ready() {
         attempt += 1;
         let _ = std::fs::remove_file(data.join("pid"));
         let port = free_port();
-        let path = crate::binary::write_config(dir.path(), port, &pg.url());
+        let path = crate::support::binaries().write_config(dir.path(), port, &pg.url());
         let log_path = dir.path().join(format!("server-{attempt}.log"));
-        let mut command = crate::binary::server(&["--config", path.to_str().unwrap()]);
+        let mut command = crate::support::binaries().command(&["--config", path.to_str().unwrap()]);
         command.stderr(std::fs::File::create(&log_path).unwrap());
-        let mut child = crate::binary::KillOnDrop::new(command.spawn().unwrap());
+        let mut child = ngr_server_harness::process::KillOnDrop::new(command.spawn().unwrap());
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut lost = false;
         let started = loop {
@@ -1598,7 +1606,7 @@ fn the_server_listens_only_after_the_object_server_is_ready() {
         let deadline = Instant::now() + Duration::from_secs(30);
         let served = loop {
             let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-            if log.contains("listening") && crate::binary::get_health(port).is_some() {
+            if log.contains("listening") && ngr_server_harness::server::get_health(port).is_some() {
                 break true;
             }
             if let Some(status) = child.status() {
@@ -1637,9 +1645,9 @@ fn a_stop_signal_during_the_start_ends_the_child_with_the_server() {
     let mut attempt = 0;
     let (mut child, pid) = loop {
         attempt += 1;
-        let path = crate::binary::write_config(dir.path(), free_port(), &pg.url());
+        let path = crate::support::binaries().write_config(dir.path(), free_port(), &pg.url());
         let log_path = dir.path().join(format!("server-{attempt}.log"));
-        let mut command = crate::binary::server(&["--config", path.to_str().unwrap()]);
+        let mut command = crate::support::binaries().command(&["--config", path.to_str().unwrap()]);
         command.stderr(std::fs::File::create(&log_path).unwrap());
         let mut child = command.spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -1665,7 +1673,7 @@ fn a_stop_signal_during_the_start_ends_the_child_with_the_server() {
     };
     // SAFETY: signals the test's own child.
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-    let status = crate::binary::wait_exit(&mut child, Duration::from_secs(20));
+    let status = ngr_server_harness::process::wait_exit(&mut child, Duration::from_secs(20));
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(
         status.signal(),
@@ -1687,7 +1695,7 @@ fn a_killed_server_takes_the_child_with_it() {
     let dir = tempfile::tempdir().unwrap();
     let data = steer(dir.path(), "");
     let (mut child, _port, _) =
-        crate::binary::start_server_with(dir.path(), &pg, Duration::from_secs(30), |_| {});
+        crate::support::binaries().start_with(dir.path(), &pg, Duration::from_secs(30), |_| {});
     let pid = read_pid(&data, Duration::from_secs(30));
     assert!(!ended(pid));
     child.kill().unwrap();

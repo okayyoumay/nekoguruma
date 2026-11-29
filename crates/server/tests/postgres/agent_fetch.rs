@@ -13,6 +13,7 @@ use std::process::Output;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ngr_server_harness::http::put_document;
 use server::Server;
 use server::config::Http;
 use server::storage::{MultipartStore, S3Store, S3Tuning};
@@ -20,7 +21,7 @@ use server::uploads::Backend;
 use shared_proto::{AgentId, INSTRUCTION_VERSION, JobId, JobInstruction, JobKind, VciId};
 
 use crate::agent_register::{AgentEnv, fingerprint, run, text};
-use crate::documents::{Operator, document_of, operator_at, put_document};
+use crate::documents::{Operator, document_of, operator_at};
 use crate::redeem::World;
 use crate::serving::Running;
 use crate::storage::sha256;

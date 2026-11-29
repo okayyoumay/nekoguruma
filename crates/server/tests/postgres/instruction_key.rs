@@ -5,12 +5,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ngr_server_harness::postgres::TestPostgres;
 use server::config::{Config, Database, Http, InstructionKeyConfig, Profile};
 use server::instruction_key::KeyError;
 use server::{Server, StartError};
 use shared_crypto::{Signer, SigningKey};
-
-use crate::support::TestPostgres;
 
 const LIMIT: Duration = Duration::from_secs(30);
 

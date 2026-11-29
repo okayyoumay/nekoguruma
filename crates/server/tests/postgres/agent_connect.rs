@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use ngr_server_harness::http::post_job;
 use server::config::Http;
 use server::hub::Inbound;
 use server::job_queue::{EventCounts, Settings};
@@ -34,7 +35,7 @@ use shared_proto::{
 use tokio::sync::mpsc::Receiver;
 
 use crate::agent_register::{AgentEnv, fingerprint, run, text};
-use crate::jobs::{add_user, hold_named, login, password, post_to};
+use crate::jobs::{add_user, hold_named, login, password};
 use crate::redeem::World;
 use crate::serving::Running;
 
@@ -858,7 +859,7 @@ async fn a_job_created_through_the_route_is_accepted_and_acknowledged_by_the_age
         "irDigests": ["aa".repeat(32)],
     })
     .to_string();
-    let reply = post_to(addr, &cookie, "e2", &body).await;
+    let reply = post_job(addr, &cookie, "e2", &body).await;
     assert_eq!(reply.status, 202, "{} {}", reply.head, reply.body);
     let id = crate::redeem::json(&reply)["jobId"]
         .as_str()

@@ -13,7 +13,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::sync::Mutex;
 
 use iso22900_mock::{PDUDestroyItem, PDUIoCtl};
@@ -112,15 +112,20 @@ fn run(id: E_PDU_IT, input: Option<E_PDU_IT>) -> Outcome {
     // SAFETY: `input_ptr` is null or points to the live `input_item`, and `output` is a live
     // local valid for one pointer write.
     let ioctl = unsafe { PDUIoCtl(1001, 3001, id, input_ptr, &mut output) };
-    let (output_type, destroy) = if output.is_null() {
-        (None, None)
-    } else {
-        // SAFETY: `PDUIoCtl` returned success and stored `output`, a data item it allocated that
-        // is still live.
-        let output_type = unsafe { (*output).ItemType };
-        // SAFETY: `output` is that item, passed once and not used afterwards.
-        let destroy = unsafe { PDUDestroyItem(output.cast::<PDU_ITEM>()) };
-        (Some(output_type), Some(destroy))
+    // An output counts only when the call succeeded and stored a pointer; a refusal leaves it
+    // null, which the refusal tests check through `output_type`.
+    let stored = NonNull::new(output);
+    let (output_type, destroy) = match stored {
+        Some(item) if ioctl == E_PDU_ERROR::PDU_STATUS_NOERROR => {
+            // SAFETY: `PDUIoCtl` returned success and stored `item`, a data item it allocated
+            // that nothing has freed yet.
+            let output_type = unsafe { item.as_ref() }.ItemType;
+            // SAFETY: `item` is that item, passed once and not used afterwards.
+            let destroy = unsafe { PDUDestroyItem(item.as_ptr().cast::<PDU_ITEM>()) };
+            (Some(output_type), Some(destroy))
+        }
+        Some(_) => panic!("PDUIoCtl stored an output item although it answered {ioctl:?}"),
+        None => (None, None),
     };
     TRACKING.with(|t| t.set(false));
 

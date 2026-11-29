@@ -383,10 +383,29 @@ impl OwnedDataItem {
 
     /// Builds an IO vehicle-id-request data item.
     ///
-    /// Returns an error when preselection text contains interior NUL bytes.
+    /// Returns an error when preselection text contains interior NUL bytes, or when a destination
+    /// address has an unknown IP version or a length other than its version's (4 bytes for
+    /// version 4, 16 for version 6; ISO 22900-2:2022, clause 10.1.4.3.7), since the library
+    /// reads exactly that many bytes.
     pub fn from_vehicle_id_request(
         data: crate::IoVehicleIdRequestData,
     ) -> Result<Self, DPduApiError> {
+        for addr in &data.destination_addresses {
+            let expected = match addr.ip_version {
+                4 => 4,
+                6 => 16,
+                _ => {
+                    return Err(DPduApiError::InvalidArgument(
+                        "a destination address has an unknown IP version",
+                    ));
+                }
+            };
+            if addr.address.len() != expected {
+                return Err(DPduApiError::InvalidArgument(
+                    "a destination address's length does not match its IP version",
+                ));
+            }
+        }
         let preselection = match data.preselection_value {
             Some(value) => Some(CString::new(value).map_err(DPduApiError::InvalidShortName)?),
             None => None,
@@ -806,6 +825,75 @@ mod tests {
         });
 
         assert!(matches!(result, Err(DPduApiError::InvalidShortName(_))));
+    }
+
+    fn vehicle_id_with_address(
+        ip_version: UNUM32,
+        len: usize,
+    ) -> Result<OwnedDataItem, DPduApiError> {
+        OwnedDataItem::from_vehicle_id_request(crate::IoVehicleIdRequestData {
+            preselection_mode: 0,
+            preselection_value: None,
+            combination_mode: 0,
+            vehicle_discovery_time: 0,
+            destination_addresses: vec![crate::IoIpAddrInfo {
+                ip_version,
+                address: vec![0; len],
+            }],
+        })
+    }
+
+    #[test]
+    fn vehicle_id_constructor_accepts_the_address_length_of_each_ip_version() {
+        for (version, len) in [(4, 4), (6, 16)] {
+            let owned = vehicle_id_with_address(version, len).expect("a matching length");
+            let data = owned
+                .as_ref()
+                .data::<PDU_IO_VEHICLE_ID_REQUEST>()
+                .expect("vehicle id payload");
+            assert_eq!(data.NumDestinationAddresses, 1);
+        }
+        let none = OwnedDataItem::from_vehicle_id_request(crate::IoVehicleIdRequestData {
+            preselection_mode: 0,
+            preselection_value: None,
+            combination_mode: 0,
+            vehicle_discovery_time: 0,
+            destination_addresses: vec![],
+        });
+        assert!(none.is_ok(), "no destination address is allowed");
+    }
+
+    #[test]
+    fn vehicle_id_constructor_refuses_a_length_that_does_not_match_the_ip_version() {
+        for (version, len) in [
+            (4, 0),
+            (4, 3),
+            (4, 5),
+            (4, 16),
+            (6, 0),
+            (6, 4),
+            (6, 15),
+            (6, 17),
+        ] {
+            let result = vehicle_id_with_address(version, len);
+            assert!(
+                matches!(result, Err(DPduApiError::InvalidArgument(_))),
+                "version {version}, {len} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn vehicle_id_constructor_refuses_an_unknown_ip_version() {
+        for version in [0, 5, 7] {
+            for len in [0, 4, 16] {
+                let result = vehicle_id_with_address(version, len);
+                assert!(
+                    matches!(result, Err(DPduApiError::InvalidArgument(_))),
+                    "version {version}, {len} bytes"
+                );
+            }
+        }
     }
 
     #[test]

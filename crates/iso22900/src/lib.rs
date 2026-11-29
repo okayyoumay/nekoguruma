@@ -499,6 +499,9 @@ pub enum DPduApiError {
     InvalidShortName(std::ffi::NulError),
     NullPointer(&'static str),
     Unsupported(&'static str),
+    /// A caller-supplied value does not satisfy a rule of the D-PDU API (for example a length
+    /// that does not match its count), so the call was not made.
+    InvalidArgument(&'static str),
     /// A size or count of a payload does not fit its D-PDU API field; the source is the integer
     /// conversion's error.
     UnsupportedSize {
@@ -516,6 +519,7 @@ impl fmt::Display for DPduApiError {
             Self::PduError(code) => write!(f, "PDU error code: {code:#010x}"),
             Self::InvalidShortName(_) => write!(f, "short name contains an interior NUL byte"),
             Self::NullPointer(name) => write!(f, "received null pointer for {name}"),
+            Self::InvalidArgument(reason) => write!(f, "invalid argument: {reason}"),
             Self::Unsupported(name) | Self::UnsupportedSize { what: name, .. } => {
                 write!(f, "unsupported ISO22900 payload: {name}")
             }
@@ -534,6 +538,7 @@ impl std::error::Error for DPduApiError {
             Self::UnsupportedSize { source, .. } => Some(source),
             Self::PduError(_)
             | Self::NullPointer(_)
+            | Self::InvalidArgument(_)
             | Self::Unsupported(_)
             | Self::CallbackRegistryPoisoned(_) => None,
         }
@@ -843,7 +848,7 @@ impl DPduApi {
         control: ComPrimitiveControl,
         cop_tag: usize,
     ) -> Result<ComPrimitiveHandle, DPduApiError> {
-        let mut control = EncodedComPrimitiveControl::new_owned(control);
+        let mut control = EncodedComPrimitiveControl::new_owned(control)?;
         let mut handle = 0;
         check(unsafe {
             self.sys.PDUStartComPrimitive(

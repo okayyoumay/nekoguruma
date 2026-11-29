@@ -13,12 +13,15 @@ use vci_service_interface::{
     IoVehicleIdRequest, IpAddrInfo, data_item::Data as DataItemData,
 };
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "used as the function handed to `Result::map_err`, which passes the error by value"
-)]
 fn map_runtime_error(error: DPduApiError) -> Status {
-    Status::internal(format!("ISO22900 call failed: {error}"))
+    match error {
+        // The request broke a rule of the API (for example an address whose length does not
+        // match its IP version), so nothing reached the library.
+        DPduApiError::InvalidArgument(reason) => {
+            Status::invalid_argument(format!("invalid request: {reason}"))
+        }
+        other => Status::internal(format!("ISO22900 call failed: {other}")),
+    }
 }
 
 pub(super) fn ioctl_input_to_owned(input_data: DataItem) -> Result<OwnedDataItem, Status> {

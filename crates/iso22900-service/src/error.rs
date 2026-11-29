@@ -78,6 +78,18 @@ fn runtime_error_parts(error: &DPduApiError) -> (Code, String, ErrorDetail) {
                 refusal: None,
             },
         ),
+        // A value the caller supplied broke a rule of the API, so no native call was made; the
+        // reason is a fixed text, safe to return (ADR-089).
+        DPduApiError::InvalidArgument(reason) => (
+            Code::InvalidArgument,
+            format!("invalid request: {reason}"),
+            ErrorDetail {
+                pdu_error: PduError::PduErrInvalidParameters as i32,
+                error_event_data: None,
+                detail_text: None,
+                refusal: None,
+            },
+        ),
         other => (
             Code::Internal,
             sanitized_message("ISO22900 call failed", other),
@@ -137,6 +149,10 @@ pub(crate) fn map_runtime_error_for_link(
     error: &DPduApiError,
 ) -> Status {
     let (code, message, mut detail) = runtime_error_parts(error);
+    if matches!(error, DPduApiError::InvalidArgument(_)) {
+        // Nothing reached the library, so it has no last error to report for this call.
+        return status_with_error_detail(code, message, &detail);
+    }
     match api.get_last_error(module, cll) {
         Ok(last_error) => {
             detail.error_event_data = error_event_data_for(&last_error, module, cll);

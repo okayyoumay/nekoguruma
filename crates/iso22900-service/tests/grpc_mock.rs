@@ -1072,6 +1072,133 @@ async fn start_com_primitive_rejects_oversized_cop_tag() {
     server.shutdown().await;
 }
 
+/// A StartComPrimitive whose one expected response has `mask_len` mask bytes and `pattern_len`
+/// pattern bytes.
+fn start_with_expected_response(
+    cll_handle: ComLogicalLinkHandle,
+    mask_len: usize,
+    pattern_len: usize,
+) -> StartComPrimitiveRequest {
+    StartComPrimitiveRequest {
+        cll_handle: Some(cll_handle),
+        cop_type: vci_service_interface::ComOperationType::CoptSendrecv as i32,
+        cop_data: vec![0x12, 0x34],
+        cop_ctrl_data: Some(vci_service_interface::ComPrimitiveCtrlData {
+            num_send_cycles: 1,
+            num_receive_cycles: 1,
+            expected_response_array: vec![vci_service_interface::ExpectedResponseData {
+                response_type: 0,
+                acceptance_id: 1,
+                mask_data: vec![0xFF; mask_len],
+                pattern_data: vec![0; pattern_len],
+                unique_resp_ids: vec![],
+            }],
+            ..Default::default()
+        }),
+        cop_tag: None,
+    }
+}
+
+// ISO 22900-2:2022, clause 10.1.4.19, gives one byte count for an expected response's mask and
+// pattern, so the library reads that many bytes from each. A client that sends different lengths
+// is refused before the library is called, as a request that was not sent (ADR-350); equal
+// lengths, empty ones included, are accepted.
+#[tokio::test]
+#[serial]
+async fn start_com_primitive_rejects_a_mask_and_pattern_of_different_lengths() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let cll_handle = create_default_cll(&mut client).await;
+
+    for (mask_len, pattern_len) in [(8, 0), (0, 8), (2, 3)] {
+        let status = client
+            .start_com_primitive(start_with_expected_response(
+                cll_handle,
+                mask_len,
+                pattern_len,
+            ))
+            .await
+            .expect_err("a mask and pattern of different lengths should be rejected");
+        assert_eq!(
+            status.code(),
+            tonic::Code::InvalidArgument,
+            "mask {mask_len}, pattern {pattern_len}"
+        );
+        let detail = vci_service_interface::error_detail_from_status(&status)
+            .expect("a refused start carries an ErrorDetail");
+        assert_eq!(
+            (detail.pdu_error, detail.refusal),
+            (
+                vci_service_interface::PduError::PduErrInvalidParameters as i32,
+                Some(vci_service_interface::RefusalReason::InvalidParameters as i32)
+            )
+        );
+    }
+
+    for len in [0, 2] {
+        client
+            .start_com_primitive(start_with_expected_response(cll_handle, len, len))
+            .await
+            .expect("equal mask and pattern lengths should be accepted");
+    }
+
+    server.shutdown().await;
+}
+
+fn vehicle_id_ioctl(ip_version: u32, address_len: usize) -> IoCtlRequest {
+    IoCtlRequest {
+        handle: Some(vci_service_interface::io_ctl_request::Handle::SystemHandle(
+            SystemHandle {},
+        )),
+        io_ctrl_command: Some(
+            vci_service_interface::io_ctl_request::IoCtrlCommand::IoCtrlCommandId(6144),
+        ), // PDU_IT_IO_VEHICLE_ID_REQUEST
+        input_data: Some(vci_service_interface::DataItem {
+            data: Some(vci_service_interface::data_item::Data::VehicleIdRequest(
+                vci_service_interface::IoVehicleIdRequest {
+                    destination_addresses: vec![vci_service_interface::IpAddrInfo {
+                        ip_version,
+                        address: vec![0; address_len],
+                    }],
+                    ..Default::default()
+                },
+            )),
+        }),
+        has_output: false,
+    }
+}
+
+// ISO 22900-2:2022, clause 10.1.4.3.7, fixes the destination address length by IP version (4 bytes
+// for version 4, 16 for version 6), and the library reads exactly that many. Any other length or
+// version is refused with invalid-argument before the library is called.
+#[tokio::test]
+#[serial]
+async fn vehicle_id_request_rejects_an_address_that_does_not_fit_its_ip_version() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+
+    for (ip_version, address_len) in [(6, 4), (4, 16), (4, 0), (6, 17), (5, 4)] {
+        let status = client
+            .io_ctl(vehicle_id_ioctl(ip_version, address_len))
+            .await
+            .expect_err("a mismatched address should be rejected");
+        assert_eq!(
+            status.code(),
+            tonic::Code::InvalidArgument,
+            "version {ip_version}, {address_len} bytes"
+        );
+    }
+
+    for (ip_version, address_len) in [(4, 4), (6, 16)] {
+        client
+            .io_ctl(vehicle_id_ioctl(ip_version, address_len))
+            .await
+            .expect("a matching address should be accepted");
+    }
+
+    server.shutdown().await;
+}
+
 // Boundary companion to `start_com_primitive_rejects_oversized_cop_tag`: a
 // tag of exactly `MAX_COP_TAG_LEN` (64) bytes is accepted, not rejected --
 // only tags strictly larger than the documented maximum are.

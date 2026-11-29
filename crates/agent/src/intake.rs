@@ -353,6 +353,7 @@ pub fn start(mut parts: Parts) -> (Arc<JobIntake>, Handle) {
         warned: Mutex::default(),
         in_memory: Mutex::default(),
         reusable: Mutex::default(),
+        received_sent: Mutex::default(),
         lock_wait: LOCK_WAIT,
     };
     let ended = Ended {
@@ -395,14 +396,6 @@ enum Ending {
 }
 
 impl Ending {
-    /// An open ending from before the locks.
-    fn before_lock(self) -> Self {
-        match self {
-            Ending::Open => Ending::OpenBeforeLock,
-            other => other,
-        }
-    }
-
     fn state(state: JobState) -> Self {
         Ending::Ended {
             state,
@@ -606,6 +599,8 @@ struct Worker {
     /// The held jobs whose last dequeue wrote an attempt record and ended open before their locks
     /// were asked for: their next dequeue in this process writes none (ADR-513 item 14).
     reusable: Mutex<HashSet<(String, u64)>>,
+    /// The jobs whose `received` event this process appended: a queue-again appends none.
+    received_sent: Mutex<HashSet<(String, u64)>>,
     /// How long a job no deadline judges waits for its locks.
     lock_wait: Duration,
 }
@@ -703,36 +698,44 @@ impl Worker {
     /// held job, so that it goes through the resume pass at its next dequeue (ADR-513 item 13): a
     /// job the channel took is recorded in the ledger with its envelope, which the entry keeps.
     async fn serve(&self, entry: Entry, key: &JobKey) {
-        let (ending, held, counted) = match entry {
+        match entry {
             Entry::Taken(instruction) => {
+                // The channel appended its `received` event.
+                self.received_sent
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((key.job_id.0.clone(), key.generation));
                 let mode = RunMode::first(instruction.instruction().start_deadline);
                 let instruction = Arc::new(*instruction);
                 let ending = self.handle(&instruction, key, &mode).await;
-                let held = held_of(&instruction);
-                // The first run of a job the channel took has no attempt record.
-                (ending, held, false)
+                // The first run of a job the channel took has no attempt record to reuse.
+                self.settle(key, ending, || held_of(&instruction)).await;
             }
             Entry::Held(held) => {
                 let ending = self.resume(&held, key).await;
-                (ending, held, true)
+                // The attempt record of this dequeue is kept for the next one only when this one
+                // ended open from a wait of ADR-513 item 13 (`resume` took the old mark out).
+                {
+                    let mut reusable = self.reusable.lock().unwrap_or_else(|e| e.into_inner());
+                    let id = (key.job_id.0.clone(), key.generation);
+                    if matches!(ending, Ending::OpenBeforeLock) {
+                        reusable.insert(id);
+                    } else {
+                        reusable.remove(&id);
+                    }
+                }
+                self.settle(key, ending, || held).await;
             }
-        };
-        if counted && matches!(ending, Ending::OpenBeforeLock) {
-            self.reuse_attempt(key);
-        }
-        let requeue = matches!(ending, Ending::Open | Ending::OpenBeforeLock);
-        self.finish(key, ending).await;
-        if requeue {
-            self.requeue_later(held);
         }
     }
 
-    /// Keeps the attempt record of this dequeue for the job's next one in this process.
-    fn reuse_attempt(&self, key: &JobKey) {
-        self.reusable
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((key.job_id.0.clone(), key.generation));
+    /// Reports the end and, when it is open, queues the job again; `held` builds the entry.
+    async fn settle(&self, key: &JobKey, ending: Ending, held: impl FnOnce() -> HeldJob) {
+        let requeue = matches!(ending, Ending::Open | Ending::OpenBeforeLock);
+        self.finish(key, ending).await;
+        if requeue {
+            self.requeue_later(held());
+        }
     }
 
     /// Queues the job again at the end of the queue after [`REQUEUE_DELAY`], on a task of its own so
@@ -769,13 +772,13 @@ impl Worker {
     ) -> Ending {
         let prepared = match self.prepare_job(instruction, mode).await {
             Ok(prepared) => prepared,
-            Err(ending) => return mode.pre_run(ending).before_lock(),
+            Err(ending) => return mode.pre_run(ending),
         };
         // With the program loaded, a begun journal that only the program could read has its
         // standing (ADR-513 item 9).
         let refined = match self.refine(instruction, key, mode, &prepared).await {
             Ok(refined) => refined,
-            Err(ending) => return ending.before_lock(),
+            Err(ending) => return ending,
         };
         let mode = refined.as_ref().unwrap_or(mode);
         if refined.is_some() && self.expired(mode.deadline) {
@@ -878,12 +881,14 @@ impl Worker {
                         &error,
                     ));
                 }
-                FetchClass::Unavailable => {
+                FetchClass::Unavailable if deadline.is_some() => {
                     tracing::warn!(
                         class = error.class(),
                         "the server did not give the job's objects; trying again"
                     );
                 }
+                // A job no deadline judges ends open at the wait below, with its own entry.
+                FetchClass::Unavailable => {}
             }
             self.wait_unavailable(deadline).await?;
         }
@@ -896,7 +901,7 @@ impl Worker {
         // item 13).
         if deadline.is_none() {
             tracing::warn!("the job's objects were not served in this round; the job stays open");
-            return Err(Ending::Open);
+            return Err(Ending::OpenBeforeLock);
         }
         tokio::select! {
             biased;
@@ -946,10 +951,12 @@ impl Worker {
                         ));
                     }
                     FetchClass::Unavailable => {
-                        tracing::warn!(
-                            class = error.class(),
-                            "the server did not give a document; trying again"
-                        );
+                        if deadline.is_some() {
+                            tracing::warn!(
+                                class = error.class(),
+                                "the server did not give a document; trying again"
+                            );
+                        }
                         self.wait_unavailable(deadline).await?;
                     }
                 }
@@ -1074,7 +1081,7 @@ impl Worker {
         .await;
         let (route, dir, comm_log) = match found {
             Ok(Ok(found)) => found,
-            Ok(Err(ending)) => return mode.pre_run(ending).before_lock(),
+            Ok(Err(ending)) => return mode.pre_run(ending),
             Err(_) => return Ending::panicked(),
         };
         let shell = VciShell {
@@ -1305,6 +1312,9 @@ impl Worker {
                     // A wait for the locks that reached its bound never held them: it is before
                     // the locks, and its attempt record is reused (ADR-513 item 14).
                     if lock_timed_out {
+                        tracing::warn!(
+                            "the locks were not free within the bound; the job stays open"
+                        );
                         Ending::OpenBeforeLock
                     } else {
                         Ending::Open

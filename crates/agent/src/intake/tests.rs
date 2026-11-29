@@ -521,6 +521,7 @@ impl Rig {
             warned: StdMutex::default(),
             in_memory: StdMutex::default(),
             reusable: StdMutex::default(),
+            received_sent: StdMutex::default(),
             lock_wait: LOCK_WAIT,
         };
         (worker, stop_tx)
@@ -2123,8 +2124,8 @@ async fn a_journal_that_never_reads_is_counted_and_ends_the_job_after_five_attem
 
 // ---------------------------------------------------------------- the open endings
 
-/// A job whose end is open is run again 60 seconds later, in the same process, and not before.
-/// Its failure was before its locks, so the second dequeue writes no attempt record of its own.
+/// A job whose end is open is run again 60 seconds later, in the same process, and not before. A
+/// transient failure before the run is counted at each dequeue.
 #[tokio::test(start_paused = true)]
 async fn an_open_ending_is_run_again_after_sixty_seconds_and_not_before() {
     let read = reading_document();
@@ -2138,24 +2139,94 @@ async fn an_open_ending_is_run_again_after_sixty_seconds_and_not_before() {
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_eq!(rig.objects.fetches().len(), 2);
     assert!(rig.events(1).await.is_empty());
-    assert_eq!(rig.attempts.count(&job_id(1), 1, Some(0)), 1);
+    assert_eq!(rig.attempts.count(&job_id(1), 1, Some(0)), 2);
 }
 
-/// A stop cancels the re-queue that is waiting: the job stays open for the next start.
+/// A queue-again that follows the one fetch round of an unavailable server reuses the attempt
+/// record of its dequeue and appends no second `received`.
 #[tokio::test(start_paused = true)]
-async fn a_stop_cancels_a_pending_requeue() {
+async fn a_queue_again_after_an_unavailable_round_is_not_counted_again() {
     let read = reading_document();
     let rig = Rig::holding_jobs(|held| {
         held.unconfirmed(1);
         vec![held.record(&Spec::new(1, JobKind::Acquire, &[&read]))]
     });
-    rig.objects.always(Answer::Local);
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(rig.objects.fetches().len(), 1);
-    rig.handle.stop();
-    rig.handle.stopped().await;
+    rig.objects.always(Answer::Retry);
+    tokio::time::sleep(Duration::from_secs(130)).await;
+    assert_eq!(rig.objects.fetches().len(), 3);
+    assert_eq!(rig.attempts.count(&job_id(1), 1, Some(0)), 1);
+}
+
+/// A job that has not begun gets `received` once in a process, however often it is dequeued; a
+/// restart appends it again.
+#[tokio::test(start_paused = true)]
+async fn a_queue_again_appends_no_second_received_event() {
+    let read = reading_document();
+    let rig = Rig::new();
+    rig.objects.has(&read);
+    let envelope = Spec::new(1, JobKind::Acquire, &[&read]).seal(&rig.signer);
+    rig.ledger.record(&job_id(1), 1, &envelope).unwrap();
+    let held = HeldJob {
+        job_id: job_id(1),
+        generation: 1,
+        envelope,
+    };
+    let (worker, _stop) = rig.worker();
+    // `resume` alone: the endings are not reported, so only `received` reaches the outbox.
+    for _ in 0..2 {
+        worker.resume(&held, &key_of(1, 1)).await;
+    }
+    assert_eq!(rig.events(1).await, vec![state("received", None)]);
+    assert_eq!(rig.attempts.count(&job_id(1), 1, None), 2);
+}
+
+/// A stop cancels the re-queue that is waiting: the timer ends, nothing is queued, and the job
+/// stays open for the next start. Without the stop the same entry is queued after 60 seconds.
+#[tokio::test(start_paused = true)]
+async fn a_stop_cancels_a_pending_requeue() {
+    let rig = Rig::new();
+    let held = |job| HeldJob {
+        job_id: job_id(job),
+        generation: 1,
+        envelope: vec![1],
+    };
+    let (worker, stop) = rig.worker();
+    worker.requeue_later(held(1));
+    tokio::time::sleep(Duration::from_secs(59)).await;
+    assert!(worker.queue.lock().ready.is_empty());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(worker.queue.lock().ready.len(), 1);
+    worker.queue.lock().ready.clear();
+    worker.requeue_later(held(2));
+    stop.send_replace(true);
     tokio::time::sleep(Duration::from_secs(180)).await;
-    assert_eq!(rig.objects.fetches().len(), 1);
+    assert!(worker.queue.lock().ready.is_empty());
+}
+
+/// A job the channel took, ended open, is queued again 60 seconds later as a held entry that its
+/// next dequeue serves through the resume pass: it is fetched again and its attempt is recorded.
+/// (The rig has no worker, so the open ending is handed to `settle`, which `serve` calls for it.)
+#[tokio::test(start_paused = true)]
+async fn a_channel_job_that_ends_open_is_run_again_as_a_held_entry() {
+    let read = reading_document();
+    let rig = Rig::new();
+    rig.objects.has(&read);
+    let spec = Spec::new(1, JobKind::Acquire, &[&read]);
+    let verified =
+        instruction::open(&spec.seal(&rig.signer), &rig.signer.public_key(), AGENT_ID).unwrap();
+    rig.ledger
+        .record(&job_id(1), 1, verified.envelope())
+        .unwrap();
+    let (worker, _stop) = rig.worker();
+    worker
+        .settle(&key_of(1, 1), Ending::Open, || held_of(&verified))
+        .await;
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    let entry = worker.queue.lock().ready.pop_front().expect("queued again");
+    assert!(matches!(entry, Entry::Held(_)));
+    worker.serve(entry, &key_of(1, 1)).await;
+    assert_eq!(rig.objects.fetches(), vec![job_id(1)]);
+    assert_eq!(rig.attempts.count(&job_id(1), 1, None), 1);
 }
 
 /// A job that no deadline judges gets one fetch round when the server does not answer: it ends
@@ -2181,24 +2252,43 @@ async fn an_unavailable_server_ends_a_job_no_deadline_judges_open_after_one_roun
     assert_eq!(rig.objects.fetches().len(), 3);
 }
 
-/// A generation the ledger superseded while the job waited is dropped at its re-queued dequeue.
+/// A generation the ledger superseded while the job waited is dropped at its re-queued dequeue:
+/// nothing is fetched, and the attempt record kept for it is let go.
 #[tokio::test(start_paused = true)]
 async fn a_generation_superseded_while_waiting_is_dropped_at_its_requeued_dequeue() {
     let read = reading_document();
-    let rig = Rig::holding_jobs(|held| {
-        held.unconfirmed(1);
-        vec![held.record(&Spec::new(1, JobKind::Acquire, &[&read]))]
-    });
-    rig.objects.always(Answer::Local);
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    let rig = Rig::new();
+    rig.objects.always(Answer::Retry);
+    let envelope = Spec::new(1, JobKind::Acquire, &[&read]).seal(&rig.signer);
+    rig.ledger.record(&job_id(1), 1, &envelope).unwrap();
+    Held {
+        signer: &rig.signer,
+        ledger: &rig.ledger,
+        outcomes: &rig.outcomes,
+        attempts: &rig.attempts,
+        journal: &rig.journal,
+    }
+    .unconfirmed(1);
+    let held = HeldJob {
+        job_id: job_id(1),
+        generation: 1,
+        envelope,
+    };
+    let (worker, _stop) = rig.worker();
+    worker.serve(Entry::Held(held.clone()), &key_of(1, 1)).await;
+    // One round of an unavailable server: the attempt record is kept for the next dequeue.
+    assert_eq!(rig.objects.fetches().len(), 1);
+    assert_eq!(worker.reusable.lock().unwrap().len(), 1);
     let mut next = Spec::new(1, JobKind::Acquire, &[&read]);
     next.generation = 2;
     rig.ledger
         .record(&job_id(1), 2, &next.seal(&rig.signer))
         .unwrap();
-    tokio::time::sleep(Duration::from_secs(120)).await;
+    worker.serve(Entry::Held(held), &key_of(1, 1)).await;
     assert_eq!(rig.objects.fetches().len(), 1);
-    assert!(rig.events(1).await.is_empty());
+    assert!(worker.reusable.lock().unwrap().is_empty());
+    assert_eq!(rig.attempts.count(&job_id(1), 1, Some(0)), 1);
+    assert_eq!(rig.events(1).await, vec![]);
 }
 
 /// A job the channel took is recorded in the ledger with its envelope, which the re-queued entry

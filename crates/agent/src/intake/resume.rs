@@ -229,8 +229,21 @@ impl Worker {
             tracing::warn!("a held job made no progress in its attempts; it ends");
             return refusal_by(&mode, FailureCode::Internal);
         }
-        if !mode.begun && !self.append_received(key).await {
-            return Ending::Open;
+        // A job whose `received` this process appended has none appended again; a restart does.
+        let id = (key.job_id.0.clone(), key.generation);
+        let sent = self
+            .received_sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id);
+        if !mode.begun && !sent {
+            if !self.append_received(key).await {
+                return Ending::Open;
+            }
+            self.received_sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id);
         }
         // An attempt that ended before its locks were asked for is not counted again.
         let reused = self

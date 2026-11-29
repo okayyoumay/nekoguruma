@@ -1,8 +1,10 @@
 //! `ngr-agent register` against a real local-profile server (design 6.4, ADR-463, ADR-465,
 //! ADR-470): the agent binary runs as a process with the plain-file key store
-//! (`NGR_AGENT_KEY_STORE=file`) and its own `NGR_AGENT_STATE_DIR` and home per child, and the
-//! server runs in the test's process over a throwaway PostgreSQL. Codes are issued through the
-//! server's own issuance path (`registration::issue`); keys are made by the agent itself.
+//! (`NGR_AGENT_KEY_STORE=file`) and its own `NGR_AGENT_STATE_DIR` and home per child, over a
+//! throwaway PostgreSQL. Most tests run the server in the test's process and issue codes through
+//! the server's own issuance path (`registration::issue`); one starts the `ngr-server` binary
+//! through `ngr-server-harness` and issues its code with `ngr-server registration-code`, as a
+//! hardware check does (ADR-514). Keys are made by the agent itself.
 //!
 //! `ngr-agent` belongs to another package, so the test asks Cargo for it
 //! (`crates/agent/tests/support/ngr_agent_binary.rs`): it builds `-p agent --bin ngr-agent`, or
@@ -274,7 +276,25 @@ async fn a_user_and_a_code_made_through_the_binarys_commands_log_in_and_register
     let output = run(env.command(&args), format!("{}\n", issued.code)).await;
     assert_exit(&output, 0);
     let record = Record::read(&env.record()).expect("the record is stored and valid");
+    // The expiry the command printed is a UTC time of the form `YYYY-MM-DDTHH:MM:SSZ`.
+    let expiry = issued.expires_at.as_bytes();
+    assert!(
+        expiry.len() == 20
+            && expiry[10] == b'T'
+            && expiry[19] == b'Z'
+            && issued.expires_at.as_str() > "2026-01-01T00:00:00Z",
+        "{}",
+        issued.expires_at
+    );
     assert_eq!(record.owner_id, operator);
+    assert_eq!(record.preset, "personal");
+    assert!(!record.allow_remote);
+    assert_eq!(
+        PublicKey::from_spki_pem(&record.instruction_key_pem)
+            .unwrap()
+            .fingerprint_hex(),
+        issued.server_key_id
+    );
     assert_eq!(record.instruction_key_id, issued.server_key_id);
     assert_eq!(record.agent_key_fingerprint, fingerprint);
     assert_eq!(record.server_origin, format!("http://127.0.0.1:{port}"));

@@ -1,7 +1,8 @@
 //! The `ngr-server` binary as a child process: its configuration file, its start on a fresh port
-//! with a retry when another process takes a port first, and its health answer. The harness runs
-//! the binary rather than linking the `server` crate, so a check runs the server as a deployment
-//! does (ADR-514).
+//! with a retry when another process takes a port first, its health answer, and its
+//! administration commands (a local user added, an agent registration code issued). The harness
+//! runs the binary rather than linking the `server` crate, so a check runs the server as a
+//! deployment does (ADR-514).
 //!
 //! The configuration names an object server binary, which the server starts as its own child
 //! (ADR-491): the server's tests give their fake (`ngr-fake-object-server`), a check that stores
@@ -228,7 +229,9 @@ impl ServerBinary {
 
     /// Adds the local user `username` (display name `name`, `roles`) with `password` through
     /// `ngr-server user add` on the configuration `config`, and returns the operator ID it
-    /// printed. Panics, with the command's error output, unless it succeeds.
+    /// printed. The password must meet the server's rules for one (12 characters to 1024 bytes
+    /// of UTF-8, no control characters; ADR-469). Panics, with the command's error output, which
+    /// names the rule but not the password, unless it succeeds.
     pub fn add_user(
         &self,
         config: &Path,

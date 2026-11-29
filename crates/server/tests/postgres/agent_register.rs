@@ -14,6 +14,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use ngr_server_harness::postgres::{TestPostgres, random_password};
+use ngr_server_harness::process::KillOnDrop;
 use server::registration::{self, IssueRequest};
 use shared_crypto::{PublicKey, Signer};
 
@@ -234,6 +236,48 @@ async fn an_agent_registers_with_a_code_and_stores_the_record() {
     assert!(!text(&output.stderr).contains(&code));
 
     world.finish().await;
+}
+
+/// The way a hardware check sets up a server it started (ADR-514): the `ngr-server` binary
+/// started by `ngr-server-harness`, a local user added and a registration code issued through the
+/// binary's own commands. The user logs in through the Web API, and the agent registers with the
+/// code and records the server key the command printed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_and_a_code_made_through_the_binarys_commands_log_in_and_register() {
+    let pg = TestPostgres::start();
+    let dir = tempfile::tempdir().unwrap();
+    let binaries = crate::support::binaries();
+    let (child, port, _) =
+        binaries.start_with(dir.path(), &pg, std::time::Duration::from_secs(30), |_| {});
+    let _server = KillOnDrop::new(child);
+    let config = dir.path().join("ngr-server.toml");
+    let password = random_password();
+
+    let operator = binaries.add_user(&config, "alice", "Alice", &["worker"], &password);
+    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    let cookie = ngr_server_harness::http::login(addr, "alice", &password).await;
+    assert!(cookie.starts_with("ngr_session="), "{cookie}");
+
+    let env = AgentEnv::new();
+    let fingerprint = fingerprint(&env).await;
+    let issued = binaries.registration_code(&config, "alice", "Bench PC", &fingerprint);
+    env.install(port);
+    let args: Vec<String> = [
+        "register",
+        "--mode",
+        "user",
+        "--server-key",
+        &issued.server_key_id,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let output = run(env.command(&args), format!("{}\n", issued.code)).await;
+    assert_exit(&output, 0);
+    let record = Record::read(&env.record()).expect("the record is stored and valid");
+    assert_eq!(record.owner_id, operator);
+    assert_eq!(record.instruction_key_id, issued.server_key_id);
+    assert_eq!(record.agent_key_fingerprint, fingerprint);
+    assert_eq!(record.server_origin, format!("http://127.0.0.1:{port}"));
 }
 
 /// A wrong code and a reused one are refused (exit 1) and no record is written.

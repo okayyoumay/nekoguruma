@@ -286,25 +286,12 @@ fn write_config(dir: &Path, database_url: &str) -> PathBuf {
 
 /// Runs `ngr-server registration-code` with the flags of `extra`, bounded by [`LIMIT`].
 fn run_command(config: &Path, extra: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ngr-server"));
-    command
-        .arg("registration-code")
-        .arg("--config")
-        .arg(config)
-        .args(extra)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let child = command.spawn().unwrap();
-    let id = child.id();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-    match rx.recv_timeout(LIMIT) {
-        Ok(output) => output.unwrap(),
-        Err(_) => panic!("process {id} did not exit within {LIMIT:?}"),
-    }
+    let config = config.to_str().unwrap();
+    let args: Vec<&str> = ["registration-code", "--config", config]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .collect();
+    crate::support::binaries().run_command(&args, None, LIMIT)
 }
 
 fn issue_flags(key: &str) -> Vec<String> {

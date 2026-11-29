@@ -10,12 +10,12 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::ports::{PORT_ATTEMPTS, free_port, log_shows_lost_port};
 use crate::postgres::TestPostgres;
-use crate::process::log_tail;
+use crate::process::{log_tail, wait_output};
 
 /// The server binary and the object server binary its configurations name.
 #[derive(Debug, Clone)]
@@ -194,6 +194,147 @@ impl ServerBinary {
         }
         panic!("a port was lost in all {PORT_ATTEMPTS} attempts; the last: {last}");
     }
+}
+
+impl ServerBinary {
+    /// Runs the server binary with `args` and waits up to `limit` for it, its standard output
+    /// and error captured. With `stdin` the bytes are written to its standard input, which is
+    /// then closed (a command that exits before reading them all is not an error here);
+    /// without, its standard input is empty. Panics when it does not end within `limit`.
+    pub fn run_command(&self, args: &[&str], stdin: Option<&[u8]>, limit: Duration) -> Output {
+        let mut command = Command::new(&self.server);
+        command
+            .args(args)
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .unwrap_or_else(|e| panic!("start {}: {e}", self.server.display()));
+        if let Some(bytes) = stdin {
+            let mut pipe = child
+                .stdin
+                .take()
+                .expect("the command's standard input is piped");
+            // The command may exit before it reads everything (an over-long input).
+            let _ = pipe.write_all(bytes);
+        }
+        wait_output(child, limit)
+    }
+
+    /// Adds the local user `username` (display name `name`, `roles`) with `password` through
+    /// `ngr-server user add` on the configuration `config`, and returns the operator ID it
+    /// printed. Panics, with the command's error output, unless it succeeds.
+    pub fn add_user(
+        &self,
+        config: &Path,
+        username: &str,
+        name: &str,
+        roles: &[&str],
+        password: &str,
+    ) -> String {
+        let config = utf8(config);
+        let mut args = vec![
+            "user",
+            "add",
+            "--config",
+            config,
+            "--username",
+            username,
+            "--name",
+            name,
+        ];
+        for role in roles {
+            args.extend(["--role", role]);
+        }
+        let line = succeeded(
+            &self.run_command(&args, Some(password.as_bytes()), COMMAND_LIMIT),
+            "ngr-server user add",
+        );
+        text_field(&line, "operator_id")
+    }
+
+    /// Issues an agent registration code for the agent key whose fingerprint is `agent_key`
+    /// (64 hex digits), owned by the operator `owner` and naming the agent `name`, through
+    /// `ngr-server registration-code` on the configuration `config`. Panics, with the
+    /// command's error output, unless it succeeds.
+    pub fn registration_code(
+        &self,
+        config: &Path,
+        owner: &str,
+        name: &str,
+        agent_key: &str,
+    ) -> IssuedCode {
+        let args = [
+            "registration-code",
+            "--config",
+            utf8(config),
+            "--owner",
+            owner,
+            "--name",
+            name,
+            "--agent-key",
+            agent_key,
+        ];
+        let line = succeeded(
+            &self.run_command(&args, None, COMMAND_LIMIT),
+            "ngr-server registration-code",
+        );
+        IssuedCode {
+            code: text_field(&line, "code"),
+            expires_at: text_field(&line, "expires_at"),
+            server_key_id: text_field(&line, "server_key_id"),
+        }
+    }
+}
+
+/// How long [`ServerBinary::add_user`] and [`ServerBinary::registration_code`] wait for the
+/// command: it connects to the database and, for a user, hashes the password.
+const COMMAND_LIMIT: Duration = Duration::from_secs(60);
+
+/// A registration code as `ngr-server registration-code` prints it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedCode {
+    /// The code the agent redeems.
+    pub code: String,
+    /// The expiry, UTC, `YYYY-MM-DDTHH:MM:SSZ`.
+    pub expires_at: String,
+    /// The ID of the instruction key the code was issued under, which the agent is given to
+    /// check the server against (`ngr-agent register --server-key`).
+    pub server_key_id: String,
+}
+
+fn utf8(path: &Path) -> &str {
+    path.to_str()
+        .unwrap_or_else(|| panic!("the path {} is no UTF-8", path.display()))
+}
+
+/// The JSON line a command printed, or a panic with its status and error output.
+fn succeeded(output: &Output, what: &str) -> serde_json::Value {
+    assert!(
+        output.status.success(),
+        "{what} failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{what} printed no JSON line ({e}): {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
+/// The text field `name` of a command's JSON line, or a panic that shows the line.
+fn text_field(line: &serde_json::Value, name: &str) -> String {
+    line[name]
+        .as_str()
+        .unwrap_or_else(|| panic!("the line has no text field `{name}`: {line}"))
+        .to_owned()
 }
 
 /// The whole answer of `GET /api/v1/health` on the loopback `port`, or `None` when nothing

@@ -23,7 +23,7 @@ use crate::journal::{
     JobKey, Journal, JournalError, JournalState, MAX_FAILURE_DETAIL_LEN, StoppedRun,
 };
 use crate::oplog::LogSafe;
-use crate::restart::{NotResumableCause, OnSiteReason, RestartDecision, classify};
+use crate::restart::{NotResumableCause, OnSiteReason, RestartDecision, classify, decided};
 use crate::runner::{JobError, stopped_error, truncated};
 
 // The procedure's code reaches the wire as the journal holds it.
@@ -77,7 +77,11 @@ impl JournalStanding {
             Err(JournalError::InvalidJobId(_)) => return Self::Clean,
             _ => {}
         }
-        match classify(program, journal) {
+        Self::of_decision(classify(program, journal))
+    }
+
+    fn of_decision(decision: RestartDecision) -> Self {
+        match decision {
             RestartDecision::PlainStart => Self::Clean,
             RestartDecision::OnSiteInterventionRequired(reason) => Self::OnSite(reason),
             RestartDecision::Restart(_) | RestartDecision::ResumeFromCheckpoint(_) => {
@@ -90,6 +94,34 @@ impl JournalStanding {
                 Self::Decided(JournalVerdict::Aborted { identity })
             }
             RestartDecision::Stopped(stopped) => Self::Decided(JournalVerdict::Stopped(stopped)),
+        }
+    }
+
+    /// The standing of `journal` read without the program (ADR-513 item 8), `None` when only the
+    /// program can tell. A journal that holds a decision, or cannot be read back, has its standing
+    /// at once; one with no progress (a missing one, one only created, one that holds a run start
+    /// and nothing else) is clean; any other is unknown until the program loads. A caller that
+    /// leaves a job open on an I/O error looks at the error before it asks.
+    pub fn without_program(journal: Result<&JournalState, &JournalError>) -> Option<Self> {
+        match journal {
+            Ok(state) => match decided(&state.facts) {
+                Some(decision) => Some(Self::of_decision(decision)),
+                None => (!state.holds_progress()).then_some(Self::Clean),
+            },
+            Err(JournalError::NotFound | JournalError::InvalidJobId(_)) => Some(Self::Clean),
+            Err(error) => Some(Self::OnSite(OnSiteReason::UnreadableJournal(
+                error.to_string(),
+            ))),
+        }
+    }
+
+    /// The terminal state this standing is on its own, as a decided or unreadable journal is: the
+    /// journal's verdict, or the on-site ending. `None` for a standing a run decides.
+    pub fn settled_state(&self) -> Option<JobState> {
+        match self {
+            Self::Decided(verdict) => Some(verdict_state(verdict)),
+            Self::OnSite(reason) => Some(on_site(reason)),
+            Self::Clean | Self::Resumable => None,
         }
     }
 
@@ -279,6 +311,41 @@ fn identity_mismatch(identity: IdentityKind) -> JobState {
     }
 }
 
+/// How a job ends when a check refuses it before its run, as the journal stands (ADR-513 item 7):
+/// a job that has not begun is `preconditionFailed` with `code`; a begun one whose journal is
+/// clean, `failed` with it; a decided or unreadable journal gives its own ending; a resumable
+/// journal, or a standing not known without the program (`None`), needs on-site recovery. The
+/// details are fixed words: the cause goes to the log.
+pub fn ended_by_standing(
+    begun: bool,
+    standing: Option<&JournalStanding>,
+    code: FailureCode,
+) -> JobState {
+    if !begun {
+        return JobState::PreconditionFailed {
+            code,
+            detail: String::new(),
+        };
+    }
+    match standing {
+        Some(JournalStanding::Clean) => JobState::Failed {
+            code,
+            detail: String::new(),
+            procedure_code: None,
+        },
+        Some(standing) => standing
+            .settled_state()
+            .unwrap_or_else(not_resumable_by_the_agent),
+        None => not_resumable_by_the_agent(),
+    }
+}
+
+fn not_resumable_by_the_agent() -> JobState {
+    JobState::NeedsOnSiteRecovery {
+        detail: "the job cannot be resumed by the agent".to_owned(),
+    }
+}
+
 /// The state the journal's own verdict gives: what the run that wrote it reported.
 fn verdict_state(verdict: &JournalVerdict) -> JobState {
     match verdict {
@@ -302,7 +369,7 @@ fn on_site(reason: &OnSiteReason) -> JobState {
 /// Whether `error` is a refusal that the next resume of the same job would meet again: it comes
 /// from the program, the job's data or the agent's configuration, not from the vehicle, the
 /// link or the moment, so leaving the job open would only repeat it until the resume limit.
-fn repeats_on_every_resume(error: &JobError) -> bool {
+pub(crate) fn repeats_on_every_resume(error: &JobError) -> bool {
     match error {
         JobError::Program(_)
         | JobError::Vm { .. }
@@ -516,6 +583,71 @@ mod tests {
     /// The `index`th error of `list`, built afresh: `JobError` is not `Clone`.
     fn nth(list: fn() -> Vec<JobError>, index: usize) -> JobError {
         list().swap_remove(index)
+    }
+
+    /// A refusal before the run ends by what the journal holds (ADR-513 item 7).
+    #[test]
+    fn a_refusal_before_the_run_ends_by_the_journals_standing() {
+        let code = || FailureCode::OperatorNotAllowed;
+        let refused = |begun, standing: Option<JournalStanding>| {
+            ended_by_standing(begun, standing.as_ref(), code())
+        };
+        // Not begun: a precondition failure whatever the standing says.
+        assert_eq!(
+            refused(false, None),
+            JobState::PreconditionFailed {
+                code: code(),
+                detail: String::new()
+            }
+        );
+        assert_eq!(
+            refused(true, Some(JournalStanding::Clean)),
+            JobState::Failed {
+                code: code(),
+                detail: String::new(),
+                procedure_code: None
+            }
+        );
+        assert_eq!(
+            refused(true, Some(decided())),
+            verdict_state(&JournalVerdict::Failed {
+                code: "c".to_owned(),
+                detail: "d".to_owned()
+            })
+        );
+        assert_eq!(
+            refused(true, Some(on_site_standing())),
+            on_site(&OnSiteReason::ResumeLimitReached {
+                flash_session: 1,
+                resumes: 2,
+                max: 2
+            })
+        );
+        // A journal that goes on, or one only the program can read, is for on-site recovery.
+        for standing in [Some(JournalStanding::Resumable), None] {
+            assert!(matches!(
+                refused(true, standing),
+                JobState::NeedsOnSiteRecovery { .. }
+            ));
+        }
+    }
+
+    /// Without the program a journal that cannot be read back is on site at once, and a missing
+    /// one is clean.
+    #[test]
+    fn a_journal_that_cannot_be_read_has_a_standing_without_the_program() {
+        assert_eq!(
+            JournalStanding::without_program(Err(&JournalError::NotFound)),
+            Some(JournalStanding::Clean)
+        );
+        for error in [JournalError::WrongJob, JournalError::UnsupportedVersion(9)] {
+            assert_eq!(
+                JournalStanding::without_program(Err(&error)),
+                Some(JournalStanding::OnSite(OnSiteReason::UnreadableJournal(
+                    error.to_string()
+                )))
+            );
+        }
     }
 
     /// An on-site standing for a reason that holds no text.

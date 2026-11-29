@@ -25,13 +25,14 @@ use agent::deadline::{IssueMark, SystemClock};
 use agent::fetch::{FetchError, Fetched, Kind as ObjectKind};
 use agent::identification::NoPlans;
 use agent::instruction::{self, VerifiedInstruction};
-use agent::intake::{self, ObjectFuture, Objects, Parts};
+use agent::intake::{self, ObjectFuture, Objects, Parts, Resume, Trust};
 use agent::journal::JobKey;
 use agent::launch::Api;
 use agent::log_upload::{LogUploader, LogUploads};
 use agent::outbox::Outbox;
 use agent::outcome_record::OutcomeRecord;
 use agent::received_jobs::ReceivedJobs;
+use agent::resume_attempts::ResumeAttempts;
 use agent::upload_ledger::{Kind as UploadKind, UploadLedger};
 use agent::uploader::SharedLedger;
 use agent::vci_shell::{VciLookup, VciRoute, VciShellError};
@@ -234,6 +235,17 @@ async fn flow(root: &Path) {
         marks: IssueMark::open_in(&registration, AGENT_ID).expect("marks"),
         clock: Arc::new(SystemClock),
         outcomes: outcomes.clone(),
+        resume: Resume {
+            held: Vec::new(),
+            ledger: received.clone(),
+            attempts: ResumeAttempts::open_in(&registration, AGENT_ID).expect("resume attempts"),
+            trust: Trust {
+                instruction_key: key.public_key(),
+                agent_id: AGENT_ID.to_owned(),
+                owner_id: "operator".to_owned(),
+                preset: "personal".to_owned(),
+            },
+        },
     });
 
     // What the control channel does for each command: the ledger's record, the hand-over, and

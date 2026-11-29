@@ -1493,7 +1493,7 @@ mod command {
                  {}\
                  [database]\nurl = \"{database_url}\"\nconnect_timeout_secs = 2\n",
                 dir.join("instruction.key").display(),
-                crate::support::object_server_table(dir)
+                crate::support::object_server_table(dir, None)
             ),
         )
         .unwrap();

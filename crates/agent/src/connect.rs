@@ -17,11 +17,15 @@
 //!    agent ID in the registration directory, read when present and not created. One that does
 //!    not read back is corrupt and the owner registers again (exit 1); another process holding it,
 //!    an unusable directory or a read that fails is exit 3.
-//! 4. The received-jobs ledger ([`crate::received_jobs::ReceivedJobs::open`], ADR-489): the file
-//!    of the record's agent ID in the registration directory, read when present and not created,
-//!    a torn last frame cut off. One that does not read back is corrupt and the owner registers
-//!    again (exit 1); another process holding it, an unusable directory or a read that fails is
-//!    exit 3.
+//! 4. The outcome record ([`crate::outcome_record::OutcomeRecord`], ADR-511 item 7) and then the
+//!    received-jobs ledger ([`crate::received_jobs::ReceivedJobs::open_held`], ADR-489, ADR-513):
+//!    the files of the record's agent ID in the registration directory, read when present and not
+//!    created, a torn last frame cut off. The ledger's open leaves out the jobs the outcome record
+//!    says have ended and returns the others, which the intake runs again first (ADR-513). One
+//!    that does not read back is corrupt and the owner registers again (exit 1); another process
+//!    holding it, an unusable directory or a read that fails is exit 3. The same holds for the
+//!    resume-attempts file ([`crate::resume_attempts::ResumeAttempts::open`], ADR-513 item 14),
+//!    opened next.
 //! 5. The upload ledger ([`crate::upload_ledger::UploadLedger::open`], ADR-493 item 11): the
 //!    file of the record's agent ID in `<state>/uploads/`, created when missing, an entry a
 //!    crash tore cut off. One that does not read back is corrupt and the owner registers again
@@ -44,7 +48,7 @@
 //!    [`STOP_BOUND`] at most. The job intake ([`crate::intake`], ADR-511) is started with the
 //!    session, over the object cache ([`crate::fetch::store::ObjectStore`], opened with the other
 //!    state: one that another process holds is exit 3) and the outcome record
-//!    ([`crate::outcome_record::OutcomeRecord`], beside the received-jobs ledger, opened as it is).
+//!    ([`crate::outcome_record::OutcomeRecord`], opened before the received-jobs ledger).
 //!    It runs the instructions the session takes, across the session's connections, and is
 //!    stopped after the session and awaited for [`STOP_BOUND`] at most, as the uploader is. An
 //!    intake that ends alone (a panic) ends the command with exit 3, which the unit restarts: the
@@ -57,6 +61,8 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use shared_crypto::PublicKey;
+use shared_proto::JobId;
 use worker_host::service::OperatingMode;
 
 use crate::control::{self, Collaborators, ControlError, SharedOutbox};
@@ -66,13 +72,14 @@ use crate::fetch::store::{ObjectStore, StoreError};
 use crate::identification::NoPlans;
 use crate::identity::{AgentKey, IdentityError, agent_key};
 use crate::intake;
-use crate::journal::dir_source;
+use crate::journal::{JobKey, dir_source};
 use crate::log_upload::LogUploader;
 use crate::outbox::{Outbox, OutboxError};
 use crate::outcome_record::{OutcomeRecord, RecordError as OutcomeError};
 use crate::received_jobs::{LedgerError, ReceivedJobs};
 use crate::registration::origin::ServerOrigin;
 use crate::registration::record::{Record, RecordError};
+use crate::resume_attempts::{AttemptError, ResumeAttempts};
 use crate::upload_ledger::{LedgerError as UploadLedgerError, UploadLedger};
 use crate::uploader::{self, SharedLedger};
 use crate::vci_shell::RegisteredVcis;
@@ -238,75 +245,91 @@ fn mark_error(error: &MarkError) -> ConnectError {
     }
 }
 
-/// The exit and the text of an error that ends the open of the received-jobs ledger. The texts
-/// are NGR's own.
-fn ledger_error(error: &LedgerError) -> ConnectError {
-    match error {
-        LedgerError::Corrupt(..) => fail(
+/// What went wrong in opening one of the agent's frame-file stores, for [`store_error`].
+#[derive(Clone, Copy)]
+enum StoreFault<'a> {
+    /// The file does not read back: never repaired.
+    Corrupt,
+    /// The agent ID cannot name the file.
+    BadAgentId,
+    /// Another process holds the store.
+    InUse,
+    /// Anything else, with its text.
+    Other(&'a dyn std::fmt::Display),
+}
+
+/// The exit and the text of an error that ends the open of the store `what` names (the received-jobs
+/// ledger, the upload ledger, the outcome record, the resume-attempts file). The texts are NGR's
+/// own.
+fn store_error(what: &str, fault: StoreFault<'_>) -> ConnectError {
+    match fault {
+        StoreFault::Corrupt => fail(
             Exit::CannotConnect,
-            "the received-jobs ledger is corrupt and is not repaired; register again with `ngr-agent register --replace`",
-        ),
-        LedgerError::BadAgentId => fail(
-            Exit::CannotConnect,
-            "the registration record cannot be used; register again with `ngr-agent register --replace`",
-        ),
-        LedgerError::InUse => fail(
-            Exit::Unavailable,
-            "the received-jobs ledger is open in another process; nothing changed, try again",
-        ),
-        other => fail(
-            Exit::Unavailable,
             format!(
-                "the received-jobs ledger cannot be opened: {other}; nothing changed, try again"
+                "the {what} is corrupt and is not repaired; register again with `ngr-agent register --replace`"
             ),
         ),
+        StoreFault::BadAgentId => fail(
+            Exit::CannotConnect,
+            "the registration record cannot be used; register again with `ngr-agent register --replace`",
+        ),
+        StoreFault::InUse => fail(
+            Exit::Unavailable,
+            format!("the {what} is open in another process; nothing changed, try again"),
+        ),
+        StoreFault::Other(error) => fail(
+            Exit::Unavailable,
+            format!("the {what} cannot be opened: {error}; nothing changed, try again"),
+        ),
     }
 }
 
-/// The exit and the text of an error that ends the open of the upload ledger. The texts are NGR's
-/// own.
+fn ledger_error(error: &LedgerError) -> ConnectError {
+    store_error(
+        "received-jobs ledger",
+        match error {
+            LedgerError::Corrupt(..) => StoreFault::Corrupt,
+            LedgerError::BadAgentId => StoreFault::BadAgentId,
+            LedgerError::InUse => StoreFault::InUse,
+            other => StoreFault::Other(other),
+        },
+    )
+}
+
 fn upload_ledger_error(error: &UploadLedgerError) -> ConnectError {
-    match error {
-        UploadLedgerError::Corrupt(..) => fail(
-            Exit::CannotConnect,
-            "the upload ledger is corrupt and is not repaired; register again with `ngr-agent register --replace`",
-        ),
-        UploadLedgerError::BadAgentId => fail(
-            Exit::CannotConnect,
-            "the registration record cannot be used; register again with `ngr-agent register --replace`",
-        ),
-        UploadLedgerError::InUse => fail(
-            Exit::Unavailable,
-            "the upload ledger is open in another process; nothing changed, try again",
-        ),
-        other => fail(
-            Exit::Unavailable,
-            format!("the upload ledger cannot be opened: {other}; nothing changed, try again"),
-        ),
-    }
+    store_error(
+        "upload ledger",
+        match error {
+            UploadLedgerError::Corrupt(..) => StoreFault::Corrupt,
+            UploadLedgerError::BadAgentId => StoreFault::BadAgentId,
+            UploadLedgerError::InUse => StoreFault::InUse,
+            other => StoreFault::Other(other),
+        },
+    )
 }
 
-/// The exit and the text of an error that ends the open of the outcome record. The texts are
-/// NGR's own.
 fn outcome_record_error(error: &OutcomeError) -> ConnectError {
-    match error {
-        OutcomeError::Corrupt(..) => fail(
-            Exit::CannotConnect,
-            "the outcome record is corrupt and is not repaired; register again with `ngr-agent register --replace`",
-        ),
-        OutcomeError::BadAgentId => fail(
-            Exit::CannotConnect,
-            "the registration record cannot be used; register again with `ngr-agent register --replace`",
-        ),
-        OutcomeError::InUse => fail(
-            Exit::Unavailable,
-            "the outcome record is open in another process; nothing changed, try again",
-        ),
-        other => fail(
-            Exit::Unavailable,
-            format!("the outcome record cannot be opened: {other}; nothing changed, try again"),
-        ),
-    }
+    store_error(
+        "outcome record",
+        match error {
+            OutcomeError::Corrupt(..) => StoreFault::Corrupt,
+            OutcomeError::BadAgentId => StoreFault::BadAgentId,
+            OutcomeError::InUse => StoreFault::InUse,
+            other => StoreFault::Other(other),
+        },
+    )
+}
+
+fn attempts_error(error: &AttemptError) -> ConnectError {
+    store_error(
+        "resume-attempts file",
+        match error {
+            AttemptError::Corrupt(..) => StoreFault::Corrupt,
+            AttemptError::BadAgentId => StoreFault::BadAgentId,
+            AttemptError::InUse => StoreFault::InUse,
+            other => StoreFault::Other(other),
+        },
+    )
 }
 
 /// The exit and the text of an error that ends the open of the object cache. The texts are NGR's
@@ -355,13 +378,24 @@ pub async fn run(
     let outbox = SharedOutbox::new(outbox);
     let marks =
         IssueMark::open(mode, &opened.record().agent_id).map_err(|error| mark_error(&error))?;
-    let ledger = ReceivedJobs::open(mode, &opened.record().agent_id)
+    // The outcome record first: the ledger's open leaves out the jobs it says have ended (ADR-513).
+    let outcomes = OutcomeRecord::open(mode, &opened.record().agent_id)
+        .map_err(|error| outcome_record_error(&error))?;
+    let (ledger, held) =
+        ReceivedJobs::open_held(mode, &opened.record().agent_id, |job_id, generation| {
+            outcomes
+                .standing(&JobKey {
+                    job_id: JobId(job_id.to_owned()),
+                    generation,
+                })
+                .is_some()
+        })
         .map_err(|error| ledger_error(&error))?;
+    let attempts = ResumeAttempts::open(mode, &opened.record().agent_id)
+        .map_err(|error| attempts_error(&error))?;
     let uploads = UploadLedger::open(mode, &opened.record().agent_id)
         .map_err(|error| upload_ledger_error(&error))?;
     let uploads = SharedLedger::new(uploads);
-    let outcomes = OutcomeRecord::open(mode, &opened.record().agent_id)
-        .map_err(|error| outcome_record_error(&error))?;
     let objects = ObjectStore::open(mode).map_err(|error| object_store_error(&error))?;
     let vcis = RegisteredVcis::for_mode(mode).map_err(|error| {
         fail(
@@ -372,13 +406,34 @@ pub async fn run(
     let log_uploads = LogUploader::new(mode, ledger.clone(), uploads.clone());
     let intake_uploads = uploads.clone();
     let (intake_outbox, intake_marks) = (outbox.clone(), marks.clone());
+    let intake_ledger = ledger.clone();
     run_opened(
         opened,
         move || agent_key(mode),
         move |record, key| uploader::start(record, key, uploads),
         |opened, key| {
             let fetcher = Fetcher::new(opened.record(), key, objects)?;
+            let record = opened.record();
+            let trust = intake::Trust {
+                instruction_key: PublicKey::from_spki_pem(&record.instruction_key_pem).map_err(
+                    |source| {
+                        ControlError::Record(RecordError::Unparsed {
+                            field: "instruction_key_pem",
+                            source: Box::new(source),
+                        })
+                    },
+                )?,
+                agent_id: record.agent_id.clone(),
+                owner_id: record.owner_id.clone(),
+                preset: record.preset.clone(),
+            };
             let (job_intake, intake_handle) = intake::start(intake::Parts {
+                resume: intake::Resume {
+                    held,
+                    ledger: intake_ledger,
+                    attempts,
+                    trust,
+                },
                 objects: Arc::new(fetcher),
                 plans: Arc::new(NoPlans),
                 vcis: Arc::new(vcis),

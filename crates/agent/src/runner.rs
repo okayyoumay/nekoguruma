@@ -973,6 +973,12 @@ pub async fn run_program_journaled<W: WorkerSource>(
 /// `JobError::Journal(JournalError::InUse)` with nothing sent (ADR-255). The start deadline and
 /// a server reservation are not taken here. The log of the job's earlier runs is appended to
 /// (ADR-347).
+///
+/// `first_step` is called once, on the job thread, after the journal is open and the link is open
+/// and the policy allows the program, and before the classification and anything it sends
+/// ([`FirstStep`]); a job refused earlier never calls it. A hook that says
+/// [`Begin::Expired`] ends the job in [`JobError::StartDeadlinePassed`] with nothing sent and no
+/// resume counted.
 pub async fn resume_program_journaled<W: WorkerSource>(
     source: W,
     config: &LinkConfig,
@@ -980,6 +986,7 @@ pub async fn resume_program_journaled<W: WorkerSource>(
     limits: JobLimits,
     journal: JournalSetup,
     guards: JobGuards,
+    first_step: Option<FirstStep>,
 ) -> JobRun {
     run_from_source(
         source,
@@ -988,7 +995,7 @@ pub async fn resume_program_journaled<W: WorkerSource>(
         limits,
         Some(JournalMode::Resume(journal)),
         guards,
-        None,
+        first_step,
     )
     .await
 }
@@ -1441,19 +1448,35 @@ fn run_job<C: WorkerApi>(
             }
             run_on(program, &mut host, limits, cancelled, Some(&mut journal))
         }
-        Some(JournalMode::Resume(setup)) => resume_on(
-            program,
-            &mut host,
-            limits,
-            cancelled,
-            resume_journal.expect("opened above for a resumed job"),
-            setup.sources,
-            setup.vin.as_ref(),
-            setup.intended_software_version.as_deref(),
-            artifact_sha256.as_ref(),
-            &content.expect("computed above for a journaled job"),
-            guards,
-        ),
+        Some(JournalMode::Resume(setup)) => {
+            let opened = match resume_journal.expect("opened above for a resumed job") {
+                // A caller with a first-step hook treats a failure before the first step as one
+                // a later attempt may not meet (ADR-513 item 11): an I/O fault of the open ends
+                // the run here, before the hook, rather than reading as an unreadable journal.
+                Err(JournalError::Io(error)) if first_step.is_some() => {
+                    return Err(JobError::Journal(JournalError::Io(error)));
+                }
+                opened => opened,
+            };
+            if let Some(first_step) = first_step
+                && first_step() == Begin::Expired
+            {
+                return Err(JobError::StartDeadlinePassed);
+            }
+            resume_on(
+                program,
+                &mut host,
+                limits,
+                cancelled,
+                opened,
+                setup.sources,
+                setup.vin.as_ref(),
+                setup.intended_software_version.as_deref(),
+                artifact_sha256.as_ref(),
+                &content.expect("computed above for a journaled job"),
+                guards,
+            )
+        }
         _ => run_on(
             program,
             &mut host,
@@ -5883,6 +5906,7 @@ def main():
             JobLimits::default(),
             file_setup(&dir),
             take_guards(&dir),
+            None,
         )
         .await;
         assert!(
@@ -6419,6 +6443,7 @@ def main():
             JobLimits::default(),
             file_setup_for(&dir, None),
             vci_only_guards("entry-points-artifact-resume"),
+            None,
         )
         .await;
         assert!(
@@ -12121,11 +12146,75 @@ def main():
                 JobLimits::default(),
                 setup,
                 vci_only_guards("resume-entry-document-table"),
+                None,
             )
             .await;
             assert!(not_established(&result), "{documented}: {result:?}");
             let sent = calls.lock().unwrap().contains(&"StartComPrimitive");
             assert_eq!(sent, documented, "{:?}", calls.lock().unwrap());
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// The first-step hook of a resume is called once, after the link is open and before the
+    /// restart's own checks: a hook that says `Go` lets the resume go on (here it ends in the
+    /// restart's own identity refusal), and one that says `Expired` ends the job in
+    /// `StartDeadlinePassed` with nothing sent, no resume counted and the journal as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resumes_first_step_hook_decides_whether_it_begins() {
+        let program = plain_steps(&[(0x22, Unsafe), (0x22, Safe)]);
+        for begin in [Begin::Go, Begin::Expired] {
+            let dir = journal_dir("resume-first-step");
+            let content = job_content(&program, None).unwrap();
+            cancelled_after_as(&program, &dir, Some(TARGET_VIN), 0x22, &content);
+            let before = Journal::read(&dir, &job_key()).unwrap();
+            let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hook: FirstStep = {
+                let called = Arc::clone(&called);
+                Box::new(move || {
+                    called.fetch_add(1, Ordering::SeqCst);
+                    begin
+                })
+            };
+            let mut setup = file_setup(&dir);
+            setup.sources = crate::inputs::ServiceSources::default();
+            let (client, calls) = fake_worker(false).await;
+            let JobRun {
+                result,
+                guards: _guards,
+                ..
+            } = resume_program_journaled(
+                client,
+                &LinkConfig::iso15765(0x7E0, 0x7E8),
+                Job::from(program.clone()),
+                JobLimits::default(),
+                setup,
+                vci_only_guards("resume-first-step"),
+                Some(hook),
+            )
+            .await;
+            assert_eq!(called.load(Ordering::SeqCst), 1, "{begin:?}");
+            let after = Journal::read(&dir, &job_key()).unwrap();
+            match begin {
+                Begin::Go => assert!(
+                    matches!(
+                        result,
+                        Err(JobError::OnSiteInterventionRequired(
+                            OnSiteReason::ProcedureIdentityNotEstablished
+                        ))
+                    ),
+                    "{result:?}"
+                ),
+                Begin::Expired => {
+                    assert!(
+                        matches!(result, Err(JobError::StartDeadlinePassed)),
+                        "{result:?}"
+                    );
+                    assert_eq!(after, before, "the journal is as it was");
+                    assert_eq!(after.resume_total(), 0);
+                    assert!(!calls.lock().unwrap().contains(&"StartComPrimitive"));
+                }
+            }
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
@@ -15366,6 +15455,7 @@ def main():
                         JobLimits::default(),
                         journal(),
                         vci_only_guards("declared-resume"),
+                        None,
                     )
                     .await
                 }
@@ -21620,6 +21710,7 @@ def main():
             JobLimits::default(),
             file_setup_for(&dir, Some(TARGET_VIN)),
             vci_only_guards("comm-log-journaled-resume"),
+            None,
         )
         .await;
         assert!(
@@ -21677,6 +21768,7 @@ def main():
                         JobLimits::default(),
                         journal,
                         guards,
+                        None,
                     )
                     .await
                 } else {
@@ -21775,6 +21867,7 @@ def main():
             JobLimits::default(),
             file_setup_for(&dir, None),
             vci_only_guards("comm-log-journal-in-use-resume"),
+            None,
         )
         .await;
         assert!(
@@ -26871,6 +26964,7 @@ def main():
                     JobLimits::default(),
                     file_setup_for(&dir, None),
                     vci_only_guards("entry-content-program-resume"),
+                    None,
                 )
                 .await;
                 assert!(refused(&result), "{name}: {result:?}");
@@ -26897,6 +26991,7 @@ def main():
                 JobLimits::default(),
                 file_setup_for(&dir, None),
                 vci_only_guards("entry-content-program-same"),
+                None,
             )
             .await;
             assert!(!refused(&result), "{result:?}");
@@ -26956,6 +27051,7 @@ def main():
                     JobLimits::default(),
                     file_setup_for(&dir, None),
                     vci_only_guards("entry-content-document-resume"),
+                    None,
                 )
                 .await;
                 assert!(refused(&result), "{name}: {result:?}");
@@ -26980,6 +27076,7 @@ def main():
                 JobLimits::default(),
                 file_setup_for(&dir, None),
                 vci_only_guards("entry-content-document-same"),
+                None,
             )
             .await;
             assert!(!refused(&result), "{result:?}");

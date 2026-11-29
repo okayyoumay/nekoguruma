@@ -348,6 +348,22 @@ pub fn job_span(key: &JobKey, vci: &str) -> tracing::Span {
     )
 }
 
+/// The span of a job whose VCI is not known yet (a held job, until its instruction verifies):
+/// [`record_vci`] fills the `external` field in.
+pub fn job_span_without_vci(key: &JobKey) -> tracing::Span {
+    tracing::info_span!(
+        "job",
+        job_id = %key.job_id.0,
+        generation = key.generation,
+        external = tracing::field::Empty,
+    )
+}
+
+/// Records the VCI name in the `external` field of `span`, as [`job_span`] writes it.
+pub fn record_vci(span: &tracing::Span, vci: &str) {
+    span.record("external", tracing::field::display(External(vci)));
+}
+
 /// Claims the agent's slot in `dir` and opens its file.
 fn open_file(dir: &Path) -> Result<(Slot, RotatingFile), NoFile> {
     let slot = Slot::claim(dir, PROCESS).map_err(|error| NoFile {

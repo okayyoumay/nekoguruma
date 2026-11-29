@@ -713,6 +713,29 @@ fn a_corrupt_outbox_file_does_not_open_and_maps_to_exit_1() {
     dirs.open().expect("the locks are free");
 }
 
+/// ADR-513 item 14: the resume-attempts file's open errors map as its siblings' do, and the text
+/// names the file.
+#[test]
+fn every_resume_attempts_error_has_the_documented_exit() {
+    for (error, exit) in [
+        (AttemptError::Corrupt("a bad file", None), 1),
+        (AttemptError::BadAgentId, 1),
+        (AttemptError::InUse, 3),
+        (AttemptError::Io(io::ErrorKind::PermissionDenied), 3),
+        (AttemptError::Poisoned, 3),
+    ] {
+        let mapped = attempts_error(&error);
+        assert_eq!(mapped.exit_code(), exit, "{mapped}");
+    }
+    let corrupt = attempts_error(&AttemptError::Corrupt("x", None)).to_string();
+    assert!(corrupt.contains("resume-attempts file") && corrupt.contains("register again"));
+    assert!(
+        !attempts_error(&AttemptError::Io(io::ErrorKind::PermissionDenied))
+            .to_string()
+            .contains("register again")
+    );
+}
+
 /// ADR-489: a received-jobs ledger that does not read back is exit 1 with the advice to register
 /// again; the other failures to open it are exit 3, and none names a path.
 #[test]

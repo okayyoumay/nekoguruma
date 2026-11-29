@@ -7,10 +7,6 @@
 //! Build examples:
 //!   cargo build -p sim-vci --target i686-pc-windows-msvc    (win-x86)
 //!   cargo build -p sim-vci --target x86_64-unknown-linux-gnu (linux-x86_64)
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "staged adoption, ADR-502"
-)]
 #![allow(
     unsafe_code,
     reason = "a cdylib that exports the J2534 C ABI the workers load (ADR-502)"
@@ -1242,10 +1238,10 @@ pub unsafe extern "system" fn PassThruWriteMsgs(
     // fails and counts.
     let armed = match bus.write_failure_service {
         None => true,
-        // SAFETY: `msgs` is non-null (checked above) and the caller guarantees `wanted`
-        // readable messages; the first is read only when there is one.
         Some(service) => {
             wanted > 0 && {
+                // SAFETY: `msgs` is non-null (checked above) and the caller guarantees `wanted`
+                // readable messages; the first is read only when there is one.
                 let first = unsafe { &*msgs };
                 let size = (first.data_size as usize).min(MAX_MSG_DATA);
                 first.data[..size].get(CAN_ID_LEN) == Some(&service)

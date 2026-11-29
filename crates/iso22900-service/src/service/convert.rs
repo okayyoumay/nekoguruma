@@ -880,12 +880,24 @@ pub(super) fn to_iso_control(control: ComPrimitiveCtrlData) -> ComPrimitiveContr
         expected_responses: control
             .expected_response_array
             .into_iter()
-            .map(|entry| ExpectedResponse {
-                response_type: entry.response_type,
-                acceptance_id: entry.acceptance_id,
-                mask: entry.mask_data,
-                pattern: entry.pattern_data,
-                unique_response_ids: entry.unique_resp_ids,
+            .map(|entry| {
+                // The D-PDU API has one byte count for the mask and the pattern (ISO 22900-2:2022,
+                // clause 10.1.4.19). The J2534 worker compares the first min(mask, pattern) bytes
+                // and lets an empty side match anything (ADR-100), so the same request is cut to
+                // the shorter length here: the first bytes compared are the same, and a count of 0
+                // compares none (clause 10.1.4.19.3 rules a to c).
+                let compared = entry.mask_data.len().min(entry.pattern_data.len());
+                let mut mask = entry.mask_data;
+                let mut pattern = entry.pattern_data;
+                mask.truncate(compared);
+                pattern.truncate(compared);
+                ExpectedResponse {
+                    response_type: entry.response_type,
+                    acceptance_id: entry.acceptance_id,
+                    mask,
+                    pattern,
+                    unique_response_ids: entry.unique_resp_ids,
+                }
             })
             .collect(),
     }
@@ -932,6 +944,48 @@ pub(super) fn from_unique_response_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn expected_response(
+        mask: &[u8],
+        pattern: &[u8],
+    ) -> vci_service_interface::ExpectedResponseData {
+        vci_service_interface::ExpectedResponseData {
+            response_type: 0,
+            acceptance_id: 1,
+            mask_data: mask.to_vec(),
+            pattern_data: pattern.to_vec(),
+            unique_resp_ids: vec![],
+        }
+    }
+
+    /// The J2534 worker compares the first min(mask, pattern) bytes and lets an empty side match
+    /// anything (ADR-100); the D-PDU API has one count for both (ISO 22900-2:2022, clause
+    /// 10.1.4.19), so this worker cuts both arrays to the shorter length.
+    #[test]
+    fn expected_response_mask_and_pattern_are_cut_to_the_shorter_length() {
+        for (mask, pattern, cut_mask, cut_pattern) in [
+            (&[1u8, 2, 3][..], &[9u8][..], &[1u8][..], &[9u8][..]),
+            (&[1, 2][..], &[9, 8, 7][..], &[1, 2][..], &[9, 8][..]),
+            (&[1, 2, 3, 4, 5, 6, 7, 8][..], &[][..], &[][..], &[][..]),
+            (&[][..], &[1, 2, 3][..], &[][..], &[][..]),
+            (&[1, 2][..], &[3, 4][..], &[1, 2][..], &[3, 4][..]),
+            (&[][..], &[][..], &[][..], &[][..]),
+        ] {
+            let control = to_iso_control(ComPrimitiveCtrlData {
+                expected_response_array: vec![expected_response(mask, pattern)],
+                ..Default::default()
+            });
+            let response = &control.expected_responses[0];
+            assert_eq!(
+                response.mask, cut_mask,
+                "mask {mask:?}, pattern {pattern:?}"
+            );
+            assert_eq!(
+                response.pattern, cut_pattern,
+                "mask {mask:?}, pattern {pattern:?}"
+            );
+        }
+    }
 
     /// A vendor-assigned `ComParamStructType` may legitimately have its high
     /// bit set (this is normal for a 32-bit vendor-assigned id, not a

@@ -307,6 +307,11 @@ pub struct StructFieldEncoding {
 }
 
 /// Expected-response matching rule for communication primitives.
+///
+/// `mask` and `pattern` must have the same length: the D-PDU API has one byte count for both
+/// (ISO 22900-2:2022, clause 10.1.4.19), so a call with unequal lengths is refused with
+/// [`DPduApiError::InvalidArgument`]. A caller that wants the J2534 worker's rule, comparing the
+/// first `min(mask, pattern)` bytes, cuts both to the shorter length first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedResponse {
     pub response_type: UNUM32,
@@ -438,6 +443,9 @@ pub struct IoEventQueuePropertyData {
 }
 
 /// IP address entry used by vehicle discovery payloads.
+///
+/// `address` must be 4 bytes for `ip_version` 4 and 16 bytes for 6 (ISO 22900-2:2022, clause
+/// 10.1.4.3.7); any other version or length is refused with [`DPduApiError::InvalidArgument`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IoIpAddrInfo {
     pub ip_version: UNUM32,
@@ -839,6 +847,9 @@ impl DPduApi {
     }
 
     /// Starts a communication primitive and returns its handle.
+    ///
+    /// Fails with [`DPduApiError::InvalidArgument`], without calling the library, when an
+    /// expected response's mask and pattern differ in length (see [`ExpectedResponse`]).
     pub fn start_com_primitive(
         &self,
         module_handle: ModuleHandle,

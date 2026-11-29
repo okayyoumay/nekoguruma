@@ -1099,47 +1099,32 @@ fn start_with_expected_response(
     }
 }
 
-// ISO 22900-2:2022, clause 10.1.4.19, gives one byte count for an expected response's mask and
-// pattern, so the library reads that many bytes from each. A client that sends different lengths
-// is refused before the library is called, as a request that was not sent (ADR-350); equal
-// lengths, empty ones included, are accepted.
+// The D-PDU API has one byte count for an expected response's mask and pattern (ISO 22900-2:2022,
+// clause 10.1.4.19), so a mask and a pattern of different lengths would make the library read
+// past the shorter one. The J2534 worker compares the first min(mask, pattern) bytes and lets an
+// empty side match anything (ADR-100), so this worker cuts both to the shorter length and
+// accepts the request, as the J2534 worker does. The mock never reads the bytes, so what the test
+// can show is that every length pair, an empty side included, is accepted and answered, where
+// the cut is the only thing that keeps the library from reading past an array; `iso22900`'s unit
+// tests show the library-level refusal, and `service::convert::tests` shows the cut itself.
 #[tokio::test]
 #[serial]
-async fn start_com_primitive_rejects_a_mask_and_pattern_of_different_lengths() {
+async fn start_com_primitive_accepts_a_mask_and_pattern_of_different_lengths() {
     let server = TestServer::start().await;
     let mut client = server.client().await;
     let cll_handle = create_default_cll(&mut client).await;
 
-    for (mask_len, pattern_len) in [(8, 0), (0, 8), (2, 3)] {
-        let status = client
+    for (mask_len, pattern_len) in [(8, 0), (0, 8), (2, 3), (3, 2), (2, 2), (0, 0)] {
+        client
             .start_com_primitive(start_with_expected_response(
                 cll_handle,
                 mask_len,
                 pattern_len,
             ))
             .await
-            .expect_err("a mask and pattern of different lengths should be rejected");
-        assert_eq!(
-            status.code(),
-            tonic::Code::InvalidArgument,
-            "mask {mask_len}, pattern {pattern_len}"
-        );
-        let detail = vci_service_interface::error_detail_from_status(&status)
-            .expect("a refused start carries an ErrorDetail");
-        assert_eq!(
-            (detail.pdu_error, detail.refusal),
-            (
-                vci_service_interface::PduError::PduErrInvalidParameters as i32,
-                Some(vci_service_interface::RefusalReason::InvalidParameters as i32)
-            )
-        );
-    }
-
-    for len in [0, 2] {
-        client
-            .start_com_primitive(start_with_expected_response(cll_handle, len, len))
-            .await
-            .expect("equal mask and pattern lengths should be accepted");
+            .unwrap_or_else(|status| {
+                panic!("mask {mask_len}, pattern {pattern_len} should be accepted: {status}")
+            });
     }
 
     server.shutdown().await;

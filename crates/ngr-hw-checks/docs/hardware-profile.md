@@ -31,6 +31,10 @@ object server. A check host that starts one needs the PostgreSQL server binaries
 then in the highest `/usr/lib/postgresql/<version>/bin`, then in `PGBIN`) and the RustFS binary
 that `scripts/fetch-rustfs.sh` fetches, named by `NGR_TEST_RUSTFS_BIN`. A missing one fails the
 check, naming what it looked for; it never skips it (design 13.5 "Device requirements").
+The check sets up who uses that server through the binary's own commands, as an administrator
+of a deployment does: `ServerBinary::add_user` runs `ngr-server user add` (the password on
+standard input) and `ServerBinary::registration_code` runs `ngr-server registration-code` for
+the agent's key, returning the code and the server key ID that `ngr-agent register` takes.
 
 ## The profile
 

@@ -33,7 +33,9 @@ binary, and how the agent's session takes a client while a release agent stays a
    - `ports`: the free port, the bound on attempts, and how a server's log shows a lost port;
    - `process`: the bounded waits for a child and a guard that kills it when dropped;
    - `server`: `ServerBinary`, the configuration file, the start with its retry on a lost port,
-     the health answer, and the lookup of the pinned RustFS (`NGR_TEST_RUSTFS_BIN`);
+     the health answer, the lookup of the pinned RustFS (`NGR_TEST_RUSTFS_BIN`), and the
+     binary's administration commands: a local user added with `ngr-server user add` and an
+     agent registration code issued with `ngr-server registration-code`;
    - `http`: a hand-written HTTP/1.1 client for the Web API: the answer, the login, the document
      store and the job creation.
 

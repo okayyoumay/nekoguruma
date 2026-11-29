@@ -1504,32 +1504,10 @@ mod command {
 
     /// Runs `ngr-server user <args>` with `stdin` as its standard input, bounded by [`LIMIT`].
     pub(super) fn run(args: &[&str], stdin: Option<&[u8]>) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ngr-server"));
-        command
-            .arg("user")
-            .args(args)
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().unwrap();
-        let id = child.id();
-        if let Some(bytes) = stdin {
-            let mut pipe = child.stdin.take().unwrap();
-            // The command may exit before it reads everything (an over-long input).
-            let _ = pipe.write_all(bytes);
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(child.wait_with_output());
-        });
-        match rx.recv_timeout(LIMIT) {
-            Ok(output) => output.unwrap(),
-            Err(_) => panic!("process {id} did not exit within {LIMIT:?}"),
-        }
+        let args: Vec<&str> = std::iter::once("user")
+            .chain(args.iter().copied())
+            .collect();
+        crate::support::binaries().run_command(&args, stdin, LIMIT)
     }
 
     pub(super) struct Setup {

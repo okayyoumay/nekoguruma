@@ -520,6 +520,8 @@ impl Rig {
             appended: StdMutex::default(),
             warned: StdMutex::default(),
             in_memory: StdMutex::default(),
+            reusable: StdMutex::default(),
+            lock_wait: LOCK_WAIT,
         };
         (worker, stop_tx)
     }
@@ -628,6 +630,15 @@ impl Held<'_> {
     fn run_started(&self, job: u32) {
         self.journal(job, |journal| {
             journal.commit_run_start(at(0, 0), b"state").unwrap();
+        });
+    }
+
+    /// A journal with a request that may have reached the ECU and no checkpoint after it: the
+    /// program reads it as needing on-site recovery, so no start deadline judges the job.
+    fn unconfirmed(&self, job: u32) {
+        self.journal(job, |journal| {
+            journal.commit_run_start(at(0, 0), b"state").unwrap();
+            journal.commit_request(at(0, 1)).unwrap();
         });
     }
 
@@ -1228,6 +1239,7 @@ fn watch_of(rig: &Rig, in_secs: u64) -> (Watched, Arc<AtomicBool>, Arc<AtomicBoo
             lock_cancel: lock_cancel.clone(),
             job_cancel: job_cancel.clone(),
             started,
+            locked: Arc::new(AtomicBool::new(false)),
             deadline: Some(deadline),
         },
         lock_cancel,
@@ -2107,4 +2119,150 @@ async fn a_journal_that_never_reads_is_counted_and_ends_the_job_after_five_attem
         "{ending:?}"
     );
     assert!(rig.objects.fetches().is_empty());
+}
+
+// ---------------------------------------------------------------- the open endings
+
+/// A job whose end is open is run again 60 seconds later, in the same process, and not before.
+/// Its failure was before its locks, so the second dequeue writes no attempt record of its own.
+#[tokio::test(start_paused = true)]
+async fn an_open_ending_is_run_again_after_sixty_seconds_and_not_before() {
+    let read = reading_document();
+    let rig = Rig::holding_jobs(|held| {
+        held.unconfirmed(1);
+        vec![held.record(&Spec::new(1, JobKind::Acquire, &[&read]))]
+    });
+    rig.objects.always(Answer::Local);
+    tokio::time::sleep(Duration::from_secs(55)).await;
+    assert_eq!(rig.objects.fetches().len(), 1);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(rig.objects.fetches().len(), 2);
+    assert!(rig.events(1).await.is_empty());
+    assert_eq!(rig.attempts.count(&job_id(1), 1, Some(0)), 1);
+}
+
+/// A stop cancels the re-queue that is waiting: the job stays open for the next start.
+#[tokio::test(start_paused = true)]
+async fn a_stop_cancels_a_pending_requeue() {
+    let read = reading_document();
+    let rig = Rig::holding_jobs(|held| {
+        held.unconfirmed(1);
+        vec![held.record(&Spec::new(1, JobKind::Acquire, &[&read]))]
+    });
+    rig.objects.always(Answer::Local);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(rig.objects.fetches().len(), 1);
+    rig.handle.stop();
+    rig.handle.stopped().await;
+    tokio::time::sleep(Duration::from_secs(180)).await;
+    assert_eq!(rig.objects.fetches().len(), 1);
+}
+
+/// A job that no deadline judges gets one fetch round when the server does not answer: it ends
+/// open and does not hold the queue, so a job taken after it is served at once, and the first is
+/// run again after 60 seconds.
+#[tokio::test(start_paused = true)]
+async fn an_unavailable_server_ends_a_job_no_deadline_judges_open_after_one_round() {
+    let read = reading_document();
+    let rig = Rig::holding_jobs(|held| {
+        held.unconfirmed(1);
+        vec![held.record(&Spec::new(1, JobKind::Acquire, &[&read]))]
+    });
+    rig.objects.has(&read);
+    rig.objects.then(Answer::Retry);
+    rig.deliver(&Spec::new(2, JobKind::Acquire, &[&read])).await;
+    assert_eq!(
+        rig.ended(2).await,
+        state("preconditionFailed", Some("linkNotOpened"))
+    );
+    assert_eq!(rig.objects.fetches(), vec![job_id(1), job_id(2)]);
+    assert!(rig.events(1).await.is_empty());
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(rig.objects.fetches().len(), 3);
+}
+
+/// A generation the ledger superseded while the job waited is dropped at its re-queued dequeue.
+#[tokio::test(start_paused = true)]
+async fn a_generation_superseded_while_waiting_is_dropped_at_its_requeued_dequeue() {
+    let read = reading_document();
+    let rig = Rig::holding_jobs(|held| {
+        held.unconfirmed(1);
+        vec![held.record(&Spec::new(1, JobKind::Acquire, &[&read]))]
+    });
+    rig.objects.always(Answer::Local);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let mut next = Spec::new(1, JobKind::Acquire, &[&read]);
+    next.generation = 2;
+    rig.ledger
+        .record(&job_id(1), 2, &next.seal(&rig.signer))
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(rig.objects.fetches().len(), 1);
+    assert!(rig.events(1).await.is_empty());
+}
+
+/// A job the channel took is recorded in the ledger with its envelope, which the re-queued entry
+/// carries, so its next dequeue goes through the resume pass like a held job's.
+#[tokio::test(start_paused = true)]
+async fn a_job_the_channel_took_comes_back_as_a_held_job_that_passes_the_resume_pass() {
+    let read = reading_document();
+    let rig = Rig::new();
+    rig.objects.has(&read);
+    let spec = Spec::new(1, JobKind::Acquire, &[&read]);
+    let verified =
+        instruction::open(&spec.seal(&rig.signer), &rig.signer.public_key(), AGENT_ID).unwrap();
+    rig.ledger
+        .record(&job_id(1), 1, verified.envelope())
+        .unwrap();
+    let held = held_of(&verified);
+    let (worker, _stop) = rig.worker();
+    let ending = worker.resume(&held, &key_of(1, 1)).await;
+    // It verified again and reached the checks of the intake: the worker does not launch.
+    assert!(
+        matches!(
+            &ending,
+            Ending::Ended {
+                state: JobState::PreconditionFailed {
+                    code: FailureCode::LinkNotOpened,
+                    ..
+                },
+                ..
+            }
+        ),
+        "{ending:?}"
+    );
+    assert_eq!(rig.attempts.count(&job_id(1), 1, None), 1);
+}
+
+/// The wait for the locks of a job no deadline judges is bounded: it ends open, and the attempt
+/// that waited is counted, since the locks were asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wait_for_the_locks_of_a_job_no_deadline_judges_is_bounded() {
+    let read = reading_document();
+    let mut held_job = None;
+    let rig = Rig::holding(
+        Arc::new(NoPlans),
+        Arc::new(RealClock {
+            start: std::time::Instant::now(),
+        }),
+        |held| {
+            held.unconfirmed(1);
+            held_job = Some(held.record(&Spec::new(1, JobKind::Acquire, &[&read])));
+            Vec::new()
+        },
+    );
+    rig.objects.has(&read);
+    let held_job = held_job.unwrap();
+    let locks = hold_vci(&rig);
+    let (mut worker, _stop) = rig.worker();
+    worker.lock_wait = Duration::from_secs(1);
+    let started = std::time::Instant::now();
+    for attempt in 1..=2 {
+        let ending = worker.resume(&held_job, &key_of(1, 1)).await;
+        assert!(matches!(ending, Ending::Open), "{ending:?}");
+        assert_eq!(rig.attempts.count(&job_id(1), 1, Some(0)), attempt);
+    }
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(rig.vcis.found.load(Ordering::SeqCst), 2);
+    drop(locks);
 }

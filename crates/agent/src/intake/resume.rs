@@ -232,7 +232,13 @@ impl Worker {
         if !mode.begun && !self.append_received(key).await {
             return Ending::Open;
         }
-        if !self.record_attempt(key, probe.baseline).await {
+        // An attempt that ended before its locks were asked for is not counted again.
+        let reused = self
+            .reusable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(key.job_id.0.clone(), key.generation));
+        if !reused && !self.record_attempt(key, probe.baseline).await {
             return Ending::Open;
         }
         self.handle(&instruction, key, &mode).await

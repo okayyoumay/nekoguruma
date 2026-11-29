@@ -151,7 +151,10 @@ throughout.
   an operator that is not allowed any more is one `warn`. A journal that cannot be read for an I/O
   reason, a mark that cannot be written, a `received` event that cannot be appended and an attempt
   that cannot be recorded are each one `warn` saying the job stays open (the error's own text, no
-  path); the job is held again at the next start. A job that made no progress in five attempts is
+  path); the job is queued again 60 seconds later (held again at the next start when the agent stops
+  first). A job that no deadline judges and whose objects were not served in a round (one `warn` per
+  dequeue), or whose locks and worker were not ready within 60 seconds, is one `warn` saying the job
+  stays open; it is queued again 60 seconds later without a further entry. A job that made no progress in five attempts is
   one `warn`, "a held job made no progress in its attempts", before it ends. A failure before the
   run is the existing "the job cannot start" `warn` (or, for `check_job`, "the job is refused" with
   the error's `external` text), for a job that has begun too; when a begun job's permanent failure

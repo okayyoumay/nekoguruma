@@ -109,6 +109,10 @@ const _: () = assert!(
         > crate::link::JOB_END_WAIT_MAX.as_secs() + crate::vci_shell::STOP_GRACE.as_secs(),
     "a cancelled run's wind-down must fit in the bound with a margin"
 );
+/// How long a job whose end is open waits before it is queued again (ADR-513 item 13).
+const REQUEUE_DELAY: Duration = Duration::from_secs(60);
+/// The longest a job that no start deadline judges waits for its locks (ADR-513 item 13).
+const LOCK_WAIT: Duration = Duration::from_secs(60);
 /// How often an end that could not be appended is tried again while the intake is idle.
 const OWED_RETRY: Duration = Duration::from_secs(60);
 
@@ -348,6 +352,9 @@ pub fn start(mut parts: Parts) -> (Arc<JobIntake>, Handle) {
         appended: Mutex::default(),
         warned: Mutex::default(),
         in_memory: Mutex::default(),
+        reusable: Mutex::default(),
+        received_sent: Mutex::default(),
+        lock_wait: LOCK_WAIT,
     };
     let ended = Ended {
         queue: Arc::clone(&queue),
@@ -378,8 +385,11 @@ enum Ending {
     /// in `state`; one that has begun is left open ([`RunMode::pre_run`], ADR-513 item 11).
     Transient(JobState),
     /// Nothing terminal is reported: the agent stops, or the outcome says the job is open or
-    /// another run's.
+    /// another run's. The job is queued again after [`REQUEUE_DELAY`].
     Open,
+    /// [`Ending::Open`] from a check before the job's locks were asked for: a held job's attempt
+    /// record of this dequeue is kept for its next dequeue in this process (ADR-513 item 14).
+    OpenBeforeLock,
     /// The job is not held any more (it ended, or a later generation took its place): nothing is
     /// reported or recorded, and nothing stays open.
     Dropped,
@@ -542,6 +552,8 @@ struct Watched {
     /// Cancels the job itself: only a stop sets it.
     job_cancel: Arc<AtomicBool>,
     started: mpsc::UnboundedReceiver<()>,
+    /// Set once the locks are held and the worker has launched.
+    locked: Arc<AtomicBool>,
     /// The start deadline, `None` for a job that is not judged by it.
     deadline: Option<u64>,
 }
@@ -584,6 +596,13 @@ struct Worker {
     /// Ends neither recorded nor appended (both writes failed): kept here, tried again, and lost
     /// only if the agent ends first.
     in_memory: Mutex<Vec<(JobKey, JobState)>>,
+    /// The held jobs whose last dequeue wrote an attempt record and ended open before their locks
+    /// were asked for: their next dequeue in this process writes none (ADR-513 item 14).
+    reusable: Mutex<HashSet<(String, u64)>>,
+    /// The jobs whose `received` event this process appended: a queue-again appends none.
+    received_sent: Mutex<HashSet<(String, u64)>>,
+    /// How long a job no deadline judges waits for its locks.
+    lock_wait: Duration,
 }
 
 impl Worker {
@@ -675,15 +694,72 @@ impl Worker {
             .push((key, state));
     }
 
+    /// Serves one entry and ends it. An open ending is queued again after [`REQUEUE_DELAY`], as a
+    /// held job, so that it goes through the resume pass at its next dequeue (ADR-513 item 13): a
+    /// job the channel took is recorded in the ledger with its envelope, which the entry keeps.
     async fn serve(&self, entry: Entry, key: &JobKey) {
-        let ending = match entry {
+        match entry {
             Entry::Taken(instruction) => {
+                // The channel appended its `received` event.
+                self.received_sent
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((key.job_id.0.clone(), key.generation));
                 let mode = RunMode::first(instruction.instruction().start_deadline);
-                self.handle(&Arc::new(*instruction), key, &mode).await
+                let instruction = Arc::new(*instruction);
+                let ending = self.handle(&instruction, key, &mode).await;
+                // The first run of a job the channel took has no attempt record to reuse.
+                self.settle(key, ending, || held_of(&instruction)).await;
             }
-            Entry::Held(held) => self.resume(&held, key).await,
-        };
+            Entry::Held(held) => {
+                let ending = self.resume(&held, key).await;
+                // The attempt record of this dequeue is kept for the next one only when this one
+                // ended open from a wait of ADR-513 item 13 (`resume` took the old mark out).
+                {
+                    let mut reusable = self.reusable.lock().unwrap_or_else(|e| e.into_inner());
+                    let id = (key.job_id.0.clone(), key.generation);
+                    if matches!(ending, Ending::OpenBeforeLock) {
+                        reusable.insert(id);
+                    } else {
+                        reusable.remove(&id);
+                    }
+                }
+                self.settle(key, ending, || held).await;
+            }
+        }
+    }
+
+    /// Reports the end and, when it is open, queues the job again; `held` builds the entry.
+    async fn settle(&self, key: &JobKey, ending: Ending, held: impl FnOnce() -> HeldJob) {
+        let requeue = matches!(ending, Ending::Open | Ending::OpenBeforeLock);
         self.finish(key, ending).await;
+        if requeue {
+            self.requeue_later(held());
+        }
+    }
+
+    /// Queues the job again at the end of the queue after [`REQUEUE_DELAY`], on a task of its own so
+    /// that the queue is not blocked; a stop cancels it, and an agent that stops holds the job
+    /// open for the next start (ADR-513 item 15).
+    fn requeue_later(&self, held: HeldJob) {
+        if self.stop.is_set() {
+            return;
+        }
+        let (queue, stop) = (Arc::clone(&self.queue), self.stop.clone());
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = stop.requested() => return,
+                () = tokio::time::sleep(REQUEUE_DELAY) => {}
+            }
+            let mut state = queue.lock();
+            if state.closed {
+                return;
+            }
+            state.ready.push_back(Entry::Held(held));
+            drop(state);
+            queue.ready.notify_one();
+        });
     }
 
     /// The checks of ADR-511 item 2 and the run, for a job whose way to start is `mode`. A failure
@@ -805,12 +881,14 @@ impl Worker {
                         &error,
                     ));
                 }
-                FetchClass::Unavailable => {
+                FetchClass::Unavailable if deadline.is_some() => {
                     tracing::warn!(
                         class = error.class(),
                         "the server did not give the job's objects; trying again"
                     );
                 }
+                // A job no deadline judges ends open at the wait below, with its own entry.
+                FetchClass::Unavailable => {}
             }
             self.wait_unavailable(deadline).await?;
         }
@@ -819,6 +897,12 @@ impl Worker {
     /// The wait between two rounds with a server that did not answer (ADR-504 item 7); the stop
     /// and the start deadline end it.
     async fn wait_unavailable(&self, deadline: Option<u64>) -> Result<(), Ending> {
+        // A job no deadline judges gets one round: it ends open and is queued again (ADR-513
+        // item 13).
+        if deadline.is_none() {
+            tracing::warn!("the job's objects were not served in this round; the job stays open");
+            return Err(Ending::OpenBeforeLock);
+        }
         tokio::select! {
             biased;
             () = self.stop.requested() => Err(Ending::Open),
@@ -867,10 +951,12 @@ impl Worker {
                         ));
                     }
                     FetchClass::Unavailable => {
-                        tracing::warn!(
-                            class = error.class(),
-                            "the server did not give a document; trying again"
-                        );
+                        if deadline.is_some() {
+                            tracing::warn!(
+                                class = error.class(),
+                                "the server did not give a document; trying again"
+                            );
+                        }
                         self.wait_unavailable(deadline).await?;
                     }
                 }
@@ -1007,6 +1093,7 @@ impl Worker {
         let job_cancel = Arc::new(AtomicBool::new(false));
         let (first_step, started) = mpsc::unbounded_channel::<()>();
         let gate = Arc::new(StartGate::new());
+        let locked = Arc::new(AtomicBool::new(false));
         let first = first_step_hook(
             Arc::clone(&gate),
             first_step,
@@ -1019,6 +1106,7 @@ impl Worker {
             lock_cancel: Arc::clone(&lock_cancel),
             job_cancel: Arc::clone(&job_cancel),
             started,
+            locked: Arc::clone(&locked),
             deadline,
         };
         match prepared {
@@ -1042,6 +1130,7 @@ impl Worker {
                     writes,
                     lock_cancel,
                     move |source, vci, guards| async move {
+                        locked.store(true, Ordering::Relaxed);
                         let job = job.with_vci(vci);
                         let JobRun {
                             result,
@@ -1093,6 +1182,7 @@ impl Worker {
                     false,
                     lock_cancel,
                     move |source, vci, guards| async move {
+                        locked.store(true, Ordering::Relaxed);
                         let run = run_identification(
                             source,
                             *plan,
@@ -1146,6 +1236,7 @@ impl Worker {
             lock_cancel,
             job_cancel,
             mut started,
+            locked,
             deadline,
         } = watched;
         let mut run = tokio::spawn(run);
@@ -1155,6 +1246,11 @@ impl Worker {
         let mut deadline_seen = false;
         let mut stopping = false;
         let mut dropped = false;
+        // A job no deadline judges waits for its locks for a bound, and then ends open.
+        let mut lock_bound_seen = deadline.is_some();
+        let mut lock_timed_out = false;
+        let lock_bound = tokio::time::sleep(self.lock_wait);
+        tokio::pin!(lock_bound);
         let deadline_watch = self.deadline_passed(deadline);
         tokio::pin!(deadline_watch);
         let stop_bound = tokio::time::sleep(RUN_STOP_BOUND);
@@ -1175,6 +1271,15 @@ impl Worker {
                     // A job that has begun is past its deadline's reach.
                     cut = gate.cut();
                     if cut {
+                        lock_cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                () = &mut lock_bound, if !lock_bound_seen => {
+                    lock_bound_seen = true;
+                    // Cut the gate only while the job waits for its locks or its worker: a job
+                    // past them goes on, and one that has begun is not touched.
+                    if !locked.load(Ordering::Relaxed) && gate.cut() {
+                        lock_timed_out = true;
                         lock_cancel.store(true, Ordering::Relaxed);
                     }
                 }
@@ -1204,7 +1309,16 @@ impl Worker {
                 if cut && !stopping {
                     Ending::expired()
                 } else {
-                    Ending::Open
+                    // A wait for the locks that reached its bound never held them: it is before
+                    // the locks, and its attempt record is reused (ADR-513 item 14).
+                    if lock_timed_out {
+                        tracing::warn!(
+                            "the locks were not free within the bound; the job stays open"
+                        );
+                        Ending::OpenBeforeLock
+                    } else {
+                        Ending::Open
+                    }
                 }
             }
             Ok(Err(error)) => mode.pre_run(shell_ending(&error)),
@@ -1215,6 +1329,10 @@ impl Worker {
                     worker_end,
                 } = run;
                 log_run_end(&comm_log, &worker_end);
+                if lock_timed_out && matches!(result, Err(JobError::StartDeadlinePassed)) {
+                    tracing::warn!("the locks were not free within the bound; the job stays open");
+                    return Ending::OpenBeforeLock;
+                }
                 // A begun job whose run failed before its first step (a link that did not open,
                 // a journal in use) is a transient failure before the run (ADR-513 item 11). A
                 // refusal every resume would meet again ends by the standing, below.
@@ -1294,7 +1412,7 @@ impl Worker {
         let (state, result) = match ending {
             Ending::Ended { state, result } => (state, result),
             Ending::Transient(state) => (state, None),
-            Ending::Open | Ending::Dropped => return,
+            Ending::Open | Ending::OpenBeforeLock | Ending::Dropped => return,
         };
         if self.stop.is_set() && state != JobState::Completed {
             return;
@@ -1410,6 +1528,18 @@ impl Worker {
         })
         .await
         .unwrap_or(Err(RecordError::Io(std::io::ErrorKind::Other)))
+    }
+}
+
+/// The held job a job the channel took becomes when its end is open: the ledger recorded it with
+/// this envelope before the channel handed it over, so the resume pass finds it as it would after
+/// a restart.
+fn held_of(instruction: &VerifiedInstruction) -> HeldJob {
+    let named = instruction.instruction();
+    HeldJob {
+        job_id: named.job_id.0.clone(),
+        generation: named.ownership_generation,
+        envelope: instruction.envelope().to_vec(),
     }
 }
 

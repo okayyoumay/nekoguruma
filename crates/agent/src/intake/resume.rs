@@ -225,14 +225,42 @@ impl Worker {
             return Ending::expired();
         }
         let attempts = &self.parts.resume.attempts;
-        if attempts.count(&key.job_id.0, key.generation, probe.baseline) >= MAX_ATTEMPTS {
+        // A dequeue that goes on with an attempt already recorded (a queue-again after one of the
+        // waits of item 13) is that attempt, not a further one: the bound does not end it.
+        let continues = self
+            .reusable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(key.job_id.0.clone(), key.generation));
+        if !continues
+            && attempts.count(&key.job_id.0, key.generation, probe.baseline) >= MAX_ATTEMPTS
+        {
             tracing::warn!("a held job made no progress in its attempts; it ends");
             return refusal_by(&mode, FailureCode::Internal);
         }
-        if !mode.begun && !self.append_received(key).await {
-            return Ending::Open;
+        // A job whose `received` this process appended has none appended again; a restart does.
+        let id = (key.job_id.0.clone(), key.generation);
+        let sent = self
+            .received_sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id);
+        if !mode.begun && !sent {
+            if !self.append_received(key).await {
+                return Ending::Open;
+            }
+            self.received_sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id);
         }
-        if !self.record_attempt(key, probe.baseline).await {
+        // An attempt that ended before its locks were asked for is not counted again.
+        let reused = self
+            .reusable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(key.job_id.0.clone(), key.generation));
+        if !reused && !self.record_attempt(key, probe.baseline).await {
             return Ending::Open;
         }
         self.handle(&instruction, key, &mode).await

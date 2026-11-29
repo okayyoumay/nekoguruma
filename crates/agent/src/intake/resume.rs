@@ -225,7 +225,16 @@ impl Worker {
             return Ending::expired();
         }
         let attempts = &self.parts.resume.attempts;
-        if attempts.count(&key.job_id.0, key.generation, probe.baseline) >= MAX_ATTEMPTS {
+        // A dequeue that goes on with an attempt already recorded (a queue-again after one of the
+        // waits of item 13) is that attempt, not a further one: the bound does not end it.
+        let continues = self
+            .reusable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(key.job_id.0.clone(), key.generation));
+        if !continues
+            && attempts.count(&key.job_id.0, key.generation, probe.baseline) >= MAX_ATTEMPTS
+        {
             tracing::warn!("a held job made no progress in its attempts; it ends");
             return refusal_by(&mode, FailureCode::Internal);
         }

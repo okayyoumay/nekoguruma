@@ -2157,6 +2157,25 @@ async fn a_queue_again_after_an_unavailable_round_is_not_counted_again() {
     assert_eq!(rig.attempts.count(&job_id(1), 1, Some(0)), 1);
 }
 
+/// A job that waits on an unavailable server goes on waiting at the attempt bound: the attempt
+/// its fifth dequeue recorded is the one each queue-again continues, so the bound does not end it.
+#[tokio::test(start_paused = true)]
+async fn a_queue_again_at_the_attempt_bound_goes_on_waiting() {
+    let read = reading_document();
+    let rig = Rig::holding_jobs(|held| {
+        held.unconfirmed(1);
+        vec![held.record(&Spec::new(1, JobKind::Acquire, &[&read]))]
+    });
+    for _ in 0..4 {
+        rig.attempts.record(&job_id(1), 1, Some(0)).unwrap();
+    }
+    rig.objects.always(Answer::Retry);
+    tokio::time::sleep(Duration::from_secs(130)).await;
+    assert_eq!(rig.objects.fetches().len(), 3);
+    assert_eq!(rig.attempts.count(&job_id(1), 1, Some(0)), 5);
+    assert!(rig.events(1).await.is_empty());
+}
+
 /// A job that has not begun gets `received` once in a process, however often it is dequeued; a
 /// restart appends it again.
 #[tokio::test(start_paused = true)]

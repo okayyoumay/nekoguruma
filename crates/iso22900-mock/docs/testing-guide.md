@@ -72,7 +72,7 @@ unsafe { libloading::Library::new(&lib_path).unwrap().get::<fn()>(b"__mock_reset
 | `PDUGetUniqueRespIdTable` | Returns empty table. |
 | `PDUSetUniqueRespIdTable` | Always succeeds. |
 | `PDUGetTimestamp` | Returns the module clock (see "Timestamps"). |
-| `PDUIoCtl` | Returns `PDU_STATUS_NOERROR` for most commands; `PDU_ERR_VALUE_NOT_SUPPORTED` for unsupported. For `MOCK_IOCTL_NULL_OUTPUT` it returns `PDU_STATUS_NOERROR` and leaves the output item null. |
+| `PDUIoCtl` | Returns `PDU_STATUS_NOERROR` and an output item when the item type is an IO item type (4096 to 4101, 6144 to 6147), taken from the input item when one is given and from the command id otherwise; any other type is `PDU_ERR_INVALID_PARAMETERS` with no output item, so `PDUDestroyItem` only ever sees items the mock allocated. For `MOCK_IOCTL_NULL_OUTPUT` it returns `PDU_STATUS_NOERROR` and leaves the output item null. |
 | `PDUDestroyItem` | Frees heap-allocated PDU items, including a result item's data bytes and a status or error item's payload. |
 
 ### Event Delivery

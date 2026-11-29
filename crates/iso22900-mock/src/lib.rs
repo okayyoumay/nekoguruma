@@ -1,7 +1,3 @@
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "staged adoption, ADR-502"
-)]
 #![allow(
     clippy::too_many_arguments,
     reason = "the exported functions mirror the C signatures of the D-PDU API"
@@ -728,10 +724,17 @@ fn event_queue_empty() -> T_PDU_ERROR {
     E_PDU_ERROR::PDU_ERR_EVENT_QUEUE_EMPTY
 }
 
+/// Whether `item_type` is one of the IO item types, the types `PDUIoCtl` gives its data items.
+fn is_io_item_type(item_type: E_PDU_IT) -> bool {
+    matches!(item_type.0, 4096..=4101 | 6144..=6147)
+}
+
 unsafe fn set_out<T: Copy>(ptr: *mut T, value: T) -> T_PDU_ERROR {
     if ptr.is_null() {
         invalid_parameters()
     } else {
+        // SAFETY: `ptr` is non-null (checked above) and the caller guarantees it is valid for a
+        // write of one `T`.
         unsafe {
             *ptr = value;
         }
@@ -743,6 +746,8 @@ unsafe fn set_out_ptr<T>(ptr: *mut *mut T, value: *mut T) -> T_PDU_ERROR {
     if ptr.is_null() {
         invalid_parameters()
     } else {
+        // SAFETY: `ptr` is non-null (checked above) and the caller guarantees it is valid for a
+        // write of one pointer.
         unsafe {
             *ptr = value;
         }
@@ -763,21 +768,26 @@ fn fill_fixed_string(dst: &mut [CHAR8], value: &str) {
 }
 
 fn fixed_version() -> PDU_VERSION_DATA {
-    let mut data = unsafe { std::mem::zeroed::<PDU_VERSION_DATA>() };
-    data.MVCI_Part1StandardVersion = 1;
-    data.MVCI_Part2StandardVersion = 0;
-    data.HwSerialNumber = 123456;
+    let mut data = PDU_VERSION_DATA {
+        MVCI_Part1StandardVersion: 1,
+        MVCI_Part2StandardVersion: 0,
+        HwSerialNumber: 123456,
+        HwName: [0; 64],
+        HwVersion: 7,
+        HwDate: 20260519,
+        HwInterface: 1,
+        FwName: [0; 64],
+        FwVersion: 11,
+        FwDate: 20260519,
+        VendorName: [0; 64],
+        PDUApiSwName: [0; 64],
+        PDUApiSwVersion: 42,
+        PDUApiSwDate: 20260519,
+    };
     fill_fixed_string(&mut data.HwName, "Mock Hardware");
-    data.HwVersion = 7;
-    data.HwDate = 20260519;
-    data.HwInterface = 1;
     fill_fixed_string(&mut data.FwName, "Mock Firmware");
-    data.FwVersion = 11;
-    data.FwDate = 20260519;
     fill_fixed_string(&mut data.VendorName, "Mock Vendor");
     fill_fixed_string(&mut data.PDUApiSwName, "iso22900-mock");
-    data.PDUApiSwVersion = 42;
-    data.PDUApiSwDate = 20260519;
     data
 }
 
@@ -874,11 +884,15 @@ unsafe fn make_param_item(param_id: UNUM32, value: u32, class: E_PDU_PC) -> *mut
 /// `table` is null or a table whose entries and ComParam items are valid, as the caller of
 /// `PDUSetUniqueRespIdTable` guarantees.
 unsafe fn table_response_id(table: *const PDU_UNIQUE_RESP_ID_TABLE_ITEM) -> Option<u32> {
+    // SAFETY: `table` is null, for which `as_ref` gives `None`, or the caller guarantees it points
+    // to a valid table item (this function's contract).
     let table = unsafe { table.as_ref()? };
     if table.pUniqueData.is_null() {
         return None;
     }
     let entries =
+        // SAFETY: `pUniqueData` is non-null (checked above) and, by this function's contract,
+        // points to `NumEntries` valid entries.
         unsafe { std::slice::from_raw_parts(table.pUniqueData, table.NumEntries as usize) };
     let entry = entries
         .iter()
@@ -886,6 +900,8 @@ unsafe fn table_response_id(table: *const PDU_UNIQUE_RESP_ID_TABLE_ITEM) -> Opti
     if entry.pParams.is_null() {
         return None;
     }
+    // SAFETY: `pParams` is non-null (checked above) and, by this function's contract, points to
+    // `NumParamItems` valid items.
     let params = unsafe { std::slice::from_raw_parts(entry.pParams, entry.NumParamItems as usize) };
     params
         .iter()
@@ -894,6 +910,9 @@ unsafe fn table_response_id(table: *const PDU_UNIQUE_RESP_ID_TABLE_ITEM) -> Opti
                 && param.ComParamDataType == E_PDU_PT::PDU_PT_UNUM32
                 && !param.pComParamData.is_null()
         })
+        // SAFETY: `pComParamData` is non-null and the item's data type is `PDU_PT_UNUM32` (both
+        // checked in the `find` above), so by this function's contract it points to four readable
+        // bytes; the read does not need alignment.
         .map(|param| unsafe { param.pComParamData.cast::<UNUM32>().read_unaligned() })
         // All ones is the value for "not used".
         .filter(|&id| id != u32::MAX)
@@ -1014,6 +1033,9 @@ unsafe fn make_event_item(event: PendingEvent) -> *mut PDU_EVENT_ITEM {
 
 unsafe fn notify_data_available(callback: CALLBACKFNC, event: &PendingEvent, api_tag: usize) {
     if let Some(callback) = callback {
+        // SAFETY: `callback` is the function registered through `PDURegisterEventCallback`, whose
+        // caller guarantees it is valid to call with these arguments; the two tags are opaque
+        // values it gets back and this function never dereferences.
         unsafe {
             callback(
                 E_PDU_EVT_DATA::PDU_EVT_DATA_AVAILABLE,
@@ -1035,6 +1057,8 @@ unsafe fn queue_event(mut event: PendingEvent) {
         (event, guard.callback, guard.api_tag)
     };
 
+    // SAFETY: `callback` was copied out of the state under the lock; it is the function registered
+    // through `PDURegisterEventCallback`, or `None`.
     unsafe { notify_data_available(callback, &notified, api_tag) };
 }
 
@@ -1210,6 +1234,8 @@ fn is_current_thread(thread: &JoinHandle<()>) -> bool {
             fn pthread_self() -> RawPthread;
             fn pthread_equal(a: RawPthread, b: RawPthread) -> std::ffi::c_int;
         }
+        // SAFETY: `pthread_self` and `pthread_equal` take no pointers and have no precondition;
+        // `thread` is a live `JoinHandle`, so its thread identity is still valid to compare.
         unsafe { pthread_equal(pthread_self(), thread.as_pthread_t()) != 0 }
     }
     #[cfg(windows)]
@@ -1220,6 +1246,8 @@ fn is_current_thread(thread: &JoinHandle<()>) -> bool {
             fn GetThreadId(thread: RawHandle) -> u32;
             fn GetCurrentThreadId() -> u32;
         }
+        // SAFETY: `GetCurrentThreadId` takes no arguments and `GetThreadId` takes the raw handle
+        // of `thread`, a live `JoinHandle`, which stays open until the handle is dropped.
         unsafe { GetThreadId(thread.as_raw_handle()) == GetCurrentThreadId() }
     }
 }
@@ -1280,6 +1308,8 @@ fn deliver() {
                 guard.pending_events.push(event.clone());
                 let (callback, api_tag) = (guard.callback, guard.api_tag);
                 drop(guard);
+                // SAFETY: `callback` was copied out of the state under the lock; it is the function
+                // registered through `PDURegisterEventCallback`, or `None`.
                 unsafe { notify_data_available(callback, &event, api_tag) };
                 guard = state().lock().expect("mock state poisoned");
             }
@@ -1431,6 +1461,8 @@ fn requests_extra_info(control: Option<&PDU_COP_CTRL_DATA>) -> bool {
     let flag = control.TxFlag;
     flag.NumFlagBytes >= 1
         && !flag.pFlagData.is_null()
+        // SAFETY: `pFlagData` is non-null and `NumFlagBytes` is at least 1 (both checked above), so
+        // by the caller's contract the first flag byte is readable.
         && unsafe { *flag.pFlagData } & TX_FLAG_ENABLE_EXTRA_INFO != 0
 }
 
@@ -1893,8 +1925,16 @@ exported_fn!(PDUIoCtl(_h_mod: UNUM32, _h_cll: UNUM32, io_ctl_command_id: T_PDU_I
         let input_type = if p_input_data.is_null() {
             io_ctl_command_id
         } else {
+            // SAFETY: `p_input_data` is non-null (checked in the `if` above) and the caller
+            // guarantees it points to a valid `PDU_ITEM`.
             unsafe { (*p_input_data).ItemType }
         };
+
+        // The item handed out is a `PDU_DATA_ITEM` of this type, which `PDUDestroyItem` frees by
+        // type, so a type that names another kind of item is refused with no output.
+        if !is_io_item_type(input_type) {
+            return invalid_parameters();
+        }
 
         let output_ptr = match input_type {
             E_PDU_IT::PDU_IT_IO_PROG_VOLTAGE => {
@@ -1947,6 +1987,8 @@ exported_fn!(PDUIoCtl(_h_mod: UNUM32, _h_cll: UNUM32, io_ctl_command_id: T_PDU_I
             }
         };
 
+        // SAFETY: `p_output_data` is non-null (checked above) and the caller guarantees it is valid
+        // for a pointer write.
         unsafe {
             *p_output_data = output_ptr;
         }
@@ -1960,6 +2002,8 @@ exported_fn!(PDUGetVersion(_h_mod: UNUM32, p_version_data: *mut PDU_VERSION_DATA
         let mut guard = state().lock().expect("mock state poisoned");
         guard.counters.get_version += 1;
     }
+    // SAFETY: `set_out` checks `p_version_data` for null before it writes; the caller guarantees it
+    // is valid for one `PDU_VERSION_DATA`.
     unsafe { set_out(p_version_data, fixed_version()) }
 });
 
@@ -1991,6 +2035,8 @@ exported_fn!(PDUGetStatus(_h_mod: UNUM32, h_cll: UNUM32, h_cop: UNUM32, p_status
         }
     };
 
+    // SAFETY: `p_status_code`, `p_timestamp` and `p_extra_info` are non-null (checked at the top)
+    // and the caller guarantees each is valid for a write.
     unsafe {
         *p_status_code = status;
         *p_timestamp = clock_now();
@@ -2009,6 +2055,8 @@ exported_fn!(PDUGetLastError(_h_mod: UNUM32, _h_cll: UNUM32, p_error_code: *mut 
         guard.last_error_report
     };
 
+    // SAFETY: `p_error_code`, `ph_cop`, `p_timestamp` and `p_extra_error_info` are non-null
+    // (checked at the top) and the caller guarantees each is valid for a write.
     unsafe {
         *p_error_code = report.error_code;
         *ph_cop = report.cop_handle;
@@ -2023,11 +2071,15 @@ exported_fn!(PDUGetResourceStatus(p_resource_status: *mut PDU_RSC_STATUS_ITEM) -
         return invalid_parameters();
     }
 
+    // SAFETY: `p_resource_status` is non-null (checked above) and the caller guarantees it points
+    // to a valid `PDU_RSC_STATUS_ITEM` that nothing else uses during the call.
     let item = unsafe { &mut *p_resource_status };
     if item.NumEntries == 0 || item.pResourceStatusData.is_null() {
         return invalid_parameters();
     }
 
+    // SAFETY: `pResourceStatusData` is non-null and `NumEntries` is non-zero (checked above), and
+    // the caller guarantees `NumEntries` writable entries.
     let entries = unsafe { std::slice::from_raw_parts_mut(item.pResourceStatusData, item.NumEntries as usize) };
     for entry in entries {
         entry.ResourceStatus = 0;
@@ -2045,6 +2097,8 @@ exported_fn!(PDUCreateComLogicalLink(_h_mod: UNUM32, _p_rsc_data: *mut PDU_RSC_D
         guard.counters.create_com_logical_link += 1;
     }
 
+    // SAFETY: `ph_cll` is non-null (checked at the top) and the caller guarantees it is valid for a
+    // write.
     unsafe {
         *ph_cll = MOCK_LOGICAL_LINK_HANDLE;
     }
@@ -2117,6 +2171,8 @@ exported_fn!(PDUGetComParam(_h_mod: UNUM32, _h_cll: UNUM32, param_id: UNUM32, p_
         }
         None => (0, E_PDU_PC::PDU_PC_COM),
     };
+    // SAFETY: `set_out_ptr` checks `p_param_item` for null before it writes; the caller guarantees
+    // it is valid for a pointer write. The item it stores is a fresh allocation.
     unsafe { set_out_ptr(p_param_item, make_param_item(param_id, value, class)) }
 });
 
@@ -2126,6 +2182,8 @@ exported_fn!(PDUGetComParam(_h_mod: UNUM32, _h_cll: UNUM32, param_id: UNUM32, p_
 // out of range (handling, P2*, offset) is refused. Any other ComParam is accepted and forgotten. A tester-present
 // ComParam of the wrong data type, or a byte field longer than 12 bytes, is refused.
 exported_fn!(PDUSetComParam(_h_mod: UNUM32, _h_cll: UNUM32, p_param_item: *mut PDU_PARAM_ITEM) -> T_PDU_ERROR {
+    // SAFETY: `p_param_item` is null, for which `as_ref` gives `None`, or the caller guarantees it
+    // points to a valid `PDU_PARAM_ITEM`.
     let Some(item) = (unsafe { p_param_item.as_ref() }) else {
         return no_error();
     };
@@ -2133,6 +2191,8 @@ exported_fn!(PDUSetComParam(_h_mod: UNUM32, _h_cll: UNUM32, p_param_item: *mut P
         if item.pComParamData.is_null() || item.ComParamDataType != E_PDU_PT::PDU_PT_UNUM32 {
             return invalid_parameters();
         }
+        // SAFETY: `pComParamData` is non-null and the data type is `PDU_PT_UNUM32` (both checked
+        // above), so the caller guarantees it points to an aligned `UNUM32`.
         let value = unsafe { *item.pComParamData.cast::<UNUM32>() };
         let mut guard = state().lock().expect("mock state poisoned");
         return if guard.rc78_working.set_number(param, value) {
@@ -2145,6 +2205,8 @@ exported_fn!(PDUSetComParam(_h_mod: UNUM32, _h_cll: UNUM32, p_param_item: *mut P
         if item.pComParamData.is_null() || item.ComParamDataType != E_PDU_PT::PDU_PT_UNUM32 {
             return invalid_parameters();
         }
+        // SAFETY: `pComParamData` is non-null and the data type is `PDU_PT_UNUM32` (both checked
+        // above), so the caller guarantees it points to an aligned `UNUM32`.
         let value = unsafe { *item.pComParamData.cast::<UNUM32>() };
         let mut guard = state().lock().expect("mock state poisoned");
         return if guard.ind_working.set_number(param, value) {
@@ -2161,9 +2223,14 @@ exported_fn!(PDUSetComParam(_h_mod: UNUM32, _h_cll: UNUM32, p_param_item: *mut P
     }
     let mut guard = state().lock().expect("mock state poisoned");
     let stored = if item.ComParamDataType == E_PDU_PT::PDU_PT_UNUM32 {
+        // SAFETY: `pComParamData` is non-null (checked above) and the data type is `PDU_PT_UNUM32`
+        // (checked in this `if`), so the caller guarantees it points to an aligned `UNUM32`.
         let value = unsafe { *item.pComParamData.cast::<UNUM32>() };
         guard.tp_working.set_number(param, value)
     } else if item.ComParamDataType == E_PDU_PT::PDU_PT_BYTEFIELD {
+        // SAFETY: `pComParamData` is non-null (checked above) and the data type is
+        // `PDU_PT_BYTEFIELD` (checked in this `else if`), so the caller guarantees it points to a
+        // valid `PDU_PARAM_BYTEFIELD_DATA`.
         let field = unsafe { *item.pComParamData.cast::<PDU_PARAM_BYTEFIELD_DATA>() };
         let length = field.ParamActLen as usize;
         if length > TESTER_PRESENT_MAX_LEN || (length > 0 && field.pDataArray.is_null()) {
@@ -2172,6 +2239,9 @@ exported_fn!(PDUSetComParam(_h_mod: UNUM32, _h_cll: UNUM32, p_param_item: *mut P
             let bytes = if length == 0 {
                 Vec::new()
             } else {
+                // SAFETY: `length` is non-zero and at most `TESTER_PRESENT_MAX_LEN`, and
+                // `pDataArray` is non-null (checked above), so the caller guarantees `ParamActLen`
+                // readable bytes.
                 unsafe { std::slice::from_raw_parts(field.pDataArray, length) }.to_vec()
             };
             guard.tp_working.set_bytes(param, bytes)
@@ -2189,9 +2259,13 @@ exported_fn!(PDUStartComPrimitive(_h_mod: UNUM32, _h_cll: UNUM32, cop_type: T_PD
     let request: &[u8] = if p_cop_data.is_null() || cop_data_size == 0 {
         &[]
     } else {
+        // SAFETY: `p_cop_data` is non-null and `cop_data_size` is non-zero (checked in the `if`),
+        // and the caller guarantees `cop_data_size` readable bytes.
         unsafe { std::slice::from_raw_parts(p_cop_data, cop_data_size as usize) }
     };
 
+    // SAFETY: `p_cop_ctrl_data` is null, for which `as_ref` gives `None`, or the caller guarantees
+    // it points to a valid `PDU_COP_CTRL_DATA`.
     let control = unsafe { p_cop_ctrl_data.as_ref() };
 
     let (handle, immediate) = {
@@ -2288,11 +2362,15 @@ exported_fn!(PDUStartComPrimitive(_h_mod: UNUM32, _h_cll: UNUM32, cop_type: T_PD
         (handle, immediate)
     };
 
+    // SAFETY: `ph_cop` is non-null (checked at the top) and the caller guarantees it is valid for a
+    // write.
     unsafe {
         *ph_cop = handle;
     }
 
     if let Some(event) = immediate {
+        // SAFETY: `queue_event` calls the callback registered through `PDURegisterEventCallback`,
+        // if any, whose caller guarantees it is valid to call.
         unsafe { queue_event(event) };
     }
     no_error()
@@ -2314,6 +2392,8 @@ exported_fn!(PDUGetEventItem(_h_mod: UNUM32, _h_cll: UNUM32, p_event_item: *mut 
     };
 
     match event {
+        // SAFETY: `set_out_ptr` checks `p_event_item` for null before it writes; the caller
+        // guarantees it is valid for a pointer write.
         Some(event) => unsafe { set_out_ptr(p_event_item, make_event_item(event)) },
         None => event_queue_empty(),
     }
@@ -2324,10 +2404,15 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
         return invalid_parameters();
     }
 
+    // SAFETY: `p_item` is non-null (checked above) and the caller guarantees it points to a valid
+    // `PDU_ITEM`, which every item type starts with.
     let item_type = unsafe { (*p_item).ItemType };
     match item_type {
         E_PDU_IT::PDU_IT_MODULE_ID => {
             let item = p_item.cast::<PDU_MODULE_ITEM>();
+            // SAFETY: `ItemType` names an item that only `make_module_item` allocates:
+            // a `Box<PDU_MODULE_ITEM>` whose `pModuleData` is a `Vec` with length and capacity
+            // `NumEntries`, which `mem::forget` released. The caller frees an item once.
             unsafe {
                 let item = Box::from_raw(item);
                 if !item.pModuleData.is_null() {
@@ -2339,21 +2424,12 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
                 }
             }
         }
-        E_PDU_IT::PDU_IT_RSC_STATUS => {
-            let item = p_item.cast::<PDU_RSC_STATUS_ITEM>();
-            unsafe {
-                let item = Box::from_raw(item);
-                if !item.pResourceStatusData.is_null() {
-                    let _ = Vec::from_raw_parts(
-                        item.pResourceStatusData,
-                        item.NumEntries as usize,
-                        item.NumEntries as usize,
-                    );
-                }
-            }
-        }
         E_PDU_IT::PDU_IT_RSC_ID => {
             let item = p_item.cast::<PDU_RSC_ID_ITEM>();
+            // SAFETY: `ItemType` names an item that only `make_resource_id_item` allocates: a
+            // `Box<PDU_RSC_ID_ITEM>` whose entry array and each entry's ID array are `Vec`s with
+            // length and capacity equal to their counts, which `mem::forget` released. The caller
+            // frees an item once.
             unsafe {
                 let item = Box::from_raw(item);
                 if !item.pResourceIdDataArray.is_null() {
@@ -2376,6 +2452,9 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
         }
         E_PDU_IT::PDU_IT_RSC_CONFLICT => {
             let item = p_item.cast::<PDU_RSC_CONFLICT_ITEM>();
+            // SAFETY: `ItemType` names an item that only `make_conflict_item` allocates: a
+            // `Box<PDU_RSC_CONFLICT_ITEM>` whose `pRscConflictData` is a `Vec` with length and
+            // capacity `NumEntries`, which `mem::forget` released. The caller frees an item once.
             unsafe {
                 let item = Box::from_raw(item);
                 if !item.pRscConflictData.is_null() {
@@ -2389,6 +2468,10 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
         }
         E_PDU_IT::PDU_IT_UNIQUE_RESP_ID_TABLE => {
             let item = p_item.cast::<PDU_UNIQUE_RESP_ID_TABLE_ITEM>();
+            // SAFETY: `ItemType` names an item that only `make_unique_resp_table_item` allocates: a
+            // `Box<PDU_UNIQUE_RESP_ID_TABLE_ITEM>` whose entry array is a `Vec` with length and
+            // capacity `NumEntries` and whose entries' `pParams` are null or `Vec`s of
+            // `NumParamItems`. The caller frees an item once.
             unsafe {
                 let item = Box::from_raw(item);
                 if !item.pUniqueData.is_null() {
@@ -2411,6 +2494,12 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
         }
         E_PDU_IT::PDU_IT_RESULT => {
             let item = p_item.cast::<PDU_EVENT_ITEM>();
+            // SAFETY: `ItemType` names an item that only `make_event_item` allocates
+            // for a result: a `Box<PDU_EVENT_ITEM>` whose `pData` is a `Box<PDU_RESULT_DATA>`; its
+            // data bytes are a boxed slice of `NumDataBytes`, each flag field a boxed array of
+            // `NumFlagBytes` bytes, the extra info a `Box<PDU_EXTRA_INFO>` with boxed header and
+            // footer arrays of their counts, and each pointer is null where nothing was allocated.
+            // The caller frees an item once.
             unsafe {
                 let item = Box::from_raw(item);
                 if !item.pData.is_null() {
@@ -2453,6 +2542,9 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
         }
         E_PDU_IT::PDU_IT_STATUS => {
             let item = p_item.cast::<PDU_EVENT_ITEM>();
+            // SAFETY: `ItemType` names an item that only `make_event_item` allocates
+            // for a status: a `Box<PDU_EVENT_ITEM>` whose `pData` is a `Box<T_PDU_STATUS>`. The
+            // caller frees an item once.
             unsafe {
                 let item = Box::from_raw(item);
                 if !item.pData.is_null() {
@@ -2462,6 +2554,9 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
         }
         E_PDU_IT::PDU_IT_ERROR => {
             let item = p_item.cast::<PDU_EVENT_ITEM>();
+            // SAFETY: `ItemType` names an item that only `make_event_item` allocates
+            // for an error: a `Box<PDU_EVENT_ITEM>` whose `pData` is a `Box<PDU_ERROR_DATA>`. The
+            // caller frees an item once.
             unsafe {
                 let item = Box::from_raw(item);
                 if !item.pData.is_null() {
@@ -2469,17 +2564,14 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
                 }
             }
         }
-        E_PDU_IT::PDU_IT_INFO => {
-            let item = p_item.cast::<PDU_EVENT_ITEM>();
-            unsafe {
-                let item = Box::from_raw(item);
-                if !item.pData.is_null() {
-                    let _ = Box::from_raw(item.pData.cast::<PDU_RESULT_DATA>());
-                }
-            }
-        }
+        // No export of this mock allocates a resource-status or an information item (the status
+        // query fills an item the caller owns), so there is no layout to free: refuse them.
+        E_PDU_IT::PDU_IT_RSC_STATUS | E_PDU_IT::PDU_IT_INFO => return invalid_parameters(),
         E_PDU_IT::PDU_IT_PARAM => {
             let item = p_item.cast::<PDU_PARAM_ITEM>();
+            // SAFETY: `ItemType` names an item that only `make_param_item` allocates: a
+            // `Box<PDU_PARAM_ITEM>` whose `pComParamData` is a `Box<u32>`. The caller frees an item
+            // once.
             unsafe {
                 let item = Box::from_raw(item);
                 if !item.pComParamData.is_null() {
@@ -2487,11 +2579,39 @@ exported_fn!(PDUDestroyItem(p_item: *mut PDU_ITEM) -> T_PDU_ERROR {
                 }
             }
         }
-        _ => {
+        item_type if is_io_item_type(item_type) => {
+            // SAFETY: only IO item types reach this arm, and `PDUIoCtl` builds exactly those as a
+            // `Box<PDU_DATA_ITEM>` whose `pData` is a box of the payload that item type names: the
+            // programming voltage, event queue property or vehicle ID request payload for its own
+            // type, and a byte-array payload for every other IO type. The byte-array payload's own
+            // `pData` and the vehicle ID request's `pDestinationAddresses` are always null, so
+            // nothing hangs off them, and its preselection string is static and not freed. The
+            // caller frees an item once.
             unsafe {
-                let _ = Box::from_raw(p_item.cast::<PDU_ITEM>());
+                let item = Box::from_raw(p_item.cast::<PDU_DATA_ITEM>());
+                if !item.pData.is_null() {
+                    match item.ItemType {
+                        E_PDU_IT::PDU_IT_IO_PROG_VOLTAGE => {
+                            let _ = Box::from_raw(item.pData.cast::<PDU_IO_PROG_VOLTAGE_DATA>());
+                        }
+                        E_PDU_IT::PDU_IT_IO_EVENT_QUEUE_PROPERTY => {
+                            let _ = Box::from_raw(
+                                item.pData.cast::<PDU_IO_EVENT_QUEUE_PROPERTY_DATA>(),
+                            );
+                        }
+                        E_PDU_IT::PDU_IT_IO_VEHICLE_ID_REQUEST => {
+                            let _ = Box::from_raw(item.pData.cast::<PDU_IO_VEHICLE_ID_REQUEST>());
+                        }
+                        _ => {
+                            let _ = Box::from_raw(item.pData.cast::<PDU_IO_BYTEARRAY_DATA>());
+                        }
+                    }
+                }
             }
         }
+        // An item of any other type is not one this mock allocated; freeing it could free the
+        // wrong layout.
+        _ => return invalid_parameters(),
     }
 
     no_error()
@@ -2506,6 +2626,8 @@ exported_fn!(PDURegisterEventCallback(_h_mod: UNUM32, _h_cll: UNUM32, event_call
 
     // Invoke callback immediately for any already-pending events
     for event in pending_events {
+        // SAFETY: `event_callback_function` is the callback the caller just registered and
+        // guarantees valid to call; it is `None` or a function.
         unsafe { notify_data_available(event_callback_function, &event, api_tag) };
     }
 
@@ -2517,6 +2639,8 @@ exported_fn!(PDUGetObjectId(pdu_object_type: T_PDU_OBJT, p_shortname: *mut CHAR8
         return invalid_parameters();
     }
 
+    // SAFETY: `p_shortname` is non-null (checked at the top) and the caller guarantees it is a
+    // NUL-terminated string.
     let short_name = unsafe { std::ffi::CStr::from_ptr(p_shortname.cast()) }
         .to_str()
         .unwrap_or_default();
@@ -2545,6 +2669,8 @@ exported_fn!(PDUGetObjectId(pdu_object_type: T_PDU_OBJT, p_shortname: *mut CHAR8
         _ => return invalid_parameters(),
     };
 
+    // SAFETY: `p_pdu_object_id` is non-null (checked at the top) and the caller guarantees it is
+    // valid for a write.
     unsafe {
         *p_pdu_object_id = object_id;
     }
@@ -2552,18 +2678,26 @@ exported_fn!(PDUGetObjectId(pdu_object_type: T_PDU_OBJT, p_shortname: *mut CHAR8
 });
 
 exported_fn!(PDUGetModuleIds(p_module_id_list: *mut *mut PDU_MODULE_ITEM) -> T_PDU_ERROR {
+    // SAFETY: `set_out_ptr` checks `p_module_id_list` for null before it writes; the caller
+    // guarantees it is valid for a pointer write.
     unsafe { set_out_ptr(p_module_id_list, make_module_item()) }
 });
 
 exported_fn!(PDUGetResourceIds(h_mod: UNUM32, _p_resource_id_data: *mut PDU_RSC_DATA, p_resource_id_list: *mut *mut PDU_RSC_ID_ITEM) -> T_PDU_ERROR {
+    // SAFETY: `set_out_ptr` checks `p_resource_id_list` for null before it writes; the caller
+    // guarantees it is valid for a pointer write.
     unsafe { set_out_ptr(p_resource_id_list, make_resource_id_item(h_mod)) }
 });
 
 exported_fn!(PDUGetConflictingResources(_resource_id: UNUM32, _p_input_module_list: *mut PDU_MODULE_ITEM, p_output_conflict_list: *mut *mut PDU_RSC_CONFLICT_ITEM) -> T_PDU_ERROR {
+    // SAFETY: `set_out_ptr` checks `p_output_conflict_list` for null before it writes; the caller
+    // guarantees it is valid for a pointer write.
     unsafe { set_out_ptr(p_output_conflict_list, make_conflict_item()) }
 });
 
 exported_fn!(PDUGetUniqueRespIdTable(_h_mod: UNUM32, _h_cll: UNUM32, p_unique_resp_id_table: *mut *mut PDU_UNIQUE_RESP_ID_TABLE_ITEM) -> T_PDU_ERROR {
+    // SAFETY: `set_out_ptr` checks `p_unique_resp_id_table` for null before it writes; the caller
+    // guarantees it is valid for a pointer write.
     unsafe { set_out_ptr(p_unique_resp_id_table, make_unique_resp_table_item()) }
 });
 
@@ -2574,6 +2708,8 @@ exported_fn!(PDUSetUniqueRespIdTable(_h_mod: UNUM32, _h_cll: UNUM32, p_unique_re
         // with a null entry array when it is empty, which this accepts.
         return invalid_parameters();
     }
+    // SAFETY: `p_unique_resp_id_table` is non-null (checked above) and the caller guarantees the
+    // table, its entries and their ComParam items are valid, as `table_response_id` requires.
     let id = unsafe { table_response_id(p_unique_resp_id_table) };
     state().lock().expect("mock state poisoned").table_working = id;
     no_error()
@@ -2588,6 +2724,8 @@ exported_fn!(PDUModuleDisconnect(_h_mod: UNUM32) -> T_PDU_ERROR {
 });
 
 exported_fn!(PDUGetTimestamp(_h_mod: UNUM32, p_timestamp: *mut UNUM32) -> T_PDU_ERROR {
+    // SAFETY: `set_out` checks `p_timestamp` for null before it writes; the caller guarantees it is
+    // valid for a write.
     unsafe { set_out(p_timestamp, clock_now()) }
 });
 
@@ -2609,6 +2747,8 @@ exported_fn!(__mock_sim_ecu_control(command: *const c_char) -> UNUM32 {
     if command.is_null() {
         return 1;
     }
+    // SAFETY: `command` is non-null (checked above) and the caller guarantees it is a
+    // NUL-terminated string.
     let Ok(text) = unsafe { CStr::from_ptr(command) }.to_str() else {
         return 1;
     };
@@ -3461,6 +3601,9 @@ mod delivery_tests {
     fn destruct_waits_for_a_running_callback_and_stops_the_rest() {
         let _serial = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         mock_reset();
+        // SAFETY: `PDUConstruct` gets a null option string and an opaque API tag that it stores and
+        // hands back without dereferencing; `blocking_callback` has the `CALLBACKFNC` signature and
+        // only touches statics.
         unsafe {
             assert_eq!(
                 PDUConstruct(ptr::null_mut(), ptr::dangling_mut::<c_void>()),
@@ -3484,6 +3627,8 @@ mod delivery_tests {
         }
         let mut request = [0x22u8, 0xF1, 0x90];
         let mut handle = 0;
+        // SAFETY: `request` is a live array and `cop_data_size` is its length; the control and tag
+        // pointers are null, which the callee accepts, and `handle` is a live local it writes.
         unsafe {
             PDUStartComPrimitive(
                 MOCK_MODULE_HANDLE,
@@ -3506,6 +3651,8 @@ mod delivery_tests {
         let destruct = {
             let destructed = destructed.clone();
             std::thread::spawn(move || {
+                // SAFETY: `PDUDestruct` takes no arguments, so it has no memory precondition; the
+                // test thread holds the mock's serial lock until it joins this thread.
                 unsafe { PDUDestruct() };
                 destructed.store(true, Ordering::SeqCst);
             })
@@ -3770,6 +3917,8 @@ mod tester_present_tests {
         fn new() -> Self {
             let serial = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
             mock_reset();
+            // SAFETY: `PDUConstruct` gets a null option string and an opaque API tag that it stores
+            // and never dereferences; the test holds the mock's serial lock.
             unsafe {
                 assert_eq!(
                     PDUConstruct(ptr::null_mut(), ptr::dangling_mut::<c_void>()),
@@ -3808,6 +3957,8 @@ mod tester_present_tests {
                 pComParamData: (&mut value as *mut u32).cast(),
             };
             let status =
+                // SAFETY: `item` is a live local whose `pComParamData` points to `value`, a live
+                // `u32`, as its `PDU_PT_UNUM32` type says.
                 unsafe { PDUSetComParam(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE, &mut item) };
             assert_eq!(status, no_error(), "{name}");
         }
@@ -3826,6 +3977,8 @@ mod tester_present_tests {
                 ComParamClass: E_PDU_PC::PDU_PC_TESTER_PRESENT,
                 pComParamData: (&mut field as *mut PDU_PARAM_BYTEFIELD_DATA).cast(),
             };
+            // SAFETY: `item` is a live local whose `pComParamData` points to `field`, a live byte
+            // field whose `pDataArray` points to `data` with `ParamActLen` set to its length.
             unsafe { PDUSetComParam(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE, &mut item) }
         }
 
@@ -3836,6 +3989,9 @@ mod tester_present_tests {
         fn start(&self, cop_type: T_PDU_COPT, data: &[u8]) -> UNUM32 {
             let mut data = data.to_vec();
             let mut handle = 0;
+            // SAFETY: `data` is a live copy of the request and `cop_data_size` is its length; the
+            // control and tag pointers are null, which the callee accepts, and `handle` is a live
+            // local it writes.
             unsafe {
                 PDUStartComPrimitive(
                     MOCK_MODULE_HANDLE,
@@ -3905,6 +4061,8 @@ mod tester_present_tests {
 
         fn status_of(&self, h_cll: UNUM32, h_cop: UNUM32) -> E_PDU_STATUS {
             let (mut status, mut timestamp, mut extra) = (E_PDU_STATUS(0), 0, 0);
+            // SAFETY: `status`, `timestamp` and `extra` are live locals, each valid for the one
+            // write the callee makes to it.
             unsafe {
                 assert_eq!(
                     PDUGetStatus(
@@ -3941,6 +4099,8 @@ mod tester_present_tests {
 
     impl Drop for Rig {
         fn drop(&mut self) {
+            // SAFETY: `PDUDestruct` takes no arguments, so it has no memory precondition; `self`
+            // still holds the mock's serial lock.
             unsafe { PDUDestruct() };
             mock_reset();
         }
@@ -4016,6 +4176,9 @@ mod tester_present_tests {
         // A numeric value reads back; a wrong type or a field that is too long is refused.
         let mut item = ptr::null_mut();
         let time = standard_comparam_id("CP_TesterPresentTime").unwrap();
+        // SAFETY: `item` is a live local the callee stores a pointer to a `make_param_item`
+        // allocation in; the allocation is read while it exists and freed once by `PDUDestroyItem`,
+        // the last use.
         unsafe {
             assert_eq!(
                 PDUGetComParam(
@@ -4324,6 +4487,8 @@ mod tester_present_tests {
         let cop = rig.start(start_comm(), &[0x10, 0x02]);
         rig.finished(cop);
         rig.wait_for("the marker", Rig::marker_pending);
+        // SAFETY: `PDUDisconnect` takes handles and no pointers, so it has no memory precondition;
+        // `rig` holds the mock's serial lock.
         unsafe {
             assert_eq!(
                 PDUDisconnect(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE),
@@ -4349,6 +4514,8 @@ mod tester_present_tests {
         // Destroy forgets the ComParams too.
         let cop = rig.start(start_comm(), &[0x10, 0x02]);
         rig.finished(cop);
+        // SAFETY: `PDUDestroyComLogicalLink` takes handles and no pointers, so it has no memory
+        // precondition; `rig` holds the mock's serial lock.
         unsafe {
             assert_eq!(
                 PDUDestroyComLogicalLink(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE),
@@ -4388,6 +4555,8 @@ mod tester_present_tests {
         let cop = rig.start(start_comm(), &[0x10, 0x02]);
         rig.finished(cop);
         rig.wait_for("the marker", Rig::marker_pending);
+        // SAFETY: `PDUDestruct` takes no arguments, so it has no memory precondition; `rig` holds
+        // the mock's serial lock.
         unsafe { PDUDestruct() };
         let guard = state().lock().unwrap();
         assert!(guard.scheduled.is_empty());
@@ -4402,6 +4571,8 @@ mod tester_present_tests {
         rig.ecu(r#"{"inject_fault":{"fault":{"delay_response":{"ms":300}},"service":16}}"#);
         let cop = rig.start(start_comm(), &[0x10, 0x02]);
         assert!(!state().lock().unwrap().scheduled.is_empty());
+        // SAFETY: `PDUDisconnect` takes handles and no pointers, so it has no memory precondition;
+        // `rig` holds the mock's serial lock.
         unsafe {
             assert_eq!(
                 PDUDisconnect(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE),
@@ -4409,6 +4580,8 @@ mod tester_present_tests {
             );
         }
         // The link is used again before the old STARTCOMM ends.
+        // SAFETY: `PDUConnect` takes handles and no pointers, so it has no memory precondition;
+        // `rig` holds the mock's serial lock.
         unsafe {
             assert_eq!(
                 PDUConnect(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE),
@@ -4433,6 +4606,8 @@ mod tester_present_tests {
         let read = rig.start(E_PDU_COPT::PDU_COPT_SENDRECV, &[0x22, 0xF1, 0x90]);
         let cop = rig.start(start_comm(), &[0x10, 0x02]);
         assert_eq!(state().lock().unwrap().waiting.len(), 1);
+        // SAFETY: `PDUDestroyComLogicalLink` takes handles and no pointers, so it has no memory
+        // precondition; `rig` holds the mock's serial lock.
         unsafe {
             assert_eq!(
                 PDUDestroyComLogicalLink(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE),
@@ -4646,6 +4821,8 @@ mod tester_present_tests {
             pComParamData: (&mut value as *mut u32).cast(),
         };
         let status =
+            // SAFETY: `item` is a live local whose `pComParamData` points to `value`, a live `u32`,
+            // as its `PDU_PT_UNUM32` type says.
             unsafe { PDUSetComParam(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE, &mut item) };
         assert_eq!(status, invalid_parameters());
     }
@@ -4682,6 +4859,8 @@ mod tester_present_tests {
         rig.set_number("CP_P2Star", 50_000);
         rig.set_number("CP_RCByteOffset", 2);
         assert_eq!(state().lock().unwrap().rc78_active.handling, 0);
+        // SAFETY: `PDUConnect` takes handles and no pointers, so it has no memory precondition;
+        // `rig` holds the mock's serial lock.
         unsafe { PDUConnect(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE) };
         assert_eq!(state().lock().unwrap().rc78_active.handling, 2);
         rig.ecu(r#"{"inject_fault":{"fault":{"response_pending":{"count":1,"interval_ms":10}},"request":[16,3]}}"#);
@@ -4759,6 +4938,9 @@ mod tester_present_tests {
                 NumEntries: entries.len() as UNUM32,
                 pUniqueData: entries.as_mut_ptr(),
             };
+            // SAFETY: `table` is a live local whose `pUniqueData` points to `entries`, `NumEntries`
+            // live entries, whose `pParams` point to `params_one` and `params_two`, live items
+            // whose data point to `one` and `two`; all outlive the call.
             let status = unsafe {
                 PDUSetUniqueRespIdTable(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE, &mut table)
             };
@@ -4789,6 +4971,9 @@ mod tester_present_tests {
             };
             let mut data = request.to_vec();
             let mut handle = 0;
+            // SAFETY: `data` is a live copy of the request and `cop_data_size` is its length;
+            // `control` is a live local whose flag bytes are null or point to `bytes`,
+            // `NumFlagBytes` long; the tag is null and `handle` is a live local the callee writes.
             unsafe {
                 PDUStartComPrimitive(
                     MOCK_MODULE_HANDLE,
@@ -4823,7 +5008,13 @@ mod tester_present_tests {
         /// The header, whether there is a footer, and the data bytes of an event as the item
         /// the library hands out; frees the item (the data, flags, header once each).
         fn item_of(event: &PendingEvent) -> (Option<Vec<u8>>, bool, Vec<u8>) {
+            // SAFETY: `make_event_item` has no precondition; it returns a fresh allocation that
+            // this function frees below.
             let item = unsafe { make_event_item(event.clone()) };
+            // SAFETY: `item` is the live allocation `make_event_item` just returned for a result,
+            // so `pData` is a valid `PDU_RESULT_DATA`; the header is `NumHeaderBytes` (asserted 4)
+            // long and the data bytes `NumDataBytes` long. `PDUDestroyItem` frees the item once,
+            // after the last read.
             unsafe {
                 let data = &*(*item).pData.cast::<PDU_RESULT_DATA>();
                 let extra = data.pExtraInfo.as_ref().map(|extra| {
@@ -4847,6 +5038,9 @@ mod tester_present_tests {
         fn start_with(request: &[u8], control: *mut PDU_COP_CTRL_DATA) -> UNUM32 {
             let mut data = request.to_vec();
             let mut handle = 0;
+            // SAFETY: `control` is null or points to a live `PDU_COP_CTRL_DATA` that the caller
+            // keeps for the call; `data` is a live copy of the request and `cop_data_size` is its
+            // length; the tag is null and `handle` is a live local the callee writes.
             unsafe {
                 PDUStartComPrimitive(
                     MOCK_MODULE_HANDLE,
@@ -4937,6 +5131,8 @@ mod tester_present_tests {
             set_table(Some(0x7E8));
             assert_eq!(state().lock().unwrap().table_working, Some(0x7E8));
             assert_eq!(state().lock().unwrap().table_active, None);
+            // SAFETY: `PDUConnect` takes handles and no pointers, so it has no memory precondition;
+            // `rig` holds the mock's serial lock.
             unsafe { PDUConnect(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE) };
             assert_eq!(state().lock().unwrap().table_active, Some(0x7E8));
             // A later table is active at the next UPDATEPARAM.
@@ -4946,6 +5142,8 @@ mod tester_present_tests {
             assert_eq!(state().lock().unwrap().table_active, None);
             set_table(Some(0x7E8));
             update_param(&rig);
+            // SAFETY: `PDUDestroyComLogicalLink` takes handles and no pointers, so it has no memory
+            // precondition; `rig` holds the mock's serial lock.
             unsafe { PDUDestroyComLogicalLink(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE) };
             assert_eq!(state().lock().unwrap().table_active, None);
             assert_eq!(state().lock().unwrap().table_working, None);
@@ -4955,6 +5153,8 @@ mod tester_present_tests {
         fn a_table_set_after_connect_without_an_updateparam_keeps_the_connect_time_id() {
             let rig = Rig::new();
             // Nothing active at connect: no header, though the working buffer has an id.
+            // SAFETY: `PDUConnect` takes handles and no pointers, so it has no memory precondition;
+            // `rig` holds the mock's serial lock.
             unsafe { PDUConnect(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE) };
             set_table(Some(0x7E8));
             let mut flag = FLAG_SET.to_vec();
@@ -4962,6 +5162,8 @@ mod tester_present_tests {
             let handle = start_with(SESSION, &mut control);
             assert_eq!(item_of(results(&until_finished(handle))[0]).0, None);
             // An id active at connect stays until the next UPDATEPARAM.
+            // SAFETY: `PDUConnect` takes handles and no pointers, so it has no memory precondition;
+            // `rig` holds the mock's serial lock.
             unsafe { PDUConnect(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE) };
             set_table(Some(0x7E9));
             let handle = start_with(SESSION, &mut control);
@@ -5018,6 +5220,8 @@ mod tester_present_tests {
             let rig = Rig::new();
             set_table(Some(u32::MAX));
             assert_eq!(state().lock().unwrap().table_working, None);
+            // SAFETY: a null table pointer is the case under test; `PDUSetUniqueRespIdTable` checks
+            // it before it reads.
             let status = unsafe {
                 PDUSetUniqueRespIdTable(
                     MOCK_MODULE_HANDLE,
@@ -5232,6 +5436,9 @@ mod tester_present_tests {
                 });
                 let mut bytes = data.to_vec();
                 let mut handle = 0;
+                // SAFETY: `bytes` is a live copy of the request and `cop_data_size` is its length;
+                // `control` is a live local, or `None` giving a null pointer; the tag is null and
+                // `handle` is a live local the callee writes.
                 unsafe {
                     PDUStartComPrimitive(
                         MOCK_MODULE_HANDLE,
@@ -5409,6 +5616,9 @@ mod tester_present_tests {
             // PDUGetComParam reads the working buffer.
             let mut item = ptr::null_mut();
             let id = standard_comparam_id("CP_TransmitIndEnable").unwrap();
+            // SAFETY: `item` is a live local the callee stores a pointer to a `make_param_item`
+            // allocation in; the allocation is read while it exists and freed once by
+            // `PDUDestroyItem`, the last use.
             unsafe {
                 assert_eq!(
                     PDUGetComParam(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE, id, &mut item),
@@ -5442,6 +5652,8 @@ mod tester_present_tests {
                 pComParamData: (&mut field as *mut PDU_PARAM_BYTEFIELD_DATA).cast(),
             };
             let status =
+                // SAFETY: `item` is a live local; its byte-field type is refused before the callee
+                // reads `pComParamData`, which points to the live `field`.
                 unsafe { PDUSetComParam(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE, &mut item) };
             assert_eq!(status, invalid_parameters());
         }
@@ -5463,6 +5675,10 @@ mod tester_present_tests {
             let mut flags = Vec::new();
             for _ in 0..2 {
                 let mut item = ptr::null_mut();
+                // SAFETY: `item` is a live local the callee stores a pointer to a `make_event_item`
+                // result allocation in; the item, its data and its flag bytes are read while they
+                // exist and freed once by `PDUDestroyItem`, the last use; the result has `RxFlag`
+                // of four bytes (asserted).
                 unsafe {
                     assert_eq!(
                         PDUGetEventItem(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE, &mut item),
@@ -5497,7 +5713,12 @@ mod tester_present_tests {
                     .find(|e| matches!(e.kind, EventKind::Result(_)))
                     .unwrap()
                     .clone();
+                // SAFETY: `make_event_item` has no precondition; it returns a fresh allocation that
+                // is freed below.
                 let item = unsafe { make_event_item(event) };
+                // SAFETY: `item` is the live allocation `make_event_item` just returned for a
+                // result, so `pData` is a valid `PDU_RESULT_DATA`; `PDUDestroyItem` frees the item
+                // once, after the last read.
                 unsafe {
                     let data = &*(*item).pData.cast::<PDU_RESULT_DATA>();
                     let read = (
@@ -5566,7 +5787,12 @@ mod tester_present_tests {
             assert_eq!(Some(events[1].timestamp), events[3].tx_done);
             assert_eq!(events[2].timestamp, events[3].timestamp);
             let header = |event: &PendingEvent| {
+                // SAFETY: `make_event_item` has no precondition; it returns a fresh allocation that
+                // is freed below.
                 let item = unsafe { make_event_item(event.clone()) };
+                // SAFETY: `item` is the live allocation `make_event_item` just returned for a
+                // result, so `pData` is a valid `PDU_RESULT_DATA`, and its header is four bytes
+                // (asserted); `PDUDestroyItem` frees the item once, after the last read.
                 unsafe {
                     let hcop = (*item).hCop;
                     let data = &*(*item).pData.cast::<PDU_RESULT_DATA>();
@@ -5782,6 +6008,8 @@ mod tester_present_tests {
                 ComParamClass: E_PDU_PC::PDU_PC_COM,
                 pComParamData: (&mut value as *mut u32).cast(),
             };
+            // SAFETY: `item` is a live local whose `pComParamData` points to `value`, a live `u32`,
+            // as its `PDU_PT_UNUM32` type says.
             unsafe { PDUSetComParam(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE, &mut item) }
         }
 
@@ -5799,6 +6027,8 @@ mod tester_present_tests {
             let rig = Rig::new();
             set(&rig, 1, 1);
             assert_eq!(state().lock().unwrap().ind_active, Indications::default());
+            // SAFETY: `PDUConnect` takes handles and no pointers, so it has no memory precondition;
+            // `rig` holds the mock's serial lock.
             unsafe { PDUConnect(MOCK_MODULE_HANDLE, MOCK_LOGICAL_LINK_HANDLE) };
             let both = Indications {
                 transmit: true,

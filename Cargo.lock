@@ -1758,6 +1758,7 @@ dependencies = [
  "libc",
  "ngr-hw-checks",
  "ngr-library-resolver",
+ "ngr-server-harness",
  "portable-atomic",
  "postcard",
  "serde_json",

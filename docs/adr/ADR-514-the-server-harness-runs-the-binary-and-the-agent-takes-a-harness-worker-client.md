@@ -1,7 +1,7 @@
 # ADR-514: The Server Harness Runs the Binary, and the Agent Takes a Worker Client from a Harness
 
 **Date:** 2026-11-29
-**Status:** Accepted
+**Status:** Accepted (item 4 refined by ADR-515: a worker supply by type parameter, the locks kept, a worker the shell does not own)
 **Affects:** `crates/ngr-server-harness` (new), `crates/server/tests/postgres/`, `crates/agent` (`intake::Parts`, `connect`), `crates/ngr-hw-checks`, design 13.5 "Device requirements", `crates/ngr-hw-checks/docs/hardware-profile.md`; ADR-247, ADR-275, ADR-334, ADR-397, ADR-458, ADR-491
 
 ## Context

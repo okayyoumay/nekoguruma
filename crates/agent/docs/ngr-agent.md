@@ -2504,3 +2504,15 @@ delegating, so a production call is unchanged. A client that holds the worker's 
 (`ngr_hw_checks::guard::GuardedClient`, design 13.5): the link set-up then neither lists, connects
 nor disconnects the module, a failed open never disconnects it, and its owner closes it. The default
 (`None`) is the production behaviour: the job opens and closes the worker's only module.
+
+The shell a job runs in (`vci_shell`, ADR-397) takes the job's locks and then asks a worker supply
+(`vci_shell::WorkerSupply`, ADR-515) for the worker. The agent's supply, `LaunchedWorkers`,
+launches the worker build for the VCI's API and owns its process, which the shell stops when the
+job ends. The intake and the control-channel session are generic over the supply, and
+`connect::run` uses `LaunchedWorkers` with the registration definitions' lookup. With the
+`harness-worker` cargo feature, which only `ngr-hw-checks` turns on, `connect::run_with` runs the
+same session with a supply and a VCI lookup the caller gives, and `vci_shell::Supplied::not_owned`
+builds a worker the supply keeps: the hardware harness hands every job its guarded client that
+way (design 13.5 "Guarded VCI access"). The shell stops no such worker (`WorkerEnd::NotOwned`);
+a job that confirmed its link closed releases its locks, and one that did not keeps them until
+the agent exits (ADR-258). An agent built without the feature has neither function.

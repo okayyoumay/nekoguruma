@@ -29,6 +29,8 @@ portable-atomic = { workspace = true }
 [dev-dependencies]
 # tests/hw_open.rs opens the check harness's device through this service.
 ngr-hw-checks = { path = "../ngr-hw-checks" }
+# tests/agent_run_with_end_to_end.rs starts the server binary and registers the agent through it.
+ngr-server-harness = { workspace = true }
 # tests/agent_end_to_end.rs runs an agent job against this service.
 agent = { path = "../agent" }
 diag-ir = { workspace = true }

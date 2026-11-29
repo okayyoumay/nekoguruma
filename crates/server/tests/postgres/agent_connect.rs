@@ -569,6 +569,21 @@ impl Agent {
         child.wait().unwrap();
     }
 
+    /// Kills the process and everything it started (SIGKILL to its process group) and waits for
+    /// it, as a power loss would: the agent must have been started in a group of its own.
+    #[cfg(unix)]
+    #[allow(
+        unsafe_code,
+        reason = "libc FFI with no safe std equivalent: `killpg` sends a signal (ADR-502)"
+    )]
+    pub(crate) fn kill_group(&mut self) {
+        let mut child = self.child.take().unwrap();
+        // SAFETY: `killpg` takes a process group ID and a signal number and touches no memory.
+        let result = unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
+        assert_eq!(result, 0, "the agent's process group is gone");
+        child.wait().unwrap();
+    }
+
     pub(crate) fn running(&mut self) -> bool {
         self.child
             .as_mut()

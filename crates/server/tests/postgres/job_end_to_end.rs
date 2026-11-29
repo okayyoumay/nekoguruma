@@ -19,6 +19,7 @@
 //!
 //! The ECU's state is kept in a file, since each job launches a worker of its own.
 
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -238,6 +239,8 @@ impl Lab {
         let child = self
             .env
             .command_with(&sim.agent_exe, &args)
+            // A group of its own, so that a test can end the agent and its worker together.
+            .process_group(0)
             .env("VCI_CONFIG_PATH", &sim.config)
             .env("NGR_J2534_DEFINITION_DIR", &sim.definitions)
             .env_remove("VCI_SERVICE_INSECURE_NO_AUTH")
@@ -279,6 +282,15 @@ impl Lab {
                 "timed out waiting for {what}; the agent says:\n{}",
                 agent.log_text()
             );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Waits until the hub no longer holds the agent's connection.
+    async fn until_disconnected(&self) {
+        let deadline = Instant::now() + LIMIT;
+        while self.is_connected().await {
+            assert!(Instant::now() < deadline, "the server kept the connection");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -526,6 +538,106 @@ async fn an_acquisition_job_and_a_write_job_created_through_the_web_api_run_on_t
     );
     assert_eq!(sim.coding(), CODING_AFTER);
 
+    let status = agent.stop().await;
+    assert_eq!(status, Some(0), "{}", agent.log_text());
+    lab.finish().await;
+}
+
+/// An agent killed while a job runs, with its worker, is started again: its `connect` finds the job
+/// in its received-jobs ledger, goes on from the job's journal in the default journal directory
+/// (nothing tells it where that is) and the job completes with its result (design 5.3, 5.6, 8.2.5;
+/// ADR-513). The ECU keeps the first VIN read of the acquisition pending, so the run has begun, with
+/// its run start journaled, and waits when the agent is killed; the read is not held again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_acquisition_job_goes_on_from_its_journal_when_the_agent_is_killed_and_started_again() {
+    let sim = Sim::new().await;
+    let lab = Lab::new().await;
+    let addr = lab.addr();
+    let cookie = login(addr, "alice").await;
+    // The acquisition's reads are declared safe to repeat, so a run that was cut off is a plain
+    // start: it goes on from its journal by running the program again from its first instruction.
+    let mut program = sim_worker::program();
+    program.sections = vec![diag_ir::Section {
+        start_pc: 0,
+        end_pc: program.code.len() as u32,
+        interruptible: diag_ir::Interruptible::Yes,
+        idempotency: diag_ir::Idempotency::Safe,
+        expected_millis: 0,
+    }];
+    let acquisition = sim_worker::document(&program);
+    let reply = put_document(addr, &cookie, &acquisition).await;
+    assert_eq!(reply.status / 100, 2, "{} {}", reply.head, reply.body);
+    // The next read of the VIN gets a long run of response-pending answers.
+    fictional_ecm::send(
+        &sim.control_dir(),
+        "001",
+        r#"{"command": "inject_fault", "request": [34, 241, 144],
+            "fault": {"response_pending": {"count": 300, "interval_ms": 300}}}"#,
+    );
+    let mut agent = lab.start_agent(&sim);
+    lab.until("the agent to connect", &mut agent, || async {
+        lab.is_connected().await
+    })
+    .await;
+    let job = create(
+        &lab,
+        &cookie,
+        "acquire",
+        &request("acquire", &lab.agent_id, &acquisition),
+    )
+    .await;
+    // The run has begun and is waiting for the VIN: the server has `running`, and the worker has
+    // sent the read.
+    lab.until("the run to wait for the VIN", &mut agent, || async {
+        lab.event_states(&job).await == ["received", "running"]
+            && sim
+                .requests()
+                .iter()
+                .any(|line| line.eq_ignore_ascii_case("uds 22 F190"))
+    })
+    .await;
+    let state = lab.env.state.path();
+    let journal = state.join("journal").join(format!("{job}.g1.journal"));
+    assert!(journal.is_file(), "the run left no journal");
+    let ledger = std::fs::read_dir(state.join("registration"))
+        .unwrap()
+        .any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".received-jobs.v1")
+        });
+    assert!(ledger, "the job is in the received-jobs ledger");
+    let before = std::fs::read(&journal).unwrap();
+
+    agent.kill_group();
+    lab.until_disconnected().await;
+    assert_eq!(
+        std::fs::read(&journal).unwrap(),
+        before,
+        "nothing writes the journal while no agent runs"
+    );
+
+    // Started again, the agent takes the job from its ledger and runs it on from the journal.
+    let mut agent = lab.start_agent(&sim);
+    lab.until_completed(&job, &mut agent).await;
+    let states = lab.event_states(&job).await;
+    assert_eq!(states.first().map(String::as_str), Some("received"));
+    assert_eq!(states.last().map(String::as_str), Some("completed"));
+    assert_eq!(
+        states.iter().filter(|state| *state == "running").count(),
+        2,
+        "the run that began before the kill and the one after it each report running: {states:?}"
+    );
+    let mut vin = vec![0x62, 0xF1, 0x90];
+    vin.extend_from_slice(VIN.as_bytes());
+    let acquired = lab.result(&job, &mut agent).await;
+    assert_eq!(
+        acquired.stack,
+        [Value::Bytes(vin), Value::Bytes(vec![0x7F, 0x22, 0x31])]
+    );
+    assert_eq!(lab.created_rows(&job).await, "1");
     let status = agent.stop().await;
     assert_eq!(status, Some(0), "{}", agent.log_text());
     lab.finish().await;

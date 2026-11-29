@@ -87,7 +87,10 @@ use crate::runner::{
     run_program_journaled,
 };
 use crate::uploader::SharedLedger;
-use crate::vci_shell::{ShellRun, VciLookup, VciShell, VciShellError, WorkerEnd, run_on_vci};
+use crate::vci_shell::{
+    LaunchedWorkers, ShellRun, VciLookup, VciShell, VciShellError, WorkerEnd, WorkerSupply,
+    run_on_vci_with,
+};
 
 /// How many attempts one fetch makes (with the back-off between them) before the server counts
 /// as unavailable for this round.
@@ -158,10 +161,13 @@ impl Objects for Fetcher {
 }
 
 /// What the intake works with.
-pub struct Parts {
+pub struct Parts<S = LaunchedWorkers> {
     pub objects: Arc<dyn Objects>,
     pub plans: Arc<dyn PlanSource + Send + Sync>,
     pub vcis: Arc<dyn VciLookup + Send + Sync>,
+    /// Where a job's worker comes from once its locks are held: [`LaunchedWorkers`] in the agent,
+    /// a hardware check's own supply under it (ADR-514 item 4).
+    pub workers: Arc<S>,
     pub mode: OperatingMode,
     /// Where journals and communication logs go: the journal directory of the mode.
     pub journal_dir: DirSource,
@@ -176,7 +182,7 @@ pub struct Parts {
     pub resume: Resume,
 }
 
-impl std::fmt::Debug for Parts {
+impl<S> std::fmt::Debug for Parts<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Parts").finish_non_exhaustive()
     }
@@ -335,7 +341,7 @@ impl Drop for Ended {
 }
 
 /// Starts the intake task. Needs a running tokio runtime with several threads (a run needs one).
-pub fn start(mut parts: Parts) -> (Arc<JobIntake>, Handle) {
+pub fn start<S: WorkerSupply>(mut parts: Parts<S>) -> (Arc<JobIntake>, Handle) {
     let queue = Arc::new(Queue::default());
     // The held jobs are served first, in the ledger's order (ADR-513 item 1).
     queue.lock().ready.extend(
@@ -584,8 +590,8 @@ enum FailureKind {
 }
 
 /// The task's state.
-struct Worker {
-    parts: Parts,
+struct Worker<S> {
+    parts: Parts<S>,
     queue: Arc<Queue>,
     stop: Stop,
     /// Ends the record holds unreported that were appended in this start: appended once per start,
@@ -605,7 +611,7 @@ struct Worker {
     lock_wait: Duration,
 }
 
-impl Worker {
+impl<S: WorkerSupply> Worker<S> {
     async fn run(self) {
         loop {
             if self.stop.is_set() {
@@ -1125,43 +1131,48 @@ impl Worker {
                 };
                 let job = job.with_cancel(job_cancel);
                 let resume = mode.resume;
-                let run = run_on_vci(
-                    shell,
-                    writes,
-                    lock_cancel,
-                    move |source, vci, guards| async move {
-                        locked.store(true, Ordering::Relaxed);
-                        let job = job.with_vci(vci);
-                        let JobRun {
-                            result,
-                            guards,
-                            comm_log,
-                        } = if resume {
-                            resume_program_journaled(
-                                source,
-                                &link,
-                                job,
-                                JobLimits::default(),
-                                setup,
+                let supply = Arc::clone(&self.parts.workers);
+                let run = async move {
+                    run_on_vci_with(
+                        &*supply,
+                        shell,
+                        writes,
+                        lock_cancel,
+                        move |source, vci, guards| async move {
+                            locked.store(true, Ordering::Relaxed);
+                            let job = job.with_vci(vci);
+                            let JobRun {
+                                result,
                                 guards,
-                                Some(first),
-                            )
-                            .await
-                        } else {
-                            run_program_journaled(
-                                source,
-                                &link,
-                                job,
-                                JobLimits::default(),
-                                setup,
-                                guards,
-                                Some(first),
-                            )
-                            .await
-                        };
-                        (result, guards, comm_log)
-                    },
-                );
+                                comm_log,
+                            } = if resume {
+                                resume_program_journaled(
+                                    source,
+                                    &link,
+                                    job,
+                                    JobLimits::default(),
+                                    setup,
+                                    guards,
+                                    Some(first),
+                                )
+                                .await
+                            } else {
+                                run_program_journaled(
+                                    source,
+                                    &link,
+                                    job,
+                                    JobLimits::default(),
+                                    setup,
+                                    guards,
+                                    Some(first),
+                                )
+                                .await
+                            };
+                            (result, guards, comm_log)
+                        },
+                    )
+                    .await
+                };
                 let standing_key = key.clone();
                 let first_run = mode.first_run();
                 self.supervise(
@@ -1177,28 +1188,33 @@ impl Worker {
             Prepared::Identification { plan } => {
                 let comm_log =
                     comm_log.expect("the section above made the log of an identification");
-                let run = run_on_vci(
-                    shell,
-                    false,
-                    lock_cancel,
-                    move |source, vci, guards| async move {
-                        locked.store(true, Ordering::Relaxed);
-                        let run = run_identification(
-                            source,
-                            *plan,
-                            JobLimits::default(),
-                            guards,
-                            Some(comm_log),
-                            Some(vci),
-                            // No VCI profile gives the agent margins.
-                            VciMargins::default(),
-                            job_cancel,
-                            Some(first),
-                        )
-                        .await;
-                        (run.result, run.guards, run.comm_log)
-                    },
-                );
+                let supply = Arc::clone(&self.parts.workers);
+                let run = async move {
+                    run_on_vci_with(
+                        &*supply,
+                        shell,
+                        false,
+                        lock_cancel,
+                        move |source, vci, guards| async move {
+                            locked.store(true, Ordering::Relaxed);
+                            let run = run_identification(
+                                source,
+                                *plan,
+                                JobLimits::default(),
+                                guards,
+                                Some(comm_log),
+                                Some(vci),
+                                // No VCI profile gives the agent margins.
+                                VciMargins::default(),
+                                job_cancel,
+                                Some(first),
+                            )
+                            .await;
+                            (run.result, run.guards, run.comm_log)
+                        },
+                    )
+                    .await
+                };
                 // An identification run keeps no journal.
                 self.supervise(
                     key,
@@ -1728,6 +1744,15 @@ fn log_run_end(comm_log: &CommLogStatus, worker_end: &WorkerEnd) {
         WorkerEnd::MayStillHold(error) => tracing::error!(
             external = external(error),
             "the worker may still hold the VCI; its locks stay held"
+        ),
+        WorkerEnd::NotOwned {
+            link_unconfirmed: false,
+        } => {}
+        WorkerEnd::NotOwned {
+            link_unconfirmed: true,
+        } => tracing::error!(
+            "the job did not confirm its link closed on a worker it does not own; its locks stay \
+             held"
         ),
     }
 }

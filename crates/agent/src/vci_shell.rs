@@ -17,10 +17,12 @@ use std::time::Duration;
 
 use worker_host::service::{LaunchOptions, OperatingMode, ServiceError, Stopped, WorkerLayout};
 
+use crate::client::WorkerSource;
 use crate::comm_log::{CommLogStatus, VciFacts};
 use crate::guards::{GuardError, GuardSetup, JobGuards};
 use crate::launch::{
-    Api, LaunchError, Registered, RegisteredError, RelaunchingWorker, launch_worker, registered_api,
+    Api, LaunchError, Registered, RegisteredError, RelaunchingWorker, WorkerSlot, launch_worker,
+    registered_api,
 };
 use crate::runner::JobError;
 
@@ -70,6 +72,90 @@ pub struct VciRoute {
     pub workers: PathBuf,
     /// The device's lock directory. The lock files are created in it under the VCI's name.
     pub locks: PathBuf,
+}
+
+/// Where a job's worker comes from once its locks are held (ADR-514 item 4). The shell takes
+/// the locks, asks the supply for a worker and runs the job on what it gives.
+///
+/// The agent's own supply is [`LaunchedWorkers`], which launches the worker build for the VCI's
+/// API and owns its process. A hardware check gives a supply of its own, whose worker client
+/// passes every call through its guard (design 13.5 "Guarded VCI access"); it is built with
+/// [`Supplied::not_owned`], which exists only with the `harness-worker` feature, so an agent
+/// built without it can be handed no other worker.
+pub trait WorkerSupply: Send + Sync + 'static {
+    /// The worker source the job runs on.
+    type Source: WorkerSource;
+
+    /// The worker for a job on the VCI `vci`, whose route the lookup gave.
+    fn supply(
+        &self,
+        vci: &str,
+        route: &VciRoute,
+        mode: OperatingMode,
+    ) -> impl Future<Output = Result<Supplied<Self::Source>, VciShellError>> + Send;
+}
+
+/// A worker a [`WorkerSupply`] gives: its source, the VCI's facts, and the worker's process when
+/// the shell owns it.
+#[derive(Debug)]
+pub struct Supplied<S> {
+    source: S,
+    facts: VciFacts,
+    /// The process the shell stops once the job ends; `None` when the supply owns the worker.
+    process: Option<WorkerSlot>,
+}
+
+impl<S> Supplied<S> {
+    /// A worker whose process the supply owns: the shell stops nothing when the job ends, and the
+    /// supply ends the worker. When the job leaves its link unconfirmed, the job's locks stay
+    /// held until this process exits, as for a worker that may still hold the VCI.
+    #[cfg(any(feature = "harness-worker", test))]
+    pub fn not_owned(source: S, facts: VciFacts) -> Self {
+        Self {
+            source,
+            facts,
+            process: None,
+        }
+    }
+}
+
+/// The agent's [`WorkerSupply`]: launches the worker build for the VCI's API from the route's
+/// worker directory and owns its process, which starts again when it exits (ADR-394).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LaunchedWorkers;
+
+impl WorkerSupply for LaunchedWorkers {
+    type Source = RelaunchingWorker;
+
+    async fn supply(
+        &self,
+        vci: &str,
+        route: &VciRoute,
+        mode: OperatingMode,
+    ) -> Result<Supplied<RelaunchingWorker>, VciShellError> {
+        let worker = launch_worker(
+            route.api,
+            vci,
+            mode,
+            &WorkerLayout {
+                root: route.workers.clone(),
+            },
+            &LaunchOptions::default(),
+            None,
+        )
+        .await?;
+        let facts = VciFacts {
+            api: route.api,
+            long_size: worker.long_size,
+        };
+        let source = RelaunchingWorker::new(worker.recipe, worker.process, worker.client);
+        let process = Some(source.slot());
+        Ok(Supplied {
+            source,
+            facts,
+            process,
+        })
+    }
 }
 
 /// Finds the [`VciRoute`] of the VCI an instruction names. Tests replace it.
@@ -180,6 +266,10 @@ pub enum WorkerEnd {
     /// The stop failed with the job's link unconfirmed: the worker may still hold the VCI, and
     /// the guards stay locked until this process exits.
     MayStillHold(ServiceError),
+    /// The worker's supply owns it, so the shell stopped nothing (ADR-514 item 4). With
+    /// `link_unconfirmed` the job did not confirm its link closed: the worker may still hold the
+    /// VCI, and the guards stay locked until this process exits.
+    NotOwned { link_unconfirmed: bool },
 }
 
 /// A job that ran in the shell.
@@ -226,16 +316,26 @@ pub async fn run_on_vci<T, Fut>(
 where
     Fut: Future<Output = JobOutcome<T>>,
 {
+    run_on_vci_with(&LaunchedWorkers, shell, writes, cancel, job).await
+}
+
+/// [`run_on_vci`] with the worker from `supply` (ADR-514 item 4).
+pub(crate) async fn run_on_vci_with<W, T, Fut>(
+    supply: &W,
+    shell: VciShell,
+    writes: bool,
+    cancel: Arc<AtomicBool>,
+    job: impl FnOnce(W::Source, VciFacts, JobGuards) -> Fut,
+) -> Result<ShellRun<T>, VciShellError>
+where
+    W: WorkerSupply,
+    Fut: Future<Output = JobOutcome<T>>,
+{
     let VciShell { vci, mode, route } = shell;
-    let VciRoute {
-        api,
-        workers,
-        locks,
-    } = route;
     // The per-VCI lock, and the reprogramming slot for a program that writes (design 8.8.1). The
     // wait polls a file lock, so it runs off the runtime's threads.
     let guard_setup = GuardSetup {
-        dir: locks,
+        dir: route.locks.clone(),
         vci: vci.clone(),
     };
     // A future dropped mid-wait (a `select!`, a timeout, a stop) leaves the blocking task
@@ -260,20 +360,19 @@ where
             GuardError::Cancelled => VciShellError::Cancelled,
             error => VciShellError::Guards(error),
         })?;
-    let worker = launch_worker(
-        api,
-        &vci,
-        mode,
-        &WorkerLayout { root: workers },
-        &LaunchOptions::default(),
-        None,
-    )
-    .await?;
+    let Supplied {
+        source,
+        facts,
+        process,
+    } = supply.supply(&vci, &route, mode).await?;
     // A cancel set while the worker launched: stop it and give the locks back without a job.
     if cancel.load(Ordering::Relaxed) {
         // The job never ran, so no link was opened: the guards are not marked, and a failed
-        // stop leaves nothing for them to keep.
-        if let Err(error) = worker.process.stop(STOP_GRACE).await {
+        // stop leaves nothing for them to keep. A worker the supply owns is its to end.
+        drop(source);
+        if let Some(process) = process.as_ref().and_then(take_process)
+            && let Err(error) = process.stop(STOP_GRACE).await
+        {
             tracing::warn!(
                 error = &error as &dyn std::error::Error,
                 "the worker of a cancelled launch did not stop cleanly"
@@ -282,36 +381,36 @@ where
         drop(guards);
         return Err(VciShellError::Cancelled);
     }
-    let facts = VciFacts {
-        api,
-        long_size: worker.long_size,
-    };
     // The run owns the worker's process through its source, which starts a new worker if the
     // current one exits (ADR-394); the process in the slot is the one to stop at the end.
-    let source = RelaunchingWorker::new(worker.recipe, worker.process, worker.client);
-    let slot = source.slot();
     let (result, mut guards, comm_log) = job(source, facts, guards).await;
     // The job has closed its link whatever the result, unless its guards say otherwise
     // (ADR-258). A stop that reaped the worker means the worker no longer holds the link; a
     // vendor device server may still hold the device a while, which the next open detects.
-    let process = slot
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .expect("the run leaves its worker's process in the slot");
-    let worker_end = match process.stop(STOP_GRACE).await {
-        Ok(Stopped::Exited) => {
-            guards.worker_gone();
-            WorkerEnd::Exited
+    let worker_end = match process {
+        Some(slot) => {
+            let process =
+                take_process(&slot).expect("the run leaves its worker's process in the slot");
+            match process.stop(STOP_GRACE).await {
+                Ok(Stopped::Exited) => {
+                    guards.worker_gone();
+                    WorkerEnd::Exited
+                }
+                Ok(Stopped::Killed) => {
+                    guards.worker_gone();
+                    WorkerEnd::Killed
+                }
+                // The worker's state is unknown: with an unconfirmed link, the guards stay locked
+                // when dropped, until this process exits.
+                Err(error) if guards.link_unconfirmed() => WorkerEnd::MayStillHold(error),
+                Err(error) => WorkerEnd::NotClean(error),
+            }
         }
-        Ok(Stopped::Killed) => {
-            guards.worker_gone();
-            WorkerEnd::Killed
-        }
-        // The worker's state is unknown: with an unconfirmed link, the guards stay locked when
-        // dropped, until this process exits.
-        Err(error) if guards.link_unconfirmed() => WorkerEnd::MayStillHold(error),
-        Err(error) => WorkerEnd::NotClean(error),
+        // The supply ends its worker. With an unconfirmed link the guards stay locked when
+        // dropped, as for a worker that may still hold the VCI.
+        None => WorkerEnd::NotOwned {
+            link_unconfirmed: guards.link_unconfirmed(),
+        },
     };
     // Released only now: either the worker was reaped, or its stop failed after a confirmed
     // close, so its link is closed either way.
@@ -323,8 +422,15 @@ where
     })
 }
 
+/// The process in `slot`, taken out of it.
+fn take_process(slot: &WorkerSlot) -> Option<worker_host::service::WorkerProcess> {
+    slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn route(locks: PathBuf) -> VciRoute {
@@ -392,6 +498,103 @@ mod tests {
             vci: "vci-a".to_owned(),
             mode: OperatingMode::Device,
             route: route(locks),
+        }
+    }
+
+    /// A supply that owns its worker (a hardware check's, ADR-514 item 4): it hands out a client
+    /// for a port nothing listens on, which the jobs below never call, and counts its calls.
+    #[derive(Default)]
+    struct OwnSupply {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl WorkerSupply for OwnSupply {
+        type Source = worker_host::client::WorkerClient;
+
+        async fn supply(
+            &self,
+            _vci: &str,
+            route: &VciRoute,
+            _mode: OperatingMode,
+        ) -> Result<Supplied<Self::Source>, VciShellError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let channel =
+                tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+            let client =
+                vci_service_interface::vci_service_client::VciServiceClient::with_interceptor(
+                    channel,
+                    worker_host::client::BearerAuth::new([0; 32], "test"),
+                );
+            Ok(Supplied::not_owned(
+                client,
+                VciFacts {
+                    api: route.api,
+                    long_size: 8,
+                },
+            ))
+        }
+    }
+
+    /// Whether another job takes the VCI's lock within 200 ms (a free lock is taken at once,
+    /// and released again here).
+    fn lock_is_free(locks: &Path) -> bool {
+        let setup = GuardSetup {
+            dir: locks.to_path_buf(),
+            vci: "vci-a".to_owned(),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let taking = std::thread::spawn(move || {
+            JobGuards::take_vci_only(&setup, Duration::from_millis(1), &flag).is_ok()
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.store(true, Ordering::Relaxed);
+        taking.join().expect("the probe's thread does not panic")
+    }
+
+    /// A worker the supply owns runs the job under the VCI's lock and is not stopped by the
+    /// shell. A job that confirmed its link closed releases the lock; one that did not leaves it
+    /// held, as a worker that may still hold the VCI does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_the_supply_owns_is_not_stopped_and_an_unconfirmed_link_keeps_the_lock() {
+        for unconfirmed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let locks = dir.path().join("locks");
+            let supply = OwnSupply::default();
+            let held_during = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&held_during);
+            let probe = locks.clone();
+            let run = run_on_vci_with(
+                &supply,
+                shell(locks.clone()),
+                false,
+                Arc::new(AtomicBool::new(false)),
+                move |_source, facts, mut guards| async move {
+                    assert_eq!(facts.api, Api::J2534);
+                    seen.store(!lock_is_free(&probe), Ordering::SeqCst);
+                    if unconfirmed {
+                        guards.mark_link_unconfirmed();
+                    }
+                    (Ok(()), guards, CommLogStatus::Complete)
+                },
+            )
+            .await
+            .expect("the shell runs the job on the supplied worker");
+            assert_eq!(supply.calls.load(Ordering::SeqCst), 1);
+            assert!(
+                held_during.load(Ordering::SeqCst),
+                "the job ran under the lock"
+            );
+            assert!(
+                matches!(run.worker_end, WorkerEnd::NotOwned { link_unconfirmed } if link_unconfirmed == unconfirmed),
+                "{:?}",
+                run.worker_end
+            );
+            assert_eq!(
+                lock_is_free(&locks),
+                !unconfirmed,
+                "unconfirmed: {unconfirmed}"
+            );
         }
     }
 

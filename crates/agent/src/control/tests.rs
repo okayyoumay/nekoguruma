@@ -458,6 +458,7 @@ fn job_intake(
         objects: Arc::new(NoObjects),
         plans: Arc::new(crate::identification::NoPlans),
         vcis: Arc::new(NoVcis),
+        workers: Arc::new(crate::vci_shell::LaunchedWorkers),
         mode: OperatingMode::User,
         journal_dir: Arc::new(move || Ok(journal.clone())),
         outbox: outbox.clone(),

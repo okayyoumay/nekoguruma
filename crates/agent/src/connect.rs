@@ -82,7 +82,7 @@ use crate::registration::record::{Record, RecordError};
 use crate::resume_attempts::{AttemptError, ResumeAttempts};
 use crate::upload_ledger::{LedgerError as UploadLedgerError, UploadLedger};
 use crate::uploader::{self, SharedLedger};
-use crate::vci_shell::RegisteredVcis;
+use crate::vci_shell::{LaunchedWorkers, RegisteredVcis, VciLookup, WorkerSupply};
 
 /// The first wait before the key store is tried again, as the session's own delay starts.
 const RETRY_INITIAL: Duration = Duration::from_secs(1);
@@ -363,11 +363,48 @@ fn identity_error(error: &IdentityError) -> ConnectError {
 }
 
 /// Runs the session of `mode` to the server `installed` (the installation file's) until `stop`
-/// resolves. `Ok` is a stop by the signal.
+/// resolves. `Ok` is a stop by the signal. Jobs run on the workers the agent launches, for the
+/// VCIs the registration definitions name.
 pub async fn run(
     mode: OperatingMode,
     installed: &ServerOrigin,
     stop: impl Future<Output = ()>,
+) -> Result<(), ConnectError> {
+    let vcis = move || -> Result<Arc<dyn VciLookup + Send + Sync>, ConnectError> {
+        let vcis = RegisteredVcis::for_mode(mode).map_err(|error| {
+            fail(
+                Exit::Unavailable,
+                format!("cannot locate the worker and lock directories: {error}"),
+            )
+        })?;
+        Ok(Arc::new(vcis))
+    };
+    run_session(mode, installed, stop, Arc::new(LaunchedWorkers), vcis).await
+}
+
+/// [`run`], with each job's worker from `workers` and its VCI from `vcis` (ADR-514 item 4): a
+/// hardware check's supply hands every job its guarded worker client (design 13.5 "Guarded VCI
+/// access"). Built only with the `harness-worker` feature.
+#[cfg(feature = "harness-worker")]
+pub async fn run_with<S: WorkerSupply>(
+    mode: OperatingMode,
+    installed: &ServerOrigin,
+    stop: impl Future<Output = ()>,
+    workers: Arc<S>,
+    vcis: Arc<dyn VciLookup + Send + Sync>,
+) -> Result<(), ConnectError> {
+    run_session(mode, installed, stop, workers, move || Ok(vcis)).await
+}
+
+/// The session of [`run`] and [`run_with`]. `vcis` gives the lookup at the point where the
+/// agent's own lookup locates its directories, so a failure there ends the session in the same
+/// order as before the lookup became a parameter.
+async fn run_session<S: WorkerSupply>(
+    mode: OperatingMode,
+    installed: &ServerOrigin,
+    stop: impl Future<Output = ()>,
+    workers: Arc<S>,
+    vcis: impl FnOnce() -> Result<Arc<dyn VciLookup + Send + Sync>, ConnectError>,
 ) -> Result<(), ConnectError> {
     // Both locks and the record first: no record ends the command with the key store untouched.
     let opened = control::open(mode, installed).map_err(|error| control_error(&error))?;
@@ -397,12 +434,7 @@ pub async fn run(
         .map_err(|error| upload_ledger_error(&error))?;
     let uploads = SharedLedger::new(uploads);
     let objects = ObjectStore::open(mode).map_err(|error| object_store_error(&error))?;
-    let vcis = RegisteredVcis::for_mode(mode).map_err(|error| {
-        fail(
-            Exit::Unavailable,
-            format!("cannot locate the worker and lock directories: {error}"),
-        )
-    })?;
+    let vcis = vcis()?;
     let log_uploads = LogUploader::new(mode, ledger.clone(), uploads.clone());
     let intake_uploads = uploads.clone();
     let (intake_outbox, intake_marks) = (outbox.clone(), marks.clone());
@@ -436,7 +468,8 @@ pub async fn run(
                 },
                 objects: Arc::new(fetcher),
                 plans: Arc::new(NoPlans),
-                vcis: Arc::new(vcis),
+                vcis,
+                workers,
                 mode,
                 journal_dir: dir_source(mode),
                 outbox: intake_outbox,

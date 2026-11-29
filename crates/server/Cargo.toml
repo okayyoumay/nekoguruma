@@ -64,7 +64,7 @@ tower = { version = "0.5", default-features = false }
 rusty-s3 = { version = "0.11", default-features = false, features = ["rustcrypto", "xml"] }
 # The timestamp type of rusty-s3's `signing::sign`, which the hand-written ListMultipartUploads
 # request calls directly. The version rusty-s3 itself uses, so the build holds one copy.
-jiff = { version = "0.2", default-features = false, features = ["std"] }
+jiff = { version = "1.0", default-features = false, features = ["std"] }
 # The XML reader of rusty-s3, used for the ListMultipartUploads answer, which rusty-s3 has no
 # action for (ADR-492). The version rusty-s3 uses.
 instant-xml = "0.7"

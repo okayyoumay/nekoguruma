@@ -21,7 +21,8 @@ fn setup(config: EcuConfig) -> Fixture {
     reset(config);
     let mut device = 0;
     assert_eq!(
-        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is null, which the simulator ignores.
+        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is
+        // null, which the simulator ignores.
         unsafe { PassThruOpen(ptr::null(), &mut device) },
         STATUS_NOERROR
     );
@@ -65,7 +66,8 @@ fn start_filter(
     let pattern = msg_bytes(&pattern.to_be_bytes());
     let flow_control = msg_bytes(&flow_control.to_be_bytes());
     let mut id = 0;
-    // SAFETY: the mask, pattern and flow-control arguments are live local messages the callee only reads, and `id` is a live local it writes.
+    // SAFETY: the mask, pattern and flow-control arguments are live local messages the callee only
+    // reads, and `id` is a live local it writes.
     let status = unsafe {
         PassThruStartMsgFilter(
             channel,
@@ -104,7 +106,8 @@ fn write(channel: PassThruUlong, can_id: u32, payload: &[u8]) {
     let m = msg(can_id, payload);
     let mut n = 1;
     assert_eq!(
-        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads one message and writes back the count.
+        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads
+        // one message and writes back the count.
         unsafe { PassThruWriteMsgs(channel, &m, &mut n, 100) },
         STATUS_NOERROR
     );
@@ -439,7 +442,8 @@ fn the_ecu_keeps_its_state_across_close_and_open() {
     assert_eq!(PassThruClose(DEVICE_ID), STATUS_NOERROR);
     let mut device = 0;
     assert_eq!(
-        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is null, which the simulator ignores.
+        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is
+        // null, which the simulator ignores.
         unsafe { PassThruOpen(ptr::null(), &mut device) },
         STATUS_NOERROR
     );
@@ -485,7 +489,8 @@ fn invalid_handles_and_messages_are_rejected() {
         ERR_NOT_SUPPORTED
     );
     assert_eq!(
-        // SAFETY: `channel` is a live local the callee writes the channel ID to.
+        // SAFETY: the null channel-ID pointer is the case under test; `PassThruConnect` checks it
+        // before it writes anything.
         unsafe { PassThruConnect(DEVICE_ID, ISO15765, 0, 500_000, ptr::null_mut()) },
         ERR_NULL_PARAMETER
     );
@@ -493,12 +498,14 @@ fn invalid_handles_and_messages_are_rejected() {
     let mut n = 1;
     let m = msg(ECU_PHYSICAL_REQUEST_ID, &[0x3E, 0x00]);
     assert_eq!(
-        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads one message and writes back the count.
+        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads
+        // one message and writes back the count.
         unsafe { PassThruWriteMsgs(f.channel + 100, &m, &mut n, 0) },
         ERR_INVALID_CHANNEL_ID
     );
     assert_eq!(
-        // SAFETY: a null message pointer is the case under test; the callee checks it before reading, and `n` is a live local.
+        // SAFETY: a null message pointer is the case under test; the callee checks it before
+        // reading, and `n` is a live local.
         unsafe { PassThruWriteMsgs(f.channel, ptr::null(), &mut n, 0) },
         ERR_NULL_PARAMETER
     );
@@ -509,7 +516,8 @@ fn invalid_handles_and_messages_are_rejected() {
     let pair = [msg(ECU_PHYSICAL_REQUEST_ID, &[0x3E, 0x00]), bad_protocol];
     let mut n = 2;
     assert_eq!(
-        // SAFETY: `pair` holds the two initialised messages that `n` = 2 announces; `n` is a live local the callee writes back.
+        // SAFETY: `pair` holds the two initialised messages that `n` = 2 announces; `n` is a live
+        // local the callee writes back.
         unsafe { PassThruWriteMsgs(f.channel, pair.as_ptr(), &mut n, 0) },
         ERR_MSG_PROTOCOL_ID
     );
@@ -519,7 +527,8 @@ fn invalid_handles_and_messages_are_rejected() {
     no_payload.data_size = 4;
     let mut n = 1;
     assert_eq!(
-        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads one message and writes back the count.
+        // SAFETY: `no_payload` is one initialised message and `n` is 1 and a live local, so the
+        // callee reads one message and writes back the count.
         unsafe { PassThruWriteMsgs(f.channel, &no_payload, &mut n, 0) },
         ERR_INVALID_MSG
     );
@@ -553,7 +562,8 @@ fn a_maximal_timeout_does_not_overflow() {
     let mut m = empty_msg();
     let mut n = 1;
     assert_eq!(
-        // SAFETY: `m` is one writable message and `n` is 1 and a live local, so the callee writes at most one message.
+        // SAFETY: `m` is one writable message and `n` is 1 and a live local, so the callee writes
+        // at most one message.
         unsafe { PassThruReadMsgs(f.channel, &mut m, &mut n, PassThruUlong::MAX) },
         STATUS_NOERROR
     );
@@ -600,7 +610,8 @@ fn timestamps_mark_when_each_response_appeared() {
     let mut buf = [empty_msg(), empty_msg(), empty_msg(), empty_msg()];
     let mut n = 4;
     assert_eq!(
-        // SAFETY: `buf` holds four writable messages and `n` is 4, so the callee writes at most four; `n` is a live local.
+        // SAFETY: `buf` holds four writable messages and `n` is 4, so the callee writes at most
+        // four; `n` is a live local.
         unsafe { PassThruReadMsgs(f.channel, buf.as_mut_ptr(), &mut n, 0) },
         STATUS_NOERROR
     );
@@ -635,7 +646,8 @@ fn each_message_sent_gives_a_tx_done_indication_before_its_response() {
     let m = msg(0x7E1, &[0x2E; 20]);
     let mut n = 1;
     assert_eq!(
-        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads one message and writes back the count.
+        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads
+        // one message and writes back the count.
         unsafe { PassThruWriteMsgs(f.channel, &m, &mut n, 100) },
         ERR_NO_FLOW_CONTROL
     );
@@ -695,7 +707,8 @@ fn flow_control_filters_gate_reception_and_segmented_sends() {
     let long = msg(ECU_PHYSICAL_REQUEST_ID, &[0x2E, 0xF1, 0x90, 1, 2, 3, 4, 5]);
     let mut n = 1;
     assert_eq!(
-        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads one message and writes back the count.
+        // SAFETY: `long` is one initialised message and `n` is 1 and a live local, so the callee
+        // reads one message and writes back the count.
         unsafe { PassThruWriteMsgs(channel, &long, &mut n, 100) },
         ERR_NO_FLOW_CONTROL
     );
@@ -704,7 +717,8 @@ fn flow_control_filters_gate_reception_and_segmented_sends() {
     assert_eq!(status, STATUS_NOERROR);
     let mut n = 1;
     assert_eq!(
-        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads one message and writes back the count.
+        // SAFETY: `long` is one initialised message and `n` is 1 and a live local, so the callee
+        // reads one message and writes back the count.
         unsafe { PassThruWriteMsgs(channel, &long, &mut n, 100) },
         STATUS_NOERROR
     );
@@ -727,7 +741,8 @@ fn flow_control_filters_are_validated() {
     let call = |kind: u32, mask: &[u8], pattern: &[u8], flow: &[u8]| {
         let (mask, pattern, flow) = (msg_bytes(mask), msg_bytes(pattern), msg_bytes(flow));
         let mut id = 0;
-        // SAFETY: the mask, pattern and flow-control arguments are live local messages the callee only reads, and `id` is a live local it writes.
+        // SAFETY: the mask, pattern and flow-control arguments are live local messages the callee
+        // only reads, and `id` is a live local it writes.
         unsafe {
             PassThruStartMsgFilter(ch, kind as PassThruUlong, &mask, &pattern, &flow, &mut id)
         }
@@ -773,14 +788,16 @@ fn flow_control_filters_are_validated() {
     let mut id_out = 0;
     let m = msg_bytes(&ff);
     assert_eq!(
-        // SAFETY: the null flow-control pointer is the case under test and the callee checks it before reading; the other messages and the ID output are live locals.
+        // SAFETY: the null flow-control pointer is the case under test and the callee checks it
+        // before reading; the other messages and the ID output are live locals.
         unsafe {
             PassThruStartMsgFilter(ch, fc as PassThruUlong, &m, &m, ptr::null(), &mut id_out)
         },
         ERR_NULL_PARAMETER
     );
     assert_eq!(
-        // SAFETY: the mask, pattern and flow-control arguments are live local messages the callee only reads, and `id` is a live local it writes.
+        // SAFETY: the mask, pattern and flow-control arguments are live local messages the callee
+        // only reads, and `id_out` is a live local it writes.
         unsafe { PassThruStartMsgFilter(99, fc as PassThruUlong, &m, &m, &m, &mut id_out) },
         ERR_INVALID_CHANNEL_ID
     );
@@ -794,7 +811,8 @@ fn version_and_other_exports() {
     let mut dll = [1; 80];
     let mut api = [1; 80];
     assert_eq!(
-        // SAFETY: each of the three buffers is an 80-byte array, the size the callee writes at most.
+        // SAFETY: each of the three buffers is an 80-byte array, the size the callee writes at
+        // most.
         unsafe {
             PassThruReadVersion(
                 DEVICE_ID,
@@ -806,8 +824,12 @@ fn version_and_other_exports() {
         STATUS_NOERROR
     );
     let text = |b: &[c_char; 80]| {
-        // SAFETY: `ReadVersion` above wrote a NUL-terminated string into the 80-byte array `b` points into.
-        unsafe { std::ffi::CStr::from_ptr(b.as_ptr()) }
+        let bytes: Vec<u8> = b
+            .iter()
+            .map(|&c| u8::from_ne_bytes(c.to_ne_bytes()))
+            .collect();
+        std::ffi::CStr::from_bytes_until_nul(&bytes)
+            .unwrap()
             .to_str()
             .unwrap()
             .to_owned()
@@ -816,12 +838,14 @@ fn version_and_other_exports() {
     assert_eq!(text(&dll), DLL_VERSION);
     assert_eq!(text(&api), API_VERSION);
     assert_eq!(
-        // SAFETY: each of the three buffers is an 80-byte array, the size the callee writes at most.
+        // SAFETY: each of the three buffers is an 80-byte array, the size the callee writes at
+        // most.
         unsafe { PassThruReadVersion(7, fw.as_mut_ptr(), dll.as_mut_ptr(), api.as_mut_ptr()) },
         ERR_INVALID_DEVICE_ID
     );
     assert_eq!(
-        // SAFETY: the null firmware pointer is the case under test and the callee checks it before writing; the other two buffers are 80-byte arrays.
+        // SAFETY: the null firmware pointer is the case under test and the callee checks it before
+        // writing; the other two buffers are 80-byte arrays.
         unsafe {
             PassThruReadVersion(
                 DEVICE_ID,
@@ -841,7 +865,8 @@ fn version_and_other_exports() {
     );
     assert_eq!(text(&desc), LAST_ERROR_TEXT);
     assert_eq!(
-        // SAFETY: a null description pointer is the case under test; the callee checks it before writing.
+        // SAFETY: a null description pointer is the case under test; the callee checks it before
+        // writing.
         unsafe { PassThruGetLastError(ptr::null_mut()) },
         ERR_NULL_PARAMETER
     );
@@ -887,7 +912,8 @@ fn programming_voltage_follows_the_pin_rules() {
     assert_eq!(PassThruClose(DEVICE_ID), STATUS_NOERROR);
     let mut device = 0;
     assert_eq!(
-        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is null, which the simulator ignores.
+        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is
+        // null, which the simulator ignores.
         unsafe { PassThruOpen(ptr::null(), &mut device) },
         STATUS_NOERROR
     );
@@ -899,7 +925,8 @@ fn programming_voltage_follows_the_pin_rules() {
 #[test]
 fn ioctl_clears_filters_and_the_receive_buffer() {
     let f = fixture();
-    // SAFETY: this IOCTL takes no input or output, and the callee reads neither pointer, so the null arguments are valid.
+    // SAFETY: this IOCTL takes no input or output, and the callee reads neither pointer, so the
+    // null arguments are valid.
     let clear = |id: u32| unsafe {
         PassThruIoctl(
             f.channel,
@@ -924,7 +951,8 @@ fn ioctl_clears_filters_and_the_receive_buffer() {
     assert_eq!(read(f.channel, 1, 100).0, STATUS_NOERROR);
 
     assert_eq!(
-        // SAFETY: this IOCTL takes no input or output, and the callee reads neither pointer, so the null arguments are valid.
+        // SAFETY: this IOCTL takes no input or output, and the callee reads neither pointer, so the
+        // null arguments are valid.
         unsafe {
             PassThruIoctl(
                 99,
@@ -1011,7 +1039,8 @@ fn filter_and_write_validation_edges() {
     let fc = filter::FLOW_CONTROL_FILTER as PassThruUlong;
     let start = |mask: PassThruMsg, pattern: PassThruMsg, flow: PassThruMsg| {
         let mut id = 0;
-        // SAFETY: the mask, pattern and flow-control arguments are live local messages the callee only reads, and `id` is a live local it writes.
+        // SAFETY: the mask, pattern and flow-control arguments are live local messages the callee
+        // only reads, and `id` is a live local it writes.
         unsafe { PassThruStartMsgFilter(ch, fc, &mask, &pattern, &flow, &mut id) }
     };
     let ff = || msg_bytes(&[0xFF; 4]);
@@ -1047,7 +1076,8 @@ fn filter_and_write_validation_edges() {
         request.tx_flags = flag as PassThruUlong;
         let mut n = 1;
         assert_eq!(
-            // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads one message and writes back the count.
+            // SAFETY: `request` is one initialised message and `n` is 1 and a live local, so the
+            // callee reads one message and writes back the count.
             unsafe { PassThruWriteMsgs(ch, &request, &mut n, 100) },
             ERR_INVALID_MSG
         );
@@ -1059,7 +1089,7 @@ fn filter_and_write_validation_edges() {
     // A 7-byte payload is a single frame and needs no filter; 8 bytes do.
     let mut bare = 0;
     assert_eq!(
-        // SAFETY: `channel` is a live local the callee writes the channel ID to.
+        // SAFETY: `bare` is a live local the callee writes the channel ID to.
         unsafe { PassThruConnect(DEVICE_ID, ISO15765, 0, 500_000, &mut bare) },
         STATUS_NOERROR
     );
@@ -1067,7 +1097,8 @@ fn filter_and_write_validation_edges() {
         let m = msg(ECU_PHYSICAL_REQUEST_ID, &vec![0x31; len]);
         let mut n = 1;
         assert_eq!(
-            // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads one message and writes back the count.
+            // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee
+            // reads one message and writes back the count.
             unsafe { PassThruWriteMsgs(bare, &m, &mut n, 100) },
             expected,
             "{len}"
@@ -1126,7 +1157,8 @@ fn segmented_writes_need_the_partner_filter() {
         let m = long(target);
         let mut n = 1;
         assert_eq!(
-            // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads one message and writes back the count.
+            // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee
+            // reads one message and writes back the count.
             unsafe { PassThruWriteMsgs(channel, &m, &mut n, 100) },
             expected,
             "{pattern:#x}/{flow_control:#x} -> {target:#x}"
@@ -1380,7 +1412,8 @@ fn a_lost_device_stays_lost_until_closed_and_reopens_with_a_new_id() {
     let mut version = [[0; 80]; 3];
     let [fw, dll, api] = &mut version;
     assert_eq!(
-        // SAFETY: each of the three buffers is an 80-byte array, the size the callee writes at most.
+        // SAFETY: each of the three buffers is an 80-byte array, the size the callee writes at
+        // most.
         unsafe {
             PassThruReadVersion(
                 DEVICE_ID,
@@ -1394,20 +1427,23 @@ fn a_lost_device_stays_lost_until_closed_and_reopens_with_a_new_id() {
     let m = msg(ECU_PHYSICAL_REQUEST_ID, &[0x3E, 0x00]);
     let mut n = 1;
     assert_eq!(
-        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads one message and writes back the count.
+        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads
+        // one message and writes back the count.
         unsafe { PassThruWriteMsgs(f.channel, &m, &mut n, 100) },
         ERR_DEVICE_NOT_CONNECTED
     );
     assert_eq!(n, 0);
     assert_eq!(read(f.channel, 1, 0), (ERR_DEVICE_NOT_CONNECTED, vec![]));
     assert_eq!(
-        // SAFETY: this IOCTL takes no input or output, and the callee reads neither pointer, so the null arguments are valid.
+        // SAFETY: this IOCTL takes no input or output, and the callee reads neither pointer, so the
+        // null arguments are valid.
         unsafe { PassThruIoctl(f.channel, 0, ptr::null_mut(), ptr::null_mut()) },
         ERR_DEVICE_NOT_CONNECTED
     );
     let mut device = 0;
     assert_eq!(
-        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is null, which the simulator ignores.
+        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is
+        // null, which the simulator ignores.
         unsafe { PassThruOpen(ptr::null(), &mut device) },
         ERR_DEVICE_NOT_CONNECTED
     );
@@ -1418,7 +1454,8 @@ fn a_lost_device_stays_lost_until_closed_and_reopens_with_a_new_id() {
     assert_eq!(PassThruClose(DEVICE_ID), ERR_DEVICE_NOT_CONNECTED);
     assert_eq!(read(f.channel, 1, 0), (ERR_INVALID_CHANNEL_ID, vec![]));
     assert_eq!(
-        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is null, which the simulator ignores.
+        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is
+        // null, which the simulator ignores.
         unsafe { PassThruOpen(ptr::null(), &mut device) },
         STATUS_NOERROR
     );
@@ -1444,7 +1481,8 @@ fn a_vci_unplugged_while_closed_only_fails_the_open_until_plugged_back() {
     assert_eq!(control(r#"{"command": "disconnect_vci"}"#), STATUS_NOERROR);
     let mut device = 0;
     assert_eq!(
-        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is null, which the simulator ignores.
+        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is
+        // null, which the simulator ignores.
         unsafe { PassThruOpen(ptr::null(), &mut device) },
         ERR_DEVICE_NOT_CONNECTED
     );
@@ -1454,7 +1492,8 @@ fn a_vci_unplugged_while_closed_only_fails_the_open_until_plugged_back() {
     assert_eq!(PassThruDisconnect(f.channel), ERR_INVALID_CHANNEL_ID);
     assert_eq!(control(r#"{"command": "connect_vci"}"#), STATUS_NOERROR);
     assert_eq!(
-        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is null, which the simulator ignores.
+        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is
+        // null, which the simulator ignores.
         unsafe { PassThruOpen(ptr::null(), &mut device) },
         STATUS_NOERROR
     );
@@ -1568,15 +1607,17 @@ fn every_call_but_get_last_error_fails_on_a_lost_device() {
     let mut version = [[0; 80]; 3];
     let [fw, dll, api] = &mut version;
     let calls: [(&str, PassThruUlong); 13] = [
-        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is null, which the simulator ignores.
+        // SAFETY: `out` is a live local the callee writes the device ID to; the name argument is
+        // null, which the simulator ignores.
         ("Open", unsafe { PassThruOpen(ptr::null(), &mut out) }),
-        // SAFETY: `channel` is a live local the callee writes the channel ID to.
+        // SAFETY: `out` is a live local the callee writes the channel ID to.
         ("Connect", unsafe {
             PassThruConnect(DEVICE_ID, ISO15765, 0, 500_000, &mut out)
         }),
         ("Disconnect", PassThruDisconnect(f.channel)),
         ("ReadMsgs", read(f.channel, 1, 0).0),
-        // SAFETY: null message and count pointers are the case under test; the callee checks them before use.
+        // SAFETY: null message and count pointers are the case under test; the callee checks them
+        // before use.
         ("ReadMsgs(null)", unsafe {
             PassThruReadMsgs(f.channel, ptr::null_mut(), ptr::null_mut(), 0)
         }),
@@ -1590,7 +1631,8 @@ fn every_call_but_get_last_error_fails_on_a_lost_device() {
             PassThruStartPeriodicMsg(f.channel, &m, &mut out, 100),
         ),
         ("StopPeriodicMsg", PassThruStopPeriodicMsg(f.channel, 1)),
-        // SAFETY: the mask, pattern and flow-control arguments are live local messages the callee only reads, and `id` is a live local it writes.
+        // SAFETY: the mask, pattern and flow-control arguments are live local messages the callee
+        // only reads, and `out` is a live local it writes.
         ("StartMsgFilter", unsafe {
             PassThruStartMsgFilter(
                 f.channel,
@@ -1606,7 +1648,8 @@ fn every_call_but_get_last_error_fails_on_a_lost_device() {
             "SetProgrammingVoltage",
             PassThruSetProgrammingVoltage(DEVICE_ID, 6, 12_000),
         ),
-        // SAFETY: each of the three buffers is an 80-byte array, the size the callee writes at most.
+        // SAFETY: each of the three buffers is an 80-byte array, the size the callee writes at
+        // most.
         ("ReadVersion", unsafe {
             PassThruReadVersion(
                 DEVICE_ID,
@@ -1615,7 +1658,8 @@ fn every_call_but_get_last_error_fails_on_a_lost_device() {
                 api.as_mut_ptr(),
             )
         }),
-        // SAFETY: this IOCTL takes no input or output, and the callee reads neither pointer, so the null arguments are valid.
+        // SAFETY: this IOCTL takes no input or output, and the callee reads neither pointer, so the
+        // null arguments are valid.
         ("Ioctl", unsafe {
             PassThruIoctl(f.channel, 0, ptr::null_mut(), ptr::null_mut())
         }),
@@ -1625,7 +1669,8 @@ fn every_call_but_get_last_error_fails_on_a_lost_device() {
     }
     let mut n = 1;
     assert_eq!(
-        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads one message and writes back the count.
+        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads
+        // one message and writes back the count.
         unsafe { PassThruWriteMsgs(f.channel, &m, &mut n, 100) },
         ERR_DEVICE_NOT_CONNECTED
     );
@@ -1661,7 +1706,8 @@ fn a_write_to_an_unknown_channel_reports_nothing_sent() {
     let m = msg(ECU_PHYSICAL_REQUEST_ID, &[0x3E, 0x00]);
     let mut n = 1;
     assert_eq!(
-        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads one message and writes back the count.
+        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads
+        // one message and writes back the count.
         unsafe { PassThruWriteMsgs(99, &m, &mut n, 100) },
         ERR_INVALID_CHANNEL_ID
     );
@@ -1745,7 +1791,8 @@ fn a_control_file_that_cannot_be_claimed_holds_back_the_files_after_it() {
 /// `READ_VBATT` on `device`: the status and the voltage written.
 fn read_vbatt(device: PassThruUlong) -> (PassThruUlong, PassThruUlong) {
     let mut millivolts: PassThruUlong = 0;
-    // SAFETY: `millivolts` is a live local, valid for a write of an `unsigned long`, which is what READ_VBATT writes.
+    // SAFETY: `millivolts` is a live local, valid for a write of an `unsigned long`, which is what
+    // READ_VBATT writes.
     let status = unsafe {
         PassThruIoctl(
             device,
@@ -1793,7 +1840,8 @@ fn read_vbatt_checks_the_device_and_the_output() {
     assert_ne!(channel, DEVICE_ID);
     assert_eq!(read_vbatt(channel).0, ERR_INVALID_DEVICE_ID);
     assert_eq!(
-        // SAFETY: a null output pointer is the case under test; the callee checks it before writing.
+        // SAFETY: a null output pointer is the case under test; the callee checks it before
+        // writing.
         unsafe {
             PassThruIoctl(
                 DEVICE_ID,
@@ -1825,7 +1873,8 @@ fn read_vbatt_on_a_lost_device_reports_the_loss_before_checking_arguments() {
     let _f = fixture();
     assert_eq!(control(r#"{"command": "disconnect_vci"}"#), STATUS_NOERROR);
     assert_eq!(
-        // SAFETY: a null output pointer is the case under test; the callee checks it before writing.
+        // SAFETY: a null output pointer is the case under test; the callee checks it before
+        // writing.
         unsafe {
             PassThruIoctl(
                 DEVICE_ID,
@@ -1919,7 +1968,8 @@ fn a_config_file_with_an_over_long_value_is_refused() {
         bus.ecu = None;
     }
     let mut device = 0;
-    // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is null, which the simulator ignores.
+    // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is
+    // null, which the simulator ignores.
     let opened = unsafe { PassThruOpen(ptr::null(), &mut device) };
     // SAFETY: the tests that read the environment hold `SERIAL`, as this one does.
     unsafe { std::env::remove_var(ECU_CONFIG_ENV) };
@@ -1955,7 +2005,8 @@ fn a_config_file_naming_a_built_in_did_is_refused() {
     let refused = load_ecu_config();
     lock().ecu = None;
     let mut device = 0;
-    // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is null, which the simulator ignores.
+    // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is
+    // null, which the simulator ignores.
     let opened = unsafe { PassThruOpen(ptr::null(), &mut device) };
     // SAFETY: the tests that read the environment hold `SERIAL`, as this one does.
     unsafe { std::env::remove_var(ECU_CONFIG_ENV) };
@@ -2013,7 +2064,8 @@ fn armed_write_failures_send_nothing() {
     let m = msg(ECU_PHYSICAL_REQUEST_ID, &[0x3E, 0x00]);
     let failed = || {
         let mut n = 1;
-        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads one message and writes back the count.
+        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads
+        // one message and writes back the count.
         let status = unsafe { PassThruWriteMsgs(f.channel, &m, &mut n, 100) };
         assert_eq!(n, 0, "no message taken");
         status == ERR_FAILED
@@ -2049,7 +2101,8 @@ fn a_write_failure_for_a_service_fails_only_that_service() {
     let read_did = msg(ECU_PHYSICAL_REQUEST_ID, &[0x22, 0xF1, 0x90]);
     let failed = |m: &PassThruMsg| {
         let mut n = 1;
-        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads one message and writes back the count.
+        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads
+        // one message and writes back the count.
         let status = unsafe { PassThruWriteMsgs(f.channel, m, &mut n, 100) };
         assert_eq!(n, 0, "no message taken");
         status == ERR_FAILED
@@ -2107,7 +2160,8 @@ fn armed_close_failures_release_nothing() {
     reset(default_ecu_config());
     let mut device = 0;
     assert_eq!(
-        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is null, which the simulator ignores.
+        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is
+        // null, which the simulator ignores.
         unsafe { PassThruOpen(ptr::null(), &mut device) },
         STATUS_NOERROR
     );
@@ -2142,14 +2196,16 @@ fn a_crashed_vci_fails_every_call_until_it_restarts() {
     let m = msg(ECU_PHYSICAL_REQUEST_ID, &[0x3E, 0x00]);
     let mut n = 1;
     assert_eq!(
-        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads one message and writes back the count.
+        // SAFETY: `m` is one initialised message and `n` is 1 and a live local, so the callee reads
+        // one message and writes back the count.
         unsafe { PassThruWriteMsgs(f.channel, &m, &mut n, 100) },
         ERR_FAILED
     );
     assert_eq!(n, 0);
     assert_eq!(read(f.channel, 1, 0), (ERR_FAILED, vec![]));
     assert_eq!(
-        // SAFETY: this IOCTL takes no input or output, and the callee reads neither pointer, so the null arguments are valid.
+        // SAFETY: this IOCTL takes no input or output, and the callee reads neither pointer, so the
+        // null arguments are valid.
         unsafe { PassThruIoctl(f.channel, 0, ptr::null_mut(), ptr::null_mut()) },
         ERR_FAILED
     );
@@ -2164,13 +2220,15 @@ fn a_crashed_vci_fails_every_call_until_it_restarts() {
     assert_eq!(PassThruClose(DEVICE_ID), ERR_INVALID_DEVICE_ID);
     let mut device = 0;
     assert_eq!(
-        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is null, which the simulator ignores.
+        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is
+        // null, which the simulator ignores.
         unsafe { PassThruOpen(ptr::null(), &mut device) },
         ERR_FAILED
     );
     assert_eq!(control(r#"{"command": "restart_vci"}"#), STATUS_NOERROR);
     assert_eq!(
-        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is null, which the simulator ignores.
+        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is
+        // null, which the simulator ignores.
         unsafe { PassThruOpen(ptr::null(), &mut device) },
         STATUS_NOERROR
     );
@@ -2205,7 +2263,8 @@ fn a_device_left_open_across_a_crash_is_lost_until_closed() {
     assert_eq!(PassThruClose(DEVICE_ID), ERR_DEVICE_NOT_CONNECTED);
     let mut device = 0;
     assert_eq!(
-        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is null, which the simulator ignores.
+        // SAFETY: `device` is a live local the callee writes the device ID to; the name argument is
+        // null, which the simulator ignores.
         unsafe { PassThruOpen(ptr::null(), &mut device) },
         STATUS_NOERROR
     );

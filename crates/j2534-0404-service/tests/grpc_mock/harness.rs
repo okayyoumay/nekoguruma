@@ -97,7 +97,6 @@
 //! path), applied in [`TestServer::try_start_with_extra_config`] below.
 
 use std::os::raw::{c_long, c_void};
-use std::path::Path;
 
 use j2534_0404_service::service::J2534Service;
 use j2534_0404_sys::bindings::{
@@ -157,7 +156,8 @@ pub(crate) struct MockBackdoor {
     reason = "loads the mock library and looks up its `__mock_*` test-control symbols; libloading's `Library::new` and `get` are unsafe (ADR-502)"
 )]
 impl MockBackdoor {
-    pub(crate) fn open(path: &Path) -> Self {
+    pub(crate) fn open() -> Self {
+        let path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
         // SAFETY: `path` is the mock cdylib's path from `mock_library_path()`, the file the service
         // under test loads too, so the dynamic loader returns the same loaded module and the
         // `__mock_*` exports below act on the state the service uses. Loading runs the library's
@@ -169,10 +169,10 @@ impl MockBackdoor {
 
     pub(crate) fn reset(&self) {
         // SAFETY: The mock exports `__mock_reset` with exactly the signature of the `Symbol` type
-        // requested here (checked against the mock's definition). It clears all the mock's recorded
-        // and configured state. `self.lib` keeps the mock loaded, and the `Symbol` borrows it, so
-        // the library outlives the call; the mock keeps its state behind a mutex, so the call needs
-        // no other synchronisation.
+        // requested here (checked against the mock's definition). It clears the mock's recorded and
+        // configured state, apart from its per-thread counters. `self.lib` keeps the mock loaded,
+        // and the `Symbol` borrows it, so the library outlives the call; the mock keeps its state
+        // behind a mutex, so the call needs no other synchronisation.
         unsafe {
             let f: Symbol<unsafe extern "system" fn() -> c_long> = self
                 .lib
@@ -213,13 +213,13 @@ impl MockBackdoor {
     pub(crate) fn set_config_param_log(&self, channel_id: u32) -> Vec<u32> {
         // SAFETY: The mock exports `__mock_get_set_config_param_log_count`,
         // `__mock_get_set_config_param_log_entry` with exactly the signature of the `Symbol` types
-        // requested here (checked against the mock's definition). It
-        // `get_set_config_param_log_count` reports how many SET_CONFIG entries were applied on
-        // `channel_id` and `get_set_config_param_log_entry` writes the Parameter id of entry
-        // `index`, which exists because `index` is below the count just read. `value` is a live
-        // local of the pointed-to type, valid for the one write the mock makes. `self.lib` keeps
-        // the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the mock
-        // keeps its state behind a mutex, so the call needs no other synchronisation.
+        // requested here (checked against the mock's definition). `get_set_config_param_log_count`
+        // reports how many SET_CONFIG entries were applied on `channel_id` and
+        // `get_set_config_param_log_entry` writes the Parameter id of entry `index`, which exists
+        // because `index` is below the count just read. `value` is a live local of the pointed-to
+        // type, valid for the one write the mock makes. `self.lib` keeps the mock loaded, and the
+        // `Symbol` borrows it, so the library outlives the call; the mock keeps its state behind a
+        // mutex, so the call needs no other synchronisation.
         unsafe {
             let count_fn: Symbol<unsafe extern "system" fn(u32) -> usize> = self
                 .lib
@@ -628,7 +628,7 @@ impl MockBackdoor {
     pub(crate) fn filter_flow_control(&self, channel_id: u32, index: usize) -> Option<Vec<u8>> {
         // SAFETY: The mock exports `__mock_get_filter_has_flow_control`,
         // `__mock_get_filter_flow_control` with exactly the signature of the `Symbol` types
-        // requested here (checked against the mock's definition). It `get_filter_has_flow_control`
+        // requested here (checked against the mock's definition). `get_filter_has_flow_control`
         // writes whether filter `index` has a flow-control message and `get_filter_flow_control`
         // copies the flow-control message of filter `index`, which the earlier call showed it has.
         // `buf` is a live array of `MAX_MESSAGE_DATA` bytes and `buf.len()` is passed as `buf_len`,
@@ -734,9 +734,9 @@ impl MockBackdoor {
     pub(crate) fn open_pname(&self) -> Option<Vec<u8>> {
         // SAFETY: The mock exports `__mock_open_pname_is_set`, `__mock_get_open_pname` with exactly
         // the signature of the `Symbol` types requested here (checked against the mock's
-        // definition). It `open_pname_is_set` reports whether PassThruOpen recorded a device name
-        // and `get_open_pname` copies the recorded device name. `buf` is a live array of 256 bytes
-        // and `buf.len()` is passed as `buf_len`, so the mock writes at most that many bytes (the
+        // definition). `open_pname_is_set` reports whether PassThruOpen recorded a device name and
+        // `get_open_pname` copies the recorded device name. `buf` is a live array of 256 bytes and
+        // `buf.len()` is passed as `buf_len`, so the mock writes at most that many bytes (the
         // smaller of its stored data and `buf_len`) and the stored length into `out_len`; a length
         // past the buffer would panic at the slice afterwards, not read out of bounds. `out_len` is
         // a live local `u32` valid for that write. `self.lib` keeps the mock loaded, and the
@@ -839,9 +839,9 @@ impl MockBackdoor {
     /// on the mock's own default.
     pub(crate) fn set_chx_capacity(&self, count: u32) {
         // SAFETY: The mock exports `__mock_set_chx_capacity` with exactly the signature of the
-        // `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `chx_capacity` setting and returns `STATUS_NOERROR`. `self.lib` keeps the
-        // mock loaded, and the `Symbol` borrows it, so the library outlives the call; the mock
+        // `Symbol` type requested here (checked against the mock's definition). It sets the mock's
+        // override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib` keeps
+        // the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the mock
         // keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
             let f: Symbol<unsafe extern "system" fn(u32) -> c_long> = self
@@ -863,8 +863,8 @@ impl MockBackdoor {
     /// through the real gRPC/mock stack.
     pub(crate) fn set_ft_can_chx_capacity(&self, count: u32) {
         // SAFETY: The mock exports `__mock_set_ft_can_chx_capacity` with exactly the signature of
-        // the `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `ft_can_chx_capacity` setting and returns `STATUS_NOERROR`. `self.lib`
+        // the `Symbol` type requested here (checked against the mock's definition). It sets the
+        // mock's override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib`
         // keeps the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the
         // mock keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
@@ -888,8 +888,8 @@ impl MockBackdoor {
     /// through the real gRPC/mock stack.
     pub(crate) fn set_sw_can_chx_capacity(&self, count: u32) {
         // SAFETY: The mock exports `__mock_set_sw_can_chx_capacity` with exactly the signature of
-        // the `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `sw_can_chx_capacity` setting and returns `STATUS_NOERROR`. `self.lib`
+        // the `Symbol` type requested here (checked against the mock's definition). It sets the
+        // mock's override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib`
         // keeps the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the
         // mock keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
@@ -912,8 +912,8 @@ impl MockBackdoor {
     /// the real gRPC/mock stack.
     pub(crate) fn set_fd_can_chx_capacity(&self, count: u32) {
         // SAFETY: The mock exports `__mock_set_fd_can_chx_capacity` with exactly the signature of
-        // the `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `fd_can_chx_capacity` setting and returns `STATUS_NOERROR`. `self.lib`
+        // the `Symbol` type requested here (checked against the mock's definition). It sets the
+        // mock's override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib`
         // keeps the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the
         // mock keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
@@ -931,11 +931,10 @@ impl MockBackdoor {
     /// `DEVICE_INFO_FD_ISO15765_SUPPORTED`'s own packed `_CHx` count.
     pub(crate) fn set_fd_iso15765_chx_capacity(&self, count: u32) {
         // SAFETY: The mock exports `__mock_set_fd_iso15765_chx_capacity` with exactly the signature
-        // of the `Symbol` type requested here (checked against the mock's definition). It stores
-        // the argument as its `fd_iso15765_chx_capacity` setting and returns `STATUS_NOERROR`.
-        // `self.lib` keeps the mock loaded, and the `Symbol` borrows it, so the library outlives
-        // the call; the mock keeps its state behind a mutex, so the call needs no other
-        // synchronisation.
+        // of the `Symbol` type requested here (checked against the mock's definition). It sets the
+        // mock's override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib`
+        // keeps the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the
+        // mock keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
             let f: Symbol<unsafe extern "system" fn(u32) -> c_long> = self
                 .lib
@@ -950,7 +949,7 @@ impl MockBackdoor {
     pub(crate) fn connect_flags_log(&self) -> Vec<u32> {
         // SAFETY: The mock exports `__mock_get_connect_flags_log_len`,
         // `__mock_get_connect_flags_log_entry` with exactly the signature of the `Symbol` types
-        // requested here (checked against the mock's definition). It `get_connect_flags_log_len`
+        // requested here (checked against the mock's definition). `get_connect_flags_log_len`
         // reports how many PassThruConnect flag words were logged and `get_connect_flags_log_entry`
         // writes logged flag word `index`, which exists because `index` is below the length just
         // read. `value` is a live local of the pointed-to type, valid for the one write the mock
@@ -1034,10 +1033,10 @@ impl MockBackdoor {
     /// `LogicalLinkState::tp20_broadcast_periodic` tracking.
     pub(crate) fn periodic_msg_count(&self, channel_id: u32) -> usize {
         // SAFETY: The mock exports `__mock_get_periodic_msg_count` with exactly the signature of
-        // the `Symbol` type requested here (checked against the mock's definition). It reports the
-        // number of periodic msg calls it has seen. `self.lib` keeps the mock loaded, and the
-        // `Symbol` borrows it, so the library outlives the call; the mock keeps its state behind a
-        // mutex, so the call needs no other synchronisation.
+        // the `Symbol` type requested here (checked against the mock's definition). It reports how
+        // many periodic messages are live on `channel_id` now. `self.lib` keeps the mock loaded,
+        // and the `Symbol` borrows it, so the library outlives the call; the mock keeps its state
+        // behind a mutex, so the call needs no other synchronisation.
         unsafe {
             let f: Symbol<unsafe extern "system" fn(u32) -> usize> = self
                 .lib
@@ -1498,9 +1497,9 @@ impl MockBackdoor {
     /// returns `ERR_EXCEEDED_LIMIT` past the limit. `0` removes the cap.
     pub(crate) fn set_max_channels(&self, limit: u32) {
         // SAFETY: The mock exports `__mock_set_max_channels` with exactly the signature of the
-        // `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `max_channels` setting and returns `STATUS_NOERROR`. `self.lib` keeps the
-        // mock loaded, and the `Symbol` borrows it, so the library outlives the call; the mock
+        // `Symbol` type requested here (checked against the mock's definition). It sets the mock's
+        // override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib` keeps
+        // the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the mock
         // keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
             let f: Symbol<unsafe extern "system" fn(u32) -> c_long> = self
@@ -1520,10 +1519,10 @@ impl MockBackdoor {
     pub(crate) fn set_can_mixed_format_unsupported(&self, unsupported: bool) {
         // SAFETY: The mock exports `__mock_set_can_mixed_format_unsupported` with exactly the
         // signature of the `Symbol` type requested here (checked against the mock's definition). It
-        // stores the argument as its `can_mixed_format_unsupported` setting and returns
-        // `STATUS_NOERROR`. `self.lib` keeps the mock loaded, and the `Symbol` borrows it, so the
-        // library outlives the call; the mock keeps its state behind a mutex, so the call needs no
-        // other synchronisation.
+        // sets the mock's override for the behaviour its name gives and returns `STATUS_NOERROR`.
+        // `self.lib` keeps the mock loaded, and the `Symbol` borrows it, so the library outlives
+        // the call; the mock keeps its state behind a mutex, so the call needs no other
+        // synchronisation.
         unsafe {
             let f: Symbol<unsafe extern "system" fn(u32) -> c_long> = self
                 .lib
@@ -1544,8 +1543,8 @@ impl MockBackdoor {
     /// simulates a silent bus (the default after `reset()`).
     pub(crate) fn set_j1850_bus_flavor(&self, flavor: Option<u32>) {
         // SAFETY: The mock exports `__mock_set_j1850_bus_flavor` with exactly the signature of the
-        // `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `j1850_bus_flavor` setting and returns `STATUS_NOERROR`. `self.lib` keeps
+        // `Symbol` type requested here (checked against the mock's definition). It sets the mock's
+        // override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib` keeps
         // the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the mock
         // keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
@@ -1568,10 +1567,10 @@ impl MockBackdoor {
     pub(crate) fn set_j1850_bus_flavor_requiring_pins(&self, flavor: u32, pin_select: u32) {
         // SAFETY: The mock exports `__mock_set_j1850_bus_flavor_requiring_pins` with exactly the
         // signature of the `Symbol` type requested here (checked against the mock's definition). It
-        // stores the argument as its `j1850_bus_flavor_requiring_pins` setting and returns
-        // `STATUS_NOERROR`. `self.lib` keeps the mock loaded, and the `Symbol` borrows it, so the
-        // library outlives the call; the mock keeps its state behind a mutex, so the call needs no
-        // other synchronisation.
+        // sets the mock's override for the behaviour its name gives and returns `STATUS_NOERROR`.
+        // `self.lib` keeps the mock loaded, and the `Symbol` borrows it, so the library outlives
+        // the call; the mock keeps its state behind a mutex, so the call needs no other
+        // synchronisation.
         unsafe {
             let f: Symbol<unsafe extern "system" fn(u32, u32) -> c_long> = self
                 .lib
@@ -1593,8 +1592,8 @@ impl MockBackdoor {
     /// convention.
     pub(crate) fn set_fast_init_error(&self, code: Option<c_long>) {
         // SAFETY: The mock exports `__mock_set_fast_init_error` with exactly the signature of the
-        // `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `fast_init_error` setting and returns `STATUS_NOERROR`. `self.lib` keeps
+        // `Symbol` type requested here (checked against the mock's definition). It sets the mock's
+        // override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib` keeps
         // the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the mock
         // keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
@@ -1616,10 +1615,10 @@ impl MockBackdoor {
     /// `set_fast_init_error`'s `Option` convention.
     pub(crate) fn set_stop_filter_error(&self, code: Option<c_long>) {
         // SAFETY: The mock exports `__mock_set_stop_filter_error` with exactly the signature of the
-        // `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `stop_filter_error` setting and returns `STATUS_NOERROR`. `self.lib`
-        // keeps the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the
-        // mock keeps its state behind a mutex, so the call needs no other synchronisation.
+        // `Symbol` type requested here (checked against the mock's definition). It sets the mock's
+        // override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib` keeps
+        // the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the mock
+        // keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
             let f: Symbol<unsafe extern "system" fn(c_long) -> c_long> = self
                 .lib
@@ -1639,8 +1638,8 @@ impl MockBackdoor {
     /// convention.
     pub(crate) fn set_start_filter_error(&self, code: Option<c_long>) {
         // SAFETY: The mock exports `__mock_set_start_filter_error` with exactly the signature of
-        // the `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `start_filter_error` setting and returns `STATUS_NOERROR`. `self.lib`
+        // the `Symbol` type requested here (checked against the mock's definition). It sets the
+        // mock's override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib`
         // keeps the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the
         // mock keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
@@ -1661,10 +1660,10 @@ impl MockBackdoor {
     pub(crate) fn set_flow_control_filter_checks(&self, max_filters: usize) {
         // SAFETY: The mock exports `__mock_set_flow_control_filter_checks` with exactly the
         // signature of the `Symbol` type requested here (checked against the mock's definition). It
-        // stores the argument as its `flow_control_filter_checks` setting and returns
-        // `STATUS_NOERROR`. `self.lib` keeps the mock loaded, and the `Symbol` borrows it, so the
-        // library outlives the call; the mock keeps its state behind a mutex, so the call needs no
-        // other synchronisation.
+        // sets the mock's override for the behaviour its name gives and returns `STATUS_NOERROR`.
+        // `self.lib` keeps the mock loaded, and the `Symbol` borrows it, so the library outlives
+        // the call; the mock keeps its state behind a mutex, so the call needs no other
+        // synchronisation.
         unsafe {
             let f: Symbol<unsafe extern "system" fn(usize) -> c_long> = self
                 .lib
@@ -1706,8 +1705,8 @@ impl MockBackdoor {
     /// convention.
     pub(crate) fn set_write_msgs_error(&self, code: Option<c_long>) {
         // SAFETY: The mock exports `__mock_set_write_msgs_error` with exactly the signature of the
-        // `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `write_msgs_error` setting and returns `STATUS_NOERROR`. `self.lib` keeps
+        // `Symbol` type requested here (checked against the mock's definition). It sets the mock's
+        // override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib` keeps
         // the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the mock
         // keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
@@ -1731,10 +1730,10 @@ impl MockBackdoor {
     pub(crate) fn set_stop_repeat_message_error(&self, code: Option<c_long>) {
         // SAFETY: The mock exports `__mock_set_stop_repeat_message_error` with exactly the
         // signature of the `Symbol` type requested here (checked against the mock's definition). It
-        // stores the argument as its `stop_repeat_message_error` setting and returns
-        // `STATUS_NOERROR`. `self.lib` keeps the mock loaded, and the `Symbol` borrows it, so the
-        // library outlives the call; the mock keeps its state behind a mutex, so the call needs no
-        // other synchronisation.
+        // sets the mock's override for the behaviour its name gives and returns `STATUS_NOERROR`.
+        // `self.lib` keeps the mock loaded, and the `Symbol` borrows it, so the library outlives
+        // the call; the mock keeps its state behind a mutex, so the call needs no other
+        // synchronisation.
         unsafe {
             let f: Symbol<unsafe extern "system" fn(c_long) -> c_long> = self
                 .lib
@@ -1759,10 +1758,10 @@ impl MockBackdoor {
     pub(crate) fn set_stop_periodic_message_error(&self, code: Option<c_long>) {
         // SAFETY: The mock exports `__mock_set_stop_periodic_message_error` with exactly the
         // signature of the `Symbol` type requested here (checked against the mock's definition). It
-        // stores the argument as its `stop_periodic_message_error` setting and returns
-        // `STATUS_NOERROR`. `self.lib` keeps the mock loaded, and the `Symbol` borrows it, so the
-        // library outlives the call; the mock keeps its state behind a mutex, so the call needs no
-        // other synchronisation.
+        // sets the mock's override for the behaviour its name gives and returns `STATUS_NOERROR`.
+        // `self.lib` keeps the mock loaded, and the `Symbol` borrows it, so the library outlives
+        // the call; the mock keeps its state behind a mutex, so the call needs no other
+        // synchronisation.
         unsafe {
             let f: Symbol<unsafe extern "system" fn(c_long) -> c_long> = self
                 .lib
@@ -1784,8 +1783,8 @@ impl MockBackdoor {
     /// `set_stop_filter_error`'s `Option` convention.
     pub(crate) fn set_prog_voltage_error(&self, code: Option<c_long>) {
         // SAFETY: The mock exports `__mock_set_prog_voltage_error` with exactly the signature of
-        // the `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `prog_voltage_error` setting and returns `STATUS_NOERROR`. `self.lib`
+        // the `Symbol` type requested here (checked against the mock's definition). It sets the
+        // mock's override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib`
         // keeps the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the
         // mock keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
@@ -1808,8 +1807,8 @@ impl MockBackdoor {
     /// `set_prog_voltage_error`'s `Option` convention.
     pub(crate) fn set_become_master_error(&self, code: Option<c_long>) {
         // SAFETY: The mock exports `__mock_set_become_master_error` with exactly the signature of
-        // the `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `become_master_error` setting and returns `STATUS_NOERROR`. `self.lib`
+        // the `Symbol` type requested here (checked against the mock's definition). It sets the
+        // mock's override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib`
         // keeps the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the
         // mock keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
@@ -1969,10 +1968,10 @@ impl MockBackdoor {
     /// convention.
     pub(crate) fn set_gm_uart_supported(&self, supported: bool) {
         // SAFETY: The mock exports `__mock_set_gm_uart_supported` with exactly the signature of the
-        // `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `gm_uart_supported` setting and returns `STATUS_NOERROR`. `self.lib`
-        // keeps the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the
-        // mock keeps its state behind a mutex, so the call needs no other synchronisation.
+        // `Symbol` type requested here (checked against the mock's definition). It sets the mock's
+        // override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib` keeps
+        // the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the mock
+        // keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
             let f: Symbol<unsafe extern "system" fn(u32) -> c_long> = self
                 .lib
@@ -1993,8 +1992,8 @@ impl MockBackdoor {
     /// `set_gm_uart_supported`'s convention.
     pub(crate) fn set_ndis_supported(&self, supported: bool) {
         // SAFETY: The mock exports `__mock_set_ndis_supported` with exactly the signature of the
-        // `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `ndis_supported` setting and returns `STATUS_NOERROR`. `self.lib` keeps
+        // `Symbol` type requested here (checked against the mock's definition). It sets the mock's
+        // override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib` keeps
         // the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the mock
         // keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
@@ -2019,8 +2018,8 @@ impl MockBackdoor {
     /// convention.
     pub(crate) fn set_ndis_connect_error(&self, code: Option<c_long>) {
         // SAFETY: The mock exports `__mock_set_ndis_connect_error` with exactly the signature of
-        // the `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `ndis_connect_error` setting and returns `STATUS_NOERROR`. `self.lib`
+        // the `Symbol` type requested here (checked against the mock's definition). It sets the
+        // mock's override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib`
         // keeps the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the
         // mock keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
@@ -2043,11 +2042,10 @@ impl MockBackdoor {
     /// `Option` convention.
     pub(crate) fn set_j1962_pin_voltage_error(&self, code: Option<c_long>) {
         // SAFETY: The mock exports `__mock_set_j1962_pin_voltage_error` with exactly the signature
-        // of the `Symbol` type requested here (checked against the mock's definition). It stores
-        // the argument as its `j1962_pin_voltage_error` setting and returns `STATUS_NOERROR`.
-        // `self.lib` keeps the mock loaded, and the `Symbol` borrows it, so the library outlives
-        // the call; the mock keeps its state behind a mutex, so the call needs no other
-        // synchronisation.
+        // of the `Symbol` type requested here (checked against the mock's definition). It sets the
+        // mock's override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib`
+        // keeps the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the
+        // mock keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
             let f: Symbol<unsafe extern "system" fn(c_long) -> c_long> = self
                 .lib
@@ -2068,8 +2066,8 @@ impl MockBackdoor {
     /// convention.
     pub(crate) fn set_read_msgs_error(&self, code: Option<c_long>) {
         // SAFETY: The mock exports `__mock_set_read_msgs_error` with exactly the signature of the
-        // `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `read_msgs_error` setting and returns `STATUS_NOERROR`. `self.lib` keeps
+        // `Symbol` type requested here (checked against the mock's definition). It sets the mock's
+        // override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib` keeps
         // the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the mock
         // keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
@@ -2095,8 +2093,8 @@ impl MockBackdoor {
     /// cleared, regardless of which candidate address is being attempted.
     pub(crate) fn set_j1939_claim_lost(&self, lost: bool) {
         // SAFETY: The mock exports `__mock_set_j1939_claim_lost` with exactly the signature of the
-        // `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `j1939_claim_lost` setting and returns `STATUS_NOERROR`. `self.lib` keeps
+        // `Symbol` type requested here (checked against the mock's definition). It sets the mock's
+        // override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib` keeps
         // the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the mock
         // keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
@@ -2117,11 +2115,10 @@ impl MockBackdoor {
     /// the next one within one poll tick). `0` clears it, as does `reset()`.
     pub(crate) fn set_j1939_claim_lost_count(&self, count: u32) {
         // SAFETY: The mock exports `__mock_set_j1939_claim_lost_count` with exactly the signature
-        // of the `Symbol` type requested here (checked against the mock's definition). It stores
-        // the argument as its `j1939_claim_lost_count` setting and returns `STATUS_NOERROR`.
-        // `self.lib` keeps the mock loaded, and the `Symbol` borrows it, so the library outlives
-        // the call; the mock keeps its state behind a mutex, so the call needs no other
-        // synchronisation.
+        // of the `Symbol` type requested here (checked against the mock's definition). It sets the
+        // mock's override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib`
+        // keeps the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the
+        // mock keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
             let f: Symbol<unsafe extern "system" fn(u32) -> c_long> = self
                 .lib
@@ -2162,10 +2159,10 @@ impl MockBackdoor {
     pub(crate) fn set_j1939_claim_no_indication(&self, enabled: bool) {
         // SAFETY: The mock exports `__mock_set_j1939_claim_no_indication` with exactly the
         // signature of the `Symbol` type requested here (checked against the mock's definition). It
-        // stores the argument as its `j1939_claim_no_indication` setting and returns
-        // `STATUS_NOERROR`. `self.lib` keeps the mock loaded, and the `Symbol` borrows it, so the
-        // library outlives the call; the mock keeps its state behind a mutex, so the call needs no
-        // other synchronisation.
+        // sets the mock's override for the behaviour its name gives and returns `STATUS_NOERROR`.
+        // `self.lib` keeps the mock loaded, and the `Symbol` borrows it, so the library outlives
+        // the call; the mock keeps its state behind a mutex, so the call needs no other
+        // synchronisation.
         unsafe {
             let f: Symbol<unsafe extern "system" fn(u32) -> c_long> = self
                 .lib
@@ -2201,8 +2198,8 @@ impl MockBackdoor {
     /// convention as [`Self::set_j1939_claim_no_indication`].
     pub(crate) fn set_tp20_no_indication(&self, enabled: bool) {
         // SAFETY: The mock exports `__mock_set_tp20_no_indication` with exactly the signature of
-        // the `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `tp20_no_indication` setting and returns `STATUS_NOERROR`. `self.lib`
+        // the `Symbol` type requested here (checked against the mock's definition). It sets the
+        // mock's override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib`
         // keeps the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the
         // mock keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
@@ -2217,8 +2214,8 @@ impl MockBackdoor {
 
     pub(crate) fn set_j1939_cancel_error(&self, enabled: bool) {
         // SAFETY: The mock exports `__mock_set_j1939_cancel_error` with exactly the signature of
-        // the `Symbol` type requested here (checked against the mock's definition). It stores the
-        // argument as its `j1939_cancel_error` setting and returns `STATUS_NOERROR`. `self.lib`
+        // the `Symbol` type requested here (checked against the mock's definition). It sets the
+        // mock's override for the behaviour its name gives and returns `STATUS_NOERROR`. `self.lib`
         // keeps the mock loaded, and the `Symbol` borrows it, so the library outlives the call; the
         // mock keeps its state behind a mutex, so the call needs no other synchronisation.
         unsafe {
@@ -2411,7 +2408,7 @@ impl TestServer {
     ) -> Result<Self, vci_service_launcher::BoxError> {
         let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
 
-        let backdoor = MockBackdoor::open(&lib_path);
+        let backdoor = MockBackdoor::open();
         backdoor.reset();
 
         let _startup_config_guard = VCI_CONFIG_STARTUP_LOCK.lock().await;
@@ -2445,9 +2442,10 @@ impl TestServer {
             .expect("definition file should be writable");
         // SAFETY: `set_var` is unsafe because another thread may read the environment meanwhile.
         // This block holds `VCI_CONFIG_STARTUP_LOCK` (`_startup_config_guard`, dropped only after
-        // `J2534Service::new` has read both variables), which excludes every other reader of these
-        // two variables in this test binary, namely the other `try_start_with_extra_config` calls;
-        // reads of other variables by unrelated threads are not excluded.
+        // `J2534Service::new` has read both variables), so no other `try_start_with_extra_config`
+        // call in this test binary changes these two variables while the service reads them. On
+        // Unix, std's environment lock already serialises Rust readers against `set_var`; what
+        // remains is a non-Rust `getenv` (libc or a native library) on another thread.
         unsafe {
             std::env::set_var("VCI_CONFIG_PATH", &config_path);
             std::env::set_var("NGR_J2534_DEFINITION_DIR", &definition_dir);

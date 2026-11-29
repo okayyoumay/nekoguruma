@@ -575,6 +575,7 @@ impl Fixture {
         Agent {
             child: Some(child),
             log,
+            leads_group: false,
         }
     }
 

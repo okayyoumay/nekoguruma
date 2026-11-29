@@ -232,13 +232,19 @@ impl Lab {
 
     /// Starts `ngr-agent connect` from the copy beside the workers, with the simulator's files in
     /// its environment (and so its worker's), its log going to a file for a failure's message.
+    #[cfg_attr(
+        target_os = "linux",
+        expect(
+            unsafe_code,
+            reason = "`pre_exec` asks the kernel to kill the agent when the test process ends (ADR-502)"
+        )
+    )]
     fn start_agent(&self, sim: &Sim) -> Agent {
         let log = self.env.home.path().join("connect.log");
         let stderr = std::fs::File::create(&log).unwrap();
         let args: Vec<String> = ["connect", "--mode", "user"].map(str::to_owned).to_vec();
-        let child = self
-            .env
-            .command_with(&sim.agent_exe, &args)
+        let mut command = self.env.command_with(&sim.agent_exe, &args);
+        command
             // A group of its own, so that a test can end the agent and its worker together.
             .process_group(0)
             .env("VCI_CONFIG_PATH", &sim.config)
@@ -253,12 +259,31 @@ impl Lab {
             .env("NGR_SIM_VCI_TRACE", sim.trace())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(stderr)
-            .spawn()
-            .unwrap();
+            .stderr(stderr);
+        // SAFETY: the closure makes one `prctl` call, which is async-signal-safe and allocates
+        // nothing. A test process that nextest kills (a hung test) takes the agent with it; the
+        // group's other members, the worker, end with the agent.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL as libc::c_ulong,
+                    0,
+                    0,
+                    0,
+                ) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
         Agent {
             child: Some(child),
             log,
+            leads_group: true,
         }
     }
 
@@ -547,7 +572,11 @@ async fn an_acquisition_job_and_a_write_job_created_through_the_web_api_run_on_t
 /// in its received-jobs ledger, goes on from the job's journal in the default journal directory
 /// (nothing tells it where that is) and the job completes with its result (design 5.3, 5.6, 8.2.5;
 /// ADR-513). The ECU keeps the first VIN read of the acquisition pending, so the run has begun, with
-/// its run start journaled, and waits when the agent is killed; the read is not held again.
+/// its run start journaled, and waits when the agent is killed; the read is not held again. The
+/// acquisition's reads are declared safe to repeat, so the restarted run starts again from its first
+/// instruction, from a journal that is clean (a plain start); the same program without that
+/// declaration ends `needsOnSiteRecovery` (an unconfirmed request) after the same kill. A checkpoint
+/// resume is not covered end to end here.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_acquisition_job_goes_on_from_its_journal_when_the_agent_is_killed_and_started_again() {
     let sim = Sim::new().await;
@@ -599,36 +628,43 @@ async fn an_acquisition_job_goes_on_from_its_journal_when_the_agent_is_killed_an
     let state = lab.env.state.path();
     let journal = state.join("journal").join(format!("{job}.g1.journal"));
     assert!(journal.is_file(), "the run left no journal");
-    let ledger = std::fs::read_dir(state.join("registration"))
+    // The ledger file the agent keeps for the job is there and holds a record.
+    let ledger_size: u64 = std::fs::read_dir(state.join("registration"))
         .unwrap()
-        .any(|entry| {
+        .map(|entry| entry.unwrap())
+        .filter(|entry| {
             entry
-                .unwrap()
                 .file_name()
                 .to_string_lossy()
                 .ends_with(".received-jobs.v1")
-        });
-    assert!(ledger, "the job is in the received-jobs ledger");
-    let before = std::fs::read(&journal).unwrap();
+        })
+        .map(|entry| entry.metadata().unwrap().len())
+        .sum();
+    assert!(ledger_size > 0, "the received-jobs ledger holds no record");
 
     agent.kill_group();
     lab.until_disconnected().await;
-    assert_eq!(
-        std::fs::read(&journal).unwrap(),
-        before,
-        "nothing writes the journal while no agent runs"
-    );
+    // What the killed run left: the journal of the job, as the second run must find it.
+    let before = std::fs::read(&journal).unwrap();
 
     // Started again, the agent takes the job from its ledger and runs it on from the journal.
     let mut agent = lab.start_agent(&sim);
     lab.until_completed(&job, &mut agent).await;
-    let states = lab.event_states(&job).await;
-    assert_eq!(states.first().map(String::as_str), Some("received"));
-    assert_eq!(states.last().map(String::as_str), Some("completed"));
+    // A job whose run had begun gets no second `received`, and each run reports `running`.
     assert_eq!(
-        states.iter().filter(|state| *state == "running").count(),
-        2,
-        "the run that began before the kill and the one after it each report running: {states:?}"
+        lab.event_states(&job).await,
+        ["received", "running", "running", "completed"]
+    );
+    // The second run went on in the journal the first one left, at the same path: that file starts
+    // with the bytes the kill left and holds more, since the restart counts its resume in the
+    // journal and then journals its run. A run that looked elsewhere, or began afresh, could not
+    // have added to it.
+    let after = std::fs::read(&journal).unwrap();
+    assert!(
+        after.len() > before.len() && after.starts_with(&before),
+        "the journal was {} bytes after the kill and {} after the restart, and not an extension",
+        before.len(),
+        after.len()
     );
     let mut vin = vec![0x62, 0xF1, 0x90];
     vin.extend_from_slice(VIN.as_bytes());

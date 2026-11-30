@@ -67,7 +67,9 @@ impl BorrowedEventItem {
     ) -> Result<&'a U, DPduApiError> {
         self.ensure_item_type(expected, payload_name)?;
         let data = self.data::<T>()?;
-        Ok(transparent_ref::<T, U>(data))
+        // SAFETY: `data` is this item's payload, read as the type its item type carries, so it
+        // meets the wrapper's invariant as the item meets its own.
+        Ok(unsafe { transparent_ref::<T, U>(data) })
     }
 
     fn typed_data_mut<'a, T: EventPayload + 'a, U: TransparentOver<T>>(
@@ -77,7 +79,9 @@ impl BorrowedEventItem {
     ) -> Result<&'a mut U, DPduApiError> {
         self.ensure_item_type(expected, payload_name)?;
         let data = self.data_mut::<T>()?;
-        Ok(transparent_mut::<T, U>(data))
+        // SAFETY: `data` is this item's payload, read as the type its item type carries, so it
+        // meets the wrapper's invariant as the item meets its own.
+        Ok(unsafe { transparent_mut::<T, U>(data) })
     }
 
     /// Returns result payload when item type is result.

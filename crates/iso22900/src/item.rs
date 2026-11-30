@@ -81,6 +81,11 @@ macro_rules! transparent_over {
     ($($wrapper:ty => $raw:ty),+ $(,)?) => {$(
         // SAFETY: the wrapper is declared `#[repr(transparent)]` with this raw type as its field.
         unsafe impl TransparentOver<$raw> for $wrapper {}
+        // A pair named here by mistake fails to compile when the sizes or alignments differ.
+        const _: () = assert!(
+            std::mem::size_of::<$wrapper>() == std::mem::size_of::<$raw>()
+                && std::mem::align_of::<$wrapper>() == std::mem::align_of::<$raw>()
+        );
     )+};
 }
 
@@ -123,13 +128,25 @@ transparent_over! {
     BorrowedIoTlsCertificateData => PDU_IO_TLS_CERTIFICATE,
 }
 
-fn transparent_ref<T, U: TransparentOver<T>>(value: &T) -> &U {
-    // SAFETY: `U: TransparentOver<T>` says `U` has the layout of `T`, and the reference keeps
-    // its lifetime and shared access.
+/// Views `value` as the wrapper `U` over it.
+///
+/// # Safety
+///
+/// `TransparentOver` makes the layouts agree, but a wrapper also promises that the pointers in
+/// its raw value are valid for its type: `value` must meet that invariant, as an item the library
+/// returned or a builder of this crate made does (the condition of the wrappers' `from_raw`).
+unsafe fn transparent_ref<T, U: TransparentOver<T>>(value: &T) -> &U {
+    // SAFETY: `U: TransparentOver<T>` says `U` has the layout of `T`, the caller guarantees the
+    // value meets `U`'s invariant, and the reference keeps its lifetime and shared access.
     unsafe { &*(value as *const T as *const U) }
 }
 
-fn transparent_mut<T, U: TransparentOver<T>>(value: &mut T) -> &mut U {
+/// Views `value` as the wrapper `U` over it, exclusively.
+///
+/// # Safety
+///
+/// As for [`transparent_ref`].
+unsafe fn transparent_mut<T, U: TransparentOver<T>>(value: &mut T) -> &mut U {
     // SAFETY: as in `transparent_ref`; the exclusive borrow is passed on unchanged.
     unsafe { &mut *(value as *mut T as *mut U) }
 }
@@ -181,6 +198,10 @@ pub struct OwnedResourceConflictItem {
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed COM parameter item returned by the native API.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an
+/// [`OwnedParamItem`] holds, so its `pComParamData` is null or points to the value its
+/// `ComParamDataType` names.
 pub struct BorrowedParamItem(pub(crate) PDU_PARAM_ITEM);
 
 #[derive(Debug)]
@@ -237,6 +258,10 @@ pub struct OwnedUniqueRespIdTableItem {
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed event item returned by the native API.
+///
+/// A value is one the D-PDU library returned (live until it is destroyed) or one an
+/// [`OwnedEventItem`] holds, so its `pData` is null or points to the payload its item type
+/// names.
 pub struct BorrowedEventItem(pub(crate) PDU_EVENT_ITEM);
 
 #[derive(Debug)]

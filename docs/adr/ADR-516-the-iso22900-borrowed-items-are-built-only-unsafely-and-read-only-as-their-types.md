@@ -37,9 +37,12 @@ rather than make the accessors `unsafe`.
    (`E_PDU_PT`). The accessor compares the item's own type with that list at run time and refuses
    a mismatch with an error, so a payload is never read as another item type's structure. Only
    this crate implements the traits.
-4. **The wrapper casts are limited to their pairs.** `transparent_ref` and `transparent_mut`
-   take only a wrapper and the one raw type it wraps, named by a sealed trait each
-   `#[repr(transparent)]` wrapper implements, so the cast is sound by construction.
+4. **The wrapper casts are limited to their pairs, and are `unsafe`.** `transparent_ref` and
+   `transparent_mut` take only a wrapper and the one raw type it wraps, named by a trait each
+   `#[repr(transparent)]` wrapper implements, with a compile-time check that the two have the same
+   size and alignment. The layout is then right by construction, but the raw value must still meet
+   the wrapper's invariant (item 2), so the casts are `unsafe fn` with that condition, and each
+   call says why its value meets it.
 5. **An item of an unknown type is not copied.** Copying a data item whose type the crate does
    not know is refused, instead of keeping the library's payload pointer.
 

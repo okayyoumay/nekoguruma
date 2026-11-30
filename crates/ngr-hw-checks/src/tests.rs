@@ -909,6 +909,44 @@ fn the_t2_timing_check_is_listed_for_t1_and_t2_and_refused_elsewhere() {
     );
 }
 
+/// The Web API acquisition check: listed for T1 and T2 profiles, refused on T0 and T3, and it
+/// fails without a profile.
+#[test]
+fn the_web_api_acquisition_check_is_listed_for_t1_and_t2_and_refused_elsewhere() {
+    assert!(CHECKS.contains(&WEB_API_ACQUISITION_CHECK));
+    for profile in [parse(&t1("")).unwrap(), parse(&profile("T2", "")).unwrap()] {
+        assert_eq!(
+            listing(&profile, &[WEB_API_ACQUISITION_CHECK]),
+            "hw_web_api_acquisition: permitted\n"
+        );
+        assert_eq!(
+            start(&WEB_API_ACQUISITION_CHECK, Ok(profile.clone())),
+            Ok(profile)
+        );
+    }
+    for profile in [
+        parse(T0_PROFILE).unwrap(),
+        parse(&profile("T3", "")).unwrap(),
+    ] {
+        let class = profile.class;
+        assert_eq!(
+            listing(&profile, &[WEB_API_ACQUISITION_CHECK]),
+            format!(
+                "hw_web_api_acquisition: refused: the check runs on [T1, T2], not on the \
+                 profile's {class:?}\n"
+            )
+        );
+        assert!(matches!(
+            start(&WEB_API_ACQUISITION_CHECK, Ok(profile)),
+            Err(StartError::Refused { .. })
+        ));
+    }
+    assert_eq!(
+        start(&WEB_API_ACQUISITION_CHECK, Err(ProfileError::NotSet)),
+        Err(StartError::Profile(ProfileError::NotSet))
+    );
+}
+
 /// A profile's `[read]` names the definition and the read procedure's file in it; a T0 profile
 /// has no ECU to read, and the procedure is a file name, not a path.
 #[test]

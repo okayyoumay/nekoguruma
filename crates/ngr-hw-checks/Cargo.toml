@@ -11,6 +11,10 @@ agent = { path = "../agent", features = ["harness-worker"] }
 diag-frontend = { path = "../diag-frontend" }
 diag-ir = { workspace = true }
 serde = { workspace = true }
+# `checks::web_api_acquisition` reads the Web API's answers.
+serde_json = { workspace = true }
+# `checks::web_api_acquisition` starts the server binary and its database (ADR-514).
+ngr-server-harness = { workspace = true }
 # `checks::t2_timing` compares the ECU's session timing with the simulator's defaults.
 sim-ecu = { workspace = true }
 thiserror = { workspace = true }

@@ -691,7 +691,9 @@ panic, the write error goes to stderr so it does not hide the check's own failur
   library and `pname`, the device name of the configured entry (the label only selects it). No serial-number field is read from the device.
 - **Place.** `nekoguruma/hw-reports` in the user's data directory: `$XDG_DATA_HOME` or
   `~/.local/share` on Linux, `~/Library/Application Support` on macOS, `%LOCALAPPDATA%` on
-  Windows. A file is named by the run's start time and process id (`20261019T101500Z-4242.toml`),
+  Windows, as the environment names it when the run starts (a check that then gives the agent a
+  home of its own, as the Web API acquisition check does, still reports there). A file is named by
+  the run's start time and process id (`20261019T101500Z-4242.toml`),
   with a counter if that name exists; a report never overwrites another. A directory inside this
   repository's work tree is refused, after symlinks in the path are resolved (a `..` below the existing part of the path is refused). How long reports are kept is up to the owner of the setup.
 - **Permissions.** On Unix the directories are created with mode 0700 and each file with mode 0600

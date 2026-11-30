@@ -144,6 +144,7 @@ M5 and M6 do not depend on each other; M6 comes first (maintainer's decision, 20
 3. The agent runs as a Windows service and as a systemd service, and writes its operational log to the Windows event log and to journald (6.2, 6.5, 12.2) (added at the maintainer's request, 2026-11-12).
 4. The communication log's invariants for late items are written down and checked by generated-sequence tests, with the refinement of the scope above done where the real-VCI runs call for it (8.11) (added at the maintainer's request, 2026-11-12).
 5. The design 17 P5 non-functional targets are decided, and the size-S measures (15.2) are measured against them (added at the maintainer's request, 2026-11-12).
+6. A release workflow builds the three release groups of ADR-506 (the product, the local-profile bundle and the SDK) for the supported targets, and the product's installation registers no simulated VCI (`docs/release-scope.md`) (added at the maintainer's request, 2026-11-30).
 
 This is the one milestone whose exit criteria require real hardware. It runs the hardware checks implemented in earlier milestones (design 13.5) at T2, and answers the design 17 per-vendor items for each VCI.
 

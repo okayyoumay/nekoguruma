@@ -268,7 +268,11 @@ change `cfg(not(debug_assertions))` code, or a test whose outcome depends on the
 that asserts what a debug or a release agent allows or refuses, such as a simulator permission),
 since a debug run checks only the debug policy, and say in the PR's test plan that you ran it. The `fuzz` job runs the cargo-fuzz targets in `fuzz/` (its
 own workspace, on nightly; `fuzz/README.md`) for 60 seconds each against malformed IR, on main
-only; check a change to the IR or to `fuzz/` locally with the commands there. `core-linux` checks on
+only; check a change to the IR or to `fuzz/` locally with the commands there. The `miri` job runs
+`iso22900`'s library tests under Miri (ADR-516 item 7), on main and on pull requests that change
+`crates/iso22900/`, `crates/iso22900-sys/` or `ci.yml`; check such a change locally with
+`MIRIFLAGS=-Zmiri-symbolic-alignment-check cargo +nightly miri test --locked -p iso22900 --lib`
+(`rustup toolchain install nightly --component miri`). `core-linux` checks on
 every pull request that `fuzz/Cargo.lock` is current (`cargo metadata --locked`), since the fuzz
 seeds depend on this workspace's crates. On pull requests that change only documentation, `work/` or `.claude/`, the
 `changes` job in `ci.yml` skips the build jobs, which then count as passed required checks;
@@ -301,7 +305,7 @@ listing what the profile permits with `cargo run -p ngr-hw-checks -- list`
 (`crates/ngr-hw-checks/docs/hardware-profile.md`).
 
 The `msrv` job checks the workspace with the Rust version in `Cargo.toml`'s `rust-version`
-(`cargo check --workspace --all-targets`); every other job uses stable, except `fuzz` (nightly for cargo-fuzz; its seeds build with stable). On pull requests it runs
+(`cargo check --workspace --all-targets`); every other job uses stable, except `fuzz` (nightly for cargo-fuzz; its seeds build with stable) and `miri`. On pull requests it runs
 only when a `Cargo.toml`, `Cargo.lock` or `.cargo/` changes, which covers Dependabot's update pull
 requests (`.github/dependabot.yml`); main runs it on every push that is not documentation-only
 (the workflow's `paths-ignore`). Code that needs a newer compiler therefore shows up on main;

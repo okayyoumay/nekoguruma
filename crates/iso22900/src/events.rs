@@ -34,6 +34,11 @@ unsafe fn dispatch_event_callback(
         return;
     }
 
+    // SAFETY: `p_api_tag` is non-null (checked above). The only tag this crate gives the library is
+    // the pointer `DPduApi::new` passed to `PDUConstruct`: `Arc::as_ptr` of the `ApiTagContext`
+    // in the `Arc` that `DPduApi` keeps until after `PDUDestruct`, and the
+    // library hands that tag back unchanged to the registered callback. A shared reference is
+    // enough: the only field is a `Mutex`, which is `Sync`.
     let context = unsafe { &*(p_api_tag as *const ApiTagContext) };
 
     let notification = EventNotification {
@@ -58,6 +63,12 @@ pub(crate) unsafe extern "stdcall" fn event_callback_trampoline(
     p_cll_tag: *mut c_void,
     p_api_tag: *mut c_void,
 ) {
+    // SAFETY: This is the stdcall variant of the callback, compiled only for Windows x86, where the
+    // library's callback type is stdcall. The library calls it only through
+    // `PDURegisterEventCallback` in `DPduApi::register_event_callback`, with the arguments the
+    // callback signature names: the tag it received in `PDUConstruct` (a pointer to a live
+    // `ApiTagContext`, or null, which `dispatch_event_callback` handles) and the link's own tag,
+    // which is not read. The arguments are passed on unchanged.
     unsafe { dispatch_event_callback(event_type, h_mod, h_cll, p_cll_tag, p_api_tag) }
 }
 
@@ -69,5 +80,10 @@ pub(crate) unsafe extern "C" fn event_callback_trampoline(
     p_cll_tag: *mut c_void,
     p_api_tag: *mut c_void,
 ) {
+    // SAFETY: The library calls this function only through `PDURegisterEventCallback` in
+    // `DPduApi::register_event_callback`, with the arguments the callback signature names: the tag
+    // it received in `PDUConstruct` (a pointer to a live `ApiTagContext`, or null, which
+    // `dispatch_event_callback` handles) and the link's own tag, which is not read. The arguments
+    // are passed on unchanged.
     unsafe { dispatch_event_callback(event_type, h_mod, h_cll, p_cll_tag, p_api_tag) }
 }

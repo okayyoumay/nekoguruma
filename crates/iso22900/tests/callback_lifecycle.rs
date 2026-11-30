@@ -10,10 +10,6 @@
 //! the counts exact. Its state is process-global and lives in the loaded
 //! cdylib, so it is reset through the library's own `__mock_reset` export, and
 //! the tests in this file take `SERIAL` first.
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "staged adoption, ADR-502"
-)]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -65,11 +61,21 @@ impl Fixture {
             .expect("mock library should be discoverable after build");
         // Loading the same path again returns the library `DPduApi::new`
         // loads, so the reset reaches the state the API sees.
+        // SAFETY: `Library::new` runs the initialization routines of the mock cdylib, and dropping
+        // the `Library` its termination routines; libloading requires them to be sound to run,
+        // which holds for the mock, a test fixture built by this workspace. The returned `Library`
+        // is kept in the fixture, so the library stays loaded while the symbol below is used.
         let library = unsafe { Library::new(&path) }.expect("mock library should load");
         // The mock exports its back doors as stdcall on Windows x86 and as C
         // elsewhere, which is what `extern "system"` names on each target.
+        // SAFETY: `__mock_reset` is exported by the mock as `unsafe extern "system" fn() ->
+        // T_PDU_ERROR` (stdcall on Windows x86, C elsewhere, which `"system"` names); the type
+        // given here is that signature. The symbol borrows `library`, which outlives it.
         let reset: Symbol<'_, unsafe extern "system" fn() -> T_PDU_ERROR> =
             unsafe { library.get(b"__mock_reset") }.expect("mock should export __mock_reset");
+        // SAFETY: `reset` is the symbol resolved just above and takes no arguments. The mock keeps
+        // its state behind a mutex, and `SERIAL` is held, so no other test in this process uses the
+        // mock now.
         unsafe { reset() };
 
         let api = DPduApi::new(&path).expect("PDUConstruct should succeed");

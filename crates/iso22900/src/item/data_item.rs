@@ -1,3 +1,5 @@
+use std::ffi::CString;
+
 use super::*;
 
 /// RAII wrapper for API-owned item pointers returned by D-PDU functions.
@@ -204,28 +206,28 @@ impl BorrowedDataItem {
 
 #[derive(Debug)]
 enum DataItemStorage {
-    U32(Box<UNUM32>),
-    ProgVoltage(Box<PDU_IO_PROG_VOLTAGE_DATA>),
+    U32(HeapCell<UNUM32>),
+    ProgVoltage(HeapCell<PDU_IO_PROG_VOLTAGE_DATA>),
     ByteArray {
-        meta: Box<PDU_IO_BYTEARRAY_DATA>,
+        meta: HeapCell<PDU_IO_BYTEARRAY_DATA>,
         bytes: Vec<u8>,
     },
     FilterList {
-        meta: Box<PDU_IO_FILTER_LIST>,
+        meta: HeapCell<PDU_IO_FILTER_LIST>,
         filters: Vec<PDU_IO_FILTER_DATA>,
     },
-    EventQueueProperty(Box<PDU_IO_EVENT_QUEUE_PROPERTY_DATA>),
+    EventQueueProperty(HeapCell<PDU_IO_EVENT_QUEUE_PROPERTY_DATA>),
     VehicleIdRequest {
-        meta: Box<PDU_IO_VEHICLE_ID_REQUEST>,
-        preselection: Option<CString>,
+        meta: HeapCell<PDU_IO_VEHICLE_ID_REQUEST>,
+        preselection: Option<Vec<u8>>,
         destination_bytes: Vec<Vec<u8>>,
         destinations: Vec<PDU_IP_ADDR_INFO>,
     },
-    EthSwitchState(Box<PDU_IO_ETH_SWITCH_STATE>),
-    EntityAddress(Box<PDU_IO_ENTITY_ADDRESS_DATA>),
-    EntityStatus(Box<PDU_IO_ENTITY_STATUS_DATA>),
+    EthSwitchState(HeapCell<PDU_IO_ETH_SWITCH_STATE>),
+    EntityAddress(HeapCell<PDU_IO_ENTITY_ADDRESS_DATA>),
+    EntityStatus(HeapCell<PDU_IO_ENTITY_STATUS_DATA>),
     TlsCertificate {
-        meta: Box<PDU_IO_TLS_CERTIFICATE>,
+        meta: HeapCell<PDU_IO_TLS_CERTIFICATE>,
         chains: Vec<PDU_IO_TLS_CERT_CHAIN_DATA>,
         certs: Vec<PDU_IO_TLS_CERT_DATA>,
         cert_bytes: Vec<Vec<u8>>,
@@ -242,10 +244,10 @@ pub struct OwnedDataItem {
 impl OwnedDataItem {
     /// Builds an IO-UNUM32 data item.
     pub fn from_unum32(value: UNUM32) -> Self {
-        let mut scalar = Box::new(value);
+        let mut scalar = HeapCell::new(value);
         let borrowed = BorrowedDataItem(PDU_DATA_ITEM {
             ItemType: E_PDU_IT::PDU_IT_IO_UNUM32,
-            pData: (&mut *scalar as *mut UNUM32).cast(),
+            pData: scalar.as_mut_ptr().cast(),
         });
         Self {
             borrowed,
@@ -255,13 +257,13 @@ impl OwnedDataItem {
 
     /// Builds an IO programming-voltage data item.
     pub fn from_prog_voltage(data: &crate::IoProgVoltageData) -> Self {
-        let mut payload = Box::new(PDU_IO_PROG_VOLTAGE_DATA {
+        let mut payload = HeapCell::new(PDU_IO_PROG_VOLTAGE_DATA {
             ProgVoltage_mv: data.prog_voltage_mv,
             PinOnDLC: data.pin_on_dlc,
         });
         let borrowed = BorrowedDataItem(PDU_DATA_ITEM {
             ItemType: E_PDU_IT::PDU_IT_IO_PROG_VOLTAGE,
-            pData: (&mut *payload as *mut PDU_IO_PROG_VOLTAGE_DATA).cast(),
+            pData: payload.as_mut_ptr().cast(),
         });
         Self {
             borrowed,
@@ -271,14 +273,13 @@ impl OwnedDataItem {
 
     /// Builds an IO byte-array data item.
     pub fn from_byte_array(mut bytes: Vec<u8>) -> Self {
-        let mut meta = Box::new(PDU_IO_BYTEARRAY_DATA {
+        let mut meta = HeapCell::new(PDU_IO_BYTEARRAY_DATA {
             DataSize: bytes.len() as UNUM32,
             pData: vec_ptr_or_null(&mut bytes).cast(),
         });
-        meta.pData = vec_ptr_or_null(&mut bytes).cast();
         let borrowed = BorrowedDataItem(PDU_DATA_ITEM {
             ItemType: E_PDU_IT::PDU_IT_IO_BYTEARRAY,
-            pData: (&mut *meta as *mut PDU_IO_BYTEARRAY_DATA).cast(),
+            pData: meta.as_mut_ptr().cast(),
         });
         Self {
             borrowed,
@@ -314,15 +315,14 @@ impl OwnedDataItem {
             })
             .collect();
 
-        let mut meta = Box::new(PDU_IO_FILTER_LIST {
+        let mut meta = HeapCell::new(PDU_IO_FILTER_LIST {
             NumFilterEntries: raw_filters.len() as UNUM32,
             pFilterData: vec_ptr_or_null(&mut raw_filters),
         });
-        meta.pFilterData = vec_ptr_or_null(&mut raw_filters);
 
         let borrowed = BorrowedDataItem(PDU_DATA_ITEM {
             ItemType: E_PDU_IT::PDU_IT_IO_FILTER,
-            pData: (&mut *meta as *mut PDU_IO_FILTER_LIST).cast(),
+            pData: meta.as_mut_ptr().cast(),
         });
         Self {
             borrowed,
@@ -335,13 +335,13 @@ impl OwnedDataItem {
 
     /// Builds an IO event-queue-property data item.
     pub fn from_event_queue_property(data: &crate::IoEventQueuePropertyData) -> Self {
-        let mut payload = Box::new(PDU_IO_EVENT_QUEUE_PROPERTY_DATA {
+        let mut payload = HeapCell::new(PDU_IO_EVENT_QUEUE_PROPERTY_DATA {
             QueueSize: data.queue_size,
             QueueMode: data.queue_mode,
         });
         let borrowed = BorrowedDataItem(PDU_DATA_ITEM {
             ItemType: E_PDU_IT::PDU_IT_IO_EVENT_QUEUE_PROPERTY,
-            pData: (&mut *payload as *mut PDU_IO_EVENT_QUEUE_PROPERTY_DATA).cast(),
+            pData: payload.as_mut_ptr().cast(),
         });
         Self {
             borrowed,
@@ -375,7 +375,11 @@ impl OwnedDataItem {
             }
         }
         let preselection = match data.preselection_value {
-            Some(value) => Some(CString::new(value).map_err(DPduApiError::InvalidShortName)?),
+            Some(value) => Some(
+                CString::new(value)
+                    .map_err(DPduApiError::InvalidShortName)?
+                    .into_bytes_with_nul(),
+            ),
             None => None,
         };
 
@@ -394,21 +398,18 @@ impl OwnedDataItem {
             })
             .collect();
 
-        let mut meta = Box::new(PDU_IO_VEHICLE_ID_REQUEST {
+        let mut meta = HeapCell::new(PDU_IO_VEHICLE_ID_REQUEST {
             PreselectionMode: data.preselection_mode,
-            PreselectionValue: preselection
-                .as_ref()
-                .map_or(std::ptr::null_mut(), |s| s.as_ptr().cast_mut()),
+            PreselectionValue: c_string_ptr(preselection.as_deref()),
             CombinationMode: data.combination_mode,
             VehicleDiscoveryTime: data.vehicle_discovery_time,
             NumDestinationAddresses: destinations.len() as UNUM32,
             pDestinationAddresses: vec_ptr_or_null(&mut destinations),
         });
-        meta.pDestinationAddresses = vec_ptr_or_null(&mut destinations);
 
         let borrowed = BorrowedDataItem(PDU_DATA_ITEM {
             ItemType: E_PDU_IT::PDU_IT_IO_VEHICLE_ID_REQUEST,
-            pData: (&mut *meta as *mut PDU_IO_VEHICLE_ID_REQUEST).cast(),
+            pData: meta.as_mut_ptr().cast(),
         });
         Ok(Self {
             borrowed,
@@ -423,13 +424,13 @@ impl OwnedDataItem {
 
     /// Builds an IO Ethernet-switch-state data item.
     pub fn from_eth_switch_state(data: &crate::IoEthSwitchStateData) -> Self {
-        let mut payload = Box::new(PDU_IO_ETH_SWITCH_STATE {
+        let mut payload = HeapCell::new(PDU_IO_ETH_SWITCH_STATE {
             EthernetSenseState: data.ethernet_sense_state,
             EthernetActPinNumber: data.ethernet_act_pin_number,
         });
         let borrowed = BorrowedDataItem(PDU_DATA_ITEM {
             ItemType: E_PDU_IT::PDU_IT_IO_ETH_SWITCH_STATE,
-            pData: (&mut *payload as *mut PDU_IO_ETH_SWITCH_STATE).cast(),
+            pData: payload.as_mut_ptr().cast(),
         });
         Self {
             borrowed,
@@ -439,13 +440,13 @@ impl OwnedDataItem {
 
     /// Builds an IO entity-address data item.
     pub fn from_entity_address(data: &crate::IoEntityAddressData) -> Self {
-        let mut payload = Box::new(PDU_IO_ENTITY_ADDRESS_DATA {
+        let mut payload = HeapCell::new(PDU_IO_ENTITY_ADDRESS_DATA {
             LogicalAddress: data.logical_address,
             DoIPCtrlTimeout: data.doip_ctrl_timeout,
         });
         let borrowed = BorrowedDataItem(PDU_DATA_ITEM {
             ItemType: E_PDU_IT::PDU_IT_IO_ENTITY_ADDRESS,
-            pData: (&mut *payload as *mut PDU_IO_ENTITY_ADDRESS_DATA).cast(),
+            pData: payload.as_mut_ptr().cast(),
         });
         Self {
             borrowed,
@@ -455,7 +456,7 @@ impl OwnedDataItem {
 
     /// Builds an IO entity-status data item.
     pub fn from_entity_status(data: &crate::IoEntityStatusData) -> Self {
-        let mut payload = Box::new(PDU_IO_ENTITY_STATUS_DATA {
+        let mut payload = HeapCell::new(PDU_IO_ENTITY_STATUS_DATA {
             EntityType: data.entity_type,
             TcpClientsMax: data.tcp_clients_max,
             TcpClients: data.tcp_clients,
@@ -463,7 +464,7 @@ impl OwnedDataItem {
         });
         let borrowed = BorrowedDataItem(PDU_DATA_ITEM {
             ItemType: E_PDU_IT::PDU_IT_IO_ENTITY_STATUS,
-            pData: (&mut *payload as *mut PDU_IO_ENTITY_STATUS_DATA).cast(),
+            pData: payload.as_mut_ptr().cast(),
         });
         Self {
             borrowed,
@@ -489,15 +490,14 @@ impl OwnedDataItem {
             NumCertificates: certs.len() as UNUM32,
             pTlsCertData: vec_ptr_or_null(&mut certs),
         }];
-        let mut meta = Box::new(PDU_IO_TLS_CERTIFICATE {
+        let mut meta = HeapCell::new(PDU_IO_TLS_CERTIFICATE {
             NumCertChains: chains.len() as UNUM32,
             pTlsCertChainData: vec_ptr_or_null(&mut chains),
         });
-        meta.pTlsCertChainData = vec_ptr_or_null(&mut chains);
 
         let borrowed = BorrowedDataItem(PDU_DATA_ITEM {
             ItemType: E_PDU_IT::PDU_IT_IO_TLS_CERTIFICATE,
-            pData: (&mut *meta as *mut PDU_IO_TLS_CERTIFICATE).cast(),
+            pData: meta.as_mut_ptr().cast(),
         });
 
         Self {
@@ -705,21 +705,21 @@ impl Borrow<BorrowedDataItem> for OwnedDataItem {
     fn borrow(&self) -> &BorrowedDataItem {
         match &self.storage {
             DataItemStorage::U32(value) => {
-                std::hint::black_box(&**value as *const UNUM32);
+                std::hint::black_box(value.as_ptr());
             }
             DataItemStorage::ProgVoltage(value) => {
-                std::hint::black_box(&**value as *const PDU_IO_PROG_VOLTAGE_DATA);
+                std::hint::black_box(value.as_ptr());
             }
             DataItemStorage::ByteArray { meta, bytes } => {
-                std::hint::black_box(&**meta as *const PDU_IO_BYTEARRAY_DATA);
+                std::hint::black_box(meta.as_ptr());
                 std::hint::black_box(bytes.as_ptr());
             }
             DataItemStorage::FilterList { meta, filters } => {
-                std::hint::black_box(&**meta as *const PDU_IO_FILTER_LIST);
+                std::hint::black_box(meta.as_ptr());
                 std::hint::black_box(filters.as_ptr());
             }
             DataItemStorage::EventQueueProperty(value) => {
-                std::hint::black_box(&**value as *const PDU_IO_EVENT_QUEUE_PROPERTY_DATA);
+                std::hint::black_box(value.as_ptr());
             }
             DataItemStorage::VehicleIdRequest {
                 meta,
@@ -727,19 +727,19 @@ impl Borrow<BorrowedDataItem> for OwnedDataItem {
                 destination_bytes,
                 destinations,
             } => {
-                std::hint::black_box(&**meta as *const PDU_IO_VEHICLE_ID_REQUEST);
+                std::hint::black_box(meta.as_ptr());
                 std::hint::black_box(preselection.as_ref().map(|s| s.as_ptr()));
                 std::hint::black_box(destination_bytes.as_ptr());
                 std::hint::black_box(destinations.as_ptr());
             }
             DataItemStorage::EthSwitchState(value) => {
-                std::hint::black_box(&**value as *const PDU_IO_ETH_SWITCH_STATE);
+                std::hint::black_box(value.as_ptr());
             }
             DataItemStorage::EntityAddress(value) => {
-                std::hint::black_box(&**value as *const PDU_IO_ENTITY_ADDRESS_DATA);
+                std::hint::black_box(value.as_ptr());
             }
             DataItemStorage::EntityStatus(value) => {
-                std::hint::black_box(&**value as *const PDU_IO_ENTITY_STATUS_DATA);
+                std::hint::black_box(value.as_ptr());
             }
             DataItemStorage::TlsCertificate {
                 meta,
@@ -747,7 +747,7 @@ impl Borrow<BorrowedDataItem> for OwnedDataItem {
                 certs,
                 cert_bytes,
             } => {
-                std::hint::black_box(&**meta as *const PDU_IO_TLS_CERTIFICATE);
+                std::hint::black_box(meta.as_ptr());
                 std::hint::black_box(chains.as_ptr());
                 std::hint::black_box(certs.as_ptr());
                 std::hint::black_box(cert_bytes.as_ptr());

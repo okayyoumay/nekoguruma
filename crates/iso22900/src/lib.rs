@@ -1,7 +1,3 @@
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "staged adoption, ADR-502"
-)]
 #![allow(
     unsafe_code,
     reason = "wraps the D-PDU API of a loaded vendor library; every call crosses the C ABI (ADR-502)"
@@ -17,6 +13,7 @@ use std::{
     mem::MaybeUninit,
     path::Path,
     ptr::{self},
+    sync::Arc,
 };
 
 use tracing::{debug, info};
@@ -26,10 +23,12 @@ use iso22900_sys::bindings::{
     T_PDU_CPST, T_PDU_ERR_EVT, T_PDU_EVT_DATA, T_PDU_FILTER, T_PDU_OBJT, T_PDU_QUEUE_MODE, UNUM32,
 };
 
-#[cfg(test)]
+// Not under Miri: the allocator steps outside the allocation it hands out, which Miri rejects,
+// and Miri checks alignment itself.
+#[cfg(all(test, not(miri)))]
 mod misaligned_alloc;
 
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 #[global_allocator]
 static TEST_ALLOCATOR: misaligned_alloc::MisalignedBytes = misaligned_alloc::MisalignedBytes;
 
@@ -574,7 +573,9 @@ impl From<iso22900_sys::libloading::Error> for DPduApiError {
 
 pub struct DPduApi {
     sys: DPduApiSys,
-    api_tag_context: Box<ApiTagContext>,
+    /// The library's event tag points into this allocation (`Arc::as_ptr`), so it is kept, and
+    /// never moved out, until `PDUDestruct` has run in `Drop`.
+    api_tag_context: Arc<ApiTagContext>,
 }
 
 impl std::fmt::Debug for DPduApi {
@@ -588,6 +589,13 @@ impl DPduApi {
     pub fn new(path: &Path) -> Result<Self, DPduApiError> {
         info!(path = %path.display(), "loading D-PDU API library");
         #[cfg(windows)]
+        // SAFETY: Loading runs the library's initialisation routines, and unloading its
+        // termination routines; libloading requires them to be sound to run, which holds for a
+        // vendor D-PDU library that the caller of `new` chose to trust (loading it is the trust
+        // step of this crate). `DPduApiSys::from_library` resolves every D-PDU API entry point from
+        // the library just loaded by `load_with_flags` and takes ownership of it, so the function
+        // pointers stay valid for as long as `sys` lives. Calling them is only sound if the
+        // library really exports the D-PDU API with the signatures in `iso22900-sys`.
         let sys = unsafe {
             DPduApiSys::from_library(
                 iso22900_sys::libloading::os::windows::Library::load_with_flags(
@@ -598,11 +606,28 @@ impl DPduApi {
             )
         }?;
         #[cfg(not(windows))]
+        // SAFETY: Loading runs the library's initialisation routines, and unloading its
+        // termination routines; libloading requires them to be sound to run, which holds for a
+        // vendor D-PDU library that the caller of `new` chose to trust (loading it is the trust
+        // step of this crate). `DPduApiSys::new` loads the library at `path` and resolves every
+        // D-PDU API entry point from it. The `Library` is kept inside the returned `sys`, so the
+        // function pointers stay valid for as long as `sys` lives. Calling them is only sound if
+        // the library really exports the D-PDU API with the signatures in `iso22900-sys`.
         let sys = unsafe { DPduApiSys::new(path) }?;
 
-        let mut api_tag_context = Box::new(ApiTagContext::new());
-        let context_ptr = (&mut *api_tag_context as *mut ApiTagContext).cast::<c_void>();
+        // An `Arc` rather than a `Box`: a pointer from `Arc::as_ptr` stays valid while any clone of
+        // the `Arc` lives, also after the `Arc` moves, whereas moving a `Box` asserts unique
+        // access and would invalidate a raw pointer derived from it earlier.
+        let api_tag_context = Arc::new(ApiTagContext::new());
+        let context_ptr = Arc::as_ptr(&api_tag_context).cast_mut().cast::<c_void>();
 
+        // SAFETY: `sys.PDUConstruct` is the entry point resolved above. The option string is null
+        // (no options). `context_ptr` comes from `Arc::as_ptr` on `api_tag_context`, which stays
+        // valid when the `Arc` moves into `Self`; `DPduApi` keeps the `Arc` until after
+        // `PDUDestruct` ran in `Drop`. The pointer is an opaque tag to the library, which hands it
+        // back unchanged to `event_callback_trampoline`, the only code that reads it, and only
+        // through a shared reference (`*const ApiTagContext`); the `cast_mut` only fits the C
+        // parameter type.
         check(unsafe { sys.PDUConstruct(ptr::null_mut(), context_ptr) })?;
         debug!(path = %path.display(), "D-PDU API library loaded (PDUConstruct OK)");
         Ok(Self {
@@ -614,6 +639,9 @@ impl DPduApi {
     /// Connects to a module handle.
     pub fn module_connect(&self, module_handle: ModuleHandle) -> Result<(), DPduApiError> {
         info!(module_handle = module_handle.0, "PDUModuleConnect");
+        // SAFETY: The call takes only integer handles, no pointer. The handles came from earlier
+        // calls to this library (or from the caller), and the D-PDU API answers one it does not
+        // know with an error code, which `check` returns.
         check(unsafe { self.sys.PDUModuleConnect(module_handle.0) })
     }
 
@@ -621,19 +649,31 @@ impl DPduApi {
     pub fn module_disconnect(&self, module_handle: ModuleHandle) -> Result<(), DPduApiError> {
         info!(module_handle = module_handle.0, "PDUModuleDisconnect");
         self.cleanup_event_callbacks_for_module(module_handle);
+        // SAFETY: The call takes only integer handles, no pointer. The handles came from earlier
+        // calls to this library (or from the caller), and the D-PDU API answers one it does not
+        // know with an error code, which `check` returns.
         check(unsafe { self.sys.PDUModuleDisconnect(module_handle.0) })
     }
 
     /// Reads the module timestamp counter.
     pub fn get_timestamp(&self, module_handle: ModuleHandle) -> Result<UNUM32, DPduApiError> {
         let mut timestamp = 0;
+        // SAFETY: `sys.PDUGetTimestamp` takes the module handle and one out-pointer. `&mut
+        // timestamp` points to a live, writable local `UNUM32` that the library fills in with one
+        // value; it is read only after `check` returned success.
         check(unsafe { self.sys.PDUGetTimestamp(module_handle.0, &mut timestamp) })?;
         Ok(timestamp)
     }
 
     /// Reads module/API version metadata.
     pub fn get_version(&self, module_handle: ModuleHandle) -> Result<VersionInfo, DPduApiError> {
+        // SAFETY: `PDU_VERSION_DATA` is a plain C struct of `UNUM32` fields and `CHAR8` arrays, for
+        // which the all-zero bit pattern is a valid value.
         let mut version = unsafe { MaybeUninit::<PDU_VERSION_DATA>::zeroed().assume_init() };
+        // SAFETY: `sys.PDUGetVersion` takes the module handle and one out-pointer. `&mut version`
+        // points to the live, writable, zero-initialized local above, which has the size and
+        // alignment of `PDU_VERSION_DATA`; the library fills it in. The text fields are read
+        // afterwards by `decode_version_info`, which does not rely on a NUL terminator.
         check(unsafe { self.sys.PDUGetVersion(module_handle.0, &mut version) })?;
         Ok(decode_version_info(&version))
     }
@@ -641,6 +681,8 @@ impl DPduApi {
     /// Returns available module IDs and metadata.
     pub fn get_module_ids(&self) -> Result<ApiItem<'_, BorrowedModuleItem>, DPduApiError> {
         let mut item_ptr = ptr::null_mut();
+        // SAFETY: `sys.PDUGetModuleIds` writes one pointer to an item it allocates. `&mut item_ptr`
+        // points to a live, writable local null `*mut PDU_MODULE_ITEM`.
         check(unsafe { self.sys.PDUGetModuleIds(&mut item_ptr) })?;
         // SAFETY: on success the library returns an item of this type, or null (rejected).
         unsafe { ApiItem::from_raw(&self.sys, item_ptr.cast()) }
@@ -652,6 +694,10 @@ impl DPduApi {
         entries: C,
     ) -> Result<OwnedResourceStatusItem, DPduApiError> {
         let mut item = OwnedResourceStatusItem::from_entries(entries);
+        // SAFETY: `sys.PDUGetResourceStatus` reads the entries of the item and writes each one's
+        // status. `as_mut_raw` refreshed the item's entry count and entry pointer from the vector
+        // `item` owns, so the pointer is null for zero entries or points to that many initialized
+        // entries; `item` is alive and exclusively borrowed for the call.
         check(unsafe { self.sys.PDUGetResourceStatus(item.as_mut_raw()) })?;
         Ok(item)
     }
@@ -664,6 +710,10 @@ impl DPduApi {
     ) -> Result<ApiItem<'_, BorrowedResourceIdItem>, DPduApiError> {
         let mut descriptor = EncodedResourceDescriptor::new(resource_descriptor);
         let mut item_ptr = ptr::null_mut();
+        // SAFETY: `sys.PDUGetResourceIds` reads the descriptor and writes one pointer to an item it
+        // allocates. `descriptor.ffi` is a `PDU_RSC_DATA` whose pin pointer is null or points to
+        // the pin vector (count `NumPinData`) kept in `descriptor`, which outlives the call. `&mut
+        // item_ptr` points to a live, writable local null `*mut PDU_RSC_ID_ITEM`.
         check(unsafe {
             self.sys
                 .PDUGetResourceIds(module_handle.0, &mut descriptor.ffi, &mut item_ptr)
@@ -698,6 +748,11 @@ impl DPduApi {
             },
         };
         let mut item_ptr = ptr::null_mut();
+        // SAFETY: `sys.PDUGetConflictingResources` reads the module list and writes one pointer to
+        // an item it allocates. `module_item.pModuleData` is null or points to the first of the
+        // `module_data.len()` initialized entries of `module_data`, which is neither resized nor
+        // dropped before the call returns; its vendor-name pointers are null. `&mut item_ptr`
+        // points to a live, writable local null `*mut PDU_MODULE_ITEM`.
         check(unsafe {
             self.sys
                 .PDUGetConflictingResources(resource_id.0, &mut module_item, &mut item_ptr)
@@ -722,6 +777,13 @@ impl DPduApi {
         };
         let mut flags = EncodedFlagData::from_bytes(creation_flags.bytes);
         let mut handle = 0;
+        // SAFETY: `sys.PDUCreateComLogicalLink` reads the descriptor (when given) and the flags and
+        // writes the new handle. The descriptor pointer is null or points to
+        // `resource_descriptor`'s `ffi`, whose pin pointer targets a vector it owns; `flags.ffi` is
+        // a `PDU_FLAG_DATA` whose byte pointer is null or targets the vector `flags` owns; both
+        // locals outlive the call. `&mut handle` points to a live, writable local `UNUM32`. The tag
+        // is an integer cast to a pointer that the library stores as an opaque value and never
+        // dereferences.
         check(unsafe {
             self.sys.PDUCreateComLogicalLink(
                 module_handle.0,
@@ -756,6 +818,10 @@ impl DPduApi {
             "PDUDestroyComLogicalLink"
         );
         self.cleanup_event_callback_for_link(module_handle, logical_link_handle);
+        // SAFETY: The call takes only integer handles, no pointer. The handles came from earlier
+        // calls to this library (or from the caller), and the D-PDU API answers one it does not
+        // know with an error code, which `check` returns. The callback registered for the link was
+        // removed above, so the registry does not outlive the link.
         check(unsafe {
             self.sys
                 .PDUDestroyComLogicalLink(module_handle.0, logical_link_handle.0)
@@ -773,6 +839,9 @@ impl DPduApi {
             cll_handle = logical_link_handle.0,
             "PDUConnect"
         );
+        // SAFETY: The call takes only integer handles, no pointer. The handles came from earlier
+        // calls to this library (or from the caller), and the D-PDU API answers one it does not
+        // know with an error code, which `check` returns.
         check(unsafe { self.sys.PDUConnect(module_handle.0, logical_link_handle.0) })
     }
 
@@ -787,6 +856,9 @@ impl DPduApi {
             cll_handle = logical_link_handle.0,
             "PDUDisconnect"
         );
+        // SAFETY: The call takes only integer handles, no pointer. The handles came from earlier
+        // calls to this library (or from the caller), and the D-PDU API answers one it does not
+        // know with an error code, which `check` returns.
         check(unsafe {
             self.sys
                 .PDUDisconnect(module_handle.0, logical_link_handle.0)
@@ -800,6 +872,9 @@ impl DPduApi {
         logical_link_handle: ComLogicalLinkHandle,
         lock_mask: UNUM32,
     ) -> Result<(), DPduApiError> {
+        // SAFETY: The call takes only integer handles, no pointer. The handles came from earlier
+        // calls to this library (or from the caller), and the D-PDU API answers one it does not
+        // know with an error code, which `check` returns. The lock mask is a plain bit mask.
         check(unsafe {
             self.sys
                 .PDULockResource(module_handle.0, logical_link_handle.0, lock_mask)
@@ -813,6 +888,9 @@ impl DPduApi {
         logical_link_handle: ComLogicalLinkHandle,
         lock_mask: UNUM32,
     ) -> Result<(), DPduApiError> {
+        // SAFETY: The call takes only integer handles, no pointer. The handles came from earlier
+        // calls to this library (or from the caller), and the D-PDU API answers one it does not
+        // know with an error code, which `check` returns. The lock mask is a plain bit mask.
         check(unsafe {
             self.sys
                 .PDUUnlockResource(module_handle.0, logical_link_handle.0, lock_mask)
@@ -827,6 +905,9 @@ impl DPduApi {
         param_id: ObjectId,
     ) -> Result<ApiItem<'_, BorrowedParamItem>, DPduApiError> {
         let mut item_ptr = ptr::null_mut();
+        // SAFETY: `sys.PDUGetComParam` takes handles and the parameter id and writes one pointer to
+        // an item it allocates. `&mut item_ptr` points to a live, writable local null `*mut
+        // PDU_PARAM_ITEM`.
         check(unsafe {
             self.sys.PDUGetComParam(
                 module_handle.0,
@@ -847,6 +928,13 @@ impl DPduApi {
         param: ComParam,
     ) -> Result<(), DPduApiError> {
         let mut encoded = EncodedComParam::new_owned(param)?;
+        // SAFETY: `sys.PDUSetComParam` reads the parameter item. `encoded.ffi` is a
+        // `PDU_PARAM_ITEM` whose data pointer targets the heap storage `encoded` owns (a scalar
+        // in a `HeapCell`, or a metadata `HeapCell` whose array pointer targets the vector or
+        // aligned buffer `encoded` also owns). Those pointers were taken with `as_mut_ptr` and
+        // stay valid when `encoded` moved, since a move creates no reference to the heap storage;
+        // `encoded` is alive and not otherwise accessed for the call, so the pointers are valid
+        // and the data matches the item's data type.
         check(unsafe {
             self.sys
                 .PDUSetComParam(module_handle.0, logical_link_handle.0, &mut encoded.ffi)
@@ -868,6 +956,14 @@ impl DPduApi {
     ) -> Result<ComPrimitiveHandle, DPduApiError> {
         let mut control = EncodedComPrimitiveControl::new_owned(control)?;
         let mut handle = 0;
+        // SAFETY: `sys.PDUStartComPrimitive` reads the primitive data and control block and writes
+        // the new handle. `cop_data` is a live vector, so the data pointer is null for zero bytes
+        // or points to `cop_data.len()` initialized bytes (the size argument); `control.ffi` is a
+        // `PDU_COP_CTRL_DATA` whose flag, expected-response, mask, pattern and unique-id pointers
+        // target buffers `control` owns and keeps unmodified (each response's mask and pattern have
+        // equal lengths, checked when `control` was encoded); `&mut handle` points to a live,
+        // writable local `UNUM32`. The tag is an integer cast to a pointer that the library stores
+        // as an opaque value and never dereferences.
         check(unsafe {
             self.sys.PDUStartComPrimitive(
                 module_handle.0,
@@ -894,6 +990,9 @@ impl DPduApi {
         logical_link_handle: ComLogicalLinkHandle,
         primitive_handle: ComPrimitiveHandle,
     ) -> Result<(), DPduApiError> {
+        // SAFETY: The call takes only integer handles, no pointer. The handles came from earlier
+        // calls to this library (or from the caller), and the D-PDU API answers one it does not
+        // know with an error code, which `check` returns.
         check(unsafe {
             self.sys.PDUCancelComPrimitive(
                 module_handle.0,
@@ -913,6 +1012,10 @@ impl DPduApi {
         let mut status = E_PDU_STATUS::PDU_COPST_IDLE;
         let mut timestamp = 0;
         let mut extra_info = 0;
+        // SAFETY: `sys.PDUGetStatus` writes three values. `&mut status`, `&mut timestamp` and `&mut
+        // extra_info` point to distinct live, writable locals of the types the library writes
+        // (`E_PDU_STATUS`, which accepts any `c_uint` value, and two `UNUM32`); they are read only
+        // after `check` returned success.
         check(unsafe {
             self.sys.PDUGetStatus(
                 module_handle.0,
@@ -940,6 +1043,10 @@ impl DPduApi {
         let mut primitive_handle = 0;
         let mut timestamp = 0;
         let mut extra_error_info = 0;
+        // SAFETY: `sys.PDUGetLastError` writes four values. `&mut error_code`, `&mut
+        // primitive_handle`, `&mut timestamp` and `&mut extra_error_info` point to distinct live,
+        // writable locals of the types the library writes (`T_PDU_ERR_EVT`, which accepts any
+        // `c_uint` value, and three `UNUM32`); they are read only after `check` returned success.
         check(unsafe {
             self.sys.PDUGetLastError(
                 module_handle.0,
@@ -965,6 +1072,8 @@ impl DPduApi {
         logical_link_handle: ComLogicalLinkHandle,
     ) -> Result<ApiItem<'_, BorrowedEventItem>, DPduApiError> {
         let mut item_ptr = ptr::null_mut();
+        // SAFETY: `sys.PDUGetEventItem` takes handles and writes one pointer to an item it
+        // allocates. `&mut item_ptr` points to a live, writable local null `*mut PDU_EVENT_ITEM`.
         check(unsafe {
             self.sys
                 .PDUGetEventItem(module_handle.0, logical_link_handle.0, &mut item_ptr)
@@ -990,6 +1099,12 @@ impl DPduApi {
             .map_err(poisoned)?
             .insert(key, Box::new(callback));
 
+        // SAFETY: `sys.PDURegisterEventCallback` takes handles and the callback.
+        // `event_callback_trampoline` has the calling convention and signature of the library's
+        // `CALLBACKFNC` (stdcall on Windows x86, C elsewhere). The library calls it with the tag
+        // given to `PDUConstruct`, which points to `api_tag_context`, alive until the library has
+        // been destructed in `Drop`. The registry entry was inserted before this call and its lock
+        // is not held here.
         let result = check(unsafe {
             self.sys.PDURegisterEventCallback(
                 module_handle.0,
@@ -1042,6 +1157,8 @@ impl DPduApi {
             .lock()
             .map_err(poisoned)?
             .remove(&(module_handle, logical_link_handle));
+        // SAFETY: `sys.PDURegisterEventCallback` with `None` takes only integer handles and clears
+        // the registration; the library's function pointer is the one resolved at load time.
         check(unsafe {
             self.sys
                 .PDURegisterEventCallback(module_handle.0, logical_link_handle.0, None)
@@ -1056,6 +1173,11 @@ impl DPduApi {
     ) -> Result<ObjectId, DPduApiError> {
         let short_name = CString::new(short_name).map_err(DPduApiError::InvalidShortName)?;
         let mut object_id = 0;
+        // SAFETY: `sys.PDUGetObjectId` reads the short name and writes the id. `short_name` is a
+        // `CString` local, so the pointer targets a NUL-terminated string that stays alive until
+        // the end of this function; `cast_mut` only adapts the binding's `*mut CHAR8` and relies on
+        // the library not writing to its input string. `&mut object_id` points to a live, writable
+        // local `UNUM32`.
         check(unsafe {
             self.sys.PDUGetObjectId(
                 object_type.as_raw(),
@@ -1073,6 +1195,9 @@ impl DPduApi {
         logical_link_handle: ComLogicalLinkHandle,
     ) -> Result<ApiItem<'_, BorrowedUniqueRespIdTableItem>, DPduApiError> {
         let mut item_ptr = ptr::null_mut();
+        // SAFETY: `sys.PDUGetUniqueRespIdTable` takes handles and writes one pointer to an item it
+        // allocates. `&mut item_ptr` points to a live, writable local null `*mut
+        // PDU_UNIQUE_RESP_ID_TABLE_ITEM`.
         check(unsafe {
             self.sys
                 .PDUGetUniqueRespIdTable(module_handle.0, logical_link_handle.0, &mut item_ptr)
@@ -1089,6 +1214,15 @@ impl DPduApi {
         entries: Vec<UniqueResponseEntry>,
     ) -> Result<(), DPduApiError> {
         let mut table = EncodedUniqueResponseTable::new_owned(entries)?;
+        // SAFETY: `sys.PDUSetUniqueRespIdTable` reads the table. `table.ffi` is a
+        // `PDU_UNIQUE_RESP_ID_TABLE_ITEM` whose entry pointer targets the entries vector of
+        // `table`, whose parameter pointers target `table`'s parameter vector and whose parameter
+        // data pointers target `table`'s scalar vectors or the storage of its encoded parameters.
+        // Every vector was sized in advance, so none reallocated and no pointer dangles, and each
+        // pointer came from `as_mut_ptr` (or a `HeapCell`) of its vector without a reference to
+        // the elements, so no later push or move of `table` invalidated an earlier pointer. `&mut
+        // table.ffi` borrows only the `ffi` field, not the storage the pointers target, and
+        // `table` is alive and not otherwise accessed for the call.
         check(unsafe {
             self.sys
                 .PDUSetUniqueRespIdTable(module_handle.0, logical_link_handle.0, &mut table.ffi)
@@ -1108,6 +1242,15 @@ impl DPduApi {
         });
 
         let mut output_ptr = ptr::null_mut();
+        // SAFETY: `sys.PDUIoCtl` takes handles, the command id, an input item and one out-pointer.
+        // `input_ptr` is null or the address of `*input`, a `BorrowedDataItem`, which is
+        // `repr(transparent)` over `PDU_DATA_ITEM` and (by its invariant) an item the library
+        // returned or an owned builder made, so its data pointer is valid for its item type; an
+        // owned builder took that pointer with `as_mut_ptr` from storage it owns, so it stays
+        // valid when the builder moves. The item pointer comes from a shared reference, so this
+        // relies on the library treating the input item as read-only (the storage behind its data
+        // pointer is not borrowed). `&mut output_ptr` points to a live, writable local null `*mut
+        // PDU_DATA_ITEM`.
         check(unsafe {
             self.sys.PDUIoCtl(
                 module_handle.0,
@@ -1132,6 +1275,11 @@ impl DPduApi {
         let input_ptr = input.map_or(ptr::null_mut(), |item| {
             item as *const BorrowedDataItem as *mut PDU_DATA_ITEM
         });
+        // SAFETY: `sys.PDUIoCtl` takes handles, the command id and the input item as above
+        // (`input_ptr` is null or the address of `*input`, valid by `BorrowedDataItem`'s invariant,
+        // including the data pointer of an owned builder, which survives the builder's moves; the
+        // library must treat the item as read-only). The output pointer is null, which asks for
+        // no output item, so there is nothing to free or write back.
         check(unsafe {
             self.sys.PDUIoCtl(
                 module_handle.0,
@@ -1146,6 +1294,10 @@ impl DPduApi {
 
 impl Drop for DPduApi {
     fn drop(&mut self) {
+        // SAFETY: `sys.PDUDestruct` takes no argument. `drop` runs once, so the library is
+        // destructed once, and `sys` and `api_tag_context` are dropped only after this block, so
+        // the library stays loaded and the event tag stays valid while it runs. After it returns,
+        // `DPduApi` makes no further call into the library.
         unsafe {
             let _ = self.sys.PDUDestruct();
         }

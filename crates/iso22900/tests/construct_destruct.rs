@@ -7,10 +7,6 @@
 //! the `iso22900_mock` rlib this test links, so the counters are read through
 //! the library's own `__mock_*` exports. The tests in this file share that
 //! state and take `SERIAL` first.
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "staged adoption, ADR-502"
-)]
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -47,6 +43,10 @@ impl Mock {
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let path = iso22900_mock::mock_library_path()
             .expect("mock library should be discoverable after build");
+        // SAFETY: `Library::new` runs the initialization routines of the mock cdylib, and dropping
+        // the `Library` its termination routines; libloading requires them to be sound to run,
+        // which holds for the mock, a test fixture built by this workspace. The returned `Library`
+        // is kept in `Mock`, so the library stays loaded while its symbols are used.
         let library = unsafe { Library::new(&path) }.expect("mock library should load");
         let mock = Self {
             _serial: serial,
@@ -65,9 +65,17 @@ impl Mock {
         reason = "loads the mock library and looks up its `__mock_*` test-control symbol; libloading's `Library::new` and `get` are unsafe (ADR-502)"
     )]
     fn call<R>(&self, name: &str) -> R {
+        // SAFETY: `name` is one of the mock's back-door exports (`__mock_reset`,
+        // `__mock_get_construct_count`, `__mock_get_destruct_count`), each of which the mock
+        // defines as `unsafe extern "system" fn() -> R` with `R` the type its caller here names
+        // (`T_PDU_ERROR` for the reset, `usize` for the counters). The symbol borrows
+        // `self.library`, which outlives it.
         let symbol: Symbol<'_, unsafe extern "system" fn() -> R> =
             unsafe { self.library.get(name.as_bytes()) }
                 .unwrap_or_else(|e| panic!("mock should export {name}: {e}"));
+        // SAFETY: `symbol` is the export resolved just above and takes no arguments. The mock keeps
+        // its state behind a mutex, and `SERIAL` is held, so no other test in this process uses the
+        // mock now.
         unsafe { symbol() }
     }
 

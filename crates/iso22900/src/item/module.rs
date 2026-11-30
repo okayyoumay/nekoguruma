@@ -106,12 +106,15 @@ impl BorrowedModuleItem {
     }
 }
 
+/// The vendor name and additional info of one module entry, each a NUL-terminated string.
+type VendorStrings = (Option<Vec<u8>>, Option<Vec<u8>>);
+
 /// Owned module item with stable backing strings/pointers.
 #[derive(Debug)]
 pub struct OwnedModuleItem {
     borrowed: BorrowedModuleItem,
     module_data: Vec<PDU_MODULE_DATA>,
-    vendor_strings: Vec<(Option<CString>, Option<CString>)>,
+    vendor_strings: Vec<VendorStrings>,
 }
 
 impl OwnedModuleItem {
@@ -125,8 +128,8 @@ impl OwnedModuleItem {
                 clone_c_string(entry.pVendorModuleName),
                 clone_c_string(entry.pVendorAdditionalInfo),
             );
-            let vendor_module_name = vendor.0.as_ref();
-            let vendor_additional_info = vendor.1.as_ref();
+            let vendor_module_name = vendor.0.as_deref();
+            let vendor_additional_info = vendor.1.as_deref();
 
             module_data.push(PDU_MODULE_DATA {
                 ModuleTypeId: entry.ModuleTypeId,
@@ -172,6 +175,8 @@ impl ToOwned for BorrowedModuleItem {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CString;
+
     use super::*;
 
     fn move_value<T>(value: T) -> T {
@@ -209,7 +214,7 @@ mod tests {
         assert!(!info_ptr_before.is_null());
         assert_eq!(
             // SAFETY: `name_ptr_before` was asserted non-null and points to the NUL-terminated
-            // `CString` that `owned` keeps in `vendor_strings`; `owned` is still live.
+            // string that `owned` keeps in `vendor_strings`; `owned` is still live.
             unsafe { std::ffi::CStr::from_ptr(name_ptr_before).to_str().unwrap() },
             "mod-a"
         );
@@ -228,7 +233,7 @@ mod tests {
         assert_eq!(info_ptr_after, info_ptr_before);
         assert_eq!(
             // SAFETY: `info_ptr_after` equals `info_ptr_before` (asserted), a non-null pointer to
-            // the NUL-terminated `CString` that the live `owned` keeps in `vendor_strings`.
+            // the NUL-terminated string that the live `owned` keeps in `vendor_strings`.
             unsafe { std::ffi::CStr::from_ptr(info_ptr_after).to_str().unwrap() },
             "info-a"
         );

@@ -46,6 +46,7 @@ pub const CHECKS: &[CheckDecl] = &[
     T0_LOOPBACK_CHECK,
     T2_T3_READ_CHECK,
     T2_TIMING_CHECK,
+    WEB_API_ACQUISITION_CHECK,
 ];
 
 /// `hw_the_profile_permits_a_check`: the profile reads and permits a check that needs nothing,
@@ -82,6 +83,18 @@ pub const T2_T3_READ_CHECK: CheckDecl = CheckDecl {
 /// beyond reads. On T1 the operator has started `ngr-stand-in-ecu` before the run.
 pub const T2_TIMING_CHECK: CheckDecl = CheckDecl {
     name: "hw_t2_timing",
+    classes: &[Class::T1, Class::T2],
+    operations: &[],
+};
+
+/// `hw_web_api_acquisition`: on the stand-in ECU or a bench ECU, an acquisition created through
+/// the Web API of a local-profile server runs on the profile's VCI through the agent's session,
+/// and its result is stored (`checks::web_api_acquisition`, ADR-514, ADR-515). The profile's
+/// definition (`[read]`) gives the ECU's variants and the read procedure. It needs a T1 or T2
+/// profile and no operation beyond reads. On T1 the operator has started `ngr-stand-in-ecu`
+/// before the run.
+pub const WEB_API_ACQUISITION_CHECK: CheckDecl = CheckDecl {
+    name: "hw_web_api_acquisition",
     classes: &[Class::T1, Class::T2],
     operations: &[],
 };

@@ -127,7 +127,19 @@ pub async fn run(
     documents: &[(String, Vec<u8>)],
     work: &Path,
 ) -> Result<ReadOutcome, CheckError> {
-    // Before any job is sent, so a definition whose procedure writes sends nothing.
+    refuse_writes(documents)?;
+    let variant = identify(client, documents, work).await?;
+    let (name, document) = &documents[variant];
+    let state = run_job(client, &format!("{name} read"), document.clone(), work).await?;
+    Ok(ReadOutcome {
+        variant: name.clone(),
+        state,
+    })
+}
+
+/// Refuses `documents` when one of their procedures writes, before anything is sent: the
+/// checks that read run reads only.
+pub fn refuse_writes(documents: &[(String, Vec<u8>)]) -> Result<(), CheckError> {
     for (name, document) in documents {
         let job = JobDocument::new(document.clone())
             .and_then(Job::from_document)
@@ -138,6 +150,17 @@ pub async fn run(
             )));
         }
     }
+    Ok(())
+}
+
+/// The index in `documents` of the variant the ECU is (design 8.9.1): each candidate's
+/// identification services run as one job on `client`, and the variant whose patterns the
+/// answers match is chosen.
+pub async fn identify(
+    client: &GuardedClient,
+    documents: &[(String, Vec<u8>)],
+    work: &Path,
+) -> Result<usize, CheckError> {
     let mut runs = Vec::new();
     for (name, document) in documents {
         let (identification, services) = identification_document(document).map_err(|e| {
@@ -156,15 +179,9 @@ pub async fn run(
         .iter()
         .map(|(_, bytes)| bytes.as_slice())
         .collect();
-    let variant = identified(&bytes, &runs)
+    identified(&bytes, &runs)
         .map_err(|e| CheckError::Refused(format!("the identification answers: {e}")))?
-        .ok_or(CheckError::NotIdentified)?;
-    let (name, document) = &documents[variant];
-    let state = run_job(client, &format!("{name} read"), document.clone(), work).await?;
-    Ok(ReadOutcome {
-        variant: name.clone(),
-        state,
-    })
+        .ok_or(CheckError::NotIdentified)
 }
 
 /// Runs `document`'s procedure as one job on `client` and returns its final state.

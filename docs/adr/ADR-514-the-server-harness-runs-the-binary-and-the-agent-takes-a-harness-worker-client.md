@@ -74,8 +74,9 @@ binary, and how the agent's session takes a client while a release agent stays a
   the check host: the PostgreSQL server binaries and the RustFS binary (design 13.5 "Device
   requirements").
 - Running the binary rather than linking the crate means a check cannot reach into the server's
-  state; what it needs it gets through the Web API or through the binary's own commands
-  (`ngr-server user`, `ngr-server registration-code`).
+  process; what it needs it gets through the Web API or through the binary's own commands
+  (`ngr-server user`, `ngr-server registration-code`), and what the Web API does not serve yet
+  (a job's state, a registered agent's ID) from the throwaway database the harness started.
 - The harness restates a few things the server or its fake object server does: the pinned
   origin (item 2's test compares it), and the log lines and the exit status 98 by which a lost
   port is told from another end, which the server's start tests exercise whenever a port is

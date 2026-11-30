@@ -2513,6 +2513,7 @@ job ends. The intake and the control-channel session are generic over the supply
 `harness-worker` cargo feature, which only `ngr-hw-checks` turns on, `connect::run_with` runs the
 same session with a supply and a VCI lookup the caller gives, and `vci_shell::Supplied::not_owned`
 builds a worker the supply keeps: the hardware harness hands every job its guarded client that
-way (design 13.5 "Guarded VCI access"). The shell stops no such worker (`WorkerEnd::NotOwned`);
+way (design 13.5 "Guarded VCI access"), and `Supplied::with_margins` the VCI's margins its profile
+gives, which the job then takes instead of the defaults. The shell stops no such worker (`WorkerEnd::NotOwned`);
 a job that confirmed its link closed releases its locks, and one that did not keeps them until
 the agent exits (ADR-258). An agent built without the feature has neither function.

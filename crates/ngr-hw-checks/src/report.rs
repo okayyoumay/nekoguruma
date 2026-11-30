@@ -563,9 +563,14 @@ impl std::fmt::Debug for RunGuard {
 }
 
 impl RunGuard {
-    /// Starts the report of `check` for `profile`; it is written to [`reports_dir`] on drop.
+    /// Starts the report of `check` for `profile`; it is written to [`reports_dir`] on drop. The
+    /// directory is the one the environment names now, when the run starts, so a check that then
+    /// changes the variables it is found by (`HOME`, `XDG_DATA_HOME`, `LOCALAPPDATA`; the Web API
+    /// acquisition check gives the agent a home of its own) still writes where the run was
+    /// started. A directory that cannot be found now is looked for again at drop, which reports
+    /// the error.
     pub fn start(profile: &Profile, check: &str) -> Self {
-        Self::new(Report::new(profile), check, None)
+        Self::new(Report::new(profile), check, reports_dir().ok())
     }
 
     /// Like [`RunGuard::start`], writing to `dir`.
@@ -576,7 +581,7 @@ impl RunGuard {
     /// [`RunGuard::start`] for a run whose profile could not be read
     /// ([`Report::without_profile`]).
     pub fn start_without_profile(check: &str) -> Self {
-        Self::new(Report::without_profile(), check, None)
+        Self::new(Report::without_profile(), check, reports_dir().ok())
     }
 
     fn new(report: Report, check: &str, dir: Option<PathBuf>) -> Self {

@@ -61,7 +61,7 @@ use worker_host::service::OperatingMode;
 
 use crate::artifact::Artifact;
 use crate::comm_log::CommLogSetup;
-use crate::comm_log::{CommLogStatus, VciMargins};
+use crate::comm_log::CommLogStatus;
 use crate::control::{Intake, IntakeError, SharedOutbox, Taken};
 use crate::deadline::{Clock, IssueMark, Verdict};
 use crate::document::JobDocument;
@@ -1138,9 +1138,9 @@ impl<S: WorkerSupply> Worker<S> {
                         shell,
                         writes,
                         lock_cancel,
-                        move |source, vci, guards| async move {
+                        move |source, vci, margins, guards| async move {
                             locked.store(true, Ordering::Relaxed);
-                            let job = job.with_vci(vci);
+                            let job = job.with_vci(vci).with_vci_margins(margins);
                             let JobRun {
                                 result,
                                 guards,
@@ -1195,7 +1195,7 @@ impl<S: WorkerSupply> Worker<S> {
                         shell,
                         false,
                         lock_cancel,
-                        move |source, vci, guards| async move {
+                        move |source, vci, margins, guards| async move {
                             locked.store(true, Ordering::Relaxed);
                             let run = run_identification(
                                 source,
@@ -1204,8 +1204,8 @@ impl<S: WorkerSupply> Worker<S> {
                                 guards,
                                 Some(comm_log),
                                 Some(vci),
-                                // No VCI profile gives the agent margins.
-                                VciMargins::default(),
+                                // A hardware profile's, when the supply gives them.
+                                margins,
                                 job_cancel,
                                 Some(first),
                             )

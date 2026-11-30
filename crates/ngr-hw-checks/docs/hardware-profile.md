@@ -619,6 +619,39 @@ T2 profile, with the simulated ECU configured to a P2 and P2* other than `sim-ec
   that differs from `sim-ecu`'s, and a late response, are not failures. A negative or malformed
   response, a request the ECU does not answer, and a link that does not open fail it.
 
+## The Web API acquisition check
+
+`hw_web_api_acquisition` (`ngr_hw_checks::WEB_API_ACQUISITION_CHECK`, declared for T1 and T2, no
+operation beyond reads) runs an acquisition created through the Web API of a local-profile
+server on the stand-in ECU or a bench ECU, through the agent's control-channel session (design
+13.5 T1 and T2, ADR-514, ADR-515). The harness lists it for a T1 or T2 profile and refuses it on
+T0 and T3, and the test fails without `NGR_HW_PROFILE`. On T1 the operator starts
+`ngr-stand-in-ecu` as for `hw_t2_t3_read`; the profile's `[read]` gives the definition, as there.
+
+- **What it does** (`checks::web_api_acquisition::run`):
+  - It refuses a read procedure that writes before anything is sent, and identifies the ECU's
+    variant as `hw_t2_t3_read` does (`checks::t2_t3_read::identify`), on the guarded client.
+  - It starts the `ngr-server` binary over a throwaway PostgreSQL, with the pinned RustFS as its
+    object server, through `ngr-server-harness`; adds a local user with `ngr-server user add`,
+    who logs in through the Web API; and registers the agent with `ngr-agent register` and a code
+    from `ngr-server registration-code`.
+  - It runs the agent's session in its own process (`agent::connect::run_with`) on a supply that
+    hands every job the guarded client with the profile's margins (`Supplied::with_margins`, so the
+    acquisition takes them as any job the harness runs does), stores the identified variant's document and creates an
+    acquisition naming it. It passes when the job has completed and its result object is stored.
+  - The Web API serves neither a job's state nor the registered agent's ID yet, so the check reads
+    both from the throwaway database (the `jobs`, `job_objects` and `agents` tables), which it
+    started for this run alone.
+- **What the host needs.** The worker under `NGR_HW_WORKERS`, or this workspace's host-ABI
+  build; `ngr-server` from `NGR_HW_SERVER_BIN` and `ngr-agent` from `NGR_HW_AGENT_BIN`, or this
+  workspace's builds, which the test asks Cargo for; PostgreSQL and RustFS as "Running" says. The
+  agent's state, key store and installation file are in the check's temporary directory
+  (`checks::web_api_acquisition::agent_environment`, the debug-only overrides of ADR-460), so the
+  test is built in debug builds only, and the hardware run uses the debug profile.
+- **Where it runs.** `crates/j2534-0404-service/tests/hw_web_api_acquisition.rs`, for a J2534 VCI.
+  CI runs the body on the example ECU's definition, for a T1 and a T2 profile, against `sim-vci`
+  behind `j2534-0404-service` (`tests/web_api_acquisition_check.rs`).
+
 ## Teardown
 
 `ngr_hw_checks::teardown::Teardown` holds the steps a check registers as it acquires a resource
@@ -658,7 +691,9 @@ panic, the write error goes to stderr so it does not hide the check's own failur
   library and `pname`, the device name of the configured entry (the label only selects it). No serial-number field is read from the device.
 - **Place.** `nekoguruma/hw-reports` in the user's data directory: `$XDG_DATA_HOME` or
   `~/.local/share` on Linux, `~/Library/Application Support` on macOS, `%LOCALAPPDATA%` on
-  Windows. A file is named by the run's start time and process id (`20261019T101500Z-4242.toml`),
+  Windows, as the environment names it when the run starts (a check that then gives the agent a
+  home of its own, as the Web API acquisition check does, still reports there). A file is named by
+  the run's start time and process id (`20261019T101500Z-4242.toml`),
   with a counter if that name exists; a report never overwrites another. A directory inside this
   repository's work tree is refused, after symlinks in the path are resolved (a `..` below the existing part of the path is refused). How long reports are kept is up to the owner of the setup.
 - **Permissions.** On Unix the directories are created with mode 0700 and each file with mode 0600

@@ -25,7 +25,10 @@ Flag as P1:
   test binary is a finding. So
   is `fuzz`, the cargo-fuzz targets of
   `fuzz/` for 60 seconds each on main only (design 12.1 asks for fuzzing against malformed IR in
-  CI); running it on pull requests is a finding.
+  CI); running it on pull requests is a finding. `miri` runs `iso22900`'s library tests under
+  Miri (ADR-516 item 7) on main and on pull requests that change `crates/iso22900/` or
+  `crates/iso22900-sys/`; narrowing it to main only, or dropping its symbolic alignment check, is
+  a finding.
 - **Required checks**: a change that lets a required check be skipped and so pass without
   running, or that renames or removes a job the branch ruleset requires (`repo-checks`,
   `core-linux`, `core-windows`, `worker-check`, `abi-roundtrip`, `msrv`). `msrv` is skipped on

@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-30
 **Status:** Accepted
-**Affects:** `crates/iso22900` (`src/item.rs`, `src/item/`, `src/encode.rs`, `src/lib.rs`, `src/safety.rs`), `crates/iso22900-service` (`src/service/convert.rs`); ADR-502
+**Affects:** `crates/iso22900` (`src/item.rs`, `src/item/`, `src/encode.rs`, `src/lib.rs`, `src/safety.rs`), `crates/iso22900-service` (`src/service/convert.rs`), `.github/workflows/ci.yml` (`miri`); ADR-502
 
 ## Context
 
@@ -74,6 +74,12 @@ rather than make the accessors `unsafe`.
    buffer mutably and invalidate the pointers taken for the elements before it; the buffer's
    capacity is reserved up front, so it never reallocates. The storage types are crate-internal,
    as `ParamStorage` now is.
+
+   Ordinary tests pass whether or not a pointer was invalidated this way, so CI's `miri` job runs
+   the crate's library tests under Miri's default model (Stacked Borrows) with its symbolic
+   alignment check, on main and on every pull request that changes `crates/iso22900/` or
+   `crates/iso22900-sys/`. The calls into the library are outside Miri's reach; the job covers the
+   Rust code that builds what they are handed.
 
 ## Consequences
 

@@ -42,6 +42,7 @@ jobs:
       code: ${{ steps.filter.outputs.code }}
       deps: ${{ steps.filter.outputs.deps }}
       audit: ${{ steps.filter.outputs.audit }}
+      iso22900: ${{ steps.filter.outputs.iso22900 }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -57,6 +58,7 @@ jobs:
             echo code=true >> "$GITHUB_OUTPUT"
             echo deps=true >> "$GITHUB_OUTPUT"
             echo audit=true >> "$GITHUB_OUTPUT"
+            echo iso22900=true >> "$GITHUB_OUTPUT"
             exit 0
           fi
           files="$(git diff --name-only "$BASE" HEAD)"
@@ -74,6 +76,11 @@ jobs:
             echo audit=true >> "$GITHUB_OUTPUT"
           else
             echo audit=false >> "$GITHUB_OUTPUT"
+          fi
+          if grep -qE '^crates/iso22900(-sys)?/' <<< "$files"; then
+            echo iso22900=true >> "$GITHUB_OUTPUT"
+          else
+            echo iso22900=false >> "$GITHUB_OUTPUT"
           fi
 
   # Server and agent are 64-bit only.
@@ -361,6 +368,35 @@ jobs:
           name: fuzz-artifacts
           path: fuzz/artifacts/
           if-no-files-found: ignore
+
+  # iso22900's library tests under Miri (ADR-516 item 7): the encoders and the Owned* builders
+  # hand the D-PDU API library pointers into storage that later moves, and a pointer invalidated by
+  # that move passes every ordinary test. The tests load no library, so all of them run; the FFI
+  # calls themselves are outside Miri's reach. Stacked Borrows (Miri's default) is the model ADR-516
+  # reasons with; the symbolic alignment check judges a pointer by the alignment its allocation was
+  # declared with rather than by the address it happened to get, so a byte buffer read as a wider
+  # type fails whatever the allocator returned. Runs on main and on pull requests that change
+  # `crates/iso22900/` or `crates/iso22900-sys/`; not a required check, so a broken nightly shows
+  # red without blocking a merge.
+  miri:
+    needs: changes
+    # A backstop if a step hangs (ADR-404); the tests take seconds, the build a few minutes.
+    timeout-minutes: 30
+    if: ${{ always() && (needs.changes.result != 'success' || needs.changes.outputs.iso22900 == 'true') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: miri
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo miri setup
+      - run: cargo miri test --locked -p iso22900 --lib
+        env:
+          MIRIFLAGS: -Zmiri-symbolic-alignment-check
 
   # Linux targets: linked against glibc 2.17 through cargo-zigbuild's target suffix (ADR-232).
   worker-linux:

@@ -139,6 +139,9 @@ jobs:
           cargo build --locked -p sim-vci --lib --target-dir target/nested-artifacts
           cargo build --locked -p server --bin ngr-server --target-dir target/nested-artifacts
       - run: cargo nextest run --workspace --locked --profile ci
+      # iso22900's optional `serialized-calls` feature (ADR-517) is off in the run above, so its
+      # tests run again with it on; the mock library they load is already built by that run.
+      - run: cargo nextest run -p iso22900 --locked --profile ci --features serialized-calls --no-tests=fail
       # The agent's Linux key store against a real Secret Service (ADR-459 Decision item 4): the
       # run above skips these tests, which need `NGR_TEST_SECRET_SERVICE=1`. gnome-keyring runs
       # in a private D-Bus session with a throwaway data directory, its login keyring unlocked with a
@@ -272,6 +275,7 @@ jobs:
       - run: |
           for target in $TARGETS; do
             cargo check --locked -p sim-vci -p j2534-0404-service -p iso22900-service -p ngr-library-resolver --target "$target"
+            cargo check --locked -p iso22900 --features serialized-calls --target "$target"
           done
 
   # The workspace `rust-version` (Cargo.toml) is the oldest Rust the code must build with; every

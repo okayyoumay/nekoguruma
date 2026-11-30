@@ -10,13 +10,13 @@
 use std::{
     ffi::{CString, c_void},
     fmt,
-    mem::MaybeUninit,
+    mem::{ManuallyDrop, MaybeUninit},
     path::Path,
     ptr::{self},
     sync::Arc,
 };
 
-use tracing::{debug, info};
+use tracing::{debug, error, info};
 
 use iso22900_sys::bindings::{
     DPduApiSys, PDU_DATA_ITEM, PDU_MODULE_DATA, PDU_MODULE_ITEM, PDU_VERSION_DATA, T_PDU_COPT,
@@ -53,7 +53,7 @@ use encode::{
     EncodedComParam, EncodedComPrimitiveControl, EncodedFlagData, EncodedResourceDescriptor,
     EncodedUniqueResponseTable,
 };
-use events::{ApiTagContext, event_callback_trampoline, in_event_callback};
+use events::{ApiTagContext, event_callback_trampoline};
 use library::{CallGuard, Library};
 use safety::check;
 
@@ -575,15 +575,6 @@ fn poisoned<T>(error: std::sync::PoisonError<T>) -> DPduApiError {
     DPduApiError::CallbackRegistryPoisoned(error.to_string())
 }
 
-/// Refuses a call made on a thread that is inside an event callback of this crate.
-fn refuse_inside_callback() -> Result<(), DPduApiError> {
-    if in_event_callback() {
-        Err(DPduApiError::CalledFromEventCallback)
-    } else {
-        Ok(())
-    }
-}
-
 impl From<iso22900_sys::libloading::Error> for DPduApiError {
     fn from(value: iso22900_sys::libloading::Error) -> Self {
         Self::LibLoading(value)
@@ -598,19 +589,24 @@ impl From<iso22900_sys::libloading::Error> for DPduApiError {
 /// same time. That relies on the vendor library accepting concurrent calls, which ISO 22900-2:2022
 /// 8.1.1 (9.1.1 in the 2009 edition) requires of an implementation (asynchronous, multi-threaded
 /// operation for at least one client). A library that does not meet it is defective. For such a
-/// library, the `serialized-calls` feature of this crate lets one thread at a time into it.
-/// The safety comments at the calls into the library rely on this requirement.
+/// library, the `serialized-calls` feature of this crate lets one thread at a time into it (calls
+/// made from inside an event callback of the instance are not serialized, see below). The safety comments at the calls into the library rely on this requirement.
 ///
 /// # Event callbacks
 ///
 /// While a callback registered with [`DPduApi::register_event_callback`] runs, the methods of
 /// this type other than [`DPduApi::get_event_item`] return
-/// [`DPduApiError::CalledFromEventCallback`] without calling the library (8.2.4.2).
+/// [`DPduApiError::CalledFromEventCallback`] without calling the library (8.2.4.2). The rule is
+/// per instance: a callback of one `DPduApi` may call another one. With `serialized-calls`,
+/// `get_event_item` and the drop of the item it returned take no lock inside a callback of the
+/// instance, so those calls are not serialized with the others.
 pub struct DPduApi {
-    sys: Library,
+    /// Dropped by `Drop`, after `PDUDestruct`, unless the last handle is dropped inside one of
+    /// this instance's own event callbacks (see there).
+    sys: ManuallyDrop<Library>,
     /// The library's event tag points into this allocation (`Arc::as_ptr`), so it is kept, and
-    /// never moved out, until `PDUDestruct` has run in `Drop`.
-    api_tag_context: Arc<ApiTagContext>,
+    /// never moved out, until `PDUDestruct` has run in `Drop`. Dropped by `Drop` with `sys`.
+    api_tag_context: ManuallyDrop<Arc<ApiTagContext>>,
 }
 
 impl std::fmt::Debug for DPduApi {
@@ -623,13 +619,14 @@ impl DPduApi {
     /// Refuses a call from inside an event callback, then takes the guard held across one library
     /// call (a no-op without the `serialized-calls` feature).
     fn enter(&self) -> Result<CallGuard<'_>, DPduApiError> {
-        refuse_inside_callback()?;
+        if self.sys.in_event_callback() {
+            return Err(DPduApiError::CalledFromEventCallback);
+        }
         Ok(self.sys.call_guard())
     }
 
     /// Loads the D-PDU shared library and constructs the API context.
     pub fn new(path: &Path) -> Result<Self, DPduApiError> {
-        refuse_inside_callback()?;
         info!(path = %path.display(), "loading D-PDU API library");
         #[cfg(windows)]
         // SAFETY: Loading runs the library's initialisation routines, and unloading its
@@ -657,13 +654,13 @@ impl DPduApi {
         // function pointers stay valid for as long as `sys` lives. Calling them is only sound if
         // the library really exports the D-PDU API with the signatures in `iso22900-sys`.
         let sys = unsafe { DPduApiSys::new(path) }?;
-        let sys = Library::new(sys);
 
         // An `Arc` rather than a `Box`: a pointer from `Arc::as_ptr` stays valid while any clone of
         // the `Arc` lives, also after the `Arc` moves, whereas moving a `Box` asserts unique
         // access and would invalidate a raw pointer derived from it earlier.
         let api_tag_context = Arc::new(ApiTagContext::new());
         let context_ptr = Arc::as_ptr(&api_tag_context).cast_mut().cast::<c_void>();
+        let sys = Library::new(sys, api_tag_context.id());
 
         // SAFETY: `sys.PDUConstruct` is the entry point resolved above. The option string is null
         // (no options). `context_ptr` comes from `Arc::as_ptr` on `api_tag_context`, which stays
@@ -675,8 +672,8 @@ impl DPduApi {
         check(unsafe { sys.PDUConstruct(ptr::null_mut(), context_ptr) })?;
         debug!(path = %path.display(), "D-PDU API library loaded (PDUConstruct OK)");
         Ok(Self {
-            sys,
-            api_tag_context,
+            sys: ManuallyDrop::new(sys),
+            api_tag_context: ManuallyDrop::new(api_tag_context),
         })
     }
 
@@ -1167,9 +1164,11 @@ impl DPduApi {
     /// The only call into this crate allowed from inside the callback is
     /// [`DPduApi::get_event_item`] (8.2.4.2, 8.4.22.1); every other method of `DPduApi`
     /// returns [`DPduApiError::CalledFromEventCallback`] without calling the library. Dropping an
-    /// item that `get_event_item` returned is allowed there. The callback must not drop the last
-    /// handle to this `DPduApi`: `Drop` cannot refuse, and would call `PDUDestruct` from inside
-    /// the callback.
+    /// item that `get_event_item` returned is allowed there. `Drop` cannot refuse, so when the
+    /// callback drops the last handle to this `DPduApi`, `Drop` logs an error and skips
+    /// `PDUDestruct`, leaving the library loaded and constructed and leaking it and the callback
+    /// context, since the delivering library thread still uses them; avoid that by not keeping the
+    /// last handle in a callback.
     ///
     /// Replaces a callback registered earlier for the same pair.
     pub fn register_event_callback<F>(
@@ -1390,6 +1389,17 @@ impl DPduApi {
 
 impl Drop for DPduApi {
     fn drop(&mut self) {
+        if self.sys.in_event_callback() {
+            // The last handle went away inside a callback of this instance (the library thread
+            // that delivers it holds the callback registry's lock and uses `api_tag_context`).
+            // `PDUDestruct` is not allowed there (ISO 22900-2:2022 8.2.4.2), and unloading the
+            // library or freeing the context would pull them from under that thread, so both are
+            // left alone: the library stays loaded and constructed, and the memory is leaked.
+            error!(
+                "the last handle to a DPduApi was dropped inside its own event callback; PDUDestruct is skipped and the library and its callback context are leaked"
+            );
+            return;
+        }
         // SAFETY: `sys.PDUDestruct` takes no argument. `drop` runs once, so the library is
         // destructed once, and `sys` and `api_tag_context` are dropped only after this block, so
         // the library stays loaded and the event tag stays valid while it runs. After it returns,
@@ -1397,6 +1407,12 @@ impl Drop for DPduApi {
         unsafe {
             let _call = self.sys.call_guard();
             let _ = self.sys.PDUDestruct();
+        }
+        // SAFETY: `drop` runs once and nothing uses the two fields afterwards; they are dropped in
+        // the order of declaration, the library first and the context it points into after it.
+        unsafe {
+            ManuallyDrop::drop(&mut self.sys);
+            ManuallyDrop::drop(&mut self.api_tag_context);
         }
     }
 }

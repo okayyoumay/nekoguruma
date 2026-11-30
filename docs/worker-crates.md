@@ -312,7 +312,7 @@ Each protocol is split into a `-sys` crate (unsafe FFI) and a higher-level safe 
   safe API; the `*-service` crates above it call the wrapper (ADR-502 grants `unsafe_code` only to
   these crates, the mocks and `sim-vci`)
 - bindings can be regenerated from header files with the `bindgen` feature and `NGR_REGENERATE_FFI=1`
-- `iso22900`'s `serialized-calls` feature (off by default) lets one thread at a time into the D-PDU API library, for a library that does not accept concurrent calls (ADR-517)
+- `iso22900`'s `serialized-calls` feature (off by default) lets one thread at a time into the D-PDU API library, for a library that does not accept concurrent calls (calls made from inside an event callback are not serialized, ADR-517)
 - testability is ensured by swapping in mocks
 
 ### Opaque Handle Pattern

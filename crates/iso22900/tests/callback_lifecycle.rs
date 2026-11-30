@@ -18,8 +18,9 @@ use std::thread;
 use std::time::Duration;
 
 use iso22900::{
-    ComLogicalLinkHandle, ComPrimitiveControl, ComPrimitiveHandle, ComPrimitiveType, DPduApi,
-    DPduApiError, E_PDU_COPT, FlagData, ModuleHandle, Resource, ResourceId,
+    ComLogicalLinkHandle, ComParam, ComParamValue, ComPrimitiveControl, ComPrimitiveHandle,
+    ComPrimitiveType, DPduApi, DPduApiError, E_PDU_COPT, E_PDU_OBJT, FlagData, ModuleHandle,
+    ObjectId, ObjectType, ParamClass, ParamDataType, Resource, ResourceDescriptor, ResourceId,
 };
 use iso22900_sys::bindings::T_PDU_ERROR;
 use iso22900_sys::libloading::{Library, Symbol};
@@ -109,19 +110,26 @@ impl Fixture {
 
     /// How many times the mock has seen a call of the entry point whose back door is `symbol`
     /// (`__mock_get_<name>_count`).
+    fn mock_call_count(&self, symbol: &[u8]) -> usize {
+        call_count(&self._library, symbol)
+    }
+
+    /// Sends a JSON command to the mock's simulated ECU (`__mock_sim_ecu_control`).
     #[expect(
         unsafe_code,
-        reason = "looks up a `__mock_get_*_count` back door of the mock and calls it; libloading's `get` is unsafe (ADR-502)"
+        reason = "looks up the mock's `__mock_sim_ecu_control` back door and calls it; libloading's `get` is unsafe (ADR-502)"
     )]
-    fn mock_call_count(&self, symbol: &[u8]) -> usize {
-        // SAFETY: the mock exports each `__mock_get_*_count` as `unsafe extern "system" fn() ->
-        // usize` (stdcall on Windows x86, C elsewhere, which `"system"` names); the type given
-        // here is that signature. The symbol borrows `_library`, which outlives it.
-        let count: Symbol<'_, unsafe extern "system" fn() -> usize> =
-            unsafe { self._library.get(symbol) }.expect("mock should export the call counter");
-        // SAFETY: `count` is the symbol resolved just above and takes no arguments; the mock keeps
-        // its counters behind a mutex.
-        unsafe { count() }
+    fn sim_ecu_control(&self, command: &str) {
+        let command = std::ffi::CString::new(command).expect("no NUL in the command");
+        // SAFETY: the mock exports `__mock_sim_ecu_control` as `unsafe extern "system" fn(*const
+        // c_char) -> u32` (stdcall on Windows x86, C elsewhere, which `"system"` names); the type
+        // given here is that signature. The symbol borrows `_library`, which outlives it.
+        let control: Symbol<'_, unsafe extern "system" fn(*const std::os::raw::c_char) -> u32> =
+            unsafe { self._library.get(b"__mock_sim_ecu_control\0") }
+                .expect("mock should export __mock_sim_ecu_control");
+        // SAFETY: `command` is a NUL-terminated string that outlives the call.
+        let status = unsafe { control(command.as_ptr()) };
+        assert_eq!(status, 0, "the mock rejected {command:?}");
     }
 
     /// Registers a callback that counts its calls in `calls`.
@@ -134,6 +142,22 @@ impl Fixture {
     fn start_and_drain(&self) {
         start_and_drain(&self.api, self.module, self.link);
     }
+}
+
+/// Reads a `__mock_get_*_count` back door of the loaded mock.
+#[expect(
+    unsafe_code,
+    reason = "looks up a `__mock_get_*_count` back door of the mock and calls it; libloading's `get` is unsafe (ADR-502)"
+)]
+fn call_count(library: &Library, symbol: &[u8]) -> usize {
+    // SAFETY: the mock exports each `__mock_get_*_count` as `unsafe extern "system" fn() -> usize`
+    // (stdcall on Windows x86, C elsewhere, which `"system"` names); the type given here is that
+    // signature. The symbol borrows `library`, which outlives it.
+    let count: Symbol<'_, unsafe extern "system" fn() -> usize> =
+        unsafe { library.get(symbol) }.expect("mock should export the call counter");
+    // SAFETY: `count` is the symbol resolved just above and takes no arguments; the mock keeps its
+    // counters behind a mutex.
+    unsafe { count() }
 }
 
 fn register_counter(
@@ -403,8 +427,174 @@ fn refused<T>(result: &Result<T, DPduApiError>) -> bool {
     matches!(result, Err(DPduApiError::CalledFromEventCallback))
 }
 
-/// Registers a callback that, on each delivery, tries calls on the API and reports the attempts
-/// on the returned channel. It holds the API weakly, so the closure does not keep the API alive.
+/// Every `DPduApi` method that the callback refuses (all but `new` and `get_event_item`).
+const REFUSED_INSIDE_CALLBACK: [&str; 27] = [
+    "module_connect",
+    "module_disconnect",
+    "get_timestamp",
+    "get_version",
+    "get_module_ids",
+    "get_resource_status",
+    "get_resource_ids",
+    "get_conflicting_resources",
+    "create_com_logical_link",
+    "destroy_com_logical_link",
+    "connect_com_logical_link",
+    "disconnect_com_logical_link",
+    "lock_resource",
+    "unlock_resource",
+    "get_com_param",
+    "set_com_param",
+    "start_com_primitive",
+    "cancel_com_primitive",
+    "get_status",
+    "get_last_error",
+    "register_event_callback",
+    "unregister_event_callback",
+    "get_object_id",
+    "get_unique_resp_id_table",
+    "set_unique_resp_id_table",
+    "io_ctl_with_output",
+    "io_ctl_without_output",
+];
+
+/// Tries every refused method on `api` with handles that need not exist (a refusal comes before
+/// any library call) and reports each one's name and whether it was refused, then
+/// `get_event_item`.
+fn probe(api: &DPduApi, module: ModuleHandle, link: ComLogicalLinkHandle) -> Attempts {
+    let cop = ComPrimitiveHandle(1);
+    let id = ObjectId(1);
+    let control = || ComPrimitiveControl {
+        time: 0,
+        send_cycles: 1,
+        receive_cycles: 1,
+        temp_param_update: 0,
+        tx_flags: FlagData::default(),
+        expected_responses: vec![],
+    };
+    let descriptor = || ResourceDescriptor {
+        bus_type_id: id,
+        protocol_id: id,
+        pins: vec![],
+    };
+    vec![
+        ("module_connect", refused(&api.module_connect(module))),
+        ("module_disconnect", refused(&api.module_disconnect(module))),
+        ("get_timestamp", refused(&api.get_timestamp(module))),
+        ("get_version", refused(&api.get_version(module))),
+        ("get_module_ids", refused(&api.get_module_ids())),
+        (
+            "get_resource_status",
+            refused(&api.get_resource_status([(module, ResourceId(1))])),
+        ),
+        (
+            "get_resource_ids",
+            refused(&api.get_resource_ids(module, &descriptor())),
+        ),
+        (
+            "get_conflicting_resources",
+            refused(&api.get_conflicting_resources(ResourceId(1), &[module])),
+        ),
+        (
+            "create_com_logical_link",
+            refused(&api.create_com_logical_link(
+                module,
+                Resource::ByDescriptor(descriptor()),
+                None,
+                FlagData::default(),
+            )),
+        ),
+        (
+            "destroy_com_logical_link",
+            refused(&api.destroy_com_logical_link(module, link)),
+        ),
+        (
+            "connect_com_logical_link",
+            refused(&api.connect_com_logical_link(module, link)),
+        ),
+        (
+            "disconnect_com_logical_link",
+            refused(&api.disconnect_com_logical_link(module, link)),
+        ),
+        (
+            "lock_resource",
+            refused(&api.lock_resource(module, link, 1)),
+        ),
+        (
+            "unlock_resource",
+            refused(&api.unlock_resource(module, link, 1)),
+        ),
+        (
+            "get_com_param",
+            refused(&api.get_com_param(module, link, id)),
+        ),
+        (
+            "set_com_param",
+            refused(&api.set_com_param(
+                module,
+                link,
+                ComParam {
+                    id,
+                    data_type: ParamDataType::U32,
+                    class: ParamClass::TIMING,
+                    value: ComParamValue::U32(1),
+                },
+            )),
+        ),
+        (
+            "start_com_primitive",
+            refused(&api.start_com_primitive(
+                module,
+                link,
+                ComPrimitiveType(E_PDU_COPT::PDU_COPT_SENDRECV),
+                vec![0x3E, 0x00],
+                control(),
+                0,
+            )),
+        ),
+        (
+            "cancel_com_primitive",
+            refused(&api.cancel_com_primitive(module, link, cop)),
+        ),
+        ("get_status", refused(&api.get_status(module, link, cop))),
+        ("get_last_error", refused(&api.get_last_error(module, link))),
+        (
+            "register_event_callback",
+            refused(&api.register_event_callback(module, link, |_| {})),
+        ),
+        (
+            "unregister_event_callback",
+            refused(&api.unregister_event_callback(module, link)),
+        ),
+        (
+            "get_object_id",
+            refused(&api.get_object_id(
+                ObjectType(E_PDU_OBJT::PDU_OBJT_PROTOCOL),
+                "ISO_14229_3_on_ISO_15765_2",
+            )),
+        ),
+        (
+            "get_unique_resp_id_table",
+            refused(&api.get_unique_resp_id_table(module, link)),
+        ),
+        (
+            "set_unique_resp_id_table",
+            refused(&api.set_unique_resp_id_table(module, link, vec![])),
+        ),
+        (
+            "io_ctl_with_output",
+            refused(&api.io_ctl_with_output(module, link, 1, None)),
+        ),
+        (
+            "io_ctl_without_output",
+            refused(&api.io_ctl_without_output(module, link, 1, None)),
+        ),
+        ("get_event_item", refused(&api.get_event_item(module, link))),
+    ]
+}
+
+/// Registers a callback that, on each delivery, runs [`probe`] and reports the attempts on the
+/// returned channel. It holds the API weakly, so the closure does not keep the API alive.
 fn register_prober(f: &Fixture) -> mpsc::Receiver<Attempts> {
     let (tx, rx) = mpsc::channel();
     let api: Weak<DPduApi> = Arc::downgrade(&f.api);
@@ -412,26 +602,30 @@ fn register_prober(f: &Fixture) -> mpsc::Receiver<Attempts> {
     f.api
         .register_event_callback(module, link, move |_| {
             let Some(api) = api.upgrade() else { return };
-            let mut attempts: Attempts = Vec::new();
-            let r = api.get_status(module, link, ComPrimitiveHandle(1));
-            attempts.push(("get_status", refused(&r)));
-            let r = api.get_timestamp(module);
-            attempts.push(("get_timestamp", refused(&r)));
-            let r = api.module_connect(module);
-            attempts.push(("module_connect", refused(&r)));
-            let r = api.get_module_ids();
-            attempts.push(("get_module_ids", refused(&r)));
-            let r = api.register_event_callback(module, link, |_| {});
-            attempts.push(("register_event_callback", refused(&r)));
-            let r = api.unregister_event_callback(module, link);
-            attempts.push(("unregister_event_callback", refused(&r)));
-            let r = api.get_event_item(module, link);
-            attempts.push(("get_event_item", refused(&r)));
             // The receiver is gone once the test has finished; nobody needs the report then.
-            let _ = tx.send(attempts);
+            let _ = tx.send(probe(&api, module, link));
         })
         .expect("callback registration should succeed");
     rx
+}
+
+/// Starts a primitive on a thread of its own and waits for it a bounded time: the mock runs the
+/// callback on the calling thread, so a call the callback wrongly lets through would block there
+/// instead of failing the test.
+fn start_bounded(f: &Fixture) {
+    let (done_tx, done_rx) = mpsc::channel();
+    let api = Arc::clone(&f.api);
+    let (module, link) = (f.module, f.link);
+    let starter = thread::spawn(move || {
+        start(&api, module, link);
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(DEADLINE)
+        .expect("starting the primitive and its callback should not block");
+    starter
+        .join()
+        .expect("the starting thread should not panic");
 }
 
 #[test]
@@ -441,7 +635,7 @@ fn inside_a_callback_only_get_event_item_reaches_the_library() {
     let status_calls = f.mock_call_count(b"__mock_get_status_count");
     let event_item_calls = f.mock_call_count(b"__mock_get_event_item_count");
 
-    start(&f.api, f.module, f.link);
+    start_bounded(&f);
     let seen = attempts
         .recv_timeout(DEADLINE)
         .expect("the callback should be called and not deadlock");
@@ -453,7 +647,15 @@ fn inside_a_callback_only_get_event_item_reaches_the_library() {
             "{name} inside a callback"
         );
     }
-    assert_eq!(seen.len(), 7, "every attempt should be reported");
+    assert_eq!(
+        seen.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        REFUSED_INSIDE_CALLBACK
+            .iter()
+            .copied()
+            .chain(["get_event_item"])
+            .collect::<Vec<_>>(),
+        "every method should be tried, in order"
+    );
     assert_eq!(
         f.mock_call_count(b"__mock_get_status_count"),
         status_calls,
@@ -465,7 +667,7 @@ fn inside_a_callback_only_get_event_item_reaches_the_library() {
     );
 
     // The refused unregister left the callback in place: the next event reaches it.
-    start(&f.api, f.module, f.link);
+    start_bounded(&f);
     attempts
         .recv_timeout(DEADLINE)
         .expect("the callback should still be registered");
@@ -475,7 +677,7 @@ fn inside_a_callback_only_get_event_item_reaches_the_library() {
 fn outside_a_callback_calls_reach_the_library() {
     let f = Fixture::new();
     let attempts = register_prober(&f);
-    start(&f.api, f.module, f.link);
+    start_bounded(&f);
     attempts
         .recv_timeout(DEADLINE)
         .expect("the callback should be called");
@@ -542,4 +744,67 @@ fn a_call_waits_while_another_thread_is_inside_the_library() {
         .join()
         .expect("the starting thread should not panic");
     caller.join().expect("the calling thread should not panic");
+}
+
+/// The last handle to the API is dropped by the callback, on the mock's delivery thread: the drop
+/// neither destructs the library nor frees what the delivering thread still uses, so the callback
+/// returns and the mock's delivery goes on.
+///
+/// With an ECU attached the mock delivers every event of a primitive from its own thread, which
+/// is what lets the test hold the only handle in a slot that the callback empties (a drop on the
+/// calling thread of a synchronous delivery would end the borrow the call is made through).
+#[test]
+fn dropping_the_last_handle_inside_a_callback_leaks_instead_of_destructing() {
+    let f = Fixture::new();
+    f.sim_ecu_control(r#"{"attach":{}}"#);
+    let destructs = f.mock_call_count(b"__mock_get_destruct_count");
+    let (module, link) = (f.module, f.link);
+
+    let slot: Arc<Mutex<Option<Arc<DPduApi>>>> = Arc::new(Mutex::new(None));
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    let test_thread = thread::current().id();
+    let callback_slot = Arc::clone(&slot);
+    let mut gate = Some(gate_rx);
+    f.api
+        .register_event_callback(module, link, move |_| {
+            // Events the mock delivers on the starting thread are left alone.
+            if thread::current().id() == test_thread {
+                return;
+            }
+            if let Some(gate) = gate.take() {
+                gate.recv_timeout(DEADLINE)
+                    .expect("the test should open the gate");
+            }
+            let taken = callback_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(api) = taken {
+                drop(api);
+                let _ = dropped_tx.send(());
+            }
+        })
+        .expect("callback registration should succeed");
+
+    // The test's handle is the only one; it moves into the slot once the primitive is started.
+    let Fixture {
+        api,
+        module,
+        link,
+        _library: library,
+        _serial: serial,
+    } = f;
+    start(&api, module, link);
+    *slot.lock().expect("the slot should not be poisoned") = Some(api);
+    gate_tx.send(()).expect("the callback should be waiting");
+    dropped_rx
+        .recv_timeout(DEADLINE)
+        .expect("the callback should drop the last handle and return");
+    assert_eq!(
+        call_count(&library, b"__mock_get_destruct_count"),
+        destructs,
+        "PDUDestruct must not run inside the callback"
+    );
+    drop(serial);
 }

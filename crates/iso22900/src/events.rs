@@ -11,6 +11,12 @@ pub(crate) struct ApiTagContext {
 }
 
 impl ApiTagContext {
+    /// The address of this context, which names the instance that owns it. It is never null, so 0
+    /// can mean "none"; it is only compared, never turned back into a pointer.
+    pub(crate) fn id(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             callbacks: Mutex::new(HashMap::new()),
@@ -19,33 +25,35 @@ impl ApiTagContext {
 }
 
 thread_local! {
-    /// Set while this thread runs a callback registered through `register_event_callback`.
-    static IN_EVENT_CALLBACK: Cell<bool> = const { Cell::new(false) };
+    /// The instance (see [`ApiTagContext::id`]) whose registered callback this thread is running,
+    /// or 0 when it runs none.
+    static IN_EVENT_CALLBACK_OF: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Whether the calling thread is inside an event callback of this crate (ISO 22900-2:2022
-/// 8.2.4.2: the only API function the application may call there is `PDUGetEventItem`).
-pub(crate) fn in_event_callback() -> bool {
-    IN_EVENT_CALLBACK.get()
+/// Whether the calling thread is inside a callback of the instance `instance` (ISO 22900-2:2022
+/// 8.2.4.2: the only API function the application may call there is `PDUGetEventItem`). A
+/// callback of another instance does not count: it is another library load with its own rule.
+pub(crate) fn in_event_callback_of(instance: usize) -> bool {
+    IN_EVENT_CALLBACK_OF.get() == instance
 }
 
-/// Sets the flag [`in_event_callback`] reads for its lifetime and restores the earlier value on
-/// drop.
+/// Sets the instance [`in_event_callback_of`] reads for its lifetime and restores the earlier one
+/// on drop.
 struct InCallback {
-    previous: bool,
+    previous: usize,
 }
 
 impl InCallback {
-    fn enter() -> Self {
+    fn enter(instance: usize) -> Self {
         Self {
-            previous: IN_EVENT_CALLBACK.replace(true),
+            previous: IN_EVENT_CALLBACK_OF.replace(instance),
         }
     }
 }
 
 impl Drop for InCallback {
     fn drop(&mut self) {
-        IN_EVENT_CALLBACK.set(self.previous);
+        IN_EVENT_CALLBACK_OF.set(self.previous);
     }
 }
 
@@ -82,7 +90,7 @@ unsafe fn dispatch_event_callback(
         && let Some(callback) =
             callbacks.get_mut(&(ModuleHandle(h_mod), ComLogicalLinkHandle(h_cll)))
     {
-        let _in_callback = InCallback::enter();
+        let _in_callback = InCallback::enter(context.id());
         callback(notification);
     }
 }

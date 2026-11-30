@@ -84,14 +84,6 @@ impl BorrowedResourceIdData {
         // `UNUM32`s; `ffi_slice` rejects null with a nonzero count, and the slice borrows `self`.
         unsafe { ffi_slice(self.0.pResourceIdArray, self.0.NumIds, "resource id array") }
     }
-
-    /// Returns mutable resource-id list.
-    pub fn resource_ids_mut(&mut self) -> Result<&mut [UNUM32], DPduApiError> {
-        // SAFETY: As in `resource_ids`: `pResourceIdArray` is null or valid for `NumIds` `UNUM32`s.
-        // `&mut self` is the only path to this entry's array, so no other reference to it exists
-        // while the slice lives.
-        unsafe { ffi_slice_mut(self.0.pResourceIdArray, self.0.NumIds, "resource id array") }
-    }
 }
 
 /// Bytefield parameter payload.
@@ -137,19 +129,6 @@ impl BorrowedBytefieldData {
             )
         }
     }
-
-    /// Returns mutable bytefield payload bytes.
-    pub fn data_array_mut(&mut self) -> Result<&mut [u8], DPduApiError> {
-        // SAFETY: As in `data_array`: `pDataArray` is valid for `ParamActLen` bytes, and `&mut
-        // self` is the only path to them while the slice lives.
-        unsafe {
-            ffi_slice_mut(
-                self.0.pDataArray.cast::<u8>(),
-                self.0.ParamActLen,
-                "bytefield data array",
-            )
-        }
-    }
 }
 
 /// Longfield parameter payload.
@@ -187,19 +166,6 @@ impl BorrowedLongfieldData {
         // SAFETY: `pDataArray` is null or valid for `ParamActLen` `UNUM32`s (the type's invariant);
         // `ffi_slice` rejects null with a nonzero count, and the slice borrows `self`.
         unsafe { ffi_slice(self.0.pDataArray, self.0.ParamActLen, "longfield data") }
-    }
-
-    /// Returns mutable longfield payload values.
-    pub fn data_array_mut(&mut self) -> Result<&mut [UNUM32], DPduApiError> {
-        // SAFETY: As in `data_array`: `pDataArray` is valid for `ParamActLen` `UNUM32`s, and `&mut
-        // self` is the only path to them while the slice lives.
-        unsafe {
-            ffi_slice_mut(
-                self.0.pDataArray,
-                self.0.ParamActLen,
-                "longfield data array",
-            )
-        }
     }
 }
 
@@ -261,6 +227,10 @@ impl<'a> BorrowedVendorSpecificStructArray<'a> {
     /// incorrect value causes this function to construct a slice extending
     /// past the native allocation's true length, which the D-PDU API never
     /// exposes -- undefined behavior.
+    ///
+    /// The bytes are returned as the library holds them, so `entry_size` must also cover only
+    /// initialized bytes: a vendor struct type with padding between or after its fields has
+    /// uninitialized bytes in each entry, and reading them as `u8` is undefined behavior.
     pub unsafe fn bytes(&self, entry_size: usize) -> Result<&'a [u8], DPduApiError> {
         if entry_size == 0 {
             return Err(DPduApiError::Unsupported(
@@ -553,5 +523,32 @@ mod tls_bytes_tests {
         assert_eq!(bytes.len(), 28);
         assert_eq!(&bytes[..14], expected.as_slice());
         assert_eq!(&bytes[14..], expected.as_slice());
+    }
+
+    /// Through the public view, the padding byte of a TLS struct array reads as zero even when
+    /// the library's memory holds another value there.
+    #[test]
+    fn struct_array_bytes_of_a_tls_structfield_zeroes_the_padding_byte() {
+        #[repr(C, align(2))]
+        struct Entry([u8; 14]);
+        let mut entry = Entry([3, 4, 1, 0xFF, 0x01, 0x13, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // SAFETY: `raw` points to `entry`, a 14-byte, 2-aligned buffer with the layout of one
+        // `PDU_PARAM_STRUCT_TLS_VERSION_AND_CIPHER` (checked at compile time above), and `entry`
+        // outlives `data`.
+        let data = unsafe {
+            BorrowedStructfieldData::from_raw(PDU_PARAM_STRUCTFIELD_DATA {
+                ComParamStructType: E_PDU_CPST::PDU_CPST_TLS_VERSION_AND_CIPHER,
+                ParamMaxEntries: 1,
+                ParamActEntries: 1,
+                pStructArray: (&mut entry as *mut Entry).cast(),
+            })
+        };
+
+        let bytes = data.struct_array_bytes().expect("tls bytes");
+
+        assert_eq!(bytes.len(), 14);
+        assert_eq!(bytes[..3], [3, 4, 1]);
+        assert_eq!(bytes[3], 0);
+        assert_eq!(bytes[4..6], [0x01, 0x13]);
     }
 }

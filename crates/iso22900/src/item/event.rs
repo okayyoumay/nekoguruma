@@ -57,8 +57,9 @@ impl BorrowedEventItem {
     ) -> Result<&'a U, DPduApiError> {
         self.ensure_item_type(expected, payload_name)?;
         let data = self.data::<T>()?;
-        // SAFETY: `data` is this item's payload, read as the type its item type carries, so it
-        // meets the wrapper's invariant as the item meets its own.
+        // SAFETY: `data` is this item's payload, read as the type its item type carries, so by
+        // the payload clause of the invariant of `BorrowedEventItem` (stated by the rustdoc of
+        // the wrapper `U`) it meets that wrapper's invariant.
         Ok(unsafe { transparent_ref::<T, U>(data) })
     }
 
@@ -115,6 +116,11 @@ impl Borrow<BorrowedEventItem> for OwnedEventItem {
 impl ToOwned for BorrowedEventItem {
     type Owned = OwnedEventItem;
 
+    /// Copies the item's structure only, not the payload `pData` points to.
+    ///
+    /// The copy keeps the library's pointers, so it meets the invariant of [`BorrowedEventItem`]
+    /// only while the library item it was copied from is not destroyed; using it after that is
+    /// undefined behavior.
     fn to_owned(&self) -> Self::Owned {
         OwnedEventItem {
             borrowed: BorrowedEventItem(self.0),

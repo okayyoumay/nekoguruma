@@ -35,7 +35,11 @@ impl BorrowedEcuUniqueRespData {
     /// Returns immutable COM parameter entries for this unique response.
     pub fn params(&self) -> Result<&[BorrowedParamItem], DPduApiError> {
         let raw_slice = self.params_raw()?;
-        // Safety: BorrowedParamItem is #[repr(transparent)] over PDU_PARAM_ITEM
+        // SAFETY: `BorrowedParamItem` is `repr(transparent)` over `PDU_PARAM_ITEM`
+        // (`TransparentOver` pair in `item.rs`), and `raw_slice` is `self`'s parameter array with
+        // its length and borrow of `self`. The invariant of `BorrowedEcuUniqueRespData` states
+        // that each parameter meets the invariant of `BorrowedParamItem`, so each cast element
+        // meets its wrapper's invariant.
         Ok(unsafe {
             std::slice::from_raw_parts(
                 raw_slice.as_ptr() as *const BorrowedParamItem,
@@ -140,8 +144,9 @@ impl OwnedUniqueRespIdTableItem {
                 if param.ComParamDataType != E_PDU_PT::PDU_PT_STRUCTFIELD {
                     continue;
                 }
-                // SAFETY: `param` is an entry of this table's parameter array, which the item's
-                // invariant makes valid as a parameter item for as long as the table lives.
+                // SAFETY: `param` is an entry of an entry's parameter array, so by the invariants of
+                // the table item and of `BorrowedEcuUniqueRespData` it meets the invariant of
+                // `BorrowedParamItem` for as long as the table lives.
                 let borrowed_param =
                     unsafe { transparent_ref::<PDU_PARAM_ITEM, BorrowedParamItem>(param) };
                 let struct_type = borrowed_param.structfield_data()?.param_struct_type();
@@ -216,8 +221,9 @@ impl OwnedUniqueRespIdTableItem {
             let start_index = param_items.len();
 
             for param in params {
-                // SAFETY: `param` is an entry of this table's parameter array, which the item's
-                // invariant makes valid as a parameter item for as long as the table lives.
+                // SAFETY: `param` is an entry of an entry's parameter array, so by the invariants of
+                // the table item and of `BorrowedEcuUniqueRespData` it meets the invariant of
+                // `BorrowedParamItem` for as long as the table lives.
                 let borrowed_param =
                     unsafe { transparent_ref::<PDU_PARAM_ITEM, BorrowedParamItem>(param) };
                 let mut raw_param = *param;
@@ -393,7 +399,7 @@ mod tests {
     }
 
     fn vendor_struct_type(raw: u32) -> T_PDU_CPST {
-        // SAFETY: `T_PDU_CPST` is a `repr(transparent)` newtype over a 32-bit `c_uint` (vendor
+        // SAFETY: `T_PDU_CPST` is a `repr(transparent)` newtype over a 32-bit integer (vendor
         // codes are not enum variants), so every `u32` bit pattern is a valid value and the sizes
         // match.
         unsafe { std::mem::transmute_copy::<u32, T_PDU_CPST>(&raw) }

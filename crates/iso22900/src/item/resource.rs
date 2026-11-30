@@ -107,7 +107,9 @@ impl BorrowedResourceIdItem {
         let raw = self.modules_raw()?;
         // SAFETY: `BorrowedResourceIdData` is `repr(transparent)` over `PDU_RSC_ID_ITEM_DATA`
         // (`TransparentOver` pair in `item.rs`), and `raw` is `self`'s module array with its length
-        // and borrow of `self`.
+        // and borrow of `self`. The invariant of `BorrowedResourceIdItem` states that each entry
+        // meets the invariant of `BorrowedResourceIdData`, so each cast element meets its
+        // wrapper's invariant.
         Ok(unsafe {
             std::slice::from_raw_parts(raw.as_ptr() as *const BorrowedResourceIdData, raw.len())
         })
@@ -126,9 +128,9 @@ impl OwnedResourceIdItem {
 
         for module in modules {
             let ids =
-                // SAFETY: `module` is an entry of the item's array, so it meets the invariant of
-                // `BorrowedResourceIdData`: `pResourceIdArray` is null or valid for `NumIds`
-                // `UNUM32`s. `ffi_slice` rejects null with a nonzero count, and the ids are copied
+                // SAFETY: `module` is an entry of the item's array, so by the invariant of
+                // `BorrowedResourceIdItem` it meets the invariant of `BorrowedResourceIdData`:
+                // `pResourceIdArray` is null or valid for `NumIds` `UNUM32`s. `ffi_slice` rejects null with a nonzero count, and the ids are copied
                 // right away.
                 unsafe { ffi_slice(module.pResourceIdArray, module.NumIds, "resource id array") }?;
             let start = resource_id_data.len();

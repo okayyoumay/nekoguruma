@@ -72,7 +72,8 @@ impl BorrowedModuleData {
 /// Borrowed module-item view returned by `PDUGetModuleIds`.
 ///
 /// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
-/// builder of this crate holds, so `pModuleData` is null or points to `NumEntries` module entries.
+/// builder of this crate holds, so `pModuleData` is null or points to `NumEntries` module entries,
+/// each meeting the invariant of [`BorrowedModuleData`].
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct BorrowedModuleItem(pub(crate) PDU_MODULE_ITEM);
@@ -96,7 +97,9 @@ impl BorrowedModuleItem {
         let raw = self.entries_raw()?;
         // SAFETY: `BorrowedModuleData` is `repr(transparent)` over `PDU_MODULE_DATA`
         // (`TransparentOver` pair in `item.rs`), and `raw` is `self`'s entry array with its length
-        // and borrow of `self`.
+        // and borrow of `self`. The invariant of `BorrowedModuleItem` states that each entry meets
+        // the invariant of `BorrowedModuleData` (its vendor strings are null or NUL-terminated),
+        // so each cast element meets its wrapper's invariant.
         Ok(unsafe {
             std::slice::from_raw_parts(raw.as_ptr() as *const BorrowedModuleData, raw.len())
         })

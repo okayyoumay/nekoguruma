@@ -73,7 +73,11 @@ const DATA_ITEM_TYPE_MISMATCH: &str = "data item type does not carry the request
 /// Borrowed wrapper around `PDU_DATA_ITEM`.
 ///
 /// A value is either one the D-PDU library returned (live until it is destroyed) or one an
-/// [`OwnedDataItem`] holds, so its `pData` is null or points to the payload its item type names.
+/// [`OwnedDataItem`] holds, so its `pData` is null or points to the payload its item type names,
+/// and every pointer inside that payload (and, in turn, inside what those point to) is valid for
+/// the payload's type, as the rustdoc of the matching wrapper states: [`BorrowedIoByteArrayData`],
+/// [`BorrowedIoFilterListData`], [`BorrowedIoVehicleIdRequestData`] or
+/// [`BorrowedIoTlsCertificateData`].
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct BorrowedDataItem(pub(crate) PDU_DATA_ITEM);
@@ -520,9 +524,9 @@ impl OwnedDataItem {
             E_PDU_IT::PDU_IT_IO_BYTEARRAY => {
                 let data = item.data::<PDU_IO_BYTEARRAY_DATA>()?;
                 // SAFETY: `data` is the `PDU_IO_BYTEARRAY_DATA` payload `data` returned for a
-                // bytearray item, so `pData` is null or valid for `DataSize` bytes (the invariant
-                // of `BorrowedDataItem`); `ffi_slice` rejects null with a nonzero size, and the
-                // bytes are copied.
+                // bytearray item, so by the payload clause of the invariant of `BorrowedDataItem`
+                // (that of `BorrowedIoByteArrayData`) `pData` is null or valid for `DataSize`
+                // bytes; `ffi_slice` rejects null with a nonzero size, and the bytes are copied.
                 let bytes = unsafe {
                     ffi_slice(data.pData.cast::<u8>(), data.DataSize, "io bytearray data")
                 }?
@@ -531,9 +535,11 @@ impl OwnedDataItem {
             }
             E_PDU_IT::PDU_IT_IO_FILTER => {
                 let data = item.data::<PDU_IO_FILTER_LIST>()?;
-                // SAFETY: `data` is the `PDU_IO_FILTER_LIST` payload of a filter item, so
-                // `pFilterData` is null or valid for `NumFilterEntries` entries; `ffi_slice`
-                // rejects null with a nonzero count, and `entries` is only read in this arm.
+                // SAFETY: `data` is the `PDU_IO_FILTER_LIST` payload of a filter item, so by the
+                // payload clause of the invariant of `BorrowedDataItem` (that of
+                // `BorrowedIoFilterListData`) `pFilterData` is null or valid for
+                // `NumFilterEntries` entries; `ffi_slice` rejects null with a nonzero count, and
+                // `entries` (plain data, no pointers) is only read in this arm.
                 let entries = unsafe {
                     ffi_slice(data.pFilterData, data.NumFilterEntries, "io filter entries")
                 }?;
@@ -564,18 +570,21 @@ impl OwnedDataItem {
                     None
                 } else {
                     Some(
-                        // SAFETY: `PreselectionValue` is non-null (checked just above) and, as part
-                        // of the vehicle-id payload the item invariant covers, points to a NUL-
-                        // terminated string; it is copied here.
+                        // SAFETY: `PreselectionValue` is non-null (checked just above) and, by the
+                        // payload clause of the invariant of `BorrowedDataItem` (that of
+                        // `BorrowedIoVehicleIdRequestData`), points to a NUL-terminated string; it
+                        // is copied here.
                         unsafe { CStr::from_ptr(data.PreselectionValue) }
                             .to_string_lossy()
                             .to_string(),
                     )
                 };
 
-                // SAFETY: `data` is the `PDU_IO_VEHICLE_ID_REQUEST` payload of this item, so
-                // `pDestinationAddresses` is null or valid for `NumDestinationAddresses` entries;
-                // `ffi_slice` rejects null with a nonzero count.
+                // SAFETY: `data` is the `PDU_IO_VEHICLE_ID_REQUEST` payload of this item, so by the
+                // payload clause of the invariant of `BorrowedDataItem` (that of
+                // `BorrowedIoVehicleIdRequestData`) `pDestinationAddresses` is null or valid for
+                // `NumDestinationAddresses` entries; `ffi_slice` rejects null with a nonzero
+                // count.
                 let destinations = unsafe {
                     ffi_slice(
                         data.pDestinationAddresses,
@@ -596,9 +605,12 @@ impl OwnedDataItem {
                                 ));
                             }
                         };
-                        // SAFETY: `len` was just derived from `IpVersion` (4 or 16, any other
-                        // version returned an error), the size the payload invariant gives
-                        // `pAddress`; `ffi_slice` rejects null, and the bytes are copied.
+                        // SAFETY: `addr` is an entry of that array, so it meets the invariant of
+                        // `BorrowedIoIpAddrInfo` that `BorrowedIoVehicleIdRequestData` states for
+                        // its entries: `pAddress` is null or valid for the 4 or 16 bytes
+                        // `IpVersion` names. `len` was just derived from `IpVersion` that way (any
+                        // other version returned an error); `ffi_slice` rejects null, and the bytes
+                        // are copied.
                         let bytes = unsafe {
                             ffi_slice(addr.pAddress.cast::<u8>(), len, "ip address bytes")
                         }?
@@ -643,9 +655,10 @@ impl OwnedDataItem {
             }
             E_PDU_IT::PDU_IT_IO_TLS_CERTIFICATE => {
                 let data = item.data::<PDU_IO_TLS_CERTIFICATE>()?;
-                // SAFETY: `data` is the `PDU_IO_TLS_CERTIFICATE` payload of this item, so
-                // `pTlsCertChainData` is null or valid for `NumCertChains` chain entries;
-                // `ffi_slice` rejects null with a nonzero count.
+                // SAFETY: `data` is the `PDU_IO_TLS_CERTIFICATE` payload of this item, so by the
+                // payload clause of the invariant of `BorrowedDataItem` (that of
+                // `BorrowedIoTlsCertificateData`) `pTlsCertChainData` is null or valid for
+                // `NumCertChains` chain entries; `ffi_slice` rejects null with a nonzero count.
                 let chains = unsafe {
                     ffi_slice(
                         data.pTlsCertChainData,
@@ -655,9 +668,10 @@ impl OwnedDataItem {
                 }?;
                 let mut cert_chain_entries = Vec::new();
                 for chain in chains {
-                    // SAFETY: `chain` is an entry of that chain array, so by the payload invariant
-                    // `pTlsCertData` is null or valid for `NumCertificates` entries; `ffi_slice`
-                    // rejects null with a nonzero count.
+                    // SAFETY: `chain` is an entry of that chain array, so it meets the invariant of
+                    // `BorrowedIoTlsCertChainData` that `BorrowedIoTlsCertificateData` states for
+                    // its entries: `pTlsCertData` is null or valid for `NumCertificates` entries.
+                    // `ffi_slice` rejects null with a nonzero count.
                     let certs = unsafe {
                         ffi_slice(
                             chain.pTlsCertData,
@@ -666,9 +680,11 @@ impl OwnedDataItem {
                         )
                     }?;
                     for cert in certs {
-                        // SAFETY: `cert` is an entry of that certificate array, so `CertBuffer` is
-                        // null or valid for `CertLen` bytes; `ffi_slice` rejects null with a
-                        // nonzero length, and the bytes are copied.
+                        // SAFETY: `cert` is an entry of that certificate array, so it meets the
+                        // invariant of `BorrowedIoTlsCertData` that `BorrowedIoTlsCertChainData`
+                        // states for its entries: `CertBuffer` is null or valid for `CertLen`
+                        // bytes. `ffi_slice` rejects null with a nonzero length, and the bytes are
+                        // copied.
                         let bytes = unsafe {
                             ffi_slice(cert.CertBuffer.cast::<u8>(), cert.CertLen, "tls cert bytes")
                         }?

@@ -27,19 +27,6 @@ impl BorrowedFlagData {
             )
         }
     }
-
-    /// Returns mutable flag bytes.
-    pub fn bytes_mut(&mut self) -> Result<&mut [u8], DPduApiError> {
-        // SAFETY: As in `bytes`: `pFlagData` is valid for `NumFlagBytes` bytes, and `&mut self` is
-        // the only path to them while the slice lives.
-        unsafe {
-            ffi_slice_mut(
-                self.0.pFlagData.cast::<u8>(),
-                self.0.NumFlagBytes,
-                "event flag bytes",
-            )
-        }
-    }
 }
 
 /// Extra-info payload for result events.
@@ -76,19 +63,6 @@ impl BorrowedExtraInfoData {
         }
     }
 
-    /// Returns mutable header bytes.
-    pub fn header_bytes_mut(&mut self) -> Result<&mut [u8], DPduApiError> {
-        // SAFETY: As in `header_bytes`: `pHeaderBytes` is valid for `NumHeaderBytes` bytes, and
-        // `&mut self` is the only path to them while the slice lives.
-        unsafe {
-            ffi_slice_mut(
-                self.0.pHeaderBytes.cast::<u8>(),
-                self.0.NumHeaderBytes,
-                "event header bytes",
-            )
-        }
-    }
-
     /// Returns immutable footer bytes.
     pub fn footer_bytes(&self) -> Result<&[u8], DPduApiError> {
         // SAFETY: `self` meets the invariant of `BorrowedExtraInfoData`, so `pFooterBytes` is null
@@ -102,27 +76,18 @@ impl BorrowedExtraInfoData {
             )
         }
     }
-
-    /// Returns mutable footer bytes.
-    pub fn footer_bytes_mut(&mut self) -> Result<&mut [u8], DPduApiError> {
-        // SAFETY: As in `footer_bytes`: `pFooterBytes` is valid for `NumFooterBytes` bytes, and
-        // `&mut self` is the only path to them while the slice lives.
-        unsafe {
-            ffi_slice_mut(
-                self.0.pFooterBytes.cast::<u8>(),
-                self.0.NumFooterBytes,
-                "event footer bytes",
-            )
-        }
-    }
 }
 
 /// Result-event payload.
 ///
 /// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
-/// builder of this crate holds, so `pDataBytes` is null or valid for `NumDataBytes` bytes, and
+/// builder of this crate holds, so `pDataBytes` is null or valid for `NumDataBytes` bytes,
 /// `pExtraInfo` is null or points to a live extra-info structure meeting the invariant of
-/// [`BorrowedExtraInfoData`].
+/// [`BorrowedExtraInfoData`], and its `RxFlag` and `TimestampFlags` each meet the invariant of
+/// [`BorrowedFlagData`] (their pointers are null or valid for their byte counts).
+///
+/// A copy of a result event made by `ToOwned for BorrowedEventItem` is shallow and meets this
+/// invariant only while the library item it was copied from is not destroyed.
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct BorrowedResultData(pub(crate) PDU_RESULT_DATA);
@@ -132,8 +97,9 @@ impl BorrowedResultData {
     pub fn rx_flag(&self) -> &BorrowedFlagData {
         // SAFETY: `BorrowedFlagData` is `repr(transparent)` over `PDU_FLAG_DATA` (`TransparentOver`
         // pair in `item.rs`), and `RxFlag` is a field of `self`, so the reference has the field's
-        // lifetime. The flag's pointer meets the wrapper's invariant as the result containing it
-        // does.
+        // lifetime. `self` meets the invariant of `BorrowedResultData`, which states that its
+        // `RxFlag` meets the invariant of `BorrowedFlagData`, so the cast value meets the
+        // wrapper's invariant.
         unsafe { &*(&self.0.RxFlag as *const PDU_FLAG_DATA as *const BorrowedFlagData) }
     }
 
@@ -150,8 +116,10 @@ impl BorrowedResultData {
     /// Returns timestamp flag data.
     pub fn timestamp_flags(&self) -> &BorrowedFlagData {
         // SAFETY: `BorrowedFlagData` is `repr(transparent)` over `PDU_FLAG_DATA`, and
-        // `TimestampFlags` is a field of `self`, so the reference has the field's lifetime. Its
-        // pointer meets the wrapper's invariant as the result containing it does.
+        // `TimestampFlags` is a field of `self`, so the reference has the field's lifetime. `self`
+        // meets the invariant of `BorrowedResultData`, which states that its `TimestampFlags`
+        // meets the invariant of `BorrowedFlagData`, so the cast value meets the wrapper's
+        // invariant.
         unsafe { &*(&self.0.TimestampFlags as *const PDU_FLAG_DATA as *const BorrowedFlagData) }
     }
 
@@ -168,10 +136,13 @@ impl BorrowedResultData {
     /// Returns optional extra-info payload.
     pub fn extra_info(&self) -> Option<&BorrowedExtraInfoData> {
         // SAFETY: `self` meets the invariant of `BorrowedResultData`, so `pExtraInfo` is null or
-        // points to a live `PDU_EXTRA_INFO`; the reference borrows `self`. The closure's block
-        // below casts that structure to its `repr(transparent)` wrapper, whose invariant it meets
-        // as the result does.
-        unsafe { self.0.pExtraInfo.as_ref() }.map(|data| unsafe {
+        // points to a live `PDU_EXTRA_INFO`; the reference borrows `self`.
+        unsafe { self.0.pExtraInfo.as_ref() }.map(|data|
+            // SAFETY: `BorrowedExtraInfoData` is `repr(transparent)` over `PDU_EXTRA_INFO`
+            // (`TransparentOver` pair in `item.rs`), and the invariant of `BorrowedResultData`
+            // states that the structure `pExtraInfo` points to meets the invariant of
+            // `BorrowedExtraInfoData`.
+            unsafe {
             &*(data as *const PDU_EXTRA_INFO as *const BorrowedExtraInfoData)
         })
     }
@@ -194,19 +165,6 @@ impl BorrowedResultData {
             )
         }
     }
-
-    /// Returns mutable result payload bytes.
-    pub fn data_bytes_mut(&mut self) -> Result<&mut [u8], DPduApiError> {
-        // SAFETY: As in `data_bytes`: `pDataBytes` is valid for `NumDataBytes` bytes, and `&mut
-        // self` is the only path to them while the slice lives.
-        unsafe {
-            ffi_slice_mut(
-                self.0.pDataBytes.cast::<u8>(),
-                self.0.NumDataBytes,
-                "result payload bytes",
-            )
-        }
-    }
 }
 
 /// Status-event payload.
@@ -218,11 +176,6 @@ impl BorrowedStatusData {
     /// Returns status code.
     pub fn status(&self) -> UNUM32 {
         self.0.0 as UNUM32
-    }
-
-    /// Sets status code.
-    pub fn set_status(&mut self, value: T_PDU_STATUS) {
-        self.0 = value;
     }
 }
 
@@ -237,19 +190,9 @@ impl BorrowedErrorData {
         self.0.ErrorCodeId
     }
 
-    /// Sets error-code identifier.
-    pub fn set_error_code_id(&mut self, value: T_PDU_ERR_EVT) {
-        self.0.ErrorCodeId = value;
-    }
-
     /// Returns extra error-info identifier.
     pub fn extra_error_info_id(&self) -> UNUM32 {
         self.0.ExtraErrorInfoId
-    }
-
-    /// Sets extra error-info identifier.
-    pub fn set_extra_error_info_id(&mut self, value: UNUM32) {
-        self.0.ExtraErrorInfoId = value;
     }
 }
 
@@ -264,18 +207,8 @@ impl BorrowedInfoData {
         self.0.InfoCode
     }
 
-    /// Sets info code.
-    pub fn set_info_code(&mut self, value: T_PDU_INFO) {
-        self.0.InfoCode = value;
-    }
-
     /// Returns extra info data value.
     pub fn extra_info_data(&self) -> UNUM32 {
         self.0.ExtraInfoData
-    }
-
-    /// Sets extra info data value.
-    pub fn set_extra_info_data(&mut self, value: UNUM32) {
-        self.0.ExtraInfoData = value;
     }
 }

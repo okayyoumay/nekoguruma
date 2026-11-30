@@ -376,8 +376,8 @@ jobs:
   # reasons with; the symbolic alignment check judges a pointer by the alignment its allocation was
   # declared with rather than by the address it happened to get, so a byte buffer read as a wider
   # type fails whatever the allocator returned. Runs on main and on pull requests that change
-  # `crates/iso22900/`, `crates/iso22900-sys/` or this workflow; not a required check, so a broken nightly shows
-  # red without blocking a merge.
+  # `crates/iso22900/`, `crates/iso22900-sys/` or this workflow; not a required check, so a broken
+  # nightly shows red without blocking a merge.
   miri:
     needs: changes
     # A backstop if a step hangs (ADR-404); the tests take seconds, the build a few minutes.
@@ -393,8 +393,8 @@ jobs:
         with:
           key: miri
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo miri setup
-      - run: cargo miri test --locked -p iso22900 --lib
+      - run: cargo +nightly miri setup
+      - run: cargo +nightly miri test --locked -p iso22900 --lib
         env:
           MIRIFLAGS: -Zmiri-symbolic-alignment-check
 

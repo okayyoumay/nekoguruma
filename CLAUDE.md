@@ -270,7 +270,7 @@ since a debug run checks only the debug policy, and say in the PR's test plan th
 own workspace, on nightly; `fuzz/README.md`) for 60 seconds each against malformed IR, on main
 only; check a change to the IR or to `fuzz/` locally with the commands there. The `miri` job runs
 `iso22900`'s library tests under Miri (ADR-516 item 7), on main and on pull requests that change
-`crates/iso22900/` or `crates/iso22900-sys/`; check such a change locally with
+`crates/iso22900/`, `crates/iso22900-sys/` or `ci.yml`; check such a change locally with
 `MIRIFLAGS=-Zmiri-symbolic-alignment-check cargo +nightly miri test --locked -p iso22900 --lib`
 (`rustup toolchain install nightly --component miri`). `core-linux` checks on
 every pull request that `fuzz/Cargo.lock` is current (`cargo metadata --locked`), since the fuzz

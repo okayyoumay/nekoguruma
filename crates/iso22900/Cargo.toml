@@ -15,7 +15,7 @@ iso22900-registry = { path = "../iso22900-registry" }
 
 [features]
 # Lets one thread at a time into the vendor library, for a library that does not accept
-# concurrent calls as ISO 22900-2 8.1.1 requires (ADR-517). Off by default.
+# concurrent calls as ISO 22900-2:2022 8.1.1 requires (ADR-517). Off by default.
 serialized-calls = []
 
 [dev-dependencies]

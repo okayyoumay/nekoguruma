@@ -53,7 +53,7 @@ use encode::{
     EncodedComParam, EncodedComPrimitiveControl, EncodedFlagData, EncodedResourceDescriptor,
     EncodedUniqueResponseTable,
 };
-use events::{ApiTagContext, event_callback_trampoline};
+use events::{ApiTagContext, EventCallback, event_callback_trampoline};
 use library::{CallGuard, Library};
 use safety::check;
 
@@ -590,16 +590,17 @@ impl From<iso22900_sys::libloading::Error> for DPduApiError {
 /// 8.1.1 (9.1.1 in the 2009 edition) requires of an implementation (asynchronous, multi-threaded
 /// operation for at least one client). A library that does not meet it is defective. For such a
 /// library, the `serialized-calls` feature of this crate lets one thread at a time into it (calls
-/// made from inside an event callback of the instance are not serialized, see below). The safety comments at the calls into the library rely on this requirement.
+/// made from inside an event callback of the instance are not serialized, see below). The
+/// safety comments at the calls into the library rely on this requirement.
 ///
 /// # Event callbacks
 ///
 /// While a callback registered with [`DPduApi::register_event_callback`] runs, the methods of
 /// this type other than [`DPduApi::get_event_item`] return
-/// [`DPduApiError::CalledFromEventCallback`] without calling the library (8.2.4.2). The rule is
-/// per instance: a callback of one `DPduApi` may call another one. With `serialized-calls`,
-/// `get_event_item` and the drop of the item it returned take no lock inside a callback of the
-/// instance, so those calls are not serialized with the others.
+/// [`DPduApiError::CalledFromEventCallback`] without calling the library (ISO 22900-2:2022
+/// 8.2.4.2). The rule is per instance: a callback of one `DPduApi` may call another one. With
+/// `serialized-calls`, `get_event_item` and the drop of the item it returned take no lock inside
+/// a callback of the instance, so those calls are not serialized with the others.
 pub struct DPduApi {
     /// Dropped by `Drop`, after `PDUDestruct`, unless the last handle is dropped inside one of
     /// this instance's own event callbacks (see there).
@@ -616,12 +617,23 @@ impl std::fmt::Debug for DPduApi {
 }
 
 impl DPduApi {
-    /// Refuses a call from inside an event callback, then takes the guard held across one library
-    /// call (a no-op without the `serialized-calls` feature).
-    fn enter(&self) -> Result<CallGuard<'_>, DPduApiError> {
+    /// Refuses a call from inside an event callback of this instance.
+    fn refuse_inside_callback(&self) -> Result<(), DPduApiError> {
         if self.sys.in_event_callback() {
             return Err(DPduApiError::CalledFromEventCallback);
         }
+        Ok(())
+    }
+
+    /// Refuses a call from inside an event callback, then takes the guard held across one library
+    /// call (a no-op without the `serialized-calls` feature).
+    ///
+    /// The guard is not reentrant, so no caller-supplied code (an iterator, a callback's `Drop`)
+    /// may run while it is held: such code could call this instance again and wait for the guard
+    /// its own thread holds. A method that runs caller code calls [`Self::refuse_inside_callback`]
+    /// first and takes the guard only once that code has run.
+    fn enter(&self) -> Result<CallGuard<'_>, DPduApiError> {
+        self.refuse_inside_callback()?;
         Ok(self.sys.call_guard())
     }
 
@@ -690,9 +702,12 @@ impl DPduApi {
 
     /// Disconnects a module and clears callbacks registered for it.
     pub fn module_disconnect(&self, module_handle: ModuleHandle) -> Result<(), DPduApiError> {
-        let _call = self.enter()?;
+        self.refuse_inside_callback()?;
         info!(module_handle = module_handle.0, "PDUModuleDisconnect");
-        self.cleanup_event_callbacks_for_module(module_handle);
+        // Removed before the guard is taken, and so dropped after it is released: a callback's
+        // `Drop` is caller code and may call this instance.
+        let _removed = self.cleanup_event_callbacks_for_module(module_handle);
+        let _call = self.sys.call_guard();
         // SAFETY: The call takes only integer handles, no pointer. The handles came from earlier
         // calls to this library (or from the caller), and the D-PDU API answers one it does not
         // know with an error code, which `check` returns. Concurrent calls are as in the
@@ -741,8 +756,10 @@ impl DPduApi {
         &self,
         entries: C,
     ) -> Result<OwnedResourceStatusItem, DPduApiError> {
-        let _call = self.enter()?;
+        self.refuse_inside_callback()?;
+        // Collected before the guard is taken: the caller's iterator may call this instance.
         let mut item = OwnedResourceStatusItem::from_entries(entries);
+        let _call = self.sys.call_guard();
         // SAFETY: `sys.PDUGetResourceStatus` reads the entries of the item and writes each one's
         // status. `as_mut_raw` refreshed the item's entry count and entry pointer from the vector
         // `item` owns, so the pointer is null for zero entries or points to that many initialized
@@ -864,13 +881,16 @@ impl DPduApi {
         module_handle: ModuleHandle,
         logical_link_handle: ComLogicalLinkHandle,
     ) -> Result<(), DPduApiError> {
-        let _call = self.enter()?;
+        self.refuse_inside_callback()?;
         debug!(
             module_handle = module_handle.0,
             cll_handle = logical_link_handle.0,
             "PDUDestroyComLogicalLink"
         );
-        self.cleanup_event_callback_for_link(module_handle, logical_link_handle);
+        // Removed before the guard is taken, and so dropped after it is released: a callback's
+        // `Drop` is caller code and may call this instance.
+        let _removed = self.cleanup_event_callback_for_link(module_handle, logical_link_handle);
+        let _call = self.sys.call_guard();
         // SAFETY: The call takes only integer handles, no pointer. The handles came from earlier
         // calls to this library (or from the caller), and the D-PDU API answers one it does not
         // know with an error code, which `check` returns. Concurrent calls are as in the
@@ -1162,10 +1182,10 @@ impl DPduApi {
     /// is held while a callback runs, so a callback should be short.
     ///
     /// The only call into this crate allowed from inside the callback is
-    /// [`DPduApi::get_event_item`] (8.2.4.2, 8.4.22.1); every other method of `DPduApi`
-    /// returns [`DPduApiError::CalledFromEventCallback`] without calling the library. Dropping an
-    /// item that `get_event_item` returned is allowed there. `Drop` cannot refuse, so when the
-    /// callback drops the last handle to this `DPduApi`, `Drop` logs an error and skips
+    /// [`DPduApi::get_event_item`] (ISO 22900-2:2022 8.2.4.2, 8.4.22.1); every other method of
+    /// `DPduApi` returns [`DPduApiError::CalledFromEventCallback`] without calling the library.
+    /// Dropping an item that `get_event_item` returned is allowed there. `Drop` cannot refuse, so
+    /// when the callback drops the last handle to this `DPduApi`, `Drop` logs an error and skips
     /// `PDUDestruct`, leaving the library loaded and constructed and leaking it and the callback
     /// context, since the delivering library thread still uses them; avoid that by not keeping the
     /// last handle in a callback.
@@ -1180,59 +1200,77 @@ impl DPduApi {
     where
         F: FnMut(EventNotification) + Send + 'static,
     {
-        let _call = self.enter()?;
+        self.refuse_inside_callback()?;
         let key = (module_handle, logical_link_handle);
-        self.api_tag_context
+        // Bound before the guard is taken, and so dropped after it is released: a replaced
+        // callback's `Drop` is caller code and may call this instance.
+        let _replaced = self
+            .api_tag_context
             .callbacks
             .lock()
             .map_err(poisoned)?
             .insert(key, Box::new(callback));
 
-        // SAFETY: `sys.PDURegisterEventCallback` takes handles and the callback.
-        // `event_callback_trampoline` has the calling convention and signature of the library's
-        // `CALLBACKFNC` (stdcall on Windows x86, C elsewhere). The library calls it with the tag
-        // given to `PDUConstruct`, which points to `api_tag_context`, alive until the library has
-        // been destructed in `Drop`. The registry entry was inserted before this call and its lock
-        // is not held here.
-        let result = check(unsafe {
-            self.sys.PDURegisterEventCallback(
-                module_handle.0,
-                logical_link_handle.0,
-                Some(event_callback_trampoline),
-            )
-        });
-
+        // The guard is released at the end of this block, before a failed registration's
+        // callback is removed and dropped below: its `Drop` is caller code and may call this
+        // instance.
+        let result = {
+            let _call = self.sys.call_guard();
+            // SAFETY: `sys.PDURegisterEventCallback` takes handles and the callback.
+            // `event_callback_trampoline` has the calling convention and signature of the
+            // library's `CALLBACKFNC` (stdcall on Windows x86, C elsewhere). The library calls it
+            // with the tag given to `PDUConstruct`, which points to `api_tag_context`, alive until
+            // the library has been destructed in `Drop`. The registry entry was inserted before
+            // this call and its lock is not held here.
+            check(unsafe {
+                self.sys.PDURegisterEventCallback(
+                    module_handle.0,
+                    logical_link_handle.0,
+                    Some(event_callback_trampoline),
+                )
+            })
+        };
         if result.is_err() {
-            let _ = self
+            let _removed = self
                 .api_tag_context
                 .callbacks
                 .lock()
                 .map_err(poisoned)?
                 .remove(&key);
         }
-
         result
     }
 
+    /// Removes the link's callback and returns it, for the caller to drop once no lock is held.
     fn cleanup_event_callback_for_link(
         &self,
         module_handle: ModuleHandle,
         logical_link_handle: ComLogicalLinkHandle,
-    ) {
+    ) -> Option<EventCallback> {
         let key = (module_handle, logical_link_handle);
-        let _ = self
-            .api_tag_context
+        self.api_tag_context
             .callbacks
             .lock()
-            .map(|mut callbacks| callbacks.remove(&key));
+            .ok()
+            .and_then(|mut callbacks| callbacks.remove(&key))
     }
 
-    fn cleanup_event_callbacks_for_module(&self, module_handle: ModuleHandle) {
-        let _ = self
-            .api_tag_context
+    /// Removes the module's callbacks and returns them, for the caller to drop once no lock is
+    /// held.
+    fn cleanup_event_callbacks_for_module(
+        &self,
+        module_handle: ModuleHandle,
+    ) -> Vec<EventCallback> {
+        self.api_tag_context
             .callbacks
             .lock()
-            .map(|mut callbacks| callbacks.retain(|(h_mod, _), _| *h_mod != module_handle));
+            .map(|mut callbacks| {
+                callbacks
+                    .extract_if(|(h_mod, _), _| *h_mod == module_handle)
+                    .map(|(_, callback)| callback)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Unregisters a previously registered event callback.
@@ -1241,12 +1279,16 @@ impl DPduApi {
         module_handle: ModuleHandle,
         logical_link_handle: ComLogicalLinkHandle,
     ) -> Result<(), DPduApiError> {
-        let _call = self.enter()?;
-        self.api_tag_context
+        self.refuse_inside_callback()?;
+        // Removed before the guard is taken, and so dropped after it is released: the callback's
+        // `Drop` is caller code and may call this instance.
+        let _removed = self
+            .api_tag_context
             .callbacks
             .lock()
             .map_err(poisoned)?
             .remove(&(module_handle, logical_link_handle));
+        let _call = self.sys.call_guard();
         // SAFETY: `sys.PDURegisterEventCallback` with `None` takes only integer handles and clears
         // the registration; the library's function pointer is the one resolved at load time.
         check(unsafe {

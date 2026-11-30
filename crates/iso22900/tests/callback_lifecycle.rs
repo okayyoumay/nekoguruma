@@ -746,6 +746,91 @@ fn a_call_waits_while_another_thread_is_inside_the_library() {
     caller.join().expect("the calling thread should not panic");
 }
 
+/// Runs `body` on its own thread and fails the test if it does not return within `DEADLINE`,
+/// so a deadlock fails instead of hanging the run.
+fn finishes_in_time(what: &str, body: impl FnOnce() + Send + 'static) {
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        body();
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(DEADLINE)
+        .unwrap_or_else(|_| panic!("{what} did not return within {DEADLINE:?}: deadlock"));
+    worker.join().expect("the worker thread should not panic");
+}
+
+/// A caller's iterator runs before the call takes its guard, so an iterator that calls the same
+/// API (here for each entry it yields) does not wait on a guard its own thread holds.
+#[test]
+fn a_resource_status_iterator_may_call_the_api() {
+    let f = Fixture::new();
+    let api = Arc::clone(&f.api);
+    let module = f.module;
+    finishes_in_time("get_resource_status", move || {
+        let entries = (0..2).map(|_| {
+            api.get_timestamp(module)
+                .expect("the iterator's own call should succeed");
+            (module, ResourceId(MOCK_RESOURCE_ID))
+        });
+        api.get_resource_status(entries)
+            .expect("the resource status should be readable");
+    });
+}
+
+/// Calls `on_drop` when dropped; held by a callback so that replacing or removing the callback
+/// runs caller code.
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+/// A callback that is replaced, unregistered, or removed with its link or module is dropped once
+/// the call no longer holds its guard or the registry lock, so a `Drop` that calls the same API
+/// does not wait on a lock its own thread holds.
+#[test]
+fn a_callback_dropped_by_the_api_may_call_the_api_from_its_drop() {
+    let f = Fixture::new();
+    let drops = counter();
+    let callback = |api: &Arc<DPduApi>, module: ModuleHandle, drops: &Arc<AtomicUsize>| {
+        let weak = Arc::downgrade(api);
+        let drops = Arc::clone(drops);
+        let guard = OnDrop(move || {
+            if let Some(api) = weak.upgrade() {
+                api.get_timestamp(module)
+                    .expect("a call from a callback's drop should succeed");
+            }
+            drops.fetch_add(1, Ordering::SeqCst);
+        });
+        move |_| {
+            let _ = &guard;
+        }
+    };
+    let api = Arc::clone(&f.api);
+    let (module, link) = (f.module, f.link);
+    let drops_in = Arc::clone(&drops);
+    finishes_in_time("replacing, unregistering and disconnecting", move || {
+        api.register_event_callback(module, link, callback(&api, module, &drops_in))
+            .expect("callback registration should succeed");
+        api.register_event_callback(module, link, callback(&api, module, &drops_in))
+            .expect("replacing the callback should succeed");
+        api.unregister_event_callback(module, link)
+            .expect("unregistering should succeed");
+        api.register_event_callback(module, link, callback(&api, module, &drops_in))
+            .expect("registering again should succeed");
+        api.module_disconnect(module)
+            .expect("disconnecting the module should succeed");
+    });
+    assert_eq!(
+        calls(&drops),
+        3,
+        "the replaced, the unregistered and the module's callback should each be dropped once"
+    );
+}
+
 /// The last handle to the API is dropped by the callback, on the mock's delivery thread: the drop
 /// neither destructs the library nor frees what the delivering thread still uses, so the callback
 /// returns and the mock's delivery goes on.

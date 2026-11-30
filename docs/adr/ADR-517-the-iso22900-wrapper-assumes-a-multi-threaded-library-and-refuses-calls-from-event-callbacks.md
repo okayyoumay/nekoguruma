@@ -60,6 +60,11 @@ that thread still uses them.
    waits for the callback, and waiting there would deadlock. Calls made from inside a callback are
    therefore not serialized with the others. Outside a callback `get_event_item` takes the lock
    like the others. The mutex guards no data, so a poisoned lock is taken as it is.
+   The lock is not reentrant, so no caller-supplied code runs while it is held: a caller's
+   iterator (`get_resource_status`) is consumed before the lock is taken, and a callback that a
+   call replaces or removes (`register_event_callback`, `unregister_event_callback`,
+   `destroy_com_logical_link`, `module_disconnect`) is dropped after the lock and the callback
+   registry's lock are released, since its `Drop` may call the same instance.
 5. `iso22900-service` keeps its own mutex around the `DPduApi`; its behaviour does not change.
    The new error variant reaches it only as an unexpected runtime error, and it maps to the same
    internal-error status as the other variants it has no special case for.

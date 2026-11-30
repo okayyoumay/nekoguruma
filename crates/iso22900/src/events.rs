@@ -4,7 +4,7 @@ use iso22900_sys::bindings::{T_PDU_EVT_DATA, UNUM32};
 
 use crate::{ComLogicalLinkHandle, EventNotification, EventNotificationType, ModuleHandle};
 
-type EventCallback = Box<dyn FnMut(EventNotification) + Send + 'static>;
+pub(crate) type EventCallback = Box<dyn FnMut(EventNotification) + Send + 'static>;
 
 pub(crate) struct ApiTagContext {
     pub(crate) callbacks: Mutex<HashMap<(ModuleHandle, ComLogicalLinkHandle), EventCallback>>,

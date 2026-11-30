@@ -44,10 +44,11 @@ impl Library {
     /// Returns the guard to hold across one library call.
     ///
     /// Without the `serialized-calls` feature the guard holds nothing. With it, the guard holds
-    /// the lock, except on a thread that is inside a callback of this instance: that thread may call only
-    /// `PDUGetEventItem` and `PDUDestroyItem` of the item it returned, and the thread holding the
-    /// lock may be in a library call that waits for the callback, so waiting for the lock there
-    /// could deadlock.
+    /// the lock, except on a thread that is inside a callback of this instance: that thread may
+    /// call only `PDUGetEventItem` and `PDUDestroyItem` of the item it returned, and the thread
+    /// holding the lock may be in a library call that waits for the callback, so waiting for the
+    /// lock there could deadlock. The lock is not reentrant: no caller-supplied code may run while
+    /// a guard is held, since it could call the same instance.
     pub(crate) fn call_guard(&self) -> CallGuard<'_> {
         #[cfg(feature = "serialized-calls")]
         {

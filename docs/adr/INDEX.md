@@ -505,6 +505,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-513](ADR-513-a-restarted-agent-resumes-the-jobs-its-received-jobs-ledger-holds.md) | A Restarted Agent Resumes the Jobs Its Received-Jobs Ledger Holds | Accepted | design 5.3, 5.6, 6.7, 8.2.5, `api/asyncapi.yaml`, `crates/agent`, `crates/shared-proto`, `crates/server`; amends ADR-511 items 4, 5, 6 and 11, ADR-489 and ADR-475 item 2; agrees with ADR-229 item 2 step 1; fulfils ADR-486 |
 | [ADR-514](ADR-514-the-server-harness-runs-the-binary-and-the-agent-takes-a-harness-worker-client.md) | The Server Harness Runs the Binary, and the Agent Takes a Worker Client from a Harness | Accepted (item 4 refined by ADR-515) | `crates/ngr-server-harness`, `crates/server/tests/postgres/`, `crates/agent` (`intake::Parts`, `connect`), `crates/ngr-hw-checks`, design 13.5; ADR-247, ADR-275, ADR-334, ADR-397, ADR-458, ADR-491 |
 | [ADR-515](ADR-515-the-agents-session-takes-its-worker-from-a-supply-and-keeps-its-locks.md) | The Agent's Session Takes Its Worker from a Supply and Keeps Its Locks | Accepted | `crates/agent` (`vci_shell`, `intake`, `connect`, the `harness-worker` feature), `crates/ngr-hw-checks`, design 13.5; refines ADR-514 item 4; ADR-247, ADR-258, ADR-334, ADR-394, ADR-397 |
+| [ADR-516](ADR-516-the-iso22900-borrowed-items-are-built-only-unsafely-and-read-only-as-their-types.md) | The iso22900 Borrowed Items Are Built Only Unsafely and Read Only as Their Types | Accepted | `crates/iso22900` (`src/item.rs`, `src/item/`), `crates/iso22900-service` (`convert.rs`); ADR-502 |
 
 ## Status Legend
 
@@ -854,6 +855,7 @@ the predecessor repository these ADRs came from.
 - ADR-108
 - ADR-227
 - ADR-232
+- ADR-516
 
 ### Development Tooling & CI
 - ADR-119

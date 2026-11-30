@@ -1,4 +1,4 @@
-use std::{collections::HashMap, ffi::c_void, sync::Mutex};
+use std::{cell::Cell, collections::HashMap, ffi::c_void, sync::Mutex};
 
 use iso22900_sys::bindings::{T_PDU_EVT_DATA, UNUM32};
 
@@ -15,6 +15,37 @@ impl ApiTagContext {
         Self {
             callbacks: Mutex::new(HashMap::new()),
         }
+    }
+}
+
+thread_local! {
+    /// Set while this thread runs a callback registered through `register_event_callback`.
+    static IN_EVENT_CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the calling thread is inside an event callback of this crate (ISO 22900-2:2022
+/// 8.2.4.2: the only API function the application may call there is `PDUGetEventItem`).
+pub(crate) fn in_event_callback() -> bool {
+    IN_EVENT_CALLBACK.get()
+}
+
+/// Sets the flag [`in_event_callback`] reads for its lifetime and restores the earlier value on
+/// drop.
+struct InCallback {
+    previous: bool,
+}
+
+impl InCallback {
+    fn enter() -> Self {
+        Self {
+            previous: IN_EVENT_CALLBACK.replace(true),
+        }
+    }
+}
+
+impl Drop for InCallback {
+    fn drop(&mut self) {
+        IN_EVENT_CALLBACK.set(self.previous);
     }
 }
 
@@ -51,6 +82,7 @@ unsafe fn dispatch_event_callback(
         && let Some(callback) =
             callbacks.get_mut(&(ModuleHandle(h_mod), ComLogicalLinkHandle(h_cll)))
     {
+        let _in_callback = InCallback::enter();
         callback(notification);
     }
 }

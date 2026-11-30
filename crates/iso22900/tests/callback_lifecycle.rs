@@ -13,13 +13,13 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, Weak, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use iso22900::{
-    ComLogicalLinkHandle, ComPrimitiveControl, ComPrimitiveType, DPduApi, E_PDU_COPT, FlagData,
-    ModuleHandle, Resource, ResourceId,
+    ComLogicalLinkHandle, ComPrimitiveControl, ComPrimitiveHandle, ComPrimitiveType, DPduApi,
+    DPduApiError, E_PDU_COPT, FlagData, ModuleHandle, Resource, ResourceId,
 };
 use iso22900_sys::bindings::T_PDU_ERROR;
 use iso22900_sys::libloading::{Library, Symbol};
@@ -105,6 +105,23 @@ impl Fixture {
             _library: library,
             _serial: serial,
         }
+    }
+
+    /// How many times the mock has seen a call of the entry point whose back door is `symbol`
+    /// (`__mock_get_<name>_count`).
+    #[expect(
+        unsafe_code,
+        reason = "looks up a `__mock_get_*_count` back door of the mock and calls it; libloading's `get` is unsafe (ADR-502)"
+    )]
+    fn mock_call_count(&self, symbol: &[u8]) -> usize {
+        // SAFETY: the mock exports each `__mock_get_*_count` as `unsafe extern "system" fn() ->
+        // usize` (stdcall on Windows x86, C elsewhere, which `"system"` names); the type given
+        // here is that signature. The symbol borrows `_library`, which outlives it.
+        let count: Symbol<'_, unsafe extern "system" fn() -> usize> =
+            unsafe { self._library.get(symbol) }.expect("mock should export the call counter");
+        // SAFETY: `count` is the symbol resolved just above and takes no arguments; the mock keeps
+        // its counters behind a mutex.
+        unsafe { count() }
     }
 
     /// Registers a callback that counts its calls in `calls`.
@@ -376,4 +393,153 @@ fn registration_racing_with_event_delivery_neither_deadlocks_nor_leaks() {
         delivered,
         "no delivery after the last unregister"
     );
+}
+
+/// What a callback saw when it tried some calls on the API: each call's name and whether it was
+/// refused with `CalledFromEventCallback`.
+type Attempts = Vec<(&'static str, bool)>;
+
+fn refused<T>(result: &Result<T, DPduApiError>) -> bool {
+    matches!(result, Err(DPduApiError::CalledFromEventCallback))
+}
+
+/// Registers a callback that, on each delivery, tries calls on the API and reports the attempts
+/// on the returned channel. It holds the API weakly, so the closure does not keep the API alive.
+fn register_prober(f: &Fixture) -> mpsc::Receiver<Attempts> {
+    let (tx, rx) = mpsc::channel();
+    let api: Weak<DPduApi> = Arc::downgrade(&f.api);
+    let (module, link) = (f.module, f.link);
+    f.api
+        .register_event_callback(module, link, move |_| {
+            let Some(api) = api.upgrade() else { return };
+            let mut attempts: Attempts = Vec::new();
+            let r = api.get_status(module, link, ComPrimitiveHandle(1));
+            attempts.push(("get_status", refused(&r)));
+            let r = api.get_timestamp(module);
+            attempts.push(("get_timestamp", refused(&r)));
+            let r = api.module_connect(module);
+            attempts.push(("module_connect", refused(&r)));
+            let r = api.get_module_ids();
+            attempts.push(("get_module_ids", refused(&r)));
+            let r = api.register_event_callback(module, link, |_| {});
+            attempts.push(("register_event_callback", refused(&r)));
+            let r = api.unregister_event_callback(module, link);
+            attempts.push(("unregister_event_callback", refused(&r)));
+            let r = api.get_event_item(module, link);
+            attempts.push(("get_event_item", refused(&r)));
+            // The receiver is gone once the test has finished; nobody needs the report then.
+            let _ = tx.send(attempts);
+        })
+        .expect("callback registration should succeed");
+    rx
+}
+
+#[test]
+fn inside_a_callback_only_get_event_item_reaches_the_library() {
+    let f = Fixture::new();
+    let attempts = register_prober(&f);
+    let status_calls = f.mock_call_count(b"__mock_get_status_count");
+    let event_item_calls = f.mock_call_count(b"__mock_get_event_item_count");
+
+    start(&f.api, f.module, f.link);
+    let seen = attempts
+        .recv_timeout(DEADLINE)
+        .expect("the callback should be called and not deadlock");
+
+    for (name, was_refused) in &seen {
+        assert_eq!(
+            *was_refused,
+            *name != "get_event_item",
+            "{name} inside a callback"
+        );
+    }
+    assert_eq!(seen.len(), 7, "every attempt should be reported");
+    assert_eq!(
+        f.mock_call_count(b"__mock_get_status_count"),
+        status_calls,
+        "a refused call must not reach the library"
+    );
+    assert!(
+        f.mock_call_count(b"__mock_get_event_item_count") > event_item_calls,
+        "get_event_item should reach the library from inside the callback"
+    );
+
+    // The refused unregister left the callback in place: the next event reaches it.
+    start(&f.api, f.module, f.link);
+    attempts
+        .recv_timeout(DEADLINE)
+        .expect("the callback should still be registered");
+}
+
+#[test]
+fn outside_a_callback_calls_reach_the_library() {
+    let f = Fixture::new();
+    let attempts = register_prober(&f);
+    start(&f.api, f.module, f.link);
+    attempts
+        .recv_timeout(DEADLINE)
+        .expect("the callback should be called");
+
+    // After the callback returned, the same calls are no longer refused.
+    let status_calls = f.mock_call_count(b"__mock_get_status_count");
+    let result = f.api.get_status(f.module, f.link, ComPrimitiveHandle(1));
+    assert!(!refused(&result), "get_status outside a callback");
+    assert_eq!(
+        f.mock_call_count(b"__mock_get_status_count"),
+        status_calls + 1,
+        "the call should reach the library"
+    );
+    f.api
+        .unregister_event_callback(f.module, f.link)
+        .expect("unregistering outside a callback should succeed");
+}
+
+/// A thread inside the library (here: held in a callback the mock delivers from within
+/// `PDUStartComPrimitive`) keeps every other thread's call out until it leaves.
+#[cfg(feature = "serialized-calls")]
+#[test]
+fn a_call_waits_while_another_thread_is_inside_the_library() {
+    let f = Fixture::new();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    f.api
+        .register_event_callback(f.module, f.link, move |_| {
+            // Only the first delivery blocks; a later one finds the channel closed and returns.
+            if entered_tx.send(()).is_ok() {
+                let _ = release_rx.recv_timeout(DEADLINE);
+            }
+        })
+        .expect("callback registration should succeed");
+
+    let starter = {
+        let api = Arc::clone(&f.api);
+        let (module, link) = (f.module, f.link);
+        thread::spawn(move || start(&api, module, link))
+    };
+    entered_rx
+        .recv_timeout(DEADLINE)
+        .expect("the callback should be called");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let caller = {
+        let api = Arc::clone(&f.api);
+        let module = f.module;
+        thread::spawn(move || {
+            api.get_timestamp(module)
+                .expect("the timestamp should be readable");
+            done_tx.send(()).expect("the test should be waiting");
+        })
+    };
+    assert!(
+        done_rx.recv_timeout(STILL_BLOCKED).is_err(),
+        "a second thread must not enter the library while the first is inside it"
+    );
+    release_tx.send(()).expect("the callback should be waiting");
+    done_rx
+        .recv_timeout(DEADLINE)
+        .expect("the call should finish once the first thread leaves the library");
+    starter
+        .join()
+        .expect("the starting thread should not panic");
+    caller.join().expect("the calling thread should not panic");
 }

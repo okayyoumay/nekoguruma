@@ -7,7 +7,7 @@ use super::*;
 /// On drop, `PDUDestroyItem` is called for the underlying raw pointer.
 pub struct ApiItem<'a, Item> {
     item: &'a Item,
-    sys: &'a DPduApiSys,
+    sys: &'a Library,
     raw: NonNull<PDU_ITEM>,
     _marker: PhantomData<&'a ()>,
 }
@@ -30,7 +30,7 @@ impl<'a, Item> ApiItem<'a, Item> {
     /// `raw` must be null or point to a live item of type `Item` that stays valid until it is
     /// passed to `PDUDestroyItem`.
     pub(crate) unsafe fn from_raw(
-        sys: &'a DPduApiSys,
+        sys: &'a Library,
         raw: *mut PDU_ITEM,
     ) -> Result<Self, DPduApiError> {
         let raw = NonNull::new(raw).ok_or(DPduApiError::NullPointer("PDU item"))?;
@@ -65,6 +65,7 @@ impl<'a, Item> Drop for ApiItem<'a, Item> {
         // afterwards, so the item is destroyed exactly once, through the library (`sys`) that
         // returned it.
         unsafe {
+            let _call = self.sys.call_guard();
             let _ = self.sys.PDUDestroyItem(self.raw.as_ptr());
         }
     }

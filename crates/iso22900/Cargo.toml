@@ -13,6 +13,11 @@ tracing = { workspace = true }
 
 iso22900-registry = { path = "../iso22900-registry" }
 
+[features]
+# Lets one thread at a time into the vendor library, for a library that does not accept
+# concurrent calls as ISO 22900-2 8.1.1 requires (ADR-517). Off by default.
+serialized-calls = []
+
 [dev-dependencies]
 iso22900-mock = { workspace = true }
 

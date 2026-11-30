@@ -1,7 +1,3 @@
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "staged adoption, ADR-502"
-)]
 #![allow(
     clippy::too_many_arguments,
     reason = "the exported functions mirror the C signatures of the J2534 API"
@@ -2616,6 +2612,8 @@ exported_fn!(PassThruOpen(p_name: *mut c_void, p_device_id: *mut u32) -> c_long 
     if p_device_id.is_null() {
         return err_null();
     }
+    // SAFETY: `p_device_id` was checked non-null just above; `PassThruOpen`'s API contract makes
+    // a non-null `pDeviceID` point to a writable, aligned `u32` for the duration of the call.
     unsafe { *p_device_id = MOCK_DEVICE_ID; }
     no_error()
 });
@@ -2730,6 +2728,8 @@ exported_fn!(PassThruConnect(
         }
     }
 
+    // SAFETY: `p_channel_id` was checked non-null on entry; `PassThruConnect`'s API contract makes
+    // a non-null `pChannelID` point to a writable, aligned `u32` for the duration of the call.
     unsafe { *p_channel_id = channel_id; }
     no_error()
 });
@@ -2817,14 +2817,22 @@ exported_fn!(PassThruReadMsgs(
         });
     }
 
+    // SAFETY: `p_num_msgs` was checked non-null on entry; `PassThruReadMsgs`'s API contract makes
+    // it point to an initialised, aligned `u32` holding the requested message count.
     let requested = unsafe { *p_num_msgs } as usize;
     let mut filled = 0usize;
     while filled < requested {
         let Some(msg) = channel.rx_queue.pop_front() else { break; };
+        // SAFETY: `p_msg` was checked non-null on entry. `PassThruReadMsgs`'s API contract makes it point
+        // to an array of at least `*p_num_msgs` (`requested`, read above) `PASSTHRU_MSG` structs, and
+        // `filled < requested` keeps `add(filled)` inside that array. The array is caller memory the mock
+        // holds no other reference to, so the `&mut` is unique; `PASSTHRU_MSG` is plain integers and bytes.
         unsafe { msg.write_to_passthru(&mut *p_msg.add(filled)); }
         filled += 1;
     }
 
+    // SAFETY: `p_num_msgs` was checked non-null on entry and is valid for reads (see the read above),
+    // so it is valid for a write of one `u32`.
     unsafe { *p_num_msgs = filled as u32; }
 
     if filled == 0 {
@@ -2894,6 +2902,8 @@ exported_fn!(PassThruWriteMsgs(
         return code;
     }
 
+    // SAFETY: `p_num_msgs` was checked non-null on entry; `PassThruWriteMsgs`'s API contract makes
+    // it point to an initialised, aligned `u32` holding the message count.
     let count = unsafe { *p_num_msgs } as usize;
     let loopback = channel.loopback_enabled();
 
@@ -2914,6 +2924,10 @@ exported_fn!(PassThruWriteMsgs(
     // channel does.
     if is_j1939_family_protocol(channel.protocol_id) {
         for i in 0..count {
+            // SAFETY: `p_msg` was checked non-null on entry. `PassThruWriteMsgs`'s API contract makes it point
+            // to an array of at least `*p_num_msgs` (`count`) initialised `PASSTHRU_MSG` structs, and `i < count`
+            // keeps `add(i)` inside that array. The shared reference ends within this iteration and nothing
+            // writes through `p_msg` meanwhile.
             let raw = unsafe { &*p_msg.add(i) };
             let len = (raw.DataSize as usize).min(raw.Data.len());
             let data = &raw.Data[..len];
@@ -2942,6 +2956,10 @@ exported_fn!(PassThruWriteMsgs(
     // otherwise skip this connection-bound write-size-limit validation.
     if is_tp2_0_family_protocol(channel.protocol_id) {
         for i in 0..count {
+            // SAFETY: `p_msg` was checked non-null on entry. `PassThruWriteMsgs`'s API contract makes it point
+            // to an array of at least `*p_num_msgs` (`count`) initialised `PASSTHRU_MSG` structs, and `i < count`
+            // keeps `add(i)` inside that array. The shared reference ends within this iteration and nothing
+            // writes through `p_msg` meanwhile.
             let raw = unsafe { &*p_msg.add(i) };
             let len = (raw.DataSize as usize).min(raw.Data.len());
             let data = &raw.Data[..len];
@@ -2983,6 +3001,10 @@ exported_fn!(PassThruWriteMsgs(
     // above.
     if is_tp2_0_family_protocol(channel.protocol_id) {
         for i in 0..count {
+            // SAFETY: `p_msg` was checked non-null on entry. `PassThruWriteMsgs`'s API contract makes it point
+            // to an array of at least `*p_num_msgs` (`count`) initialised `PASSTHRU_MSG` structs, and `i < count`
+            // keeps `add(i)` inside that array. The shared reference ends within this iteration and nothing
+            // writes through `p_msg` meanwhile.
             let raw = unsafe { &*p_msg.add(i) };
             if raw.TxFlags & j2534_0404_sys::bindings::TX_FLAG_TP2_0_BROADCAST_MSG == 0 {
                 continue;
@@ -2996,6 +3018,10 @@ exported_fn!(PassThruWriteMsgs(
     }
 
     for i in 0..count {
+        // SAFETY: `p_msg` was checked non-null on entry. `PassThruWriteMsgs`'s API contract makes it point
+        // to an array of at least `*p_num_msgs` (`count`) initialised `PASSTHRU_MSG` structs, and `i < count`
+        // keeps `add(i)` inside that array. The shared reference ends within this iteration and nothing
+        // writes through `p_msg` meanwhile.
         let raw = unsafe { &*p_msg.add(i) };
         let stored = StoredMessage::from_passthru(raw);
         // ADR-210 Decision item 14: re-keyed from the narrow
@@ -3091,6 +3117,8 @@ exported_fn!(PassThruStartPeriodicMsg(
         return err_not_supported();
     }
 
+    // SAFETY: `p_msg` was checked non-null on entry; `PassThruStartPeriodicMsg`'s API contract makes
+    // it point to one initialised, aligned `PASSTHRU_MSG` that stays valid for the call.
     let stored = unsafe { StoredMessage::from_passthru(&*p_msg) };
     // Gated on protocol too, not just the TxFlags bit -- see
     // `PassThruWriteMsgs`'s identical gate and its own doc comment for why
@@ -3123,6 +3151,8 @@ exported_fn!(PassThruStartPeriodicMsg(
     }
     channel.periodic_msgs.insert(periodic_id, stored);
     channel.last_start_periodic_time_interval = Some(time_interval);
+    // SAFETY: `p_msg_id` was checked non-null on entry; `PassThruStartPeriodicMsg`'s API contract makes
+    // it point to a writable, aligned `u32` for the duration of the call.
     unsafe { *p_msg_id = periodic_id; }
     no_error()
 });
@@ -3155,11 +3185,16 @@ exported_fn!(PassThruStartMsgFilter(
     if p_filter_id.is_null() || p_mask.is_null() || p_pattern.is_null() {
         return err_null();
     }
+    // SAFETY: `p_mask` was checked non-null above; `PassThruStartMsgFilter`'s API contract makes it
+    // point to one initialised, aligned `PASSTHRU_MSG` that stays valid for the call.
     let mask = unsafe { StoredMessage::from_passthru(&*p_mask) };
+    // SAFETY: `p_pattern` was checked non-null above; same contract as `p_mask`.
     let pattern = unsafe { StoredMessage::from_passthru(&*p_pattern) };
     let flow_control = if p_flow_control.is_null() {
         None
     } else {
+        // SAFETY: this is the `else` of the `p_flow_control.is_null()` test, so it is non-null; a non-null
+        // `pFlowControlMsg` points to one initialised, aligned `PASSTHRU_MSG` for the call.
         Some(unsafe { StoredMessage::from_passthru(&*p_flow_control) })
     };
 
@@ -3249,6 +3284,8 @@ exported_fn!(PassThruStartMsgFilter(
     channel.next_filter_id = channel.next_filter_id.saturating_add(1).max(1);
     let filter_id = channel.next_filter_id;
     channel.filters.push((filter_id, MockFilter { filter_type, mask, pattern, flow_control }));
+    // SAFETY: `p_filter_id` was checked non-null on entry; `PassThruStartMsgFilter`'s API contract makes
+    // it point to a writable, aligned `u32` for the duration of the call.
     unsafe { *p_filter_id = filter_id; }
     no_error()
 });
@@ -3299,6 +3336,9 @@ exported_fn!(PassThruReadVersion(
     if p_firmware.is_null() || p_dll.is_null() || p_api.is_null() {
         return err_null();
     }
+    // SAFETY: `p_firmware`, `p_dll` and `p_api` were checked non-null above; `PassThruReadVersion`'s
+    // API contract makes each point to a writable buffer of at least `VERSION_BUF_SIZE` (80) bytes,
+    // which is all `write_version_str` writes.
     unsafe {
         write_version_str(p_firmware, FIRMWARE_VERSION);
         write_version_str(p_dll, DLL_VERSION);
@@ -3307,8 +3347,15 @@ exported_fn!(PassThruReadVersion(
     no_error()
 });
 
+/// # Safety
+///
+/// `dst` must be valid for writes of `VERSION_BUF_SIZE` bytes; `src` must not be empty.
 unsafe fn write_version_str(dst: *mut c_char, src: &[u8]) {
     let len = src.len().min(VERSION_BUF_SIZE);
+    // SAFETY: the caller of `write_version_str` guarantees `dst` is valid for `VERSION_BUF_SIZE` bytes
+    // of writes. `len <= VERSION_BUF_SIZE` and `len <= src.len()`, so the copy stays inside both `src`
+    // and `dst`; `src` is a static slice, so the regions do not overlap; the callers' `src` are
+    // non-empty constants, so `len - 1` does not underflow and `dst.add(len - 1)` is in bounds.
     unsafe {
         std::ptr::copy_nonoverlapping(src.as_ptr() as *const c_char, dst, len);
         *dst.add(len - 1) = 0;
@@ -3325,6 +3372,10 @@ exported_fn!(PassThruGetLastError(p_error_desc: *mut c_char) -> c_long {
     } else {
         guard.last_error.as_bytes()
     };
+    // SAFETY: `p_error_desc` was checked non-null on entry; `PassThruGetLastError`'s API contract makes
+    // it point to a writable buffer of at least `VERSION_BUF_SIZE` (80) bytes. `len` is at most
+    // `VERSION_BUF_SIZE - 1` and at most `msg.len()`, so the copy and the terminator at index `len` stay
+    // inside that buffer; `msg` is mock-owned memory, so the regions do not overlap.
     unsafe {
         let len = msg.len().min(VERSION_BUF_SIZE - 1);
         std::ptr::copy_nonoverlapping(msg.as_ptr() as *const c_char, p_error_desc, len);
@@ -3344,6 +3395,8 @@ exported_fn!(PassThruIoctl(
             if p_input.is_null() {
                 return err_null();
             }
+            // SAFETY: `p_input` was checked non-null above. For `IOCTL_GET_CONFIG` the API contract makes
+            // `pInput` point to an aligned, initialised `SCONFIG_LIST` that nothing else accesses during the call.
             let list = unsafe { &mut *(p_input as *mut SCONFIG_LIST) };
             if list.ConfigPtr.is_null() {
                 return err_null();
@@ -3353,6 +3406,9 @@ exported_fn!(PassThruIoctl(
             let Some(channel) = guard.channels.get(&channel_id) else {
                 return err_channel();
             };
+            // SAFETY: `list.ConfigPtr` was checked non-null above. The API contract for `IOCTL_GET_CONFIG` makes
+            // it point to `list.NumOfParams` initialised `SCONFIG` entries the caller lets the call write; this
+            // slice is the only access to them.
             let configs = unsafe {
                 std::slice::from_raw_parts_mut(list.ConfigPtr, list.NumOfParams as usize)
             };
@@ -3366,10 +3422,15 @@ exported_fn!(PassThruIoctl(
             if p_input.is_null() {
                 return err_null();
             }
+            // SAFETY: `p_input` was checked non-null above. For `IOCTL_SET_CONFIG` the API contract makes
+            // `pInput` point to an aligned, initialised `SCONFIG_LIST` that is not modified during the call.
             let list = unsafe { &*(p_input as *const SCONFIG_LIST) };
             if list.ConfigPtr.is_null() {
                 return err_null();
             }
+            // SAFETY: `list.ConfigPtr` was checked non-null above. The API contract for `IOCTL_SET_CONFIG` makes
+            // it point to `list.NumOfParams` initialised, aligned `SCONFIG` entries that are not modified during
+            // the call.
             let configs = unsafe {
                 std::slice::from_raw_parts(list.ConfigPtr as *const SCONFIG, list.NumOfParams as usize)
             };
@@ -3606,6 +3667,8 @@ exported_fn!(PassThruIoctl(
             }
             let mut guard = state().lock().expect("mock state poisoned");
             guard.counters.read_vbatt += 1;
+            // SAFETY: `p_output` was checked non-null above; for `IOCTL_READ_VBATT` the API contract makes
+            // `pOutput` point to a writable, aligned `u32`.
             unsafe { *(p_output as *mut u32) = MOCK_VBATT_MV; }
             no_error()
         }
@@ -3614,6 +3677,8 @@ exported_fn!(PassThruIoctl(
             if p_output.is_null() {
                 return err_null();
             }
+            // SAFETY: `p_output` was checked non-null above; for `IOCTL_READ_PROG_VOLTAGE` the API contract
+            // makes `pOutput` point to a writable, aligned `u32`.
             unsafe { *(p_output as *mut u32) = MOCK_PROG_VOLTAGE_MV; }
             no_error()
         }
@@ -3635,11 +3700,16 @@ exported_fn!(PassThruIoctl(
                     return code;
                 }
             }
+            // SAFETY: `p_input` was checked non-null above; for `IOCTL_READ_J1962PIN_VOLTAGE` the API contract
+            // makes `pInput` point to an initialised, aligned `u32` pin number.
             let pin_number = unsafe { *(p_input as *const u32) };
             match pin_number {
                 0 | 4 | 5 => return err_pin_invalid(),
                 17.. => return err_pin_invalid(),
+                // SAFETY: `p_output` was checked non-null above; for `IOCTL_READ_J1962PIN_VOLTAGE` the API contract
+                // makes `pOutput` point to a writable, aligned `u32`.
                 16 => unsafe { *(p_output as *mut u32) = MOCK_VBATT_MV; },
+                // SAFETY: `p_output` was checked non-null above; same contract as the arm above.
                 _ => unsafe { *(p_output as *mut u32) = MOCK_J1962_PIN_VOLTAGE_MV; },
             }
             no_error()
@@ -3653,10 +3723,15 @@ exported_fn!(PassThruIoctl(
             if p_input.is_null() {
                 return err_null();
             }
+            // SAFETY: `p_input` was checked non-null above. For `IOCTL_GET_DEVICE_CONFIG` the API contract makes
+            // `pInput` point to an aligned, initialised `SCONFIG_LIST` that nothing else accesses during the call.
             let list = unsafe { &mut *(p_input as *mut SCONFIG_LIST) };
             if list.ConfigPtr.is_null() {
                 return err_null();
             }
+            // SAFETY: `list.ConfigPtr` was checked non-null above. The API contract for `IOCTL_GET_DEVICE_CONFIG`
+            // makes it point to `list.NumOfParams` initialised `SCONFIG` entries the caller lets the call write;
+            // this slice is the only access to them.
             let configs = unsafe {
                 std::slice::from_raw_parts_mut(list.ConfigPtr, list.NumOfParams as usize)
             };
@@ -3674,10 +3749,15 @@ exported_fn!(PassThruIoctl(
             if p_input.is_null() {
                 return err_null();
             }
+            // SAFETY: `p_input` was checked non-null above. For `IOCTL_SET_DEVICE_CONFIG` the API contract makes
+            // `pInput` point to an aligned, initialised `SCONFIG_LIST` that is not modified during the call.
             let list = unsafe { &*(p_input as *const SCONFIG_LIST) };
             if list.ConfigPtr.is_null() {
                 return err_null();
             }
+            // SAFETY: `list.ConfigPtr` was checked non-null above. The API contract for
+            // `IOCTL_SET_DEVICE_CONFIG` makes it point to `list.NumOfParams` initialised, aligned `SCONFIG`
+            // entries that are not modified during the call.
             let configs = unsafe {
                 std::slice::from_raw_parts(list.ConfigPtr as *const SCONFIG, list.NumOfParams as usize)
             };
@@ -3743,8 +3823,12 @@ exported_fn!(PassThruIoctl(
             // `cop_data[0]` byte), so tests can assert it via
             // `mock_get_five_baud_init_input`.
             if !p_input.is_null() {
+                // SAFETY: the enclosing `if` checked `p_input` non-null; for `IOCTL_FIVE_BAUD_INIT` the API
+                // contract makes `pInput` point to an initialised, aligned `SBYTE_ARRAY`.
                 let input = unsafe { &*(p_input as *const SBYTE_ARRAY) };
                 if !input.BytePtr.is_null() && input.NumOfBytes >= 1 {
+                    // SAFETY: `input.BytePtr` was checked non-null and `input.NumOfBytes >= 1` just above, so reading one
+                    // byte is within the buffer the `SBYTE_ARRAY` describes (the caller keeps it valid for the call).
                     let address = unsafe { *input.BytePtr };
                     if let Some(channel) = guard.channels.get_mut(&channel_id) {
                         channel.five_baud_init_input = Some(address);
@@ -3761,9 +3845,14 @@ exported_fn!(PassThruIoctl(
                 );
             }
             if !p_output.is_null() {
+                // SAFETY: the enclosing `if` checked `p_output` non-null; for `IOCTL_FIVE_BAUD_INIT` the API contract
+                // makes `pOutput` point to an initialised, aligned `SBYTE_ARRAY` that nothing else accesses.
                 let out = unsafe { &mut *(p_output as *mut SBYTE_ARRAY) };
                 let write_len = MOCK_INIT_RESPONSE.len().min(out.NumOfBytes as usize);
                 if !out.BytePtr.is_null() && write_len > 0 {
+                    // SAFETY: `out.BytePtr` was checked non-null in the enclosing `if`, and `write_len` is at most
+                    // `out.NumOfBytes`, the buffer size the caller declared, and at most `MOCK_INIT_RESPONSE.len()`. The
+                    // source is a static, so it cannot overlap the caller's buffer.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             MOCK_INIT_RESPONSE.as_ptr(),
@@ -3829,12 +3918,16 @@ exported_fn!(PassThruIoctl(
                 channel.fast_init_input = if p_input.is_null() {
                     None
                 } else {
+                    // SAFETY: this is the `else` of `p_input.is_null()`, so it is non-null; for `IOCTL_FAST_INIT` the API
+                    // contract makes a non-null `pInput` point to an initialised, aligned `PASSTHRU_MSG`.
                     let input = unsafe { &*(p_input as *const PASSTHRU_MSG) };
                     let len = (input.DataSize as usize).min(input.Data.len());
                     Some(input.Data[..len].to_vec())
                 };
             }
             if !p_output.is_null() {
+                // SAFETY: the enclosing `if` checked `p_output` non-null; for `IOCTL_FAST_INIT` the API contract makes
+                // it point to a writable, aligned `PASSTHRU_MSG` that nothing else accesses during the call.
                 let out = unsafe { &mut *(p_output as *mut PASSTHRU_MSG) };
                 if p_input.is_null() {
                     // ADR-077: no service request was sent, so per spec
@@ -3905,6 +3998,8 @@ exported_fn!(PassThruIoctl(
             if p_output.is_null() {
                 return err_null();
             }
+            // SAFETY: `p_output` was checked non-null above. For `IOCTL_GET_DEVICE_INFO` the API contract makes
+            // `pOutput` point to an aligned, initialised `SPARAM_LIST` that nothing else accesses during the call.
             let list = unsafe { &mut *(p_output as *mut SPARAM_LIST) };
             if list.ParamPtr.is_null() {
                 return err_null();
@@ -3965,6 +4060,9 @@ exported_fn!(PassThruIoctl(
                 .counters
                 .get_device_info += 1;
             THREAD_COUNTERS.with(|c| c.get_device_info.set(c.get_device_info.get() + 1));
+            // SAFETY: `list.ParamPtr` was checked non-null above. The API contract for `IOCTL_GET_DEVICE_INFO`
+            // makes it point to `list.NumOfParams` initialised `SPARAM` entries the caller lets the call write;
+            // this slice is the only access to them.
             let params = unsafe {
                 std::slice::from_raw_parts_mut(list.ParamPtr, list.NumOfParams as usize)
             };
@@ -4255,6 +4353,8 @@ exported_fn!(PassThruIoctl(
                 .expect("mock state poisoned")
                 .counters
                 .get_protocol_info += 1;
+            // SAFETY: `p_input` was checked non-null above; for `IOCTL_GET_PROTOCOL_INFO` the API contract makes
+            // `pInput` point to an initialised, aligned `u32` protocol id.
             let protocol_id = unsafe { *(p_input as *const u32) };
             // ADR-157: a `_PS` id is a legitimate query too -- a caller with
             // a `_PS` link can query GetProtocolInfo for it -- so validation
@@ -4294,10 +4394,15 @@ exported_fn!(PassThruIoctl(
                 return ERR_INVALID_PROTOCOL_ID as c_long;
             }
             let is_can_family = matches!(base_id, PROTOCOL_CAN | PROTOCOL_ISO15765);
+            // SAFETY: `p_output` was checked non-null above. For `IOCTL_GET_PROTOCOL_INFO` the API contract makes
+            // `pOutput` point to an aligned, initialised `SPARAM_LIST` that nothing else accesses during the call.
             let list = unsafe { &mut *(p_output as *mut SPARAM_LIST) };
             if list.ParamPtr.is_null() {
                 return err_null();
             }
+            // SAFETY: `list.ParamPtr` was checked non-null above. The API contract for `IOCTL_GET_PROTOCOL_INFO`
+            // makes it point to `list.NumOfParams` initialised `SPARAM` entries the caller lets the call write;
+            // this slice is the only access to them.
             let params = unsafe {
                 std::slice::from_raw_parts_mut(list.ParamPtr, list.NumOfParams as usize)
             };
@@ -4429,6 +4534,8 @@ exported_fn!(PassThruIoctl(
             if !existing.pins_assigned {
                 return err_pin_invalid();
             }
+            // SAFETY: `p_input` was checked non-null at the top of this arm; for `IOCTL_SET_POLL_RESPONSE` the API
+            // contract makes `pInput` point to an initialised, aligned `SBYTE_ARRAY`.
             let input = unsafe { &*(p_input as *const SBYTE_ARRAY) };
             if input.NumOfBytes > 0 && input.BytePtr.is_null() {
                 return err_null();
@@ -4450,6 +4557,9 @@ exported_fn!(PassThruIoctl(
             let bytes = if input.NumOfBytes == 0 {
                 Vec::new()
             } else {
+                // SAFETY: this branch has `NumOfBytes != 0`, and a null `BytePtr` with a nonzero count returned above,
+                // so `input.BytePtr` is non-null; the `SBYTE_ARRAY` contract makes it valid for reads of `NumOfBytes`
+                // bytes (here at most 100).
                 unsafe { std::slice::from_raw_parts(input.BytePtr, input.NumOfBytes as usize) }
                     .to_vec()
             };
@@ -4493,6 +4603,8 @@ exported_fn!(PassThruIoctl(
             if !existing.pins_assigned {
                 return err_pin_invalid();
             }
+            // SAFETY: `p_input` was checked non-null at the top of this arm; for `IOCTL_BECOME_MASTER` the API
+            // contract makes `pInput` point to an initialised, aligned `SBYTE_ARRAY`.
             let input = unsafe { &*(p_input as *const SBYTE_ARRAY) };
             if input.BytePtr.is_null() || input.NumOfBytes != 1 {
                 return err_null();
@@ -4563,6 +4675,9 @@ exported_fn!(PassThruIoctl(
                     1
                 };
             drop(guard);
+            // SAFETY: `p_output` was checked non-null at the top of this arm. For `IOCTL_GET_NDIS_ADAPTER_INFO` the
+            // API contract makes `pOutput` point to a writable, aligned `NDIS_ADAPTER_INFORMATION`. The struct is
+            // `Copy` plain data with no destructor, so the whole-struct assignment drops nothing.
             unsafe {
                 let mut info = mock_ndis_adapter_info();
                 info.EthernetPinConfig = ethernet_pin_config;
@@ -4603,10 +4718,14 @@ exported_fn!(PassThruIoctl(
             if !existing.pins_assigned {
                 return err_pin_invalid();
             }
+            // SAFETY: `p_input` was checked non-null at the top of this arm; for `IOCTL_PROTECT_J1939_ADDR` the API
+            // contract makes `pInput` point to an initialised, aligned `SBYTE_ARRAY`.
             let input = unsafe { &*(p_input as *const SBYTE_ARRAY) };
             if input.BytePtr.is_null() || input.NumOfBytes != 9 {
                 return err_null();
             }
+            // SAFETY: `input.BytePtr` was checked non-null and `input.NumOfBytes == 9` just above, so the slice of
+            // 9 bytes lies inside the buffer the `SBYTE_ARRAY` describes (valid for reads for the call).
             let bytes = unsafe { std::slice::from_raw_parts(input.BytePtr, 9) };
             let address = bytes[0];
             let name = &bytes[1..9];
@@ -4704,10 +4823,14 @@ exported_fn!(PassThruIoctl(
             if !existing.pins_assigned {
                 return err_pin_invalid();
             }
+            // SAFETY: `p_input` was checked non-null at the top of this arm; for `IOCTL_REQUEST_CONNECTION` the API
+            // contract makes `pInput` point to an initialised, aligned `SBYTE_ARRAY`.
             let input = unsafe { &*(p_input as *const SBYTE_ARRAY) };
             if input.BytePtr.is_null() || input.NumOfBytes != 11 {
                 return ERR_INVALID_IOCTL_VALUE as c_long;
             }
+            // SAFETY: `input.BytePtr` was checked non-null and `input.NumOfBytes == 11` just above, so the slice of
+            // 11 bytes lies inside the buffer the `SBYTE_ARRAY` describes (valid for reads for the call).
             let bytes = unsafe { std::slice::from_raw_parts(input.BytePtr, 11) };
             let rx_id_proposal = u32::from(bytes[8]) << 8 | u32::from(bytes[9]);
             // ADR-188 regression coverage: see `tp20_no_indication`'s own
@@ -4780,10 +4903,14 @@ exported_fn!(PassThruIoctl(
             if p_input.is_null() {
                 return err_null();
             }
+            // SAFETY: `p_input` was checked non-null at the top of this arm; for `IOCTL_TEARDOWN_CONNECTION` the API
+            // contract makes `pInput` point to an initialised, aligned `SBYTE_ARRAY`.
             let input = unsafe { &*(p_input as *const SBYTE_ARRAY) };
             if input.BytePtr.is_null() || input.NumOfBytes != 4 {
                 return ERR_INVALID_IOCTL_VALUE as c_long;
             }
+            // SAFETY: `input.BytePtr` was checked non-null and `input.NumOfBytes == 4` just above, so the slice of
+            // 4 bytes lies inside the buffer the `SBYTE_ARRAY` describes (valid for reads for the call).
             let bytes = unsafe { std::slice::from_raw_parts(input.BytePtr, 4) };
             let rx_id = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             let mut guard = state().lock().expect("mock state poisoned");
@@ -4826,6 +4953,8 @@ exported_fn!(PassThruIoctl(
             if p_input.is_null() || p_output.is_null() {
                 return err_null();
             }
+            // SAFETY: `p_input` was checked non-null at the top of this arm; for `IOCTL_START_REPEAT_MESSAGE` the API
+            // contract makes `pInput` point to an initialised, aligned `REPEAT_MSG_SETUP`.
             let setup = unsafe { &*(p_input as *const REPEAT_MSG_SETUP) };
             // SAE J2534-2 clause 14 only defines `Condition == 0`
             // (`REPEAT_MESSAGE_UNTIL_MATCH`: retransmit until a matching
@@ -4974,6 +5103,8 @@ exported_fn!(PassThruIoctl(
             let epoch = REPEAT_WORKER_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
             drop(guard);
             spawn_repeat_worker(channel_id, msg_id, epoch);
+            // SAFETY: `p_output` was checked non-null at the top of this arm; for `IOCTL_START_REPEAT_MESSAGE` the
+            // API contract makes `pOutput` point to a writable, aligned `u32`.
             unsafe {
                 *(p_output as *mut u32) = msg_id;
             }
@@ -5009,6 +5140,8 @@ exported_fn!(PassThruIoctl(
             if p_input.is_null() || p_output.is_null() {
                 return err_null();
             }
+            // SAFETY: `p_input` was checked non-null at the top of this arm; for `IOCTL_QUERY_REPEAT_MESSAGE` the
+            // API contract makes `pInput` point to an initialised, aligned `u32` message id.
             let msg_id = unsafe { *(p_input as *const u32) };
             let mut guard = state().lock().expect("mock state poisoned");
             let Some(channel) = guard.channels.get_mut(&channel_id) else {
@@ -5027,6 +5160,8 @@ exported_fn!(PassThruIoctl(
                 if !slot.terminated {
                     advance_repeat_slot_windows(slot, std::time::Instant::now());
                 }
+                // SAFETY: `p_output` was checked non-null at the top of this arm; for `IOCTL_QUERY_REPEAT_MESSAGE` the
+                // API contract makes `pOutput` point to a writable, aligned `u32`.
                 unsafe {
                     *(p_output as *mut u32) = if slot.terminated { 0 } else { 1 };
                 }
@@ -5050,6 +5185,8 @@ exported_fn!(PassThruIoctl(
             if p_input.is_null() {
                 return err_null();
             }
+            // SAFETY: `p_input` was checked non-null at the top of this arm; for `IOCTL_STOP_REPEAT_MESSAGE` the
+            // API contract makes `pInput` point to an initialised, aligned `u32` message id.
             let msg_id = unsafe { *(p_input as *const u32) };
             let mut guard = state().lock().expect("mock state poisoned");
             if !guard.channels.contains_key(&channel_id) {
@@ -5093,9 +5230,13 @@ exported_fn!(PassThruIoctl(
             let input_value = if p_input.is_null() {
                 None
             } else {
+                // SAFETY: this is the `else` of `p_input.is_null()`, so it is non-null; `MOCK_VENDOR_IOCTL_RAW_U32` is
+                // the mock's own vendor ioctl, whose callers pass an initialised, aligned `u32` as input.
                 Some(unsafe { *(p_input as *const u32) })
             };
             if !p_output.is_null() {
+                // SAFETY: the enclosing `if` checked `p_output` non-null; callers of `MOCK_VENDOR_IOCTL_RAW_U32` pass a
+                // writable, aligned `u32` as output.
                 unsafe {
                     *(p_output as *mut u32) = input_value.unwrap_or(0).wrapping_add(1);
                 }
@@ -5107,15 +5248,21 @@ exported_fn!(PassThruIoctl(
             let input_bytes: Vec<u8> = if p_input.is_null() {
                 Vec::new()
             } else {
+                // SAFETY: this is the `else` of `p_input.is_null()`, so it is non-null; callers of
+                // `MOCK_VENDOR_IOCTL_WRAPPED_ECHO` pass an initialised, aligned `SBYTE_ARRAY` as input.
                 let input = unsafe { &*(p_input as *const SBYTE_ARRAY) };
                 if input.NumOfBytes == 0 || input.BytePtr.is_null() {
                     Vec::new()
                 } else {
+                    // SAFETY: the enclosing `if` rejected a zero `NumOfBytes` and a null `BytePtr`; callers of
+                    // `MOCK_VENDOR_IOCTL_WRAPPED_ECHO` pass a `BytePtr` valid for reads of `NumOfBytes` bytes.
                     unsafe { std::slice::from_raw_parts(input.BytePtr, input.NumOfBytes as usize) }
                         .to_vec()
                 }
             };
             if !p_output.is_null() {
+                // SAFETY: the enclosing `if` checked `p_output` non-null; callers of `MOCK_VENDOR_IOCTL_WRAPPED_ECHO`
+                // pass an initialised, aligned `SBYTE_ARRAY` that nothing else accesses during the call as output.
                 let output = unsafe { &mut *(p_output as *mut SBYTE_ARRAY) };
                 let capacity = output.NumOfBytes as usize;
                 let mut echoed: Vec<u8> = input_bytes.iter().rev().copied().collect();
@@ -5125,6 +5272,8 @@ exported_fn!(PassThruIoctl(
                         return err_null();
                     }
                     let out_slice =
+                        // SAFETY: `output.BytePtr` was checked non-null above, and `capacity` is `output.NumOfBytes`; callers of
+                        // `MOCK_VENDOR_IOCTL_WRAPPED_ECHO` pass a `BytePtr` valid for writes of that many bytes.
                         unsafe { std::slice::from_raw_parts_mut(output.BytePtr, capacity) };
                     out_slice[..echoed.len()].copy_from_slice(&echoed);
                 }
@@ -5945,9 +6094,14 @@ exported_fn!(
     };
     let copy_len = data.len().min(buf_len as usize);
     if !buf.is_null() && copy_len > 0 {
+        // SAFETY: `buf` is non-null (tested in the condition above) and `__mock_get_open_pname`'s caller passes a `buf` valid
+        // for writes of `buf_len` bytes; `copy_len` is at most `buf_len` and at most the length of `data`,
+        // which is mock-owned memory, so the regions do not overlap.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buf, copy_len); }
     }
     if !out_len.is_null() {
+        // SAFETY: `out_len` is non-null (tested in the enclosing `if`); `__mock_get_open_pname`'s caller passes a writable,
+        // aligned `u32` there.
         unsafe { *out_len = data.len() as u32; }
     }
     no_error()
@@ -5987,6 +6141,7 @@ exported_fn!(
     let Some(&flags) = guard.connect_flags_log.get(index) else {
         return err_channel();
     };
+    // SAFETY: `out_value` was checked non-null above; `__mock_get_connect_flags_log_entry`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = flags; }
     no_error()
 });
@@ -6048,6 +6203,7 @@ exported_fn!(
     let Some(interval) = channel.last_start_periodic_time_interval else {
         return ERR_INVALID_CHANNEL_ID as c_long;
     };
+    // SAFETY: `out_value` was checked non-null above; `__mock_get_last_periodic_time_interval`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = interval; }
     no_error()
 });
@@ -6189,9 +6345,14 @@ exported_fn!(
     };
     let copy_len = data.len().min(buf_len as usize);
     if !buf.is_null() && copy_len > 0 {
+        // SAFETY: `buf` is non-null (tested in the condition above) and `__mock_get_fast_init_input`'s caller passes a `buf` valid
+        // for writes of `buf_len` bytes; `copy_len` is at most `buf_len` and at most the length of `data`,
+        // which is mock-owned memory, so the regions do not overlap.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buf, copy_len); }
     }
     if !out_len.is_null() {
+        // SAFETY: `out_len` is non-null (tested in the enclosing `if`); `__mock_get_fast_init_input`'s caller passes a writable,
+        // aligned `u32` there.
         unsafe { *out_len = data.len() as u32; }
     }
     no_error()
@@ -6216,6 +6377,8 @@ exported_fn!(
         return ERR_INVALID_CHANNEL_ID as c_long;
     };
     if !out_address.is_null() {
+        // SAFETY: `out_address` is non-null (tested in the enclosing `if`); `__mock_get_five_baud_init_input`'s
+        // caller passes a writable `u8` there.
         unsafe { *out_address = address; }
     }
     no_error()
@@ -6229,7 +6392,11 @@ exported_fn!(
 /// the now-removed `__mock_inject_rx_msg_with_flags` export, compared the
 /// wrong PASSTHRU_MSG field; see `RepeatSlot::response_format_rx_bits`'s
 /// doc comment).
-fn inject_rx_msg_ffi(
+///
+/// # Safety
+///
+/// `data` must be null or valid for reads of `data_len` bytes for the call.
+unsafe fn inject_rx_msg_ffi(
     channel_id: u32,
     data: *const u8,
     data_len: u32,
@@ -6243,6 +6410,9 @@ fn inject_rx_msg_ffi(
     let slice = if data_len == 0 {
         &[][..]
     } else {
+        // SAFETY: `data_len > 0` in this branch and a null `data` with `data_len > 0` returned above, so `data` is
+        // non-null; `inject_rx_msg_ffi`'s caller passes a `data` valid for reads of `data_len` bytes, and the
+        // slice is copied by `to_vec` before the function returns.
         unsafe { std::slice::from_raw_parts(data, data_len as usize) }
     };
     let msg = StoredMessage {
@@ -6276,7 +6446,9 @@ exported_fn!(
     protocol_id: u32,
     rx_status: u32
 ) -> c_long {
-    inject_rx_msg_ffi(channel_id, data, data_len, protocol_id, rx_status, None)
+    // SAFETY: `__mock_inject_rx_msg`'s caller passes a `data` that is null or valid for reads of
+    // `data_len` bytes, which is what `inject_rx_msg_ffi` requires; it rejects null with a nonzero length.
+    unsafe { inject_rx_msg_ffi(channel_id, data, data_len, protocol_id, rx_status, None) }
 });
 
 exported_fn!(
@@ -6297,7 +6469,9 @@ exported_fn!(
     rx_status: u32,
     extra_data_index: u32
 ) -> c_long {
-    inject_rx_msg_ffi(channel_id, data, data_len, protocol_id, rx_status, Some(extra_data_index))
+    // SAFETY: `__mock_inject_rx_msg_with_edi`'s caller passes a `data` that is null or valid for reads of
+    // `data_len` bytes, which is what `inject_rx_msg_ffi` requires; it rejects null with a nonzero length.
+    unsafe { inject_rx_msg_ffi(channel_id, data, data_len, protocol_id, rx_status, Some(extra_data_index)) }
 });
 
 exported_fn!(
@@ -6322,6 +6496,9 @@ exported_fn!(
     let slice = if data_len == 0 {
         &[][..]
     } else {
+        // SAFETY: `data_len > 0` in this branch and a null `data` with `data_len > 0` returned above, so `data` is
+        // non-null; `__mock_arm_write_rx_injection`'s caller passes a `data` valid for reads of `data_len` bytes,
+        // and the slice is copied by `to_vec` before the function returns.
         unsafe { std::slice::from_raw_parts(data, data_len as usize) }
     };
     let frame = StoredMessage {
@@ -6358,9 +6535,14 @@ exported_fn!(
     };
     let copy_len = channel.poll_response.len().min(buf_len as usize);
     if !buf.is_null() && copy_len > 0 {
+        // SAFETY: `buf` is non-null (tested in the condition above) and `__mock_get_poll_response`'s caller passes a `buf` valid
+        // for writes of `buf_len` bytes; `copy_len` is at most `buf_len` and at most the length of `channel.poll_response`,
+        // which is mock-owned memory, so the regions do not overlap.
         unsafe { std::ptr::copy_nonoverlapping(channel.poll_response.as_ptr(), buf, copy_len); }
     }
     if !out_len.is_null() {
+        // SAFETY: `out_len` is non-null (tested in the enclosing `if`); `__mock_get_poll_response`'s caller passes a writable,
+        // aligned `u32` there.
         unsafe { *out_len = channel.poll_response.len() as u32; }
     }
     no_error()
@@ -6398,6 +6580,7 @@ exported_fn!(
     } else {
         -(from.duration_since(*to).as_micros() as i64)
     };
+    // SAFETY: `out_us` was checked non-null above; `__mock_get_written_msg_gap_us`'s caller passes a writable, aligned `i64` there.
     unsafe { *out_us = gap_us; }
     no_error()
 });
@@ -6421,9 +6604,14 @@ exported_fn!(
     };
     let copy_len = msg.data.len().min(buf_len as usize);
     if !buf.is_null() && copy_len > 0 {
+        // SAFETY: `buf` is non-null (tested in the condition above) and `__mock_get_written_msg`'s caller passes a `buf` valid
+        // for writes of `buf_len` bytes; `copy_len` is at most `buf_len` and at most the length of `msg.data`,
+        // which is mock-owned memory, so the regions do not overlap.
         unsafe { std::ptr::copy_nonoverlapping(msg.data.as_ptr(), buf, copy_len); }
     }
     if !out_len.is_null() {
+        // SAFETY: `out_len` is non-null (tested in the enclosing `if`); `__mock_get_written_msg`'s caller passes a writable,
+        // aligned `u32` there.
         unsafe { *out_len = msg.data.len() as u32; }
     }
     no_error()
@@ -6444,6 +6632,7 @@ exported_fn!(
     let Some(channel) = guard.channels.get(&channel_id) else {
         return err_channel();
     };
+    // SAFETY: `out_value` was checked non-null above; `__mock_get_config_value`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = channel.params.get(&param_id).copied().unwrap_or(0); }
     no_error()
 });
@@ -6477,6 +6666,7 @@ exported_fn!(
     let Some(&param_id) = channel.set_config_param_log.get(index) else {
         return err_channel();
     };
+    // SAFETY: `out_value` was checked non-null above; `__mock_get_set_config_param_log_entry`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = param_id; }
     no_error()
 });
@@ -6501,6 +6691,7 @@ exported_fn!(
     let Some(channel) = guard.channels.get(&channel_id) else {
         return err_channel();
     };
+    // SAFETY: `out_value` was checked non-null above; `__mock_get_channel_baud_rate`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = channel.baud_rate; }
     no_error()
 });
@@ -6522,6 +6713,7 @@ exported_fn!(
     let Some(channel) = guard.channels.get(&channel_id) else {
         return err_channel();
     };
+    // SAFETY: `out_value` was checked non-null above; `__mock_get_channel_protocol_id`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = channel.protocol_id; }
     no_error()
 });
@@ -6545,6 +6737,7 @@ exported_fn!(
     let Some(msg) = channel.written_msgs.get(index) else {
         return ERR_INVALID_CHANNEL_ID as c_long;
     };
+    // SAFETY: `out_value` was checked non-null above; `__mock_get_written_msg_protocol_id`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = msg.protocol_id; }
     no_error()
 });
@@ -6568,6 +6761,7 @@ exported_fn!(
     let Some(msg) = channel.written_msgs.get(index) else {
         return ERR_INVALID_CHANNEL_ID as c_long;
     };
+    // SAFETY: `out_value` was checked non-null above; `__mock_get_written_msg_tx_flags`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = msg.tx_flags; }
     no_error()
 });
@@ -6598,6 +6792,7 @@ exported_fn!(
     let Some(slot) = channel.repeat_slots.get(&msg_id) else {
         return ERR_INVALID_MSG_ID as c_long;
     };
+    // SAFETY: `out_value` was checked non-null above; `__mock_get_repeat_slot_mask_pattern_tx_flags`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = slot.mask_pattern_tx_flags; }
     no_error()
 });
@@ -6629,6 +6824,7 @@ exported_fn!(
     let Some((_, filter)) = channel.filters.get(index) else {
         return ERR_INVALID_CHANNEL_ID as c_long;
     };
+    // SAFETY: `out_value` was checked non-null above; `__mock_get_filter_type`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = filter.filter_type; }
     no_error()
 });
@@ -6652,9 +6848,14 @@ exported_fn!(
     };
     let copy_len = filter.mask.data.len().min(buf_len as usize);
     if !buf.is_null() && copy_len > 0 {
+        // SAFETY: `buf` is non-null (tested in the condition above) and `__mock_get_filter_mask`'s caller passes a `buf` valid
+        // for writes of `buf_len` bytes; `copy_len` is at most `buf_len` and at most the length of `filter.mask.data`,
+        // which is mock-owned memory, so the regions do not overlap.
         unsafe { std::ptr::copy_nonoverlapping(filter.mask.data.as_ptr(), buf, copy_len); }
     }
     if !out_len.is_null() {
+        // SAFETY: `out_len` is non-null (tested in the enclosing `if`); `__mock_get_filter_mask`'s caller passes a writable,
+        // aligned `u32` there.
         unsafe { *out_len = filter.mask.data.len() as u32; }
     }
     no_error()
@@ -6679,9 +6880,14 @@ exported_fn!(
     };
     let copy_len = filter.pattern.data.len().min(buf_len as usize);
     if !buf.is_null() && copy_len > 0 {
+        // SAFETY: `buf` is non-null (tested in the condition above) and `__mock_get_filter_pattern`'s caller passes a `buf` valid
+        // for writes of `buf_len` bytes; `copy_len` is at most `buf_len` and at most the length of `filter.pattern.data`,
+        // which is mock-owned memory, so the regions do not overlap.
         unsafe { std::ptr::copy_nonoverlapping(filter.pattern.data.as_ptr(), buf, copy_len); }
     }
     if !out_len.is_null() {
+        // SAFETY: `out_len` is non-null (tested in the enclosing `if`); `__mock_get_filter_pattern`'s caller passes a writable,
+        // aligned `u32` there.
         unsafe { *out_len = filter.pattern.data.len() as u32; }
     }
     no_error()
@@ -6706,6 +6912,7 @@ exported_fn!(
     let Some((_, filter)) = channel.filters.get(index) else {
         return ERR_INVALID_CHANNEL_ID as c_long;
     };
+    // SAFETY: `out_value` was checked non-null above; `__mock_get_filter_pattern_tx_flags`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = filter.pattern.tx_flags; }
     no_error()
 });
@@ -6735,6 +6942,7 @@ exported_fn!(
     let Some((_, filter)) = channel.filters.get(index) else {
         return ERR_INVALID_CHANNEL_ID as c_long;
     };
+    // SAFETY: `out_value` was checked non-null above; `__mock_get_filter_pattern_protocol_id`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = filter.pattern.protocol_id; }
     no_error()
 });
@@ -6757,6 +6965,7 @@ exported_fn!(
     let Some((_, filter)) = channel.filters.get(index) else {
         return ERR_INVALID_CHANNEL_ID as c_long;
     };
+    // SAFETY: `out_value` was checked non-null above; `__mock_get_filter_has_flow_control`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = if filter.flow_control.is_some() { 1 } else { 0 }; }
     no_error()
 });
@@ -6785,9 +6994,14 @@ exported_fn!(
     };
     let copy_len = fc.data.len().min(buf_len as usize);
     if !buf.is_null() && copy_len > 0 {
+        // SAFETY: `buf` is non-null (tested in the condition above) and `__mock_get_filter_flow_control`'s caller passes a `buf` valid
+        // for writes of `buf_len` bytes; `copy_len` is at most `buf_len` and at most the length of `fc.data`,
+        // which is mock-owned memory, so the regions do not overlap.
         unsafe { std::ptr::copy_nonoverlapping(fc.data.as_ptr(), buf, copy_len); }
     }
     if !out_len.is_null() {
+        // SAFETY: `out_len` is non-null (tested in the enclosing `if`); `__mock_get_filter_flow_control`'s caller passes a writable,
+        // aligned `u32` there.
         unsafe { *out_len = fc.data.len() as u32; }
     }
     no_error()
@@ -6816,6 +7030,7 @@ exported_fn!(
     let Some(fc) = &filter.flow_control else {
         return ERR_INVALID_CHANNEL_ID as c_long;
     };
+    // SAFETY: `out_value` was checked non-null above; `__mock_get_filter_flow_control_tx_flags`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = fc.tx_flags; }
     no_error()
 });

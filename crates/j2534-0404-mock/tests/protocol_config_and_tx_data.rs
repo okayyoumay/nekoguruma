@@ -7,10 +7,6 @@
 //! in-process (no dynamic library loading), so the crate's Rust-side
 //! back-door accessors (`mock_get_config_value`, `mock_get_written_messages`)
 //! observe the same state the calls mutate.
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "staged adoption, ADR-502"
-)]
 
 use std::os::raw::{c_long, c_void};
 
@@ -34,10 +30,15 @@ use j2534_0404_sys::bindings::{
 )]
 fn connect(protocol_id: u32, flags: u32, baud_rate: u32) -> u32 {
     let mut device_id = 0u32;
+    // SAFETY: `pName` is null, which `PassThruOpen` accepts and records as
+    // "no name"; `&mut device_id` points at a live local `u32` that the call
+    // writes once.
     let rc = unsafe { PassThruOpen(std::ptr::null_mut(), &mut device_id) };
     assert_eq!(rc, STATUS_NOERROR as c_long);
 
     let mut channel_id = 0u32;
+    // SAFETY: `&mut channel_id` points at a live local `u32` that the call
+    // writes once; the other arguments are plain values.
     let rc = unsafe { PassThruConnect(device_id, protocol_id, flags, baud_rate, &mut channel_id) };
     assert_eq!(rc, STATUS_NOERROR as c_long);
     channel_id
@@ -59,6 +60,10 @@ fn set_config(channel_id: u32, params: &[(u32, u32)]) {
         NumOfParams: configs.len() as u32,
         ConfigPtr: configs.as_mut_ptr(),
     };
+    // SAFETY: `IOCTL_SET_CONFIG` reads its input as an `SCONFIG_LIST`; `list`
+    // is a live local of that type whose `ConfigPtr` points at `configs`
+    // (`NumOfParams` entries, still alive and not otherwise borrowed). The
+    // output pointer is null, which this ioctl does not use.
     let rc = unsafe {
         PassThruIoctl(
             channel_id,
@@ -86,6 +91,9 @@ fn assert_config(channel_id: u32, params: &[(u32, u32)]) {
 )]
 fn write_message(channel_id: u32, message: &mut PassThruMessage) {
     let mut num_messages = 1u32;
+    // SAFETY: `message.0` is a live `PASSTHRU_MSG` behind a unique reference
+    // and `num_messages` is a live local `u32` equal to 1, so the call reads
+    // exactly the one message the pointer covers, and writes through neither.
     let rc = unsafe {
         PassThruWriteMsgs(
             channel_id,

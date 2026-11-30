@@ -93,7 +93,9 @@ impl WorkerSupply for Guarded {
         _route: &VciRoute,
         _mode: OperatingMode,
     ) -> Result<Supplied<GuardedClient>, VciShellError> {
-        Ok(Supplied::not_owned(self.client.clone(), self.facts))
+        // A job the harness runs takes the VCI's margins from the profile (design 13.5).
+        Ok(Supplied::not_owned(self.client.clone(), self.facts)
+            .with_margins(self.client.vci_margins()))
     }
 }
 

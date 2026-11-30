@@ -18,7 +18,7 @@ use std::time::Duration;
 use worker_host::service::{LaunchOptions, OperatingMode, ServiceError, Stopped, WorkerLayout};
 
 use crate::client::WorkerSource;
-use crate::comm_log::{CommLogStatus, VciFacts};
+use crate::comm_log::{CommLogStatus, VciFacts, VciMargins};
 use crate::guards::{GuardError, GuardSetup, JobGuards};
 use crate::launch::{
     Api, LaunchError, Registered, RegisteredError, RelaunchingWorker, WorkerSlot, launch_worker,
@@ -101,6 +101,9 @@ pub trait WorkerSupply: Send + Sync + 'static {
 pub struct Supplied<S> {
     source: S,
     facts: VciFacts,
+    /// The VCI's timing tolerances a hardware profile gives, which the job takes (design 8.11,
+    /// 13.5, ADR-357); none for the agent's own workers.
+    margins: VciMargins,
     /// The process the shell stops once the job ends; `None` when the supply owns the worker.
     process: Option<WorkerSlot>,
 }
@@ -114,8 +117,17 @@ impl<S> Supplied<S> {
         Self {
             source,
             facts,
+            margins: VciMargins::default(),
             process: None,
         }
+    }
+
+    /// The same worker, whose jobs take `margins`, the VCI's timing tolerances a hardware
+    /// profile gives (design 13.5: a job the harness runs takes them from the profile).
+    #[cfg(any(feature = "harness-worker", test))]
+    pub fn with_margins(mut self, margins: VciMargins) -> Self {
+        self.margins = margins;
+        self
     }
 }
 
@@ -153,6 +165,7 @@ impl WorkerSupply for LaunchedWorkers {
         Ok(Supplied {
             source,
             facts,
+            margins: VciMargins::default(),
             process,
         })
     }
@@ -316,16 +329,24 @@ pub async fn run_on_vci<T, Fut>(
 where
     Fut: Future<Output = JobOutcome<T>>,
 {
-    run_on_vci_with(&LaunchedWorkers, shell, writes, cancel, job).await
+    run_on_vci_with(
+        &LaunchedWorkers,
+        shell,
+        writes,
+        cancel,
+        |source, facts, _margins, guards| job(source, facts, guards),
+    )
+    .await
 }
 
-/// [`run_on_vci`] with the worker from `supply` (ADR-514 item 4).
+/// [`run_on_vci`] with the worker from `supply` (ADR-514 item 4); `job` also takes the margins
+/// the supply gives for the VCI.
 pub(crate) async fn run_on_vci_with<W, T, Fut>(
     supply: &W,
     shell: VciShell,
     writes: bool,
     cancel: Arc<AtomicBool>,
-    job: impl FnOnce(W::Source, VciFacts, JobGuards) -> Fut,
+    job: impl FnOnce(W::Source, VciFacts, VciMargins, JobGuards) -> Fut,
 ) -> Result<ShellRun<T>, VciShellError>
 where
     W: WorkerSupply,
@@ -363,6 +384,7 @@ where
     let Supplied {
         source,
         facts,
+        margins,
         process,
     } = supply.supply(&vci, &route, mode).await?;
     // A cancel set while the worker launched: stop it and give the locks back without a job.
@@ -383,7 +405,7 @@ where
     }
     // The run owns the worker's process through its source, which starts a new worker if the
     // current one exits (ADR-394); the process in the slot is the one to stop at the end.
-    let (result, mut guards, comm_log) = job(source, facts, guards).await;
+    let (result, mut guards, comm_log) = job(source, facts, margins, guards).await;
     // The job has closed its link whatever the result, unless its guards say otherwise
     // (ADR-258). A stop that reaped the worker means the worker no longer holds the link; a
     // vendor device server may still hold the device a while, which the next open detects.
@@ -545,6 +567,42 @@ mod tests {
         .is_some()
     }
 
+    /// The margins a supply gives with its worker are the ones the job takes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_margins_a_supply_gives_reach_the_job() {
+        struct WithMargins(OwnSupply, VciMargins);
+        impl WorkerSupply for WithMargins {
+            type Source = worker_host::client::WorkerClient;
+
+            async fn supply(
+                &self,
+                vci: &str,
+                route: &VciRoute,
+                mode: OperatingMode,
+            ) -> Result<Supplied<Self::Source>, VciShellError> {
+                Ok(self.0.supply(vci, route, mode).await?.with_margins(self.1))
+            }
+        }
+        let margins = VciMargins {
+            timing_margin_us: Some(1_500),
+            ..VciMargins::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let run = run_on_vci_with(
+            &WithMargins(OwnSupply::default(), margins),
+            shell(dir.path().join("locks")),
+            false,
+            Arc::new(AtomicBool::new(false)),
+            move |_source, _facts, given, guards| async move {
+                assert_eq!(given, margins);
+                (Ok(()), guards, CommLogStatus::Complete)
+            },
+        )
+        .await
+        .expect("the shell runs the job");
+        assert!(run.result.is_ok());
+    }
+
     /// A cancel set while the supply gives its worker ends the run before the job, with the
     /// locks given back and nothing stopped: the worker is the supply's.
     #[tokio::test(flavor = "multi_thread")]
@@ -578,7 +636,7 @@ mod tests {
             shell(locks.clone()),
             false,
             cancel,
-            |_source, _facts, _guards| never(),
+            |_source, _facts, _margins, _guards| never(),
         )
         .await;
         assert!(
@@ -607,7 +665,8 @@ mod tests {
                 shell(locks.clone()),
                 false,
                 Arc::new(AtomicBool::new(false)),
-                move |_source, facts, mut guards| async move {
+                move |_source, facts, margins, mut guards| async move {
+                    assert_eq!(margins, VciMargins::default());
                     assert_eq!(facts.api, Api::J2534);
                     seen.store(!lock_is_free(&probe), Ordering::SeqCst);
                     if unconfirmed {

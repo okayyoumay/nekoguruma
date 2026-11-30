@@ -636,7 +636,8 @@ T0 and T3, and the test fails without `NGR_HW_PROFILE`. On T1 the operator start
     who logs in through the Web API; and registers the agent with `ngr-agent register` and a code
     from `ngr-server registration-code`.
   - It runs the agent's session in its own process (`agent::connect::run_with`) on a supply that
-    hands every job the guarded client, stores the identified variant's document and creates an
+    hands every job the guarded client with the profile's margins (`Supplied::with_margins`, so the
+    acquisition takes them as any job the harness runs does), stores the identified variant's document and creates an
     acquisition naming it. It passes when the job has completed and its result object is stored.
   - The Web API serves neither a job's state nor the registered agent's ID yet, so the check reads
     both from the throwaway database (the `jobs`, `job_objects` and `agents` tables), which it

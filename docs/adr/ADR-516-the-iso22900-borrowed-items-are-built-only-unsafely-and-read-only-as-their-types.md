@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-30
 **Status:** Accepted
-**Affects:** `crates/iso22900` (`src/item.rs`, `src/item/`), `crates/iso22900-service` (`src/service/convert.rs`); ADR-502
+**Affects:** `crates/iso22900` (`src/item.rs`, `src/item/`, `src/encode.rs`, `src/lib.rs`, `src/safety.rs`), `crates/iso22900-service` (`src/service/convert.rs`); ADR-502
 
 ## Context
 
@@ -62,10 +62,22 @@ rather than make the accessors `unsafe`.
    bytes or numbers a buffer holds, the `set_*` setters of scalar fields, the `visit_mut` methods
    and their visitor traits are removed. The read accessors stay public. A caller that needs to
    write builds an `Owned*` item.
+7. **The memory an item's pointers reach is never held in a `Box` that moves after the pointer is
+   taken.** Moving a `Box` asserts unique access to its value, which, under Rust's aliasing model,
+   invalidates a raw pointer taken from it before the move; the `Owned*` builders and the
+   encoders move their storage into the returned value after filling in the pointers. A single
+   heap value an item points to is therefore held in a crate-private cell over a one-element
+   `Vec`, a C string in a `Vec<u8>` with its terminating NUL, and the library's event tag in an
+   `Arc` (`Arc::as_ptr`); a pointer from `Vec::as_mut_ptr` or `Arc::as_ptr` stays valid when its
+   owner moves. A pointer to an element of a shared buffer is taken with `as_mut_ptr` and an
+   offset after the push, never through `last_mut` or indexing, which would borrow the whole
+   buffer mutably and invalidate the pointers taken for the elements before it; the buffer's
+   capacity is reserved up front, so it never reallocates.
 
 ## Consequences
 
-- The `unsafe` code that remains in the item module rests on the invariants of items 2 to 4,
+- The `unsafe` code that remains in the item module rests on the invariants of items 2 to 4 and
+  the storage rule of item 7,
   which a `// SAFETY:` comment can name, so the crate's `undocumented_unsafe_blocks` work can go on.
 - `iso22900`'s public API changes: a caller outside the crate that built an item from a raw value
   now does so in `unsafe`, with the same obligations as the crate's own code.

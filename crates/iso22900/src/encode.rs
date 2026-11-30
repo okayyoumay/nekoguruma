@@ -8,28 +8,29 @@ use iso22900_sys::bindings::{
     PDU_RSC_DATA, PDU_UNIQUE_RESP_ID_TABLE_ITEM, UNUM8, UNUM32,
 };
 
+use crate::safety::{HeapCell, push_reserved};
 use crate::{
     ComParam, ComParamValue, ComPrimitiveControl, DPduApiError, ParamDataType, ResourceDescriptor,
     UniqueResponseEntry,
 };
 
 enum ComParamStorage {
-    U8(Box<u8>),
-    I8(Box<i8>),
-    U16(Box<u16>),
-    I16(Box<i16>),
-    U32(Box<u32>),
-    I32(Box<i32>),
+    U8(HeapCell<u8>),
+    I8(HeapCell<i8>),
+    U16(HeapCell<u16>),
+    I16(HeapCell<i16>),
+    U32(HeapCell<u32>),
+    I32(HeapCell<i32>),
     ByteField {
-        meta: Box<PDU_PARAM_BYTEFIELD_DATA>,
+        meta: HeapCell<PDU_PARAM_BYTEFIELD_DATA>,
         _data: Vec<UNUM8>,
     },
     LongField {
-        meta: Box<PDU_PARAM_LONGFIELD_DATA>,
+        meta: HeapCell<PDU_PARAM_LONGFIELD_DATA>,
         _data: Vec<UNUM32>,
     },
     StructField {
-        meta: Box<PDU_PARAM_STRUCTFIELD_DATA>,
+        meta: HeapCell<PDU_PARAM_STRUCTFIELD_DATA>,
         _entries: StructFieldStorage,
     },
 }
@@ -222,7 +223,7 @@ impl AlignedVendorStructBuf {
     /// sweep should not add a ceiling here, or remove `AlignedByteBuf`'s.
     fn from_bytes(bytes: &[u8]) -> Self {
         let mut chunks = vec![Align16Chunk([0u8; 16]); bytes.len().div_ceil(16)];
-        // Safety: `chunks`'s backing allocation is at least `bytes.len()`
+        // SAFETY: `chunks`'s backing allocation is at least `bytes.len()`
         // bytes long (rounded up to whole chunks above); reinterpreting it
         // as `u8` never violates alignment (every address satisfies
         // `align_of::<u8>() == 1`).
@@ -250,7 +251,7 @@ impl AlignedVendorStructBuf {
     /// byte length.
     #[cfg(test)]
     fn as_bytes(&self) -> &[u8] {
-        // Safety: `chunks` is a valid, initialized `Vec<Align16Chunk>`
+        // SAFETY: `chunks` is a valid, initialized `Vec<Align16Chunk>`
         // allocation of at least `self.len` bytes (rounded up to whole
         // chunks at construction); reinterpreting it as `u8` never
         // violates alignment, and `self.len` never exceeds the
@@ -262,17 +263,15 @@ impl AlignedVendorStructBuf {
 impl ComParamStorage {
     fn as_mut_ptr(&mut self) -> *mut c_void {
         match self {
-            Self::U8(value) => (&mut **value as *mut u8).cast(),
-            Self::I8(value) => (&mut **value as *mut i8).cast(),
-            Self::U16(value) => (&mut **value as *mut u16).cast(),
-            Self::I16(value) => (&mut **value as *mut i16).cast(),
-            Self::U32(value) => (&mut **value as *mut u32).cast(),
-            Self::I32(value) => (&mut **value as *mut i32).cast(),
-            Self::ByteField { meta, .. } => (&mut **meta as *mut PDU_PARAM_BYTEFIELD_DATA).cast(),
-            Self::LongField { meta, .. } => (&mut **meta as *mut PDU_PARAM_LONGFIELD_DATA).cast(),
-            Self::StructField { meta, .. } => {
-                (&mut **meta as *mut PDU_PARAM_STRUCTFIELD_DATA).cast()
-            }
+            Self::U8(value) => value.as_mut_ptr().cast(),
+            Self::I8(value) => value.as_mut_ptr().cast(),
+            Self::U16(value) => value.as_mut_ptr().cast(),
+            Self::I16(value) => value.as_mut_ptr().cast(),
+            Self::U32(value) => value.as_mut_ptr().cast(),
+            Self::I32(value) => value.as_mut_ptr().cast(),
+            Self::ByteField { meta, .. } => meta.as_mut_ptr().cast(),
+            Self::LongField { meta, .. } => meta.as_mut_ptr().cast(),
+            Self::StructField { meta, .. } => meta.as_mut_ptr().cast(),
         }
     }
 }
@@ -395,38 +394,36 @@ impl EncodedComParam {
         let com_param_data_type = infer_data_type_from_value(&value).unwrap_or(data_type);
 
         let mut storage = match value {
-            ComParamValue::U8(value) => ComParamStorage::U8(Box::new(value)),
-            ComParamValue::I8(value) => ComParamStorage::I8(Box::new(value)),
-            ComParamValue::U16(value) => ComParamStorage::U16(Box::new(value)),
-            ComParamValue::I16(value) => ComParamStorage::I16(Box::new(value)),
-            ComParamValue::U32(value) => ComParamStorage::U32(Box::new(value)),
-            ComParamValue::I32(value) => ComParamStorage::I32(Box::new(value)),
+            ComParamValue::U8(value) => ComParamStorage::U8(HeapCell::new(value)),
+            ComParamValue::I8(value) => ComParamStorage::I8(HeapCell::new(value)),
+            ComParamValue::U16(value) => ComParamStorage::U16(HeapCell::new(value)),
+            ComParamValue::I16(value) => ComParamStorage::I16(HeapCell::new(value)),
+            ComParamValue::U32(value) => ComParamStorage::U32(HeapCell::new(value)),
+            ComParamValue::I32(value) => ComParamStorage::I32(HeapCell::new(value)),
             ComParamValue::Bytes(bytes) => {
                 let mut data = bytes;
-                let mut meta = Box::new(PDU_PARAM_BYTEFIELD_DATA {
+                let meta = HeapCell::new(PDU_PARAM_BYTEFIELD_DATA {
                     ParamMaxLen: data.len() as UNUM32,
                     ParamActLen: data.len() as UNUM32,
-                    pDataArray: ptr::null_mut(),
+                    pDataArray: if data.is_empty() {
+                        ptr::null_mut()
+                    } else {
+                        data.as_mut_ptr()
+                    },
                 });
-                meta.pDataArray = if data.is_empty() {
-                    ptr::null_mut()
-                } else {
-                    data.as_mut_ptr()
-                };
                 ComParamStorage::ByteField { meta, _data: data }
             }
             ComParamValue::Longs(values) => {
                 let mut data = values;
-                let mut meta = Box::new(PDU_PARAM_LONGFIELD_DATA {
+                let meta = HeapCell::new(PDU_PARAM_LONGFIELD_DATA {
                     ParamMaxLen: data.len() as UNUM32,
                     ParamActLen: data.len() as UNUM32,
-                    pDataArray: ptr::null_mut(),
+                    pDataArray: if data.is_empty() {
+                        ptr::null_mut()
+                    } else {
+                        data.as_mut_ptr()
+                    },
                 });
-                meta.pDataArray = if data.is_empty() {
-                    ptr::null_mut()
-                } else {
-                    data.as_mut_ptr()
-                };
                 ComParamStorage::LongField { meta, _data: data }
             }
             ComParamValue::StructField {
@@ -440,7 +437,7 @@ impl EncodedComParam {
                 )?;
                 let param_entries = typed_entries.entries(encoding.entry_size);
 
-                let meta = Box::new(PDU_PARAM_STRUCTFIELD_DATA {
+                let meta = HeapCell::new(PDU_PARAM_STRUCTFIELD_DATA {
                     ComParamStructType: struct_type,
                     ParamMaxEntries: param_entries,
                     ParamActEntries: param_entries,
@@ -668,83 +665,63 @@ impl EncodedUniqueResponseTable {
 
                 match value {
                     ComParamValue::U8(value) => {
-                        scalar_u8_data.push(value);
                         param_ffi.push(PDU_PARAM_ITEM {
                             ItemType: E_PDU_IT::PDU_IT_PARAM,
                             ComParamId: id.0,
                             ComParamDataType: ParamDataType::U8.as_raw(),
                             ComParamClass: class.as_raw(),
-                            pComParamData: scalar_u8_data.last_mut().expect("scalar arena reserved")
-                                as *mut u8
-                                as *mut c_void,
+                            pComParamData: push_reserved(&mut scalar_u8_data, value)
+                                .cast::<c_void>(),
                         });
                     }
                     ComParamValue::I8(value) => {
-                        scalar_i8_data.push(value);
                         param_ffi.push(PDU_PARAM_ITEM {
                             ItemType: E_PDU_IT::PDU_IT_PARAM,
                             ComParamId: id.0,
                             ComParamDataType: ParamDataType::I8.as_raw(),
                             ComParamClass: class.as_raw(),
-                            pComParamData: scalar_i8_data.last_mut().expect("scalar arena reserved")
-                                as *mut i8
-                                as *mut c_void,
+                            pComParamData: push_reserved(&mut scalar_i8_data, value)
+                                .cast::<c_void>(),
                         });
                     }
                     ComParamValue::U16(value) => {
-                        scalar_u16_data.push(value);
                         param_ffi.push(PDU_PARAM_ITEM {
                             ItemType: E_PDU_IT::PDU_IT_PARAM,
                             ComParamId: id.0,
                             ComParamDataType: ParamDataType::U16.as_raw(),
                             ComParamClass: class.as_raw(),
-                            pComParamData: scalar_u16_data
-                                .last_mut()
-                                .expect("scalar arena reserved")
-                                as *mut u16
-                                as *mut c_void,
+                            pComParamData: push_reserved(&mut scalar_u16_data, value)
+                                .cast::<c_void>(),
                         });
                     }
                     ComParamValue::I16(value) => {
-                        scalar_i16_data.push(value);
                         param_ffi.push(PDU_PARAM_ITEM {
                             ItemType: E_PDU_IT::PDU_IT_PARAM,
                             ComParamId: id.0,
                             ComParamDataType: ParamDataType::I16.as_raw(),
                             ComParamClass: class.as_raw(),
-                            pComParamData: scalar_i16_data
-                                .last_mut()
-                                .expect("scalar arena reserved")
-                                as *mut i16
-                                as *mut c_void,
+                            pComParamData: push_reserved(&mut scalar_i16_data, value)
+                                .cast::<c_void>(),
                         });
                     }
                     ComParamValue::U32(value) => {
-                        scalar_u32_data.push(value);
                         param_ffi.push(PDU_PARAM_ITEM {
                             ItemType: E_PDU_IT::PDU_IT_PARAM,
                             ComParamId: id.0,
                             ComParamDataType: ParamDataType::U32.as_raw(),
                             ComParamClass: class.as_raw(),
-                            pComParamData: scalar_u32_data
-                                .last_mut()
-                                .expect("scalar arena reserved")
-                                as *mut u32
-                                as *mut c_void,
+                            pComParamData: push_reserved(&mut scalar_u32_data, value)
+                                .cast::<c_void>(),
                         });
                     }
                     ComParamValue::I32(value) => {
-                        scalar_i32_data.push(value);
                         param_ffi.push(PDU_PARAM_ITEM {
                             ItemType: E_PDU_IT::PDU_IT_PARAM,
                             ComParamId: id.0,
                             ComParamDataType: ParamDataType::I32.as_raw(),
                             ComParamClass: class.as_raw(),
-                            pComParamData: scalar_i32_data
-                                .last_mut()
-                                .expect("scalar arena reserved")
-                                as *mut i32
-                                as *mut c_void,
+                            pComParamData: push_reserved(&mut scalar_i32_data, value)
+                                .cast::<c_void>(),
                         });
                     }
                     other => {
@@ -900,15 +877,15 @@ mod tests {
         let encoded = EncodedComParam::new_owned(param).expect("encoding should succeed");
         let data_ptr_before = encoded.ffi.pComParamData.cast::<u32>();
         assert!(!data_ptr_before.is_null());
-        // SAFETY: `data_ptr_before` is the data pointer of the boxed `u32` that `encoded` owns
-        // (asserted non-null), and `encoded` is alive.
+        // SAFETY: `data_ptr_before` is the data pointer of the `u32` in the `HeapCell` that
+        // `encoded` owns (asserted non-null), and `encoded` is alive.
         assert_eq!(unsafe { *data_ptr_before }, 0xAABBCCDD);
 
         let encoded = move_value(encoded);
         assert_eq!(encoded.ffi.pComParamData.cast::<u32>(), data_ptr_before);
         assert_eq!(
             // SAFETY: The data pointer still equals `data_ptr_before` (asserted): moving `encoded`
-            // leaves the boxed `u32` in place, and `encoded` is still alive.
+            // leaves the `HeapCell`'s heap value in place, and `encoded` is still alive.
             unsafe { *encoded.ffi.pComParamData.cast::<u32>() },
             0xAABBCCDD
         );
@@ -946,10 +923,10 @@ mod tests {
             .cast::<PDU_PARAM_STRUCTFIELD_DATA>();
         assert!(!meta.is_null());
         // SAFETY: `meta` is the data pointer of a structfield parameter, asserted non-null: it
-        // points to the boxed `PDU_PARAM_STRUCTFIELD_DATA` that `encoded` owns and has initialized,
-        // and `encoded` is alive.
+        // points to the `PDU_PARAM_STRUCTFIELD_DATA` in the `HeapCell` that `encoded` owns and
+        // has initialized, and `encoded` is alive.
         assert_eq!(unsafe { (*meta).ParamActEntries }, 0);
-        // SAFETY: `meta` points to the boxed `PDU_PARAM_STRUCTFIELD_DATA` that `encoded` owns (see
+        // SAFETY: `meta` points to the `PDU_PARAM_STRUCTFIELD_DATA` in `encoded`'s `HeapCell` (see
         // above).
         assert!(unsafe { (*meta).pStructArray }.is_null());
     }

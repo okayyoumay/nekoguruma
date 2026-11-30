@@ -1,5 +1,5 @@
 use std::borrow::{Borrow, ToOwned};
-use std::ffi::{CStr, CString, c_void};
+use std::ffi::{CStr, c_void};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
@@ -19,7 +19,7 @@ use iso22900_sys::bindings::{
     UNUM32,
 };
 
-use crate::safety::ffi_slice;
+use crate::safety::{HeapCell, ffi_slice};
 use crate::{DPduApiError, ModuleHandle, ParamDataType, ResourceId};
 
 // Borrowed/owned wrappers for D-PDU item payloads.
@@ -47,7 +47,9 @@ pub use visitor::*;
 
 // --- Helpers used by multiple submodules ---
 
-fn clone_c_string(ptr: *const CHAR8) -> Option<CString> {
+/// Copies the string at `ptr`, with its terminating NUL, into a `Vec`, whose heap buffer keeps its
+/// address when the `Vec` moves (a `CString` holds a `Box`, which does not; see `HeapCell`).
+fn clone_c_string(ptr: *const CHAR8) -> Option<Vec<u8>> {
     if ptr.is_null() {
         None
     } else {
@@ -55,14 +57,15 @@ fn clone_c_string(ptr: *const CHAR8) -> Option<CString> {
         // vendor name or additional-info text) out of an item the library returned or a builder
         // of this crate made, whose invariant makes it point to a NUL-terminated string that
         // outlives this call; the bytes are copied.
-        Some(unsafe { CStr::from_ptr(ptr) }.to_owned())
+        Some(unsafe { CStr::from_ptr(ptr) }.to_bytes_with_nul().to_vec())
     }
 }
 
-fn c_string_ptr(value: Option<&CString>) -> *mut CHAR8 {
-    value
-        .map(|text| text.as_ptr().cast_mut())
-        .unwrap_or(std::ptr::null_mut())
+/// The address of a string from [`clone_c_string`], or null for `None`.
+fn c_string_ptr(value: Option<&[u8]>) -> *mut CHAR8 {
+    value.map_or(std::ptr::null_mut(), |text| {
+        text.as_ptr().cast::<CHAR8>().cast_mut()
+    })
 }
 
 fn vec_ptr_or_null<T>(items: &mut Vec<T>) -> *mut T {
@@ -219,23 +222,23 @@ pub struct BorrowedParamItem(pub(crate) PDU_PARAM_ITEM);
 
 #[derive(Debug)]
 /// Internal storage variants used to back encoded parameter values.
-pub enum ParamStorage {
-    U8(Box<u8>),
-    I8(Box<i8>),
-    U16(Box<u16>),
-    I16(Box<i16>),
-    U32(Box<u32>),
-    I32(Box<i32>),
+pub(crate) enum ParamStorage {
+    U8(HeapCell<u8>),
+    I8(HeapCell<i8>),
+    U16(HeapCell<u16>),
+    I16(HeapCell<i16>),
+    U32(HeapCell<u32>),
+    I32(HeapCell<i32>),
     ByteField {
-        meta: Box<PDU_PARAM_BYTEFIELD_DATA>,
+        meta: HeapCell<PDU_PARAM_BYTEFIELD_DATA>,
         data: Vec<u8>,
     },
     LongField {
-        meta: Box<PDU_PARAM_LONGFIELD_DATA>,
+        meta: HeapCell<PDU_PARAM_LONGFIELD_DATA>,
         data: Vec<UNUM32>,
     },
     StructField {
-        meta: Box<PDU_PARAM_STRUCTFIELD_DATA>,
+        meta: HeapCell<PDU_PARAM_STRUCTFIELD_DATA>,
         entries: crate::encode::StructFieldStorage,
     },
     Unsupported,

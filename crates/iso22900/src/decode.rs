@@ -7,7 +7,8 @@ fn decode_fixed_string(bytes: &[CHAR8]) -> String {
         .iter()
         .position(|byte| *byte == 0)
         .unwrap_or(bytes.len());
-    // CHAR8 is i8; reinterpret as u8 in-place to avoid an intermediate Vec allocation.
+    // CHAR8 is `c_char`, which is `i8` or `u8` by target; reinterpret as u8 in place to avoid an
+    // intermediate Vec allocation.
     // SAFETY: `CHAR8` and `u8` have the same size and alignment, so viewing the bytes of `bytes` as
     // `u8` is valid. `len` is the position of the first NUL or `bytes.len()`, so the view stays
     // inside `bytes`, whose elements are all initialized; it borrows `bytes` and is copied by

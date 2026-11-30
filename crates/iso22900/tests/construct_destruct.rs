@@ -43,9 +43,10 @@ impl Mock {
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let path = iso22900_mock::mock_library_path()
             .expect("mock library should be discoverable after build");
-        // SAFETY: `Library::new` runs the initializers of the mock cdylib, a test fixture built by
-        // this workspace, so the only load-time code is its own. The returned `Library` is kept
-        // in `Mock`, so the library stays loaded while its symbols are used.
+        // SAFETY: `Library::new` runs the initialization routines of the mock cdylib, and dropping
+        // the `Library` its termination routines; libloading requires them to be sound to run,
+        // which holds for the mock, a test fixture built by this workspace. The returned `Library`
+        // is kept in `Mock`, so the library stays loaded while its symbols are used.
         let library = unsafe { Library::new(&path) }.expect("mock library should load");
         let mock = Self {
             _serial: serial,

@@ -72,7 +72,8 @@ rather than make the accessors `unsafe`.
    owner moves. A pointer to an element of a shared buffer is taken with `as_mut_ptr` and an
    offset after the push, never through `last_mut` or indexing, which would borrow the whole
    buffer mutably and invalidate the pointers taken for the elements before it; the buffer's
-   capacity is reserved up front, so it never reallocates.
+   capacity is reserved up front, so it never reallocates. The storage types are crate-internal,
+   as `ParamStorage` now is.
 
 ## Consequences
 

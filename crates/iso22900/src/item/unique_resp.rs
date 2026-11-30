@@ -1,6 +1,7 @@
 use std::borrow::{Borrow, ToOwned};
 
 use super::*;
+use crate::safety::push_reserved;
 
 impl BorrowedEcuUniqueRespData {
     /// Wraps raw ECU unique-response entry data.
@@ -231,40 +232,34 @@ impl OwnedUniqueRespIdTableItem {
                 let mut raw_param = *param;
                 match raw_param.ComParamDataType {
                     E_PDU_PT::PDU_PT_UNUM8 => {
-                        scalar_u8_data.push(*borrowed_param.unum8_data()?);
                         raw_param.pComParamData =
-                            scalar_u8_data.last_mut().expect("scalar arena reserved") as *mut u8
-                                as *mut c_void;
+                            push_reserved(&mut scalar_u8_data, *borrowed_param.unum8_data()?)
+                                .cast::<c_void>();
                     }
                     E_PDU_PT::PDU_PT_SNUM8 => {
-                        scalar_i8_data.push(*borrowed_param.snum8_data()?);
                         raw_param.pComParamData =
-                            scalar_i8_data.last_mut().expect("scalar arena reserved") as *mut i8
-                                as *mut c_void;
+                            push_reserved(&mut scalar_i8_data, *borrowed_param.snum8_data()?)
+                                .cast::<c_void>();
                     }
                     E_PDU_PT::PDU_PT_UNUM16 => {
-                        scalar_u16_data.push(*borrowed_param.unum16_data()?);
                         raw_param.pComParamData =
-                            scalar_u16_data.last_mut().expect("scalar arena reserved") as *mut u16
-                                as *mut c_void;
+                            push_reserved(&mut scalar_u16_data, *borrowed_param.unum16_data()?)
+                                .cast::<c_void>();
                     }
                     E_PDU_PT::PDU_PT_SNUM16 => {
-                        scalar_i16_data.push(*borrowed_param.snum16_data()?);
                         raw_param.pComParamData =
-                            scalar_i16_data.last_mut().expect("scalar arena reserved") as *mut i16
-                                as *mut c_void;
+                            push_reserved(&mut scalar_i16_data, *borrowed_param.snum16_data()?)
+                                .cast::<c_void>();
                     }
                     E_PDU_PT::PDU_PT_UNUM32 => {
-                        scalar_u32_data.push(*borrowed_param.unum32_data()?);
                         raw_param.pComParamData =
-                            scalar_u32_data.last_mut().expect("scalar arena reserved") as *mut u32
-                                as *mut c_void;
+                            push_reserved(&mut scalar_u32_data, *borrowed_param.unum32_data()?)
+                                .cast::<c_void>();
                     }
                     E_PDU_PT::PDU_PT_SNUM32 => {
-                        scalar_i32_data.push(*borrowed_param.snum32_data()?);
                         raw_param.pComParamData =
-                            scalar_i32_data.last_mut().expect("scalar arena reserved") as *mut i32
-                                as *mut c_void;
+                            push_reserved(&mut scalar_i32_data, *borrowed_param.snum32_data()?)
+                                .cast::<c_void>();
                     }
                     _ => {
                         let (owned_raw_param, storage) = if raw_param.ComParamDataType
@@ -544,8 +539,9 @@ mod tests {
         // SAFETY: `first_entry.pParams` was asserted non-null and `NumParamItems` is 1, so it
         // points to one `PDU_PARAM_ITEM` in `owned.param_items`.
         let first_param = unsafe { &*first_entry.pParams };
-        // SAFETY: The owned copy of this structfield parameter points `pComParamData` at the boxed
-        // `PDU_PARAM_STRUCTFIELD_DATA` in `owned.param_storages`, which is live while `owned` is.
+        // SAFETY: The owned copy of this structfield parameter points `pComParamData` at the
+        // `PDU_PARAM_STRUCTFIELD_DATA` in a `HeapCell` in `owned.param_storages`, which is live
+        // while `owned` is.
         let meta = unsafe {
             &*first_param
                 .pComParamData
@@ -608,8 +604,9 @@ mod tests {
             pUniqueData: entries.as_mut_ptr(),
         });
 
-        // Safety: test-only fixed struct payloads, sized to match the
-        // supplied entry size.
+        // SAFETY: the table holds two vendor struct types, so the call is refused before any entry
+        // bytes are read; the size 2 it is given is never used to size a slice. The table's
+        // pointers target the live local vectors `params`, `entries` and the two payload vectors.
         let err = unsafe { borrowed.to_owned_with_vendor_entry_size(2) }
             .expect_err("mixed vendor struct types must require resolver");
         match err {
@@ -675,8 +672,9 @@ mod tests {
             pUniqueData: entries.as_mut_ptr(),
         });
 
-        // Safety: test-only fixed struct payloads, sized to match the
-        // resolver's returned entry sizes.
+        // SAFETY: the resolver gives each vendor type the entry size its local payload was built
+        // with: 2 for type 0x8000_0101 (two entries in 4 bytes) and 3 for 0x8000_0202 (two entries
+        // in 6 bytes), so every slice the clone makes stays inside its payload vector.
         let owned = unsafe {
             borrowed.to_owned_with_vendor_entry_size_resolver(|struct_type| {
                 match struct_type.0 as u32 {
@@ -699,14 +697,14 @@ mod tests {
         };
 
         // SAFETY: The owned copy of the first structfield parameter points `pComParamData` at a
-        // boxed `PDU_PARAM_STRUCTFIELD_DATA` stored in `owned.param_storages`.
+        // `PDU_PARAM_STRUCTFIELD_DATA` in a `HeapCell` in `owned.param_storages`.
         let meta_a = unsafe {
             &*params_slice[0]
                 .pComParamData
                 .cast::<PDU_PARAM_STRUCTFIELD_DATA>()
         };
         // SAFETY: The owned copy of the second structfield parameter points `pComParamData` at a
-        // boxed `PDU_PARAM_STRUCTFIELD_DATA` stored in `owned.param_storages`.
+        // `PDU_PARAM_STRUCTFIELD_DATA` in a `HeapCell` in `owned.param_storages`.
         let meta_b = unsafe {
             &*params_slice[1]
                 .pComParamData

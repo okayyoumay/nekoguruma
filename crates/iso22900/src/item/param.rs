@@ -213,17 +213,15 @@ impl BorrowedParamItem {
 impl ParamStorage {
     fn as_mut_ptr(&mut self) -> *mut c_void {
         match self {
-            Self::U8(value) => (&mut **value as *mut u8).cast(),
-            Self::I8(value) => (&mut **value as *mut i8).cast(),
-            Self::U16(value) => (&mut **value as *mut u16).cast(),
-            Self::I16(value) => (&mut **value as *mut i16).cast(),
-            Self::U32(value) => (&mut **value as *mut u32).cast(),
-            Self::I32(value) => (&mut **value as *mut i32).cast(),
-            Self::ByteField { meta, .. } => (&mut **meta as *mut PDU_PARAM_BYTEFIELD_DATA).cast(),
-            Self::LongField { meta, .. } => (&mut **meta as *mut PDU_PARAM_LONGFIELD_DATA).cast(),
-            Self::StructField { meta, .. } => {
-                (&mut **meta as *mut PDU_PARAM_STRUCTFIELD_DATA).cast()
-            }
+            Self::U8(value) => value.as_mut_ptr().cast(),
+            Self::I8(value) => value.as_mut_ptr().cast(),
+            Self::U16(value) => value.as_mut_ptr().cast(),
+            Self::I16(value) => value.as_mut_ptr().cast(),
+            Self::U32(value) => value.as_mut_ptr().cast(),
+            Self::I32(value) => value.as_mut_ptr().cast(),
+            Self::ByteField { meta, .. } => meta.as_mut_ptr().cast(),
+            Self::LongField { meta, .. } => meta.as_mut_ptr().cast(),
+            Self::StructField { meta, .. } => meta.as_mut_ptr().cast(),
             Self::Unsupported => std::ptr::null_mut(),
         }
     }
@@ -232,35 +230,35 @@ impl ParamStorage {
     pub(crate) fn keep_alive(&self) {
         match self {
             Self::U8(value) => {
-                std::hint::black_box(&**value as *const u8);
+                std::hint::black_box(value.as_ptr());
             }
             Self::I8(value) => {
-                std::hint::black_box(&**value as *const i8);
+                std::hint::black_box(value.as_ptr());
             }
             Self::U16(value) => {
-                std::hint::black_box(&**value as *const u16);
+                std::hint::black_box(value.as_ptr());
             }
             Self::I16(value) => {
-                std::hint::black_box(&**value as *const i16);
+                std::hint::black_box(value.as_ptr());
             }
             Self::U32(value) => {
-                std::hint::black_box(&**value as *const u32);
+                std::hint::black_box(value.as_ptr());
             }
             Self::I32(value) => {
-                std::hint::black_box(&**value as *const i32);
+                std::hint::black_box(value.as_ptr());
             }
             Self::ByteField { meta, data } => {
-                std::hint::black_box(&**meta as *const PDU_PARAM_BYTEFIELD_DATA);
+                std::hint::black_box(meta.as_ptr());
                 std::hint::black_box(data.as_ptr());
                 std::hint::black_box(data.len());
             }
             Self::LongField { meta, data } => {
-                std::hint::black_box(&**meta as *const PDU_PARAM_LONGFIELD_DATA);
+                std::hint::black_box(meta.as_ptr());
                 std::hint::black_box(data.as_ptr());
                 std::hint::black_box(data.len());
             }
             Self::StructField { meta, entries } => {
-                std::hint::black_box(&**meta as *const PDU_PARAM_STRUCTFIELD_DATA);
+                std::hint::black_box(meta.as_ptr());
                 std::hint::black_box(entries);
             }
             Self::Unsupported => {}
@@ -285,43 +283,41 @@ impl OwnedParamItem {
     ) -> Result<(PDU_PARAM_ITEM, ParamStorage), DPduApiError> {
         let mut storage = match item.0.ComParamDataType {
             iso22900_sys::bindings::E_PDU_PT::PDU_PT_UNUM8 => {
-                ParamStorage::U8(Box::new(*item.unum8_data()?))
+                ParamStorage::U8(HeapCell::new(*item.unum8_data()?))
             }
             iso22900_sys::bindings::E_PDU_PT::PDU_PT_SNUM8 => {
-                ParamStorage::I8(Box::new(*item.snum8_data()?))
+                ParamStorage::I8(HeapCell::new(*item.snum8_data()?))
             }
             iso22900_sys::bindings::E_PDU_PT::PDU_PT_UNUM16 => {
-                ParamStorage::U16(Box::new(*item.unum16_data()?))
+                ParamStorage::U16(HeapCell::new(*item.unum16_data()?))
             }
             iso22900_sys::bindings::E_PDU_PT::PDU_PT_SNUM16 => {
-                ParamStorage::I16(Box::new(*item.snum16_data()?))
+                ParamStorage::I16(HeapCell::new(*item.snum16_data()?))
             }
             iso22900_sys::bindings::E_PDU_PT::PDU_PT_UNUM32 => {
-                ParamStorage::U32(Box::new(*item.unum32_data()?))
+                ParamStorage::U32(HeapCell::new(*item.unum32_data()?))
             }
             iso22900_sys::bindings::E_PDU_PT::PDU_PT_SNUM32 => {
-                ParamStorage::I32(Box::new(*item.snum32_data()?))
+                ParamStorage::I32(HeapCell::new(*item.snum32_data()?))
             }
             iso22900_sys::bindings::E_PDU_PT::PDU_PT_BYTEFIELD => {
                 let data = item.bytefield_data()?;
                 let mut bytes = data.data_array()?.to_vec();
-                let mut meta = Box::new(PDU_PARAM_BYTEFIELD_DATA {
+                let meta = HeapCell::new(PDU_PARAM_BYTEFIELD_DATA {
                     ParamMaxLen: data.param_max_len(),
                     ParamActLen: data.param_actual_len(),
-                    pDataArray: std::ptr::null_mut(),
+                    pDataArray: vec_ptr_or_null(&mut bytes),
                 });
-                meta.pDataArray = vec_ptr_or_null(&mut bytes);
                 ParamStorage::ByteField { meta, data: bytes }
             }
             iso22900_sys::bindings::E_PDU_PT::PDU_PT_LONGFIELD => {
                 let data = item.longfield_data()?;
                 let mut longs = data.data_array()?.to_vec();
-                let mut meta = Box::new(PDU_PARAM_LONGFIELD_DATA {
+                let meta = HeapCell::new(PDU_PARAM_LONGFIELD_DATA {
                     ParamMaxLen: data.param_max_len(),
                     ParamActLen: data.param_actual_len(),
-                    pDataArray: std::ptr::null_mut(),
+                    pDataArray: vec_ptr_or_null(&mut longs),
                 });
-                meta.pDataArray = vec_ptr_or_null(&mut longs);
                 ParamStorage::LongField { meta, data: longs }
             }
             iso22900_sys::bindings::E_PDU_PT::PDU_PT_STRUCTFIELD => {
@@ -334,7 +330,7 @@ impl OwnedParamItem {
                         let size = vendor_entry_size.ok_or(DPduApiError::Unsupported(
                             "vendor specific structfield clone requires explicit entry size",
                         ))?;
-                        // Safety: `vendor_entry_size` is an uncheckable
+                        // SAFETY: `vendor_entry_size` is an uncheckable
                         // precondition of this function -- the caller must
                         // supply the connected library's true per-entry byte
                         // layout from trusted (operator-configured)
@@ -349,7 +345,7 @@ impl OwnedParamItem {
                 // The entries are copied into storage aligned for the struct type, as the encoder
                 // of outgoing parameters does.
                 let mut entries = StructFieldStorage::from_bytes(struct_type, entry_size, &bytes)?;
-                let meta = Box::new(PDU_PARAM_STRUCTFIELD_DATA {
+                let meta = HeapCell::new(PDU_PARAM_STRUCTFIELD_DATA {
                     ComParamStructType: struct_type,
                     ParamMaxEntries: data.param_max_entries(),
                     ParamActEntries: data.param_actual_entries(),
@@ -491,15 +487,15 @@ mod tests {
         let owned = OwnedParamItem::from_borrowed(&borrowed).expect("clone should succeed");
         let ptr_before = owned.borrowed.0.pComParamData.cast::<u32>();
         assert!(!ptr_before.is_null());
-        // SAFETY: `ptr_before` was asserted non-null and points to the boxed `u32` that `owned`
-        // stores as its parameter storage; `owned` is live.
+        // SAFETY: `ptr_before` was asserted non-null and points to the `u32` in the `HeapCell` that
+        // `owned` stores as its parameter storage; `owned` is live.
         assert_eq!(unsafe { *ptr_before }, 0x1122_3344);
 
         let owned = move_value(owned);
         let ptr_after = owned.borrowed.0.pComParamData.cast::<u32>();
         assert_eq!(ptr_after, ptr_before);
-        // SAFETY: `ptr_after` equals `ptr_before` (asserted): moving `owned` leaves the box's heap
-        // value in place, and `owned` is still live.
+        // SAFETY: `ptr_after` equals `ptr_before` (asserted): moving `owned` leaves the `HeapCell`'s
+        // heap value in place, and `owned` is still live.
         assert_eq!(unsafe { *ptr_after }, 0x1122_3344);
     }
 
@@ -557,8 +553,8 @@ mod tests {
                 .expect("vendor structfield clone should succeed with entry size");
 
         // SAFETY: `raw` was built by `from_borrowed_parts_with_vendor_entry_size` for a
-        // structfield, so `pComParamData` points to the boxed `PDU_PARAM_STRUCTFIELD_DATA` held by
-        // `storage`, which is dropped only after this read.
+        // structfield, so `pComParamData` points to the `PDU_PARAM_STRUCTFIELD_DATA` in the `HeapCell`
+        // held by `storage`, which is dropped only after this read.
         let raw_meta = unsafe { &*raw.pComParamData.cast::<PDU_PARAM_STRUCTFIELD_DATA>() };
         assert_eq!(
             raw_meta.ComParamStructType,

@@ -23,10 +23,12 @@ use iso22900_sys::bindings::{
     T_PDU_CPST, T_PDU_ERR_EVT, T_PDU_EVT_DATA, T_PDU_FILTER, T_PDU_OBJT, T_PDU_QUEUE_MODE, UNUM32,
 };
 
-#[cfg(test)]
+// Not under Miri: the allocator steps outside the allocation it hands out, which Miri rejects,
+// and Miri checks alignment itself.
+#[cfg(all(test, not(miri)))]
 mod misaligned_alloc;
 
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 #[global_allocator]
 static TEST_ALLOCATOR: misaligned_alloc::MisalignedBytes = misaligned_alloc::MisalignedBytes;
 
@@ -587,11 +589,13 @@ impl DPduApi {
     pub fn new(path: &Path) -> Result<Self, DPduApiError> {
         info!(path = %path.display(), "loading D-PDU API library");
         #[cfg(windows)]
-        // SAFETY: `DPduApiSys::from_library` resolves every D-PDU API entry point from the library
-        // just loaded by `load_with_flags` and takes ownership of it, so the function pointers stay
-        // valid for as long as `sys` lives. Calling them is only sound if the library really
-        // exports the D-PDU API with the signatures in `iso22900-sys`; loading a vendor library is
-        // the trust step of this crate.
+        // SAFETY: Loading runs the library's initialisation routines, and unloading its
+        // termination routines; libloading requires them to be sound to run, which holds for a
+        // vendor D-PDU library that the caller of `new` chose to trust (loading it is the trust
+        // step of this crate). `DPduApiSys::from_library` resolves every D-PDU API entry point from
+        // the library just loaded by `load_with_flags` and takes ownership of it, so the function
+        // pointers stay valid for as long as `sys` lives. Calling them is only sound if the
+        // library really exports the D-PDU API with the signatures in `iso22900-sys`.
         let sys = unsafe {
             DPduApiSys::from_library(
                 iso22900_sys::libloading::os::windows::Library::load_with_flags(
@@ -602,11 +606,13 @@ impl DPduApi {
             )
         }?;
         #[cfg(not(windows))]
-        // SAFETY: `DPduApiSys::new` loads the library at `path` and resolves every D-PDU API entry
-        // point from it. The `Library` is kept inside the returned `sys`, so the function pointers
-        // stay valid for as long as `sys` lives. Calling them is only sound if the library really
-        // exports the D-PDU API with the signatures in `iso22900-sys`; loading a vendor library is
-        // the trust step of this crate.
+        // SAFETY: Loading runs the library's initialisation routines, and unloading its
+        // termination routines; libloading requires them to be sound to run, which holds for a
+        // vendor D-PDU library that the caller of `new` chose to trust (loading it is the trust
+        // step of this crate). `DPduApiSys::new` loads the library at `path` and resolves every
+        // D-PDU API entry point from it. The `Library` is kept inside the returned `sys`, so the
+        // function pointers stay valid for as long as `sys` lives. Calling them is only sound if
+        // the library really exports the D-PDU API with the signatures in `iso22900-sys`.
         let sys = unsafe { DPduApiSys::new(path) }?;
 
         // An `Arc` rather than a `Box`: a pointer from `Arc::as_ptr` stays valid while any clone of
@@ -923,10 +929,12 @@ impl DPduApi {
     ) -> Result<(), DPduApiError> {
         let mut encoded = EncodedComParam::new_owned(param)?;
         // SAFETY: `sys.PDUSetComParam` reads the parameter item. `encoded.ffi` is a
-        // `PDU_PARAM_ITEM` whose data pointer targets the heap storage `encoded` owns (a boxed
-        // scalar, or the metadata box whose array pointer targets the vector or aligned buffer
-        // `encoded` also owns); `encoded` is alive and unmodified for the call, so the pointers are
-        // valid and the data matches the item's data type.
+        // `PDU_PARAM_ITEM` whose data pointer targets the heap storage `encoded` owns (a scalar
+        // in a `HeapCell`, or a metadata `HeapCell` whose array pointer targets the vector or
+        // aligned buffer `encoded` also owns). Those pointers were taken with `as_mut_ptr` and
+        // stay valid when `encoded` moved, since a move creates no reference to the heap storage;
+        // `encoded` is alive and not otherwise accessed for the call, so the pointers are valid
+        // and the data matches the item's data type.
         check(unsafe {
             self.sys
                 .PDUSetComParam(module_handle.0, logical_link_handle.0, &mut encoded.ffi)
@@ -1209,8 +1217,12 @@ impl DPduApi {
         // SAFETY: `sys.PDUSetUniqueRespIdTable` reads the table. `table.ffi` is a
         // `PDU_UNIQUE_RESP_ID_TABLE_ITEM` whose entry pointer targets the entries vector of
         // `table`, whose parameter pointers target `table`'s parameter vector and whose parameter
-        // data pointers target `table`'s scalar vectors or the storage of its encoded parameters,
-        // all sized in advance so none reallocated; `table` is alive and unmodified for the call.
+        // data pointers target `table`'s scalar vectors or the storage of its encoded parameters.
+        // Every vector was sized in advance, so none reallocated and no pointer dangles, and each
+        // pointer came from `as_mut_ptr` (or a `HeapCell`) of its vector without a reference to
+        // the elements, so no later push or move of `table` invalidated an earlier pointer. `&mut
+        // table.ffi` borrows only the `ffi` field, not the storage the pointers target, and
+        // `table` is alive and not otherwise accessed for the call.
         check(unsafe {
             self.sys
                 .PDUSetUniqueRespIdTable(module_handle.0, logical_link_handle.0, &mut table.ffi)
@@ -1233,9 +1245,11 @@ impl DPduApi {
         // SAFETY: `sys.PDUIoCtl` takes handles, the command id, an input item and one out-pointer.
         // `input_ptr` is null or the address of `*input`, a `BorrowedDataItem`, which is
         // `repr(transparent)` over `PDU_DATA_ITEM` and (by its invariant) an item the library
-        // returned or an owned builder made, so its data pointer is valid for its item type. The
-        // pointer comes from a shared reference, so this relies on the library treating the input
-        // as read-only. `&mut output_ptr` points to a live, writable local null `*mut
+        // returned or an owned builder made, so its data pointer is valid for its item type; an
+        // owned builder took that pointer with `as_mut_ptr` from storage it owns, so it stays
+        // valid when the builder moves. The item pointer comes from a shared reference, so this
+        // relies on the library treating the input item as read-only (the storage behind its data
+        // pointer is not borrowed). `&mut output_ptr` points to a live, writable local null `*mut
         // PDU_DATA_ITEM`.
         check(unsafe {
             self.sys.PDUIoCtl(
@@ -1263,7 +1277,8 @@ impl DPduApi {
         });
         // SAFETY: `sys.PDUIoCtl` takes handles, the command id and the input item as above
         // (`input_ptr` is null or the address of `*input`, valid by `BorrowedDataItem`'s invariant,
-        // and the library must treat it as read-only). The output pointer is null, which asks for
+        // including the data pointer of an owned builder, which survives the builder's moves; the
+        // library must treat the item as read-only). The output pointer is null, which asks for
         // no output item, so there is nothing to free or write back.
         check(unsafe {
             self.sys.PDUIoCtl(

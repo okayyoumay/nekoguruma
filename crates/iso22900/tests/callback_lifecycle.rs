@@ -61,9 +61,10 @@ impl Fixture {
             .expect("mock library should be discoverable after build");
         // Loading the same path again returns the library `DPduApi::new`
         // loads, so the reset reaches the state the API sees.
-        // SAFETY: `Library::new` runs the initializers of the mock cdylib, a test fixture built by
-        // this workspace, so the only load-time code is its own. The returned `Library` is kept
-        // in the fixture, so the library stays loaded while the symbol below is used.
+        // SAFETY: `Library::new` runs the initialization routines of the mock cdylib, and dropping
+        // the `Library` its termination routines; libloading requires them to be sound to run,
+        // which holds for the mock, a test fixture built by this workspace. The returned `Library`
+        // is kept in the fixture, so the library stays loaded while the symbol below is used.
         let library = unsafe { Library::new(&path) }.expect("mock library should load");
         // The mock exports its back doors as stdcall on Windows x86 and as C
         // elsewhere, which is what `extern "system"` names on each target.

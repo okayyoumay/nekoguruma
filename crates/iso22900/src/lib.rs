@@ -26,6 +26,13 @@ use iso22900_sys::bindings::{
     T_PDU_CPST, T_PDU_ERR_EVT, T_PDU_EVT_DATA, T_PDU_FILTER, T_PDU_OBJT, T_PDU_QUEUE_MODE, UNUM32,
 };
 
+#[cfg(test)]
+mod misaligned_alloc;
+
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOCATOR: misaligned_alloc::MisalignedBytes = misaligned_alloc::MisalignedBytes;
+
 mod decode;
 mod encode;
 mod events;

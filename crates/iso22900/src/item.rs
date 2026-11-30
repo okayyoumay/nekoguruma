@@ -211,7 +211,10 @@ pub struct OwnedResourceConflictItem {
 ///
 /// A value is either one the D-PDU library returned (live until it is destroyed) or one an
 /// [`OwnedParamItem`] holds, so its `pComParamData` is null or points to the value its
-/// `ComParamDataType` names.
+/// `ComParamDataType` names. When `ComParamDataType` is a bytefield, longfield or structfield, that
+/// value meets the invariant of [`BorrowedBytefieldData`], [`BorrowedLongfieldData`] or
+/// [`BorrowedStructfieldData`] (its `pDataArray` or `pStructArray` is valid for the entries it
+/// names).
 pub struct BorrowedParamItem(pub(crate) PDU_PARAM_ITEM);
 
 #[derive(Debug)]
@@ -273,22 +276,8 @@ pub struct OwnedUniqueRespIdTableItem {
 #[derive(Debug)]
 /// Borrowed event item returned by the native API.
 ///
-/// A value is one the D-PDU library returned (live until it is destroyed) or one an
-/// [`OwnedEventItem`] holds, so its `pData` is null or points to the payload its item type
-/// names, and that payload's own pointers are valid for it (for a result event, as
-/// [`BorrowedResultData`] states).
-///
-/// The exception is an [`OwnedEventItem`] made by `to_owned`: that copy is shallow and keeps the
-/// library's pointers, so it meets the invariant only while the library item it was copied from
-/// is not destroyed.
+/// A value is the one the D-PDU library returned (live until it is destroyed), so its `pData` is
+/// null or points to the payload its item type names, and that payload's own pointers are valid
+/// for it (for a result event, as [`BorrowedResultData`] states). There is no owned copy of an
+/// event item.
 pub struct BorrowedEventItem(pub(crate) PDU_EVENT_ITEM);
-
-#[derive(Debug)]
-/// Owned event item wrapper.
-///
-/// An `OwnedEventItem` made by [`ToOwned::to_owned`] on a [`BorrowedEventItem`] copies only the
-/// item's structure, not the payload it points to, so it must not be used after the library
-/// item it was copied from is destroyed.
-pub struct OwnedEventItem {
-    borrowed: BorrowedEventItem,
-}

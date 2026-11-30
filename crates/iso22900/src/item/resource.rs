@@ -130,8 +130,8 @@ impl OwnedResourceIdItem {
             let ids =
                 // SAFETY: `module` is an entry of the item's array, so by the invariant of
                 // `BorrowedResourceIdItem` it meets the invariant of `BorrowedResourceIdData`:
-                // `pResourceIdArray` is null or valid for `NumIds` `UNUM32`s. `ffi_slice` rejects null with a nonzero count, and the ids are copied
-                // right away.
+                // `pResourceIdArray` is null or valid for `NumIds` `UNUM32`s. `ffi_slice` rejects
+                // null with a nonzero count, and the ids are copied right away.
                 unsafe { ffi_slice(module.pResourceIdArray, module.NumIds, "resource id array") }?;
             let start = resource_id_data.len();
             resource_id_data.extend_from_slice(ids);

@@ -1,5 +1,3 @@
-use std::borrow::{Borrow, ToOwned};
-
 use super::*;
 
 const EVENT_ITEM_TYPE_MISMATCH: &str = "event item type does not carry the requested payload type";
@@ -103,27 +101,6 @@ impl BorrowedEventItem {
             E_PDU_IT::PDU_IT_ERROR => visitor.visit_error(self.error_data()?),
             E_PDU_IT::PDU_IT_INFO => visitor.visit_info(self.info_data()?),
             _ => Err(DPduApiError::Unsupported("event item type")),
-        }
-    }
-}
-
-impl Borrow<BorrowedEventItem> for OwnedEventItem {
-    fn borrow(&self) -> &BorrowedEventItem {
-        &self.borrowed
-    }
-}
-
-impl ToOwned for BorrowedEventItem {
-    type Owned = OwnedEventItem;
-
-    /// Copies the item's structure only, not the payload `pData` points to.
-    ///
-    /// The copy keeps the library's pointers, so it meets the invariant of [`BorrowedEventItem`]
-    /// only while the library item it was copied from is not destroyed; using it after that is
-    /// undefined behavior.
-    fn to_owned(&self) -> Self::Owned {
-        OwnedEventItem {
-            borrowed: BorrowedEventItem(self.0),
         }
     }
 }

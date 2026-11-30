@@ -85,9 +85,6 @@ impl BorrowedExtraInfoData {
 /// `pExtraInfo` is null or points to a live extra-info structure meeting the invariant of
 /// [`BorrowedExtraInfoData`], and its `RxFlag` and `TimestampFlags` each meet the invariant of
 /// [`BorrowedFlagData`] (their pointers are null or valid for their byte counts).
-///
-/// A copy of a result event made by `ToOwned for BorrowedEventItem` is shallow and meets this
-/// invariant only while the library item it was copied from is not destroyed.
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct BorrowedResultData(pub(crate) PDU_RESULT_DATA);

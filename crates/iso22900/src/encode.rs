@@ -159,7 +159,7 @@ fn vec_ptr<T>(items: &mut [T]) -> *mut c_void {
 #[repr(C, align(16))]
 struct Align16Chunk([u8; 16]);
 
-/// Byte-buffer storage for [`StructFieldStorage::VendorSpecific`], backed by
+/// Byte-buffer storage for [`StructFieldKind::VendorSpecific`], backed by
 /// a `Vec<Align16Chunk>` rather than a plain `Vec<u8>` so the allocation's
 /// actual alignment is 16 bytes regardless of its requested byte length.
 ///

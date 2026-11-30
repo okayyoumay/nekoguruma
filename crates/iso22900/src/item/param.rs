@@ -115,7 +115,8 @@ impl BorrowedParamItem {
         unsafe { ptr.as_ref() }
             // SAFETY: `d` is that structure, and `BorrowedBytefieldData` is `repr(transparent)`
             // over it (`TransparentOver` pair in `item.rs`), so the cast keeps the layout, the
-            // borrow and the wrapper's invariant, which the parameter item gives its payload.
+            // borrow and the wrapper's invariant, which the invariant of `BorrowedParamItem` states
+            // for a payload of this data type.
             .map(|d| unsafe {
                 &*(d as *const PDU_PARAM_BYTEFIELD_DATA as *const BorrowedBytefieldData)
             })
@@ -135,7 +136,8 @@ impl BorrowedParamItem {
         unsafe { ptr.as_ref() }
             // SAFETY: `d` is that structure, and `BorrowedLongfieldData` is `repr(transparent)`
             // over it (`TransparentOver` pair in `item.rs`), so the cast keeps the layout, the
-            // borrow and the wrapper's invariant, which the parameter item gives its payload.
+            // borrow and the wrapper's invariant, which the invariant of `BorrowedParamItem` states
+            // for a payload of this data type.
             .map(|d| unsafe {
                 &*(d as *const PDU_PARAM_LONGFIELD_DATA as *const BorrowedLongfieldData)
             })
@@ -155,7 +157,8 @@ impl BorrowedParamItem {
         unsafe { ptr.as_ref() }
             // SAFETY: `d` is that structure, and `BorrowedStructfieldData` is `repr(transparent)`
             // over it (`TransparentOver` pair in `item.rs`), so the cast keeps the layout, the
-            // borrow and the wrapper's invariant, which the parameter item gives its payload.
+            // borrow and the wrapper's invariant, which the invariant of `BorrowedParamItem` states
+            // for a payload of this data type.
             .map(|d| unsafe {
                 &*(d as *const PDU_PARAM_STRUCTFIELD_DATA as *const BorrowedStructfieldData)
             })

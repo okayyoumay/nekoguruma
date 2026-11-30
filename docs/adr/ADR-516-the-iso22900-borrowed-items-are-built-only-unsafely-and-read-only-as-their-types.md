@@ -46,7 +46,10 @@ rather than make the accessors `unsafe`.
    wrapper's invariant), so a cast of an entry cites the parent's rustdoc. There is no mutable
    counterpart, `transparent_mut`.
 5. **An item of an unknown type is not copied.** Copying a data item whose type the crate does
-   not know is refused, instead of keeping the library's payload pointer.
+   not know is refused, instead of keeping the library's payload pointer. A copy of an item either
+   copies what its pointers reach (the data, module, resource, unique-response and parameter
+   items) or does not exist (the event item has no owned copy), so no copy outlives the library
+   memory behind it.
 6. **Mutable access cannot replace a pointer, and none is public.** A `&mut` to a value that holds
    pointers (a payload structure, a `Borrowed*` wrapper, or a slice of them) would let safe code
    store a forged pointer or swap values between two items, so that one item ends up holding

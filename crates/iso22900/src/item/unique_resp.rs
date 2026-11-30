@@ -144,9 +144,10 @@ impl OwnedUniqueRespIdTableItem {
                 if param.ComParamDataType != E_PDU_PT::PDU_PT_STRUCTFIELD {
                     continue;
                 }
-                // SAFETY: `param` is an entry of an entry's parameter array, so by the invariants of
-                // the table item and of `BorrowedEcuUniqueRespData` it meets the invariant of
-                // `BorrowedParamItem` for as long as the table lives.
+                // SAFETY: `param` is an entry of an entry's parameter array, so by the invariants
+                // of the table item and of `BorrowedEcuUniqueRespData` it meets the invariant of
+                // `BorrowedParamItem` (nested payload clause included) for as long as the table
+                // lives.
                 let borrowed_param =
                     unsafe { transparent_ref::<PDU_PARAM_ITEM, BorrowedParamItem>(param) };
                 let struct_type = borrowed_param.structfield_data()?.param_struct_type();
@@ -221,9 +222,10 @@ impl OwnedUniqueRespIdTableItem {
             let start_index = param_items.len();
 
             for param in params {
-                // SAFETY: `param` is an entry of an entry's parameter array, so by the invariants of
-                // the table item and of `BorrowedEcuUniqueRespData` it meets the invariant of
-                // `BorrowedParamItem` for as long as the table lives.
+                // SAFETY: `param` is an entry of an entry's parameter array, so by the invariants
+                // of the table item and of `BorrowedEcuUniqueRespData` it meets the invariant of
+                // `BorrowedParamItem` (nested payload clause included) for as long as the table
+                // lives.
                 let borrowed_param =
                     unsafe { transparent_ref::<PDU_PARAM_ITEM, BorrowedParamItem>(param) };
                 let mut raw_param = *param;

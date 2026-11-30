@@ -44,8 +44,20 @@ pub(crate) unsafe fn ffi_slice<'a, T>(
 /// [`Vec::as_mut_ptr`] is not invalidated when the `Vec` moves, and `as_mut_ptr` creates no
 /// reference to the elements. The `Vec` holds exactly one element and nothing pushes to it, so it
 /// never reallocates.
-#[derive(Debug)]
 pub(crate) struct HeapCell<T>(Vec<T>);
+
+/// Prints the one value, as the `Box` this replaces did.
+impl<T: std::fmt::Debug> std::fmt::Debug for HeapCell<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.as_slice() {
+            [value] => value.fmt(f),
+            values => panic!(
+                "a HeapCell holds exactly one value, but this one holds {}",
+                values.len()
+            ),
+        }
+    }
+}
 
 impl<T> HeapCell<T> {
     pub(crate) fn new(value: T) -> Self {

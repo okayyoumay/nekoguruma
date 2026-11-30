@@ -135,7 +135,9 @@ impl StructFieldStorage {
     }
 }
 
-fn vec_ptr<T>(items: &mut [T]) -> *mut c_void {
+/// Null for an empty vector, else its buffer, taken with [`Vec::as_mut_ptr`] so that no `&mut` to
+/// the elements is created (ADR-516 item 7).
+fn vec_ptr<T>(items: &mut Vec<T>) -> *mut c_void {
     if items.is_empty() {
         ptr::null_mut()
     } else {

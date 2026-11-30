@@ -135,7 +135,7 @@ impl BorrowedParamItem {
     /// Interprets parameter payload pointer as a mutable T.
     ///
     /// Fails like [`BorrowedParamItem::data`].
-    pub fn data_mut<T: ParamPayload>(&mut self) -> Result<&mut T, DPduApiError> {
+    pub(crate) fn data_mut<T: ParamPayload>(&mut self) -> Result<&mut T, DPduApiError> {
         ensure_payload_type(
             &self.0.ComParamDataType,
             T::DATA_TYPES,
@@ -153,22 +153,15 @@ impl BorrowedParamItem {
             "com parameter bytefield payload",
         )?;
         let ptr = self.0.pComParamData.cast::<PDU_PARAM_BYTEFIELD_DATA>();
+        // SAFETY: `ensure_data_type` confirmed a bytefield parameter, so `pComParamData` is null
+        // (an error below) or points to a live `PDU_PARAM_BYTEFIELD_DATA` value (the invariant of
+        // `BorrowedParamItem`); the reference borrows `self`.
         unsafe { ptr.as_ref() }
+            // SAFETY: `d` is that structure, and `BorrowedBytefieldData` is `repr(transparent)`
+            // over it (`TransparentOver` pair in `item.rs`), so the cast keeps the layout, the
+            // borrow and the wrapper's invariant, which the parameter item gives its payload.
             .map(|d| unsafe {
                 &*(d as *const PDU_PARAM_BYTEFIELD_DATA as *const BorrowedBytefieldData)
-            })
-            .ok_or(DPduApiError::NullPointer("com parameter bytefield value"))
-    }
-
-    pub fn bytefield_data_mut(&mut self) -> Result<&mut BorrowedBytefieldData, DPduApiError> {
-        self.ensure_data_type(
-            E_PDU_PT::PDU_PT_BYTEFIELD,
-            "com parameter bytefield payload",
-        )?;
-        let ptr = self.0.pComParamData.cast::<PDU_PARAM_BYTEFIELD_DATA>();
-        unsafe { ptr.as_mut() }
-            .map(|d| unsafe {
-                &mut *(d as *mut PDU_PARAM_BYTEFIELD_DATA as *mut BorrowedBytefieldData)
             })
             .ok_or(DPduApiError::NullPointer("com parameter bytefield value"))
     }
@@ -180,22 +173,15 @@ impl BorrowedParamItem {
             "com parameter longfield payload",
         )?;
         let ptr = self.0.pComParamData.cast::<PDU_PARAM_LONGFIELD_DATA>();
+        // SAFETY: `ensure_data_type` confirmed a longfield parameter, so `pComParamData` is null
+        // (an error below) or points to a live `PDU_PARAM_LONGFIELD_DATA` value (the invariant of
+        // `BorrowedParamItem`); the reference borrows `self`.
         unsafe { ptr.as_ref() }
+            // SAFETY: `d` is that structure, and `BorrowedLongfieldData` is `repr(transparent)`
+            // over it (`TransparentOver` pair in `item.rs`), so the cast keeps the layout, the
+            // borrow and the wrapper's invariant, which the parameter item gives its payload.
             .map(|d| unsafe {
                 &*(d as *const PDU_PARAM_LONGFIELD_DATA as *const BorrowedLongfieldData)
-            })
-            .ok_or(DPduApiError::NullPointer("com parameter longfield value"))
-    }
-
-    pub fn longfield_data_mut(&mut self) -> Result<&mut BorrowedLongfieldData, DPduApiError> {
-        self.ensure_data_type(
-            E_PDU_PT::PDU_PT_LONGFIELD,
-            "com parameter longfield payload",
-        )?;
-        let ptr = self.0.pComParamData.cast::<PDU_PARAM_LONGFIELD_DATA>();
-        unsafe { ptr.as_mut() }
-            .map(|d| unsafe {
-                &mut *(d as *mut PDU_PARAM_LONGFIELD_DATA as *mut BorrowedLongfieldData)
             })
             .ok_or(DPduApiError::NullPointer("com parameter longfield value"))
     }
@@ -207,22 +193,15 @@ impl BorrowedParamItem {
             "com parameter structfield payload",
         )?;
         let ptr = self.0.pComParamData.cast::<PDU_PARAM_STRUCTFIELD_DATA>();
+        // SAFETY: `ensure_data_type` confirmed a structfield parameter, so `pComParamData` is null
+        // (an error below) or points to a live `PDU_PARAM_STRUCTFIELD_DATA` value (the invariant of
+        // `BorrowedParamItem`); the reference borrows `self`.
         unsafe { ptr.as_ref() }
+            // SAFETY: `d` is that structure, and `BorrowedStructfieldData` is `repr(transparent)`
+            // over it (`TransparentOver` pair in `item.rs`), so the cast keeps the layout, the
+            // borrow and the wrapper's invariant, which the parameter item gives its payload.
             .map(|d| unsafe {
                 &*(d as *const PDU_PARAM_STRUCTFIELD_DATA as *const BorrowedStructfieldData)
-            })
-            .ok_or(DPduApiError::NullPointer("com parameter structfield value"))
-    }
-
-    pub fn structfield_data_mut(&mut self) -> Result<&mut BorrowedStructfieldData, DPduApiError> {
-        self.ensure_data_type(
-            E_PDU_PT::PDU_PT_STRUCTFIELD,
-            "com parameter structfield payload",
-        )?;
-        let ptr = self.0.pComParamData.cast::<PDU_PARAM_STRUCTFIELD_DATA>();
-        unsafe { ptr.as_mut() }
-            .map(|d| unsafe {
-                &mut *(d as *mut PDU_PARAM_STRUCTFIELD_DATA as *mut BorrowedStructfieldData)
             })
             .ok_or(DPduApiError::NullPointer("com parameter structfield value"))
     }
@@ -239,25 +218,6 @@ impl BorrowedParamItem {
             E_PDU_PT::PDU_PT_BYTEFIELD => visitor.visit_bytefield(self.bytefield_data()?),
             E_PDU_PT::PDU_PT_STRUCTFIELD => visitor.visit_structfield(self.structfield_data()?),
             E_PDU_PT::PDU_PT_LONGFIELD => visitor.visit_longfield(self.longfield_data()?),
-            _ => Err(DPduApiError::Unsupported("com parameter data type")),
-        }
-    }
-
-    /// Dispatches mutable parameter payload to a visitor.
-    pub fn visit_mut<V: ParamItemVisitorMut>(
-        &mut self,
-        visitor: &mut V,
-    ) -> Result<V::Output, DPduApiError> {
-        match self.0.ComParamDataType {
-            E_PDU_PT::PDU_PT_UNUM8 => visitor.visit_unum8(self.unum8_data_mut()?),
-            E_PDU_PT::PDU_PT_SNUM8 => visitor.visit_snum8(self.snum8_data_mut()?),
-            E_PDU_PT::PDU_PT_UNUM16 => visitor.visit_unum16(self.unum16_data_mut()?),
-            E_PDU_PT::PDU_PT_SNUM16 => visitor.visit_snum16(self.snum16_data_mut()?),
-            E_PDU_PT::PDU_PT_UNUM32 => visitor.visit_unum32(self.unum32_data_mut()?),
-            E_PDU_PT::PDU_PT_SNUM32 => visitor.visit_snum32(self.snum32_data_mut()?),
-            E_PDU_PT::PDU_PT_BYTEFIELD => visitor.visit_bytefield(self.bytefield_data_mut()?),
-            E_PDU_PT::PDU_PT_STRUCTFIELD => visitor.visit_structfield(self.structfield_data_mut()?),
-            E_PDU_PT::PDU_PT_LONGFIELD => visitor.visit_longfield(self.longfield_data_mut()?),
             _ => Err(DPduApiError::Unsupported("com parameter data type")),
         }
     }
@@ -494,6 +454,9 @@ mod tests {
     }
 
     fn vendor_struct_type(raw: u32) -> T_PDU_CPST {
+        // SAFETY: `T_PDU_CPST` is a `repr(transparent)` newtype over a 32-bit `c_uint` (vendor
+        // codes are not enum variants), so every `u32` bit pattern is a valid value and the sizes
+        // match.
         unsafe { std::mem::transmute_copy::<u32, T_PDU_CPST>(&raw) }
     }
 
@@ -569,11 +532,15 @@ mod tests {
         let owned = OwnedParamItem::from_borrowed(&borrowed).expect("clone should succeed");
         let ptr_before = owned.borrowed.0.pComParamData.cast::<u32>();
         assert!(!ptr_before.is_null());
+        // SAFETY: `ptr_before` was asserted non-null and points to the boxed `u32` that `owned`
+        // stores as its parameter storage; `owned` is live.
         assert_eq!(unsafe { *ptr_before }, 0x1122_3344);
 
         let owned = move_value(owned);
         let ptr_after = owned.borrowed.0.pComParamData.cast::<u32>();
         assert_eq!(ptr_after, ptr_before);
+        // SAFETY: `ptr_after` equals `ptr_before` (asserted): moving `owned` leaves the box's heap
+        // value in place, and `owned` is still live.
         assert_eq!(unsafe { *ptr_after }, 0x1122_3344);
     }
 
@@ -630,6 +597,9 @@ mod tests {
             OwnedParamItem::from_borrowed_parts_with_vendor_entry_size(&borrowed, 2)
                 .expect("vendor structfield clone should succeed with entry size");
 
+        // SAFETY: `raw` was built by `from_borrowed_parts_with_vendor_entry_size` for a
+        // structfield, so `pComParamData` points to the boxed `PDU_PARAM_STRUCTFIELD_DATA` held by
+        // `storage`, which is dropped only after this read.
         let raw_meta = unsafe { &*raw.pComParamData.cast::<PDU_PARAM_STRUCTFIELD_DATA>() };
         assert_eq!(
             raw_meta.ComParamStructType,

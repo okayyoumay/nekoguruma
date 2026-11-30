@@ -45,6 +45,15 @@ rather than make the accessors `unsafe`.
    call says why its value meets it.
 5. **An item of an unknown type is not copied.** Copying a data item whose type the crate does
    not know is refused, instead of keeping the library's payload pointer.
+6. **Mutable access cannot replace a pointer.** A `&mut` to a value that holds pointers (a
+   payload structure, a `Borrowed*` wrapper, or a slice of them) would let safe code store a
+   forged pointer or swap values between two items, so that one item ends up holding another's
+   memory. No public function returns one: the generic `data_mut::<T>()` of the data and event
+   items, their typed `*_data_mut` accessors, the `*_mut` accessors of the entries, parameters,
+   modules, certificates and flags, the `visit_mut` methods and their visitor traits are removed,
+   and the parameter item's `data_mut::<T>()` is crate-private, used only by its scalar
+   accessors. What stays public changes no pointer: the setters of scalar fields, the scalar
+   parameter values, and `&mut` views of the bytes or numbers a buffer holds, within its length.
 
 ## Consequences
 

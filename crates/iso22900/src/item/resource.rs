@@ -4,6 +4,9 @@ use super::*;
 
 impl BorrowedResourceStatusItem {
     pub(crate) fn entries_raw(&self) -> Result<&[PDU_RSC_STATUS_DATA], DPduApiError> {
+        // SAFETY: `self` meets the invariant of `BorrowedResourceStatusItem`, so
+        // `pResourceStatusData` is null or points to `NumEntries` status entries; `ffi_slice`
+        // rejects null with a nonzero count, and the slice borrows `self`.
         unsafe {
             ffi_slice(
                 self.0.pResourceStatusData,
@@ -16,20 +19,12 @@ impl BorrowedResourceStatusItem {
     /// Returns immutable resource-status entries.
     pub fn entries(&self) -> Result<&[BorrowedResourceStatusData], DPduApiError> {
         let raw = self.entries_raw()?;
+        // SAFETY: `BorrowedResourceStatusData` is `repr(transparent)` over `PDU_RSC_STATUS_DATA`
+        // (`TransparentOver` pair in `item.rs`), and `raw` is `self`'s entry array with its length
+        // and borrow of `self`.
         Ok(unsafe {
             std::slice::from_raw_parts(raw.as_ptr() as *const BorrowedResourceStatusData, raw.len())
         })
-    }
-
-    /// Returns mutable resource-status entries.
-    pub fn entries_mut(&mut self) -> Result<&mut [BorrowedResourceStatusData], DPduApiError> {
-        unsafe {
-            ffi_slice_mut(
-                self.0.pResourceStatusData as *mut BorrowedResourceStatusData,
-                self.0.NumEntries,
-                "resource status data array",
-            )
-        }
     }
 }
 
@@ -95,6 +90,9 @@ impl ToOwned for BorrowedResourceStatusItem {
 
 impl BorrowedResourceIdItem {
     pub(crate) fn modules_raw(&self) -> Result<&[PDU_RSC_ID_ITEM_DATA], DPduApiError> {
+        // SAFETY: `self` meets the invariant of `BorrowedResourceIdItem`, so `pResourceIdDataArray`
+        // is null or points to `NumModules` module entries; `ffi_slice` rejects null with a nonzero
+        // count, and the slice borrows `self`.
         unsafe {
             ffi_slice(
                 self.0.pResourceIdDataArray,
@@ -107,20 +105,12 @@ impl BorrowedResourceIdItem {
     /// Returns immutable module/resource-id groups.
     pub fn modules(&self) -> Result<&[BorrowedResourceIdData], DPduApiError> {
         let raw = self.modules_raw()?;
+        // SAFETY: `BorrowedResourceIdData` is `repr(transparent)` over `PDU_RSC_ID_ITEM_DATA`
+        // (`TransparentOver` pair in `item.rs`), and `raw` is `self`'s module array with its length
+        // and borrow of `self`.
         Ok(unsafe {
             std::slice::from_raw_parts(raw.as_ptr() as *const BorrowedResourceIdData, raw.len())
         })
-    }
-
-    /// Returns mutable module/resource-id groups.
-    pub fn modules_mut(&mut self) -> Result<&mut [BorrowedResourceIdData], DPduApiError> {
-        unsafe {
-            ffi_slice_mut(
-                self.0.pResourceIdDataArray as *mut BorrowedResourceIdData,
-                self.0.NumModules,
-                "resource id data array",
-            )
-        }
     }
 }
 
@@ -136,6 +126,10 @@ impl OwnedResourceIdItem {
 
         for module in modules {
             let ids =
+                // SAFETY: `module` is an entry of the item's array, so it meets the invariant of
+                // `BorrowedResourceIdData`: `pResourceIdArray` is null or valid for `NumIds`
+                // `UNUM32`s. `ffi_slice` rejects null with a nonzero count, and the ids are copied
+                // right away.
                 unsafe { ffi_slice(module.pResourceIdArray, module.NumIds, "resource id array") }?;
             let start = resource_id_data.len();
             resource_id_data.extend_from_slice(ids);
@@ -145,6 +139,10 @@ impl OwnedResourceIdItem {
                 pResourceIdArray: if ids.is_empty() {
                     std::ptr::null_mut()
                 } else {
+                    // SAFETY: `ids` is non-empty, so `extend_from_slice` just made `start <
+                    // resource_id_data.len()`, and `add(start)` stays inside the allocation. The
+                    // capacity reserved for the sum of every `NumIds` means no later
+                    // `extend_from_slice` reallocates, so the pointer stays valid.
                     unsafe { resource_id_data.as_mut_ptr().add(start) }
                 },
             });
@@ -187,6 +185,9 @@ impl ToOwned for BorrowedResourceIdItem {
 
 impl BorrowedResourceConflictItem {
     pub(crate) fn entries_raw(&self) -> Result<&[PDU_RSC_CONFLICT_DATA], DPduApiError> {
+        // SAFETY: `self` meets the invariant of `BorrowedResourceConflictItem`, so
+        // `pRscConflictData` is null or points to `NumEntries` conflict entries; `ffi_slice`
+        // rejects null with a nonzero count, and the slice borrows `self`.
         unsafe {
             ffi_slice(
                 self.0.pRscConflictData,
@@ -199,23 +200,15 @@ impl BorrowedResourceConflictItem {
     /// Returns immutable conflicting-resource entries.
     pub fn entries(&self) -> Result<&[BorrowedResourceConflictData], DPduApiError> {
         let raw = self.entries_raw()?;
+        // SAFETY: `BorrowedResourceConflictData` is `repr(transparent)` over
+        // `PDU_RSC_CONFLICT_DATA` (`TransparentOver` pair in `item.rs`), and `raw` is `self`'s
+        // entry array with its length and borrow of `self`.
         Ok(unsafe {
             std::slice::from_raw_parts(
                 raw.as_ptr() as *const BorrowedResourceConflictData,
                 raw.len(),
             )
         })
-    }
-
-    /// Returns mutable conflicting-resource entries.
-    pub fn entries_mut(&mut self) -> Result<&mut [BorrowedResourceConflictData], DPduApiError> {
-        unsafe {
-            ffi_slice_mut(
-                self.0.pRscConflictData as *mut BorrowedResourceConflictData,
-                self.0.NumEntries,
-                "conflicting resource data array",
-            )
-        }
     }
 }
 
@@ -266,11 +259,15 @@ mod tests {
         let mut owned = OwnedResourceStatusItem::from_entries([(ModuleHandle(1), ResourceId(2))]);
         let ptr_before = owned.as_mut_raw().pResourceStatusData;
         assert!(!ptr_before.is_null());
+        // SAFETY: `ptr_before` was asserted non-null and points to the first of the one status
+        // entry `owned` stores in its vector; `owned` is live.
         assert_eq!(unsafe { (*ptr_before).ResourceId }, 2);
 
         let mut owned = move_value(owned);
         let ptr_after = owned.as_mut_raw().pResourceStatusData;
         assert_eq!(ptr_after, ptr_before);
+        // SAFETY: `ptr_after` equals `ptr_before` (asserted): moving `owned` leaves the vector's
+        // heap allocation in place, and `owned` is still live.
         assert_eq!(unsafe { (*ptr_after).hMod }, 1);
     }
 
@@ -291,15 +288,23 @@ mod tests {
         let owned = OwnedResourceIdItem::from_borrowed(&borrowed).expect("clone should succeed");
         let ptr_before = owned.borrowed.0.pResourceIdDataArray;
         assert!(!ptr_before.is_null());
+        // SAFETY: `ptr_before` was asserted non-null and points to the first module entry in the
+        // `module_data` vector `owned` stores; `owned` is live.
         let nested_before = unsafe { (*ptr_before).pResourceIdArray };
         assert!(!nested_before.is_null());
+        // SAFETY: `nested_before` was asserted non-null and points into `owned`'s
+        // `resource_id_data`, whose first element is the id 10 copied from `ids`.
         assert_eq!(unsafe { *nested_before }, 10);
 
         let owned = move_value(owned);
         let ptr_after = owned.borrowed.0.pResourceIdDataArray;
         assert_eq!(ptr_after, ptr_before);
+        // SAFETY: `ptr_after` equals `ptr_before` (asserted), the unmoved `module_data` allocation
+        // of the live `owned`, which has one entry.
         let nested_after = unsafe { (*ptr_after).pResourceIdArray };
         assert_eq!(nested_after, nested_before);
+        // SAFETY: `nested_after` equals `nested_before` (asserted) and the entry's `NumIds` is 2,
+        // so offset 1 is the second element of `owned`'s `resource_id_data` allocation.
         assert_eq!(unsafe { *nested_after.add(1) }, 20);
     }
 
@@ -319,11 +324,15 @@ mod tests {
             OwnedResourceConflictItem::from_borrowed(&borrowed).expect("clone should succeed");
         let ptr_before = owned.borrowed.0.pRscConflictData;
         assert!(!ptr_before.is_null());
+        // SAFETY: `ptr_before` was asserted non-null and points to the first of the one conflict
+        // entry `owned` stores in its vector; `owned` is live.
         assert_eq!(unsafe { (*ptr_before).ResourceId }, 4);
 
         let owned = move_value(owned);
         let ptr_after = owned.borrowed.0.pRscConflictData;
         assert_eq!(ptr_after, ptr_before);
+        // SAFETY: `ptr_after` equals `ptr_before` (asserted): moving `owned` leaves the vector's
+        // heap allocation in place, and `owned` is still live.
         assert_eq!(unsafe { (*ptr_after).hMod }, 3);
     }
 }

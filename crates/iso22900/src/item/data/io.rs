@@ -45,6 +45,9 @@ impl BorrowedIoProgVoltageData {
 }
 
 /// IO-control payload for byte arrays.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `pData` is null or valid for `DataSize` bytes.
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct BorrowedIoByteArrayData(pub(crate) PDU_IO_BYTEARRAY_DATA);
@@ -57,6 +60,9 @@ impl BorrowedIoByteArrayData {
 
     /// Returns immutable byte-array payload.
     pub fn data_bytes(&self) -> Result<&[u8], DPduApiError> {
+        // SAFETY: `self` meets the invariant of `BorrowedIoByteArrayData`, so `pData` is null or
+        // valid for `DataSize` bytes; `ffi_slice` rejects null with a nonzero size, and the slice
+        // borrows `self`.
         unsafe {
             ffi_slice(
                 self.0.pData.cast::<u8>(),
@@ -68,6 +74,8 @@ impl BorrowedIoByteArrayData {
 
     /// Returns mutable byte-array payload.
     pub fn data_bytes_mut(&mut self) -> Result<&mut [u8], DPduApiError> {
+        // SAFETY: As in `data_bytes`: `pData` is valid for `DataSize` bytes, and `&mut self` is the
+        // only path to them while the slice lives.
         unsafe {
             ffi_slice_mut(
                 self.0.pData.cast::<u8>(),
@@ -121,6 +129,10 @@ impl BorrowedIoFilterData {
 }
 
 /// IO-control payload containing filter list.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `pFilterData` is null or points to `NumFilterEntries` filter
+/// entries.
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct BorrowedIoFilterListData(pub(crate) PDU_IO_FILTER_LIST);
@@ -133,6 +145,9 @@ impl BorrowedIoFilterListData {
 
     /// Returns immutable filter entries.
     pub fn entries(&self) -> Result<&[BorrowedIoFilterData], DPduApiError> {
+        // SAFETY: `self` meets the invariant of `BorrowedIoFilterListData`, so `pFilterData` is
+        // null or points to `NumFilterEntries` filter entries; `ffi_slice` rejects null with a
+        // nonzero count.
         let raw = unsafe {
             ffi_slice(
                 self.0.pFilterData,
@@ -140,20 +155,12 @@ impl BorrowedIoFilterListData {
                 "io filter entries",
             )
         }?;
+        // SAFETY: `BorrowedIoFilterData` is `repr(transparent)` over `PDU_IO_FILTER_DATA`
+        // (`TransparentOver` pair in `item.rs`), and `raw` is `self`'s entry array with its length
+        // and borrow of `self`.
         Ok(unsafe {
             std::slice::from_raw_parts(raw.as_ptr() as *const BorrowedIoFilterData, raw.len())
         })
-    }
-
-    /// Returns mutable filter entries.
-    pub fn entries_mut(&mut self) -> Result<&mut [BorrowedIoFilterData], DPduApiError> {
-        unsafe {
-            ffi_slice_mut(
-                self.0.pFilterData as *mut BorrowedIoFilterData,
-                self.0.NumFilterEntries,
-                "io filter entries",
-            )
-        }
     }
 }
 
@@ -185,6 +192,10 @@ impl BorrowedIoEventQueuePropertyData {
 }
 
 /// IP address entry used by IO vehicle-id request payloads.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `pAddress` is null or points to the 4 or 16 address bytes that
+/// `IpVersion` names.
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct BorrowedIoIpAddrInfo(pub(crate) PDU_IP_ADDR_INFO);
@@ -206,17 +217,26 @@ impl BorrowedIoIpAddrInfo {
     /// Returns immutable address bytes.
     pub fn address_bytes(&self) -> Result<&[u8], DPduApiError> {
         let len = self.address_size()?;
+        // SAFETY: `address_size` chose `len` from `IpVersion` (4 or 16 bytes), the size the
+        // invariant of `BorrowedIoIpAddrInfo` gives `pAddress`; `ffi_slice` rejects null, and the
+        // slice borrows `self`.
         unsafe { ffi_slice(self.0.pAddress.cast::<u8>(), len, "ip address bytes") }
     }
 
     /// Returns mutable address bytes.
     pub fn address_bytes_mut(&mut self) -> Result<&mut [u8], DPduApiError> {
         let len = self.address_size()?;
+        // SAFETY: As in `address_bytes`: `pAddress` is valid for the `len` bytes `IpVersion` names,
+        // and `&mut self` is the only path to them while the slice lives.
         unsafe { ffi_slice_mut(self.0.pAddress.cast::<u8>(), len, "ip address bytes") }
     }
 }
 
 /// IO-control payload for vehicle-id request settings.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `PreselectionValue` is null or a NUL-terminated string, and
+/// `pDestinationAddresses` is null or points to `NumDestinationAddresses` address entries.
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct BorrowedIoVehicleIdRequestData(pub(crate) PDU_IO_VEHICLE_ID_REQUEST);
@@ -237,6 +257,9 @@ impl BorrowedIoVehicleIdRequestData {
         if self.0.PreselectionValue.is_null() {
             None
         } else {
+            // SAFETY: `PreselectionValue` is non-null (checked above) and, by the invariant of
+            // `BorrowedIoVehicleIdRequestData`, points to a NUL-terminated string that lives as
+            // long as `self`; the `&str` borrows `self`.
             unsafe {
                 std::ffi::CStr::from_ptr(self.0.PreselectionValue)
                     .to_str()
@@ -272,6 +295,9 @@ impl BorrowedIoVehicleIdRequestData {
 
     /// Returns immutable destination address entries.
     pub fn destination_addresses(&self) -> Result<&[BorrowedIoIpAddrInfo], DPduApiError> {
+        // SAFETY: `self` meets the invariant of `BorrowedIoVehicleIdRequestData`, so
+        // `pDestinationAddresses` is null or points to `NumDestinationAddresses` address entries;
+        // `ffi_slice` rejects null with a nonzero count.
         let raw = unsafe {
             ffi_slice(
                 self.0.pDestinationAddresses,
@@ -279,6 +305,9 @@ impl BorrowedIoVehicleIdRequestData {
                 "vehicle id destination addresses",
             )
         }?;
+        // SAFETY: `BorrowedIoIpAddrInfo` is `repr(transparent)` over `PDU_IP_ADDR_INFO`
+        // (`TransparentOver` pair in `item.rs`), and `raw` is `self`'s address array with its
+        // length and borrow of `self`.
         Ok(unsafe {
             std::slice::from_raw_parts(raw.as_ptr() as *const BorrowedIoIpAddrInfo, raw.len())
         })
@@ -288,6 +317,9 @@ impl BorrowedIoVehicleIdRequestData {
     pub fn destination_addresses_mut(
         &mut self,
     ) -> Result<&mut [BorrowedIoIpAddrInfo], DPduApiError> {
+        // SAFETY: `pDestinationAddresses` is null or valid for `NumDestinationAddresses` entries,
+        // as in `destination_addresses`; the cast is to the `repr(transparent)` wrapper, and `&mut
+        // self` is the only path to the array.
         unsafe {
             ffi_slice_mut(
                 self.0.pDestinationAddresses as *mut BorrowedIoIpAddrInfo,
@@ -400,6 +432,9 @@ impl BorrowedIoEntityStatusData {
 }
 
 /// IO-control payload for a single TLS certificate.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `CertBuffer` is null or valid for `CertLen` bytes.
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct BorrowedIoTlsCertData(pub(crate) PDU_IO_TLS_CERT_DATA);
@@ -412,6 +447,9 @@ impl BorrowedIoTlsCertData {
 
     /// Returns immutable certificate bytes.
     pub fn cert_bytes(&self) -> Result<&[u8], DPduApiError> {
+        // SAFETY: `self` meets the invariant of `BorrowedIoTlsCertData`, so `CertBuffer` is null or
+        // valid for `CertLen` bytes; `ffi_slice` rejects null with a nonzero length, and the slice
+        // borrows `self`.
         unsafe {
             ffi_slice(
                 self.0.CertBuffer.cast::<u8>(),
@@ -423,6 +461,8 @@ impl BorrowedIoTlsCertData {
 
     /// Returns mutable certificate bytes.
     pub fn cert_bytes_mut(&mut self) -> Result<&mut [u8], DPduApiError> {
+        // SAFETY: As in `cert_bytes`: `CertBuffer` is valid for `CertLen` bytes, and `&mut self` is
+        // the only path to them while the slice lives.
         unsafe {
             ffi_slice_mut(
                 self.0.CertBuffer.cast::<u8>(),
@@ -434,6 +474,10 @@ impl BorrowedIoTlsCertData {
 }
 
 /// IO-control payload for one TLS certificate chain.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `pTlsCertData` is null or points to `NumCertificates`
+/// certificate entries.
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct BorrowedIoTlsCertChainData(pub(crate) PDU_IO_TLS_CERT_CHAIN_DATA);
@@ -446,6 +490,9 @@ impl BorrowedIoTlsCertChainData {
 
     /// Returns immutable certificate entries.
     pub fn certificates(&self) -> Result<&[BorrowedIoTlsCertData], DPduApiError> {
+        // SAFETY: `self` meets the invariant of `BorrowedIoTlsCertChainData`, so `pTlsCertData` is
+        // null or points to `NumCertificates` certificate entries; `ffi_slice` rejects null with a
+        // nonzero count.
         let raw = unsafe {
             ffi_slice(
                 self.0.pTlsCertData,
@@ -453,24 +500,20 @@ impl BorrowedIoTlsCertChainData {
                 "tls cert chain data",
             )
         }?;
+        // SAFETY: `BorrowedIoTlsCertData` is `repr(transparent)` over `PDU_IO_TLS_CERT_DATA`
+        // (`TransparentOver` pair in `item.rs`), and `raw` is `self`'s certificate array with its
+        // length and borrow of `self`.
         Ok(unsafe {
             std::slice::from_raw_parts(raw.as_ptr() as *const BorrowedIoTlsCertData, raw.len())
         })
     }
-
-    /// Returns mutable certificate entries.
-    pub fn certificates_mut(&mut self) -> Result<&mut [BorrowedIoTlsCertData], DPduApiError> {
-        unsafe {
-            ffi_slice_mut(
-                self.0.pTlsCertData as *mut BorrowedIoTlsCertData,
-                self.0.NumCertificates,
-                "tls cert chain data",
-            )
-        }
-    }
 }
 
 /// IO-control payload containing certificate chains.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `pTlsCertChainData` is null or points to `NumCertChains` chain
+/// entries.
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct BorrowedIoTlsCertificateData(pub(crate) PDU_IO_TLS_CERTIFICATE);
@@ -483,6 +526,9 @@ impl BorrowedIoTlsCertificateData {
 
     /// Returns immutable certificate chain entries.
     pub fn cert_chains(&self) -> Result<&[BorrowedIoTlsCertChainData], DPduApiError> {
+        // SAFETY: `self` meets the invariant of `BorrowedIoTlsCertificateData`, so
+        // `pTlsCertChainData` is null or points to `NumCertChains` chain entries; `ffi_slice`
+        // rejects null with a nonzero count.
         let raw = unsafe {
             ffi_slice(
                 self.0.pTlsCertChainData,
@@ -490,19 +536,11 @@ impl BorrowedIoTlsCertificateData {
                 "tls cert chain list",
             )
         }?;
+        // SAFETY: `BorrowedIoTlsCertChainData` is `repr(transparent)` over
+        // `PDU_IO_TLS_CERT_CHAIN_DATA` (`TransparentOver` pair in `item.rs`), and `raw` is `self`'s
+        // chain array with its length and borrow of `self`.
         Ok(unsafe {
             std::slice::from_raw_parts(raw.as_ptr() as *const BorrowedIoTlsCertChainData, raw.len())
         })
-    }
-
-    /// Returns mutable certificate chain entries.
-    pub fn cert_chains_mut(&mut self) -> Result<&mut [BorrowedIoTlsCertChainData], DPduApiError> {
-        unsafe {
-            ffi_slice_mut(
-                self.0.pTlsCertChainData as *mut BorrowedIoTlsCertChainData,
-                self.0.NumCertChains,
-                "tls cert chain list",
-            )
-        }
     }
 }

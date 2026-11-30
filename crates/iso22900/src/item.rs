@@ -51,6 +51,9 @@ fn clone_c_string(ptr: *const CHAR8) -> Option<CString> {
     if ptr.is_null() {
         None
     } else {
+        // SAFETY: `ptr` is non-null (checked above). Every caller passes a name pointer out of an
+        // item the library returned or a builder of this crate made; it points to a
+        // NUL-terminated string that outlives this call, and the bytes are copied.
         Some(unsafe { CStr::from_ptr(ptr) }.to_owned())
     }
 }
@@ -141,26 +144,23 @@ unsafe fn transparent_ref<T, U: TransparentOver<T>>(value: &T) -> &U {
     unsafe { &*(value as *const T as *const U) }
 }
 
-/// Views `value` as the wrapper `U` over it, exclusively.
-///
-/// # Safety
-///
-/// As for [`transparent_ref`].
-unsafe fn transparent_mut<T, U: TransparentOver<T>>(value: &mut T) -> &mut U {
-    // SAFETY: as in `transparent_ref`; the exclusive borrow is passed on unchanged.
-    unsafe { &mut *(value as *mut T as *mut U) }
-}
-
 // --- Struct declarations for item types whose impls live in the submodules above ---
 
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed wrapper for one unique-response table ECU entry.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `pParams` is null or points to `NumParamItems` parameter items.
 pub struct BorrowedEcuUniqueRespData(pub(crate) PDU_ECU_UNIQUE_RESP_DATA);
 
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed resource-status item returned by the native API.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `pResourceStatusData` is null or points to `NumEntries` status
+/// entries.
 pub struct BorrowedResourceStatusItem(pub(crate) PDU_RSC_STATUS_ITEM);
 
 #[derive(Debug)]
@@ -173,6 +173,10 @@ pub struct OwnedResourceStatusItem {
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed resource-id item returned by the native API.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `pResourceIdDataArray` is null or points to `NumModules` module
+/// entries.
 pub struct BorrowedResourceIdItem(pub(crate) PDU_RSC_ID_ITEM);
 
 #[derive(Debug)]
@@ -186,6 +190,10 @@ pub struct OwnedResourceIdItem {
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed resource-conflict item returned by the native API.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `pRscConflictData` is null or points to `NumEntries` conflict
+/// entries.
 pub struct BorrowedResourceConflictItem(pub(crate) PDU_RSC_CONFLICT_ITEM);
 
 #[derive(Debug)]
@@ -238,6 +246,10 @@ pub struct OwnedParamItem {
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed unique-response-id table item returned by the native API.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `pUniqueData` is null or points to `NumEntries` entries, each
+/// meeting the invariant of [`BorrowedEcuUniqueRespData`].
 pub struct BorrowedUniqueRespIdTableItem(pub(crate) PDU_UNIQUE_RESP_ID_TABLE_ITEM);
 
 #[derive(Debug)]

@@ -77,7 +77,7 @@ jobs:
           else
             echo audit=false >> "$GITHUB_OUTPUT"
           fi
-          if grep -qE '^crates/iso22900(-sys)?/' <<< "$files"; then
+          if grep -qE '^crates/iso22900(-sys)?/|^\.github/workflows/ci\.yml$' <<< "$files"; then
             echo iso22900=true >> "$GITHUB_OUTPUT"
           else
             echo iso22900=false >> "$GITHUB_OUTPUT"
@@ -376,7 +376,7 @@ jobs:
   # reasons with; the symbolic alignment check judges a pointer by the alignment its allocation was
   # declared with rather than by the address it happened to get, so a byte buffer read as a wider
   # type fails whatever the allocator returned. Runs on main and on pull requests that change
-  # `crates/iso22900/` or `crates/iso22900-sys/`; not a required check, so a broken nightly shows
+  # `crates/iso22900/`, `crates/iso22900-sys/` or this workflow; not a required check, so a broken nightly shows
   # red without blocking a merge.
   miri:
     needs: changes

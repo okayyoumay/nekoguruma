@@ -20,6 +20,9 @@ impl BorrowedEcuUniqueRespData {
     }
 
     pub(crate) fn params_raw(&self) -> Result<&[PDU_PARAM_ITEM], DPduApiError> {
+        // SAFETY: `self` meets the invariant of `BorrowedEcuUniqueRespData`, so `pParams` is null
+        // or points to `NumParamItems` parameter items; `ffi_slice` rejects null with a nonzero
+        // count, and the slice borrows `self`.
         unsafe {
             ffi_slice(
                 self.0.pParams,
@@ -32,7 +35,11 @@ impl BorrowedEcuUniqueRespData {
     /// Returns immutable COM parameter entries for this unique response.
     pub fn params(&self) -> Result<&[BorrowedParamItem], DPduApiError> {
         let raw_slice = self.params_raw()?;
-        // Safety: BorrowedParamItem is #[repr(transparent)] over PDU_PARAM_ITEM
+        // SAFETY: `BorrowedParamItem` is `repr(transparent)` over `PDU_PARAM_ITEM`
+        // (`TransparentOver` pair in `item.rs`), and `raw_slice` is `self`'s parameter array with
+        // its length and borrow of `self`. The invariant of `BorrowedEcuUniqueRespData` states
+        // that each parameter meets the invariant of `BorrowedParamItem`, so each cast element
+        // meets its wrapper's invariant.
         Ok(unsafe {
             std::slice::from_raw_parts(
                 raw_slice.as_ptr() as *const BorrowedParamItem,
@@ -40,22 +47,13 @@ impl BorrowedEcuUniqueRespData {
             )
         })
     }
-
-    /// Returns mutable COM parameter entries for this unique response.
-    pub fn params_mut(&mut self) -> Result<&mut [BorrowedParamItem], DPduApiError> {
-        // Safety: BorrowedParamItem is #[repr(transparent)] over PDU_PARAM_ITEM
-        unsafe {
-            ffi_slice_mut(
-                self.0.pParams as *mut BorrowedParamItem,
-                self.0.NumParamItems,
-                "unique response params array",
-            )
-        }
-    }
 }
 
 impl BorrowedUniqueRespIdTableItem {
     pub(crate) fn entries_raw(&self) -> Result<&[PDU_ECU_UNIQUE_RESP_DATA], DPduApiError> {
+        // SAFETY: `self` meets the invariant of `BorrowedUniqueRespIdTableItem`, so `pUniqueData`
+        // is null or points to `NumEntries` entries; `ffi_slice` rejects null with a nonzero count,
+        // and the slice borrows `self`.
         unsafe {
             ffi_slice(
                 self.0.pUniqueData,
@@ -68,20 +66,12 @@ impl BorrowedUniqueRespIdTableItem {
     /// Returns immutable unique-response entries.
     pub fn entries(&self) -> Result<&[BorrowedEcuUniqueRespData], DPduApiError> {
         let raw = self.entries_raw()?;
+        // SAFETY: `BorrowedEcuUniqueRespData` is `repr(transparent)` over
+        // `PDU_ECU_UNIQUE_RESP_DATA` (`TransparentOver` pair in `item.rs`), and `raw` is `self`'s
+        // entry array with its length and borrow of `self`.
         Ok(unsafe {
             std::slice::from_raw_parts(raw.as_ptr() as *const BorrowedEcuUniqueRespData, raw.len())
         })
-    }
-
-    /// Returns mutable unique-response entries.
-    pub fn entries_mut(&mut self) -> Result<&mut [BorrowedEcuUniqueRespData], DPduApiError> {
-        unsafe {
-            ffi_slice_mut(
-                self.0.pUniqueData as *mut BorrowedEcuUniqueRespData,
-                self.0.NumEntries,
-                "unique response data array",
-            )
-        }
     }
 
     /// Clones to owned storage using a single vendor struct entry size.
@@ -146,13 +136,18 @@ impl OwnedUniqueRespIdTableItem {
         let mut first_vendor_type: Option<T_PDU_CPST> = None;
         for entry in entries {
             let params =
+                // SAFETY: `entry` is an element of the table's entry array, so it meets the
+                // invariant of `BorrowedEcuUniqueRespData`: `pParams` is null or valid for
+                // `NumParamItems` items. `ffi_slice` rejects null with a nonzero count.
                 unsafe { ffi_slice(entry.pParams, entry.NumParamItems, "unique response params") }?;
             for param in params {
                 if param.ComParamDataType != E_PDU_PT::PDU_PT_STRUCTFIELD {
                     continue;
                 }
-                // SAFETY: `param` is an entry of this table's parameter array, which the item's
-                // invariant makes valid as a parameter item for as long as the table lives.
+                // SAFETY: `param` is an entry of an entry's parameter array, so by the invariants
+                // of the table item and of `BorrowedEcuUniqueRespData` it meets the invariant of
+                // `BorrowedParamItem` (nested payload clause included) for as long as the table
+                // lives.
                 let borrowed_param =
                     unsafe { transparent_ref::<PDU_PARAM_ITEM, BorrowedParamItem>(param) };
                 let struct_type = borrowed_param.structfield_data()?.param_struct_type();
@@ -191,6 +186,9 @@ impl OwnedUniqueRespIdTableItem {
 
         for entry in entries {
             let params =
+                // SAFETY: `entry` is an element of the table's entry array, so it meets the
+                // invariant of `BorrowedEcuUniqueRespData`: `pParams` is null or valid for
+                // `NumParamItems` items. `ffi_slice` rejects null with a nonzero count.
                 unsafe { ffi_slice(entry.pParams, entry.NumParamItems, "unique response params") }?;
             for param in params {
                 match param.ComParamDataType {
@@ -217,12 +215,17 @@ impl OwnedUniqueRespIdTableItem {
 
         for entry in entries {
             let params =
+                // SAFETY: `entry` is an element of the table's entry array, so it meets the
+                // invariant of `BorrowedEcuUniqueRespData`: `pParams` is null or valid for
+                // `NumParamItems` items. `ffi_slice` rejects null with a nonzero count.
                 unsafe { ffi_slice(entry.pParams, entry.NumParamItems, "unique response params") }?;
             let start_index = param_items.len();
 
             for param in params {
-                // SAFETY: `param` is an entry of this table's parameter array, which the item's
-                // invariant makes valid as a parameter item for as long as the table lives.
+                // SAFETY: `param` is an entry of an entry's parameter array, so by the invariants
+                // of the table item and of `BorrowedEcuUniqueRespData` it meets the invariant of
+                // `BorrowedParamItem` (nested payload clause included) for as long as the table
+                // lives.
                 let borrowed_param =
                     unsafe { transparent_ref::<PDU_PARAM_ITEM, BorrowedParamItem>(param) };
                 let mut raw_param = *param;
@@ -297,6 +300,10 @@ impl OwnedUniqueRespIdTableItem {
             let params_ptr = if entry_len == 0 {
                 std::ptr::null_mut()
             } else {
+                // SAFETY: `entry_len > 0`, so `start_index < param_items.len()` and
+                // `add(start_index)` stays inside the allocation. `param_items` has capacity for
+                // every entry's `NumParamItems`, so no later `push` reallocates and the pointer
+                // stays valid.
                 unsafe { param_items.as_mut_ptr().add(start_index) }
             };
 
@@ -394,6 +401,9 @@ mod tests {
     }
 
     fn vendor_struct_type(raw: u32) -> T_PDU_CPST {
+        // SAFETY: `T_PDU_CPST` is a `repr(transparent)` newtype over a 32-bit integer (vendor
+        // codes are not enum variants), so every `u32` bit pattern is a valid value and the sizes
+        // match.
         unsafe { std::mem::transmute_copy::<u32, T_PDU_CPST>(&raw) }
     }
 
@@ -423,19 +433,31 @@ mod tests {
             OwnedUniqueRespIdTableItem::from_borrowed(&borrowed).expect("clone should succeed");
         let unique_ptr_before = owned.borrowed.0.pUniqueData;
         assert!(!unique_ptr_before.is_null());
+        // SAFETY: `unique_ptr_before` was asserted non-null and points to the first of the one
+        // entry `owned` stores in `unique_data`; `owned` is live.
         let params_ptr_before = unsafe { (*unique_ptr_before).pParams };
         assert!(!params_ptr_before.is_null());
+        // SAFETY: `params_ptr_before` was asserted non-null and points to the first parameter item
+        // in `owned`'s `param_items`; the read is of its pointer field only.
         let data_ptr_before = unsafe { (*params_ptr_before).pComParamData.cast::<u32>() };
         assert!(!data_ptr_before.is_null());
+        // SAFETY: `data_ptr_before` was asserted non-null and points to the `u32` that `owned`
+        // copied into its `scalar_u32_data`; `owned` is live.
         assert_eq!(unsafe { *data_ptr_before }, 0x5566);
 
         let owned = move_value(owned);
         let unique_ptr_after = owned.borrowed.0.pUniqueData;
         assert_eq!(unique_ptr_after, unique_ptr_before);
+        // SAFETY: `unique_ptr_after` equals `unique_ptr_before` (asserted), the unmoved
+        // `unique_data` allocation of the live `owned`.
         let params_ptr_after = unsafe { (*unique_ptr_after).pParams };
         assert_eq!(params_ptr_after, params_ptr_before);
+        // SAFETY: `params_ptr_after` equals `params_ptr_before` (asserted), the unmoved
+        // `param_items` allocation of the live `owned`; the read is of its pointer field only.
         let data_ptr_after = unsafe { (*params_ptr_after).pComParamData.cast::<u32>() };
         assert_eq!(data_ptr_after, data_ptr_before);
+        // SAFETY: `data_ptr_after` equals `data_ptr_before` (asserted), a pointer into the unmoved
+        // `scalar_u32_data` allocation of the live `owned`.
         assert_eq!(unsafe { *data_ptr_after }, 0x5566);
     }
 
@@ -513,11 +535,17 @@ mod tests {
         assert_eq!(owned.borrowed.0.NumEntries, 1);
         assert!(!owned.borrowed.0.pUniqueData.is_null());
 
+        // SAFETY: `pUniqueData` was just asserted non-null and `NumEntries` is 1, so it points to
+        // one `PDU_ECU_UNIQUE_RESP_DATA` in `owned.unique_data`; `owned` is live.
         let first_entry = unsafe { &*owned.borrowed.0.pUniqueData };
         assert_eq!(first_entry.NumParamItems, 1);
         assert!(!first_entry.pParams.is_null());
 
+        // SAFETY: `first_entry.pParams` was asserted non-null and `NumParamItems` is 1, so it
+        // points to one `PDU_PARAM_ITEM` in `owned.param_items`.
         let first_param = unsafe { &*first_entry.pParams };
+        // SAFETY: The owned copy of this structfield parameter points `pComParamData` at the boxed
+        // `PDU_PARAM_STRUCTFIELD_DATA` in `owned.param_storages`, which is live while `owned` is.
         let meta = unsafe {
             &*first_param
                 .pComParamData
@@ -527,6 +555,8 @@ mod tests {
         assert_eq!(meta.ParamActEntries, 2);
         assert!(!meta.pStructArray.is_null());
 
+        // SAFETY: `meta.pStructArray` was asserted non-null, and the clone with entry size 2 copied
+        // 2 entries, so 4 bytes are valid in the owned `bytes` storage.
         let raw_bytes = unsafe { std::slice::from_raw_parts(meta.pStructArray.cast::<u8>(), 4) };
         assert_eq!(raw_bytes, &[0x11, 0x22, 0x33, 0x44]);
     }
@@ -658,24 +688,36 @@ mod tests {
         }
         .expect("resolver should preserve mixed vendor struct types");
 
+        // SAFETY: `owned.borrowed.0.pUniqueData` points to the one `PDU_ECU_UNIQUE_RESP_DATA` the
+        // clone stored in `owned.unique_data`; `owned` is live.
         let first_entry = unsafe { &*owned.borrowed.0.pUniqueData };
         assert_eq!(first_entry.NumParamItems, 2);
+        // SAFETY: `first_entry.pParams` points to the `NumParamItems` items the clone stored in
+        // `owned.param_items`, contiguous in that vector, and `owned` is live.
         let params_slice = unsafe {
             std::slice::from_raw_parts(first_entry.pParams, first_entry.NumParamItems as usize)
         };
 
+        // SAFETY: The owned copy of the first structfield parameter points `pComParamData` at a
+        // boxed `PDU_PARAM_STRUCTFIELD_DATA` stored in `owned.param_storages`.
         let meta_a = unsafe {
             &*params_slice[0]
                 .pComParamData
                 .cast::<PDU_PARAM_STRUCTFIELD_DATA>()
         };
+        // SAFETY: The owned copy of the second structfield parameter points `pComParamData` at a
+        // boxed `PDU_PARAM_STRUCTFIELD_DATA` stored in `owned.param_storages`.
         let meta_b = unsafe {
             &*params_slice[1]
                 .pComParamData
                 .cast::<PDU_PARAM_STRUCTFIELD_DATA>()
         };
 
+        // SAFETY: The resolver gave entry size 2 for the first type and the structfield has 2
+        // entries, so `meta_a.pStructArray` points to 4 bytes in the owned storage.
         let bytes_a = unsafe { std::slice::from_raw_parts(meta_a.pStructArray.cast::<u8>(), 4) };
+        // SAFETY: The resolver gave entry size 3 for the second type and the structfield has 2
+        // entries, so `meta_b.pStructArray` points to 6 bytes in the owned storage.
         let bytes_b = unsafe { std::slice::from_raw_parts(meta_b.pStructArray.cast::<u8>(), 6) };
         assert_eq!(bytes_a, &[0xC1, 0xC2, 0xC3, 0xC4]);
         assert_eq!(bytes_b, &[0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6]);

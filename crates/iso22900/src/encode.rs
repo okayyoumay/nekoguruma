@@ -10,7 +10,7 @@ use iso22900_sys::bindings::{
 
 use crate::{
     ComParam, ComParamValue, ComPrimitiveControl, DPduApiError, ParamDataType, ResourceDescriptor,
-    StructFieldEncoding, UniqueResponseEntry,
+    UniqueResponseEntry,
 };
 
 enum ComParamStorage {
@@ -34,11 +34,112 @@ enum ComParamStorage {
     },
 }
 
-enum StructFieldStorage {
+#[derive(Debug)]
+enum StructFieldKind {
     SessionTiming(Vec<PDU_PARAM_STRUCT_SESS_TIMING>),
     AccessTiming(Vec<PDU_PARAM_STRUCT_ACCESS_TIMING>),
     TlsVersionAndCipher(Vec<PDU_PARAM_STRUCT_TLS_VERSION_AND_CIPHER>),
     VendorSpecific(AlignedVendorStructBuf),
+}
+
+/// Storage for a structfield parameter's entries, aligned for the struct type: a standard struct
+/// type is held as a `Vec` of that struct, a vendor type in a 16-byte-aligned buffer. The encoder
+/// of outgoing parameters and the owned copy of a library item both build it through
+/// [`StructFieldStorage::from_bytes`].
+#[derive(Debug)]
+pub struct StructFieldStorage(StructFieldKind);
+
+impl StructFieldStorage {
+    /// The size in bytes of one entry of a standard struct type, `None` for a vendor type.
+    pub(crate) fn standard_entry_size(struct_type: E_PDU_CPST) -> Option<usize> {
+        match struct_type {
+            E_PDU_CPST::PDU_CPST_SESSION_TIMING => {
+                Some(std::mem::size_of::<PDU_PARAM_STRUCT_SESS_TIMING>())
+            }
+            E_PDU_CPST::PDU_CPST_ACCESS_TIMING => {
+                Some(std::mem::size_of::<PDU_PARAM_STRUCT_ACCESS_TIMING>())
+            }
+            E_PDU_CPST::PDU_CPST_TLS_VERSION_AND_CIPHER => {
+                Some(std::mem::size_of::<PDU_PARAM_STRUCT_TLS_VERSION_AND_CIPHER>())
+            }
+            _ => None,
+        }
+    }
+
+    /// Copies `bytes`, `entry_size` bytes per entry, into aligned storage for `struct_type`.
+    pub(crate) fn from_bytes(
+        struct_type: E_PDU_CPST,
+        entry_size: usize,
+        bytes: &[u8],
+    ) -> Result<Self, DPduApiError> {
+        let kind = match struct_type {
+            E_PDU_CPST::PDU_CPST_SESSION_TIMING => {
+                StructFieldKind::SessionTiming(encode_struct_entries_from_bytes(entry_size, bytes)?)
+            }
+            E_PDU_CPST::PDU_CPST_ACCESS_TIMING => {
+                StructFieldKind::AccessTiming(encode_struct_entries_from_bytes(entry_size, bytes)?)
+            }
+            E_PDU_CPST::PDU_CPST_TLS_VERSION_AND_CIPHER => StructFieldKind::TlsVersionAndCipher(
+                encode_struct_entries_from_bytes(entry_size, bytes)?,
+            ),
+            _ => {
+                if entry_size == 0 {
+                    // A zero-length vendor STRUCTFIELD write (entry
+                    // size and entry count both zero) is legitimate
+                    // per ADR-218 Decision item 3; only reject a
+                    // zero entry size when there is a non-empty
+                    // payload to divide by it.
+                    if !bytes.is_empty() {
+                        return Err(DPduApiError::Unsupported(
+                            "vendor specific structfield entry size must be greater than zero when payload is non-empty",
+                        ));
+                    }
+                } else if !bytes.len().is_multiple_of(entry_size) {
+                    return Err(DPduApiError::Unsupported(
+                        "vendor specific structfield payload size is not aligned to entry size",
+                    ));
+                }
+                StructFieldKind::VendorSpecific(AlignedVendorStructBuf::from_bytes(bytes))
+            }
+        };
+        Ok(Self(kind))
+    }
+
+    /// The number of entries held; a vendor buffer counts `entry_size`-byte entries.
+    pub(crate) fn entries(&self, entry_size: usize) -> UNUM32 {
+        match &self.0 {
+            StructFieldKind::SessionTiming(items) => items.len() as UNUM32,
+            StructFieldKind::AccessTiming(items) => items.len() as UNUM32,
+            StructFieldKind::TlsVersionAndCipher(items) => items.len() as UNUM32,
+            StructFieldKind::VendorSpecific(bytes) => {
+                bytes.len().checked_div(entry_size).unwrap_or(0) as UNUM32
+            }
+        }
+    }
+
+    /// The pointer for `pStructArray`: null when no entry is held, else the aligned storage.
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut c_void {
+        match &mut self.0 {
+            StructFieldKind::SessionTiming(items) => vec_ptr(items),
+            StructFieldKind::AccessTiming(items) => vec_ptr(items),
+            StructFieldKind::TlsVersionAndCipher(items) => vec_ptr(items),
+            StructFieldKind::VendorSpecific(bytes) => {
+                if bytes.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    bytes.as_mut_ptr().cast()
+                }
+            }
+        }
+    }
+}
+
+fn vec_ptr<T>(items: &mut [T]) -> *mut c_void {
+    if items.is_empty() {
+        ptr::null_mut()
+    } else {
+        items.as_mut_ptr().cast()
+    }
 }
 
 /// A 16-byte, 16-aligned chunk -- [`AlignedVendorStructBuf`]'s backing
@@ -54,11 +155,11 @@ enum StructFieldStorage {
 /// (`_Alignas`/`__m256`-class) alignment -- and 16 is at or above the
 /// fundamental alignment on every target this workspace's `*-sys` crates
 /// build for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 #[repr(C, align(16))]
 struct Align16Chunk([u8; 16]);
 
-/// Byte-buffer storage for [`StructFieldStorage::VendorSpecific`], backed by
+/// Byte-buffer storage for [`StructFieldKind::VendorSpecific`], backed by
 /// a `Vec<Align16Chunk>` rather than a plain `Vec<u8>` so the allocation's
 /// actual alignment is 16 bytes regardless of its requested byte length.
 ///
@@ -93,6 +194,7 @@ struct Align16Chunk([u8; 16]);
 /// always zero-initialized at construction and never resized afterward.
 /// [`Self::as_bytes`] still reports exactly the requested byte length,
 /// never the chunk-rounded-up one.
+#[derive(Debug)]
 struct AlignedVendorStructBuf {
     chunks: Vec<Align16Chunk>,
     len: usize,
@@ -132,6 +234,10 @@ impl AlignedVendorStructBuf {
         }
     }
 
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.chunks.as_mut_ptr().cast()
+    }
+
     fn len(&self) -> usize {
         self.len
     }
@@ -142,6 +248,7 @@ impl AlignedVendorStructBuf {
 
     /// A byte-slice view of exactly the requested (not chunk-rounded-up)
     /// byte length.
+    #[cfg(test)]
     fn as_bytes(&self) -> &[u8] {
         // Safety: `chunks` is a valid, initialized `Vec<Align16Chunk>`
         // allocation of at least `self.len` bytes (rounded up to whole
@@ -171,28 +278,29 @@ impl ComParamStorage {
 }
 
 fn encode_struct_entries_from_bytes<T: Copy>(
-    encoding: &StructFieldEncoding,
+    declared_entry_size: usize,
+    bytes: &[u8],
 ) -> Result<Vec<T>, DPduApiError> {
     let entry_size = std::mem::size_of::<T>();
-    if encoding.entry_size != entry_size {
+    if declared_entry_size != entry_size {
         return Err(DPduApiError::Unsupported(
             "structfield com parameter entries do not match expected size",
         ));
     }
-    if !encoding.bytes.len().is_multiple_of(entry_size) {
+    if !bytes.len().is_multiple_of(entry_size) {
         return Err(DPduApiError::Unsupported(
             "structfield com parameter payload size is not aligned to entry size",
         ));
     }
 
-    let entry_count = encoding.bytes.len() / entry_size;
+    let entry_count = bytes.len() / entry_size;
     let mut values: Vec<T> = Vec::with_capacity(entry_count);
     if entry_count > 0 {
         unsafe {
             ptr::copy_nonoverlapping(
-                encoding.bytes.as_ptr(),
+                bytes.as_ptr(),
                 values.as_mut_ptr().cast::<u8>(),
-                encoding.bytes.len(),
+                bytes.len(),
             );
             values.set_len(entry_count);
         }
@@ -319,87 +427,19 @@ impl EncodedComParam {
                 struct_type,
                 encoding,
             } => {
-                let typed_entries = match struct_type {
-                    E_PDU_CPST::PDU_CPST_SESSION_TIMING => StructFieldStorage::SessionTiming(
-                        encode_struct_entries_from_bytes(&encoding)?,
-                    ),
-                    E_PDU_CPST::PDU_CPST_ACCESS_TIMING => StructFieldStorage::AccessTiming(
-                        encode_struct_entries_from_bytes(&encoding)?,
-                    ),
-                    E_PDU_CPST::PDU_CPST_TLS_VERSION_AND_CIPHER => {
-                        StructFieldStorage::TlsVersionAndCipher(encode_struct_entries_from_bytes(
-                            &encoding,
-                        )?)
-                    }
-                    _ => {
-                        if encoding.entry_size == 0 {
-                            // A zero-length vendor STRUCTFIELD write (entry
-                            // size and entry count both zero) is legitimate
-                            // per ADR-218 Decision item 3; only reject a
-                            // zero entry size when there is a non-empty
-                            // payload to divide by it.
-                            if !encoding.bytes.is_empty() {
-                                return Err(DPduApiError::Unsupported(
-                                    "vendor specific structfield entry size must be greater than zero when payload is non-empty",
-                                ));
-                            }
-                        } else if encoding.bytes.len() % encoding.entry_size != 0 {
-                            return Err(DPduApiError::Unsupported(
-                                "vendor specific structfield payload size is not aligned to entry size",
-                            ));
-                        }
-                        StructFieldStorage::VendorSpecific(AlignedVendorStructBuf::from_bytes(
-                            &encoding.bytes,
-                        ))
-                    }
-                };
+                let mut typed_entries = StructFieldStorage::from_bytes(
+                    struct_type,
+                    encoding.entry_size,
+                    &encoding.bytes,
+                )?;
+                let param_entries = typed_entries.entries(encoding.entry_size);
 
-                let param_entries = match &typed_entries {
-                    StructFieldStorage::SessionTiming(items) => items.len() as UNUM32,
-                    StructFieldStorage::AccessTiming(items) => items.len() as UNUM32,
-                    StructFieldStorage::TlsVersionAndCipher(items) => items.len() as UNUM32,
-                    StructFieldStorage::VendorSpecific(bytes) => {
-                        bytes.len().checked_div(encoding.entry_size).unwrap_or(0) as UNUM32
-                    }
-                };
-
-                let mut meta = Box::new(PDU_PARAM_STRUCTFIELD_DATA {
+                let meta = Box::new(PDU_PARAM_STRUCTFIELD_DATA {
                     ComParamStructType: struct_type,
                     ParamMaxEntries: param_entries,
                     ParamActEntries: param_entries,
-                    pStructArray: ptr::null_mut(),
+                    pStructArray: typed_entries.as_mut_ptr().cast(),
                 });
-
-                meta.pStructArray = match &typed_entries {
-                    StructFieldStorage::SessionTiming(items) => {
-                        if items.is_empty() {
-                            ptr::null_mut()
-                        } else {
-                            items.as_ptr().cast_mut().cast()
-                        }
-                    }
-                    StructFieldStorage::AccessTiming(items) => {
-                        if items.is_empty() {
-                            ptr::null_mut()
-                        } else {
-                            items.as_ptr().cast_mut().cast()
-                        }
-                    }
-                    StructFieldStorage::TlsVersionAndCipher(items) => {
-                        if items.is_empty() {
-                            ptr::null_mut()
-                        } else {
-                            items.as_ptr().cast_mut().cast()
-                        }
-                    }
-                    StructFieldStorage::VendorSpecific(bytes) => {
-                        if bytes.is_empty() {
-                            ptr::null_mut()
-                        } else {
-                            bytes.as_bytes().as_ptr().cast_mut().cast()
-                        }
-                    }
-                };
 
                 ComParamStorage::StructField {
                     meta,
@@ -792,6 +832,7 @@ mod aligned_vendor_struct_buf_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StructFieldEncoding;
 
     fn move_value<T>(value: T) -> T {
         value

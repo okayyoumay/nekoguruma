@@ -1,6 +1,10 @@
 use super::*;
 
 /// Borrowed wrapper over one `PDU_MODULE_DATA` entry.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `pVendorModuleName` and `pVendorAdditionalInfo` are null or NUL-
+/// terminated strings.
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct BorrowedModuleData(pub(crate) PDU_MODULE_DATA);
@@ -32,6 +36,9 @@ impl BorrowedModuleData {
         if self.0.pVendorModuleName.is_null() {
             None
         } else {
+            // SAFETY: `pVendorModuleName` is non-null (checked above) and, by the invariant of
+            // `BorrowedModuleData`, points to a NUL-terminated name that lives as long as the
+            // entry; the `&str` borrows `self`.
             unsafe {
                 std::ffi::CStr::from_ptr(self.0.pVendorModuleName)
                     .to_str()
@@ -45,6 +52,9 @@ impl BorrowedModuleData {
         if self.0.pVendorAdditionalInfo.is_null() {
             None
         } else {
+            // SAFETY: `pVendorAdditionalInfo` is non-null (checked above) and, by the invariant of
+            // `BorrowedModuleData`, points to a NUL-terminated string that lives as long as the
+            // entry; the `&str` borrows `self`.
             unsafe {
                 std::ffi::CStr::from_ptr(self.0.pVendorAdditionalInfo)
                     .to_str()
@@ -60,6 +70,10 @@ impl BorrowedModuleData {
 }
 
 /// Borrowed module-item view returned by `PDUGetModuleIds`.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `pModuleData` is null or points to `NumEntries` module entries,
+/// each meeting the invariant of [`BorrowedModuleData`].
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct BorrowedModuleItem(pub(crate) PDU_MODULE_ITEM);
@@ -72,12 +86,20 @@ impl BorrowedModuleItem {
 
     /// Returns slice of raw module data for internal iteration
     pub(crate) fn entries_raw(&self) -> Result<&[PDU_MODULE_DATA], DPduApiError> {
+        // SAFETY: `self` meets the invariant of `BorrowedModuleItem`, so `pModuleData` is null or
+        // points to `NumEntries` module entries; `ffi_slice` rejects null with a nonzero count, and
+        // the slice borrows `self`.
         unsafe { ffi_slice(self.0.pModuleData, self.0.NumEntries, "module data") }
     }
 
     /// Returns slice of borrowed module data with safe accessors
     pub fn entries(&self) -> Result<&[BorrowedModuleData], DPduApiError> {
         let raw = self.entries_raw()?;
+        // SAFETY: `BorrowedModuleData` is `repr(transparent)` over `PDU_MODULE_DATA`
+        // (`TransparentOver` pair in `item.rs`), and `raw` is `self`'s entry array with its length
+        // and borrow of `self`. The invariant of `BorrowedModuleItem` states that each entry meets
+        // the invariant of `BorrowedModuleData` (its vendor strings are null or NUL-terminated),
+        // so each cast element meets its wrapper's invariant.
         Ok(unsafe {
             std::slice::from_raw_parts(raw.as_ptr() as *const BorrowedModuleData, raw.len())
         })
@@ -176,11 +198,18 @@ mod tests {
         let owned = OwnedModuleItem::from_borrowed(&borrowed).expect("clone should succeed");
         let entries_ptr_before = owned.borrowed.0.pModuleData;
         assert!(!entries_ptr_before.is_null());
+        // SAFETY: `entries_ptr_before` was asserted non-null and points to the first element of the
+        // `module_data` vector `owned` stores, so reading its `pVendorModuleName` field is in
+        // bounds.
         let name_ptr_before = unsafe { (*entries_ptr_before).pVendorModuleName };
+        // SAFETY: Same element as above: `entries_ptr_before` is non-null and points into `owned`'s
+        // `module_data`, so reading `pVendorAdditionalInfo` is in bounds.
         let info_ptr_before = unsafe { (*entries_ptr_before).pVendorAdditionalInfo };
         assert!(!name_ptr_before.is_null());
         assert!(!info_ptr_before.is_null());
         assert_eq!(
+            // SAFETY: `name_ptr_before` was asserted non-null and points to the NUL-terminated
+            // `CString` that `owned` keeps in `vendor_strings`; `owned` is still live.
             unsafe { std::ffi::CStr::from_ptr(name_ptr_before).to_str().unwrap() },
             "mod-a"
         );
@@ -188,11 +217,18 @@ mod tests {
         let owned = move_value(owned);
         let entries_ptr_after = owned.borrowed.0.pModuleData;
         assert_eq!(entries_ptr_after, entries_ptr_before);
+        // SAFETY: `entries_ptr_after` equals `entries_ptr_before` (asserted), because moving
+        // `owned` leaves its vector heap allocation where it was; the allocation is still live and
+        // non-null.
         let name_ptr_after = unsafe { (*entries_ptr_after).pVendorModuleName };
+        // SAFETY: Same element as above: `entries_ptr_after` is the unmoved, non-null `module_data`
+        // allocation of the live `owned`.
         let info_ptr_after = unsafe { (*entries_ptr_after).pVendorAdditionalInfo };
         assert_eq!(name_ptr_after, name_ptr_before);
         assert_eq!(info_ptr_after, info_ptr_before);
         assert_eq!(
+            // SAFETY: `info_ptr_after` equals `info_ptr_before` (asserted), a non-null pointer to
+            // the NUL-terminated `CString` that the live `owned` keeps in `vendor_strings`.
             unsafe { std::ffi::CStr::from_ptr(info_ptr_after).to_str().unwrap() },
             "info-a"
         );

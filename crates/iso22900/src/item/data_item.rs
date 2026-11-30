@@ -58,6 +58,10 @@ impl<'a, Item> std::ops::Deref for ApiItem<'a, Item> {
 
 impl<'a, Item> Drop for ApiItem<'a, Item> {
     fn drop(&mut self) {
+        // SAFETY: `raw` is the non-null item pointer `ApiItem::from_raw` took, which its caller
+        // guaranteed live until `PDUDestroyItem`. `drop` runs once and nothing reads the item
+        // afterwards, so the item is destroyed exactly once, through the library (`sys`) that
+        // returned it.
         unsafe {
             let _ = self.sys.PDUDestroyItem(self.raw.as_ptr());
         }
@@ -69,7 +73,11 @@ const DATA_ITEM_TYPE_MISMATCH: &str = "data item type does not carry the request
 /// Borrowed wrapper around `PDU_DATA_ITEM`.
 ///
 /// A value is either one the D-PDU library returned (live until it is destroyed) or one an
-/// [`OwnedDataItem`] holds, so its `pData` is null or points to the payload its item type names.
+/// [`OwnedDataItem`] holds, so its `pData` is null or points to the payload its item type names,
+/// and every pointer inside that payload (and, in turn, inside what those point to) is valid for
+/// the payload's type, as the rustdoc of the matching wrapper states: [`BorrowedIoByteArrayData`],
+/// [`BorrowedIoFilterListData`], [`BorrowedIoVehicleIdRequestData`] or
+/// [`BorrowedIoTlsCertificateData`].
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct BorrowedDataItem(pub(crate) PDU_DATA_ITEM);
@@ -90,16 +98,6 @@ impl BorrowedDataItem {
         // SAFETY: the item is one the library returned or an owned builder made (the invariant of
         // `BorrowedDataItem`), and for that item type `pData` is null or points to a `T`.
         unsafe { (self.0.pData as *const T).as_ref() }
-            .ok_or(DPduApiError::NullPointer("data item data"))
-    }
-
-    /// Interprets `pData` as `T` and returns a mutable reference.
-    ///
-    /// Fails like [`BorrowedDataItem::data`].
-    pub fn data_mut<T: DataPayload>(&mut self) -> Result<&mut T, DPduApiError> {
-        ensure_payload_type(&self.0.ItemType, T::ITEM_TYPES, DATA_ITEM_TYPE_MISMATCH)?;
-        // SAFETY: as in `data`; the exclusive borrow of the item covers its payload.
-        unsafe { (self.0.pData as *mut T).as_mut() }
             .ok_or(DPduApiError::NullPointer("data item data"))
     }
 
@@ -196,109 +194,6 @@ impl BorrowedDataItem {
                 // meets the wrapper's invariant as the item meets its own.
                 let wrapped = unsafe {
                     transparent_ref::<PDU_IO_TLS_CERTIFICATE, BorrowedIoTlsCertificateData>(data)
-                };
-                visitor.visit_io_tls_certificate(wrapped)
-            }
-            _ => Err(DPduApiError::NullPointer("unknown data item type")),
-        }
-    }
-
-    /// Dispatches mutable payload handling to a typed visitor.
-    pub fn visit_mut<V: DataItemVisitorMut>(
-        &mut self,
-        visitor: &mut V,
-    ) -> Result<V::Output, DPduApiError> {
-        match self.0.ItemType {
-            E_PDU_IT::PDU_IT_IO_UNUM32 => {
-                let data = self.data_mut::<UNUM32>()?;
-                // SAFETY: `data` is this item's payload, read as the type its item type carries, so it
-                // meets the wrapper's invariant as the item meets its own.
-                let wrapped = unsafe { transparent_mut::<UNUM32, BorrowedIoUnum32Data>(data) };
-                visitor.visit_io_unum32(wrapped)
-            }
-            E_PDU_IT::PDU_IT_IO_PROG_VOLTAGE => {
-                let data = self.data_mut::<PDU_IO_PROG_VOLTAGE_DATA>()?;
-                // SAFETY: `data` is this item's payload, read as the type its item type carries, so it
-                // meets the wrapper's invariant as the item meets its own.
-                let wrapped = unsafe {
-                    transparent_mut::<PDU_IO_PROG_VOLTAGE_DATA, BorrowedIoProgVoltageData>(data)
-                };
-                visitor.visit_io_prog_voltage(wrapped)
-            }
-            E_PDU_IT::PDU_IT_IO_BYTEARRAY => {
-                let data = self.data_mut::<PDU_IO_BYTEARRAY_DATA>()?;
-                // SAFETY: `data` is this item's payload, read as the type its item type carries, so it
-                // meets the wrapper's invariant as the item meets its own.
-                let wrapped = unsafe {
-                    transparent_mut::<PDU_IO_BYTEARRAY_DATA, BorrowedIoByteArrayData>(data)
-                };
-                visitor.visit_io_bytearray(wrapped)
-            }
-            E_PDU_IT::PDU_IT_IO_FILTER => {
-                let data = self.data_mut::<PDU_IO_FILTER_LIST>()?;
-                // SAFETY: `data` is this item's payload, read as the type its item type carries, so it
-                // meets the wrapper's invariant as the item meets its own.
-                let wrapped = unsafe {
-                    transparent_mut::<PDU_IO_FILTER_LIST, BorrowedIoFilterListData>(data)
-                };
-                visitor.visit_io_filter(wrapped)
-            }
-            E_PDU_IT::PDU_IT_IO_EVENT_QUEUE_PROPERTY => {
-                let data = self.data_mut::<PDU_IO_EVENT_QUEUE_PROPERTY_DATA>()?;
-                // SAFETY: `data` is this item's payload, read as the type its item type carries, so it
-                // meets the wrapper's invariant as the item meets its own.
-                let wrapped = unsafe {
-                    transparent_mut::<
-                        PDU_IO_EVENT_QUEUE_PROPERTY_DATA,
-                        BorrowedIoEventQueuePropertyData,
-                    >(data)
-                };
-                visitor.visit_io_event_queue_property(wrapped)
-            }
-            E_PDU_IT::PDU_IT_IO_VEHICLE_ID_REQUEST => {
-                let data = self.data_mut::<PDU_IO_VEHICLE_ID_REQUEST>()?;
-                // SAFETY: `data` is this item's payload, read as the type its item type carries, so it
-                // meets the wrapper's invariant as the item meets its own.
-                let wrapped = unsafe {
-                    transparent_mut::<PDU_IO_VEHICLE_ID_REQUEST, BorrowedIoVehicleIdRequestData>(
-                        data,
-                    )
-                };
-                visitor.visit_io_vehicle_id_request(wrapped)
-            }
-            E_PDU_IT::PDU_IT_IO_ETH_SWITCH_STATE => {
-                let data = self.data_mut::<PDU_IO_ETH_SWITCH_STATE>()?;
-                // SAFETY: `data` is this item's payload, read as the type its item type carries, so it
-                // meets the wrapper's invariant as the item meets its own.
-                let wrapped = unsafe {
-                    transparent_mut::<PDU_IO_ETH_SWITCH_STATE, BorrowedIoEthSwitchStateData>(data)
-                };
-                visitor.visit_io_eth_switch_state(wrapped)
-            }
-            E_PDU_IT::PDU_IT_IO_ENTITY_ADDRESS => {
-                let data = self.data_mut::<PDU_IO_ENTITY_ADDRESS_DATA>()?;
-                // SAFETY: `data` is this item's payload, read as the type its item type carries, so it
-                // meets the wrapper's invariant as the item meets its own.
-                let wrapped = unsafe {
-                    transparent_mut::<PDU_IO_ENTITY_ADDRESS_DATA, BorrowedIoEntityAddressData>(data)
-                };
-                visitor.visit_io_entity_address(wrapped)
-            }
-            E_PDU_IT::PDU_IT_IO_ENTITY_STATUS => {
-                let data = self.data_mut::<PDU_IO_ENTITY_STATUS_DATA>()?;
-                // SAFETY: `data` is this item's payload, read as the type its item type carries, so it
-                // meets the wrapper's invariant as the item meets its own.
-                let wrapped = unsafe {
-                    transparent_mut::<PDU_IO_ENTITY_STATUS_DATA, BorrowedIoEntityStatusData>(data)
-                };
-                visitor.visit_io_entity_status(wrapped)
-            }
-            E_PDU_IT::PDU_IT_IO_TLS_CERTIFICATE => {
-                let data = self.data_mut::<PDU_IO_TLS_CERTIFICATE>()?;
-                // SAFETY: `data` is this item's payload, read as the type its item type carries, so it
-                // meets the wrapper's invariant as the item meets its own.
-                let wrapped = unsafe {
-                    transparent_mut::<PDU_IO_TLS_CERTIFICATE, BorrowedIoTlsCertificateData>(data)
                 };
                 visitor.visit_io_tls_certificate(wrapped)
             }
@@ -628,6 +523,10 @@ impl OwnedDataItem {
             }
             E_PDU_IT::PDU_IT_IO_BYTEARRAY => {
                 let data = item.data::<PDU_IO_BYTEARRAY_DATA>()?;
+                // SAFETY: `data` is the `PDU_IO_BYTEARRAY_DATA` payload `data` returned for a
+                // bytearray item, so by the payload clause of the invariant of `BorrowedDataItem`
+                // (that of `BorrowedIoByteArrayData`) `pData` is null or valid for `DataSize`
+                // bytes; `ffi_slice` rejects null with a nonzero size, and the bytes are copied.
                 let bytes = unsafe {
                     ffi_slice(data.pData.cast::<u8>(), data.DataSize, "io bytearray data")
                 }?
@@ -636,6 +535,11 @@ impl OwnedDataItem {
             }
             E_PDU_IT::PDU_IT_IO_FILTER => {
                 let data = item.data::<PDU_IO_FILTER_LIST>()?;
+                // SAFETY: `data` is the `PDU_IO_FILTER_LIST` payload of a filter item, so by the
+                // payload clause of the invariant of `BorrowedDataItem` (that of
+                // `BorrowedIoFilterListData`) `pFilterData` is null or valid for
+                // `NumFilterEntries` entries; `ffi_slice` rejects null with a nonzero count, and
+                // `entries` (plain data, no pointers) is only read in this arm.
                 let entries = unsafe {
                     ffi_slice(data.pFilterData, data.NumFilterEntries, "io filter entries")
                 }?;
@@ -666,12 +570,21 @@ impl OwnedDataItem {
                     None
                 } else {
                     Some(
+                        // SAFETY: `PreselectionValue` is non-null (checked just above) and, by the
+                        // payload clause of the invariant of `BorrowedDataItem` (that of
+                        // `BorrowedIoVehicleIdRequestData`), points to a NUL-terminated string; it
+                        // is copied here.
                         unsafe { CStr::from_ptr(data.PreselectionValue) }
                             .to_string_lossy()
                             .to_string(),
                     )
                 };
 
+                // SAFETY: `data` is the `PDU_IO_VEHICLE_ID_REQUEST` payload of this item, so by the
+                // payload clause of the invariant of `BorrowedDataItem` (that of
+                // `BorrowedIoVehicleIdRequestData`) `pDestinationAddresses` is null or valid for
+                // `NumDestinationAddresses` entries; `ffi_slice` rejects null with a nonzero
+                // count.
                 let destinations = unsafe {
                     ffi_slice(
                         data.pDestinationAddresses,
@@ -692,6 +605,12 @@ impl OwnedDataItem {
                                 ));
                             }
                         };
+                        // SAFETY: `addr` is an entry of that array, so it meets the invariant of
+                        // `BorrowedIoIpAddrInfo` that `BorrowedIoVehicleIdRequestData` states for
+                        // its entries: `pAddress` is null or valid for the 4 or 16 bytes
+                        // `IpVersion` names. `len` was just derived from `IpVersion` that way (any
+                        // other version returned an error); `ffi_slice` rejects null, and the bytes
+                        // are copied.
                         let bytes = unsafe {
                             ffi_slice(addr.pAddress.cast::<u8>(), len, "ip address bytes")
                         }?
@@ -736,6 +655,10 @@ impl OwnedDataItem {
             }
             E_PDU_IT::PDU_IT_IO_TLS_CERTIFICATE => {
                 let data = item.data::<PDU_IO_TLS_CERTIFICATE>()?;
+                // SAFETY: `data` is the `PDU_IO_TLS_CERTIFICATE` payload of this item, so by the
+                // payload clause of the invariant of `BorrowedDataItem` (that of
+                // `BorrowedIoTlsCertificateData`) `pTlsCertChainData` is null or valid for
+                // `NumCertChains` chain entries; `ffi_slice` rejects null with a nonzero count.
                 let chains = unsafe {
                     ffi_slice(
                         data.pTlsCertChainData,
@@ -745,6 +668,10 @@ impl OwnedDataItem {
                 }?;
                 let mut cert_chain_entries = Vec::new();
                 for chain in chains {
+                    // SAFETY: `chain` is an entry of that chain array, so it meets the invariant of
+                    // `BorrowedIoTlsCertChainData` that `BorrowedIoTlsCertificateData` states for
+                    // its entries: `pTlsCertData` is null or valid for `NumCertificates` entries.
+                    // `ffi_slice` rejects null with a nonzero count.
                     let certs = unsafe {
                         ffi_slice(
                             chain.pTlsCertData,
@@ -753,6 +680,11 @@ impl OwnedDataItem {
                         )
                     }?;
                     for cert in certs {
+                        // SAFETY: `cert` is an entry of that certificate array, so it meets the
+                        // invariant of `BorrowedIoTlsCertData` that `BorrowedIoTlsCertChainData`
+                        // states for its entries: `CertBuffer` is null or valid for `CertLen`
+                        // bytes. `ffi_slice` rejects null with a nonzero length, and the bytes are
+                        // copied.
                         let bytes = unsafe {
                             ffi_slice(cert.CertBuffer.cast::<u8>(), cert.CertLen, "tls cert bytes")
                         }?
@@ -963,15 +895,15 @@ mod tests {
 
     #[test]
     fn data_refuses_a_payload_type_the_item_type_does_not_carry() {
-        let mut owned = OwnedDataItem::from_unum32(42);
-        let item = &mut owned.borrowed;
+        let owned = OwnedDataItem::from_unum32(42);
+        let item = &owned.borrowed;
 
         assert!(matches!(
             item.data::<PDU_IO_BYTEARRAY_DATA>(),
             Err(DPduApiError::InvalidArgument(_))
         ));
         assert!(matches!(
-            item.data_mut::<PDU_IO_FILTER_LIST>(),
+            item.data::<PDU_IO_FILTER_LIST>(),
             Err(DPduApiError::InvalidArgument(_))
         ));
         assert_eq!(*item.data::<UNUM32>().expect("unum32 payload"), 42);
@@ -1030,6 +962,8 @@ mod tests {
             .as_ref()
             .data::<PDU_IO_BYTEARRAY_DATA>()
             .expect("owned bytearray meta");
+        // SAFETY: `owned_meta` is the owned copy's payload, whose `pData` points to `DataSize`
+        // bytes the still-live `owned` item stores; the slice is only read before `owned` drops.
         let owned_bytes = unsafe {
             std::slice::from_raw_parts(owned_meta.pData.cast::<u8>(), owned_meta.DataSize as usize)
         };
@@ -1192,6 +1126,8 @@ mod tests {
             .expect("tls payload");
         assert_eq!(tls.NumCertChains, 1);
 
+        // SAFETY: `tls` is the owned item's payload (`NumCertChains` was just asserted to be 1), so
+        // `pTlsCertChainData` points to that many entries stored in the still-live `owned`.
         let chains = unsafe {
             std::slice::from_raw_parts(tls.pTlsCertChainData, tls.NumCertChains as usize)
         };

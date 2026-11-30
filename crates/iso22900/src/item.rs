@@ -19,7 +19,7 @@ use iso22900_sys::bindings::{
     UNUM32,
 };
 
-use crate::safety::{ffi_slice, ffi_slice_mut};
+use crate::safety::ffi_slice;
 use crate::{DPduApiError, ModuleHandle, ParamDataType, ResourceId};
 
 // Borrowed/owned wrappers for D-PDU item payloads.
@@ -51,6 +51,10 @@ fn clone_c_string(ptr: *const CHAR8) -> Option<CString> {
     if ptr.is_null() {
         None
     } else {
+        // SAFETY: `ptr` is non-null (checked above). Every caller passes a string pointer (a
+        // vendor name or additional-info text) out of an item the library returned or a builder
+        // of this crate made, whose invariant makes it point to a NUL-terminated string that
+        // outlives this call; the bytes are copied.
         Some(unsafe { CStr::from_ptr(ptr) }.to_owned())
     }
 }
@@ -141,26 +145,24 @@ unsafe fn transparent_ref<T, U: TransparentOver<T>>(value: &T) -> &U {
     unsafe { &*(value as *const T as *const U) }
 }
 
-/// Views `value` as the wrapper `U` over it, exclusively.
-///
-/// # Safety
-///
-/// As for [`transparent_ref`].
-unsafe fn transparent_mut<T, U: TransparentOver<T>>(value: &mut T) -> &mut U {
-    // SAFETY: as in `transparent_ref`; the exclusive borrow is passed on unchanged.
-    unsafe { &mut *(value as *mut T as *mut U) }
-}
-
 // --- Struct declarations for item types whose impls live in the submodules above ---
 
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed wrapper for one unique-response table ECU entry.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `pParams` is null or points to `NumParamItems` parameter items,
+/// each meeting the invariant of [`BorrowedParamItem`].
 pub struct BorrowedEcuUniqueRespData(pub(crate) PDU_ECU_UNIQUE_RESP_DATA);
 
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed resource-status item returned by the native API.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `pResourceStatusData` is null or points to `NumEntries` status
+/// entries.
 pub struct BorrowedResourceStatusItem(pub(crate) PDU_RSC_STATUS_ITEM);
 
 #[derive(Debug)]
@@ -173,6 +175,10 @@ pub struct OwnedResourceStatusItem {
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed resource-id item returned by the native API.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `pResourceIdDataArray` is null or points to `NumModules` module
+/// entries, each meeting the invariant of [`BorrowedResourceIdData`].
 pub struct BorrowedResourceIdItem(pub(crate) PDU_RSC_ID_ITEM);
 
 #[derive(Debug)]
@@ -186,6 +192,10 @@ pub struct OwnedResourceIdItem {
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed resource-conflict item returned by the native API.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `pRscConflictData` is null or points to `NumEntries` conflict
+/// entries.
 pub struct BorrowedResourceConflictItem(pub(crate) PDU_RSC_CONFLICT_ITEM);
 
 #[derive(Debug)]
@@ -201,7 +211,10 @@ pub struct OwnedResourceConflictItem {
 ///
 /// A value is either one the D-PDU library returned (live until it is destroyed) or one an
 /// [`OwnedParamItem`] holds, so its `pComParamData` is null or points to the value its
-/// `ComParamDataType` names.
+/// `ComParamDataType` names. When `ComParamDataType` is a bytefield, longfield or structfield, that
+/// value meets the invariant of [`BorrowedBytefieldData`], [`BorrowedLongfieldData`] or
+/// [`BorrowedStructfieldData`] (its `pDataArray` or `pStructArray` is valid for the entries it
+/// names).
 pub struct BorrowedParamItem(pub(crate) PDU_PARAM_ITEM);
 
 #[derive(Debug)]
@@ -223,7 +236,7 @@ pub enum ParamStorage {
     },
     StructField {
         meta: Box<PDU_PARAM_STRUCTFIELD_DATA>,
-        bytes: Vec<u8>,
+        entries: crate::encode::StructFieldStorage,
     },
     Unsupported,
 }
@@ -238,6 +251,10 @@ pub struct OwnedParamItem {
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed unique-response-id table item returned by the native API.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an owned
+/// builder of this crate holds, so `pUniqueData` is null or points to `NumEntries` entries, each
+/// meeting the invariant of [`BorrowedEcuUniqueRespData`].
 pub struct BorrowedUniqueRespIdTableItem(pub(crate) PDU_UNIQUE_RESP_ID_TABLE_ITEM);
 
 #[derive(Debug)]
@@ -259,13 +276,8 @@ pub struct OwnedUniqueRespIdTableItem {
 #[derive(Debug)]
 /// Borrowed event item returned by the native API.
 ///
-/// A value is one the D-PDU library returned (live until it is destroyed) or one an
-/// [`OwnedEventItem`] holds, so its `pData` is null or points to the payload its item type
-/// names.
+/// A value is the one the D-PDU library returned (live until it is destroyed), so its `pData` is
+/// null or points to the payload its item type names, and that payload's own pointers are valid
+/// for it (for a result event, as [`BorrowedResultData`] states). There is no owned copy of an
+/// event item.
 pub struct BorrowedEventItem(pub(crate) PDU_EVENT_ITEM);
-
-#[derive(Debug)]
-/// Owned event item wrapper.
-pub struct OwnedEventItem {
-    borrowed: BorrowedEventItem,
-}

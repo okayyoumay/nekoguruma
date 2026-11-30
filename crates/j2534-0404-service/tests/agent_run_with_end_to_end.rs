@@ -396,7 +396,8 @@ fn a_session_run_with_a_harness_supply_runs_jobs_from_the_web_api_through_the_gu
         let deadline = Instant::now() + LIMIT;
         while pg
             .scalar(&format!(
-                "SELECT state FROM job_objects WHERE job_id = '{first}'::uuid AND kind = 'result'"
+                "SELECT state FROM job_objects WHERE job_id = '{first}'::uuid \
+                 AND kind = 'result' AND state <> 'failed'"
             ))
             .await
             != "finished"

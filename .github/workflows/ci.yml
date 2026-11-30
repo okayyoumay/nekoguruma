@@ -121,10 +121,11 @@ jobs:
       # this resolves the fuzz workspace against its lock on every pull request; nothing is built.
       - run: cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
       # The server's job end-to-end test builds the worker and sim-vci, and the worker's
-      # `agent_run_with_end_to_end` builds the server, in a target directory of their own
-      # (`build_artifact_isolated` in crates/agent/tests/support/cargo_artifact.rs). Building them
-      # here, with the same commands, keeps that compile out of the test run, where it would load
-      # the runner while timing-sensitive tests run beside it.
+      # `agent_run_with_end_to_end` and `web_api_acquisition_check` build the server, in a target
+      # directory of their own (`build_artifact_isolated` in
+      # crates/agent/tests/support/cargo_artifact.rs). Building them here, with the same commands,
+      # keeps that compile out of the test run, where it would load the runner while
+      # timing-sensitive tests run beside it.
       - name: Build the isolated test artifacts
         run: |
           cargo build --locked -p j2534-0404-service --bin j2534-0404-service --target-dir target/nested-artifacts

@@ -638,6 +638,9 @@ T0 and T3, and the test fails without `NGR_HW_PROFILE`. On T1 the operator start
   - It runs the agent's session in its own process (`agent::connect::run_with`) on a supply that
     hands every job the guarded client, stores the identified variant's document and creates an
     acquisition naming it. It passes when the job has completed and its result object is stored.
+  - The Web API serves neither a job's state nor the registered agent's ID yet, so the check reads
+    both from the throwaway database (the `jobs`, `job_objects` and `agents` tables), which it
+    started for this run alone.
 - **What the host needs.** The worker under `NGR_HW_WORKERS`, or this workspace's host-ABI
   build; `ngr-server` from `NGR_HW_SERVER_BIN` and `ngr-agent` from `NGR_HW_AGENT_BIN`, or this
   workspace's builds, which the test asks Cargo for; PostgreSQL and RustFS as "Running" says. The

@@ -40,7 +40,7 @@ use super::t2_t3_read::{CheckError, Documents, identify, refuse_writes};
 use crate::guard::GuardedClient;
 
 /// How long one step waits: a command, the server's start, a job's end.
-const LIMIT: Duration = Duration::from_secs(120);
+const LIMIT: Duration = Duration::from_secs(60);
 
 /// The installation file's variable (`agent::installation`).
 const INSTALLATION_VAR: &str = "NGR_AGENT_INSTALLATION_FILE";
@@ -208,7 +208,18 @@ pub async fn run(
                 reply.head, reply.body
             ))
         })?;
-    let ended = until_stored(&pg, &job_id).await;
+    // A session that ends before the job does says why, rather than the wait running out.
+    let mut session = session;
+    let ended = tokio::select! {
+        ended = until_stored(&pg, &job_id) => ended,
+        early = &mut session => {
+            return Err(failed(match early {
+                Ok(Ok(())) => "the agent's session ended before the job did".to_owned(),
+                Ok(Err(error)) => format!("the agent's session ended: {error}"),
+                Err(error) => format!("the agent's session panicked: {error}"),
+            }));
+        }
+    };
 
     let _ = stop.send(());
     let session = tokio::time::timeout(LIMIT, session).await;
@@ -239,7 +250,7 @@ async fn register(
     std::fs::create_dir_all(&home).map_err(|e| format!("the agent's home: {e}"))?;
     std::fs::create_dir_all(work.join("agent-state"))
         .map_err(|e| format!("the agent's state directory: {e}"))?;
-    write_installation(&home, port).map_err(|e| format!("the installation file: {e}"))?;
+    write_installation(work, &home, port).map_err(|e| format!("the installation file: {e}"))?;
     let identity = agent_command(&binaries.agent, &["identity", "--mode", "user"], "")?;
     let identity: serde_json::Value = serde_json::from_slice(&identity)
         .map_err(|e| format!("`ngr-agent identity` printed no JSON: {e}"))?;
@@ -268,23 +279,31 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAExLXdhtCUjjaq8kjf/fUG8XOSJd4E\n\
 dc8H7X7vfRj2bz8YsntyWK78zZpqNeKMW11GF6o1CoOFXy10hm6T5evbaw==\n\
 -----END PUBLIC KEY-----\n";
 
-/// Writes the agent's installation file `agent.toml` in `home`: user mode and the server on
-/// `port`. The agent refuses a file in a directory others may write to (design 7.2), so `home`
-/// loses its group and other write bits first.
-fn write_installation(home: &Path, port: u16) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(home)?.permissions().mode();
-        std::fs::set_permissions(home, std::fs::Permissions::from_mode(mode & !0o022))?;
-    }
+/// Writes the agent's installation file `agent.toml` in `home`, below `work`: user mode and the
+/// server on `port`. The agent refuses the file when it, or a directory above it, can be written
+/// by others (design 7.2), so `work` and `home` lose their group and other write bits and the
+/// file is made 0644, whatever the umask.
+fn write_installation(work: &Path, home: &Path, port: u16) -> std::io::Result<()> {
+    let path = home.join("agent.toml");
     std::fs::write(
-        home.join("agent.toml"),
+        &path,
         format!(
             "mode = \"user\"\nserver_url = \"http://127.0.0.1:{port}\"\n\
              distribution_root_pem = \"\"\"\n{DISTRIBUTION_ROOT_PEM}\"\"\"\n"
         ),
-    )
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in [work, home] {
+            let mode = std::fs::metadata(dir)?.permissions().mode();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode & !0o022))?;
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+    }
+    #[cfg(not(unix))]
+    let _ = work;
+    Ok(())
 }
 
 /// Runs `ngr-agent <args>` with `input` on its standard input, at most [`LIMIT`], and returns its
@@ -323,7 +342,8 @@ async fn until_stored(pg: &TestPostgres, job: &str) -> Result<(), String> {
                 "SELECT j.state || '|' || COALESCE(j.failure_code, '-') || '|' || \
                  COALESCE(j.failure_detail, '-') || '|' || COALESCE(o.state, '-') \
                  FROM jobs j LEFT JOIN job_objects o \
-                 ON o.job_id = j.id AND o.kind = 'result' WHERE j.id = '{job}'::uuid"
+                 ON o.job_id = j.id AND o.kind = 'result' AND o.state <> 'failed' \
+                 WHERE j.id = '{job}'::uuid"
             ))
             .await;
         let parts: Vec<&str> = row.splitn(4, '|').collect();

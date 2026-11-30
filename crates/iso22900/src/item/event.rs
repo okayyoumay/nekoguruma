@@ -2,6 +2,8 @@ use std::borrow::{Borrow, ToOwned};
 
 use super::*;
 
+const EVENT_ITEM_TYPE_MISMATCH: &str = "event item type does not carry the requested payload type";
+
 impl BorrowedEventItem {
     /// Returns the raw event item type.
     pub fn item_type(&self) -> T_PDU_IT {
@@ -24,13 +26,24 @@ impl BorrowedEventItem {
     }
 
     /// Interprets event payload pointer as T.
-    pub fn data<T>(&self) -> Result<&T, DPduApiError> {
+    ///
+    /// Fails with [`DPduApiError::InvalidArgument`] when the item's type is not one that carries
+    /// a `T` ([`EventPayload::ITEM_TYPES`]), and with [`DPduApiError::NullPointer`] when the
+    /// payload pointer is null.
+    pub fn data<T: EventPayload>(&self) -> Result<&T, DPduApiError> {
+        ensure_payload_type(&self.0.ItemType, T::ITEM_TYPES, EVENT_ITEM_TYPE_MISMATCH)?;
+        // SAFETY: the item is one the library returned or an owned builder made (the invariant of
+        // `BorrowedEventItem`), and for that item type `pData` is null or points to a `T`.
         unsafe { (self.0.pData as *const T).as_ref() }
             .ok_or(DPduApiError::NullPointer("event item data"))
     }
 
     /// Interprets mutable event payload pointer as T.
-    pub fn data_mut<T>(&mut self) -> Result<&mut T, DPduApiError> {
+    ///
+    /// Fails like [`BorrowedEventItem::data`].
+    pub fn data_mut<T: EventPayload>(&mut self) -> Result<&mut T, DPduApiError> {
+        ensure_payload_type(&self.0.ItemType, T::ITEM_TYPES, EVENT_ITEM_TYPE_MISMATCH)?;
+        // SAFETY: as in `data`; the exclusive borrow of the item covers its payload.
         unsafe { (self.0.pData as *mut T).as_mut() }
             .ok_or(DPduApiError::NullPointer("event item data"))
     }
@@ -47,24 +60,28 @@ impl BorrowedEventItem {
         }
     }
 
-    fn typed_data_ref<'a, T: 'a, U>(
+    fn typed_data_ref<'a, T: EventPayload + 'a, U: TransparentOver<T>>(
         &'a self,
         expected: T_PDU_IT,
         payload_name: &'static str,
     ) -> Result<&'a U, DPduApiError> {
         self.ensure_item_type(expected, payload_name)?;
         let data = self.data::<T>()?;
-        Ok(transparent_ref::<T, U>(data))
+        // SAFETY: `data` is this item's payload, read as the type its item type carries, so it
+        // meets the wrapper's invariant as the item meets its own.
+        Ok(unsafe { transparent_ref::<T, U>(data) })
     }
 
-    fn typed_data_mut<'a, T: 'a, U>(
+    fn typed_data_mut<'a, T: EventPayload + 'a, U: TransparentOver<T>>(
         &'a mut self,
         expected: T_PDU_IT,
         payload_name: &'static str,
     ) -> Result<&'a mut U, DPduApiError> {
         self.ensure_item_type(expected, payload_name)?;
         let data = self.data_mut::<T>()?;
-        Ok(transparent_mut::<T, U>(data))
+        // SAFETY: `data` is this item's payload, read as the type its item type carries, so it
+        // meets the wrapper's invariant as the item meets its own.
+        Ok(unsafe { transparent_mut::<T, U>(data) })
     }
 
     /// Returns result payload when item type is result.
@@ -211,5 +228,30 @@ mod tests {
             DPduApiError::NullPointer(name) => assert_eq!(name, "event item data"),
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn data_refuses_a_payload_type_the_item_type_does_not_carry() {
+        let mut item = BorrowedEventItem(PDU_EVENT_ITEM {
+            ItemType: E_PDU_IT::PDU_IT_STATUS,
+            hCop: 0,
+            pCoPTag: std::ptr::null_mut(),
+            Timestamp: 0,
+            pData: std::ptr::null_mut(),
+        });
+
+        assert!(matches!(
+            item.data::<PDU_RESULT_DATA>(),
+            Err(DPduApiError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            item.data_mut::<PDU_INFO_DATA>(),
+            Err(DPduApiError::InvalidArgument(_))
+        ));
+        // The matching type passes the check and reaches the null pointer test.
+        assert!(matches!(
+            item.data::<PDU_STATUS_DATA>(),
+            Err(DPduApiError::NullPointer(_))
+        ));
     }
 }

@@ -4,7 +4,13 @@ use super::*;
 
 impl BorrowedEcuUniqueRespData {
     /// Wraps raw ECU unique-response entry data.
-    pub fn from_raw(raw: PDU_ECU_UNIQUE_RESP_DATA) -> Self {
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a value the D-PDU library returned, still live (not yet destroyed), or one
+    /// that an owned builder of this crate made, valid while that owner lives. Every pointer in it
+    /// must then be null or valid for the type it points to, for as long as the result is used.
+    pub unsafe fn from_raw(raw: PDU_ECU_UNIQUE_RESP_DATA) -> Self {
         Self(raw)
     }
 
@@ -145,7 +151,10 @@ impl OwnedUniqueRespIdTableItem {
                 if param.ComParamDataType != E_PDU_PT::PDU_PT_STRUCTFIELD {
                     continue;
                 }
-                let borrowed_param = transparent_ref::<PDU_PARAM_ITEM, BorrowedParamItem>(param);
+                // SAFETY: `param` is an entry of this table's parameter array, which the item's
+                // invariant makes valid as a parameter item for as long as the table lives.
+                let borrowed_param =
+                    unsafe { transparent_ref::<PDU_PARAM_ITEM, BorrowedParamItem>(param) };
                 let struct_type = borrowed_param.structfield_data()?.param_struct_type();
                 if Self::is_standard_struct_type(struct_type) {
                     continue;
@@ -212,7 +221,10 @@ impl OwnedUniqueRespIdTableItem {
             let start_index = param_items.len();
 
             for param in params {
-                let borrowed_param = transparent_ref::<PDU_PARAM_ITEM, BorrowedParamItem>(param);
+                // SAFETY: `param` is an entry of this table's parameter array, which the item's
+                // invariant makes valid as a parameter item for as long as the table lives.
+                let borrowed_param =
+                    unsafe { transparent_ref::<PDU_PARAM_ITEM, BorrowedParamItem>(param) };
                 let mut raw_param = *param;
                 match raw_param.ComParamDataType {
                     E_PDU_PT::PDU_PT_UNUM8 => {

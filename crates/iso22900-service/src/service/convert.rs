@@ -1133,13 +1133,18 @@ mod tests {
     }
 
     /// Builds a [`BorrowedParamItem`] wrapping a STRUCTFIELD payload backed
-    /// by `data`. `data` must outlive the returned item.
+    /// by `data`. `data` must outlive the returned item, and so must the returned
+    /// metadata box, which the item points to.
+    #[expect(
+        unsafe_code,
+        reason = "builds a borrowed item over test-owned memory, as a library would return it (ADR-502)"
+    )]
     fn borrowed_structfield_item(
         struct_type: E_PDU_CPST,
         act_entries: u32,
         data: &mut [u8],
-    ) -> (BorrowedParamItem, PDU_PARAM_STRUCTFIELD_DATA) {
-        let mut meta = PDU_PARAM_STRUCTFIELD_DATA {
+    ) -> (BorrowedParamItem, Box<PDU_PARAM_STRUCTFIELD_DATA>) {
+        let mut meta = Box::new(PDU_PARAM_STRUCTFIELD_DATA {
             ComParamStructType: struct_type,
             ParamMaxEntries: act_entries,
             ParamActEntries: act_entries,
@@ -1148,15 +1153,20 @@ mod tests {
             } else {
                 data.as_mut_ptr().cast()
             },
-        };
+        });
         let raw = PDU_PARAM_ITEM {
             ItemType: E_PDU_IT::PDU_IT_PARAM,
             ComParamId: 1,
             ComParamDataType: E_PDU_PT::PDU_PT_STRUCTFIELD,
             ComParamClass: E_PDU_PC::PDU_PC_COM,
-            pComParamData: (&mut meta as *mut PDU_PARAM_STRUCTFIELD_DATA).cast(),
+            pComParamData: (&mut *meta as *mut PDU_PARAM_STRUCTFIELD_DATA).cast(),
         };
-        (BorrowedParamItem(raw), meta)
+        // SAFETY: `pComParamData` points into the heap allocation of `meta`, which the caller
+        // gets back and keeps alive and which does not move when the box does; its
+        // `pStructArray` is null or points to `data`, which the caller keeps alive too. The
+        // data type is STRUCTFIELD, which is what the payload is.
+        let item = unsafe { BorrowedParamItem::from_raw(raw) };
+        (item, meta)
     }
 
     fn vendor_struct_type(raw: u32) -> E_PDU_CPST {

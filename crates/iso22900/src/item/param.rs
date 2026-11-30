@@ -4,7 +4,23 @@ use iso22900_sys::bindings::T_PDU_PC;
 
 use super::*;
 
+const PARAM_DATA_TYPE_MISMATCH: &str =
+    "com parameter data type does not carry the requested payload type";
+
 impl BorrowedParamItem {
+    /// Wraps a raw COM parameter item.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a value the D-PDU library returned, still live (not yet destroyed), or one
+    /// that an owned builder of this crate made, valid while that owner lives. Its
+    /// `pComParamData` must then be null or point to the payload its `ComParamDataType` names,
+    /// and every pointer inside that payload must be null or valid for its type, for as long as
+    /// the result is used.
+    pub unsafe fn from_raw(raw: PDU_PARAM_ITEM) -> Self {
+        Self(raw)
+    }
+
     /// Returns COM parameter identifier.
     pub fn id(&self) -> UNUM32 {
         self.0.ComParamId
@@ -100,13 +116,33 @@ impl BorrowedParamItem {
     }
 
     /// Interprets parameter payload pointer as T.
-    pub fn data<T>(&self) -> Result<&T, DPduApiError> {
+    ///
+    /// Fails with [`DPduApiError::InvalidArgument`] when the parameter's data type is not one
+    /// that carries a `T` ([`ParamPayload::DATA_TYPES`]), and with [`DPduApiError::NullPointer`]
+    /// when the payload pointer is null.
+    pub fn data<T: ParamPayload>(&self) -> Result<&T, DPduApiError> {
+        ensure_payload_type(
+            &self.0.ComParamDataType,
+            T::DATA_TYPES,
+            PARAM_DATA_TYPE_MISMATCH,
+        )?;
         let ptr = self.0.pComParamData.cast::<T>();
+        // SAFETY: the item is one the library returned or an owned builder made (the invariant of
+        // `BorrowedParamItem`), and for this data type `pComParamData` is null or points to a `T`.
         unsafe { ptr.as_ref() }.ok_or(DPduApiError::NullPointer("com parameter data"))
     }
 
-    pub fn data_mut<T>(&mut self) -> Result<&mut T, DPduApiError> {
+    /// Interprets parameter payload pointer as a mutable T.
+    ///
+    /// Fails like [`BorrowedParamItem::data`].
+    pub fn data_mut<T: ParamPayload>(&mut self) -> Result<&mut T, DPduApiError> {
+        ensure_payload_type(
+            &self.0.ComParamDataType,
+            T::DATA_TYPES,
+            PARAM_DATA_TYPE_MISMATCH,
+        )?;
         let ptr = self.0.pComParamData.cast::<T>();
+        // SAFETY: as in `data`; the exclusive borrow of the item covers its payload.
         unsafe { ptr.as_mut() }.ok_or(DPduApiError::NullPointer("com parameter data"))
     }
 
@@ -495,6 +531,28 @@ mod tests {
             DPduApiError::NullPointer(name) => assert_eq!(name, "com parameter data"),
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn data_refuses_a_payload_type_the_data_type_does_not_carry() {
+        let mut value = 0x1122_3344_u32;
+        let mut item = BorrowedParamItem(PDU_PARAM_ITEM {
+            ItemType: E_PDU_IT::PDU_IT_PARAM,
+            ComParamId: 1,
+            ComParamDataType: E_PDU_PT::PDU_PT_UNUM32,
+            ComParamClass: iso22900_sys::bindings::E_PDU_PC::PDU_PC_COM,
+            pComParamData: (&mut value as *mut u32).cast(),
+        });
+
+        assert!(matches!(
+            item.data::<u8>(),
+            Err(DPduApiError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            item.data_mut::<i32>(),
+            Err(DPduApiError::InvalidArgument(_))
+        ));
+        assert_eq!(*item.data::<u32>().expect("u32 payload"), 0x1122_3344);
     }
 
     #[test]

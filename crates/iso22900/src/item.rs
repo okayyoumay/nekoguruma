@@ -32,6 +32,7 @@ mod data_item;
 mod event;
 mod module;
 mod param;
+mod payload;
 mod resource;
 mod unique_resp;
 mod visitor;
@@ -41,6 +42,7 @@ mod visitor;
 pub use data::*;
 pub use data_item::*;
 pub use module::*;
+pub use payload::*;
 pub use visitor::*;
 
 // --- Helpers used by multiple submodules ---
@@ -67,11 +69,85 @@ fn vec_ptr_or_null<T>(items: &mut Vec<T>) -> *mut T {
     }
 }
 
-fn transparent_ref<T, U>(value: &T) -> &U {
+/// Marks a `#[repr(transparent)]` wrapper whose only non-zero-sized field is a `Raw`, so a
+/// reference to a `Raw` can be viewed as a reference to the wrapper.
+///
+/// # Safety
+///
+/// `Self` must be `#[repr(transparent)]` over `Raw`: same size, alignment and validity.
+unsafe trait TransparentOver<Raw> {}
+
+macro_rules! transparent_over {
+    ($($wrapper:ty => $raw:ty),+ $(,)?) => {$(
+        // SAFETY: the wrapper is declared `#[repr(transparent)]` with this raw type as its field.
+        unsafe impl TransparentOver<$raw> for $wrapper {}
+        // A pair named here by mistake fails to compile when the sizes or alignments differ.
+        const _: () = assert!(
+            std::mem::size_of::<$wrapper>() == std::mem::size_of::<$raw>()
+                && std::mem::align_of::<$wrapper>() == std::mem::align_of::<$raw>()
+        );
+    )+};
+}
+
+transparent_over! {
+    BorrowedEcuUniqueRespData => PDU_ECU_UNIQUE_RESP_DATA,
+    BorrowedResourceStatusItem => PDU_RSC_STATUS_ITEM,
+    BorrowedResourceIdItem => PDU_RSC_ID_ITEM,
+    BorrowedResourceConflictItem => PDU_RSC_CONFLICT_ITEM,
+    BorrowedParamItem => PDU_PARAM_ITEM,
+    BorrowedUniqueRespIdTableItem => PDU_UNIQUE_RESP_ID_TABLE_ITEM,
+    BorrowedEventItem => PDU_EVENT_ITEM,
+    BorrowedDataItem => PDU_DATA_ITEM,
+    BorrowedModuleData => PDU_MODULE_DATA,
+    BorrowedModuleItem => PDU_MODULE_ITEM,
+    BorrowedResourceStatusData => PDU_RSC_STATUS_DATA,
+    BorrowedResourceConflictData => PDU_RSC_CONFLICT_DATA,
+    BorrowedResourceIdData => PDU_RSC_ID_ITEM_DATA,
+    BorrowedBytefieldData => PDU_PARAM_BYTEFIELD_DATA,
+    BorrowedLongfieldData => PDU_PARAM_LONGFIELD_DATA,
+    BorrowedStructfieldData => PDU_PARAM_STRUCTFIELD_DATA,
+    BorrowedFlagData => PDU_FLAG_DATA,
+    BorrowedExtraInfoData => PDU_EXTRA_INFO,
+    BorrowedResultData => PDU_RESULT_DATA,
+    BorrowedStatusData => PDU_STATUS_DATA,
+    BorrowedErrorData => PDU_ERROR_DATA,
+    BorrowedInfoData => PDU_INFO_DATA,
+    BorrowedIoUnum32Data => UNUM32,
+    BorrowedIoProgVoltageData => PDU_IO_PROG_VOLTAGE_DATA,
+    BorrowedIoByteArrayData => PDU_IO_BYTEARRAY_DATA,
+    BorrowedIoFilterData => PDU_IO_FILTER_DATA,
+    BorrowedIoFilterListData => PDU_IO_FILTER_LIST,
+    BorrowedIoEventQueuePropertyData => PDU_IO_EVENT_QUEUE_PROPERTY_DATA,
+    BorrowedIoIpAddrInfo => PDU_IP_ADDR_INFO,
+    BorrowedIoVehicleIdRequestData => PDU_IO_VEHICLE_ID_REQUEST,
+    BorrowedIoEthSwitchStateData => PDU_IO_ETH_SWITCH_STATE,
+    BorrowedIoEntityAddressData => PDU_IO_ENTITY_ADDRESS_DATA,
+    BorrowedIoEntityStatusData => PDU_IO_ENTITY_STATUS_DATA,
+    BorrowedIoTlsCertData => PDU_IO_TLS_CERT_DATA,
+    BorrowedIoTlsCertChainData => PDU_IO_TLS_CERT_CHAIN_DATA,
+    BorrowedIoTlsCertificateData => PDU_IO_TLS_CERTIFICATE,
+}
+
+/// Views `value` as the wrapper `U` over it.
+///
+/// # Safety
+///
+/// `TransparentOver` makes the layouts agree, but a wrapper also promises that the pointers in
+/// its raw value are valid for its type: `value` must meet that invariant, as an item the library
+/// returned or a builder of this crate made does (the condition of the wrappers' `from_raw`).
+unsafe fn transparent_ref<T, U: TransparentOver<T>>(value: &T) -> &U {
+    // SAFETY: `U: TransparentOver<T>` says `U` has the layout of `T`, the caller guarantees the
+    // value meets `U`'s invariant, and the reference keeps its lifetime and shared access.
     unsafe { &*(value as *const T as *const U) }
 }
 
-fn transparent_mut<T, U>(value: &mut T) -> &mut U {
+/// Views `value` as the wrapper `U` over it, exclusively.
+///
+/// # Safety
+///
+/// As for [`transparent_ref`].
+unsafe fn transparent_mut<T, U: TransparentOver<T>>(value: &mut T) -> &mut U {
+    // SAFETY: as in `transparent_ref`; the exclusive borrow is passed on unchanged.
     unsafe { &mut *(value as *mut T as *mut U) }
 }
 
@@ -80,12 +156,12 @@ fn transparent_mut<T, U>(value: &mut T) -> &mut U {
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed wrapper for one unique-response table ECU entry.
-pub struct BorrowedEcuUniqueRespData(pub PDU_ECU_UNIQUE_RESP_DATA);
+pub struct BorrowedEcuUniqueRespData(pub(crate) PDU_ECU_UNIQUE_RESP_DATA);
 
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed resource-status item returned by the native API.
-pub struct BorrowedResourceStatusItem(pub PDU_RSC_STATUS_ITEM);
+pub struct BorrowedResourceStatusItem(pub(crate) PDU_RSC_STATUS_ITEM);
 
 #[derive(Debug)]
 /// Owned resource-status item with backing storage for FFI pointers.
@@ -97,7 +173,7 @@ pub struct OwnedResourceStatusItem {
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed resource-id item returned by the native API.
-pub struct BorrowedResourceIdItem(pub PDU_RSC_ID_ITEM);
+pub struct BorrowedResourceIdItem(pub(crate) PDU_RSC_ID_ITEM);
 
 #[derive(Debug)]
 /// Owned resource-id item with stable backing allocations.
@@ -110,7 +186,7 @@ pub struct OwnedResourceIdItem {
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed resource-conflict item returned by the native API.
-pub struct BorrowedResourceConflictItem(pub PDU_RSC_CONFLICT_ITEM);
+pub struct BorrowedResourceConflictItem(pub(crate) PDU_RSC_CONFLICT_ITEM);
 
 #[derive(Debug)]
 /// Owned resource-conflict item with backing storage.
@@ -122,7 +198,11 @@ pub struct OwnedResourceConflictItem {
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed COM parameter item returned by the native API.
-pub struct BorrowedParamItem(pub PDU_PARAM_ITEM);
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an
+/// [`OwnedParamItem`] holds, so its `pComParamData` is null or points to the value its
+/// `ComParamDataType` names.
+pub struct BorrowedParamItem(pub(crate) PDU_PARAM_ITEM);
 
 #[derive(Debug)]
 /// Internal storage variants used to back encoded parameter values.
@@ -158,7 +238,7 @@ pub struct OwnedParamItem {
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed unique-response-id table item returned by the native API.
-pub struct BorrowedUniqueRespIdTableItem(pub PDU_UNIQUE_RESP_ID_TABLE_ITEM);
+pub struct BorrowedUniqueRespIdTableItem(pub(crate) PDU_UNIQUE_RESP_ID_TABLE_ITEM);
 
 #[derive(Debug)]
 /// Owned unique-response-id table with stable backing data.
@@ -178,7 +258,11 @@ pub struct OwnedUniqueRespIdTableItem {
 #[repr(transparent)]
 #[derive(Debug)]
 /// Borrowed event item returned by the native API.
-pub struct BorrowedEventItem(pub PDU_EVENT_ITEM);
+///
+/// A value is one the D-PDU library returned (live until it is destroyed) or one an
+/// [`OwnedEventItem`] holds, so its `pData` is null or points to the payload its item type
+/// names.
+pub struct BorrowedEventItem(pub(crate) PDU_EVENT_ITEM);
 
 #[derive(Debug)]
 /// Owned event item wrapper.

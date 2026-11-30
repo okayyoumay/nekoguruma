@@ -4,7 +4,7 @@ use std::ffi::c_void;
 /// Resource status entry.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedResourceStatusData(pub PDU_RSC_STATUS_DATA);
+pub struct BorrowedResourceStatusData(pub(crate) PDU_RSC_STATUS_DATA);
 
 impl BorrowedResourceStatusData {
     /// Returns module handle.
@@ -26,11 +26,17 @@ impl BorrowedResourceStatusData {
 /// Resource conflict entry.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedResourceConflictData(pub PDU_RSC_CONFLICT_DATA);
+pub struct BorrowedResourceConflictData(pub(crate) PDU_RSC_CONFLICT_DATA);
 
 impl BorrowedResourceConflictData {
     /// Wraps raw conflict data.
-    pub fn from_raw(raw: PDU_RSC_CONFLICT_DATA) -> Self {
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a value the D-PDU library returned, still live (not yet destroyed), or one
+    /// that an owned builder of this crate made, valid while that owner lives. Every pointer in it
+    /// must then be null or valid for the type it points to, for as long as the result is used.
+    pub unsafe fn from_raw(raw: PDU_RSC_CONFLICT_DATA) -> Self {
         Self(raw)
     }
 
@@ -48,11 +54,17 @@ impl BorrowedResourceConflictData {
 /// Resource-id entry per module.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedResourceIdData(pub PDU_RSC_ID_ITEM_DATA);
+pub struct BorrowedResourceIdData(pub(crate) PDU_RSC_ID_ITEM_DATA);
 
 impl BorrowedResourceIdData {
     /// Wraps raw resource-id entry.
-    pub fn from_raw(raw: PDU_RSC_ID_ITEM_DATA) -> Self {
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a value the D-PDU library returned, still live (not yet destroyed), or one
+    /// that an owned builder of this crate made, valid while that owner lives. Every pointer in it
+    /// must then be null or valid for the type it points to, for as long as the result is used.
+    pub unsafe fn from_raw(raw: PDU_RSC_ID_ITEM_DATA) -> Self {
         Self(raw)
     }
 
@@ -75,11 +87,17 @@ impl BorrowedResourceIdData {
 /// Bytefield parameter payload.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedBytefieldData(pub PDU_PARAM_BYTEFIELD_DATA);
+pub struct BorrowedBytefieldData(pub(crate) PDU_PARAM_BYTEFIELD_DATA);
 
 impl BorrowedBytefieldData {
     /// Wraps raw bytefield data.
-    pub fn from_raw(raw: PDU_PARAM_BYTEFIELD_DATA) -> Self {
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a value the D-PDU library returned, still live (not yet destroyed), or one
+    /// that an owned builder of this crate made, valid while that owner lives. Every pointer in it
+    /// must then be null or valid for the type it points to, for as long as the result is used.
+    pub unsafe fn from_raw(raw: PDU_PARAM_BYTEFIELD_DATA) -> Self {
         Self(raw)
     }
 
@@ -119,11 +137,17 @@ impl BorrowedBytefieldData {
 /// Longfield parameter payload.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedLongfieldData(pub PDU_PARAM_LONGFIELD_DATA);
+pub struct BorrowedLongfieldData(pub(crate) PDU_PARAM_LONGFIELD_DATA);
 
 impl BorrowedLongfieldData {
     /// Wraps raw longfield data.
-    pub fn from_raw(raw: PDU_PARAM_LONGFIELD_DATA) -> Self {
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a value the D-PDU library returned, still live (not yet destroyed), or one
+    /// that an owned builder of this crate made, valid while that owner lives. Every pointer in it
+    /// must then be null or valid for the type it points to, for as long as the result is used.
+    pub unsafe fn from_raw(raw: PDU_PARAM_LONGFIELD_DATA) -> Self {
         Self(raw)
     }
 
@@ -157,7 +181,7 @@ impl BorrowedLongfieldData {
 /// Structfield parameter payload.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedStructfieldData(pub PDU_PARAM_STRUCTFIELD_DATA);
+pub struct BorrowedStructfieldData(pub(crate) PDU_PARAM_STRUCTFIELD_DATA);
 
 #[derive(Debug, Clone, Copy)]
 pub enum StructfieldStructArrayRef<'a> {
@@ -259,7 +283,13 @@ pub trait StructfieldStructArrayVisitor {
 
 impl BorrowedStructfieldData {
     /// Wraps raw structfield data.
-    pub fn from_raw(raw: PDU_PARAM_STRUCTFIELD_DATA) -> Self {
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a value the D-PDU library returned, still live (not yet destroyed), or one
+    /// that an owned builder of this crate made, valid while that owner lives. Every pointer in it
+    /// must then be null or valid for the type it points to, for as long as the result is used.
+    pub unsafe fn from_raw(raw: PDU_PARAM_STRUCTFIELD_DATA) -> Self {
         Self(raw)
     }
 

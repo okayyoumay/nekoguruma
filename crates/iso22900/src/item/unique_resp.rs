@@ -4,7 +4,13 @@ use super::*;
 
 impl BorrowedEcuUniqueRespData {
     /// Wraps raw ECU unique-response entry data.
-    pub fn from_raw(raw: PDU_ECU_UNIQUE_RESP_DATA) -> Self {
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a value the D-PDU library returned, still live (not yet destroyed), or one
+    /// that an owned builder of this crate made, valid while that owner lives. Every pointer in it
+    /// must then be null or valid for the type it points to, for as long as the result is used.
+    pub unsafe fn from_raw(raw: PDU_ECU_UNIQUE_RESP_DATA) -> Self {
         Self(raw)
     }
 

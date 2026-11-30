@@ -64,10 +64,15 @@ impl<'a, Item> Drop for ApiItem<'a, Item> {
     }
 }
 
+const DATA_ITEM_TYPE_MISMATCH: &str = "data item type does not carry the requested payload type";
+
 /// Borrowed wrapper around `PDU_DATA_ITEM`.
+///
+/// A value is either one the D-PDU library returned (live until it is destroyed) or one an
+/// [`OwnedDataItem`] holds, so its `pData` is null or points to the payload its item type names.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedDataItem(pub PDU_DATA_ITEM);
+pub struct BorrowedDataItem(pub(crate) PDU_DATA_ITEM);
 
 impl BorrowedDataItem {
     /// Returns raw item type code.
@@ -76,13 +81,24 @@ impl BorrowedDataItem {
     }
 
     /// Interprets `pData` as `T` and returns an immutable reference.
-    pub fn data<T>(&self) -> Result<&T, DPduApiError> {
+    ///
+    /// Fails with [`DPduApiError::InvalidArgument`] when the item's type is not one that carries
+    /// a `T` ([`DataPayload::ITEM_TYPES`]), and with [`DPduApiError::NullPointer`] when `pData`
+    /// is null.
+    pub fn data<T: DataPayload>(&self) -> Result<&T, DPduApiError> {
+        ensure_payload_type(&self.0.ItemType, T::ITEM_TYPES, DATA_ITEM_TYPE_MISMATCH)?;
+        // SAFETY: the item is one the library returned or an owned builder made (the invariant of
+        // `BorrowedDataItem`), and for that item type `pData` is null or points to a `T`.
         unsafe { (self.0.pData as *const T).as_ref() }
             .ok_or(DPduApiError::NullPointer("data item data"))
     }
 
     /// Interprets `pData` as `T` and returns a mutable reference.
-    pub fn data_mut<T>(&mut self) -> Result<&mut T, DPduApiError> {
+    ///
+    /// Fails like [`BorrowedDataItem::data`].
+    pub fn data_mut<T: DataPayload>(&mut self) -> Result<&mut T, DPduApiError> {
+        ensure_payload_type(&self.0.ItemType, T::ITEM_TYPES, DATA_ITEM_TYPE_MISMATCH)?;
+        // SAFETY: as in `data`; the exclusive borrow of the item covers its payload.
         unsafe { (self.0.pData as *mut T).as_mut() }
             .ok_or(DPduApiError::NullPointer("data item data"))
     }
@@ -261,7 +277,6 @@ enum DataItemStorage {
         certs: Vec<PDU_IO_TLS_CERT_DATA>,
         cert_bytes: Vec<Vec<u8>>,
     },
-    Unsupported,
 }
 
 /// Owned data-item wrapper with backing storage for FFI pointers.
@@ -691,10 +706,7 @@ impl OwnedDataItem {
                     cert_chains: cert_chain_entries,
                 }))
             }
-            _ => Ok(Self {
-                borrowed: BorrowedDataItem(item.0),
-                storage: DataItemStorage::Unsupported,
-            }),
+            _ => Err(DPduApiError::Unsupported("data item type")),
         }
     }
 }
@@ -750,7 +762,6 @@ impl Borrow<BorrowedDataItem> for OwnedDataItem {
                 std::hint::black_box(certs.as_ptr());
                 std::hint::black_box(cert_bytes.as_ptr());
             }
-            DataItemStorage::Unsupported => {}
         }
         &self.borrowed
     }
@@ -759,8 +770,9 @@ impl Borrow<BorrowedDataItem> for OwnedDataItem {
 impl BorrowedDataItem {
     /// Copies the item into storage of its own.
     ///
-    /// Fails when the item's payload cannot be copied: a null array pointer with a non-zero count,
-    /// or a destination address with an IP version other than 4 or 6. A library returns such an
+    /// Fails when the item's payload cannot be copied: an item type this crate has no payload
+    /// layout for ([`DPduApiError::Unsupported`]), a null array pointer with a non-zero count, or a
+    /// destination address with an IP version other than 4 or 6. A library returns such an
     /// item only if it is broken, so callers that handle library output should use this and not
     /// [`ToOwned::to_owned`].
     pub fn try_to_owned(&self) -> Result<OwnedDataItem, DPduApiError> {
@@ -794,8 +806,8 @@ impl ToOwned for BorrowedDataItem {
     /// Copies the item into storage of its own.
     ///
     /// # Panics
-    /// Panics when the item cannot be copied (see [`BorrowedDataItem::try_to_owned`]); the message
-    /// names the item type and, for a vehicle ID request, its destination IP versions. Use
+    /// Panics when the item cannot be copied (an unknown item type, or a payload that
+    /// [`BorrowedDataItem::try_to_owned`] refuses); the message names the item type and, for a vehicle ID request, its destination IP versions. Use
     /// `try_to_owned` for an item a library returned.
     fn to_owned(&self) -> Self::Owned {
         self.try_to_owned().unwrap_or_else(|error| {
@@ -825,6 +837,52 @@ mod tests {
 
         assert_eq!(borrowed.item_type(), E_PDU_IT::PDU_IT_IO_UNUM32);
         assert_eq!(*borrowed.data::<UNUM32>().expect("unum32 payload"), 42);
+    }
+
+    #[test]
+    fn data_refuses_a_payload_type_the_item_type_does_not_carry() {
+        let mut owned = OwnedDataItem::from_unum32(42);
+        let item = &mut owned.borrowed;
+
+        assert!(matches!(
+            item.data::<PDU_IO_BYTEARRAY_DATA>(),
+            Err(DPduApiError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            item.data_mut::<PDU_IO_FILTER_LIST>(),
+            Err(DPduApiError::InvalidArgument(_))
+        ));
+        assert_eq!(*item.data::<UNUM32>().expect("unum32 payload"), 42);
+    }
+
+    #[test]
+    fn data_checks_the_item_type_before_the_null_pointer() {
+        let item = BorrowedDataItem(PDU_DATA_ITEM {
+            ItemType: E_PDU_IT::PDU_IT_IO_UNUM32,
+            pData: std::ptr::null_mut(),
+        });
+
+        assert!(matches!(
+            item.data::<PDU_IO_PROG_VOLTAGE_DATA>(),
+            Err(DPduApiError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            item.data::<UNUM32>(),
+            Err(DPduApiError::NullPointer(_))
+        ));
+    }
+
+    #[test]
+    fn copying_a_data_item_of_an_unknown_type_is_refused() {
+        let item = BorrowedDataItem(PDU_DATA_ITEM {
+            ItemType: E_PDU_IT::PDU_IT_RESULT,
+            pData: std::ptr::null_mut(),
+        });
+
+        assert!(matches!(
+            item.try_to_owned(),
+            Err(DPduApiError::Unsupported(_))
+        ));
     }
 
     #[test]

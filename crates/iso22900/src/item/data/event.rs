@@ -3,7 +3,7 @@ use super::*;
 /// Event/result flag payload wrapper.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedFlagData(pub PDU_FLAG_DATA);
+pub struct BorrowedFlagData(pub(crate) PDU_FLAG_DATA);
 
 impl BorrowedFlagData {
     /// Returns number of flag bytes.
@@ -37,7 +37,7 @@ impl BorrowedFlagData {
 /// Extra-info payload for result events.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedExtraInfoData(pub PDU_EXTRA_INFO);
+pub struct BorrowedExtraInfoData(pub(crate) PDU_EXTRA_INFO);
 
 impl BorrowedExtraInfoData {
     /// Returns number of header bytes.
@@ -98,7 +98,7 @@ impl BorrowedExtraInfoData {
 /// Result-event payload.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedResultData(pub PDU_RESULT_DATA);
+pub struct BorrowedResultData(pub(crate) PDU_RESULT_DATA);
 
 impl BorrowedResultData {
     /// Returns received flag data.
@@ -186,7 +186,7 @@ impl BorrowedResultData {
 /// Status-event payload.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedStatusData(pub PDU_STATUS_DATA);
+pub struct BorrowedStatusData(pub(crate) PDU_STATUS_DATA);
 
 impl BorrowedStatusData {
     /// Returns status code.
@@ -203,7 +203,7 @@ impl BorrowedStatusData {
 /// Error-event payload.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedErrorData(pub PDU_ERROR_DATA);
+pub struct BorrowedErrorData(pub(crate) PDU_ERROR_DATA);
 
 impl BorrowedErrorData {
     /// Returns error-code identifier.
@@ -230,7 +230,7 @@ impl BorrowedErrorData {
 /// Info-event payload.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedInfoData(pub PDU_INFO_DATA);
+pub struct BorrowedInfoData(pub(crate) PDU_INFO_DATA);
 
 impl BorrowedInfoData {
     /// Returns info code.

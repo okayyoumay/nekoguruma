@@ -3,7 +3,7 @@ use super::*;
 /// IO-control payload for plain `UNUM32` values.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedIoUnum32Data(pub UNUM32);
+pub struct BorrowedIoUnum32Data(pub(crate) UNUM32);
 
 impl BorrowedIoUnum32Data {
     /// Returns scalar value.
@@ -20,7 +20,7 @@ impl BorrowedIoUnum32Data {
 /// IO-control payload for programming voltage.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedIoProgVoltageData(pub PDU_IO_PROG_VOLTAGE_DATA);
+pub struct BorrowedIoProgVoltageData(pub(crate) PDU_IO_PROG_VOLTAGE_DATA);
 
 impl BorrowedIoProgVoltageData {
     /// Returns programming voltage in mV.
@@ -47,7 +47,7 @@ impl BorrowedIoProgVoltageData {
 /// IO-control payload for byte arrays.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedIoByteArrayData(pub PDU_IO_BYTEARRAY_DATA);
+pub struct BorrowedIoByteArrayData(pub(crate) PDU_IO_BYTEARRAY_DATA);
 
 impl BorrowedIoByteArrayData {
     /// Returns byte-array length.
@@ -81,7 +81,7 @@ impl BorrowedIoByteArrayData {
 /// One IO filter configuration entry.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedIoFilterData(pub PDU_IO_FILTER_DATA);
+pub struct BorrowedIoFilterData(pub(crate) PDU_IO_FILTER_DATA);
 
 impl BorrowedIoFilterData {
     /// Returns filter type code.
@@ -123,7 +123,7 @@ impl BorrowedIoFilterData {
 /// IO-control payload containing filter list.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedIoFilterListData(pub PDU_IO_FILTER_LIST);
+pub struct BorrowedIoFilterListData(pub(crate) PDU_IO_FILTER_LIST);
 
 impl BorrowedIoFilterListData {
     /// Returns number of filter entries.
@@ -160,7 +160,7 @@ impl BorrowedIoFilterListData {
 /// IO-control payload for event queue properties.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedIoEventQueuePropertyData(pub PDU_IO_EVENT_QUEUE_PROPERTY_DATA);
+pub struct BorrowedIoEventQueuePropertyData(pub(crate) PDU_IO_EVENT_QUEUE_PROPERTY_DATA);
 
 impl BorrowedIoEventQueuePropertyData {
     /// Returns queue size.
@@ -187,7 +187,7 @@ impl BorrowedIoEventQueuePropertyData {
 /// IP address entry used by IO vehicle-id request payloads.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedIoIpAddrInfo(pub PDU_IP_ADDR_INFO);
+pub struct BorrowedIoIpAddrInfo(pub(crate) PDU_IP_ADDR_INFO);
 
 impl BorrowedIoIpAddrInfo {
     /// Returns IP version (`4` or `6`).
@@ -219,7 +219,7 @@ impl BorrowedIoIpAddrInfo {
 /// IO-control payload for vehicle-id request settings.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedIoVehicleIdRequestData(pub PDU_IO_VEHICLE_ID_REQUEST);
+pub struct BorrowedIoVehicleIdRequestData(pub(crate) PDU_IO_VEHICLE_ID_REQUEST);
 
 impl BorrowedIoVehicleIdRequestData {
     /// Returns preselection mode.
@@ -301,7 +301,7 @@ impl BorrowedIoVehicleIdRequestData {
 /// IO-control payload for Ethernet switch state.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedIoEthSwitchStateData(pub PDU_IO_ETH_SWITCH_STATE);
+pub struct BorrowedIoEthSwitchStateData(pub(crate) PDU_IO_ETH_SWITCH_STATE);
 
 impl BorrowedIoEthSwitchStateData {
     /// Returns Ethernet sense-state value.
@@ -328,7 +328,7 @@ impl BorrowedIoEthSwitchStateData {
 /// IO-control payload for entity address.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedIoEntityAddressData(pub PDU_IO_ENTITY_ADDRESS_DATA);
+pub struct BorrowedIoEntityAddressData(pub(crate) PDU_IO_ENTITY_ADDRESS_DATA);
 
 impl BorrowedIoEntityAddressData {
     /// Returns logical address.
@@ -355,7 +355,7 @@ impl BorrowedIoEntityAddressData {
 /// IO-control payload for entity status.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedIoEntityStatusData(pub PDU_IO_ENTITY_STATUS_DATA);
+pub struct BorrowedIoEntityStatusData(pub(crate) PDU_IO_ENTITY_STATUS_DATA);
 
 impl BorrowedIoEntityStatusData {
     /// Returns entity type.
@@ -402,7 +402,7 @@ impl BorrowedIoEntityStatusData {
 /// IO-control payload for a single TLS certificate.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedIoTlsCertData(pub PDU_IO_TLS_CERT_DATA);
+pub struct BorrowedIoTlsCertData(pub(crate) PDU_IO_TLS_CERT_DATA);
 
 impl BorrowedIoTlsCertData {
     /// Returns certificate length.
@@ -436,7 +436,7 @@ impl BorrowedIoTlsCertData {
 /// IO-control payload for one TLS certificate chain.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedIoTlsCertChainData(pub PDU_IO_TLS_CERT_CHAIN_DATA);
+pub struct BorrowedIoTlsCertChainData(pub(crate) PDU_IO_TLS_CERT_CHAIN_DATA);
 
 impl BorrowedIoTlsCertChainData {
     /// Returns number of certificates in chain.
@@ -473,7 +473,7 @@ impl BorrowedIoTlsCertChainData {
 /// IO-control payload containing certificate chains.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedIoTlsCertificateData(pub PDU_IO_TLS_CERTIFICATE);
+pub struct BorrowedIoTlsCertificateData(pub(crate) PDU_IO_TLS_CERTIFICATE);
 
 impl BorrowedIoTlsCertificateData {
     /// Returns number of certificate chains.

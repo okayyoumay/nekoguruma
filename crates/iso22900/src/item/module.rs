@@ -3,11 +3,17 @@ use super::*;
 /// Borrowed wrapper over one `PDU_MODULE_DATA` entry.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedModuleData(pub PDU_MODULE_DATA);
+pub struct BorrowedModuleData(pub(crate) PDU_MODULE_DATA);
 
 impl BorrowedModuleData {
     /// Wraps a raw module data value.
-    pub fn from_raw(raw: PDU_MODULE_DATA) -> Self {
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a value the D-PDU library returned, still live (not yet destroyed), or one
+    /// that an owned builder of this crate made, valid while that owner lives. Every pointer in it
+    /// must then be null or valid for the type it points to, for as long as the result is used.
+    pub unsafe fn from_raw(raw: PDU_MODULE_DATA) -> Self {
         Self(raw)
     }
 
@@ -56,7 +62,7 @@ impl BorrowedModuleData {
 /// Borrowed module-item view returned by `PDUGetModuleIds`.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct BorrowedModuleItem(pub PDU_MODULE_ITEM);
+pub struct BorrowedModuleItem(pub(crate) PDU_MODULE_ITEM);
 
 impl BorrowedModuleItem {
     /// Returns raw item type code.

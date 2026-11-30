@@ -7526,6 +7526,331 @@ mod tests {
         };
     }
 
+    // ── Safe wrappers for the exported entry points ───────────────────────
+    //
+    // Each wrapper takes references or slices, so the pointers it hands to
+    // the entry point are valid for the call, and holds the single `unsafe`
+    // call for that entry point.
+
+    /// An all-zero `PASSTHRU_MSG`.
+    fn zeroed_msg() -> PASSTHRU_MSG {
+        // SAFETY: `PASSTHRU_MSG` holds only integers and an integer array, for
+        // which the all-zero bit pattern is a valid value.
+        unsafe { std::mem::zeroed() }
+    }
+
+    /// `PassThruIoctl(IOCTL_SET_CONFIG)` with the entries of `entries`.
+    fn set_config_entries(channel_id: u32, entries: &mut [SCONFIG]) -> c_long {
+        let mut list = SCONFIG_LIST {
+            NumOfParams: entries.len() as u32,
+            ConfigPtr: entries.as_mut_ptr(),
+        };
+        // SAFETY: this ioctl id reads its input as an `SCONFIG_LIST` and takes
+        // no output. `list` is a live local of that type, so the input pointer
+        // is non-null, aligned and valid, and its `ConfigPtr` points at the
+        // `NumOfParams` (the length of `entries`) entries of the exclusively
+        // borrowed slice, which the call only reads. The output pointer is null.
+        unsafe {
+            PassThruIoctl(
+                channel_id,
+                IOCTL_SET_CONFIG,
+                std::ptr::from_mut(&mut list).cast(),
+                std::ptr::null_mut(),
+            )
+        }
+    }
+
+    /// `PassThruIoctl(IOCTL_GET_CONFIG)`: the call fills in the `Value` of each
+    /// entry of `entries`.
+    fn get_config_entries(channel_id: u32, entries: &mut [SCONFIG]) -> c_long {
+        let mut list = SCONFIG_LIST {
+            NumOfParams: entries.len() as u32,
+            ConfigPtr: entries.as_mut_ptr(),
+        };
+        // SAFETY: this ioctl id reads and updates its input as an
+        // `SCONFIG_LIST` and takes no output. `list` is a live local of that
+        // type, so the input pointer is non-null, aligned and valid, and its
+        // `ConfigPtr` points at the `NumOfParams` (the length of `entries`)
+        // entries of the exclusively borrowed slice, which the call may write.
+        // The output pointer is null.
+        unsafe {
+            PassThruIoctl(
+                channel_id,
+                IOCTL_GET_CONFIG,
+                std::ptr::from_mut(&mut list).cast(),
+                std::ptr::null_mut(),
+            )
+        }
+    }
+
+    /// `PassThruIoctl(IOCTL_GET_PROTOCOL_INFO)` for `protocol_id`: the call
+    /// fills in the entries of `params`.
+    fn get_protocol_info(protocol_id: u32, params: &mut [SPARAM]) -> c_long {
+        let mut input = protocol_id;
+        let mut list = SPARAM_LIST {
+            NumOfParams: params.len() as u32,
+            ParamPtr: params.as_mut_ptr(),
+        };
+        // SAFETY: this ioctl id reads its input as one `u32` and fills in its
+        // output as an `SPARAM_LIST`. `input` and `list` are live locals of
+        // those types, so both pointers are non-null, aligned and valid, and
+        // `list.ParamPtr` points at the `NumOfParams` (the length of `params`)
+        // entries of the exclusively borrowed slice. The channel id is ignored
+        // by this ioctl.
+        unsafe {
+            PassThruIoctl(
+                0,
+                IOCTL_GET_PROTOCOL_INFO,
+                std::ptr::from_mut(&mut input).cast(),
+                std::ptr::from_mut(&mut list).cast(),
+            )
+        }
+    }
+
+    /// `PassThruIoctl(IOCTL_GET_DEVICE_INFO)`: the call fills in the entries
+    /// of `params`.
+    fn get_device_info(params: &mut [SPARAM]) -> c_long {
+        let mut list = SPARAM_LIST {
+            NumOfParams: params.len() as u32,
+            ParamPtr: params.as_mut_ptr(),
+        };
+        // SAFETY: this ioctl id takes no input and fills in its output as an
+        // `SPARAM_LIST`. `list` is a live local of that type, so the output
+        // pointer is non-null, aligned and valid, and `list.ParamPtr` points at
+        // the `NumOfParams` (the length of `params`) entries of the exclusively
+        // borrowed slice. The input pointer is null.
+        unsafe {
+            PassThruIoctl(
+                0,
+                IOCTL_GET_DEVICE_INFO,
+                std::ptr::null_mut(),
+                std::ptr::from_mut(&mut list).cast(),
+            )
+        }
+    }
+
+    /// `PassThruIoctl(IOCTL_GET_NDIS_ADAPTER_INFO)` writing into `info`.
+    fn get_ndis_adapter_info(channel_id: u32, info: &mut NDIS_ADAPTER_INFORMATION) -> c_long {
+        // SAFETY: this ioctl id takes no input and writes its output as one
+        // `NDIS_ADAPTER_INFORMATION`; `info` is a unique reference to that
+        // type, so the output pointer is non-null, aligned and valid. The input
+        // pointer is null.
+        unsafe {
+            PassThruIoctl(
+                channel_id,
+                IOCTL_GET_NDIS_ADAPTER_INFO,
+                std::ptr::null_mut(),
+                std::ptr::from_mut(info).cast(),
+            )
+        }
+    }
+
+    /// `PassThruIoctl` for one of the ioctls that take an `SBYTE_ARRAY` as
+    /// input, with `payload` as the bytes.
+    fn ioctl_byte_array(channel_id: u32, ioctl_id: u32, payload: &mut [u8]) -> c_long {
+        assert!(
+            [
+                IOCTL_PROTECT_J1939_ADDR,
+                IOCTL_REQUEST_CONNECTION,
+                IOCTL_TEARDOWN_CONNECTION
+            ]
+            .contains(&ioctl_id),
+            "ioctl id {ioctl_id:#x} does not take an SBYTE_ARRAY as input"
+        );
+        let mut input = SBYTE_ARRAY {
+            NumOfBytes: payload.len() as u32,
+            BytePtr: payload.as_mut_ptr(),
+        };
+        // SAFETY: the assertion above limits `ioctl_id` to ioctls that read
+        // their input as an `SBYTE_ARRAY` and take no output. `input` is a live
+        // local of that type, so the input pointer is non-null, aligned and
+        // valid, and `BytePtr` points at the `NumOfBytes` (the length of
+        // `payload`) bytes of the exclusively borrowed slice. The output
+        // pointer is null.
+        unsafe {
+            PassThruIoctl(
+                channel_id,
+                ioctl_id,
+                std::ptr::from_mut(&mut input).cast(),
+                std::ptr::null_mut(),
+            )
+        }
+    }
+
+    /// `PassThruOpen` with an optional device name, writing the device id
+    /// through `device_id`.
+    fn open_device(name: Option<&std::ffi::CStr>, device_id: &mut u32) -> c_long {
+        let p_name = name.map_or(std::ptr::null_mut(), |n| n.as_ptr().cast_mut().cast());
+        // SAFETY: `p_name` is null or points at the NUL-terminated bytes of
+        // `name`, which `PassThruOpen` only reads up to the terminator and does
+        // not modify despite the `*mut` type; `device_id` is a unique reference,
+        // so its pointer is non-null, aligned and valid for the one `u32` write.
+        unsafe { PassThruOpen(p_name, device_id) }
+    }
+
+    /// `PassThruConnect` writing the new channel id through `channel_id`.
+    fn connect_channel(
+        device_id: u32,
+        protocol_id: u32,
+        flags: u32,
+        baud_rate: u32,
+        channel_id: &mut u32,
+    ) -> c_long {
+        // SAFETY: `channel_id` is a unique reference, so the pointer is
+        // non-null, aligned and valid for the one `u32` write `PassThruConnect`
+        // makes; every other argument is a plain value.
+        unsafe { PassThruConnect(device_id, protocol_id, flags, baud_rate, channel_id) }
+    }
+
+    /// `PassThruWriteMsgs` for one message. `*num_msgs` must not exceed 1,
+    /// the number of messages `msg` holds.
+    fn write_msgs(
+        channel_id: u32,
+        msg: &mut PASSTHRU_MSG,
+        num_msgs: &mut u32,
+        timeout: u32,
+    ) -> c_long {
+        assert!(
+            *num_msgs <= 1,
+            "write_msgs holds one message, but NumMsgs is {num_msgs}"
+        );
+        // SAFETY: `msg` and `num_msgs` are unique references, so both pointers
+        // are non-null, aligned and valid. `PassThruWriteMsgs` reads
+        // `*num_msgs` messages starting at `msg` and writes `*num_msgs` back,
+        // and the assertion above keeps that count within the one message
+        // `msg` points at.
+        unsafe { PassThruWriteMsgs(channel_id, msg, num_msgs, timeout) }
+    }
+
+    /// `PassThruReadMsgs` into one message buffer. `*num_msgs` must not
+    /// exceed 1, the number of messages `msg` can take.
+    fn read_msgs(
+        channel_id: u32,
+        msg: &mut PASSTHRU_MSG,
+        num_msgs: &mut u32,
+        timeout: u32,
+    ) -> c_long {
+        assert!(
+            *num_msgs <= 1,
+            "read_msgs has room for one message, but NumMsgs is {num_msgs}"
+        );
+        // SAFETY: `msg` and `num_msgs` are unique references, so both pointers
+        // are non-null, aligned and valid. `PassThruReadMsgs` writes at most
+        // `*num_msgs` messages starting at `msg`, and the assertion above keeps
+        // that within the one message `msg` points at.
+        unsafe { PassThruReadMsgs(channel_id, msg, num_msgs, timeout) }
+    }
+
+    /// `PassThruStartMsgFilter`; `flow_control` is `None` for a null pointer,
+    /// which the entry point accepts.
+    fn start_filter(
+        channel_id: u32,
+        filter_type: u32,
+        mask: &mut PASSTHRU_MSG,
+        pattern: &mut PASSTHRU_MSG,
+        flow_control: Option<&mut PASSTHRU_MSG>,
+        filter_id: &mut u32,
+    ) -> c_long {
+        let flow_control = flow_control.map_or(std::ptr::null_mut(), std::ptr::from_mut);
+        // SAFETY: `mask`, `pattern` and `filter_id` are unique references, so
+        // their pointers are non-null, aligned and valid, and
+        // `PassThruStartMsgFilter` reads one message from each of `mask` and
+        // `pattern` and writes one `u32` through `filter_id`. `flow_control` is
+        // either null, which the entry point checks before use, or derived from
+        // a unique reference and read as one message.
+        unsafe {
+            PassThruStartMsgFilter(
+                channel_id,
+                filter_type,
+                mask,
+                pattern,
+                flow_control,
+                filter_id,
+            )
+        }
+    }
+
+    /// `PassThruStartPeriodicMsg`.
+    fn start_periodic(
+        channel_id: u32,
+        msg: &mut PASSTHRU_MSG,
+        msg_id: &mut u32,
+        time_interval: u32,
+    ) -> c_long {
+        // SAFETY: `msg` and `msg_id` are unique references, so both pointers
+        // are non-null, aligned and valid; `PassThruStartPeriodicMsg` reads one
+        // message through `msg` and writes one `u32` through `msg_id`.
+        unsafe { PassThruStartPeriodicMsg(channel_id, msg, msg_id, time_interval) }
+    }
+
+    /// `PassThruStopPeriodicMsg`.
+    fn stop_periodic(channel_id: u32, msg_id: u32) -> c_long {
+        // SAFETY: the call takes only plain values and no pointer.
+        unsafe { PassThruStopPeriodicMsg(channel_id, msg_id) }
+    }
+
+    /// `PassThruIoctl` with a null input and a null output pointer. Every
+    /// ioctl arm of the entry point either does not read the pointers or checks
+    /// them for null first, so any ioctl id is sound here.
+    fn ioctl_null_args(channel_id: u32, ioctl_id: u32) -> c_long {
+        // SAFETY: both pointers are null, which the entry point checks for
+        // before it dereferences either one.
+        unsafe {
+            PassThruIoctl(
+                channel_id,
+                ioctl_id,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        }
+    }
+
+    /// `PassThruIoctl(IOCTL_START_REPEAT_MESSAGE)`.
+    fn start_repeat(channel_id: u32, setup: &mut REPEAT_MSG_SETUP, msg_id: &mut u32) -> c_long {
+        // SAFETY: this ioctl id reads its input as a `REPEAT_MSG_SETUP` and
+        // writes its output as one `u32`; `setup` and `msg_id` are unique
+        // references of exactly those types, so both pointers are non-null,
+        // aligned and valid.
+        unsafe {
+            PassThruIoctl(
+                channel_id,
+                IOCTL_START_REPEAT_MESSAGE,
+                std::ptr::from_mut(setup).cast(),
+                std::ptr::from_mut(msg_id).cast(),
+            )
+        }
+    }
+
+    /// `PassThruIoctl(IOCTL_QUERY_REPEAT_MESSAGE)`.
+    fn query_repeat(channel_id: u32, msg_id: &mut u32, active: &mut u32) -> c_long {
+        // SAFETY: this ioctl id reads its input as one `u32` and writes its
+        // output as one `u32`; `msg_id` and `active` are unique references to
+        // `u32`, so both pointers are non-null, aligned and valid.
+        unsafe {
+            PassThruIoctl(
+                channel_id,
+                IOCTL_QUERY_REPEAT_MESSAGE,
+                std::ptr::from_mut(msg_id).cast(),
+                std::ptr::from_mut(active).cast(),
+            )
+        }
+    }
+
+    /// `PassThruIoctl(IOCTL_STOP_REPEAT_MESSAGE)`.
+    fn stop_repeat(channel_id: u32, msg_id: &mut u32) -> c_long {
+        // SAFETY: this ioctl id reads its input as one `u32`; `msg_id` is a
+        // unique reference to a `u32`, so the pointer is non-null, aligned and
+        // valid. The output pointer is null, which the arm does not use.
+        unsafe {
+            PassThruIoctl(
+                channel_id,
+                IOCTL_STOP_REPEAT_MESSAGE,
+                std::ptr::from_mut(msg_id).cast(),
+                std::ptr::null_mut(),
+            )
+        }
+    }
+
     /// `search_directory` must prefer the most recently modified copy: a
     /// stale uplifted `target/debug/lib*.so` must never shadow the freshly
     /// compiled artifact in `deps/` (or vice versa), or tests dynamically
@@ -7567,7 +7892,7 @@ mod tests {
     serial_test!(
         fn open_returns_mock_device_id() {
             let mut device_id: u32 = 0;
-            let rc = unsafe { PassThruOpen(std::ptr::null_mut(), &mut device_id) };
+            let rc = open_device(None, &mut device_id);
             assert_eq!(rc, STATUS_NOERROR as c_long);
             assert_eq!(device_id, MOCK_DEVICE_ID);
             assert_eq!(mock_get_open_count(), 1);
@@ -7583,13 +7908,13 @@ mod tests {
         fn open_records_a_non_null_pname() {
             let pname = std::ffi::CString::new("USB:1").unwrap();
             let mut device_id: u32 = 0;
-            let rc = unsafe { PassThruOpen(pname.as_ptr() as *mut c_void, &mut device_id) };
+            let rc = open_device(Some(&pname), &mut device_id);
             assert_eq!(rc, STATUS_NOERROR as c_long);
             assert_eq!(mock_get_open_count(), 1);
             assert_eq!(mock_get_open_pname(), Some(b"USB:1".to_vec()));
 
             // A second call with a NULL pName overwrites the recorded value.
-            let rc2 = unsafe { PassThruOpen(std::ptr::null_mut(), &mut device_id) };
+            let rc2 = open_device(None, &mut device_id);
             assert_eq!(rc2, STATUS_NOERROR as c_long);
             assert_eq!(mock_get_open_count(), 2);
             assert_eq!(mock_get_open_pname(), None);
@@ -7600,10 +7925,8 @@ mod tests {
         fn connect_assigns_sequential_channel_ids() {
             let mut ch1: u32 = 0;
             let mut ch2: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, 5, 0, 500_000, &mut ch1);
-                PassThruConnect(MOCK_DEVICE_ID, 5, 0, 500_000, &mut ch2);
-            }
+            connect_channel(MOCK_DEVICE_ID, 5, 0, 500_000, &mut ch1);
+            connect_channel(MOCK_DEVICE_ID, 5, 0, 500_000, &mut ch2);
             assert_ne!(ch1, 0);
             assert_ne!(ch2, 0);
             assert_ne!(ch1, ch2);
@@ -7617,15 +7940,13 @@ mod tests {
     serial_test!(
         fn chx_connect_within_default_capacity_succeeds() {
             let mut channel_id: u32 = 0;
-            let rc = unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_CAN_CH1 + 3, // _CH4 -- within DEFAULT_CHX_CAPACITY (4)
-                    0,
-                    500_000,
-                    &mut channel_id,
-                )
-            };
+            let rc = connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_CAN_CH1 + 3, // _CH4 -- within DEFAULT_CHX_CAPACITY (4)
+                0,
+                500_000,
+                &mut channel_id,
+            );
             assert_eq!(rc, STATUS_NOERROR as c_long);
             assert_ne!(channel_id, 0);
         }
@@ -7634,34 +7955,31 @@ mod tests {
     serial_test!(
         fn chx_connect_beyond_default_capacity_is_not_supported() {
             let mut channel_id: u32 = 0;
-            let rc = unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_CAN_CH1 + 4, // _CH5 -- beyond DEFAULT_CHX_CAPACITY (4)
-                    0,
-                    500_000,
-                    &mut channel_id,
-                )
-            };
+            let rc = connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_CAN_CH1 + 4, // _CH5 -- beyond DEFAULT_CHX_CAPACITY (4)
+                0,
+                500_000,
+                &mut channel_id,
+            );
             assert_eq!(rc, ERR_NOT_SUPPORTED as c_long);
         }
     );
 
     serial_test!(
         fn chx_connect_beyond_overridden_capacity_is_not_supported() {
+            // SAFETY: `__mock_set_chx_capacity` takes only plain values and no pointers.
             unsafe {
                 __mock_set_chx_capacity(2);
             }
             let mut channel_id: u32 = 0;
-            let rc = unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_CAN_CH1 + 2, // _CH3 -- beyond the overridden capacity (2)
-                    0,
-                    500_000,
-                    &mut channel_id,
-                )
-            };
+            let rc = connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_CAN_CH1 + 2, // _CH3 -- beyond the overridden capacity (2)
+                0,
+                500_000,
+                &mut channel_id,
+            );
             assert_eq!(rc, ERR_NOT_SUPPORTED as c_long);
         }
     );
@@ -7670,24 +7988,20 @@ mod tests {
         fn chx_connect_second_open_of_the_same_index_is_resource_in_use() {
             let mut channel_id_a: u32 = 0;
             let mut channel_id_b: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_CAN_CH1 + 1, // _CH2
-                    0,
-                    500_000,
-                    &mut channel_id_a,
-                );
-            }
-            let rc = unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_CAN_CH1 + 1, // same _CH2 id again -- conflict
-                    0,
-                    500_000,
-                    &mut channel_id_b,
-                )
-            };
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_CAN_CH1 + 1, // _CH2
+                0,
+                500_000,
+                &mut channel_id_a,
+            );
+            let rc = connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_CAN_CH1 + 1, // same _CH2 id again -- conflict
+                0,
+                500_000,
+                &mut channel_id_b,
+            );
             assert_eq!(rc, ERR_RESOURCE_IN_USE as c_long);
         }
     );
@@ -7696,24 +8010,20 @@ mod tests {
         fn chx_connect_a_different_index_does_not_conflict() {
             let mut channel_id_a: u32 = 0;
             let mut channel_id_b: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_CAN_CH1,
-                    0,
-                    500_000,
-                    &mut channel_id_a,
-                );
-            }
-            let rc = unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_CAN_CH1 + 1,
-                    0,
-                    500_000,
-                    &mut channel_id_b,
-                )
-            };
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_CAN_CH1,
+                0,
+                500_000,
+                &mut channel_id_a,
+            );
+            let rc = connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_CAN_CH1 + 1,
+                0,
+                500_000,
+                &mut channel_id_b,
+            );
             assert_eq!(rc, STATUS_NOERROR as c_long);
             assert_ne!(channel_id_a, channel_id_b);
         }
@@ -7736,15 +8046,13 @@ mod tests {
         // analog confirming the region itself has no gap.
         fn chx_connect_can_fd_chx_id_now_succeeds() {
             let mut channel_id: u32 = 0;
-            let rc = unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    j2534_0404_sys::bindings::PROTOCOL_FD_CAN_CH1,
-                    0,
-                    500_000,
-                    &mut channel_id,
-                )
-            };
+            let rc = connect_channel(
+                MOCK_DEVICE_ID,
+                j2534_0404_sys::bindings::PROTOCOL_FD_CAN_CH1,
+                0,
+                500_000,
+                &mut channel_id,
+            );
             assert_eq!(rc, STATUS_NOERROR as c_long);
         }
     );
@@ -7756,15 +8064,13 @@ mod tests {
             // pins are "assigned" (i.e. not gated) from the moment it
             // connects, with no IOCTL_SET_CONFIG(CONFIG_J1962_PINS) step.
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_CAN_CH1,
-                    0,
-                    500_000,
-                    &mut channel_id,
-                );
-            }
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_CAN_CH1,
+                0,
+                500_000,
+                &mut channel_id,
+            );
             let mut msg = PASSTHRU_MSG {
                 ProtocolID: PROTOCOL_CAN_CH1,
                 RxStatus: 0,
@@ -7776,7 +8082,7 @@ mod tests {
             };
             msg.Data[..4].copy_from_slice(&[0x00, 0x00, 0x00, 0x00]);
             let mut num_msgs: u32 = 1;
-            let rc = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num_msgs, 0) };
+            let rc = write_msgs(channel_id, &mut msg, &mut num_msgs, 0);
             assert_eq!(
                 rc, STATUS_NOERROR as c_long,
                 "a _CHx channel must never be pin-gated like a _PS channel"
@@ -7801,11 +8107,9 @@ mod tests {
     serial_test!(
         fn start_msg_filter_flow_control_checks_and_error_override_are_opt_in() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, 6, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, 6, 0, 500_000, &mut channel_id);
             let message = |id: u32| -> PASSTHRU_MSG {
-                let mut m: PASSTHRU_MSG = unsafe { std::mem::zeroed() };
+                let mut m = zeroed_msg();
                 m.ProtocolID = 6;
                 m.DataSize = 4;
                 m.ExtraDataIndex = 4;
@@ -7816,22 +8120,21 @@ mod tests {
                 let (mut mask, mut pattern, mut flow_control) =
                     (message(0xFFFF_FFFF), message(resp), message(req));
                 let mut filter_id: u32 = 0;
-                unsafe {
-                    PassThruStartMsgFilter(
-                        channel_id,
-                        j2534_0404_sys::bindings::FLOW_CONTROL_FILTER,
-                        &mut mask,
-                        &mut pattern,
-                        &mut flow_control,
-                        &mut filter_id,
-                    )
-                }
+                start_filter(
+                    channel_id,
+                    j2534_0404_sys::bindings::FLOW_CONTROL_FILTER,
+                    &mut mask,
+                    &mut pattern,
+                    Some(&mut flow_control),
+                    &mut filter_id,
+                )
             };
 
             // Unchecked by default: the same pair twice is accepted.
             assert_eq!(start(0x7E8, 0x7E0), STATUS_NOERROR as c_long);
             assert_eq!(start(0x7E8, 0x7E0), STATUS_NOERROR as c_long);
 
+            // SAFETY: `__mock_set_flow_control_filter_checks` takes only plain values and no pointers.
             unsafe { __mock_set_flow_control_filter_checks(3) };
             assert_eq!(
                 start(0x7E8, 0x7E1),
@@ -7852,6 +8155,7 @@ mod tests {
             assert_eq!(start(0x7EA, 0x7E2), STATUS_NOERROR as c_long);
             assert_eq!(start(0x7EB, 0x7E3), ERR_EXCEEDED_LIMIT as c_long);
 
+            // SAFETY: `__mock_set_start_filter_error` takes only plain values and no pointers.
             unsafe {
                 __mock_set_start_filter_error(
                     j2534_0404_sys::bindings::ERR_DEVICE_NOT_CONNECTED as c_long,
@@ -7861,7 +8165,9 @@ mod tests {
                 start(0x7EC, 0x7E4),
                 j2534_0404_sys::bindings::ERR_DEVICE_NOT_CONNECTED as c_long
             );
+            // SAFETY: `__mock_set_start_filter_error` takes only plain values and no pointers.
             unsafe { __mock_set_start_filter_error(0) };
+            // SAFETY: `__mock_set_flow_control_filter_checks` takes only plain values and no pointers.
             unsafe { __mock_set_flow_control_filter_checks(0) };
             assert_eq!(start(0x7EC, 0x7E4), STATUS_NOERROR as c_long);
         }
@@ -7870,55 +8176,47 @@ mod tests {
     serial_test!(
         fn start_msg_filter_enforces_the_limit_discovery_advertises() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, 5, 0, 500_000, &mut channel_id);
-            }
-            let mut mask: PASSTHRU_MSG = unsafe { std::mem::zeroed() };
-            let mut pattern: PASSTHRU_MSG = unsafe { std::mem::zeroed() };
+            connect_channel(MOCK_DEVICE_ID, 5, 0, 500_000, &mut channel_id);
+            let mut mask = zeroed_msg();
+            let mut pattern = zeroed_msg();
             let mut filter_id: u32 = 0;
 
             for i in 0..MAX_FILTERS_PER_TYPE {
-                let rc = unsafe {
-                    PassThruStartMsgFilter(
-                        channel_id,
-                        PASS_FILTER,
-                        &mut mask,
-                        &mut pattern,
-                        std::ptr::null_mut(),
-                        &mut filter_id,
-                    )
-                };
+                let rc = start_filter(
+                    channel_id,
+                    PASS_FILTER,
+                    &mut mask,
+                    &mut pattern,
+                    None,
+                    &mut filter_id,
+                );
                 assert_eq!(
                     rc, STATUS_NOERROR as c_long,
                     "PASS_FILTER #{i} should succeed"
                 );
             }
-            let eleventh = unsafe {
-                PassThruStartMsgFilter(
-                    channel_id,
-                    PASS_FILTER,
-                    &mut mask,
-                    &mut pattern,
-                    std::ptr::null_mut(),
-                    &mut filter_id,
-                )
-            };
+            let eleventh = start_filter(
+                channel_id,
+                PASS_FILTER,
+                &mut mask,
+                &mut pattern,
+                None,
+                &mut filter_id,
+            );
             assert_eq!(
                 eleventh, ERR_EXCEEDED_LIMIT as c_long,
                 "an 11th PASS_FILTER must be rejected, matching the advertised max of 10"
             );
 
             // BLOCK_FILTER has its own independent count.
-            let block_rc = unsafe {
-                PassThruStartMsgFilter(
-                    channel_id,
-                    BLOCK_FILTER,
-                    &mut mask,
-                    &mut pattern,
-                    std::ptr::null_mut(),
-                    &mut filter_id,
-                )
-            };
+            let block_rc = start_filter(
+                channel_id,
+                BLOCK_FILTER,
+                &mut mask,
+                &mut pattern,
+                None,
+                &mut filter_id,
+            );
             assert_eq!(
                 block_rc, STATUS_NOERROR as c_long,
                 "BLOCK_FILTER must not be blocked by PASS_FILTER's count"
@@ -7928,16 +8226,14 @@ mod tests {
             // limit for it (PROTOCOL_INFO_MAX_FLOW_CONTROL_FILTER reports
             // NOT_SUPPORTED), so there is nothing for it to disagree with.
             for i in 0..MAX_FILTERS_PER_TYPE + 1 {
-                let rc = unsafe {
-                    PassThruStartMsgFilter(
-                        channel_id,
-                        j2534_0404_sys::bindings::FLOW_CONTROL_FILTER,
-                        &mut mask,
-                        &mut pattern,
-                        std::ptr::null_mut(),
-                        &mut filter_id,
-                    )
-                };
+                let rc = start_filter(
+                    channel_id,
+                    j2534_0404_sys::bindings::FLOW_CONTROL_FILTER,
+                    &mut mask,
+                    &mut pattern,
+                    None,
+                    &mut filter_id,
+                );
                 assert_eq!(
                     rc, STATUS_NOERROR as c_long,
                     "FLOW_CONTROL_FILTER #{i} should not be capped"
@@ -7949,40 +8245,25 @@ mod tests {
     serial_test!(
         fn write_and_read_with_loopback() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, 5, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, 5, 0, 500_000, &mut channel_id);
 
             let mut cfg = SCONFIG {
                 Parameter: j2534_0404_sys::bindings::CONFIG_LOOPBACK,
                 Value: 1,
             };
-            let mut cfg_list = SCONFIG_LIST {
-                NumOfParams: 1,
-                ConfigPtr: &mut cfg,
-            };
-            unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_SET_CONFIG,
-                    &mut cfg_list as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                );
-            }
+            set_config_entries(channel_id, std::slice::from_mut(&mut cfg));
 
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = 5;
             msg.DataSize = 4;
             msg.Data[..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
             let mut num = 1u32;
-            unsafe {
-                PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0);
-            }
+            write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(mock_get_write_msgs_count(), 1);
 
-            let mut rx = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut rx = zeroed_msg();
             let mut rx_count = 1u32;
-            let rc = unsafe { PassThruReadMsgs(channel_id, &mut rx, &mut rx_count, 0) };
+            let rc = read_msgs(channel_id, &mut rx, &mut rx_count, 0);
             assert_eq!(rc, STATUS_NOERROR as c_long);
             assert_eq!(rx_count, 1);
             assert_eq!(rx.DataSize, 4);
@@ -7993,12 +8274,10 @@ mod tests {
     serial_test!(
         fn read_from_empty_queue_returns_buffer_empty() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, 5, 0, 500_000, &mut channel_id);
-            }
-            let mut rx = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            connect_channel(MOCK_DEVICE_ID, 5, 0, 500_000, &mut channel_id);
+            let mut rx = zeroed_msg();
             let mut count = 1u32;
-            let rc = unsafe { PassThruReadMsgs(channel_id, &mut rx, &mut count, 0) };
+            let rc = read_msgs(channel_id, &mut rx, &mut count, 0);
             assert_eq!(rc, ERR_BUFFER_EMPTY as c_long);
             assert_eq!(count, 0);
         }
@@ -8007,18 +8286,16 @@ mod tests {
     serial_test!(
         fn inject_and_read_rx_message() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, 5, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, 5, 0, 500_000, &mut channel_id);
             assert!(mock_inject_rx_message(
                 channel_id,
                 vec![0x01, 0x02, 0x03],
                 5,
                 0
             ));
-            let mut rx = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut rx = zeroed_msg();
             let mut count = 1u32;
-            let rc = unsafe { PassThruReadMsgs(channel_id, &mut rx, &mut count, 0) };
+            let rc = read_msgs(channel_id, &mut rx, &mut count, 0);
             assert_eq!(rc, STATUS_NOERROR as c_long);
             assert_eq!(count, 1);
             assert_eq!(rx.DataSize, 3);
@@ -8029,9 +8306,7 @@ mod tests {
     serial_test!(
         fn set_and_get_config() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, 5, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, 5, 0, 500_000, &mut channel_id);
 
             let mut cfgs = [
                 SCONFIG {
@@ -8043,18 +8318,7 @@ mod tests {
                     Value: 1,
                 },
             ];
-            let mut set_list = SCONFIG_LIST {
-                NumOfParams: 2,
-                ConfigPtr: cfgs.as_mut_ptr(),
-            };
-            unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_SET_CONFIG,
-                    &mut set_list as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                );
-            }
+            set_config_entries(channel_id, &mut cfgs);
 
             let mut get_cfgs = [
                 SCONFIG {
@@ -8066,18 +8330,7 @@ mod tests {
                     Value: 0,
                 },
             ];
-            let mut get_list = SCONFIG_LIST {
-                NumOfParams: 2,
-                ConfigPtr: get_cfgs.as_mut_ptr(),
-            };
-            unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_GET_CONFIG,
-                    &mut get_list as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                );
-            }
+            get_config_entries(channel_id, &mut get_cfgs);
             assert_eq!(get_cfgs[0].Value, 500_000);
             assert_eq!(get_cfgs[1].Value, 1);
             assert_eq!(
@@ -8090,26 +8343,20 @@ mod tests {
     serial_test!(
         fn periodic_msg_lifecycle() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, 5, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, 5, 0, 500_000, &mut channel_id);
 
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = 5;
             msg.DataSize = 2;
             msg.Data[0] = 0x7E;
             msg.Data[1] = 0x00;
             let mut periodic_id: u32 = 0;
-            unsafe {
-                PassThruStartPeriodicMsg(channel_id, &mut msg, &mut periodic_id, 100);
-            }
+            start_periodic(channel_id, &mut msg, &mut periodic_id, 100);
             assert_ne!(periodic_id, 0);
             assert_eq!(mock_get_start_periodic_count(), 1);
             assert_eq!(mock_get_periodic_msg_count(channel_id), 1);
 
-            unsafe {
-                PassThruStopPeriodicMsg(channel_id, periodic_id);
-            }
+            stop_periodic(channel_id, periodic_id);
             assert_eq!(mock_get_stop_periodic_count(), 1);
             assert_eq!(mock_get_periodic_msg_count(channel_id), 0);
         }
@@ -8120,6 +8367,9 @@ mod tests {
             let mut fw = [0i8; 80];
             let mut dll = [0i8; 80];
             let mut api = [0i8; 80];
+            // SAFETY: `fw`, `dll` and `api` are live local arrays of 80 `c_char`
+            // each, which is the buffer size `PassThruReadVersion` writes into
+            // (it clamps its copies to 80 bytes including the terminator).
             let rc = unsafe {
                 PassThruReadVersion(
                     MOCK_DEVICE_ID,
@@ -8136,6 +8386,9 @@ mod tests {
 
     serial_test!(
         fn null_pointer_returns_error() {
+            // SAFETY: both arguments are null. `PassThruOpen` treats a null `pName`
+            // as "no name" without reading it and returns before writing through
+            // a null `pDeviceID`, so nothing is dereferenced.
             let rc = unsafe { PassThruOpen(std::ptr::null_mut(), std::ptr::null_mut()) };
             assert_eq!(rc, ERR_NULL_PARAMETER as c_long);
         }
@@ -8144,9 +8397,8 @@ mod tests {
     serial_test!(
         fn disconnect_removes_channel() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, 5, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, 5, 0, 500_000, &mut channel_id);
+            // SAFETY: the call takes only plain values and no pointer.
             unsafe {
                 PassThruDisconnect(channel_id);
             }
@@ -8160,29 +8412,13 @@ mod tests {
         fn five_baud_and_fast_init_reject_non_k_line_protocol() {
             // Protocol 5 == ISO15765 (CAN family) -- not a K-line protocol.
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, 5, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, 5, 0, 500_000, &mut channel_id);
 
-            let rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_FIVE_BAUD_INIT,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            };
+            let rc = ioctl_null_args(channel_id, IOCTL_FIVE_BAUD_INIT);
             assert_eq!(rc, ERR_NOT_SUPPORTED as c_long);
             assert_eq!(mock_get_five_baud_init_count(), 0);
 
-            let rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_FAST_INIT,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            };
+            let rc = ioctl_null_args(channel_id, IOCTL_FAST_INIT);
             assert_eq!(rc, ERR_NOT_SUPPORTED as c_long);
             assert_eq!(mock_get_fast_init_count(), 0);
         }
@@ -8193,18 +8429,9 @@ mod tests {
             for protocol_id in [PROTOCOL_ISO9141, PROTOCOL_ISO14230] {
                 mock_reset();
                 let mut channel_id: u32 = 0;
-                unsafe {
-                    PassThruConnect(MOCK_DEVICE_ID, protocol_id, 0, 10_400, &mut channel_id);
-                }
+                connect_channel(MOCK_DEVICE_ID, protocol_id, 0, 10_400, &mut channel_id);
 
-                let rc = unsafe {
-                    PassThruIoctl(
-                        channel_id,
-                        IOCTL_FIVE_BAUD_INIT,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    )
-                };
+                let rc = ioctl_null_args(channel_id, IOCTL_FIVE_BAUD_INIT);
                 assert_eq!(rc, STATUS_NOERROR as c_long);
                 assert_eq!(mock_get_five_baud_init_count(), 1);
             }
@@ -8218,18 +8445,9 @@ mod tests {
             for protocol_id in [PROTOCOL_ISO9141, PROTOCOL_ISO14230] {
                 mock_reset();
                 let mut channel_id: u32 = 0;
-                unsafe {
-                    PassThruConnect(MOCK_DEVICE_ID, protocol_id, 0, 10_400, &mut channel_id);
-                }
+                connect_channel(MOCK_DEVICE_ID, protocol_id, 0, 10_400, &mut channel_id);
 
-                let rc = unsafe {
-                    PassThruIoctl(
-                        channel_id,
-                        IOCTL_FAST_INIT,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    )
-                };
+                let rc = ioctl_null_args(channel_id, IOCTL_FAST_INIT);
                 assert_eq!(rc, STATUS_NOERROR as c_long);
                 assert_eq!(mock_get_fast_init_count(), 1);
             }
@@ -8251,22 +8469,13 @@ mod tests {
             for protocol_id in [PROTOCOL_ISO9141_PS, PROTOCOL_ISO14230_PS] {
                 mock_reset();
                 let mut channel_id: u32 = 0;
-                unsafe {
-                    PassThruConnect(MOCK_DEVICE_ID, protocol_id, 0, 10_400, &mut channel_id);
-                }
+                connect_channel(MOCK_DEVICE_ID, protocol_id, 0, 10_400, &mut channel_id);
                 assert_eq!(
                     set_j1962_pins(channel_id, 0x0000_0F07),
                     STATUS_NOERROR as c_long
                 );
 
-                let rc = unsafe {
-                    PassThruIoctl(
-                        channel_id,
-                        IOCTL_FIVE_BAUD_INIT,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    )
-                };
+                let rc = ioctl_null_args(channel_id, IOCTL_FIVE_BAUD_INIT);
                 assert_eq!(rc, STATUS_NOERROR as c_long, "protocol id {protocol_id:#x}");
                 assert_eq!(mock_get_five_baud_init_count(), 1);
             }
@@ -8284,18 +8493,9 @@ mod tests {
             for protocol_id in [PROTOCOL_ISO9141_PS, PROTOCOL_ISO14230_PS] {
                 mock_reset();
                 let mut channel_id: u32 = 0;
-                unsafe {
-                    PassThruConnect(MOCK_DEVICE_ID, protocol_id, 0, 10_400, &mut channel_id);
-                }
+                connect_channel(MOCK_DEVICE_ID, protocol_id, 0, 10_400, &mut channel_id);
 
-                let rc = unsafe {
-                    PassThruIoctl(
-                        channel_id,
-                        IOCTL_FIVE_BAUD_INIT,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    )
-                };
+                let rc = ioctl_null_args(channel_id, IOCTL_FIVE_BAUD_INIT);
                 assert_eq!(
                     rc, ERR_PIN_INVALID as c_long,
                     "protocol id {protocol_id:#x}: 5-baud init on unassigned pins must be rejected"
@@ -8310,22 +8510,13 @@ mod tests {
             for protocol_id in [PROTOCOL_ISO9141_PS, PROTOCOL_ISO14230_PS] {
                 mock_reset();
                 let mut channel_id: u32 = 0;
-                unsafe {
-                    PassThruConnect(MOCK_DEVICE_ID, protocol_id, 0, 10_400, &mut channel_id);
-                }
+                connect_channel(MOCK_DEVICE_ID, protocol_id, 0, 10_400, &mut channel_id);
                 assert_eq!(
                     set_j1962_pins(channel_id, 0x0000_0F07),
                     STATUS_NOERROR as c_long
                 );
 
-                let rc = unsafe {
-                    PassThruIoctl(
-                        channel_id,
-                        IOCTL_FAST_INIT,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    )
-                };
+                let rc = ioctl_null_args(channel_id, IOCTL_FAST_INIT);
                 assert_eq!(rc, STATUS_NOERROR as c_long, "protocol id {protocol_id:#x}");
                 assert_eq!(mock_get_fast_init_count(), 1);
             }
@@ -8340,18 +8531,9 @@ mod tests {
             for protocol_id in [PROTOCOL_ISO9141_PS, PROTOCOL_ISO14230_PS] {
                 mock_reset();
                 let mut channel_id: u32 = 0;
-                unsafe {
-                    PassThruConnect(MOCK_DEVICE_ID, protocol_id, 0, 10_400, &mut channel_id);
-                }
+                connect_channel(MOCK_DEVICE_ID, protocol_id, 0, 10_400, &mut channel_id);
 
-                let rc = unsafe {
-                    PassThruIoctl(
-                        channel_id,
-                        IOCTL_FAST_INIT,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    )
-                };
+                let rc = ioctl_null_args(channel_id, IOCTL_FAST_INIT);
                 assert_eq!(
                     rc, ERR_PIN_INVALID as c_long,
                     "protocol id {protocol_id:#x}: fast init on unassigned pins must be rejected"
@@ -8368,24 +8550,12 @@ mod tests {
     serial_test!(
         fn get_protocol_info_accepts_ps_protocol_ids() {
             for &protocol_id in PS_PROTOCOL_IDS.iter() {
-                let mut input = protocol_id;
                 let mut params = [SPARAM {
                     Parameter: PROTOCOL_INFO_MAX_RX_BUFFER_SIZE,
                     Value: 0,
                     Supported: 0,
                 }];
-                let mut list = SPARAM_LIST {
-                    NumOfParams: 1,
-                    ParamPtr: params.as_mut_ptr(),
-                };
-                let rc = unsafe {
-                    PassThruIoctl(
-                        0,
-                        IOCTL_GET_PROTOCOL_INFO,
-                        &mut input as *mut _ as *mut c_void,
-                        &mut list as *mut _ as *mut c_void,
-                    )
-                };
+                let rc = get_protocol_info(protocol_id, &mut params);
                 assert_eq!(rc, STATUS_NOERROR as c_long, "protocol id {protocol_id:#x}");
                 assert_eq!(params[0].Value, 4128, "protocol id {protocol_id:#x}");
                 assert_eq!(params[0].Supported, 1, "protocol id {protocol_id:#x}");
@@ -8408,24 +8578,12 @@ mod tests {
                 (PROTOCOL_J1708_PS, true),
                 (PROTOCOL_UART_ECHO_BYTE_PS, false),
             ] {
-                let mut input = protocol_id;
                 let mut params = [SPARAM {
                     Parameter: PROTOCOL_INFO_MAX_RX_BUFFER_SIZE,
                     Value: 0,
                     Supported: 0,
                 }];
-                let mut list = SPARAM_LIST {
-                    NumOfParams: 1,
-                    ParamPtr: params.as_mut_ptr(),
-                };
-                let rc = unsafe {
-                    PassThruIoctl(
-                        0,
-                        IOCTL_GET_PROTOCOL_INFO,
-                        &mut input as *mut _ as *mut c_void,
-                        &mut list as *mut _ as *mut c_void,
-                    )
-                };
+                let rc = get_protocol_info(protocol_id, &mut params);
                 if should_succeed {
                     assert_eq!(rc, STATUS_NOERROR as c_long, "protocol id {protocol_id:#x}");
                     assert_eq!(params[0].Value, 4128, "protocol id {protocol_id:#x}");
@@ -8468,24 +8626,12 @@ mod tests {
                 // so its advertised/enforced max is 10, not 12.
                 (PROTOCOL_J1850PWM, 10),
             ] {
-                let mut input = protocol_id;
                 let mut params = [SPARAM {
                     Parameter: PROTOCOL_INFO_MAX_REPEAT_MESSAGING_LENGTH,
                     Value: 0,
                     Supported: 0,
                 }];
-                let mut list = SPARAM_LIST {
-                    NumOfParams: 1,
-                    ParamPtr: params.as_mut_ptr(),
-                };
-                let rc = unsafe {
-                    PassThruIoctl(
-                        0,
-                        IOCTL_GET_PROTOCOL_INFO,
-                        &mut input as *mut _ as *mut c_void,
-                        &mut list as *mut _ as *mut c_void,
-                    )
-                };
+                let rc = get_protocol_info(protocol_id, &mut params);
                 assert_eq!(rc, STATUS_NOERROR as c_long, "protocol id {protocol_id:#x}");
                 assert_eq!(
                     params[0].Value, expected_max_length,
@@ -8512,18 +8658,7 @@ mod tests {
             Parameter: parameter,
             Value: value,
         };
-        let mut list = SCONFIG_LIST {
-            NumOfParams: 1,
-            ConfigPtr: &mut cfg,
-        };
-        unsafe {
-            PassThruIoctl(
-                channel_id,
-                IOCTL_SET_CONFIG,
-                &mut list as *mut _ as *mut c_void,
-                std::ptr::null_mut(),
-            )
-        }
+        set_config_entries(channel_id, std::slice::from_mut(&mut cfg))
     }
 
     // ADR-156 Decision 2 / SAE J2534-2 clause 6.3.3.2: a `_PS` channel's
@@ -8533,54 +8668,48 @@ mod tests {
     serial_test!(
         fn ps_channel_rejects_io_until_pins_assigned() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN_PS, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN_PS, 0, 500_000, &mut channel_id);
 
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_CAN_PS;
             msg.DataSize = 4;
             msg.Data[..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
             let mut num = 1u32;
-            let write_rc = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
                 write_rc, ERR_PIN_INVALID as c_long,
                 "write on an unassigned-pins _PS channel must be rejected"
             );
 
-            let mut rx = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut rx = zeroed_msg();
             let mut rx_count = 1u32;
-            let read_rc = unsafe { PassThruReadMsgs(channel_id, &mut rx, &mut rx_count, 0) };
+            let read_rc = read_msgs(channel_id, &mut rx, &mut rx_count, 0);
             assert_eq!(
                 read_rc, ERR_PIN_INVALID as c_long,
                 "read on an unassigned-pins _PS channel must be rejected, not ERR_BUFFER_EMPTY"
             );
 
-            let mut mask = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
-            let mut pattern = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut mask = zeroed_msg();
+            let mut pattern = zeroed_msg();
             let mut filter_id: u32 = 0;
-            let filter_rc = unsafe {
-                PassThruStartMsgFilter(
-                    channel_id,
-                    PASS_FILTER,
-                    &mut mask,
-                    &mut pattern,
-                    std::ptr::null_mut(),
-                    &mut filter_id,
-                )
-            };
+            let filter_rc = start_filter(
+                channel_id,
+                PASS_FILTER,
+                &mut mask,
+                &mut pattern,
+                None,
+                &mut filter_id,
+            );
             assert_eq!(
                 filter_rc, ERR_PIN_INVALID as c_long,
                 "filter install on an unassigned-pins _PS channel must be rejected"
             );
 
-            let mut periodic_msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut periodic_msg = zeroed_msg();
             periodic_msg.ProtocolID = PROTOCOL_CAN_PS;
             periodic_msg.DataSize = 2;
             let mut periodic_id: u32 = 0;
-            let periodic_rc = unsafe {
-                PassThruStartPeriodicMsg(channel_id, &mut periodic_msg, &mut periodic_id, 100)
-            };
+            let periodic_rc = start_periodic(channel_id, &mut periodic_msg, &mut periodic_id, 100);
             assert_eq!(
                 periodic_rc, ERR_PIN_INVALID as c_long,
                 "periodic-message start on an unassigned-pins _PS channel must be rejected"
@@ -8591,19 +8720,17 @@ mod tests {
     serial_test!(
         fn ps_channel_io_succeeds_after_pins_assigned() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN_PS, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN_PS, 0, 500_000, &mut channel_id);
 
             let set_rc = set_j1962_pins(channel_id, 0x0000_030B);
             assert_eq!(set_rc, STATUS_NOERROR as c_long);
 
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_CAN_PS;
             msg.DataSize = 4;
             msg.Data[..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
             let mut num = 1u32;
-            let write_rc = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
                 write_rc, STATUS_NOERROR as c_long,
                 "write must succeed once pins are assigned"
@@ -8612,33 +8739,29 @@ mod tests {
             // The RX queue is empty, so a lifted gate reports ERR_BUFFER_EMPTY
             // (not ERR_PIN_INVALID) -- proof the pin gate itself lifted, not
             // just that some other check masks it.
-            let mut rx = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut rx = zeroed_msg();
             let mut rx_count = 1u32;
-            let read_rc = unsafe { PassThruReadMsgs(channel_id, &mut rx, &mut rx_count, 0) };
+            let read_rc = read_msgs(channel_id, &mut rx, &mut rx_count, 0);
             assert_eq!(read_rc, ERR_BUFFER_EMPTY as c_long);
 
-            let mut mask = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
-            let mut pattern = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut mask = zeroed_msg();
+            let mut pattern = zeroed_msg();
             let mut filter_id: u32 = 0;
-            let filter_rc = unsafe {
-                PassThruStartMsgFilter(
-                    channel_id,
-                    PASS_FILTER,
-                    &mut mask,
-                    &mut pattern,
-                    std::ptr::null_mut(),
-                    &mut filter_id,
-                )
-            };
+            let filter_rc = start_filter(
+                channel_id,
+                PASS_FILTER,
+                &mut mask,
+                &mut pattern,
+                None,
+                &mut filter_id,
+            );
             assert_eq!(filter_rc, STATUS_NOERROR as c_long);
 
-            let mut periodic_msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut periodic_msg = zeroed_msg();
             periodic_msg.ProtocolID = PROTOCOL_CAN_PS;
             periodic_msg.DataSize = 2;
             let mut periodic_id: u32 = 0;
-            let periodic_rc = unsafe {
-                PassThruStartPeriodicMsg(channel_id, &mut periodic_msg, &mut periodic_id, 100)
-            };
+            let periodic_rc = start_periodic(channel_id, &mut periodic_msg, &mut periodic_id, 100);
             assert_eq!(periodic_rc, STATUS_NOERROR as c_long);
         }
     );
@@ -8651,15 +8774,13 @@ mod tests {
     /// the channel id.
     fn connect_j1939_channel_with_pins() -> u32 {
         let mut channel_id: u32 = 0;
-        unsafe {
-            PassThruConnect(
-                MOCK_DEVICE_ID,
-                PROTOCOL_J1939_PS,
-                0,
-                250_000,
-                &mut channel_id,
-            );
-        }
+        connect_channel(
+            MOCK_DEVICE_ID,
+            PROTOCOL_J1939_PS,
+            0,
+            250_000,
+            &mut channel_id,
+        );
         let set_rc = set_j1962_pins(channel_id, 0x0000_0604);
         assert_eq!(set_rc, STATUS_NOERROR as c_long);
         channel_id
@@ -8673,24 +8794,13 @@ mod tests {
         let mut payload = [0u8; 9];
         payload[0] = address;
         payload[1..9].copy_from_slice(&name);
-        let mut input = SBYTE_ARRAY {
-            NumOfBytes: 9,
-            BytePtr: payload.as_mut_ptr(),
-        };
-        unsafe {
-            PassThruIoctl(
-                channel_id,
-                IOCTL_PROTECT_J1939_ADDR,
-                &mut input as *mut _ as *mut c_void,
-                std::ptr::null_mut(),
-            )
-        }
+        ioctl_byte_array(channel_id, IOCTL_PROTECT_J1939_ADDR, &mut payload)
     }
 
     fn read_one_msg(channel_id: u32) -> Option<(u32, Vec<u8>)> {
-        let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+        let mut msg = zeroed_msg();
         let mut count = 1u32;
-        let rc = unsafe { PassThruReadMsgs(channel_id, &mut msg, &mut count, 0) };
+        let rc = read_msgs(channel_id, &mut msg, &mut count, 0);
         if rc != STATUS_NOERROR as c_long || count == 0 {
             return None;
         }
@@ -8734,6 +8844,7 @@ mod tests {
     serial_test!(
         fn protect_j1939_addr_forced_lost_via_backdoor() {
             let channel_id = connect_j1939_channel_with_pins();
+            // SAFETY: `__mock_set_j1939_claim_lost` takes only plain values and no pointers.
             let backdoor_rc = unsafe { __mock_set_j1939_claim_lost(1) };
             assert_eq!(backdoor_rc, STATUS_NOERROR as c_long);
 
@@ -8752,12 +8863,12 @@ mod tests {
             // A subsequent write with this address as source must still be
             // rejected -- the forced-LOST attempt must not have recorded it
             // as claimed.
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_J1939_PS;
             msg.DataSize = 14;
             msg.Data[3] = 0x81;
             let mut num = 1u32;
-            let write_rc = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(write_rc, ERR_ADDRESS_NOT_CLAIMED as c_long);
         }
     );
@@ -8765,17 +8876,19 @@ mod tests {
     serial_test!(
         fn protect_j1939_addr_lost_count_loses_only_the_armed_attempts() {
             let channel_id = connect_j1939_channel_with_pins();
-            assert_eq!(
-                unsafe { __mock_set_j1939_claim_lost_count(1) },
-                STATUS_NOERROR as c_long
-            );
+            // SAFETY: `__mock_set_j1939_claim_lost_count` takes only plain
+            // values and no pointers.
+            let count_rc = unsafe { __mock_set_j1939_claim_lost_count(1) };
+            assert_eq!(count_rc, STATUS_NOERROR as c_long);
 
             // A cancel does not use up the count.
             assert_eq!(
                 protect_j1939_addr(channel_id, 0x80, [0; 8]),
                 STATUS_NOERROR as c_long
             );
-            assert_eq!(unsafe { __mock_get_j1939_claim_lost_remaining() }, 1);
+            // SAFETY: `__mock_get_j1939_claim_lost_remaining` takes no pointers.
+            let remaining = unsafe { __mock_get_j1939_claim_lost_remaining() };
+            assert_eq!(remaining, 1);
 
             assert_eq!(
                 protect_j1939_addr(channel_id, 0x80, [1; 8]),
@@ -8787,7 +8900,9 @@ mod tests {
                 RX_FLAG_J1939_ADDRESS_LOST
             );
             assert_eq!(data, vec![0x80]);
-            assert_eq!(unsafe { __mock_get_j1939_claim_lost_remaining() }, 0);
+            // SAFETY: `__mock_get_j1939_claim_lost_remaining` takes no pointers.
+            let remaining = unsafe { __mock_get_j1939_claim_lost_remaining() };
+            assert_eq!(remaining, 0);
 
             assert_eq!(
                 protect_j1939_addr(channel_id, 0x81, [1; 8]),
@@ -8804,19 +8919,25 @@ mod tests {
 
     serial_test!(
         fn per_thread_counters_see_only_their_own_threads_calls() {
+            // SAFETY: the call takes no arguments and only reads a
+            // thread-local counter.
             let stop_on_this_thread =
                 || unsafe { __mock_get_stop_periodic_count_on_current_thread() };
             let before = stop_on_this_thread();
             // Unknown channel: the call still succeeds, and is counted.
-            unsafe { PassThruStopPeriodicMsg(0xDEAD, 1) };
-            std::thread::spawn(|| unsafe {
-                PassThruStopPeriodicMsg(0xDEAD, 1);
-                PassThruStopPeriodicMsg(0xDEAD, 1);
+            stop_periodic(0xDEAD, 1);
+            std::thread::spawn(|| {
+                stop_periodic(0xDEAD, 1);
+                stop_periodic(0xDEAD, 1);
             })
             .join()
             .unwrap();
             assert_eq!(stop_on_this_thread(), before + 1);
-            assert_eq!(unsafe { __mock_reset() }, STATUS_NOERROR as c_long);
+            // SAFETY: the call takes no arguments and only resets the mock's
+            // state under its own mutex.
+            // SAFETY: `__mock_reset` takes only plain values and no pointers.
+            let reset_rc = unsafe { __mock_reset() };
+            assert_eq!(reset_rc, STATUS_NOERROR as c_long);
             assert_eq!(
                 stop_on_this_thread(),
                 before + 1,
@@ -8842,12 +8963,12 @@ mod tests {
 
             // The address is no longer claimed: an oversized write from it
             // is now rejected.
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_J1939_PS;
             msg.DataSize = 14;
             msg.Data[3] = 0x82;
             let mut num = 1u32;
-            let write_rc = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(write_rc, ERR_ADDRESS_NOT_CLAIMED as c_long);
         }
     );
@@ -8861,12 +8982,12 @@ mod tests {
             );
             assert!(read_one_msg(channel_id).is_some());
 
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_J1939_PS;
             msg.DataSize = 14; // 5-byte prefix + 9 payload bytes (> 8)
             msg.Data[3] = 0x83; // claimed source address
             let mut num = 1u32;
-            let write_rc = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(write_rc, STATUS_NOERROR as c_long);
         }
     );
@@ -8877,12 +8998,12 @@ mod tests {
             // payload larger than 8 bytes -- a short (<= 8-byte payload)
             // message must succeed even with no claimed address at all.
             let channel_id = connect_j1939_channel_with_pins();
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_J1939_PS;
             msg.DataSize = 13; // 5-byte prefix + 8 payload bytes (not > 8)
             msg.Data[3] = 0x99; // never claimed
             let mut num = 1u32;
-            let write_rc = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(write_rc, STATUS_NOERROR as c_long);
         }
     );
@@ -8903,23 +9024,21 @@ mod tests {
         // pins-free direct `PassThruConnect` shape.
         fn write_msgs_j1939_chx_rejects_unclaimed_source_address_over_8_bytes() {
             let mut channel_id: u32 = 0;
-            let connect_rc = unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_J1939_CH1,
-                    0,
-                    250_000,
-                    &mut channel_id,
-                )
-            };
+            let connect_rc = connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_J1939_CH1,
+                0,
+                250_000,
+                &mut channel_id,
+            );
             assert_eq!(connect_rc, STATUS_NOERROR as c_long);
 
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_J1939_CH1;
             msg.DataSize = 14; // 5-byte prefix + 9 payload bytes (> 8)
             msg.Data[3] = 0x84; // never claimed on this channel
             let mut num = 1u32;
-            let write_rc = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(write_rc, ERR_ADDRESS_NOT_CLAIMED as c_long);
         }
     );
@@ -8930,15 +9049,13 @@ mod tests {
     /// 19.2.2's own one documented pair), returning the channel id.
     fn connect_tp2_0_channel_with_pins() -> u32 {
         let mut channel_id: u32 = 0;
-        unsafe {
-            PassThruConnect(
-                MOCK_DEVICE_ID,
-                PROTOCOL_TP2_0_PS,
-                0,
-                500_000,
-                &mut channel_id,
-            );
-        }
+        connect_channel(
+            MOCK_DEVICE_ID,
+            PROTOCOL_TP2_0_PS,
+            0,
+            500_000,
+            &mut channel_id,
+        );
         let set_rc = set_j1962_pins(channel_id, 0x0000_060E);
         assert_eq!(set_rc, STATUS_NOERROR as c_long);
         channel_id
@@ -8962,18 +9079,7 @@ mod tests {
         payload[6..8].copy_from_slice(&tx_id_proposal.to_be_bytes());
         payload[8..10].copy_from_slice(&rx_id_proposal.to_be_bytes());
         payload[10] = application_type;
-        let mut input = SBYTE_ARRAY {
-            NumOfBytes: 11,
-            BytePtr: payload.as_mut_ptr(),
-        };
-        unsafe {
-            PassThruIoctl(
-                channel_id,
-                IOCTL_REQUEST_CONNECTION,
-                &mut input as *mut _ as *mut c_void,
-                std::ptr::null_mut(),
-            )
-        }
+        ioctl_byte_array(channel_id, IOCTL_REQUEST_CONNECTION, &mut payload)
     }
 
     /// Issues `IOCTL_TEARDOWN_CONNECTION` with the clause 19 Table 79 4-byte
@@ -8981,18 +9087,7 @@ mod tests {
     /// `tp20_teardown_connection`.
     fn tp20_teardown_connection(channel_id: u32, rx_id: u32) -> c_long {
         let mut payload = rx_id.to_be_bytes();
-        let mut input = SBYTE_ARRAY {
-            NumOfBytes: 4,
-            BytePtr: payload.as_mut_ptr(),
-        };
-        unsafe {
-            PassThruIoctl(
-                channel_id,
-                IOCTL_TEARDOWN_CONNECTION,
-                &mut input as *mut _ as *mut c_void,
-                std::ptr::null_mut(),
-            )
-        }
+        ioctl_byte_array(channel_id, IOCTL_TEARDOWN_CONNECTION, &mut payload)
     }
 
     serial_test!(
@@ -9109,18 +9204,7 @@ mod tests {
         fn tp20_teardown_connection_rejects_wrong_num_of_bytes() {
             let channel_id = connect_tp2_0_channel_with_pins();
             let mut payload = [0u8; 2];
-            let mut input = SBYTE_ARRAY {
-                NumOfBytes: 2,
-                BytePtr: payload.as_mut_ptr(),
-            };
-            let rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_TEARDOWN_CONNECTION,
-                    &mut input as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                )
-            };
+            let rc = ioctl_byte_array(channel_id, IOCTL_TEARDOWN_CONNECTION, &mut payload);
             assert_eq!(rc, ERR_INVALID_IOCTL_VALUE as c_long);
         }
     );
@@ -9134,13 +9218,13 @@ mod tests {
             );
             assert!(read_one_msg(channel_id).is_some());
 
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_TP2_0_PS;
             msg.DataSize = 13; // 4-byte prefix + 9 payload bytes, > single-CAN-frame size
             // Data[0..4] deliberately does NOT match the established TX-ID
             // (0x1000_0321) above.
             let mut num = 1u32;
-            let write_rc = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(write_rc, ERR_NO_CONNECTION_ESTABLISHED as c_long);
         }
     );
@@ -9154,12 +9238,12 @@ mod tests {
             );
             assert!(read_one_msg(channel_id).is_some());
 
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_TP2_0_PS;
             msg.DataSize = 13;
             msg.Data[0..4].copy_from_slice(&0x1000_0321u32.to_be_bytes());
             let mut num = 1u32;
-            let write_rc = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(write_rc, STATUS_NOERROR as c_long);
         }
     );
@@ -9167,13 +9251,13 @@ mod tests {
     serial_test!(
         fn write_msgs_tp2_0_broadcast_rejects_data0_outside_broadcast_range() {
             let channel_id = connect_tp2_0_channel_with_pins();
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_TP2_0_PS;
             msg.TxFlags = j2534_0404_sys::bindings::TX_FLAG_TP2_0_BROADCAST_MSG;
             msg.DataSize = 3;
             msg.Data[0..3].copy_from_slice(&[0xE5, 0x01, 0x02]); // 0xE5 not in 0xF0-0xFF
             let mut num = 1u32;
-            let write_rc = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
                 write_rc, ERR_INVALID_MSG as c_long,
                 "Data[0] outside 0xF0-0xFF with the broadcast flag set must be rejected"
@@ -9184,13 +9268,13 @@ mod tests {
     serial_test!(
         fn write_msgs_tp2_0_broadcast_sends_five_frames_with_alternating_last_two_bytes() {
             let channel_id = connect_tp2_0_channel_with_pins();
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_TP2_0_PS;
             msg.TxFlags = j2534_0404_sys::bindings::TX_FLAG_TP2_0_BROADCAST_MSG;
             msg.DataSize = 4;
             msg.Data[0..4].copy_from_slice(&[0xF3, 0x01, 0x02, 0x03]);
             let mut num = 1u32;
-            let write_rc = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(write_rc, STATUS_NOERROR as c_long);
 
             let written = state()
@@ -9224,14 +9308,13 @@ mod tests {
     serial_test!(
         fn start_periodic_msg_tp2_0_broadcast_rejects_data0_outside_broadcast_range() {
             let channel_id = connect_tp2_0_channel_with_pins();
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_TP2_0_PS;
             msg.TxFlags = j2534_0404_sys::bindings::TX_FLAG_TP2_0_BROADCAST_MSG;
             msg.DataSize = 3;
             msg.Data[0..3].copy_from_slice(&[0x05, 0x01, 0x02]);
             let mut periodic_id = 0u32;
-            let rc =
-                unsafe { PassThruStartPeriodicMsg(channel_id, &mut msg, &mut periodic_id, 100) };
+            let rc = start_periodic(channel_id, &mut msg, &mut periodic_id, 100);
             assert_eq!(rc, ERR_INVALID_MSG as c_long);
         }
     );
@@ -9239,14 +9322,13 @@ mod tests {
     serial_test!(
         fn start_periodic_msg_tp2_0_broadcast_sends_immediate_burst_then_tracks_periodic_state() {
             let channel_id = connect_tp2_0_channel_with_pins();
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_TP2_0_PS;
             msg.TxFlags = j2534_0404_sys::bindings::TX_FLAG_TP2_0_BROADCAST_MSG;
             msg.DataSize = 4;
             msg.Data[0..4].copy_from_slice(&[0xFF, 0x10, 0x20, 0x30]);
             let mut periodic_id = 0u32;
-            let rc =
-                unsafe { PassThruStartPeriodicMsg(channel_id, &mut msg, &mut periodic_id, 100) };
+            let rc = start_periodic(channel_id, &mut msg, &mut periodic_id, 100);
             assert_eq!(rc, STATUS_NOERROR as c_long);
             assert_ne!(periodic_id, 0);
 
@@ -9269,9 +9351,7 @@ mod tests {
     serial_test!(
         fn second_j1962_pins_set_config_is_rejected() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN_PS, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN_PS, 0, 500_000, &mut channel_id);
 
             let first_rc = set_j1962_pins(channel_id, 0x0000_030B);
             assert_eq!(first_rc, STATUS_NOERROR as c_long);
@@ -9299,9 +9379,7 @@ mod tests {
     serial_test!(
         fn zero_j1962_pins_set_config_does_not_assign_pins() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN_PS, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN_PS, 0, 500_000, &mut channel_id);
 
             let set_rc = set_j1962_pins(channel_id, 0);
             assert_eq!(
@@ -9310,12 +9388,12 @@ mod tests {
                  write, it just doesn't count as a real pin assignment"
             );
 
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_CAN_PS;
             msg.DataSize = 4;
             msg.Data[..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
             let mut num = 1u32;
-            let write_rc = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
                 write_rc, ERR_PIN_INVALID as c_long,
                 "the zero sentinel must not have marked pins assigned -- I/O still rejected"
@@ -9329,7 +9407,7 @@ mod tests {
                 "a real pin assignment after the sentinel call must still succeed, not be \
                  rejected as ERR_CHANNEL_IN_USE"
             );
-            let write_rc2 = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc2 = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(write_rc2, STATUS_NOERROR as c_long);
         }
     );
@@ -9342,24 +9420,22 @@ mod tests {
     serial_test!(
         fn non_ps_channel_is_never_pin_gated() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
 
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_CAN;
             msg.DataSize = 4;
             msg.Data[..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
             let mut num = 1u32;
-            let write_rc = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
                 write_rc, STATUS_NOERROR as c_long,
                 "a non-_PS channel must never be pin-gated"
             );
 
-            let mut rx = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut rx = zeroed_msg();
             let mut rx_count = 1u32;
-            let read_rc = unsafe { PassThruReadMsgs(channel_id, &mut rx, &mut rx_count, 0) };
+            let read_rc = read_msgs(channel_id, &mut rx, &mut rx_count, 0);
             assert_eq!(
                 read_rc, ERR_BUFFER_EMPTY as c_long,
                 "a non-_PS channel must never be pin-gated"
@@ -9383,15 +9459,13 @@ mod tests {
     serial_test!(
         fn fd_can_pins_rejected_before_data_phase_rate_is_set() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_FD_CAN_PS,
-                    0,
-                    500_000,
-                    &mut channel_id,
-                );
-            }
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_FD_CAN_PS,
+                0,
+                500_000,
+                &mut channel_id,
+            );
 
             let pins_rc = set_j1962_pins(channel_id, 0x0000_060E);
             assert_eq!(
@@ -9416,30 +9490,26 @@ mod tests {
     serial_test!(
         fn fd_can_bit_timing_params_are_read_only() {
             let mut fd_channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_FD_CAN_PS,
-                    0,
-                    500_000,
-                    &mut fd_channel_id,
-                );
-            }
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_FD_CAN_PS,
+                0,
+                500_000,
+                &mut fd_channel_id,
+            );
             let bit_sample_rc = set_single_config(fd_channel_id, CONFIG_BIT_SAMPLE_POINT, 80);
             assert_eq!(bit_sample_rc, ERR_NOT_SUPPORTED as c_long);
             let sync_jump_rc = set_single_config(fd_channel_id, CONFIG_SYNC_JUMP_WIDTH, 15);
             assert_eq!(sync_jump_rc, ERR_NOT_SUPPORTED as c_long);
 
             let mut can_channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_CAN,
-                    0,
-                    500_000,
-                    &mut can_channel_id,
-                );
-            }
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_CAN,
+                0,
+                500_000,
+                &mut can_channel_id,
+            );
             let can_bit_sample_rc = set_single_config(can_channel_id, CONFIG_BIT_SAMPLE_POINT, 80);
             assert_eq!(can_bit_sample_rc, STATUS_NOERROR as c_long);
             let can_sync_jump_rc = set_single_config(can_channel_id, CONFIG_SYNC_JUMP_WIDTH, 15);
@@ -9453,22 +9523,20 @@ mod tests {
     serial_test!(
         fn fd_can_channel_is_pin_gated_like_a_ps_channel() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_FD_CAN_PS,
-                    0,
-                    500_000,
-                    &mut channel_id,
-                );
-            }
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_FD_CAN_PS,
+                0,
+                500_000,
+                &mut channel_id,
+            );
 
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_FD_CAN_PS;
             msg.DataSize = 4;
             msg.Data[..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
             let mut num = 1u32;
-            let write_rc = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
                 write_rc, ERR_PIN_INVALID as c_long,
                 "write on an unassigned-pins FD_CAN_PS channel must be rejected"
@@ -9479,7 +9547,7 @@ mod tests {
             let pins_rc = set_j1962_pins(channel_id, 0x0000_060E);
             assert_eq!(pins_rc, STATUS_NOERROR as c_long);
 
-            let write_rc2 = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc2 = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
                 write_rc2, STATUS_NOERROR as c_long,
                 "write must succeed once pins are assigned"
@@ -9506,61 +9574,55 @@ mod tests {
     serial_test!(
         fn fd_can_chx_io_rejected_until_data_phase_rate_is_set_then_succeeds() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_FD_CAN_CH1,
-                    0,
-                    500_000,
-                    &mut channel_id,
-                );
-            }
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_FD_CAN_CH1,
+                0,
+                500_000,
+                &mut channel_id,
+            );
 
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_FD_CAN_CH1;
             msg.DataSize = 4;
             msg.Data[..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
             let mut num = 1u32;
-            let write_rc = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
                 write_rc, ERR_PIN_INVALID as c_long,
                 "write on a _CHx FD channel with no data-phase rate set must be rejected"
             );
 
-            let mut rx = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut rx = zeroed_msg();
             let mut rx_count = 1u32;
-            let read_rc = unsafe { PassThruReadMsgs(channel_id, &mut rx, &mut rx_count, 0) };
+            let read_rc = read_msgs(channel_id, &mut rx, &mut rx_count, 0);
             assert_eq!(
                 read_rc, ERR_PIN_INVALID as c_long,
                 "read on a _CHx FD channel with no data-phase rate set must be rejected, not \
                  ERR_BUFFER_EMPTY"
             );
 
-            let mut mask = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
-            let mut pattern = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut mask = zeroed_msg();
+            let mut pattern = zeroed_msg();
             let mut filter_id: u32 = 0;
-            let filter_rc = unsafe {
-                PassThruStartMsgFilter(
-                    channel_id,
-                    PASS_FILTER,
-                    &mut mask,
-                    &mut pattern,
-                    std::ptr::null_mut(),
-                    &mut filter_id,
-                )
-            };
+            let filter_rc = start_filter(
+                channel_id,
+                PASS_FILTER,
+                &mut mask,
+                &mut pattern,
+                None,
+                &mut filter_id,
+            );
             assert_eq!(
                 filter_rc, ERR_PIN_INVALID as c_long,
                 "filter install on a _CHx FD channel with no data-phase rate set must be rejected"
             );
 
-            let mut periodic_msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut periodic_msg = zeroed_msg();
             periodic_msg.ProtocolID = PROTOCOL_FD_CAN_CH1;
             periodic_msg.DataSize = 2;
             let mut periodic_id: u32 = 0;
-            let periodic_rc = unsafe {
-                PassThruStartPeriodicMsg(channel_id, &mut periodic_msg, &mut periodic_id, 100)
-            };
+            let periodic_rc = start_periodic(channel_id, &mut periodic_msg, &mut periodic_id, 100);
             assert_eq!(
                 periodic_rc, ERR_PIN_INVALID as c_long,
                 "periodic-message start on a _CHx FD channel with no data-phase rate set must be \
@@ -9570,32 +9632,28 @@ mod tests {
             let rate_rc = set_single_config(channel_id, CONFIG_FD_CAN_DATA_PHASE_RATE, 2_000_000);
             assert_eq!(rate_rc, STATUS_NOERROR as c_long);
 
-            let write_rc2 = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc2 = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
                 write_rc2, STATUS_NOERROR as c_long,
                 "write must succeed once the data-phase rate is set"
             );
-            let read_rc2 = unsafe { PassThruReadMsgs(channel_id, &mut rx, &mut rx_count, 0) };
+            let read_rc2 = read_msgs(channel_id, &mut rx, &mut rx_count, 0);
             assert_eq!(
                 read_rc2, ERR_BUFFER_EMPTY as c_long,
                 "read must report ERR_BUFFER_EMPTY (not ERR_PIN_INVALID) once the data-phase \
                  rate is set -- proof the rate gate itself lifted, not just that some other check \
                  masks it"
             );
-            let filter_rc2 = unsafe {
-                PassThruStartMsgFilter(
-                    channel_id,
-                    PASS_FILTER,
-                    &mut mask,
-                    &mut pattern,
-                    std::ptr::null_mut(),
-                    &mut filter_id,
-                )
-            };
+            let filter_rc2 = start_filter(
+                channel_id,
+                PASS_FILTER,
+                &mut mask,
+                &mut pattern,
+                None,
+                &mut filter_id,
+            );
             assert_eq!(filter_rc2, STATUS_NOERROR as c_long);
-            let periodic_rc2 = unsafe {
-                PassThruStartPeriodicMsg(channel_id, &mut periodic_msg, &mut periodic_id, 100)
-            };
+            let periodic_rc2 = start_periodic(channel_id, &mut periodic_msg, &mut periodic_id, 100);
             assert_eq!(periodic_rc2, STATUS_NOERROR as c_long);
         }
     );
@@ -9610,22 +9668,20 @@ mod tests {
     serial_test!(
         fn sw_can_channel_is_pin_gated_like_a_ps_channel() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_SW_CAN_PS,
-                    0,
-                    500_000,
-                    &mut channel_id,
-                );
-            }
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_SW_CAN_PS,
+                0,
+                500_000,
+                &mut channel_id,
+            );
 
-            let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+            let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_SW_CAN_PS;
             msg.DataSize = 4;
             msg.Data[..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
             let mut num = 1u32;
-            let write_rc = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
                 write_rc, ERR_PIN_INVALID as c_long,
                 "write on an unassigned-pins SW_CAN_PS channel must be rejected"
@@ -9637,7 +9693,7 @@ mod tests {
             let pins_rc = set_j1962_pins(channel_id, 0x0000_0100);
             assert_eq!(pins_rc, STATUS_NOERROR as c_long);
 
-            let write_rc2 = unsafe { PassThruWriteMsgs(channel_id, &mut msg, &mut num, 0) };
+            let write_rc2 = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
                 write_rc2, STATUS_NOERROR as c_long,
                 "write must succeed once pins are assigned"
@@ -9664,15 +9720,13 @@ mod tests {
     serial_test!(
         fn sw_can_mixed_format_rejected_until_pins_assigned_then_succeeds() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_SW_ISO15765_PS,
-                    0,
-                    33_300,
-                    &mut channel_id,
-                );
-            }
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_SW_ISO15765_PS,
+                0,
+                33_300,
+                &mut channel_id,
+            );
 
             // CAN_MIXED_FORMAT_ON (`rpc_link.rs`'s own private constant,
             // clause 8) -- attempted before any CONFIG_J1962_PINS call.
@@ -9704,15 +9758,13 @@ mod tests {
     serial_test!(
         fn ft_can_mixed_format_rejected_until_pins_assigned_then_succeeds() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_FT_ISO15765_PS,
-                    0,
-                    125_000,
-                    &mut channel_id,
-                );
-            }
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_FT_ISO15765_PS,
+                0,
+                125_000,
+                &mut channel_id,
+            );
 
             let mixed_format_rc = set_single_config(channel_id, CONFIG_CAN_MIXED_FORMAT, 1);
             assert_eq!(
@@ -9744,68 +9796,38 @@ mod tests {
         fn sw_can_hs_ns_ioctls_require_an_sw_connected_channel() {
             let mut sw_channel_id: u32 = 0;
             let mut can_channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_SW_ISO15765_PS,
-                    0,
-                    33_300,
-                    &mut sw_channel_id,
-                );
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_CAN,
-                    0,
-                    500_000,
-                    &mut can_channel_id,
-                );
-            }
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_SW_ISO15765_PS,
+                0,
+                33_300,
+                &mut sw_channel_id,
+            );
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_CAN,
+                0,
+                500_000,
+                &mut can_channel_id,
+            );
 
-            let hs_rc = unsafe {
-                PassThruIoctl(
-                    sw_channel_id,
-                    IOCTL_SW_CAN_HS,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            };
+            let hs_rc = ioctl_null_args(sw_channel_id, IOCTL_SW_CAN_HS);
             assert_eq!(
                 hs_rc, STATUS_NOERROR as c_long,
                 "SW_CAN_HS should succeed on an SW-connected channel"
             );
-            let ns_rc = unsafe {
-                PassThruIoctl(
-                    sw_channel_id,
-                    IOCTL_SW_CAN_NS,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            };
+            let ns_rc = ioctl_null_args(sw_channel_id, IOCTL_SW_CAN_NS);
             assert_eq!(
                 ns_rc, STATUS_NOERROR as c_long,
                 "SW_CAN_NS should succeed on an SW-connected channel"
             );
 
-            let hs_wrong_protocol_rc = unsafe {
-                PassThruIoctl(
-                    can_channel_id,
-                    IOCTL_SW_CAN_HS,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            };
+            let hs_wrong_protocol_rc = ioctl_null_args(can_channel_id, IOCTL_SW_CAN_HS);
             assert_eq!(
                 hs_wrong_protocol_rc, ERR_NOT_SUPPORTED as c_long,
                 "SW_CAN_HS on a plain CAN channel should be rejected ERR_NOT_SUPPORTED"
             );
-            let ns_wrong_protocol_rc = unsafe {
-                PassThruIoctl(
-                    can_channel_id,
-                    IOCTL_SW_CAN_NS,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            };
+            let ns_wrong_protocol_rc = ioctl_null_args(can_channel_id, IOCTL_SW_CAN_NS);
             assert_eq!(
                 ns_wrong_protocol_rc, ERR_NOT_SUPPORTED as c_long,
                 "SW_CAN_NS on a plain CAN channel should be rejected ERR_NOT_SUPPORTED"
@@ -9820,15 +9842,13 @@ mod tests {
     serial_test!(
         fn ethernet_ndis_channel_rejects_every_message_api_call() {
             let mut channel_id: u32 = 0;
-            let connect_rc = unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_ETHERNET_NDIS,
-                    j2534_0404_sys::bindings::CONNECT_FLAG_NDIS_PINS_OPTION1,
-                    0,
-                    &mut channel_id,
-                )
-            };
+            let connect_rc = connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_ETHERNET_NDIS,
+                j2534_0404_sys::bindings::CONNECT_FLAG_NDIS_PINS_OPTION1,
+                0,
+                &mut channel_id,
+            );
             assert_eq!(connect_rc, STATUS_NOERROR as c_long);
 
             let mut rx = PASSTHRU_MSG {
@@ -9841,7 +9861,7 @@ mod tests {
                 Data: [0u8; 4128],
             };
             let mut rx_count = 1u32;
-            let read_rc = unsafe { PassThruReadMsgs(channel_id, &mut rx, &mut rx_count, 0) };
+            let read_rc = read_msgs(channel_id, &mut rx, &mut rx_count, 0);
             assert_eq!(
                 read_rc, ERR_NOT_SUPPORTED as c_long,
                 "PassThruReadMsgs must always be ERR_NOT_SUPPORTED on Ethernet_NDIS"
@@ -9857,7 +9877,7 @@ mod tests {
                 Data: [0u8; 4128],
             };
             let mut num = 1u32;
-            let write_rc = unsafe { PassThruWriteMsgs(channel_id, &mut tx, &mut num, 0) };
+            let write_rc = write_msgs(channel_id, &mut tx, &mut num, 0);
             assert_eq!(
                 write_rc, ERR_NOT_SUPPORTED as c_long,
                 "PassThruWriteMsgs must always be ERR_NOT_SUPPORTED on Ethernet_NDIS"
@@ -9865,9 +9885,7 @@ mod tests {
 
             let mut periodic_msg = tx;
             let mut periodic_id = 0u32;
-            let periodic_rc = unsafe {
-                PassThruStartPeriodicMsg(channel_id, &mut periodic_msg, &mut periodic_id, 100)
-            };
+            let periodic_rc = start_periodic(channel_id, &mut periodic_msg, &mut periodic_id, 100);
             assert_eq!(
                 periodic_rc, ERR_NOT_SUPPORTED as c_long,
                 "PassThruStartPeriodicMsg must always be ERR_NOT_SUPPORTED on Ethernet_NDIS"
@@ -9884,16 +9902,14 @@ mod tests {
             };
             let mut pattern = mask;
             let mut filter_id = 0u32;
-            let filter_rc = unsafe {
-                PassThruStartMsgFilter(
-                    channel_id,
-                    PASS_FILTER,
-                    &mut mask,
-                    &mut pattern,
-                    std::ptr::null_mut(),
-                    &mut filter_id,
-                )
-            };
+            let filter_rc = start_filter(
+                channel_id,
+                PASS_FILTER,
+                &mut mask,
+                &mut pattern,
+                None,
+                &mut filter_id,
+            );
             assert_eq!(
                 filter_rc, ERR_NOT_SUPPORTED as c_long,
                 "PassThruStartMsgFilter must always be ERR_NOT_SUPPORTED on Ethernet_NDIS"
@@ -9908,49 +9924,45 @@ mod tests {
     serial_test!(
         fn ndis_connect_error_injection_is_scoped_to_ethernet_ndis() {
             let rc =
+                // SAFETY: `__mock_set_ndis_connect_error` takes only plain values and no pointers.
                 unsafe { __mock_set_ndis_connect_error(ERR_NO_CONNECTION_ESTABLISHED as c_long) };
             assert_eq!(rc, STATUS_NOERROR as c_long);
 
             let mut ndis_channel_id: u32 = 0;
-            let ndis_rc = unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_ETHERNET_NDIS,
-                    0,
-                    0,
-                    &mut ndis_channel_id,
-                )
-            };
+            let ndis_rc = connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_ETHERNET_NDIS,
+                0,
+                0,
+                &mut ndis_channel_id,
+            );
             assert_eq!(ndis_rc, ERR_NO_CONNECTION_ESTABLISHED as c_long);
 
             let mut can_channel_id: u32 = 0;
-            let can_rc = unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_CAN,
-                    0,
-                    500_000,
-                    &mut can_channel_id,
-                )
-            };
+            let can_rc = connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_CAN,
+                0,
+                500_000,
+                &mut can_channel_id,
+            );
             assert_eq!(
                 can_rc, STATUS_NOERROR as c_long,
                 "the injected error must not affect a non-Ethernet_NDIS connect"
             );
 
             // Clearing the override (STATUS_NOERROR) restores normal success.
+            // SAFETY: `__mock_set_ndis_connect_error` takes only plain values and no pointers.
             let clear_rc = unsafe { __mock_set_ndis_connect_error(STATUS_NOERROR as c_long) };
             assert_eq!(clear_rc, STATUS_NOERROR as c_long);
             let mut ndis_channel_id2: u32 = 0;
-            let ndis_rc2 = unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_ETHERNET_NDIS,
-                    0,
-                    0,
-                    &mut ndis_channel_id2,
-                )
-            };
+            let ndis_rc2 = connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_ETHERNET_NDIS,
+                0,
+                0,
+                &mut ndis_channel_id2,
+            );
             assert_eq!(ndis_rc2, STATUS_NOERROR as c_long);
         }
     );
@@ -9961,15 +9973,13 @@ mod tests {
     serial_test!(
         fn get_ndis_adapter_info_returns_canned_struct_and_requires_ethernet_ndis() {
             let mut ndis_channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_ETHERNET_NDIS,
-                    0,
-                    0,
-                    &mut ndis_channel_id,
-                );
-            }
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_ETHERNET_NDIS,
+                0,
+                0,
+                &mut ndis_channel_id,
+            );
             let mut info = NDIS_ADAPTER_INFORMATION {
                 AdapterUniqueID: [0; 128],
                 AdapterName: [0; 64],
@@ -9979,14 +9989,7 @@ mod tests {
                 IPV4_Address: [0; 4],
                 EthernetPinConfig: 0,
             };
-            let rc = unsafe {
-                PassThruIoctl(
-                    ndis_channel_id,
-                    IOCTL_GET_NDIS_ADAPTER_INFO,
-                    std::ptr::null_mut(),
-                    &mut info as *mut _ as *mut c_void,
-                )
-            };
+            let rc = get_ndis_adapter_info(ndis_channel_id, &mut info);
             assert_eq!(rc, STATUS_NOERROR as c_long);
             assert_eq!(info.Status, MOCK_NDIS_STATUS);
             assert_eq!(info.MAC_Address, MOCK_NDIS_MAC_ADDRESS);
@@ -10002,23 +10005,14 @@ mod tests {
             );
 
             let mut can_channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_CAN,
-                    0,
-                    500_000,
-                    &mut can_channel_id,
-                );
-            }
-            let wrong_protocol_rc = unsafe {
-                PassThruIoctl(
-                    can_channel_id,
-                    IOCTL_GET_NDIS_ADAPTER_INFO,
-                    std::ptr::null_mut(),
-                    &mut info as *mut _ as *mut c_void,
-                )
-            };
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_CAN,
+                0,
+                500_000,
+                &mut can_channel_id,
+            );
+            let wrong_protocol_rc = get_ndis_adapter_info(can_channel_id, &mut info);
             assert_eq!(
                 wrong_protocol_rc, ERR_NOT_SUPPORTED as c_long,
                 "IOCTL_GET_NDIS_ADAPTER_INFO on a plain CAN channel should be rejected \
@@ -10033,15 +10027,13 @@ mod tests {
     serial_test!(
         fn get_ndis_adapter_info_reports_option_2_when_connected_with_option_2_flag() {
             let mut ndis_channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_ETHERNET_NDIS,
-                    j2534_0404_sys::bindings::CONNECT_FLAG_NDIS_PINS_OPTION2,
-                    0,
-                    &mut ndis_channel_id,
-                );
-            }
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_ETHERNET_NDIS,
+                j2534_0404_sys::bindings::CONNECT_FLAG_NDIS_PINS_OPTION2,
+                0,
+                &mut ndis_channel_id,
+            );
             let mut info = NDIS_ADAPTER_INFORMATION {
                 AdapterUniqueID: [0; 128],
                 AdapterName: [0; 64],
@@ -10051,14 +10043,7 @@ mod tests {
                 IPV4_Address: [0; 4],
                 EthernetPinConfig: 0,
             };
-            let rc = unsafe {
-                PassThruIoctl(
-                    ndis_channel_id,
-                    IOCTL_GET_NDIS_ADAPTER_INFO,
-                    std::ptr::null_mut(),
-                    &mut info as *mut _ as *mut c_void,
-                )
-            };
+            let rc = get_ndis_adapter_info(ndis_channel_id, &mut info);
             assert_eq!(rc, STATUS_NOERROR as c_long);
             assert_eq!(
                 info.EthernetPinConfig, 2,
@@ -10077,16 +10062,14 @@ mod tests {
     serial_test!(
         fn get_ndis_adapter_info_reports_option_1_when_both_option_flags_are_set() {
             let mut ndis_channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_ETHERNET_NDIS,
-                    j2534_0404_sys::bindings::CONNECT_FLAG_NDIS_PINS_OPTION1
-                        | j2534_0404_sys::bindings::CONNECT_FLAG_NDIS_PINS_OPTION2,
-                    0,
-                    &mut ndis_channel_id,
-                );
-            }
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_ETHERNET_NDIS,
+                j2534_0404_sys::bindings::CONNECT_FLAG_NDIS_PINS_OPTION1
+                    | j2534_0404_sys::bindings::CONNECT_FLAG_NDIS_PINS_OPTION2,
+                0,
+                &mut ndis_channel_id,
+            );
             let mut info = NDIS_ADAPTER_INFORMATION {
                 AdapterUniqueID: [0; 128],
                 AdapterName: [0; 64],
@@ -10096,14 +10079,7 @@ mod tests {
                 IPV4_Address: [0; 4],
                 EthernetPinConfig: 0,
             };
-            let rc = unsafe {
-                PassThruIoctl(
-                    ndis_channel_id,
-                    IOCTL_GET_NDIS_ADAPTER_INFO,
-                    std::ptr::null_mut(),
-                    &mut info as *mut _ as *mut c_void,
-                )
-            };
+            let rc = get_ndis_adapter_info(ndis_channel_id, &mut info);
             assert_eq!(rc, STATUS_NOERROR as c_long);
             assert_eq!(
                 info.EthernetPinConfig, 1,
@@ -10119,6 +10095,7 @@ mod tests {
     // toggle shape.
     serial_test!(
         fn ndis_supported_device_info_toggle() {
+            // SAFETY: `__mock_set_ndis_supported` takes only plain values and no pointers.
             let rc = unsafe { __mock_set_ndis_supported(0) };
             assert_eq!(rc, STATUS_NOERROR as c_long);
 
@@ -10127,32 +10104,15 @@ mod tests {
                 Value: 0,
                 Supported: 0,
             };
-            let mut list = SPARAM_LIST {
-                NumOfParams: 1,
-                ParamPtr: &mut param,
-            };
-            let rc = unsafe {
-                PassThruIoctl(
-                    0,
-                    IOCTL_GET_DEVICE_INFO,
-                    std::ptr::null_mut(),
-                    &mut list as *mut _ as *mut c_void,
-                )
-            };
+            let rc = get_device_info(std::slice::from_mut(&mut param));
             assert_eq!(rc, STATUS_NOERROR as c_long);
             assert_eq!(param.Supported, 0);
 
+            // SAFETY: `__mock_set_ndis_supported` takes only plain values and no pointers.
             let restore_rc = unsafe { __mock_set_ndis_supported(1) };
             assert_eq!(restore_rc, STATUS_NOERROR as c_long);
             param.Supported = 0;
-            let rc2 = unsafe {
-                PassThruIoctl(
-                    0,
-                    IOCTL_GET_DEVICE_INFO,
-                    std::ptr::null_mut(),
-                    &mut list as *mut _ as *mut c_void,
-                )
-            };
+            let rc2 = get_device_info(std::slice::from_mut(&mut param));
             assert_eq!(rc2, STATUS_NOERROR as c_long);
             assert_eq!(param.Supported, 1);
         }
@@ -10167,15 +10127,13 @@ mod tests {
     serial_test!(
         fn sw_can_config_params_round_trip_through_generic_storage() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_SW_CAN_PS,
-                    0,
-                    500_000,
-                    &mut channel_id,
-                );
-            }
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_SW_CAN_PS,
+                0,
+                500_000,
+                &mut channel_id,
+            );
             set_j1962_pins(channel_id, 0x0000_0100);
 
             let rc = set_single_config(
@@ -10210,18 +10168,7 @@ mod tests {
                 Value: 0,
             };
             let mut configs = [cfg_hs, cfg_speedchange, cfg_res];
-            let mut list = SCONFIG_LIST {
-                NumOfParams: configs.len() as u32,
-                ConfigPtr: configs.as_mut_ptr(),
-            };
-            let get_rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_GET_CONFIG,
-                    &mut list as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                )
-            };
+            let get_rc = get_config_entries(channel_id, &mut configs);
             assert_eq!(get_rc, STATUS_NOERROR as c_long);
             cfg_hs = configs[0];
             cfg_speedchange = configs[1];
@@ -10237,7 +10184,7 @@ mod tests {
     /// Builds a `PASSTHRU_MSG` carrying `data`, `ProtocolID = PROTOCOL_CAN`,
     /// for a `REPEAT_MSG_SETUP.RepeatMsgData` slot.
     fn repeat_passthru_msg(data: &[u8]) -> PASSTHRU_MSG {
-        let mut msg = unsafe { std::mem::zeroed::<PASSTHRU_MSG>() };
+        let mut msg = zeroed_msg();
         msg.ProtocolID = PROTOCOL_CAN;
         msg.DataSize = data.len() as u32;
         msg.Data[..data.len()].copy_from_slice(data);
@@ -10283,14 +10230,7 @@ mod tests {
         while std::time::Instant::now() < deadline {
             let mut status: u32 = 0;
             let mut query_msg_id = msg_id;
-            let rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_QUERY_REPEAT_MESSAGE,
-                    &mut query_msg_id as *mut _ as *mut c_void,
-                    &mut status as *mut _ as *mut c_void,
-                )
-            };
+            let rc = query_repeat(channel_id, &mut query_msg_id, &mut status);
             if rc == STATUS_NOERROR as c_long && status == expected_status {
                 return true;
             }
@@ -10311,9 +10251,7 @@ mod tests {
     serial_test!(
         fn start_repeat_message_condition_zero_retransmits_until_stopped() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
 
             let mut setup = REPEAT_MSG_SETUP {
                 TimeInterval: 10,
@@ -10325,14 +10263,7 @@ mod tests {
                 ],
             };
             let mut msg_id: u32 = 0;
-            let rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_START_REPEAT_MESSAGE,
-                    &mut setup as *mut _ as *mut c_void,
-                    &mut msg_id as *mut _ as *mut c_void,
-                )
-            };
+            let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
             assert_eq!(rc, STATUS_NOERROR as c_long);
             assert_ne!(msg_id, 0);
 
@@ -10346,14 +10277,7 @@ mod tests {
 
             let mut status: u32 = 0;
             let mut query_msg_id = msg_id;
-            let query_rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_QUERY_REPEAT_MESSAGE,
-                    &mut query_msg_id as *mut _ as *mut c_void,
-                    &mut status as *mut _ as *mut c_void,
-                )
-            };
+            let query_rc = query_repeat(channel_id, &mut query_msg_id, &mut status);
             assert_eq!(query_rc, STATUS_NOERROR as c_long);
             assert_eq!(
                 status, 1,
@@ -10362,39 +10286,18 @@ mod tests {
             );
 
             let mut stop_msg_id = msg_id;
-            let stop_rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_STOP_REPEAT_MESSAGE,
-                    &mut stop_msg_id as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                )
-            };
+            let stop_rc = stop_repeat(channel_id, &mut stop_msg_id);
             assert_eq!(stop_rc, STATUS_NOERROR as c_long);
 
             // A stopped slot's MsgId is no longer known ...
             let mut query_msg_id2 = msg_id;
             let mut status2: u32 = 0;
-            let query_rc2 = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_QUERY_REPEAT_MESSAGE,
-                    &mut query_msg_id2 as *mut _ as *mut c_void,
-                    &mut status2 as *mut _ as *mut c_void,
-                )
-            };
+            let query_rc2 = query_repeat(channel_id, &mut query_msg_id2, &mut status2);
             assert_eq!(query_rc2, ERR_INVALID_MSG_ID as c_long);
 
             // ... and stopping it again is also ERR_INVALID_MSG_ID.
             let mut stop_msg_id2 = msg_id;
-            let stop_rc2 = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_STOP_REPEAT_MESSAGE,
-                    &mut stop_msg_id2 as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                )
-            };
+            let stop_rc2 = stop_repeat(channel_id, &mut stop_msg_id2);
             assert_eq!(stop_rc2, ERR_INVALID_MSG_ID as c_long);
         }
     );
@@ -10410,9 +10313,7 @@ mod tests {
         fn start_repeat_message_condition_zero_stops_on_a_matching_frame_and_retains_msg_id_until_stop()
          {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
 
             // Mask/pattern: byte 0 must equal 0x55 exactly; the byte beyond
             // the 1-byte mask/pattern is don't-care.
@@ -10426,14 +10327,7 @@ mod tests {
                 ],
             };
             let mut msg_id: u32 = 0;
-            let rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_START_REPEAT_MESSAGE,
-                    &mut setup as *mut _ as *mut c_void,
-                    &mut msg_id as *mut _ as *mut c_void,
-                )
-            };
+            let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
             assert_eq!(rc, STATUS_NOERROR as c_long);
 
             assert!(
@@ -10462,38 +10356,17 @@ mod tests {
             // ERR_INVALID_MSG_ID must NOT appear until an explicit STOP.
             let mut status: u32 = 0;
             let mut query_msg_id = msg_id;
-            let query_rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_QUERY_REPEAT_MESSAGE,
-                    &mut query_msg_id as *mut _ as *mut c_void,
-                    &mut status as *mut _ as *mut c_void,
-                )
-            };
+            let query_rc = query_repeat(channel_id, &mut query_msg_id, &mut status);
             assert_eq!(query_rc, STATUS_NOERROR as c_long);
             assert_eq!(status, 0);
 
             let mut stop_msg_id = msg_id;
-            let stop_rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_STOP_REPEAT_MESSAGE,
-                    &mut stop_msg_id as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                )
-            };
+            let stop_rc = stop_repeat(channel_id, &mut stop_msg_id);
             assert_eq!(stop_rc, STATUS_NOERROR as c_long);
 
             let mut query_msg_id2 = msg_id;
             let mut status2: u32 = 0;
-            let query_rc2 = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_QUERY_REPEAT_MESSAGE,
-                    &mut query_msg_id2 as *mut _ as *mut c_void,
-                    &mut status2 as *mut _ as *mut c_void,
-                )
-            };
+            let query_rc2 = query_repeat(channel_id, &mut query_msg_id2, &mut status2);
             assert_eq!(
                 query_rc2, ERR_INVALID_MSG_ID as c_long,
                 "only the explicit STOP above removes the MsgId outright"
@@ -10507,9 +10380,7 @@ mod tests {
     serial_test!(
         fn start_repeat_message_condition_zero_non_matching_frame_does_not_stop_retransmission() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
 
             // Mask/pattern: byte 0 must equal 0x55 exactly.
             let mut setup = REPEAT_MSG_SETUP {
@@ -10522,14 +10393,7 @@ mod tests {
                 ],
             };
             let mut msg_id: u32 = 0;
-            let rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_START_REPEAT_MESSAGE,
-                    &mut setup as *mut _ as *mut c_void,
-                    &mut msg_id as *mut _ as *mut c_void,
-                )
-            };
+            let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
             assert_eq!(rc, STATUS_NOERROR as c_long);
 
             // A NON-matching frame (byte 0 != 0x55).
@@ -10548,14 +10412,7 @@ mod tests {
 
             let mut status: u32 = 0;
             let mut query_msg_id = msg_id;
-            let query_rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_QUERY_REPEAT_MESSAGE,
-                    &mut query_msg_id as *mut _ as *mut c_void,
-                    &mut status as *mut _ as *mut c_void,
-                )
-            };
+            let query_rc = query_repeat(channel_id, &mut query_msg_id, &mut status);
             assert_eq!(query_rc, STATUS_NOERROR as c_long);
             assert_eq!(
                 status, 1,
@@ -10563,14 +10420,7 @@ mod tests {
             );
 
             let mut stop_msg_id = msg_id;
-            unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_STOP_REPEAT_MESSAGE,
-                    &mut stop_msg_id as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                );
-            }
+            stop_repeat(channel_id, &mut stop_msg_id);
         }
     );
 
@@ -10578,10 +10428,8 @@ mod tests {
         fn query_repeat_message_does_not_resolve_a_sibling_channels_msg_id() {
             let mut channel_a: u32 = 0;
             let mut channel_b: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_a);
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_b);
-            }
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_a);
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_b);
 
             let mut setup = REPEAT_MSG_SETUP {
                 TimeInterval: 20,
@@ -10593,60 +10441,30 @@ mod tests {
                 ],
             };
             let mut msg_id: u32 = 0;
-            let rc = unsafe {
-                PassThruIoctl(
-                    channel_a,
-                    IOCTL_START_REPEAT_MESSAGE,
-                    &mut setup as *mut _ as *mut c_void,
-                    &mut msg_id as *mut _ as *mut c_void,
-                )
-            };
+            let rc = start_repeat(channel_a, &mut setup, &mut msg_id);
             assert_eq!(rc, STATUS_NOERROR as c_long);
 
             let mut status: u32 = 0;
             let mut query_msg_id = msg_id;
-            let cross_channel_rc = unsafe {
-                PassThruIoctl(
-                    channel_b,
-                    IOCTL_QUERY_REPEAT_MESSAGE,
-                    &mut query_msg_id as *mut _ as *mut c_void,
-                    &mut status as *mut _ as *mut c_void,
-                )
-            };
+            let cross_channel_rc = query_repeat(channel_b, &mut query_msg_id, &mut status);
             assert_eq!(
                 cross_channel_rc, ERR_INVALID_MSG_ID as c_long,
                 "a MsgId started on channel_a must not resolve against channel_b"
             );
 
             let mut own_query_msg_id = msg_id;
-            let own_rc = unsafe {
-                PassThruIoctl(
-                    channel_a,
-                    IOCTL_QUERY_REPEAT_MESSAGE,
-                    &mut own_query_msg_id as *mut _ as *mut c_void,
-                    &mut status as *mut _ as *mut c_void,
-                )
-            };
+            let own_rc = query_repeat(channel_a, &mut own_query_msg_id, &mut status);
             assert_eq!(own_rc, STATUS_NOERROR as c_long);
 
             let mut stop_msg_id = msg_id;
-            unsafe {
-                PassThruIoctl(
-                    channel_a,
-                    IOCTL_STOP_REPEAT_MESSAGE,
-                    &mut stop_msg_id as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                );
-            }
+            stop_repeat(channel_a, &mut stop_msg_id);
         }
     );
 
     serial_test!(
         fn start_repeat_message_enforces_max_slots_per_channel() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
 
             let mut msg_ids = Vec::new();
             for _ in 0..MAX_REPEAT_SLOTS_PER_CHANNEL {
@@ -10660,14 +10478,7 @@ mod tests {
                     ],
                 };
                 let mut msg_id: u32 = 0;
-                let rc = unsafe {
-                    PassThruIoctl(
-                        channel_id,
-                        IOCTL_START_REPEAT_MESSAGE,
-                        &mut setup as *mut _ as *mut c_void,
-                        &mut msg_id as *mut _ as *mut c_void,
-                    )
-                };
+                let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
                 assert_eq!(rc, STATUS_NOERROR as c_long);
                 msg_ids.push(msg_id);
             }
@@ -10682,14 +10493,7 @@ mod tests {
                 ],
             };
             let mut overflow_msg_id: u32 = 0;
-            let overflow_rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_START_REPEAT_MESSAGE,
-                    &mut overflow_setup as *mut _ as *mut c_void,
-                    &mut overflow_msg_id as *mut _ as *mut c_void,
-                )
-            };
+            let overflow_rc = start_repeat(channel_id, &mut overflow_setup, &mut overflow_msg_id);
             assert_eq!(overflow_rc, ERR_EXCEEDED_LIMIT as c_long);
 
             // ADR-173 Decision 3 (coverage item 10): a terminated-but-
@@ -10725,14 +10529,11 @@ mod tests {
                 ],
             };
             let mut still_overflow_msg_id: u32 = 0;
-            let still_overflow_rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_START_REPEAT_MESSAGE,
-                    &mut still_overflow_setup as *mut _ as *mut c_void,
-                    &mut still_overflow_msg_id as *mut _ as *mut c_void,
-                )
-            };
+            let still_overflow_rc = start_repeat(
+                channel_id,
+                &mut still_overflow_setup,
+                &mut still_overflow_msg_id,
+            );
             assert_eq!(
                 still_overflow_rc, ERR_EXCEEDED_LIMIT as c_long,
                 "a terminated-but-unstopped slot must still count toward the per-channel limit \
@@ -10741,14 +10542,7 @@ mod tests {
 
             for &msg_id in &msg_ids {
                 let mut stop_msg_id = msg_id;
-                unsafe {
-                    PassThruIoctl(
-                        channel_id,
-                        IOCTL_STOP_REPEAT_MESSAGE,
-                        &mut stop_msg_id as *mut _ as *mut c_void,
-                        std::ptr::null_mut(),
-                    );
-                }
+                stop_repeat(channel_id, &mut stop_msg_id);
             }
 
             // Now that every slot has been explicitly stopped, the budget
@@ -10763,27 +10557,13 @@ mod tests {
                 ],
             };
             let mut freed_msg_id: u32 = 0;
-            let freed_rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_START_REPEAT_MESSAGE,
-                    &mut freed_setup as *mut _ as *mut c_void,
-                    &mut freed_msg_id as *mut _ as *mut c_void,
-                )
-            };
+            let freed_rc = start_repeat(channel_id, &mut freed_setup, &mut freed_msg_id);
             assert_eq!(
                 freed_rc, STATUS_NOERROR as c_long,
                 "explicit STOP of every slot must free the per-channel budget"
             );
             let mut freed_stop_msg_id = freed_msg_id;
-            unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_STOP_REPEAT_MESSAGE,
-                    &mut freed_stop_msg_id as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                );
-            }
+            stop_repeat(channel_id, &mut freed_stop_msg_id);
         }
     );
 
@@ -10802,9 +10582,7 @@ mod tests {
         fn start_repeat_message_rejects_datasize_exceeding_the_advertised_max_repeat_messaging_length()
          {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
 
             let mut ok_setup = REPEAT_MSG_SETUP {
                 TimeInterval: 5_000,
@@ -10816,28 +10594,14 @@ mod tests {
                 ],
             };
             let mut ok_msg_id: u32 = 0;
-            let ok_rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_START_REPEAT_MESSAGE,
-                    &mut ok_setup as *mut _ as *mut c_void,
-                    &mut ok_msg_id as *mut _ as *mut c_void,
-                )
-            };
+            let ok_rc = start_repeat(channel_id, &mut ok_setup, &mut ok_msg_id);
             assert_eq!(
                 ok_rc, STATUS_NOERROR as c_long,
                 "a 12-byte RepeatMsgData[0] is exactly the advertised raw-CAN cap and must be \
                  accepted"
             );
             let mut ok_stop_msg_id = ok_msg_id;
-            unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_STOP_REPEAT_MESSAGE,
-                    &mut ok_stop_msg_id as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                );
-            }
+            stop_repeat(channel_id, &mut ok_stop_msg_id);
 
             let mut oversized_setup = REPEAT_MSG_SETUP {
                 TimeInterval: 5_000,
@@ -10849,14 +10613,8 @@ mod tests {
                 ],
             };
             let mut oversized_msg_id: u32 = 0;
-            let oversized_rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_START_REPEAT_MESSAGE,
-                    &mut oversized_setup as *mut _ as *mut c_void,
-                    &mut oversized_msg_id as *mut _ as *mut c_void,
-                )
-            };
+            let oversized_rc =
+                start_repeat(channel_id, &mut oversized_setup, &mut oversized_msg_id);
             assert_eq!(
                 oversized_rc, ERR_INVALID_MSG as c_long,
                 "a 13-byte RepeatMsgData[0] exceeds the advertised raw-CAN cap (12) and must be \
@@ -10871,9 +10629,7 @@ mod tests {
     serial_test!(
         fn condition_one_slot_stops_immediately_on_a_non_matching_frame() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
 
             // Mask/pattern: byte 0 must equal 0x55 exactly.
             let mut setup = REPEAT_MSG_SETUP {
@@ -10886,14 +10642,7 @@ mod tests {
                 ],
             };
             let mut msg_id: u32 = 0;
-            let rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_START_REPEAT_MESSAGE,
-                    &mut setup as *mut _ as *mut c_void,
-                    &mut msg_id as *mut _ as *mut c_void,
-                )
-            };
+            let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
             assert_eq!(rc, STATUS_NOERROR as c_long);
 
             // A NON-matching frame (byte 0 != 0x55) injected shortly after
@@ -10914,14 +10663,7 @@ mod tests {
             );
 
             let mut stop_msg_id = msg_id;
-            unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_STOP_REPEAT_MESSAGE,
-                    &mut stop_msg_id as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                );
-            }
+            stop_repeat(channel_id, &mut stop_msg_id);
         }
     );
 
@@ -10933,9 +10675,7 @@ mod tests {
     serial_test!(
         fn condition_one_match_in_one_interval_does_not_immunize_the_next_interval() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
 
             const INTERVAL_MS: u32 = 60;
             let mut setup = REPEAT_MSG_SETUP {
@@ -10948,14 +10688,7 @@ mod tests {
                 ],
             };
             let mut msg_id: u32 = 0;
-            let rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_START_REPEAT_MESSAGE,
-                    &mut setup as *mut _ as *mut c_void,
-                    &mut msg_id as *mut _ as *mut c_void,
-                )
-            };
+            let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
             assert_eq!(rc, STATUS_NOERROR as c_long);
 
             // Inject a MATCHING frame early in interval 1 (well before its
@@ -10986,14 +10719,7 @@ mod tests {
             );
 
             let mut stop_msg_id = msg_id;
-            unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_STOP_REPEAT_MESSAGE,
-                    &mut stop_msg_id as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                );
-            }
+            stop_repeat(channel_id, &mut stop_msg_id);
         }
     );
 
@@ -11008,26 +10734,13 @@ mod tests {
         fn condition_one_slot_own_transmit_echo_does_not_count_as_received_and_still_terminates_on_silence()
          {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
 
             let mut cfg = SCONFIG {
                 Parameter: j2534_0404_sys::bindings::CONFIG_LOOPBACK,
                 Value: 1,
             };
-            let mut cfg_list = SCONFIG_LIST {
-                NumOfParams: 1,
-                ConfigPtr: &mut cfg,
-            };
-            unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_SET_CONFIG,
-                    &mut cfg_list as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                );
-            }
+            set_config_entries(channel_id, std::slice::from_mut(&mut cfg));
 
             // Mask/pattern matches the transmitted message's own data
             // exactly -- if the echo were (incorrectly) treated as
@@ -11043,14 +10756,7 @@ mod tests {
                 ],
             };
             let mut msg_id: u32 = 0;
-            let rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_START_REPEAT_MESSAGE,
-                    &mut setup as *mut _ as *mut c_void,
-                    &mut msg_id as *mut _ as *mut c_void,
-                )
-            };
+            let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
             assert_eq!(rc, STATUS_NOERROR as c_long);
 
             // No externally injected traffic at all -- only the worker's
@@ -11063,14 +10769,7 @@ mod tests {
             );
 
             let mut stop_msg_id = msg_id;
-            unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_STOP_REPEAT_MESSAGE,
-                    &mut stop_msg_id as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                );
-            }
+            stop_repeat(channel_id, &mut stop_msg_id);
         }
     );
 
@@ -11089,9 +10788,7 @@ mod tests {
     serial_test!(
         fn condition_one_slot_does_not_stop_on_a_matching_frame_within_the_interval() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
 
             // Mask/pattern: byte 0 must equal 0x55 exactly; bytes beyond the
             // 1-byte mask/pattern are don't-care.
@@ -11105,14 +10802,7 @@ mod tests {
                 ],
             };
             let mut msg_id: u32 = 0;
-            let rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_START_REPEAT_MESSAGE,
-                    &mut setup as *mut _ as *mut c_void,
-                    &mut msg_id as *mut _ as *mut c_void,
-                )
-            };
+            let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
             assert_eq!(rc, STATUS_NOERROR as c_long);
 
             // A matching frame (0x55 followed by a don't-care byte) injected
@@ -11133,14 +10823,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
             let mut status: u32 = 0;
             let mut query_msg_id = msg_id;
-            let query_rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_QUERY_REPEAT_MESSAGE,
-                    &mut query_msg_id as *mut _ as *mut c_void,
-                    &mut status as *mut _ as *mut c_void,
-                )
-            };
+            let query_rc = query_repeat(channel_id, &mut query_msg_id, &mut status);
             assert_eq!(query_rc, STATUS_NOERROR as c_long);
             assert_eq!(
                 status, 1,
@@ -11149,14 +10832,7 @@ mod tests {
             );
 
             let mut stop_msg_id = msg_id;
-            unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_STOP_REPEAT_MESSAGE,
-                    &mut stop_msg_id as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                );
-            }
+            stop_repeat(channel_id, &mut stop_msg_id);
         }
     );
 
@@ -11170,9 +10846,7 @@ mod tests {
     serial_test!(
         fn condition_one_slot_stops_on_a_silent_interval_with_no_frames_at_all() {
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
 
             let mut setup = REPEAT_MSG_SETUP {
                 TimeInterval: 20,
@@ -11184,14 +10858,7 @@ mod tests {
                 ],
             };
             let mut msg_id: u32 = 0;
-            let rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_START_REPEAT_MESSAGE,
-                    &mut setup as *mut _ as *mut c_void,
-                    &mut msg_id as *mut _ as *mut c_void,
-                )
-            };
+            let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
             assert_eq!(rc, STATUS_NOERROR as c_long);
 
             // No frame at all is ever injected -- the slot must still
@@ -11209,38 +10876,17 @@ mod tests {
             // explicit STOP (clause 14.2.2.3).
             let mut status: u32 = 0;
             let mut query_msg_id = msg_id;
-            let query_rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_QUERY_REPEAT_MESSAGE,
-                    &mut query_msg_id as *mut _ as *mut c_void,
-                    &mut status as *mut _ as *mut c_void,
-                )
-            };
+            let query_rc = query_repeat(channel_id, &mut query_msg_id, &mut status);
             assert_eq!(query_rc, STATUS_NOERROR as c_long);
             assert_eq!(status, 0);
 
             let mut stop_msg_id = msg_id;
-            let stop_rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_STOP_REPEAT_MESSAGE,
-                    &mut stop_msg_id as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                )
-            };
+            let stop_rc = stop_repeat(channel_id, &mut stop_msg_id);
             assert_eq!(stop_rc, STATUS_NOERROR as c_long);
 
             let mut query_msg_id2 = msg_id;
             let mut status2: u32 = 0;
-            let query_rc2 = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_QUERY_REPEAT_MESSAGE,
-                    &mut query_msg_id2 as *mut _ as *mut c_void,
-                    &mut status2 as *mut _ as *mut c_void,
-                )
-            };
+            let query_rc2 = query_repeat(channel_id, &mut query_msg_id2, &mut status2);
             assert_eq!(query_rc2, ERR_INVALID_MSG_ID as c_long);
         }
     );
@@ -11257,9 +10903,7 @@ mod tests {
             // exact scenario that produced the bug), then reset again
             // ourselves while it is still alive.
             let mut channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
-            }
+            connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
             assert_eq!(
                 channel_id, 1,
                 "sanity: first channel post-reset is always id 1"
@@ -11275,14 +10919,7 @@ mod tests {
                 ],
             };
             let mut old_msg_id: u32 = 0;
-            let rc = unsafe {
-                PassThruIoctl(
-                    channel_id,
-                    IOCTL_START_REPEAT_MESSAGE,
-                    &mut old_setup as *mut _ as *mut c_void,
-                    &mut old_msg_id as *mut _ as *mut c_void,
-                )
-            };
+            let rc = start_repeat(channel_id, &mut old_setup, &mut old_msg_id);
             assert_eq!(rc, STATUS_NOERROR as c_long);
             assert_eq!(
                 old_msg_id, 1,
@@ -11303,15 +10940,13 @@ mod tests {
             // (channel_id, msg_id) = (1, 1) key the old worker is still
             // watching.
             let mut new_channel_id: u32 = 0;
-            unsafe {
-                PassThruConnect(
-                    MOCK_DEVICE_ID,
-                    PROTOCOL_CAN,
-                    0,
-                    500_000,
-                    &mut new_channel_id,
-                );
-            }
+            connect_channel(
+                MOCK_DEVICE_ID,
+                PROTOCOL_CAN,
+                0,
+                500_000,
+                &mut new_channel_id,
+            );
             assert_eq!(new_channel_id, channel_id);
 
             let mut new_setup = REPEAT_MSG_SETUP {
@@ -11324,14 +10959,7 @@ mod tests {
                 ],
             };
             let mut new_msg_id: u32 = 0;
-            let rc2 = unsafe {
-                PassThruIoctl(
-                    new_channel_id,
-                    IOCTL_START_REPEAT_MESSAGE,
-                    &mut new_setup as *mut _ as *mut c_void,
-                    &mut new_msg_id as *mut _ as *mut c_void,
-                )
-            };
+            let rc2 = start_repeat(new_channel_id, &mut new_setup, &mut new_msg_id);
             assert_eq!(rc2, STATUS_NOERROR as c_long);
             assert_eq!(
                 new_msg_id, old_msg_id,
@@ -11360,14 +10988,7 @@ mod tests {
             );
 
             let mut stop_msg_id = new_msg_id;
-            unsafe {
-                PassThruIoctl(
-                    new_channel_id,
-                    IOCTL_STOP_REPEAT_MESSAGE,
-                    &mut stop_msg_id as *mut _ as *mut c_void,
-                    std::ptr::null_mut(),
-                );
-            }
+            stop_repeat(new_channel_id, &mut stop_msg_id);
         }
     );
 
@@ -11628,9 +11249,7 @@ mod tests {
     serial_test! {
     fn query_repeat_message_advances_windows_before_deriving_status() {
         let mut channel_id: u32 = 0;
-        unsafe {
-            PassThruConnect(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
-        }
+        connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN, 0, 500_000, &mut channel_id);
 
         const MSG_ID: u32 = 4242;
         {
@@ -11652,14 +11271,7 @@ mod tests {
 
         let mut status: u32 = 0;
         let mut query_msg_id = MSG_ID;
-        let query_rc = unsafe {
-            PassThruIoctl(
-                channel_id,
-                IOCTL_QUERY_REPEAT_MESSAGE,
-                &mut query_msg_id as *mut _ as *mut c_void,
-                &mut status as *mut _ as *mut c_void,
-            )
-        };
+        let query_rc = query_repeat(channel_id, &mut query_msg_id, &mut status);
         assert_eq!(query_rc, STATUS_NOERROR as c_long);
         assert_eq!(
             status, 0,
@@ -11672,14 +11284,7 @@ mod tests {
         // already-advanced state.
         let mut status2: u32 = 0;
         let mut query_msg_id2 = MSG_ID;
-        let query_rc2 = unsafe {
-            PassThruIoctl(
-                channel_id,
-                IOCTL_QUERY_REPEAT_MESSAGE,
-                &mut query_msg_id2 as *mut _ as *mut c_void,
-                &mut status2 as *mut _ as *mut c_void,
-            )
-        };
+        let query_rc2 = query_repeat(channel_id, &mut query_msg_id2, &mut status2);
         assert_eq!(query_rc2, STATUS_NOERROR as c_long);
         assert_eq!(status2, 0);
     }

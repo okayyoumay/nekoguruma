@@ -946,15 +946,18 @@ mod tests {
                 }],
             }),
         ];
-        for owned in &items {
+        // The message names the builder's position only: the items carry payloads (a TLS
+        // certificate among them), which a test log should not print.
+        for (index, owned) in items.iter().enumerate() {
             let borrowed = owned.as_ref();
-            let copy = borrowed.try_to_owned().unwrap_or_else(|e| {
-                panic!(
-                    "item type {:?} does not read back: {e}",
-                    borrowed.item_type()
-                )
-            });
-            assert_eq!(copy.as_ref().item_type(), borrowed.item_type());
+            let Ok(copy) = borrowed.try_to_owned() else {
+                panic!("built item {index} does not read back");
+            };
+            assert_eq!(
+                copy.as_ref().item_type(),
+                borrowed.item_type(),
+                "item {index}"
+            );
         }
     }
 

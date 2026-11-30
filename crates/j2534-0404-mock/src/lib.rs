@@ -3350,12 +3350,13 @@ exported_fn!(PassThruReadVersion(
 /// # Safety
 ///
 /// `dst` must be valid for writes of `VERSION_BUF_SIZE` bytes; `src` must not be empty.
-unsafe fn write_version_str(dst: *mut c_char, src: &[u8]) {
+unsafe fn write_version_str(dst: *mut c_char, src: &'static [u8]) {
     let len = src.len().min(VERSION_BUF_SIZE);
-    // SAFETY: the caller of `write_version_str` guarantees `dst` is valid for `VERSION_BUF_SIZE` bytes
-    // of writes. `len <= VERSION_BUF_SIZE` and `len <= src.len()`, so the copy stays inside both `src`
-    // and `dst`; `src` is a static slice, so the regions do not overlap; the callers' `src` are
-    // non-empty constants, so `len - 1` does not underflow and `dst.add(len - 1)` is in bounds.
+    // SAFETY: the caller of `write_version_str` guarantees `dst` is valid for `VERSION_BUF_SIZE`
+    // bytes of writes. `len <= VERSION_BUF_SIZE` and `len <= src.len()`, so the copy stays inside
+    // both `src` and `dst`. `src` is a shared reference, so the memory behind it is not written
+    // while it lives and `dst` cannot overlap it. The callers' `src` are non-empty constants, so
+    // `len - 1` does not underflow and `dst.add(len - 1)` is in bounds.
     unsafe {
         std::ptr::copy_nonoverlapping(src.as_ptr() as *const c_char, dst, len);
         *dst.add(len - 1) = 0;
@@ -3384,6 +3385,9 @@ exported_fn!(PassThruGetLastError(p_error_desc: *mut c_char) -> c_long {
     no_error()
 });
 
+// Every arm treats a null `p_input` and `p_output` as valid input: it checks a pointer for null
+// before each dereference, or does not touch it. The test helper `ioctl_null_args` relies on this
+// to call any ioctl ID with null pointers from safe code.
 exported_fn!(PassThruIoctl(
     channel_id: u32,
     ioctl_id: u32,
@@ -7716,9 +7720,9 @@ mod tests {
         );
         // SAFETY: `msg` and `num_msgs` are unique references, so both pointers
         // are non-null, aligned and valid. `PassThruWriteMsgs` reads
-        // `*num_msgs` messages starting at `msg` and writes `*num_msgs` back,
-        // and the assertion above keeps that count within the one message
-        // `msg` points at.
+        // the count through `num_msgs` and that many messages starting at
+        // `msg`, and writes through neither; the assertion above keeps the
+        // count within the one message `msg` points at.
         unsafe { PassThruWriteMsgs(channel_id, msg, num_msgs, timeout) }
     }
 
@@ -8935,7 +8939,6 @@ mod tests {
             assert_eq!(stop_on_this_thread(), before + 1);
             // SAFETY: the call takes no arguments and only resets the mock's
             // state under its own mutex.
-            // SAFETY: `__mock_reset` takes only plain values and no pointers.
             let reset_rc = unsafe { __mock_reset() };
             assert_eq!(reset_rc, STATUS_NOERROR as c_long);
             assert_eq!(

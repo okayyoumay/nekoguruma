@@ -93,7 +93,7 @@ fn write_message(channel_id: u32, message: &mut PassThruMessage) {
     let mut num_messages = 1u32;
     // SAFETY: `message.0` is a live `PASSTHRU_MSG` behind a unique reference
     // and `num_messages` is a live local `u32` equal to 1, so the call reads
-    // exactly the one message the pointer covers and writes the count back.
+    // exactly the one message the pointer covers, and writes through neither.
     let rc = unsafe {
         PassThruWriteMsgs(
             channel_id,

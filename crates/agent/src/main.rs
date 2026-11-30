@@ -1281,6 +1281,10 @@ where
         WorkerEnd::MayStillHold(error) => {
             return Err(format!("the worker may still hold the VCI: {error}"));
         }
+        WorkerEnd::NotOwned { link_unconfirmed } => unreachable!(
+            "the command's shell launched its own worker, so it owns it \
+             (link_unconfirmed: {link_unconfirmed})"
+        ),
     }
     run.result.map_err(|error| format!("job failed: {error}"))
 }

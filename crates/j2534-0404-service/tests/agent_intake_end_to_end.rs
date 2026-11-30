@@ -225,6 +225,7 @@ async fn flow(root: &Path) {
             workers: root.join("workers"),
             locks,
         }),
+        workers: Arc::new(agent::vci_shell::LaunchedWorkers),
         mode: OperatingMode::User,
         journal_dir: {
             let journal = journal.clone();

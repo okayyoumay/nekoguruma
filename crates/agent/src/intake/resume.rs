@@ -156,7 +156,7 @@ impl RunMode {
     }
 }
 
-impl Worker {
+impl<S: WorkerSupply> Worker<S> {
     /// A held job from its dequeue to its end (the checks above). Nothing here starts a run before
     /// every check has passed.
     pub(super) async fn resume(&self, held: &HeldJob, key: &JobKey) -> Ending {

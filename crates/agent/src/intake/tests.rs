@@ -458,6 +458,7 @@ impl Rig {
             objects: objects.clone(),
             plans,
             vcis: vcis.clone(),
+            workers: Arc::new(crate::vci_shell::LaunchedWorkers),
             mode: OperatingMode::User,
             journal_dir: Arc::new(move || Ok(journal_dir.clone())),
             outbox: outbox.clone(),
@@ -486,13 +487,19 @@ impl Rig {
     }
 
     /// A worker over the rig's stores, which the test drives itself, and its stop.
-    fn worker(&self) -> (Worker, watch::Sender<bool>) {
+    fn worker(
+        &self,
+    ) -> (
+        Worker<crate::vci_shell::LaunchedWorkers>,
+        watch::Sender<bool>,
+    ) {
         let (stop_tx, stop_rx) = watch::channel(false);
         let worker = Worker {
             parts: Parts {
                 objects: self.objects.clone(),
                 plans: Arc::new(NoPlans),
                 vcis: self.vcis.clone(),
+                workers: Arc::new(crate::vci_shell::LaunchedWorkers),
                 mode: OperatingMode::User,
                 journal_dir: {
                     let journal = self.journal.clone();
@@ -1172,6 +1179,7 @@ async fn an_end_that_was_recorded_and_not_reported_is_appended_at_the_next_start
         let (_intake, handle) = start(Parts {
             objects: Arc::new(FakeObjects::new()),
             plans: Arc::new(NoPlans),
+            workers: Arc::new(crate::vci_shell::LaunchedWorkers),
             vcis: Arc::new(FakeVcis {
                 dir: dir.path().to_owned(),
                 found: AtomicUsize::new(0),
@@ -1250,7 +1258,7 @@ fn watch_of(rig: &Rig, in_secs: u64) -> (Watched, Arc<AtomicBool>, Arc<AtomicBoo
 }
 
 async fn supervise_unit(
-    worker: &Worker,
+    worker: &Worker<crate::vci_shell::LaunchedWorkers>,
     key: &JobKey,
     watched: Watched,
     run: impl Future<Output = Result<ShellRun<()>, VciShellError>> + Send + 'static,
@@ -1604,6 +1612,7 @@ async fn an_end_kept_in_memory_is_appended_while_the_intake_is_idle() {
     let (intake, handle) = start(Parts {
         objects: objects.clone(),
         plans: Arc::new(NoPlans),
+        workers: Arc::new(crate::vci_shell::LaunchedWorkers),
         vcis: Arc::new(FakeVcis {
             dir: dir.path().to_owned(),
             found: AtomicUsize::new(0),

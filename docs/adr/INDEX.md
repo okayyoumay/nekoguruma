@@ -503,7 +503,8 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-511](ADR-511-the-agents-intake-runs-verified-instructions-one-at-a-time-and-reports-its-refusals-as-instruction-rejected.md) | The Agent's Intake Runs Verified Instructions One at a Time and Reports Its Refusals as Instruction Rejected | Accepted (items 4, 5, 6 and 11 and the last Consequence amended by ADR-513) | design 5.3, 5.6, 8.2.6, `api/asyncapi.yaml`, `crates/agent`, `crates/server`; details ADR-473, ADR-475, ADR-489, ADR-504; annotates ADR-398 item 6 and ADR-481 |
 | [ADR-512](ADR-512-a-socketcan-worker-drives-can-adapters-without-a-vendor-library.md) | A SocketCAN Worker Drives CAN Adapters Without a Vendor Library | Accepted | design 3.4 / 7.1 / 7.1.3 / 7.3 / 9.5, `ngr-socketcan-service`, `ngr-socketcan`, `ngr-isotp`, `j2534-0404-service` isotp, `ngr-hw-checks` SocketCAN end, `ngr-library-resolver`, `worker-host`, agent discovery |
 | [ADR-513](ADR-513-a-restarted-agent-resumes-the-jobs-its-received-jobs-ledger-holds.md) | A Restarted Agent Resumes the Jobs Its Received-Jobs Ledger Holds | Accepted | design 5.3, 5.6, 6.7, 8.2.5, `api/asyncapi.yaml`, `crates/agent`, `crates/shared-proto`, `crates/server`; amends ADR-511 items 4, 5, 6 and 11, ADR-489 and ADR-475 item 2; agrees with ADR-229 item 2 step 1; fulfils ADR-486 |
-| [ADR-514](ADR-514-the-server-harness-runs-the-binary-and-the-agent-takes-a-harness-worker-client.md) | The Server Harness Runs the Binary, and the Agent Takes a Worker Client from a Harness | Accepted | `crates/ngr-server-harness`, `crates/server/tests/postgres/`, `crates/agent` (`intake::Parts`, `connect`), `crates/ngr-hw-checks`, design 13.5; ADR-247, ADR-275, ADR-334, ADR-397, ADR-458, ADR-491 |
+| [ADR-514](ADR-514-the-server-harness-runs-the-binary-and-the-agent-takes-a-harness-worker-client.md) | The Server Harness Runs the Binary, and the Agent Takes a Worker Client from a Harness | Accepted (item 4 refined by ADR-515) | `crates/ngr-server-harness`, `crates/server/tests/postgres/`, `crates/agent` (`intake::Parts`, `connect`), `crates/ngr-hw-checks`, design 13.5; ADR-247, ADR-275, ADR-334, ADR-397, ADR-458, ADR-491 |
+| [ADR-515](ADR-515-the-agents-session-takes-its-worker-from-a-supply-and-keeps-its-locks.md) | The Agent's Session Takes Its Worker from a Supply and Keeps Its Locks | Accepted | `crates/agent` (`vci_shell`, `intake`, `connect`, the `harness-worker` feature), `crates/ngr-hw-checks`, design 13.5; refines ADR-514 item 4; ADR-247, ADR-258, ADR-334, ADR-394, ADR-397 |
 
 ## Status Legend
 
@@ -904,7 +905,8 @@ the predecessor repository these ADRs came from.
 - ADR-502
 - ADR-503
 - ADR-509
-- ADR-514
+- ADR-514 (item 4 refined by ADR-515)
+- ADR-515
 
 ### Timestamps / Clock
 - ADR-057 (amended by ADR-102)

@@ -6,7 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-agent = { path = "../agent" }
+# The worker supply a hardware check hands the agent's session (ADR-514 item 4).
+agent = { path = "../agent", features = ["harness-worker"] }
 diag-frontend = { path = "../diag-frontend" }
 diag-ir = { workspace = true }
 serde = { workspace = true }

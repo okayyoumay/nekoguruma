@@ -12,6 +12,12 @@ path = "src/lib.rs"
 name = "ngr-agent"
 path = "src/main.rs"
 
+[features]
+# Lets a hardware check hand the control-channel session a worker of its own
+# (`vci_shell::Supplied::not_owned`, `connect::run_with`; ADR-514 item 4). Off by default; only
+# `ngr-hw-checks` turns it on, so an agent built on its own has no way to be handed one.
+harness-worker = []
+
 [dependencies]
 shared-proto.workspace = true
 diag-ir.workspace = true

@@ -369,6 +369,14 @@ connection is served by the runtime.
   at link creation (a job's link is not RawMode). `HandleError::Rpc` and `WorkerRefused` carry the
   worker's status code, so a refusal by the worker reaches the runner unchanged, and the lost VCI
   as the status the host recognises.
+  A job the server created runs the same way: the check starts the agent's control-channel
+  session in its own process with `agent::connect::run_with` (the `harness-worker` feature of
+  `agent`, which this crate turns on; ADR-515) and a worker supply that hands every job the
+  guarded client, built with `agent::vci_shell::Supplied::not_owned`. The agent takes the job's
+  locks as for any job, in the lock directory of the check's VCI lookup, and stops no worker; the
+  check ends the device. The agent cannot tell a request the guard refused from one the worker
+  may have sent, so a refusal in a write job leaves the request unconfirmed and the job needing
+  on-site recovery (`crates/j2534-0404-service/tests/agent_run_with_end_to_end.rs`).
   The handle keeps only the latest primitive of a job's link, since it does not read the job's
   events, and cancels that one before a disconnect or destroy (a cancel answered with an invalid
   handle counts as already ended). A job's own `10 01` is not observed, so the disconnect after it

@@ -87,7 +87,9 @@ fn the_nested_build_names_the_package_target_and_configuration() {
             "-p",
             "agent",
             "--bin",
-            "ngr-agent"
+            "ngr-agent",
+            "--features",
+            "harness-worker"
         ]
     );
     let args = cargo_args(

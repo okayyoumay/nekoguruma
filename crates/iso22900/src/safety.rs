@@ -22,5 +22,9 @@ pub(crate) unsafe fn ffi_slice<'a, T>(
     if ptr.is_null() {
         return Err(DPduApiError::NullPointer(name));
     }
+    // SAFETY: `ptr` is non-null (checked above) and `len` is nonzero. The caller of this `unsafe
+    // fn` guarantees that `ptr` points to `len` consecutive initialized, aligned `T`s that stay
+    // valid and unmodified for `'a`; `len as usize` does not truncate, as `UNUM32` is at most as
+    // wide as `usize` on every target.
     Ok(unsafe { std::slice::from_raw_parts(ptr, len as usize) })
 }

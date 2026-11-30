@@ -8,6 +8,10 @@ fn decode_fixed_string(bytes: &[CHAR8]) -> String {
         .position(|byte| *byte == 0)
         .unwrap_or(bytes.len());
     // CHAR8 is i8; reinterpret as u8 in-place to avoid an intermediate Vec allocation.
+    // SAFETY: `CHAR8` and `u8` have the same size and alignment, so viewing the bytes of `bytes` as
+    // `u8` is valid. `len` is the position of the first NUL or `bytes.len()`, so the view stays
+    // inside `bytes`, whose elements are all initialized; it borrows `bytes` and is copied by
+    // `from_utf8_lossy` before this function returns.
     let raw = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), len) };
     String::from_utf8_lossy(raw).into_owned()
 }

@@ -296,6 +296,12 @@ fn encode_struct_entries_from_bytes<T: Copy>(
     let entry_count = bytes.len() / entry_size;
     let mut values: Vec<T> = Vec::with_capacity(entry_count);
     if entry_count > 0 {
+        // SAFETY: `values` has capacity for `entry_count` entries of `T`, that is `bytes.len()`
+        // bytes (`bytes.len()` is a multiple of `size_of::<T>()`, checked above, and `entry_count >
+        // 0`). `bytes` is a separate allocation, so the ranges do not overlap, and both pointers
+        // are valid for `bytes.len()` bytes as `u8` pointers. After the copy all `entry_count`
+        // entries are initialized; the function is called only with the plain-integer
+        // `PDU_PARAM_STRUCT_*` types, for which every bit pattern is a valid value.
         unsafe {
             ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
@@ -537,17 +543,32 @@ impl EncodedComPrimitiveControl {
                 pMaskData: if mask_len == 0 {
                     ptr::null_mut()
                 } else {
+                    // SAFETY: `mask_len` is nonzero, so `extend_from_slice` above just stored
+                    // `mask_len` bytes at `mask_start` and `mask_start` is inside the vector. The
+                    // vector was reserved for every response's mask bytes, so it never reallocates
+                    // and the pointer stays valid; the vector moves into `Self` with its heap
+                    // buffer in place.
                     unsafe { masks_data.as_mut_ptr().add(mask_start) }
                 },
                 pPatternData: if pattern_len == 0 {
                     ptr::null_mut()
                 } else {
+                    // SAFETY: `pattern_len` is nonzero, so `extend_from_slice` above just stored
+                    // `pattern_len` bytes at `pattern_start` and `pattern_start` is inside the
+                    // vector. The vector was reserved for every response's pattern bytes, so it
+                    // never reallocates and the pointer stays valid; the vector moves into `Self`
+                    // with its heap buffer in place.
                     unsafe { patterns_data.as_mut_ptr().add(pattern_start) }
                 },
                 NumUniqueRespIds: unique_ids_len as UNUM32,
                 pUniqueRespIds: if unique_ids_len == 0 {
                     ptr::null_mut()
                 } else {
+                    // SAFETY: `unique_ids_len` is nonzero, so `extend_from_slice` above just stored
+                    // that many ids at `unique_ids_start` and `unique_ids_start` is inside the
+                    // vector. The vector was reserved for every response's ids, so it never
+                    // reallocates and the pointer stays valid; the vector moves into `Self` with
+                    // its heap buffer in place.
                     unsafe { unique_resp_ids_data.as_mut_ptr().add(unique_ids_start) }
                 },
             });
@@ -744,6 +765,10 @@ impl EncodedUniqueResponseTable {
             let entry_params_ptr = if entry_len == 0 {
                 ptr::null_mut()
             } else {
+                // SAFETY: `entry_len` is nonzero, so `start_index` is the index of an entry just
+                // pushed to `param_ffi` and is inside the vector. The vector was reserved for one
+                // item per parameter, so it never reallocates and the pointer stays valid; the
+                // vector moves into `Self` with its heap buffer in place.
                 unsafe { param_ffi.as_mut_ptr().add(start_index) }
             };
 
@@ -852,10 +877,14 @@ mod tests {
         let encoded = EncodedResourceDescriptor::new(&descriptor);
         let pins_ptr_before = encoded.ffi.pDLCPinData;
         assert!(!pins_ptr_before.is_null());
+        // SAFETY: `pins_ptr_before` is `encoded`'s pin pointer, asserted non-null: it points to the
+        // first of the one pin in the vector `encoded` owns, and `encoded` is alive.
         assert_eq!(unsafe { (*pins_ptr_before).DLCPinNumber }, 7);
 
         let encoded = move_value(encoded);
         assert_eq!(encoded.ffi.pDLCPinData, pins_ptr_before);
+        // SAFETY: `encoded.ffi.pDLCPinData` equals `pins_ptr_before` (asserted): moving `encoded`
+        // leaves the pin vector's heap buffer in place, and `encoded` is still alive.
         assert_eq!(unsafe { (*encoded.ffi.pDLCPinData).DLCPinTypeId }, 11);
     }
 
@@ -871,11 +900,15 @@ mod tests {
         let encoded = EncodedComParam::new_owned(param).expect("encoding should succeed");
         let data_ptr_before = encoded.ffi.pComParamData.cast::<u32>();
         assert!(!data_ptr_before.is_null());
+        // SAFETY: `data_ptr_before` is the data pointer of the boxed `u32` that `encoded` owns
+        // (asserted non-null), and `encoded` is alive.
         assert_eq!(unsafe { *data_ptr_before }, 0xAABBCCDD);
 
         let encoded = move_value(encoded);
         assert_eq!(encoded.ffi.pComParamData.cast::<u32>(), data_ptr_before);
         assert_eq!(
+            // SAFETY: The data pointer still equals `data_ptr_before` (asserted): moving `encoded`
+            // leaves the boxed `u32` in place, and `encoded` is still alive.
             unsafe { *encoded.ffi.pComParamData.cast::<u32>() },
             0xAABBCCDD
         );
@@ -912,7 +945,12 @@ mod tests {
             .pComParamData
             .cast::<PDU_PARAM_STRUCTFIELD_DATA>();
         assert!(!meta.is_null());
+        // SAFETY: `meta` is the data pointer of a structfield parameter, asserted non-null: it
+        // points to the boxed `PDU_PARAM_STRUCTFIELD_DATA` that `encoded` owns and has initialized,
+        // and `encoded` is alive.
         assert_eq!(unsafe { (*meta).ParamActEntries }, 0);
+        // SAFETY: `meta` points to the boxed `PDU_PARAM_STRUCTFIELD_DATA` that `encoded` owns (see
+        // above).
         assert!(unsafe { (*meta).pStructArray }.is_null());
     }
 
@@ -990,6 +1028,9 @@ mod tests {
         assert!(!flag_ptr_before.is_null());
         assert!(!exp_ptr_before.is_null());
 
+        // SAFETY: `exp_ptr_before` is `encoded`'s expected-response pointer, asserted non-null: it
+        // points to the first of the one response in the vector `encoded` owns, and `encoded` is
+        // alive.
         let first_before = unsafe { &*exp_ptr_before };
         let mask_ptr_before = first_before.pMaskData;
         let pattern_ptr_before = first_before.pPatternData;
@@ -997,20 +1038,38 @@ mod tests {
         assert!(!mask_ptr_before.is_null());
         assert!(!pattern_ptr_before.is_null());
         assert!(!unique_ids_ptr_before.is_null());
+        // SAFETY: `mask_ptr_before` is the mask pointer of that response, asserted non-null: it
+        // points to the first of two mask bytes in the vector `encoded` owns, and `encoded` is
+        // alive.
         assert_eq!(unsafe { *mask_ptr_before }, 0xAA);
+        // SAFETY: `pattern_ptr_before` is the pattern pointer of that response, asserted non-null:
+        // it points to the first of two pattern bytes in the vector `encoded` owns, and `encoded`
+        // is alive.
         assert_eq!(unsafe { *pattern_ptr_before }, 0xCC);
+        // SAFETY: `unique_ids_ptr_before` is the unique-id pointer of that response, asserted
+        // non-null: it points to the first of two ids in the vector `encoded` owns, and `encoded`
+        // is alive.
         assert_eq!(unsafe { *unique_ids_ptr_before }, 7);
 
         let encoded = move_value(encoded);
         assert_eq!(encoded.ffi.TxFlag.pFlagData, flag_ptr_before);
         assert_eq!(encoded.ffi.pExpectedResponseArray, exp_ptr_before);
 
+        // SAFETY: `encoded.ffi.pExpectedResponseArray` equals `exp_ptr_before` (asserted): moving
+        // `encoded` leaves the response vector's heap buffer in place, and `encoded` is still
+        // alive.
         let first_after = unsafe { &*encoded.ffi.pExpectedResponseArray };
         assert_eq!(first_after.pMaskData, mask_ptr_before);
         assert_eq!(first_after.pPatternData, pattern_ptr_before);
         assert_eq!(first_after.pUniqueRespIds, unique_ids_ptr_before);
+        // SAFETY: `pMaskData` equals `mask_ptr_before`, which was non-null (asserted); the mask
+        // vector's buffer did not move and `encoded` is alive.
         assert_eq!(unsafe { *first_after.pMaskData }, 0xAA);
+        // SAFETY: `pPatternData` equals `pattern_ptr_before`, which was non-null (asserted); the
+        // pattern vector's buffer did not move and `encoded` is alive.
         assert_eq!(unsafe { *first_after.pPatternData }, 0xCC);
+        // SAFETY: `pUniqueRespIds` equals `unique_ids_ptr_before`, which was non-null (asserted);
+        // the id vector's buffer did not move and `encoded` is alive.
         assert_eq!(unsafe { *first_after.pUniqueRespIds }, 7);
     }
 
@@ -1031,22 +1090,36 @@ mod tests {
         let unique_data_ptr_before = encoded.ffi.pUniqueData;
         assert!(!unique_data_ptr_before.is_null());
 
+        // SAFETY: `unique_data_ptr_before` is `encoded`'s entry pointer, asserted non-null: it
+        // points to the first of the one entry in the vector `encoded` owns, and `encoded` is
+        // alive.
         let first_entry_before = unsafe { &*unique_data_ptr_before };
         let params_ptr_before = first_entry_before.pParams;
         assert!(!params_ptr_before.is_null());
+        // SAFETY: `params_ptr_before` is that entry's parameter pointer, asserted non-null: it
+        // points to the first of the one item in the parameter vector `encoded` owns, and `encoded`
+        // is alive.
         let first_param_data_ptr_before =
             unsafe { (*params_ptr_before).pComParamData.cast::<u16>() };
         assert!(!first_param_data_ptr_before.is_null());
+        // SAFETY: `first_param_data_ptr_before` is that item's data pointer, asserted non-null: it
+        // points to the `u16` in the scalar vector `encoded` owns, and `encoded` is alive.
         assert_eq!(unsafe { *first_param_data_ptr_before }, 0x3344);
 
         let encoded = move_value(encoded);
         assert_eq!(encoded.ffi.pUniqueData, unique_data_ptr_before);
 
+        // SAFETY: `encoded.ffi.pUniqueData` equals `unique_data_ptr_before` (asserted): moving
+        // `encoded` leaves the entry vector's heap buffer in place, and `encoded` is still alive.
         let first_entry_after = unsafe { &*encoded.ffi.pUniqueData };
         assert_eq!(first_entry_after.pParams, params_ptr_before);
+        // SAFETY: `pParams` equals `params_ptr_before`, which was non-null (asserted); the
+        // parameter vector's buffer did not move and `encoded` is alive.
         let first_param_data_ptr_after =
             unsafe { (*first_entry_after.pParams).pComParamData.cast::<u16>() };
         assert_eq!(first_param_data_ptr_after, first_param_data_ptr_before);
+        // SAFETY: `first_param_data_ptr_after` equals `first_param_data_ptr_before`, which was
+        // non-null (asserted); the scalar vector's buffer did not move and `encoded` is alive.
         assert_eq!(unsafe { *first_param_data_ptr_after }, 0x3344);
     }
 }

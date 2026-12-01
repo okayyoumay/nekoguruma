@@ -32,6 +32,7 @@ use vci_service_interface::{
     reason = "only the `cfg(test)` fixtures that glob-import this module use the name, so it is unused in a non-test build"
 )]
 use super::CanChannelMode;
+use super::native::NativeApi;
 use super::rpc_link::{
     PointToPointFilterEligibility, point_to_point_filter_eligibility, usdt_resp_id, uudt_resp_id,
 };
@@ -1841,19 +1842,26 @@ async fn process_frame_for_entry(
                             0
                         };
                         let write_result = {
-                            let api = api.lock().await;
-                            j2534_0404::PassThruMessage::new(
-                                j2534_0404::CAN,
-                                0,
-                                tx_flags,
-                                0,
-                                0,
-                                &fc,
-                            )
-                            .and_then(|mut msg| {
-                                api.write_messages(channel_id, std::slice::from_mut(&mut msg), 0)
+                            let mut api = api.lock().await;
+                            api.call(move |api| {
+                                j2534_0404::PassThruMessage::new(
+                                    j2534_0404::CAN,
+                                    0,
+                                    tx_flags,
+                                    0,
+                                    0,
+                                    &fc,
+                                )
+                                .and_then(|mut msg| {
+                                    api.write_messages(
+                                        channel_id,
+                                        std::slice::from_mut(&mut msg),
+                                        0,
+                                    )
                                     .map(|_| ())
+                                })
                             })
+                            .await
                         };
                         if let Err(err) = write_result {
                             warn!(can_id, fc_dest, %err, "software ISO-TP: failed to send FlowControl frame");
@@ -5050,8 +5058,12 @@ async fn poll_rx_inner(
     }
 
     let messages = {
-        let api = ctx.api.lock().await;
-        match api.read_messages(ctx.channel_id, MAX_POLL_MESSAGES, 0) {
+        let mut api = ctx.api.lock().await;
+        let channel_id = ctx.channel_id;
+        let read = api
+            .call(move |api| api.read_messages(channel_id, MAX_POLL_MESSAGES, 0))
+            .await;
+        match read {
             Ok(msgs) => Some(msgs),
             // An empty buffer is the empty batch below, with `api` released.
             Err(j2534_0404::Error::ApiStatus { code, .. }) if code.is_buffer_empty() => {
@@ -7174,15 +7186,25 @@ async fn write_can_frame(
     let mut frame = can_id_bytes.to_vec();
     frame.extend_from_slice(&pci_payload);
     let result = {
-        let api = ctx.api.lock().await;
-        match j2534_0404::PassThruMessage::new(j2534_0404::CAN, 0, tx_flags, 0, 0, &frame) {
-            Ok(mut msg) => api
-                .write_messages(ctx.channel_id, std::slice::from_mut(&mut msg), 0)
-                .map(|_| ())
-                .map_err(|error| {
-                    warn!(error = &error as &dyn std::error::Error, "transmit failed");
-                    TxFailure::Event(PduErrorEvent::PduErrEvtTxError, None)
-                }),
+        let mut api = ctx.api.lock().await;
+        let channel_id = ctx.channel_id;
+        // The closure keeps `tx_flags` and the frame; the error mapping stays
+        // outside it so its logging runs on the calling task.
+        let written = api
+            .call(move |api| {
+                j2534_0404::PassThruMessage::new(j2534_0404::CAN, 0, tx_flags, 0, 0, &frame).map(
+                    |mut msg| {
+                        api.write_messages(channel_id, std::slice::from_mut(&mut msg), 0)
+                            .map(|_| ())
+                    },
+                )
+            })
+            .await;
+        match written {
+            Ok(write) => write.map_err(|error| {
+                warn!(error = &error as &dyn std::error::Error, "transmit failed");
+                TxFailure::Event(PduErrorEvent::PduErrEvtTxError, None)
+            }),
             Err(_) => Err(TxFailure::Event(PduErrorEvent::PduErrEvtFrameStruct, None)),
         }
     };
@@ -7596,8 +7618,8 @@ async fn transmit_request_inner(
             .await
         }
         None => {
-            let api = ctx.api.lock().await;
-            transmit_request_locked(&api, ctx.channel_id, protocol_id, tx_flags, data)
+            let mut api = ctx.api.lock().await;
+            transmit_request_locked(&mut api, ctx.channel_id, protocol_id, tx_flags, data).await
         }
     }
 }
@@ -7621,7 +7643,23 @@ async fn transmit_request_inner(
 /// own doc comment already documents for the hardware-transport path (a
 /// single atomic call with no partial-success-then-later-failure scenario,
 /// so the post-hoc stamp is the only stamp needed).
-fn transmit_request_locked(
+async fn transmit_request_locked(
+    api: &mut NativeApi,
+    channel_id: ChannelId,
+    protocol_id: u32,
+    tx_flags: u32,
+    data: &[u8],
+) -> Result<(), TxFailure> {
+    // The frame bytes cross to the library's closure by value: the closure
+    // must be `'static`, and a request carries a single frame's data.
+    let data = data.to_vec();
+    api.call(move |api| write_request_frame(api, channel_id, protocol_id, tx_flags, &data))
+        .await
+}
+
+/// The single `PassThruWriteMsgs` call of [`transmit_request_locked`], run
+/// inside one `NativeApi::call` closure.
+fn write_request_frame(
     api: &J2534Api0404,
     channel_id: ChannelId,
     protocol_id: u32,
@@ -9097,13 +9135,16 @@ async fn handle_send_recv(cycle: SendRecvCycle, ctx: &ChannelPollCtx) -> Option<
                     )
                     .await;
                     if apply_ok && proceed_to_transmit {
-                        transmit_result = Some(transmit_request_locked(
-                            &api,
-                            ctx.channel_id,
-                            protocol_id,
-                            tx_flags,
-                            &data,
-                        ));
+                        transmit_result = Some(
+                            transmit_request_locked(
+                                &mut api,
+                                ctx.channel_id,
+                                protocol_id,
+                                tx_flags,
+                                &data,
+                            )
+                            .await,
+                        );
                     }
                     // `transmit_request_locked` never returns
                     // `TxFailure::ChannelLost`/`Cancelled` (only
@@ -11916,8 +11957,10 @@ async fn handle_start_comm(
                 // a staged value could never reach hardware anyway (ADR-011).
                 if five_baud.is_some() {
                     let baud_result = {
-                        let api = ctx.api.lock().await;
-                        api.get_config_u32(ctx.channel_id, j2534_0404::DATA_RATE)
+                        let mut api = ctx.api.lock().await;
+                        let channel_id = ctx.channel_id;
+                        api.call(move |api| api.get_config_u32(channel_id, j2534_0404::DATA_RATE))
+                            .await
                     };
                     match baud_result {
                         Ok(negotiated) => {
@@ -12689,7 +12732,7 @@ async fn handle_start_comm(
                     sc,
                 )
                 .await;
-                !reconcile_leaked_j1939_claims(sc, &api, ctx.channel_id, cll_handle)
+                !reconcile_leaked_j1939_claims(sc, &mut api, ctx.channel_id, cll_handle).await
             } else {
                 // The physical channel itself is gone -- teardown/hard-error
                 // already owns cleanup for this CLL, same as every other
@@ -14971,8 +15014,13 @@ async fn handle_stop_comm(
         // repeat-slot START arriving in the gap between releasing `chans`
         // and this native call could still interleave with the connection
         // tearing down.
-        let api = ctx.api.lock().await;
-        if let Err(err) = api.tp20_teardown_connection(ctx.channel_id, conn.requested_rx_id) {
+        let mut api = ctx.api.lock().await;
+        let channel_id = ctx.channel_id;
+        let requested_rx_id = conn.requested_rx_id;
+        if let Err(err) = api
+            .call(move |api| api.tp20_teardown_connection(channel_id, requested_rx_id))
+            .await
+        {
             warn!(
                 cll_handle,
                 requested_rx_id = conn.requested_rx_id,
@@ -15069,14 +15117,20 @@ async fn handle_stop_comm(
             // the device accepts a fresh, now-orphan connection between
             // service-side teardown and the native config actually
             // clearing).
-            let api = ctx.api.lock().await;
-            config_cleared =
-                best_effort_disarm_tp20_passive_native_config(&api, ctx.channel_id, cll_handle);
+            let mut api = ctx.api.lock().await;
+            let channel_id = ctx.channel_id;
+            config_cleared = api
+                .call(move |api| {
+                    best_effort_disarm_tp20_passive_native_config(api, channel_id, cll_handle)
+                })
+                .await;
             // Step 2: best-effort TEARDOWN_CONNECTION, only if this
             // passive slot is currently Established (spec-available per
             // Table 79/81, unlike active REQUEST_CONNECTION).
             if was_established
-                && let Err(err) = api.tp20_teardown_connection(ctx.channel_id, rx_id_passive)
+                && let Err(err) = api
+                    .call(move |api| api.tp20_teardown_connection(channel_id, rx_id_passive))
+                    .await
             {
                 warn!(
                     cll_handle,
@@ -15184,7 +15238,7 @@ async fn handle_stop_comm(
 /// `comparam_support::strip_captured_channel_wide_keys`'s own doc comment
 /// for the full fallback design.
 pub(super) async fn capture_channel_wide_hardware_locked(
-    api: &mut J2534Api0404,
+    api: &mut NativeApi,
     channel_id: ChannelId,
     hw_protocol_id: u32,
 ) -> Vec<(u32, u32)> {
@@ -15193,7 +15247,10 @@ pub(super) async fn capture_channel_wide_hardware_locked(
         let Some(cfg) = id.to_j2534_config_id(hw_protocol_id) else {
             continue;
         };
-        match api.get_config_u32(channel_id, cfg) {
+        match api
+            .call(move |api| api.get_config_u32(channel_id, cfg))
+            .await
+        {
             Ok(value) => restore.push((cfg, value)),
             Err(err) => {
                 warn!(
@@ -15290,7 +15347,7 @@ pub(super) async fn revert_hardware_to_live_active(
 /// `hw_protocol_id`: same Plane A (raw) contract as
 /// [`revert_hardware_to_live_active`] -- see its doc comment.
 pub(super) async fn revert_hardware_to_live_active_locked(
-    api: &mut J2534Api0404,
+    api: &mut NativeApi,
     logical_links: &Arc<Mutex<HashMap<u32, LogicalLinkState>>>,
     cll_handle: u32,
     channel_id: ChannelId,
@@ -15358,7 +15415,10 @@ pub(super) async fn revert_hardware_to_live_active_locked(
         let _ = apply_params_to_hardware_locked(api, channel_id, hw_protocol_id, &active).await;
     }
     for &(cfg, value) in channel_wide_restore {
-        if let Err(err) = api.set_config_u32(channel_id, cfg, value) {
+        if let Err(err) = api
+            .call(move |api| api.set_config_u32(channel_id, cfg, value))
+            .await
+        {
             warn!(
                 channel_id = channel_id.0,
                 cfg,
@@ -15443,7 +15503,7 @@ pub(super) async fn apply_params_to_hardware(
 /// `hw_protocol_id`: same Plane A (raw) contract as
 /// [`apply_params_to_hardware`] -- see its doc comment.
 pub(super) async fn apply_params_to_hardware_locked(
-    api: &mut J2534Api0404,
+    api: &mut NativeApi,
     channel_id: ChannelId,
     hw_protocol_id: u32,
     params: &ComParamSet,
@@ -15496,7 +15556,11 @@ pub(super) async fn apply_params_to_hardware_locked(
     if configs.is_empty() {
         return true;
     }
-    if let Err(err) = api.set_config(channel_id, &configs) {
+    // The closure hands `configs` back so the failure log below can show it.
+    let (result, configs) = api
+        .call(move |api| (api.set_config(channel_id, &configs), configs))
+        .await;
+    if let Err(err) = result {
         warn!(?configs, %err, "set_config failed");
         return false;
     }
@@ -16912,25 +16976,33 @@ async fn run_protocol_init(
 ) -> Result<Vec<u8>, j2534_0404::Error> {
     match five_baud {
         Some(five_baud) => {
-            let api = api.lock().await;
-            let keywords = api.five_baud_init(channel_id, five_baud.address)?;
-            Ok(keywords.to_vec())
+            let mut api = api.lock().await;
+            let address = five_baud.address;
+            api.call(move |api| {
+                let keywords = api.five_baud_init(channel_id, address)?;
+                Ok(keywords.to_vec())
+            })
+            .await
         }
         None => match fast_init {
             Some(FastInit::WakeupOnly) => {
                 // ADR-077: no service request follows the wakeup pattern --
                 // pass a NULL input message and ignore the output buffer
                 // entirely (see the doc comment above).
-                let api = api.lock().await;
-                api.fast_init(channel_id, None)?;
+                let mut api = api.lock().await;
+                api.call(move |api| api.fast_init(channel_id, None).map(|_| ()))
+                    .await?;
                 Ok(Vec::new())
             }
             Some(FastInit::WithRequest(frame)) => {
                 let wakeup_msg =
                     j2534_0404::PassThruMessage::new(protocol_id, 0, tx_flags, 0, 0, &frame)?;
-                let api = api.lock().await;
-                let resp = api.fast_init(channel_id, Some(&wakeup_msg))?;
-                Ok(resp.data().map(|d| d.to_vec()).unwrap_or_default())
+                let mut api = api.lock().await;
+                api.call(move |api| {
+                    let resp = api.fast_init(channel_id, Some(&wakeup_msg))?;
+                    Ok(resp.data().map(|d| d.to_vec()).unwrap_or_default())
+                })
+                .await
             }
             None => {
                 // Unreachable: `handle_start_comm` only calls this function

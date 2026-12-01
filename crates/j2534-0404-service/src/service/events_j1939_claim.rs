@@ -748,8 +748,9 @@ pub(super) async fn run_j1939_claim_loop(
         // teardown sweep's own per-address native cancel loop already uses
         // under the same hold).
         if !sc.leaked_j1939_claims.is_empty() {
-            let api = ctx.api.lock().await;
-            let reconciled = reconcile_leaked_j1939_claims(sc, &api, ctx.channel_id, cll_handle);
+            let mut api = ctx.api.lock().await;
+            let reconciled =
+                reconcile_leaked_j1939_claims(sc, &mut api, ctx.channel_id, cll_handle).await;
             drop(api);
             if !reconciled {
                 drop(chans);
@@ -905,8 +906,11 @@ pub(super) async fn run_j1939_claim_loop(
         }
 
         let issue_result = {
-            let api = ctx.api.lock().await;
-            api.protect_j1939_addr(ctx.channel_id, address, params.name)
+            let mut api = ctx.api.lock().await;
+            let channel_id = ctx.channel_id;
+            let name = params.name;
+            api.call(move |api| api.protect_j1939_addr(channel_id, address, name))
+                .await
         };
         if let Err(err) = issue_result {
             warn!(
@@ -1139,8 +1143,12 @@ pub(super) async fn run_j1939_claim_loop(
                     // already holds `shared_channels` throughout its own
                     // remove-and-cancel sequence -- same guarantee,
                     // different ordering).
-                    let api = ctx.api.lock().await;
-                    if let Err(err) = api.cancel_j1939_addr_protect(ctx.channel_id, address) {
+                    let mut api = ctx.api.lock().await;
+                    let channel_id = ctx.channel_id;
+                    if let Err(err) = api
+                        .call(move |api| api.cancel_j1939_addr_protect(channel_id, address))
+                        .await
+                    {
                         warn!(
                             cll_handle,
                             address,
@@ -1571,7 +1579,7 @@ pub(in crate::service) async fn cancel_j1939_claims_for_cll(
     cll_handle: u32,
     connect_generation: u64,
     channel_id: ChannelId,
-    api: &mut J2534Api0404,
+    api: &mut NativeApi,
     sc: &mut SharedChannel,
 ) {
     // round-26 `edge-case-hunter` finding: these two removes used to sit
@@ -1611,7 +1619,9 @@ pub(in crate::service) async fn cancel_j1939_claims_for_cll(
         // but attempting the native cancel first (rather than after, as this
         // function used to) means a failed cancel is observed and tracked
         // before the routing map stops reflecting `cll_handle`'s ownership.
-        let cancel_result = api.cancel_j1939_addr_protect(channel_id, addr);
+        let cancel_result = api
+            .call(move |api| api.cancel_j1939_addr_protect(channel_id, addr))
+            .await;
         sc.j1939_claims.remove(&addr);
         if let Err(err) = cancel_result {
             warn!(
@@ -1642,9 +1652,11 @@ pub(in crate::service) async fn cancel_j1939_claims_for_cll(
 ///
 /// Callers must already hold `shared_channels` and pass in an already-
 /// acquired, nested `api` guard (ADR-080: `shared_channels` outermost,
-/// `api` nested underneath). `cancel_j1939_addr_protect` is synchronous --
-/// this function performs no `.await`, so it introduces no new suspension
-/// point beyond whatever the caller already crossed to acquire `api`.
+/// `api` nested underneath). Each native cancel is its own
+/// [`NativeApi::call`], so this function awaits once per leaked address; an
+/// address leaves `sc.leaked_j1939_claims` only after its cancel succeeds,
+/// which keeps the list consistent should the future be dropped between two
+/// cancels.
 ///
 /// `pub(in crate::service)`, not merely `pub(super)` (relative to this
 /// module's parent, `events`) -- mirroring `cancel_j1939_claims_for_cll`'s
@@ -1652,15 +1664,21 @@ pub(in crate::service) async fn cancel_j1939_claims_for_cll(
 /// correction to Decision 22, Codex review, PR #72) adds a third call site
 /// in `rpc_misc.rs::ioctl_start_repeat_message`, outside the `events`
 /// module entirely.
-pub(in crate::service) fn reconcile_leaked_j1939_claims(
+pub(in crate::service) async fn reconcile_leaked_j1939_claims(
     sc: &mut SharedChannel,
-    api: &J2534Api0404,
+    api: &mut NativeApi,
     channel_id: ChannelId,
     cll_handle: u32,
 ) -> bool {
-    sc.leaked_j1939_claims.retain(
-        |&addr| match api.cancel_j1939_addr_protect(channel_id, addr) {
-            Ok(()) => false,
+    let mut index = 0;
+    while let Some(&addr) = sc.leaked_j1939_claims.get(index) {
+        match api
+            .call(move |api| api.cancel_j1939_addr_protect(channel_id, addr))
+            .await
+        {
+            Ok(()) => {
+                sc.leaked_j1939_claims.remove(index);
+            }
             Err(err) => {
                 warn!(
                     cll_handle,
@@ -1670,10 +1688,10 @@ pub(in crate::service) fn reconcile_leaked_j1939_claims(
                      SharedChannel::leaked_j1939_claims -- the adapter may still be \
                      defending it under a prior, now-unrouted claim"
                 );
-                true
+                index += 1;
             }
-        },
-    );
+        }
+    }
     sc.leaked_j1939_claims.is_empty()
 }
 
@@ -1842,11 +1860,14 @@ pub(super) async fn stop_repeat_slots_for_cll(
     if msg_ids.is_empty() {
         return Vec::new();
     }
-    let api = ctx.api.lock().await;
+    let mut api = ctx.api.lock().await;
+    let channel_id = ctx.channel_id;
     let mut stopped = Vec::new();
     let mut failed = Vec::new();
     for msg_id in msg_ids {
-        let result = api.stop_repeat_message(ctx.channel_id, msg_id);
+        let result = api
+            .call(move |api| api.stop_repeat_message(channel_id, msg_id))
+            .await;
         let is_invalid_msg_id = matches!(
             &result,
             Err(j2534_0404::Error::ApiStatus { code, .. })

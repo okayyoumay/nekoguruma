@@ -410,8 +410,12 @@ pub(super) async fn best_effort_teardown_on_abandon(
     rx_id: u32,
     reason: &str,
 ) {
-    let api = ctx.api.lock().await;
-    if let Err(err) = api.tp20_teardown_connection(ctx.channel_id, rx_id) {
+    let mut api = ctx.api.lock().await;
+    let channel_id = ctx.channel_id;
+    if let Err(err) = api
+        .call(move |api| api.tp20_teardown_connection(channel_id, rx_id))
+        .await
+    {
         warn!(
             cll_handle,
             rx_id,
@@ -575,15 +579,24 @@ pub(super) async fn run_tp20_connection_request(
         }
 
         let issue_result = {
-            let api = ctx.api.lock().await;
-            api.tp20_request_connection(
-                ctx.channel_id,
-                params.setup_can_id,
-                params.destination_address,
-                params.tx_id_proposal,
-                params.rx_id_proposal,
-                params.application_type,
-            )
+            let mut api = ctx.api.lock().await;
+            let channel_id = ctx.channel_id;
+            let setup_can_id = params.setup_can_id;
+            let destination_address = params.destination_address;
+            let tx_id_proposal = params.tx_id_proposal;
+            let rx_id_proposal = params.rx_id_proposal;
+            let application_type = params.application_type;
+            api.call(move |api| {
+                api.tp20_request_connection(
+                    channel_id,
+                    setup_can_id,
+                    destination_address,
+                    tx_id_proposal,
+                    rx_id_proposal,
+                    application_type,
+                )
+            })
+            .await
         };
         if let Err(err) = issue_result {
             warn!(
@@ -927,8 +940,12 @@ pub(super) async fn arm_tp20_passive_listener(
     // cleanup, never leave known-bad state uncleaned" convention (e.g.
     // `best_effort_disarm_tp20_passive_native_config`'s own unconditional
     // clear).
-    let api = ctx.api.lock().await;
-    if let Err(err) = api.set_config_u32(ctx.channel_id, j2534_0404::CONFIG_TP2_0_IDENTIFER, 0) {
+    let mut api = ctx.api.lock().await;
+    let channel_id = ctx.channel_id;
+    if let Err(err) = api
+        .call(move |api| api.set_config_u32(channel_id, j2534_0404::CONFIG_TP2_0_IDENTIFER, 0))
+        .await
+    {
         warn!(
             cll_handle,
             %err,
@@ -938,11 +955,16 @@ pub(super) async fn arm_tp20_passive_listener(
         drop(api);
         return Tp20PassiveArmOutcome::NativeFailed;
     }
-    if let Err(err) = api.set_config_u32(
-        ctx.channel_id,
-        j2534_0404::CONFIG_TP2_0_RXIDPASSIVE,
-        u32::from(rx_id_passive),
-    ) {
+    if let Err(err) = api
+        .call(move |api| {
+            api.set_config_u32(
+                channel_id,
+                j2534_0404::CONFIG_TP2_0_RXIDPASSIVE,
+                u32::from(rx_id_passive),
+            )
+        })
+        .await
+    {
         warn!(
             cll_handle,
             rx_id_passive,
@@ -952,11 +974,16 @@ pub(super) async fn arm_tp20_passive_listener(
         drop(api);
         return Tp20PassiveArmOutcome::NativeFailed;
     }
-    if let Err(err) = api.set_config_u32(
-        ctx.channel_id,
-        j2534_0404::CONFIG_TP2_0_IDENTIFER,
-        u32::from(identifier),
-    ) {
+    if let Err(err) = api
+        .call(move |api| {
+            api.set_config_u32(
+                channel_id,
+                j2534_0404::CONFIG_TP2_0_IDENTIFER,
+                u32::from(identifier),
+            )
+        })
+        .await
+    {
         warn!(
             cll_handle,
             identifier,
@@ -964,8 +991,11 @@ pub(super) async fn arm_tp20_passive_listener(
             "TP2.0 passive-arm SET_CONFIG(TP2_0_IDENTIFER) failed -- rolling back the \
              already-applied TP2_0_RXIDPASSIVE"
         );
-        if let Err(rollback_err) =
-            api.set_config_u32(ctx.channel_id, j2534_0404::CONFIG_TP2_0_RXIDPASSIVE, 0)
+        if let Err(rollback_err) = api
+            .call(move |api| {
+                api.set_config_u32(channel_id, j2534_0404::CONFIG_TP2_0_RXIDPASSIVE, 0)
+            })
+            .await
         {
             warn!(
                 cll_handle,

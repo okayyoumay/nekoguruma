@@ -185,7 +185,7 @@ fn link_with_active(channel_id: ChannelId, broadcast_interval: u32) -> LogicalLi
 async fn pushes_active_with_bustype_stripped_and_channel_wide_key_falls_back_to_active_when_uncaptured()
  {
     let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
-    let mut api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
+    let api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
     let device_id = api.open(None).expect("mock open");
     let channel_id = api
         .connect(device_id, j2534_0404::PROTOCOL_TP2_0_PS, 0, 500_000)
@@ -195,6 +195,8 @@ async fn pushes_active_with_bustype_stripped_and_channel_wide_key_falls_back_to_
     logical_links.insert(RHTLAT_CLL, link_with_active(channel_id, 77));
     let logical_links = Arc::new(Mutex::new(logical_links));
 
+    // The helpers under test take the service's `NativeApi`, not the bare handle.
+    let mut api = crate::service::native::NativeApi::new(api);
     revert_hardware_to_live_active_locked(
         &mut api,
         &logical_links,
@@ -238,7 +240,7 @@ async fn capture_failure_falls_back_to_restoring_from_active_instead_of_leaking_
     const TEMP_BOUND_BROADCAST_INTERVAL: u32 = 250;
 
     let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
-    let mut api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
+    let api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
     let device_id = api.open(None).expect("mock open");
     let channel_id = api
         .connect(device_id, j2534_0404::PROTOCOL_TP2_0_PS, 0, 500_000)
@@ -264,6 +266,8 @@ async fn capture_failure_falls_back_to_restoring_from_active_instead_of_leaking_
 
     // Empty channel_wide_restore simulates capture_channel_wide_hardware_
     // locked's GET_CONFIG having failed for this key.
+    // The helpers under test take the service's `NativeApi`, not the bare handle.
+    let mut api = crate::service::native::NativeApi::new(api);
     revert_hardware_to_live_active_locked(
         &mut api,
         &logical_links,
@@ -293,7 +297,7 @@ async fn capture_failure_falls_back_to_restoring_from_active_instead_of_leaking_
 #[tokio::test]
 async fn restores_captured_channel_wide_value_over_stale_active() {
     let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
-    let mut api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
+    let api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
     let device_id = api.open(None).expect("mock open");
     let channel_id = api
         .connect(device_id, j2534_0404::PROTOCOL_TP2_0_PS, 0, 500_000)
@@ -306,6 +310,8 @@ async fn restores_captured_channel_wide_value_over_stale_active() {
     logical_links.insert(RHTLAT_CLL, link_with_active(channel_id, 77));
     let logical_links = Arc::new(Mutex::new(logical_links));
 
+    // The helpers under test take the service's `NativeApi`, not the bare handle.
+    let mut api = crate::service::native::NativeApi::new(api);
     revert_hardware_to_live_active_locked(
         &mut api,
         &logical_links,
@@ -334,7 +340,7 @@ async fn restores_captured_channel_wide_value_over_stale_active() {
 #[tokio::test]
 async fn no_op_when_cll_absent() {
     let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
-    let mut api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
+    let api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
     let device_id = api.open(None).expect("mock open");
     let channel_id = api
         .connect(device_id, j2534_0404::PROTOCOL_TP2_0_PS, 0, 500_000)
@@ -342,6 +348,8 @@ async fn no_op_when_cll_absent() {
 
     let logical_links = Arc::new(Mutex::new(HashMap::new()));
 
+    // The helpers under test take the service's `NativeApi`, not the bare handle.
+    let mut api = crate::service::native::NativeApi::new(api);
     revert_hardware_to_live_active_locked(
         &mut api,
         &logical_links,
@@ -368,7 +376,7 @@ async fn no_op_when_cll_absent() {
 #[tokio::test]
 async fn restores_channel_wide_value_even_when_cll_absent() {
     let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
-    let mut api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
+    let api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
     let device_id = api.open(None).expect("mock open");
     let channel_id = api
         .connect(device_id, j2534_0404::PROTOCOL_TP2_0_PS, 0, 500_000)
@@ -376,6 +384,8 @@ async fn restores_channel_wide_value_even_when_cll_absent() {
 
     let logical_links = Arc::new(Mutex::new(HashMap::new()));
 
+    // The helpers under test take the service's `NativeApi`, not the bare handle.
+    let mut api = crate::service::native::NativeApi::new(api);
     revert_hardware_to_live_active_locked(
         &mut api,
         &logical_links,
@@ -424,7 +434,7 @@ async fn sibling_cll_channel_wide_clobber_is_avoided_by_the_captured_restore() {
     const A_WORKING_BROADCAST_INTERVAL: u32 = 250;
 
     let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
-    let mut api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
+    let api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
     let device_id = api.open(None).expect("mock open");
     let channel_id = api
         .connect(device_id, j2534_0404::PROTOCOL_TP2_0_PS, 0, 500_000)
@@ -453,6 +463,8 @@ async fn sibling_cll_channel_wide_clobber_is_avoided_by_the_captured_restore() {
     // A's own bracket: capture (before apply, under the same held `api`
     // guard every real call site uses) -> apply A's Working -> revert with
     // the captured restore threaded through.
+    // The helpers under test take the service's `NativeApi`, not the bare handle.
+    let mut api = crate::service::native::NativeApi::new(api);
     let channel_wide_restore =
         capture_channel_wide_hardware_locked(&mut api, channel_id, j2534_0404::PROTOCOL_TP2_0_PS)
             .await;

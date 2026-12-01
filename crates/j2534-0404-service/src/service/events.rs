@@ -9077,7 +9077,7 @@ async fn handle_send_recv(cycle: SendRecvCycle, ctx: &ChannelPollCtx) -> Option<
                     // ADR-158 (corrected): raw (Plane A, `protocol_id`)
                     // rather than `base_protocol_id` -- see
                     // `apply_params_to_hardware_locked`'s own doc comment.
-                    let api = ctx.api.lock().await;
+                    let mut api = ctx.api.lock().await;
                     // Round 18 (Codex review, P2, PR #101, ADR-192 Decision
                     // item 3 amendment): capture the channel's real
                     // pre-bracket hardware value for CHANNEL_WIDE_UNUM32
@@ -9087,10 +9087,10 @@ async fn handle_send_recv(cycle: SendRecvCycle, ctx: &ChannelPollCtx) -> Option<
                     // doc comment for why this closes the sibling-CLL
                     // clobber bug.
                     let channel_wide_restore =
-                        capture_channel_wide_hardware_locked(&api, ctx.channel_id, protocol_id)
+                        capture_channel_wide_hardware_locked(&mut api, ctx.channel_id, protocol_id)
                             .await;
                     apply_ok = apply_params_to_hardware_locked(
-                        &api,
+                        &mut api,
                         ctx.channel_id,
                         protocol_id,
                         &effective,
@@ -9113,7 +9113,7 @@ async fn handle_send_recv(cycle: SendRecvCycle, ctx: &ChannelPollCtx) -> Option<
                     // hard channel error" case the split-bracket arm below
                     // still has to handle.
                     revert_hardware_to_live_active_locked(
-                        &api,
+                        &mut api,
                         &ctx.logical_links,
                         cll_handle,
                         ctx.channel_id,
@@ -12199,12 +12199,12 @@ async fn handle_start_comm(
                 .values_mut()
                 .find(|sc| sc.channel_id == ctx.channel_id)
             {
-                let api = ctx.api.lock().await;
+                let mut api = ctx.api.lock().await;
                 cancel_j1939_claims_for_cll(
                     cll_handle,
                     connect_generation,
                     ctx.channel_id,
-                    &api,
+                    &mut api,
                     sc,
                 )
                 .await;
@@ -12680,12 +12680,12 @@ async fn handle_start_comm(
                 .values_mut()
                 .find(|sc| sc.channel_id == ctx.channel_id)
             {
-                let api = ctx.api.lock().await;
+                let mut api = ctx.api.lock().await;
                 cancel_j1939_claims_for_cll(
                     cll_handle,
                     connect_generation,
                     ctx.channel_id,
-                    &api,
+                    &mut api,
                     sc,
                 )
                 .await;
@@ -15184,7 +15184,7 @@ async fn handle_stop_comm(
 /// `comparam_support::strip_captured_channel_wide_keys`'s own doc comment
 /// for the full fallback design.
 pub(super) async fn capture_channel_wide_hardware_locked(
-    api: &J2534Api0404,
+    api: &mut J2534Api0404,
     channel_id: ChannelId,
     hw_protocol_id: u32,
 ) -> Vec<(u32, u32)> {
@@ -15257,9 +15257,9 @@ pub(super) async fn revert_hardware_to_live_active(
     // channel) passes `&[]`.
     channel_wide_restore: &[(u32, u32)],
 ) {
-    let api = api.lock().await;
+    let mut api = api.lock().await;
     revert_hardware_to_live_active_locked(
-        &api,
+        &mut api,
         logical_links,
         cll_handle,
         channel_id,
@@ -15270,7 +15270,7 @@ pub(super) async fn revert_hardware_to_live_active(
 }
 
 /// Same as [`revert_hardware_to_live_active`], but takes an already-locked
-/// `&J2534Api0404` instead of the `Arc<Mutex<...>>` wrapper (Codex review
+/// `&mut J2534Api0404` instead of the `Arc<Mutex<...>>` wrapper (Codex review
 /// round 8 Finding 1, PR #101, ADR-192/Phase 7 Stage 7c): lets
 /// `rpc_primitive.rs`'s `rpc_start_com_primitive` hold `api` continuously
 /// across the whole TP2.0 broadcast-periodic `ParamBinding::Temp` apply ->
@@ -15290,7 +15290,7 @@ pub(super) async fn revert_hardware_to_live_active(
 /// `hw_protocol_id`: same Plane A (raw) contract as
 /// [`revert_hardware_to_live_active`] -- see its doc comment.
 pub(super) async fn revert_hardware_to_live_active_locked(
-    api: &J2534Api0404,
+    api: &mut J2534Api0404,
     logical_links: &Arc<Mutex<HashMap<u32, LogicalLinkState>>>,
     cll_handle: u32,
     channel_id: ChannelId,
@@ -15419,12 +15419,12 @@ pub(super) async fn apply_params_to_hardware(
     hw_protocol_id: u32,
     params: &ComParamSet,
 ) -> bool {
-    let api = api.lock().await;
-    apply_params_to_hardware_locked(&api, channel_id, hw_protocol_id, params).await
+    let mut api = api.lock().await;
+    apply_params_to_hardware_locked(&mut api, channel_id, hw_protocol_id, params).await
 }
 
 /// Same as [`apply_params_to_hardware`], but takes an already-locked
-/// `&J2534Api0404` instead of the `Arc<Mutex<...>>` wrapper (ADR-110
+/// `&mut J2534Api0404` instead of the `Arc<Mutex<...>>` wrapper (ADR-110
 /// amendment, Finding 2): lets `handle_update_param` compute the
 /// lock-conflict exclusion and perform this hardware push inside one
 /// continuously-held `api` critical section, serialized against
@@ -15443,7 +15443,7 @@ pub(super) async fn apply_params_to_hardware(
 /// `hw_protocol_id`: same Plane A (raw) contract as
 /// [`apply_params_to_hardware`] -- see its doc comment.
 pub(super) async fn apply_params_to_hardware_locked(
-    api: &J2534Api0404,
+    api: &mut J2534Api0404,
     channel_id: ChannelId,
     hw_protocol_id: u32,
     params: &ComParamSet,
@@ -15529,10 +15529,11 @@ pub(super) async fn apply_params_to_hardware_capturing(
     hw_protocol_id: u32,
     params: &ComParamSet,
 ) -> (bool, Vec<(u32, u32)>) {
-    let api = api.lock().await;
+    let mut api = api.lock().await;
     let channel_wide_restore =
-        capture_channel_wide_hardware_locked(&api, channel_id, hw_protocol_id).await;
-    let applied = apply_params_to_hardware_locked(&api, channel_id, hw_protocol_id, params).await;
+        capture_channel_wide_hardware_locked(&mut api, channel_id, hw_protocol_id).await;
+    let applied =
+        apply_params_to_hardware_locked(&mut api, channel_id, hw_protocol_id, params).await;
     (applied, channel_wide_restore)
 }
 
@@ -15697,7 +15698,7 @@ async fn handle_update_param(
     // `api.lock().await` acquisition (crate-wide sweep recorded in ADR-110's
     // amendment). The `None`/`Some(None)` arms below don't need `api` at
     // all and drop it immediately.
-    let api = ctx.api.lock().await;
+    let mut api = ctx.api.lock().await;
 
     // `hw_protocol_id`, not `protocol.j2534_protocol_id()`: the actual
     // connected hardware protocol may diverge from the CLL's service-level
@@ -15963,9 +15964,13 @@ async fn handle_update_param(
             // happens in the SAME critical section as the lock-conflict read
             // above, via the already-locked variant, so no concurrent
             // `LockResource` grant can land between the read and this push.
-            let all_ok =
-                apply_params_to_hardware_locked(&api, ctx.channel_id, j2534_protocol_id, &hw_set)
-                    .await;
+            let all_ok = apply_params_to_hardware_locked(
+                &mut api,
+                ctx.channel_id,
+                j2534_protocol_id,
+                &hw_set,
+            )
+            .await;
             // `api` is released here, ahead of the error event and the
             // `all_ok` branch below, for prompt-release hygiene -- neither
             // needs it once the push above has completed. This is not

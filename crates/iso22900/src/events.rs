@@ -1,20 +1,59 @@
-use std::{collections::HashMap, ffi::c_void, sync::Mutex};
+use std::{cell::Cell, collections::HashMap, ffi::c_void, sync::Mutex};
 
 use iso22900_sys::bindings::{T_PDU_EVT_DATA, UNUM32};
 
 use crate::{ComLogicalLinkHandle, EventNotification, EventNotificationType, ModuleHandle};
 
-type EventCallback = Box<dyn FnMut(EventNotification) + Send + 'static>;
+pub(crate) type EventCallback = Box<dyn FnMut(EventNotification) + Send + 'static>;
 
 pub(crate) struct ApiTagContext {
     pub(crate) callbacks: Mutex<HashMap<(ModuleHandle, ComLogicalLinkHandle), EventCallback>>,
 }
 
 impl ApiTagContext {
+    /// The address of this context, which names the instance that owns it. It is never null, so 0
+    /// can mean "none"; it is only compared, never turned back into a pointer.
+    pub(crate) fn id(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             callbacks: Mutex::new(HashMap::new()),
         }
+    }
+}
+
+thread_local! {
+    /// The instance (see [`ApiTagContext::id`]) whose registered callback this thread is running,
+    /// or 0 when it runs none.
+    static IN_EVENT_CALLBACK_OF: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Whether the calling thread is inside a callback of the instance `instance` (ISO 22900-2:2022
+/// 8.2.4.2: the only API function the application may call there is `PDUGetEventItem`). A
+/// callback of another instance does not count: it is another library load with its own rule.
+pub(crate) fn in_event_callback_of(instance: usize) -> bool {
+    IN_EVENT_CALLBACK_OF.get() == instance
+}
+
+/// Sets the instance [`in_event_callback_of`] reads for its lifetime and restores the earlier one
+/// on drop.
+struct InCallback {
+    previous: usize,
+}
+
+impl InCallback {
+    fn enter(instance: usize) -> Self {
+        Self {
+            previous: IN_EVENT_CALLBACK_OF.replace(instance),
+        }
+    }
+}
+
+impl Drop for InCallback {
+    fn drop(&mut self) {
+        IN_EVENT_CALLBACK_OF.set(self.previous);
     }
 }
 
@@ -51,6 +90,7 @@ unsafe fn dispatch_event_callback(
         && let Some(callback) =
             callbacks.get_mut(&(ModuleHandle(h_mod), ComLogicalLinkHandle(h_cll)))
     {
+        let _in_callback = InCallback::enter(context.id());
         callback(notification);
     }
 }

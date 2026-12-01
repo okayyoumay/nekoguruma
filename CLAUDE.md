@@ -272,7 +272,8 @@ only; check a change to the IR or to `fuzz/` locally with the commands there. Th
 `iso22900`'s library tests under Miri (ADR-516 item 7), on main and on pull requests that change
 `crates/iso22900/`, `crates/iso22900-sys/` or `ci.yml`; check such a change locally with
 `MIRIFLAGS=-Zmiri-symbolic-alignment-check cargo +nightly miri test --locked -p iso22900 --lib`
-(`rustup toolchain install nightly --component miri`). `core-linux` checks on
+(`rustup toolchain install nightly --component miri`). `core-linux` runs `iso22900`'s tests a second time with its `serialized-calls` feature (ADR-517),
+and `worker-check` type-checks the feature for the six worker targets. `core-linux` checks on
 every pull request that `fuzz/Cargo.lock` is current (`cargo metadata --locked`), since the fuzz
 seeds depend on this workspace's crates. On pull requests that change only documentation, `work/` or `.claude/`, the
 `changes` job in `ci.yml` skips the build jobs, which then count as passed required checks;

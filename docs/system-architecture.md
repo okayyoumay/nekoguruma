@@ -161,7 +161,7 @@ Each device's operating mode is fixed to exactly one of "user mode" or "device m
 - Absorbs the differences between its API and the common worker interface, and between libraries, so that the agent need not tell the workers apart (Design Principle 6). For example, each worker names its error events' extra error information itself: the D-PDU worker from the library's MDF, the J2534 worker from the cases it tells apart (ADR-351)
 - Splits a single data source into a recording path that tolerates no loss and a monitoring path that drops old data when delayed
 - Implemented in coarse-grained operation units (acquire / write / read-back verification)
-- Many J2534 DLLs are not thread-safe, which matches the per-VCI thread design. L0 / L1 (transport and protocol) also reside in the worker
+- Many J2534 DLLs are not thread-safe, which matches the per-VCI thread design. The D-PDU API differs: ISO 22900-2 requires a library to accept asynchronous, multi-threaded calls (2022 8.1.1), so `iso22900` lets several threads call one instance and refuses, with an error and without calling the library, every call to the same instance except `PDUGetEventItem` from inside one of its event callbacks (2022 8.2.4.2). For a library that does not meet the requirement, the `serialized-calls` feature of `iso22900` lets one thread at a time into it, except for calls made from inside an event callback (ADR-517). L0 / L1 (transport and protocol) also reside in the worker
 - Implementation: the worker binaries are the gRPC services `j2534-0404-service` (J2534 v04.04 libraries) and `iso22900-service` (D-PDU API libraries); their crates are described in `worker-crates.md`. Both expose the D-PDU API, so the agent drives either kind of library through one interface. One build per ABI (7.3)
 - On Linux a third worker, `ngr-socketcan-service`, drives a CAN adapter through SocketCAN with no vendor library: one process per configured VCI (it loads no library), the same D-PDU API interface as the other two, raw CAN and ISO 15765-2 (2024) links (clauses 9 and 10), and ISO-TP either in user space or in the kernel's ISO-TP sockets as its configuration selects (7.1.3, ADR-512). One build per host architecture (x86_64 or aarch64, ADR-232), since it loads no library
 
@@ -1472,7 +1472,7 @@ The following are provided for extension authors.
 | Polling | Periodic calls driven by a high-resolution timer | Time immediately after the call |
 | Blocking read | Continuous reads on a dedicated thread | Sample number x period |
 
-The adapter statically declares its delivery style, whether vehicle-side time is available, nominal sampling period and threading constraints. Since vendor libraries are often not thread-safe, calls are funneled into a dedicated thread per VCI.
+The adapter statically declares its delivery style, whether vehicle-side time is available, nominal sampling period and threading constraints. Since vendor libraries are often not thread-safe, calls are funneled into a dedicated thread per VCI. (J2534 libraries are assumed not thread-safe; for a D-PDU API library the assumption is the standard's requirement of multi-threaded operation, with `serialized-calls` as the remedy for a library that falls short, ADR-517.)
 
 ### 10.3 Performance Targets
 

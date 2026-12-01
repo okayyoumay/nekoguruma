@@ -404,9 +404,14 @@ impl Fixture {
             port: 0,
             shutdown_grace_secs: 2,
         };
-        let server = Server::bind_with_store(&http, world.pg.pool(), world.key.clone(), backend)
-            .await
-            .unwrap();
+        let server = Server::bind_with_store(
+            &http,
+            world.pg.pool_connected().await,
+            world.key.clone(),
+            backend,
+        )
+        .await
+        .unwrap();
         let server = if delivering {
             let queue = server::job_queue::Settings {
                 period: Duration::from_millis(50),

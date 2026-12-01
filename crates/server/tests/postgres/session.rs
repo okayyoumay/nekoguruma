@@ -419,9 +419,10 @@ impl Up {
             port: 0,
             shutdown_grace_secs: grace_secs,
         };
-        let server = Server::bind_with_store(&http, w.pg.pool(), w.key.clone(), backend)
-            .await
-            .unwrap();
+        let server =
+            Server::bind_with_store(&http, w.pg.pool_connected().await, w.key.clone(), backend)
+                .await
+                .unwrap();
         let server = match queue {
             Some(settings) => server.with_job_queue(settings),
             None => server,

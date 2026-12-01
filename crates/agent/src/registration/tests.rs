@@ -278,9 +278,9 @@ fn each_status_has_its_exit_and_leaves_the_record_alone() {
         (400, 1, "unexpected answer (status 400)"),
         (421, 1, "--server is not the server's own origin"),
         (307, 1, "redirect, not followed"),
-        (408, 3, "outcome unknown"),
-        (500, 3, "outcome unknown"),
-        (503, 3, "outcome unknown"),
+        (408, 3, "(status 408)"),
+        (500, 3, "(status 500)"),
+        (503, 3, "(status 503)"),
         (200, 1, "unexpected answer (status 200)"),
     ];
     for (status, exit, text) in cases {
@@ -294,6 +294,19 @@ fn each_status_has_its_exit_and_leaves_the_record_alone() {
         assert!(!dir.path().join(TEMP_FILE).exists());
         let _ = stub.seen.join();
     }
+}
+
+/// H3: an unknown outcome names the failure the HTTP client reported.
+#[test]
+fn an_unknown_outcome_names_the_transport_failure() {
+    let reset = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset by peer");
+    let error = transport_error(&PostError::Unknown(Some(Box::new(reset))));
+    assert_eq!(error.exit_code(), 3);
+    let text = error.to_string();
+    assert!(text.starts_with("outcome unknown"), "{text}");
+    assert!(text.contains("reset by peer"), "{text}");
+    let bare = transport_error(&PostError::Unknown(None)).to_string();
+    assert!(bare.starts_with("outcome unknown"), "{bare}");
 }
 
 /// T3: `Retry-After` is shown only as an integer from 1 to 60.

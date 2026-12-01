@@ -182,9 +182,14 @@ impl Lab {
             port: 0,
             shutdown_grace_secs: 2,
         };
-        let server = Server::bind_with_store(&http, world.pg.pool(), world.key.clone(), backend)
-            .await
-            .unwrap();
+        let server = Server::bind_with_store(
+            &http,
+            world.pg.pool_connected().await,
+            world.key.clone(),
+            backend,
+        )
+        .await
+        .unwrap();
         let hub = server.hub();
         let server = server.with_job_queue(Settings {
             period: Duration::from_millis(50),

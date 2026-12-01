@@ -211,9 +211,14 @@ impl Lab {
         let agent = Agent::new();
         let agent_id = w.register(&agent).await;
         hold_named(&w.pool, &agent_id).await;
-        let server = Server::bind_with_store(&http(), w.pg.pool(), w.key.clone(), fake_store())
-            .await
-            .unwrap();
+        let server = Server::bind_with_store(
+            &http(),
+            w.pg.pool_connected().await,
+            w.key.clone(),
+            fake_store(),
+        )
+        .await
+        .unwrap();
         let server = match queue {
             Some(settings) => server.with_job_queue(settings),
             None => server,
@@ -232,10 +237,14 @@ impl Lab {
 
     /// Another server on the same database, with its own pool and session table.
     async fn another_server(&mut self) -> SocketAddr {
-        let server =
-            Server::bind_with_store(&http(), self.w.pg.pool(), self.w.key.clone(), fake_store())
-                .await
-                .unwrap();
+        let server = Server::bind_with_store(
+            &http(),
+            self.w.pg.pool_connected().await,
+            self.w.key.clone(),
+            fake_store(),
+        )
+        .await
+        .unwrap();
         let running = Running::spawn(server);
         let addr = running.addr;
         self.more.push(running);

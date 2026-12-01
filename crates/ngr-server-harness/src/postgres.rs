@@ -233,6 +233,18 @@ impl TestPostgres {
             .connect_lazy_with(self.options())
     }
 
+    /// Like [`pool`](Self::pool), with the first connection already open, as the server's own
+    /// pool is when it starts (`server::db::connect`). A pool handed to a server that a client
+    /// then calls uses this, so the first request does not pay for a new session within the
+    /// acquire timeout.
+    pub async fn pool_connected(&self) -> sqlx::PgPool {
+        PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect_with(self.options())
+            .await
+            .expect("connect to the test database")
+    }
+
     /// Runs `sql` (a fixed statement without parameters) on a new connection, as the superuser.
     pub async fn execute(&self, sql: &'static str) {
         let options = self.options();

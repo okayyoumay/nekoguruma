@@ -148,7 +148,7 @@ async fn second_server(u: &Up, lease: Duration) -> Running {
         port: 0,
         shutdown_grace_secs: 2,
     };
-    let server = Server::bind(&http, u.w.pg.pool(), u.w.key.clone())
+    let server = Server::bind(&http, u.w.pg.pool_connected().await, u.w.key.clone())
         .await
         .unwrap()
         .with_job_queue(settings(lease));
@@ -1245,7 +1245,7 @@ async fn start_turns_the_queue_on_and_bind_leaves_it_off() {
     let started = Server::start(&config).await.unwrap();
     assert!(started.job_queue_enabled());
     Running::spawn(started).finish().await;
-    let bound = Server::bind(&config.http, pg.pool(), instruction_key())
+    let bound = Server::bind(&config.http, pg.pool_connected().await, instruction_key())
         .await
         .unwrap();
     assert!(!bound.job_queue_enabled());

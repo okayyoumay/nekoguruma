@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-01
 **Status:** Accepted
-**Affects:** `crates/j2534-0404` (`src/lib.rs`), `crates/j2534-0404-service` (unchanged); ADR-502, ADR-517
+**Affects:** `crates/j2534-0404` (`src/lib.rs`), `crates/j2534-0404-service` (`src/service/`); ADR-502, ADR-517
 
 ## Context
 
@@ -21,10 +21,18 @@ an implementation to support multi-threaded operation by one client. J2534 has n
 `J2534Api0404` holds a `PhantomData<Cell<()>>` marker, which makes it `!Sync` and leaves it
 `Send`. A shared handle must go through a lock, as the worker's `Arc<Mutex<_>>` does.
 
-The type has no thread affinity: clause 6.2 limits how many threads talk to the library, and the
-type enforces that calls do not overlap, not which thread makes them. The change is unconditional,
-unlike ADR-517's `serialized-calls` feature, because removing `Sync` here breaks no crate that
-already serialises its calls.
+The type has no thread affinity. Read strictly, clause 6.2 could also pin the communication to one
+particular thread; this decision reads it as forbidding concurrent calls, which the type now
+enforces, and leaves which thread makes them to the caller. The worker's calls move between its
+runtime's threads under its lock; a dedicated FFI thread, if adopted later, would also meet the
+strict reading. The change is unconditional, unlike ADR-517's `serialized-calls` feature: the
+worker already serialises its calls, so it needs only the reference change below, and no other
+crate shares the handle.
+
+`j2534-0404-service`'s async helpers that hold the handle across an `.await` take
+`&mut J2534Api0404` from the mutex guard, since a shared reference to a type that is not `Sync` is
+not `Send` and their futures must be. Lock scopes, call order and awaits are unchanged; helpers
+that do not await while holding it keep taking `&J2534Api0404`.
 
 A compile-time assertion keeps the type `Send`, and two doctests on the type show that it is
 `Send` and that it is not `Sync`.
@@ -33,6 +41,7 @@ A compile-time assertion keeps the type `Send`, and two doctests on the type sho
 
 - The compiler, not a convention, rejects code that shares one handle between threads without a
   lock.
-- `j2534-0404-service` needed no change.
+- In `j2534-0404-service`, a helper that awaits while it holds the handle takes it by unique
+  reference, which also shows in its signature that it has the library to itself.
 - A caller that wants to call from several threads takes a lock around the handle; a `Mutex` makes
   `Mutex<J2534Api0404>` `Sync`.

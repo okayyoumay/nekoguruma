@@ -8524,7 +8524,7 @@ mod ioctl_set_event_queue_properties_atomic_trim_tests {
         std::mem::forget(shutdown_tx);
 
         J2534Service {
-            api: Arc::new(Mutex::new(api)),
+            api: Arc::new(Mutex::new(crate::service::native::NativeApi::new(api))),
             startup_config: Arc::new(
                 crate::config::parse_startup_arg("j2534-0404:mock-lib?mode=user").unwrap(),
             ),
@@ -9174,7 +9174,7 @@ mod repeat_message_leak_tests {
         std::mem::forget(shutdown_tx);
 
         let service = J2534Service {
-            api: Arc::new(Mutex::new(api)),
+            api: Arc::new(Mutex::new(crate::service::native::NativeApi::new(api))),
             startup_config: Arc::new(
                 crate::config::parse_startup_arg("j2534-0404:mock-lib?mode=user").unwrap(),
             ),
@@ -9878,7 +9878,7 @@ mod ioctl_clear_tx_queue_cancelled_cops_tests {
         std::mem::forget(shutdown_tx);
 
         J2534Service {
-            api: Arc::new(Mutex::new(api)),
+            api: Arc::new(Mutex::new(crate::service::native::NativeApi::new(api))),
             startup_config: Arc::new(
                 crate::config::parse_startup_arg("j2534-0404:mock-lib?mode=user").unwrap(),
             ),
@@ -10183,7 +10183,7 @@ mod clear_periodic_msgs_epoch_gating_tests {
         std::mem::forget(shutdown_tx);
 
         J2534Service {
-            api: Arc::new(Mutex::new(api)),
+            api: Arc::new(Mutex::new(crate::service::native::NativeApi::new(api))),
             startup_config: Arc::new(
                 crate::config::parse_startup_arg("j2534-0404:mock-lib?mode=user").unwrap(),
             ),
@@ -11038,7 +11038,7 @@ mod terminate_tp20_broadcast_periodic_for_suspension_tests {
         std::mem::forget(shutdown_tx);
 
         J2534Service {
-            api: Arc::new(Mutex::new(api)),
+            api: Arc::new(Mutex::new(crate::service::native::NativeApi::new(api))),
             startup_config: Arc::new(
                 crate::config::parse_startup_arg("j2534-0404:mock-lib?mode=user").unwrap(),
             ),

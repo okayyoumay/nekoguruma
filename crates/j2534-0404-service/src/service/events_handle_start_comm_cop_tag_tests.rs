@@ -169,7 +169,7 @@ async fn cop_tag_capture_survives_a_primitives_removal_racing_the_temp_apply_fai
 
     let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
     let api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
-    let api = Arc::new(Mutex::new(api));
+    let api = Arc::new(Mutex::new(crate::service::native::NativeApi::new(api)));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     std::mem::forget(shutdown_tx);
 
@@ -349,7 +349,7 @@ async fn cop_tag_capture_survives_a_primitives_removal_racing_the_kline_fast_ini
 
     let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
     let api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
-    let api = Arc::new(Mutex::new(api));
+    let api = Arc::new(Mutex::new(crate::service::native::NativeApi::new(api)));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     std::mem::forget(shutdown_tx);
 
@@ -576,7 +576,7 @@ async fn handle_start_comm_bails_when_primitives_entry_is_already_gone_before_th
 
     let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
     let api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
-    let api = Arc::new(Mutex::new(api));
+    let api = Arc::new(Mutex::new(crate::service::native::NativeApi::new(api)));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     std::mem::forget(shutdown_tx);
 

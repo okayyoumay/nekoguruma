@@ -2728,6 +2728,7 @@ mod discovery;
 mod events;
 mod isotp;
 mod names;
+mod native;
 mod protocol;
 mod resources;
 mod rpc_link;
@@ -5142,7 +5143,7 @@ impl TerminalCopsLedger {
 
 #[derive(Clone)]
 pub struct J2534Service {
-    api: Arc<Mutex<J2534Api0404>>,
+    api: Arc<Mutex<native::NativeApi>>,
     startup_config: Arc<StartupConfig>,
     /// How CAN-family CLLs are mapped onto J2534 physical channels.
     /// Loaded once at startup from `config.toml` (`can_channel_mode`,
@@ -5561,9 +5562,9 @@ impl VciServer for J2534Service {
         };
         let modules = Arc::new(modules);
         let vendor_ioctls = Arc::new(vendor_ioctls);
-        let api = Arc::new(Mutex::new(
+        let api = Arc::new(Mutex::new(native::NativeApi::new(
             J2534Api0404::from_path(&resolved.definition.library).map_err(map_construct_error)?,
-        ));
+        )));
         // The library is mapped now, so the checked file need not be held
         // open any longer (ADR-278).
         drop(checked);
@@ -5629,7 +5630,7 @@ fn spawn_shutdown_task(
     logical_links: Arc<Mutex<HashMap<u32, LogicalLinkState>>>,
     shared_channels: Arc<Mutex<HashMap<ChannelKey, SharedChannel>>>,
     device_id: Arc<Mutex<Option<(u32, DeviceId)>>>,
-    api: Arc<Mutex<J2534Api0404>>,
+    api: Arc<Mutex<native::NativeApi>>,
 ) {
     tokio::spawn(async move {
         let _ = shutdown.changed().await;
@@ -7438,7 +7439,7 @@ mod tests {
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
         J2534Service {
-            api: Arc::new(Mutex::new(api)),
+            api: Arc::new(Mutex::new(crate::service::native::NativeApi::new(api))),
             startup_config: Arc::new(
                 crate::config::parse_startup_arg("j2534-0404:mock-lib?mode=user").unwrap(),
             ),

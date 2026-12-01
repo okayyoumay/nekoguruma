@@ -184,7 +184,7 @@ async fn cop_tag_capture_survives_a_primitives_removal_racing_the_later_emission
     std::mem::forget(shutdown_tx);
 
     let service = J2534Service {
-        api: Arc::new(Mutex::new(api)),
+        api: Arc::new(Mutex::new(crate::service::native::NativeApi::new(api))),
         startup_config: Arc::new(
             crate::config::parse_startup_arg("j2534-0404:mock-lib?mode=user").unwrap(),
         ),

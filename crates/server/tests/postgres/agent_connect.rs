@@ -88,7 +88,7 @@ impl Fixture {
             port: 0,
             shutdown_grace_secs: 2,
         };
-        let server = Server::bind(&http, world.pg.pool(), world.key.clone())
+        let server = Server::bind(&http, world.pg.pool_connected().await, world.key.clone())
             .await
             .unwrap();
         let hub = server.hub();

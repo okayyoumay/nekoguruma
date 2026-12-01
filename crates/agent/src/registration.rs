@@ -21,7 +21,8 @@
 //!
 //! The exit statuses are [`Exit`]. A refused or unknown outcome leaves the local record
 //! unchanged. A code that was sent may have been spent: where the outcome is unknown the text
-//! says to issue a new one if the same code is then refused.
+//! says to issue a new one if the same code is then refused, and ends with what is known of the
+//! cause: the status number, or the failure the HTTP client reported.
 //!
 //! Nothing here prints or logs the code, an argument, the bytes read, or text the server sent
 //! other than the status number and `Retry-After`.
@@ -53,6 +54,24 @@ pub const PATH: &str = "/api/v1/agents/register";
 
 /// The text of every outcome that is unknown (H3).
 const UNKNOWN: &str = "outcome unknown: if the same code is then refused, issue a new one";
+
+/// An outcome that is unknown ([`UNKNOWN`]), followed by what is known of why, in parentheses.
+fn unknown(cause: impl fmt::Display) -> RegisterError {
+    fail(Exit::Unavailable, format!("{UNKNOWN} ({cause})"))
+}
+
+/// `error` and its sources, joined by ": ".
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
 /// The text of a refusal by the server (T2).
 const REFUSED: &str = "refused: the code is wrong, expired, used or issued for another key, or \
                        --server-key is not this server's";
@@ -337,7 +356,10 @@ fn transport_error(error: &PostError) -> RegisterError {
             Exit::Unavailable,
             "the connection to the server timed out; nothing was sent",
         ),
-        PostError::Unknown(_) => fail(Exit::Unavailable, UNKNOWN),
+        PostError::Unknown(source) => unknown(match source {
+            Some(source) => format!("no complete answer came: {}", error_chain(source.as_ref())),
+            None => "no complete answer came".to_owned(),
+        }),
     }
 }
 
@@ -353,7 +375,9 @@ fn judge(
         201 => {
             let body = match &reply.body {
                 Some(ReplyBody::Bytes(bytes)) => bytes,
-                Some(ReplyBody::Cut) => return Err(fail(Exit::Unavailable, UNKNOWN)),
+                Some(ReplyBody::Cut) => {
+                    return Err(unknown(format!("status {status}, the body was cut")));
+                }
                 Some(ReplyBody::TooLarge) | None => {
                     return Err(fail(Exit::CannotRegister, "not a registration answer"));
                 }
@@ -382,7 +406,7 @@ fn judge(
                 },
             ))
         }
-        408 => Err(fail(Exit::Unavailable, UNKNOWN)),
+        408 => Err(unknown(format!("status {status}"))),
         421 => Err(fail(
             Exit::CannotRegister,
             format!("unexpected answer (status {status}): --server is not the server's own origin"),
@@ -392,7 +416,7 @@ fn judge(
             Exit::CannotRegister,
             format!("unexpected answer (status {status})"),
         )),
-        500..=599 => Err(fail(Exit::Unavailable, UNKNOWN)),
+        500..=599 => Err(unknown(format!("status {status}"))),
         _ => Err(fail(
             Exit::CannotRegister,
             format!("unexpected answer (status {status})"),

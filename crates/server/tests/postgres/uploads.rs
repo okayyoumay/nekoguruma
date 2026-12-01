@@ -2625,9 +2625,14 @@ async fn restarted_counted(
     let backend = Backend::new(Some(Arc::clone(wrap) as Arc<dyn MultipartStore>))
         .with_completion_pass_period(period);
     let counted = backend.clone();
-    let server = Server::bind_with_store(&http, world.pg.pool(), world.key.clone(), backend)
-        .await
-        .unwrap();
+    let server = Server::bind_with_store(
+        &http,
+        world.pg.pool_connected().await,
+        world.key.clone(),
+        backend,
+    )
+    .await
+    .unwrap();
     (Running::spawn(server), counted)
 }
 

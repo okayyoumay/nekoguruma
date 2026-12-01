@@ -1332,9 +1332,9 @@ mod with_store {
                 1,
                 "redirect, not followed",
             ),
-            (408, vec![], 3, UNKNOWN),
-            (500, vec![], 3, UNKNOWN),
-            (503, vec![], 3, UNKNOWN),
+            (408, vec![], 3, "(status 408)"),
+            (500, vec![], 3, "(status 500)"),
+            (503, vec![], 3, "(status 503)"),
             (200, vec![], 1, "unexpected answer (status 200)"),
             (204, vec![], 1, "unexpected answer (status 204)"),
         ];

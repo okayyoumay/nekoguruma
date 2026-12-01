@@ -692,7 +692,7 @@ async fn two_servers_serve_one_agent_in_turn_on_the_held_cursor_and_store_each_e
         shutdown_grace_secs: 2,
     };
     let s2 = Running::spawn(
-        Server::bind(&http, u.w.pg.pool(), u.w.key.clone())
+        Server::bind(&http, u.w.pg.pool_connected().await, u.w.key.clone())
             .await
             .unwrap()
             .with_job_queue(Settings {

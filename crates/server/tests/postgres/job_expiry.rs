@@ -583,7 +583,7 @@ async fn start_turns_the_expiry_task_on_and_bind_leaves_it_off() {
     let started = Server::start(&config).await.unwrap();
     assert!(started.job_expiry_enabled());
     Running::spawn(started).finish().await;
-    let bound = Server::bind(&config.http, pg.pool(), instruction_key())
+    let bound = Server::bind(&config.http, pg.pool_connected().await, instruction_key())
         .await
         .unwrap();
     assert!(!bound.job_expiry_enabled());

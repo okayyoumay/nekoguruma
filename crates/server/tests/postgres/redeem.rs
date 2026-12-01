@@ -1417,7 +1417,7 @@ async fn the_transaction_is_read_committed_whatever_the_database_default() {
             .await,
         "repeatable read"
     );
-    let server = bind(w.pg.pool(), w.key.clone()).await;
+    let server = bind(w.pg.pool_connected().await, w.key.clone()).await;
     for round in 0..5 {
         let agent = Agent::new();
         let first = w.issue("alice", &agent).await;

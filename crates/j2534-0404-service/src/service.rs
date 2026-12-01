@@ -5869,10 +5869,14 @@ impl J2534Service {
         // `requested` is a validated 1-based position into `self.modules`
         // (require_module_handle already ran at every call site).
         let entry = &self.modules[(requested - 1) as usize];
-        let api = self.api.lock().await;
+        let mut api = self.api.lock().await;
         let last_error = self.module_state.lock().await.last_error.clone();
+        // The closure outlives this borrow of `self.modules`, so it takes a copy
+        // of the (short) provider name.
+        let pname = entry.pname.clone();
         let id = api
-            .open(entry.pname.as_deref())
+            .call(move |api| api.open(pname.as_deref()))
+            .await
             .map_err(|err| map_native_error_for_link("PassThruOpen", &err, Some(last_error)))?;
         *slot = Some((requested, id));
         // Every successful device OPEN bumps the epoch (ADR-107 addendum
@@ -7485,7 +7489,13 @@ mod tests {
     #[tokio::test]
     async fn require_connected_device_for_rejects_a_module_marked_not_avail_by_a_hard_error() {
         let service = minimal_service().await;
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((DEFAULT_MODULE_HANDLE, device_id));
         service.module_state.lock().await.status =
             vci_service_interface::PduModuleStatus::PduModstNotAvail;
@@ -7509,7 +7519,13 @@ mod tests {
     #[tokio::test]
     async fn require_connected_device_for_accepts_an_open_device_with_ready_status() {
         let service = minimal_service().await;
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((DEFAULT_MODULE_HANDLE, device_id));
 
         let _ = service

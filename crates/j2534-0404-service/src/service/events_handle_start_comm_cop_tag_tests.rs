@@ -358,8 +358,9 @@ async fn cop_tag_capture_survives_a_primitives_removal_racing_the_kline_fast_ini
     // `run_protocol_init` must actually succeed here, unlike the sibling
     // test's deliberately-unconnected `HSC_TEST_CHANNEL_ID`.
     let channel_id = {
-        let api = api.lock().await;
-        api.connect(j2534_0404::DeviceId(0), j2534_0404::ISO9141, 0, 10_400)
+        let mut api = api.lock().await;
+        api.call(|api| api.connect(j2534_0404::DeviceId(0), j2534_0404::ISO9141, 0, 10_400))
+            .await
             .expect("mock PassThruConnect should succeed for a plain ISO9141 channel")
     };
 

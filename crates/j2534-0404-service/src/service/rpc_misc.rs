@@ -4905,9 +4905,9 @@ impl J2534Service {
         if let Some(sc) = chans.values_mut().find(|sc| sc.channel_id == channel_id)
             && !sc.leaked_j1939_claims.is_empty()
         {
-            let api = self.api.lock().await;
+            let mut api = self.api.lock().await;
             let reconciled =
-                events::reconcile_leaked_j1939_claims(sc, &api, channel_id, cll_handle);
+                events::reconcile_leaked_j1939_claims(sc, &mut api, channel_id, cll_handle).await;
             drop(api);
             if !reconciled {
                 return Err(state_guard_status(

@@ -25,10 +25,6 @@ impl NativeApi {
     /// it may run on any thread: a caller must not rely on it running on the
     /// calling thread. `&mut self` keeps one guard's sequence of calls atomic
     /// across awaits.
-    #[expect(
-        dead_code,
-        reason = "no call site uses `call` yet; they move to it from the `Deref` bridge"
-    )]
     pub(crate) async fn call<R, F>(&mut self, f: F) -> R
     where
         F: FnOnce(&J2534Api0404) -> R + Send + 'static,

@@ -607,8 +607,9 @@ async fn temp_bound_cycle_excludes_a_racing_sibling_from_the_apply_write_gap() {
     // The racing sibling -- queued second, strictly behind the cycle.
     let sibling_api = Arc::clone(&ctx.api);
     let sibling_task = tokio::spawn(async move {
-        let api = sibling_api.lock().await;
-        api.set_config(channel_id, &[(j2534_0404::LOOPBACK, 1)])
+        let mut api = sibling_api.lock().await;
+        api.call(move |api| api.set_config(channel_id, &[(j2534_0404::LOOPBACK, 1)]))
+            .await
             .expect("sibling SET_CONFIG should succeed");
     });
     for _ in 0..16 {

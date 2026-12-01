@@ -25,6 +25,7 @@ only API function the application may call from inside it is `PDUGetEventItem`.
 SAE J2534-1 (v04.04) clause 6.2 has the opposite rule: an application makes all its calls into the
 DLL from a single thread. That is why the J2534 worker funnels its calls into one thread (design
 3.4, 10.2).
+The J2534 wrapper's type, unlike `DPduApi`, is `Send` and not `Sync` (ADR-518).
 
 The wrapper did not stop a callback from calling methods that the standard forbids there. Some of
 them would also hang: the callback runs under the callback registry's lock, which

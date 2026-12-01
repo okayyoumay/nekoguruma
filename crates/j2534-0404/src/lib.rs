@@ -7,7 +7,7 @@
 //! This crate loads a vendor J2534 shared library and exposes typed wrappers
 //! for device, channel, message, filter, and common IOCTL operations.
 
-use std::{ffi::CStr, os::raw::c_void, path::Path};
+use std::{cell::Cell, ffi::CStr, marker::PhantomData, os::raw::c_void, path::Path};
 
 use tracing::{debug, info, trace};
 
@@ -695,10 +695,14 @@ pub struct MessageFilterId(pub u32);
 ///   comes from trusted configuration, and safe code cannot check it before
 ///   the first calls: a wrong width makes the library read and write past the
 ///   buffers passed here, possibly before the version self-check runs.
-/// - Calls into one library are made one at a time (J2534-1 clause 6.2 allows
-///   one thread in the DLL at a time). The type is `Send` and `Sync`, so the
-///   caller serialises calls, as the worker does by holding the handle in an
-///   `Arc<Mutex<_>>`.
+/// - Calls into one library are made one at a time: J2534-1 clause 6.2
+///   limits the application to a single thread for its communication with the
+///   DLL, and the type does not make the library safe for concurrent calls.
+///   The type is `Send` but not `Sync` (ADR-518), so a handle that several
+///   threads share must go through a lock, such as the `Arc<Mutex<_>>` the
+///   worker holds it in. The type has no thread affinity: a call may run on
+///   any thread that holds the exclusive access, as long as calls do not
+///   overlap.
 /// - Pointer arguments point at values owned by the calling frame (or the
 ///   caller's borrow) that are initialised, correctly aligned, sized as the
 ///   J2534 v04.04 signature of that function requires, and exclusively
@@ -708,9 +712,31 @@ pub struct MessageFilterId(pub u32);
 ///   values, and are read back only after the status check succeeded.
 ///
 /// [`from_path`]: Self::from_path
+///
+/// # Threads
+///
+/// The handle can move to another thread, but a shared reference cannot be
+/// used from several threads:
+///
+/// ```
+/// fn assert_send<T: Send>() {}
+/// assert_send::<j2534_0404::J2534Api0404>();
+/// ```
+///
+/// ```compile_fail
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<j2534_0404::J2534Api0404>();
+/// ```
 pub struct J2534Api0404 {
     api: SysJ2534Api0404,
+    /// Makes the type `!Sync` (ADR-518); `Cell<()>` is `Send` and not `Sync`.
+    _not_sync: PhantomData<Cell<()>>,
 }
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<J2534Api0404>();
+};
 
 impl std::fmt::Debug for J2534Api0404 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -735,7 +761,10 @@ impl J2534Api0404 {
         // `self.api` keeps alive.
         let api = unsafe { SysJ2534Api0404::new(path.as_os_str()) }.map_err(Error::LibraryLoad)?;
         debug!(path = %path.display(), "J2534 library loaded");
-        Ok(Self { api })
+        Ok(Self {
+            api,
+            _not_sync: PhantomData,
+        })
     }
 
     /// Checks a raw PassThru* status code, fetching `PassThruGetLastError`

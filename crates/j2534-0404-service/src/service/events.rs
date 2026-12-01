@@ -1663,7 +1663,7 @@ struct FrameRouteContext {
 /// precedent above for `bind_frame`; no behavior change from passing the
 /// same four values individually.
 async fn process_frame_for_entry(
-    api: &Arc<Mutex<J2534Api0404>>,
+    api: &Arc<Mutex<super::native::NativeApi>>,
     channel_id: ChannelId,
     entry: &CllRxEntry,
     frame: FrameRouteContext,
@@ -4420,7 +4420,7 @@ pub(super) struct ChannelPollCtx {
     /// lifetime.
     pub(super) channel_id: ChannelId,
     pub(super) primitives: Arc<Mutex<HashMap<u32, CopEntry>>>,
-    pub(super) api: Arc<Mutex<J2534Api0404>>,
+    pub(super) api: Arc<Mutex<super::native::NativeApi>>,
     pub(super) logical_links: Arc<Mutex<HashMap<u32, LogicalLinkState>>>,
     /// Per-physical-channel drain watermark (ADR-101 Decision §E), the SAME
     /// shared instance across every physical channel's poll task on this
@@ -15240,7 +15240,7 @@ pub(super) async fn capture_channel_wide_hardware_locked(
 /// `api` itself -- mirrors the `apply_params_to_hardware`/
 /// `apply_params_to_hardware_locked` pairing above exactly.
 pub(super) async fn revert_hardware_to_live_active(
-    api: &Arc<Mutex<J2534Api0404>>,
+    api: &Arc<Mutex<super::native::NativeApi>>,
     logical_links: &Arc<Mutex<HashMap<u32, LogicalLinkState>>>,
     cll_handle: u32,
     channel_id: ChannelId,
@@ -15414,7 +15414,7 @@ pub(super) async fn revert_hardware_to_live_active_locked(
 /// `handle_send_recv` runs around an ordinary transmit, just for a native
 /// periodic-message start instead of a `PassThruWriteMsgs` call.
 pub(super) async fn apply_params_to_hardware(
-    api: &Arc<Mutex<J2534Api0404>>,
+    api: &Arc<Mutex<super::native::NativeApi>>,
     channel_id: ChannelId,
     hw_protocol_id: u32,
     params: &ComParamSet,
@@ -15524,7 +15524,7 @@ pub(super) async fn apply_params_to_hardware_locked(
 /// through to every later `revert_hardware_to_live_active`/
 /// `revert_hardware_to_live_active_locked` call in the same bracket.
 pub(super) async fn apply_params_to_hardware_capturing(
-    api: &Arc<Mutex<J2534Api0404>>,
+    api: &Arc<Mutex<super::native::NativeApi>>,
     channel_id: ChannelId,
     hw_protocol_id: u32,
     params: &ComParamSet,
@@ -16908,7 +16908,7 @@ async fn run_protocol_init(
     channel_id: ChannelId,
     protocol_id: u32,
     tx_flags: u32,
-    api: &Arc<Mutex<J2534Api0404>>,
+    api: &Arc<Mutex<super::native::NativeApi>>,
 ) -> Result<Vec<u8>, j2534_0404::Error> {
     match five_baud {
         Some(five_baud) => {

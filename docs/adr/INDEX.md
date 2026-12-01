@@ -508,6 +508,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-516](ADR-516-the-iso22900-borrowed-items-are-built-only-unsafely-and-read-only-as-their-types.md) | The iso22900 Borrowed Items Are Built Only Unsafely and Read Only as Their Types | Accepted | `crates/iso22900` (`src/item.rs`, `src/item/`, `src/encode.rs`, `src/lib.rs`, `src/safety.rs`), `crates/iso22900-service` (`convert.rs`), `.github/workflows/ci.yml` (`miri`); ADR-502 |
 | [ADR-518](ADR-518-the-j2534-0404-wrapper-handle-is-send-and-not-sync.md) | The j2534-0404 Wrapper Handle Is Send and Not Sync | Accepted | `crates/j2534-0404` (`src/lib.rs`), `crates/j2534-0404-service` (`src/service/`); ADR-502, ADR-517 |
 | [ADR-517](ADR-517-the-iso22900-wrapper-assumes-a-multi-threaded-library-and-refuses-calls-from-event-callbacks.md) | The iso22900 Wrapper Assumes a Multi-Threaded Library and Refuses Calls From Event Callbacks | Accepted | `crates/iso22900` (`src/lib.rs`, `src/events.rs`, `src/library.rs`, `src/item/data_item.rs`, `Cargo.toml`), `.github/workflows/ci.yml`, design 3.4 and 10.2; ADR-502 |
+| [ADR-519](ADR-519-the-j2534-worker-calls-its-library-from-one-dedicated-thread.md) | The J2534 Worker Calls Its Library From One Dedicated Thread | Accepted | `crates/j2534-0404-service` (`src/service.rs`, `src/service/`), `docs/j2534-0404-architecture.md`; ADR-110, ADR-189, ADR-235, ADR-518 |
 
 ## Status Legend
 
@@ -860,6 +861,7 @@ the predecessor repository these ADRs came from.
 - ADR-516
 - ADR-517
 - ADR-518
+- ADR-519
 
 ### Development Tooling & CI
 - ADR-119

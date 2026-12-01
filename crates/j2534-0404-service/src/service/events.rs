@@ -27,11 +27,11 @@ use vci_service_interface::{
 // reach it transitively via `use super::*;` for their `LogicalLinkState`
 // test fixtures' `can_channel_mode` field -- unused outside `cfg(test)`,
 // hence the explicit allow rather than dropping the import.
-use super::CanChannelMode;
 #[allow(
     unused_imports,
     reason = "only the `cfg(test)` fixtures that glob-import this module use the name, so it is unused in a non-test build"
 )]
+use super::CanChannelMode;
 use super::native::NativeApi;
 use super::rpc_link::{
     PointToPointFilterEligibility, point_to_point_filter_eligibility, usdt_resp_id, uudt_resp_id,

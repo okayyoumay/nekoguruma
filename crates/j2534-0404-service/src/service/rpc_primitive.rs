@@ -2657,7 +2657,7 @@ impl J2534Service {
     /// than as a rejection -- see [`BroadcastPeriodicRevalidation`].
     async fn revalidate_tp20_broadcast_periodic_reservation(
         &self,
-        _api: &J2534Api0404,
+        _api: &mut J2534Api0404,
         handle: u32,
         cop_handle: u32,
         snapshot_connect_generation: u64,
@@ -2814,7 +2814,7 @@ impl J2534Service {
     /// order.
     async fn finalize_or_orphan_broadcast_periodic_start_locked(
         &self,
-        api: &J2534Api0404,
+        api: &mut J2534Api0404,
         handle: u32,
         cop_handle: u32,
         channel_id: ChannelId,
@@ -3742,7 +3742,7 @@ impl J2534Service {
                     // precedent) -- only the reverse order (acquiring `api`
                     // while already holding `logical_links`) is forbidden;
                     // this bracket never does that.
-                    let api = self.api.lock().await;
+                    let mut api = self.api.lock().await;
 
                     // Codex review round 15 Fix 2 (P1, PR #101, ADR-193
                     // partially superseding ADR-192 Decision item 2's
@@ -3763,7 +3763,7 @@ impl J2534Service {
                     // doc comment for the whole `api`-as-fence design.
                     match self
                         .revalidate_tp20_broadcast_periodic_reservation(
-                            &api,
+                            &mut api,
                             handle,
                             cop_handle,
                             link.connect_generation,
@@ -3924,7 +3924,7 @@ impl J2534Service {
                         // comment for the full sibling-CLL-clobber fix this
                         // closes.
                         channel_wide_restore = events::capture_channel_wide_hardware_locked(
-                            &api,
+                            &mut api,
                             channel_id,
                             hw_protocol_id,
                         )
@@ -3932,7 +3932,7 @@ impl J2534Service {
 
                         let effective = comparam_support::strip_bustype_keys(effective);
                         let applied = events::apply_params_to_hardware_locked(
-                            &api,
+                            &mut api,
                             channel_id,
                             hw_protocol_id,
                             &effective,
@@ -3972,7 +3972,7 @@ impl J2534Service {
                             // correct by inspection and structurally
                             // identical to the covered branch below.
                             events::revert_hardware_to_live_active_locked(
-                                &api,
+                                &mut api,
                                 &self.logical_links,
                                 handle,
                                 channel_id,
@@ -4033,7 +4033,7 @@ impl J2534Service {
                             // contract.
                             if matches!(&binding, ParamBinding::Temp { .. }) {
                                 events::revert_hardware_to_live_active_locked(
-                                    &api,
+                                    &mut api,
                                     &self.logical_links,
                                     handle,
                                     channel_id,
@@ -4060,7 +4060,7 @@ impl J2534Service {
                     };
                     if matches!(&binding, ParamBinding::Temp { .. }) {
                         events::revert_hardware_to_live_active_locked(
-                            &api,
+                            &mut api,
                             &self.logical_links,
                             handle,
                             channel_id,
@@ -4091,7 +4091,7 @@ impl J2534Service {
                     // `drop(api)` below.
                     let resolution = self
                         .finalize_or_orphan_broadcast_periodic_start_locked(
-                            &api,
+                            &mut api,
                             handle,
                             cop_handle,
                             channel_id,
@@ -5706,9 +5706,9 @@ impl J2534Service {
             // mutex on a path that is not hot (a cancel already contends with
             // the poll task for `self.api` whenever it does have a periodic
             // to stop).
-            let api = self.api.lock().await;
+            let mut api = self.api.lock().await;
             let taken = self
-                .take_broadcast_periodic_under_api_locked(&api, cll_handle, cop_handle)
+                .take_broadcast_periodic_under_api_locked(&mut api, cll_handle, cop_handle)
                 .await;
             if let Some(TakenBroadcastPeriodic {
                 periodic,
@@ -6908,10 +6908,10 @@ mod tp20_broadcast_periodic_api_fence_tests {
     }
 
     async fn revalidate(service: &J2534Service) -> BroadcastPeriodicRevalidation {
-        let api = service.api.lock().await;
+        let mut api = service.api.lock().await;
         service
             .revalidate_tp20_broadcast_periodic_reservation(
-                &api,
+                &mut api,
                 TEST_HANDLE,
                 TEST_COP_HANDLE,
                 TEST_GENERATION,
@@ -7265,9 +7265,9 @@ mod tp20_broadcast_periodic_api_fence_tests {
             .cancelled_cops
             .insert(TEST_COP_HANDLE);
 
-        let api = service.api.lock().await;
+        let mut api = service.api.lock().await;
         let taken = service
-            .take_broadcast_periodic_under_api_locked(&api, TEST_HANDLE, TEST_COP_HANDLE)
+            .take_broadcast_periodic_under_api_locked(&mut api, TEST_HANDLE, TEST_COP_HANDLE)
             .await
             .expect("a still-owned sentinel must be taken");
         drop(api);
@@ -7305,9 +7305,9 @@ mod tp20_broadcast_periodic_api_fence_tests {
             pending_clear_generation: 0,
         });
 
-        let api = service.api.lock().await;
+        let mut api = service.api.lock().await;
         let taken = service
-            .take_broadcast_periodic_under_api_locked(&api, TEST_HANDLE, TEST_COP_HANDLE)
+            .take_broadcast_periodic_under_api_locked(&mut api, TEST_HANDLE, TEST_COP_HANDLE)
             .await
             .expect("a committed entry must be taken");
         drop(api);
@@ -7341,9 +7341,9 @@ mod tp20_broadcast_periodic_api_fence_tests {
             .unwrap()
             .tp20_broadcast_periodic = Some(other);
 
-        let api = service.api.lock().await;
+        let mut api = service.api.lock().await;
         let taken = service
-            .take_broadcast_periodic_under_api_locked(&api, TEST_HANDLE, TEST_COP_HANDLE)
+            .take_broadcast_periodic_under_api_locked(&mut api, TEST_HANDLE, TEST_COP_HANDLE)
             .await;
         drop(api);
 
@@ -7366,10 +7366,10 @@ mod tp20_broadcast_periodic_api_fence_tests {
     async fn take_under_api_is_a_noop_when_the_cll_is_gone() {
         let service = service_with_a_live_reservation().await;
         service.logical_links.lock().await.remove(&TEST_HANDLE);
-        let api = service.api.lock().await;
+        let mut api = service.api.lock().await;
         assert!(
             service
-                .take_broadcast_periodic_under_api_locked(&api, TEST_HANDLE, TEST_COP_HANDLE)
+                .take_broadcast_periodic_under_api_locked(&mut api, TEST_HANDLE, TEST_COP_HANDLE)
                 .await
                 .is_none()
         );
@@ -7797,9 +7797,9 @@ mod tp20_broadcast_periodic_api_fence_tests {
 
         // The very first terminator able to acquire the fence afterwards sees
         // a committed id it can genuinely stop -- never the sentinel.
-        let api = service.api.lock().await;
+        let mut api = service.api.lock().await;
         let taken = service
-            .take_broadcast_periodic_under_api_locked(&api, TEST_HANDLE, cop_handle)
+            .take_broadcast_periodic_under_api_locked(&mut api, TEST_HANDLE, cop_handle)
             .await
             .expect("the terminator must find the committed entry");
         let message_id = taken
@@ -7833,10 +7833,10 @@ mod tp20_broadcast_periodic_api_fence_tests {
         let service = service_with_a_live_reservation().await;
         let channel_id = j2534_0404::ChannelId(42);
 
-        let api = service.api.lock().await;
+        let mut api = service.api.lock().await;
         let resolution = service
             .finalize_or_orphan_broadcast_periodic_start_locked(
-                &api,
+                &mut api,
                 TEST_HANDLE,
                 TEST_COP_HANDLE,
                 channel_id,
@@ -7868,9 +7868,9 @@ mod tp20_broadcast_periodic_api_fence_tests {
         drop(api);
 
         // A terminator acquiring the fence right afterwards sees the real id.
-        let api = service.api.lock().await;
+        let mut api = service.api.lock().await;
         let taken = service
-            .take_broadcast_periodic_under_api_locked(&api, TEST_HANDLE, TEST_COP_HANDLE)
+            .take_broadcast_periodic_under_api_locked(&mut api, TEST_HANDLE, TEST_COP_HANDLE)
             .await
             .expect("the terminator must find the committed entry");
         assert_eq!(
@@ -8150,10 +8150,10 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
         message_id: j2534_0404::PeriodicMessageId,
         started_epoch: u64,
     ) {
-        let api = service.api.lock().await;
+        let mut api = service.api.lock().await;
         let resolution = service
             .finalize_or_orphan_broadcast_periodic_start_locked(
-                &api,
+                &mut api,
                 handle,
                 cop_handle,
                 channel_id,

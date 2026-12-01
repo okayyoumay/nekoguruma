@@ -6501,7 +6501,7 @@ impl J2534Service {
     /// `logical_links` is nested inside it, the ADR-110-sanctioned order.
     pub(super) async fn take_broadcast_periodic_under_api_locked(
         &self,
-        _api: &J2534Api0404,
+        _api: &mut J2534Api0404,
         cll_handle: u32,
         cop_handle: u32,
     ) -> Option<TakenBroadcastPeriodic> {
@@ -7639,9 +7639,9 @@ impl J2534Service {
             .and_then(|key| chans.get(&key))
             .map_or(0, |sc| sc.connect_flags);
 
-        let api = self.api.lock().await;
+        let mut api = self.api.lock().await;
         let by_filter_number = install_client_message_filters(
-            &api,
+            &mut api,
             cll_handle,
             channel_id,
             hw_protocol_id,

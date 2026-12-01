@@ -1547,7 +1547,7 @@ pub(super) async fn run_j1939_reclaim_duties(ctx: &ChannelPollCtx) {
 /// `cll_handle` stays unconditional and still happens exactly once for the
 /// whole call, not per-address (unchanged from before this restructuring).
 ///
-/// `api` is taken as an already-locked `&J2534Api0404` (mirroring how the
+/// `api` is taken as an already-locked `&mut J2534Api0404` (mirroring how the
 /// sibling `client_filters`/`repeat_message_ids` teardown loops at both
 /// call sites already hold `self.api.lock().await` across their own
 /// per-address native calls) -- this function must NOT lock it itself, or
@@ -1571,7 +1571,7 @@ pub(in crate::service) async fn cancel_j1939_claims_for_cll(
     cll_handle: u32,
     connect_generation: u64,
     channel_id: ChannelId,
-    api: &J2534Api0404,
+    api: &mut J2534Api0404,
     sc: &mut SharedChannel,
 ) {
     // round-26 `edge-case-hunter` finding: these two removes used to sit
@@ -1710,8 +1710,9 @@ pub(super) async fn cancel_j1939_claim_after_failed_startcomm(
         .values_mut()
         .find(|sc| sc.channel_id == ctx.channel_id)
     {
-        let api = ctx.api.lock().await;
-        cancel_j1939_claims_for_cll(cll_handle, connect_generation, ctx.channel_id, &api, sc).await;
+        let mut api = ctx.api.lock().await;
+        cancel_j1939_claims_for_cll(cll_handle, connect_generation, ctx.channel_id, &mut api, sc)
+            .await;
     }
     drop(chans);
 

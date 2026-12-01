@@ -200,7 +200,7 @@ pub(super) enum InstallFilterFailure {
 /// here -- the debug assertion below exists to catch a relaxation that
 /// forgets to.
 pub(super) async fn install_client_message_filters(
-    api: &J2534Api0404,
+    api: &mut J2534Api0404,
     cll_handle: u32,
     channel_id: ChannelId,
     hw_protocol_id: u32,
@@ -2714,7 +2714,7 @@ impl J2534Service {
         // at any of these three sites, this function needs its own
         // `self.api` fence too.
         if let Some(channel_id) = channel_id_for_tp {
-            let api = self.api.lock().await;
+            let mut api = self.api.lock().await;
             for filter_id in link.client_filters.values().flatten() {
                 if let Err(err) = api.stop_message_filter(channel_id, *filter_id) {
                     warn!(cll_handle = handle, %err, "DestroyComLogicalLink: stop_message_filter failed");
@@ -2850,7 +2850,7 @@ impl J2534Service {
                     handle,
                     link.connect_generation,
                     channel_id,
-                    &api,
+                    &mut api,
                     sc,
                 )
                 .await;
@@ -4929,9 +4929,9 @@ impl J2534Service {
             if pending.is_empty() {
                 HashMap::new()
             } else {
-                let api = self.api.lock().await;
+                let mut api = self.api.lock().await;
                 let install_result = install_client_message_filters(
-                    &api,
+                    &mut api,
                     handle,
                     channel_id,
                     j2534_proto_id,
@@ -7351,7 +7351,7 @@ impl J2534Service {
         // means `ref_count` is about to hit 0 below and `PassThruDisconnect` tears
         // down every hardware filter on the channel regardless of this loop's outcome.
         if let Some(channel_id) = channel_id_for_tp {
-            let api = self.api.lock().await;
+            let mut api = self.api.lock().await;
             for filter_id in client_filters {
                 if let Err(err) = api.stop_message_filter(channel_id, filter_id) {
                     warn!(cll_handle = handle, %err, "DisconnectComLogicalLink: stop_message_filter failed");
@@ -7457,7 +7457,7 @@ impl J2534Service {
                     handle,
                     connect_generation,
                     channel_id,
-                    &api,
+                    &mut api,
                     sc,
                 )
                 .await;

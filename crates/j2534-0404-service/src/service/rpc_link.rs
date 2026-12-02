@@ -8,7 +8,8 @@ use vci_service_interface::PduError;
 use super::{
     PARAM_5BAUD_ADDR_FUNC, PARAM_5BAUD_ADDR_PHYS, PARAM_FUNC_REQ_FORMAT_PRIORITY,
     PARAM_FUNC_REQ_TARGET_ADDR, PARAM_INIT_SETTINGS, PARAM_PHYS_REQ_FORMAT_PRIORITY,
-    PARAM_PHYS_REQ_TARGET_ADDR, comparam_defaults, comparam_support, discovery, events, *,
+    PARAM_PHYS_REQ_TARGET_ADDR, comparam_defaults, comparam_support, discovery, events,
+    native::NativeApi, *,
 };
 use crate::error::{
     gm_uart_shared_channel_locked_status, map_connect_filter_failure, map_native_error_as,
@@ -200,7 +201,7 @@ pub(super) enum InstallFilterFailure {
 /// here -- the debug assertion below exists to catch a relaxation that
 /// forgets to.
 pub(super) async fn install_client_message_filters(
-    api: &mut J2534Api0404,
+    api: &mut NativeApi,
     cll_handle: u32,
     channel_id: ChannelId,
     hw_protocol_id: u32,
@@ -218,7 +219,7 @@ pub(super) async fn install_client_message_filters(
     // (Plane A).
     let tx_flags = can_filter_tx_flags(resources::base_protocol_id(hw_protocol_id), connect_flags);
     let mut installed: Vec<(u32, MessageFilterId)> = Vec::with_capacity(filters.len());
-    let install_result: Result<(), InstallFilterFailure> = (|| {
+    let install_result: Result<(), InstallFilterFailure> = async {
         for filter in filters {
             let filter_type = vci_service_interface::PduFilter::try_from(filter.filter_type)
                 .map_err(|e| {
@@ -293,23 +294,30 @@ pub(super) async fn install_client_message_filters(
                     )))
                 })?;
                 let filter_id = api
-                    .start_message_filter(
-                        channel_id,
-                        j2534_filter_type,
-                        &mut mask,
-                        &mut pattern,
-                        None,
-                    )
+                    .call(move |api| {
+                        api.start_message_filter(
+                            channel_id,
+                            j2534_filter_type,
+                            &mut mask,
+                            &mut pattern,
+                            None,
+                        )
+                    })
+                    .await
                     .map_err(InstallFilterFailure::Native)?;
                 installed.push((filter.filter_number, filter_id));
             }
         }
         Ok(())
-    })();
+    }
+    .await;
 
     if let Err(failure) = install_result {
         for &(filter_number, filter_id) in &installed {
-            if let Err(stop_err) = api.stop_message_filter(channel_id, filter_id) {
+            if let Err(stop_err) = api
+                .call(move |api| api.stop_message_filter(channel_id, filter_id))
+                .await
+            {
                 warn!(
                     cll_handle,
                     filter_number,
@@ -844,8 +852,8 @@ fn can_filter_message(
 /// `UniqueRespIdTable` entry that carries no `CP_CanPhysReqId` (Codex review,
 /// PR #32 -- `SetUniqueRespIdTable` does not require a request address to
 /// accompany a UUDT response id).
-fn install_point_to_point_fc_filter(
-    api: &J2534Api0404,
+async fn install_point_to_point_fc_filter(
+    api: &mut NativeApi,
     channel_id: ChannelId,
     filter_type: u32,
     resp: &CanAddress,
@@ -859,15 +867,21 @@ fn install_point_to_point_fc_filter(
             "FLOW_CONTROL_FILTER call sites always pass a request address (pFlowControlMsg is mandatory for this filter type)",
         );
         let mut flow_control = can_filter_message(req, false, protocol_id, filter_type);
-        api.start_message_filter(
-            channel_id,
-            filter_type,
-            &mut mask,
-            &mut pattern,
-            Some(&mut flow_control),
-        )
+        api.call(move |api| {
+            api.start_message_filter(
+                channel_id,
+                filter_type,
+                &mut mask,
+                &mut pattern,
+                Some(&mut flow_control),
+            )
+        })
+        .await
     } else {
-        api.start_message_filter(channel_id, filter_type, &mut mask, &mut pattern, None)
+        api.call(move |api| {
+            api.start_message_filter(channel_id, filter_type, &mut mask, &mut pattern, None)
+        })
+        .await
     }
 }
 
@@ -1019,8 +1033,8 @@ fn find_native_mixed_uudt_usdt_collision(tables: &[&[EcuUniqueRespEntry]]) -> Op
 /// before being sent. Both expansions run on still-unconverted (ISO 22900-2
 /// microsecond) values -- `to_j2534_config_value` runs last, once per final
 /// entry, so a derived entry is converted exactly once like every other.
-fn apply_j2534_params(
-    api: &J2534Api0404,
+async fn apply_j2534_params(
+    api: &mut NativeApi,
     channel_id: ChannelId,
     hw_protocol_id: u32,
     params: &ComParamSet,
@@ -1044,7 +1058,8 @@ fn apply_j2534_params(
     if configs.is_empty() {
         return Ok(());
     }
-    api.set_config(channel_id, &configs)
+    api.call(move |api| api.set_config(channel_id, &configs))
+        .await
 }
 
 fn extract_bustype_name(
@@ -1387,8 +1402,8 @@ pub(super) struct P2pFilterSlot {
 /// so far are `held`. A filter the link already holds (its table repeats the
 /// pair) or that a sibling installed is only counted; otherwise it is
 /// installed, and the adapter's refusal is returned.
-fn acquire_p2p_filter(
-    api: &J2534Api0404,
+async fn acquire_p2p_filter(
+    api: &mut NativeApi,
     sc: &mut SharedChannel,
     held: &mut Vec<P2pFilterKey>,
     filter_type: u32,
@@ -1410,7 +1425,8 @@ fn acquire_p2p_filter(
             resp,
             req,
             protocol_id,
-        )?;
+        )
+        .await?;
         sc.p2p_filters.insert(
             key.clone(),
             P2pFilterSlot {
@@ -1444,9 +1460,12 @@ fn release_p2p_filters(sc: &mut SharedChannel, keys: &[P2pFilterKey]) -> Vec<Mes
 /// ADR-398: stops filters on `channel_id` that no link uses any more. A stop
 /// the adapter refuses is logged: the filter is gone from the bookkeeping
 /// either way, and a stale id is not actionable.
-fn stop_p2p_filters(api: &J2534Api0404, channel_id: ChannelId, ids: &[MessageFilterId]) {
+async fn stop_p2p_filters(api: &mut NativeApi, channel_id: ChannelId, ids: &[MessageFilterId]) {
     for &id in ids {
-        if let Err(err) = api.stop_message_filter(channel_id, id) {
+        if let Err(err) = api
+            .call(move |api| api.stop_message_filter(channel_id, id))
+            .await
+        {
             warn!(channel_id = channel_id.0, filter_id = id.0, %err, "failed to stop a point-to-point filter");
         }
     }
@@ -2716,7 +2735,11 @@ impl J2534Service {
         if let Some(channel_id) = channel_id_for_tp {
             let mut api = self.api.lock().await;
             for filter_id in link.client_filters.values().flatten() {
-                if let Err(err) = api.stop_message_filter(channel_id, *filter_id) {
+                let filter_id = *filter_id;
+                if let Err(err) = api
+                    .call(move |api| api.stop_message_filter(channel_id, filter_id))
+                    .await
+                {
                     warn!(cll_handle = handle, %err, "DestroyComLogicalLink: stop_message_filter failed");
                 }
             }
@@ -2725,7 +2748,7 @@ impl J2534Service {
                 .and_then(|key| chans.get(&key))
                 .is_some_and(|sc| sc.channel_id == channel_id)
             {
-                stop_p2p_filters(&api, channel_id, &unused_filters);
+                stop_p2p_filters(&mut api, channel_id, &unused_filters).await;
             }
             // SAE J2534-2 clause 14 Repeat Messaging (ADR-165 Decision 4/6,
             // Codex review PR #42 round 2 Finding A): best-effort STOP for
@@ -2751,7 +2774,10 @@ impl J2534Service {
                 .and_then(|key| chans.get(&key))
                 .is_some_and(|sc| sc.ref_count > 1);
             for &msg_id in &link.repeat_message_ids {
-                if let Err(err) = api.stop_repeat_message(channel_id, msg_id) {
+                if let Err(err) = api
+                    .call(move |api| api.stop_repeat_message(channel_id, msg_id))
+                    .await
+                {
                     warn!(cll_handle = handle, msg_id, %err, "DestroyComLogicalLink: stop_repeat_message failed");
                     if repeat_channel_will_stay_open
                         && let Some(sc) = link.channel_key.and_then(|key| chans.get_mut(&key))
@@ -2813,7 +2839,9 @@ impl J2534Service {
             // message with it regardless -- unchanged log-and-drop.
             if let Some(periodic) = link.tp20_broadcast_periodic
                 && let Some(message_id) = periodic.message_id
-                && let Err(err) = api.stop_periodic_message(channel_id, message_id)
+                && let Err(err) = api
+                    .call(move |api| api.stop_periodic_message(channel_id, message_id))
+                    .await
             {
                 warn!(
                     cll_handle = handle,
@@ -2875,10 +2903,14 @@ impl J2534Service {
                     .tp20_connection
                     .filter(|c| !c.passive && c.phase == Tp20ConnectionPhase::Established)
             {
-                if let Err(err) = api.tp20_teardown_connection(channel_id, conn.requested_rx_id) {
+                let requested_rx_id = conn.requested_rx_id;
+                if let Err(err) = api
+                    .call(move |api| api.tp20_teardown_connection(channel_id, requested_rx_id))
+                    .await
+                {
                     warn!(
                         cll_handle = handle,
-                        requested_rx_id = conn.requested_rx_id,
+                        requested_rx_id,
                         %err,
                         "DestroyComLogicalLink: best-effort TP2.0 IOCTL_TEARDOWN_CONNECTION \
                          failed -- leaked native connection slot is an accepted residual \
@@ -2928,10 +2960,17 @@ impl J2534Service {
             {
                 let rx_id_passive = conn.requested_rx_id;
                 let was_established = conn.phase == Tp20ConnectionPhase::Established;
-                let config_cleared =
-                    events::best_effort_disarm_tp20_passive_native_config(&api, channel_id, handle);
+                let config_cleared = api
+                    .call(move |api| {
+                        events::best_effort_disarm_tp20_passive_native_config(
+                            api, channel_id, handle,
+                        )
+                    })
+                    .await;
                 if was_established
-                    && let Err(err) = api.tp20_teardown_connection(channel_id, rx_id_passive)
+                    && let Err(err) = api
+                        .call(move |api| api.tp20_teardown_connection(channel_id, rx_id_passive))
+                        .await
                 {
                     warn!(
                         cll_handle = handle,
@@ -3060,10 +3099,12 @@ impl J2534Service {
                 // -- cleared here anyway so the map doesn't grow unboundedly
                 // over a long-running service's connect/disconnect cycles.
                 self.drain_watermarks.lock().await.remove(&channel_id);
-                let api = self.api.lock().await;
-                api.disconnect(channel_id).map_err(|err| {
-                    map_native_error_for_link("PassThruDisconnect", &err, link.last_error)
-                })?;
+                let mut api = self.api.lock().await;
+                api.call(move |api| api.disconnect(channel_id))
+                    .await
+                    .map_err(|err| {
+                        map_native_error_for_link("PassThruDisconnect", &err, link.last_error)
+                    })?;
                 // ADR-192/Phase 7 Stage 7c reinstated
                 // `PassThruStartPeriodicMsg`/`PassThruStopPeriodicMsg` for
                 // the TP2.0 broadcast-periodic-re-trigger case (superseding
@@ -3169,8 +3210,10 @@ impl J2534Service {
         // waiting for `self.api`'s lock (Codex review, ADR-105). `self.api` and
         // `self.logical_links` are never held simultaneously here -- there is no
         // established ordering between them elsewhere in this crate.
-        let api = self.api.lock().await;
-        let connect_result = api.connect(device_id, j2534_proto_id, connect_flags, baud_rate);
+        let mut api = self.api.lock().await;
+        let connect_result = api
+            .call(move |api| api.connect(device_id, j2534_proto_id, connect_flags, baud_rate))
+            .await;
         let channel_id = match connect_result {
             Ok(channel_id) => channel_id,
             Err(err) => {
@@ -3221,10 +3264,13 @@ impl J2534Service {
         // `ERR_FAILED`. `None` for every non-FD connect skips this step
         // entirely; a conditional insertion, not an unconditional reorder.
         if let Some(rate) = fd_data_phase_rate
-            && let Err(err) =
-                api.set_config_u32(channel_id, j2534_0404::CONFIG_FD_CAN_DATA_PHASE_RATE, rate)
+            && let Err(err) = api
+                .call(move |api| {
+                    api.set_config_u32(channel_id, j2534_0404::CONFIG_FD_CAN_DATA_PHASE_RATE, rate)
+                })
+                .await
         {
-            let _ = api.disconnect(channel_id);
+            let _ = api.call(move |api| api.disconnect(channel_id)).await;
             drop(api);
             let last_error = self
                 .logical_links
@@ -3261,10 +3307,13 @@ impl J2534Service {
         // rule (unlike the FD data-phase-rate step above, which clause
         // 21.3.2.5.1 explicitly exempts from this ordering).
         if let Some(pin_select) = pin_select
-            && let Err(err) =
-                api.set_config_u32(channel_id, j2534_0404::CONFIG_J1962_PINS, pin_select)
+            && let Err(err) = api
+                .call(move |api| {
+                    api.set_config_u32(channel_id, j2534_0404::CONFIG_J1962_PINS, pin_select)
+                })
+                .await
         {
-            let _ = api.disconnect(channel_id);
+            let _ = api.call(move |api| api.disconnect(channel_id)).await;
             drop(api);
             let last_error = self
                 .logical_links
@@ -3301,10 +3350,13 @@ impl J2534Service {
         // mirroring the FD data-phase-rate step's own rollback-on-failure
         // shape -- no silent fallback to the ADR-041 workaround.
         if let Some(value) = native_mixed_format
-            && let Err(err) =
-                api.set_config_u32(channel_id, j2534_0404::CONFIG_CAN_MIXED_FORMAT, value)
+            && let Err(err) = api
+                .call(move |api| {
+                    api.set_config_u32(channel_id, j2534_0404::CONFIG_CAN_MIXED_FORMAT, value)
+                })
+                .await
         {
-            let _ = api.disconnect(channel_id);
+            let _ = api.call(move |api| api.disconnect(channel_id)).await;
             drop(api);
             let last_error = self
                 .logical_links
@@ -3331,13 +3383,15 @@ impl J2534Service {
         // non-FD `_PS`/`_CHx` family that also uses `expand_tidle`
         // (ISO9141_PS/ISO14230_PS).
         if let Err(err) = apply_j2534_params(
-            &api,
+            &mut api,
             channel_id,
             j2534_proto_id,
             working_snapshot,
             Some(ComParamId(j2534_0404::DATA_RATE)),
-        ) {
-            let _ = api.disconnect(channel_id);
+        )
+        .await
+        {
+            let _ = api.call(move |api| api.disconnect(channel_id)).await;
             drop(api);
             let last_error = self
                 .logical_links
@@ -3380,9 +3434,13 @@ impl J2534Service {
         // this reorder either way -- they are simply part of the generic
         // batch above like any other writable Analog Inputs ComParam.
         if let Some(rate) = analog_sample_rate
-            && let Err(err) = api.set_config_u32(channel_id, j2534_0404::CONFIG_SAMPLE_RATE, rate)
+            && let Err(err) = api
+                .call(move |api| {
+                    api.set_config_u32(channel_id, j2534_0404::CONFIG_SAMPLE_RATE, rate)
+                })
+                .await
         {
-            let _ = api.disconnect(channel_id);
+            let _ = api.call(move |api| api.disconnect(channel_id)).await;
             drop(api);
             let last_error = self
                 .logical_links
@@ -3446,10 +3504,13 @@ impl J2534Service {
             && !resources::is_analog_in_protocol_id(base_proto_id)
             && !resources::is_tp2_0_protocol_id(base_proto_id)
             && base_proto_id != j2534_0404::PROTOCOL_ETHERNET_NDIS
-            && let Err(err) =
-                install_pass_all_filter(&api, channel_id, j2534_proto_id, connect_flags)
+            && let Err(err) = api
+                .call(move |api| {
+                    install_pass_all_filter(api, channel_id, j2534_proto_id, connect_flags)
+                })
+                .await
         {
-            let _ = api.disconnect(channel_id);
+            let _ = api.call(move |api| api.disconnect(channel_id)).await;
             drop(api);
             let last_error = self
                 .logical_links
@@ -3492,17 +3553,20 @@ impl J2534Service {
         channel_id: ChannelId,
     ) -> Option<[(ComParamId, u32); 5]> {
         let result = {
-            let api = self.api.lock().await;
-            api.get_config(
-                channel_id,
-                &[
-                    j2534_0404::CONFIG_ACTIVE_CHANNELS,
-                    j2534_0404::CONFIG_SAMPLE_RESOLUTION,
-                    j2534_0404::CONFIG_INPUT_RANGE_LOW,
-                    j2534_0404::CONFIG_INPUT_RANGE_HIGH,
-                    j2534_0404::CONFIG_AVERAGING_METHOD,
-                ],
-            )
+            let mut api = self.api.lock().await;
+            api.call(move |api| {
+                api.get_config(
+                    channel_id,
+                    &[
+                        j2534_0404::CONFIG_ACTIVE_CHANNELS,
+                        j2534_0404::CONFIG_SAMPLE_RESOLUTION,
+                        j2534_0404::CONFIG_INPUT_RANGE_LOW,
+                        j2534_0404::CONFIG_INPUT_RANGE_HIGH,
+                        j2534_0404::CONFIG_AVERAGING_METHOD,
+                    ],
+                )
+            })
+            .await
         };
         let values = match result {
             Ok(values) => values,
@@ -4138,8 +4202,9 @@ impl J2534Service {
                 // ADR-101 Decision §E: hygiene, not correctness -- see the
                 // sibling teardown sites' identical comment for why.
                 self.drain_watermarks.lock().await.remove(&sc.channel_id);
-                let api = self.api.lock().await;
-                let _ = api.disconnect(sc.channel_id);
+                let mut api = self.api.lock().await;
+                let channel_id = sc.channel_id;
+                let _ = api.call(move |api| api.disconnect(channel_id)).await;
             }
         }
     }
@@ -4943,8 +5008,8 @@ impl J2534Service {
                 match install_result {
                     Ok(map) => map,
                     Err(failure) => {
-                        let api = self.api.lock().await;
-                        let _ = api.disconnect(channel_id);
+                        let mut api = self.api.lock().await;
+                        let _ = api.call(move |api| api.disconnect(channel_id)).await;
                         drop(api);
                         return Err(match failure {
                             InstallFilterFailure::Status(status) => status,
@@ -5450,7 +5515,7 @@ impl J2534Service {
         // at most one of "companion channel," "FC-filter workaround," or
         // "native PASS_FILTER" ever applies to a given UUDT id.
         let native_mixed = effective_can_mode.is_native_mixed_family() && !qualified;
-        let api = self.api.lock().await;
+        let mut api = self.api.lock().await;
         let mut held: Vec<P2pFilterKey> = Vec::new();
         for entry in entries {
             // Finding 2 (Codex review, PR #32): `req` is only REQUIRED (and
@@ -5522,14 +5587,16 @@ impl J2534Service {
                                 .unwrap_or(0) as u8,
                         };
                         match acquire_p2p_filter(
-                            &api,
+                            &mut api,
                             sc,
                             &mut held,
                             j2534_0404::FLOW_CONTROL_FILTER,
                             &resp,
                             Some(req),
                             protocol_id,
-                        ) {
+                        )
+                        .await
+                        {
                             Ok(()) => {}
                             Err(err) => {
                                 warn!(
@@ -5629,14 +5696,16 @@ impl J2534Service {
                     );
                 } else {
                     match acquire_p2p_filter(
-                        &api,
+                        &mut api,
                         sc,
                         &mut held,
                         filter_type,
                         &resp,
                         req.as_ref(),
                         filter_protocol_id,
-                    ) {
+                    )
+                    .await
+                    {
                         Ok(()) => {}
                         Err(err) => {
                             warn!(
@@ -5672,8 +5741,8 @@ impl J2534Service {
         if unused.is_empty() {
             return;
         }
-        let api = self.api.lock().await;
-        stop_p2p_filters(&api, sc.channel_id, &unused);
+        let mut api = self.api.lock().await;
+        stop_p2p_filters(&mut api, sc.channel_id, &unused).await;
     }
 
     /// Promotes `new_table` to `handle`'s Active UniqueRespIdTable and
@@ -5941,8 +6010,8 @@ impl J2534Service {
             // ADR-101 Decision §E: hygiene, not correctness -- see the
             // sibling teardown sites' identical comment for why.
             self.drain_watermarks.lock().await.remove(&channel_id);
-            let api = self.api.lock().await;
-            if let Err(err) = api.disconnect(channel_id) {
+            let mut api = self.api.lock().await;
+            if let Err(err) = api.call(move |api| api.disconnect(channel_id)).await {
                 warn!(channel_id = channel_id.0, %err, "PassThruDisconnect failed for shared channel");
             }
         }
@@ -6099,8 +6168,10 @@ impl J2534Service {
             // last_error is read fresh at each failure point below, after `api`
             // is released, rather than snapshotted once up front -- see the
             // primary-channel connect path above (Codex review, ADR-105).
-            let api = self.api.lock().await;
-            let connect_result = api.connect(device_id, j2534_0404::CAN, connect_flags, baud_rate);
+            let mut api = self.api.lock().await;
+            let connect_result = api
+                .call(move |api| api.connect(device_id, j2534_0404::CAN, connect_flags, baud_rate))
+                .await;
             let channel_id = match connect_result {
                 Ok(channel_id) => channel_id,
                 Err(err) => {
@@ -6119,10 +6190,13 @@ impl J2534Service {
                     ));
                 }
             };
-            if let Err(err) =
-                install_pass_all_filter(&api, channel_id, j2534_0404::CAN, connect_flags)
+            if let Err(err) = api
+                .call(move |api| {
+                    install_pass_all_filter(api, channel_id, j2534_0404::CAN, connect_flags)
+                })
+                .await
             {
-                let _ = api.disconnect(channel_id);
+                let _ = api.call(move |api| api.disconnect(channel_id)).await;
                 drop(api);
                 let last_error = self
                     .logical_links
@@ -6951,7 +7025,7 @@ impl J2534Service {
             (j2534_0404::J1850PWM, 41_600, &J1850_OBD_PROBE_PWM),
         ];
 
-        let api = self.api.lock().await;
+        let mut api = self.api.lock().await;
         for (candidate_id, baud_rate, probe_frame) in candidates {
             // Bug B fix (ADR-156/157): a pin-selected connecting link must be
             // probed on its actually-requested pins, not the candidate's
@@ -6967,7 +7041,10 @@ impl J2534Service {
             } else {
                 candidate_id
             };
-            let channel_id = match api.connect(device_id, connect_id, 0, baud_rate) {
+            let channel_id = match api
+                .call(move |api| api.connect(device_id, connect_id, 0, baud_rate))
+                .await
+            {
                 Ok(id) => id,
                 Err(err) => {
                     warn!(
@@ -6988,15 +7065,18 @@ impl J2534Service {
             // "no response" for this candidate, never propagated -- a probe
             // malfunction must never block the real connect that follows.
             if let Some(pin_select) = pin_select
-                && let Err(err) =
-                    api.set_config_u32(channel_id, j2534_0404::CONFIG_J1962_PINS, pin_select)
+                && let Err(err) = api
+                    .call(move |api| {
+                        api.set_config_u32(channel_id, j2534_0404::CONFIG_J1962_PINS, pin_select)
+                    })
+                    .await
             {
                 warn!(
                     cll_handle = handle, candidate_id, connect_id, pin_select, %err,
                     "SAE_J1850 autodetect: probe PassThruIoctl SET_CONFIG (CONFIG_J1962_PINS) \
                      failed"
                 );
-                let _ = api.disconnect(channel_id);
+                let _ = api.call(move |api| api.disconnect(channel_id)).await;
                 continue;
             }
 
@@ -7013,12 +7093,15 @@ impl J2534Service {
             // No explicit filter cleanup is needed: `api.disconnect` below
             // tears the channel, and every filter on it, down before the
             // next candidate (or the real connect) opens its own channel.
-            if let Err(err) = install_pass_all_filter(&api, channel_id, connect_id, 0) {
+            if let Err(err) = api
+                .call(move |api| install_pass_all_filter(api, channel_id, connect_id, 0))
+                .await
+            {
                 warn!(
                     cll_handle = handle, candidate_id, connect_id, %err,
                     "SAE_J1850 autodetect: probe PassThruStartMsgFilter failed"
                 );
-                let _ = api.disconnect(channel_id);
+                let _ = api.call(move |api| api.disconnect(channel_id)).await;
                 continue;
             }
 
@@ -7029,11 +7112,16 @@ impl J2534Service {
                 // base `candidate_id`.
                 match j2534_0404::PassThruMessage::new(connect_id, 0, 0, 0, 0, probe_frame) {
                     Ok(mut msg) => {
-                        if let Err(err) = api.write_messages(
-                            channel_id,
-                            std::slice::from_mut(&mut msg),
-                            window_ms,
-                        ) {
+                        if let Err(err) = api
+                            .call(move |api| {
+                                api.write_messages(
+                                    channel_id,
+                                    std::slice::from_mut(&mut msg),
+                                    window_ms,
+                                )
+                            })
+                            .await
+                        {
                             warn!(
                                 cll_handle = handle, candidate_id, connect_id, %err,
                                 "SAE_J1850 autodetect: probe PassThruWriteMsgs failed"
@@ -7048,10 +7136,10 @@ impl J2534Service {
             }
 
             let saw_response = matches!(
-                api.read_messages(channel_id, 1, window_ms),
+                api.call(move |api| api.read_messages(channel_id, 1, window_ms)).await,
                 Ok(msgs) if !msgs.is_empty()
             );
-            let _ = api.disconnect(channel_id);
+            let _ = api.call(move |api| api.disconnect(channel_id)).await;
 
             if saw_response {
                 info!(
@@ -7353,7 +7441,10 @@ impl J2534Service {
         if let Some(channel_id) = channel_id_for_tp {
             let mut api = self.api.lock().await;
             for filter_id in client_filters {
-                if let Err(err) = api.stop_message_filter(channel_id, filter_id) {
+                if let Err(err) = api
+                    .call(move |api| api.stop_message_filter(channel_id, filter_id))
+                    .await
+                {
                     warn!(cll_handle = handle, %err, "DisconnectComLogicalLink: stop_message_filter failed");
                 }
             }
@@ -7361,7 +7452,7 @@ impl J2534Service {
                 .and_then(|key| chans.get(&key))
                 .is_some_and(|sc| sc.channel_id == channel_id)
             {
-                stop_p2p_filters(&api, channel_id, &unused_filters);
+                stop_p2p_filters(&mut api, channel_id, &unused_filters).await;
             }
             // SAE J2534-2 clause 14 Repeat Messaging (ADR-165 Decision 4/6,
             // Codex review PR #42 round 2 Finding A): best-effort STOP for
@@ -7377,7 +7468,10 @@ impl J2534Service {
                 .and_then(|key| chans.get(&key))
                 .is_some_and(|sc| sc.ref_count > 1);
             for msg_id in repeat_message_ids {
-                if let Err(err) = api.stop_repeat_message(channel_id, msg_id) {
+                if let Err(err) = api
+                    .call(move |api| api.stop_repeat_message(channel_id, msg_id))
+                    .await
+                {
                     warn!(cll_handle = handle, msg_id, %err, "DisconnectComLogicalLink: stop_repeat_message failed");
                     if repeat_channel_will_stay_open
                         && let Some(sc) = channel_key.and_then(|key| chans.get_mut(&key))
@@ -7420,7 +7514,9 @@ impl J2534Service {
             // this point would yield the already-cleared `None`s.
             if let Some(periodic) = tp20_broadcast_periodic
                 && let Some(message_id) = periodic.message_id
-                && let Err(err) = api.stop_periodic_message(channel_id, message_id)
+                && let Err(err) = api
+                    .call(move |api| api.stop_periodic_message(channel_id, message_id))
+                    .await
             {
                 warn!(
                     cll_handle = handle,
@@ -7479,10 +7575,14 @@ impl J2534Service {
                 && let Some(conn) = tp20_connection
                     .filter(|c| !c.passive && c.phase == Tp20ConnectionPhase::Established)
             {
-                if let Err(err) = api.tp20_teardown_connection(channel_id, conn.requested_rx_id) {
+                let requested_rx_id = conn.requested_rx_id;
+                if let Err(err) = api
+                    .call(move |api| api.tp20_teardown_connection(channel_id, requested_rx_id))
+                    .await
+                {
                     warn!(
                         cll_handle = handle,
-                        requested_rx_id = conn.requested_rx_id,
+                        requested_rx_id,
                         %err,
                         "DisconnectComLogicalLink: best-effort TP2.0 IOCTL_TEARDOWN_CONNECTION \
                          failed -- leaked native connection slot is an accepted residual \
@@ -7521,10 +7621,17 @@ impl J2534Service {
             {
                 let rx_id_passive = conn.requested_rx_id;
                 let was_established = conn.phase == Tp20ConnectionPhase::Established;
-                let config_cleared =
-                    events::best_effort_disarm_tp20_passive_native_config(&api, channel_id, handle);
+                let config_cleared = api
+                    .call(move |api| {
+                        events::best_effort_disarm_tp20_passive_native_config(
+                            api, channel_id, handle,
+                        )
+                    })
+                    .await;
                 if was_established
-                    && let Err(err) = api.tp20_teardown_connection(channel_id, rx_id_passive)
+                    && let Err(err) = api
+                        .call(move |api| api.tp20_teardown_connection(channel_id, rx_id_passive))
+                        .await
                 {
                     warn!(
                         cll_handle = handle,
@@ -7641,7 +7748,12 @@ impl J2534Service {
                 // channel, whose own hard-channel-error handling isn't blocked by
                 // this function clearing only `channel_id`, not `uudt_channel_id`
                 // (Codex review, edge-case-hunter follow-up, ADR-105).
-                let result = self.api.lock().await.disconnect(channel_id);
+                let result = self
+                    .api
+                    .lock()
+                    .await
+                    .call(move |api| api.disconnect(channel_id))
+                    .await;
                 if let Err(err) = result {
                     let last_error = self
                         .logical_links
@@ -8354,7 +8466,13 @@ impl J2534Service {
         // one introduced here).
         let chans = self.shared_channels.lock().await;
         let (channel_id, _link) = self.resolve_live_legacy_link(&chans, cll_handle).await?;
-        let result = self.api.lock().await.get_config_u32(channel_id, param_id.0);
+        let config_id = param_id.0;
+        let result = self
+            .api
+            .lock()
+            .await
+            .call(move |api| api.get_config_u32(channel_id, config_id))
+            .await;
         drop(chans);
         match result {
             Ok(value) => Ok(value),
@@ -9014,7 +9132,13 @@ mod tests {
     async fn probe_can_channel_mode_does_not_cache_for_a_dead_handle_with_a_device_open() {
         let service = service_with_auto_can_mode_and_no_links().await;
         const DEAD_HANDLE: u32 = 999;
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((DEFAULT_MODULE_HANDLE, device_id));
         assert!(
             !service
@@ -9202,7 +9326,13 @@ mod tests {
             .insert(HANDLE, minimal_not_connected_link());
 
         // A device is open under the CURRENT epoch...
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((DEFAULT_MODULE_HANDLE, device_id));
         service
             .device_epoch
@@ -9306,7 +9436,13 @@ mod tests {
     async fn ensure_open_device_rejects_a_dead_cll_handle_with_a_device_already_open() {
         let service = service_with_auto_can_mode_and_no_links().await;
         const DEAD_HANDLE: u32 = 999;
-        let already_open = service.api.lock().await.open(None).expect("mock open");
+        let already_open = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((DEFAULT_MODULE_HANDLE, already_open));
 
         let status = service
@@ -9348,7 +9484,13 @@ mod tests {
     #[tokio::test]
     async fn create_com_logical_link_rejects_when_module_marked_not_avail() {
         let service = service_with_auto_can_mode_and_no_links().await;
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((DEFAULT_MODULE_HANDLE, device_id));
         service.module_state.lock().await.status =
             vci_service_interface::PduModuleStatus::PduModstNotAvail;
@@ -9385,7 +9527,13 @@ mod tests {
     #[tokio::test]
     async fn connect_com_logical_link_rejects_when_module_marked_not_avail() {
         let service = service_with_auto_can_mode_and_no_links().await;
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((DEFAULT_MODULE_HANDLE, device_id));
 
         let cll_handle = service
@@ -9447,7 +9595,13 @@ mod tests {
     #[tokio::test]
     async fn ensure_uudt_companion_channel_rejects_when_module_marked_not_avail() {
         let service = service_with_auto_can_mode_and_no_links().await;
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((DEFAULT_MODULE_HANDLE, device_id));
         service.module_state.lock().await.status =
             vci_service_interface::PduModuleStatus::PduModstNotAvail;
@@ -9799,7 +9953,13 @@ mod tests {
     #[tokio::test]
     async fn probe_sae_j1850_flavor_skips_the_active_probe_when_module_marked_not_avail() {
         let service = service_with_auto_can_mode_and_no_links().await;
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((DEFAULT_MODULE_HANDLE, device_id));
         service.module_state.lock().await.status =
             vci_service_interface::PduModuleStatus::PduModstNotAvail;
@@ -9879,7 +10039,13 @@ mod tests {
     #[tokio::test]
     async fn connect_com_logical_link_rejects_a_dead_shared_channel_even_when_module_is_ready() {
         let service = service_with_auto_can_mode_and_no_links().await;
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((DEFAULT_MODULE_HANDLE, device_id));
 
         let cll_handle = service
@@ -9949,7 +10115,13 @@ mod tests {
     async fn ensure_uudt_companion_channel_rejects_a_dead_shared_channel_even_when_module_is_ready()
     {
         let service = service_with_auto_can_mode_and_no_links().await;
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((DEFAULT_MODULE_HANDLE, device_id));
 
         const HANDLE: u32 = 1;

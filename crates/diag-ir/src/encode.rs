@@ -274,7 +274,7 @@ fn write(
             if width == 32 {
                 #[expect(
                     clippy::cast_possible_truncation,
-                    reason = "the narrowing is checked on the next line by converting back"
+                    reason = "for a finite value the narrowing is checked on the next line by converting back; an infinity or NaN stays what it is"
                 )]
                 let narrow = x as f32;
                 if x.is_finite() && f64::from(narrow) != x {

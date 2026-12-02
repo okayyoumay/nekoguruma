@@ -505,9 +505,9 @@ pub const PLAIN_PROCEDURE_STAGE: u32 = u32::MAX;
 /// flash session, and an ECU has a handful of those at most.
 pub const MAX_FLASH_RECOVERIES: usize = 64;
 
-/// The position of the instruction at `index`. Positions are `u32`; a program with more
-/// instructions is refused by [`crate::Vm::check_state`], so the saturated value is never used
-/// to run one.
+/// The position of the instruction at `index`. Positions are `u32`, so a larger index saturates.
+/// Loading does not refuse such a program, but [`crate::Vm::check_state`] does before it runs,
+/// so a saturated position is never used to run one.
 fn position(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
 }

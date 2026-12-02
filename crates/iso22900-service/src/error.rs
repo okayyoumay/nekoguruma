@@ -57,13 +57,19 @@ pub fn map_resolve_error(error: ResolveError) -> Status {
 }
 
 /// The plain `invalid_argument` status for a value the caller supplied that broke a rule of the
-/// API, so no native call was made (ADR-105 item 4); `None` for every other error. The reason is a
-/// fixed text, safe to return (ADR-089). A refused `StartComPrimitive` gains its `ErrorDetail` and
+/// API, so no native call was made (ADR-105 item 4), including a length too large for the API's
+/// 32-bit count fields; `None` for every other error. The reason is a fixed text, safe to return
+/// (ADR-089). A refused `StartComPrimitive` gains its `ErrorDetail` and
 /// refusal reason from `vci_service_interface::start_refusal` (ADR-350).
 pub(crate) fn invalid_argument_status(error: &DPduApiError) -> Option<Status> {
     match error {
         DPduApiError::InvalidArgument(reason) => Some(Status::invalid_argument(format!(
             "invalid request: {reason}"
+        ))),
+        // A length too large for the API's 32-bit count field, refused before any call; the
+        // cause follows the fixed text (ADR-510).
+        DPduApiError::UnsupportedSize { what, source } => Some(Status::invalid_argument(format!(
+            "invalid request: {what} is too long for the API: {source}"
         ))),
         _ => None,
     }
@@ -174,6 +180,23 @@ mod tests {
     use iso22900::{ComPrimitiveHandle, ErrorEventCode};
 
     use super::*;
+
+    #[test]
+    fn a_length_too_large_for_the_api_is_an_invalid_argument_with_its_cause() {
+        let source = u8::try_from(300_u32).expect_err("300 does not fit a u8");
+        let cause = source.to_string();
+        let status = invalid_argument_status(&DPduApiError::UnsupportedSize {
+            what: "DataSize",
+            source,
+        })
+        .expect("an oversized length is the caller's error");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(
+            status.message().contains("DataSize") && status.message().ends_with(&cause),
+            "the message names the field and ends with the cause: {}",
+            status.message()
+        );
+    }
 
     #[test]
     fn error_event_data_for_omits_noerror() {

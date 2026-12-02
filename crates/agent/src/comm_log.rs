@@ -24803,7 +24803,10 @@ pub(crate) mod tests {
                 };
                 let us = 1_835_511_040 + 40_000_000 + ahead_us;
                 let reading = ConnectReading {
-                    time: exchange::VciTime::new(us as u64, Some(exchange::Clock::Device)),
+                    time: exchange::VciTime::new(
+                        u64::try_from(us).expect("the test times are not negative"),
+                        Some(exchange::Clock::Device),
+                    ),
                     read,
                     round_trip_us,
                 };

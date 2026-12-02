@@ -133,11 +133,11 @@ fn read_raw(
             PassThruUlong::from(timeout),
         )
     };
-    let msgs = buf[..n as usize]
+    let msgs = buf[..to_usize(n)]
         .iter()
         .map(|m| {
             assert_eq!(m.protocol_id, ISO15765);
-            (m.rx_status, m.data[..m.data_size as usize].to_vec())
+            (m.rx_status, m.data[..to_usize(m.data_size)].to_vec())
         })
         .collect();
     (status, msgs)
@@ -151,9 +151,12 @@ fn read(channel: PassThruUlong, wanted: usize, timeout: u32) -> (PassThruUlong, 
     let deadline = Instant::now() + Duration::from_millis(timeout.into());
     let mut responses = Vec::new();
     loop {
-        let left = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis() as u32;
+        let left = u32::try_from(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        )
+        .expect("the time left is at most the u32 timeout in milliseconds");
         let (status, msgs) = read_raw(channel, wanted - responses.len(), left);
         let mut indications = 0;
         for (rx_status, data) in msgs {

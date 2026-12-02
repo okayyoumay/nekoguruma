@@ -242,7 +242,9 @@ mod windows {
             )
         };
         if status != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(status as i32));
+            return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(
+                status.to_ne_bytes(),
+            )));
         }
         let result = (|| {
             // SAFETY: `owner` is a valid SID inside `descriptor`.
@@ -267,7 +269,8 @@ mod windows {
                     token,
                     TokenUser,
                     buffer.as_mut_ptr().cast(),
-                    (buffer.len() * 8) as u32,
+                    u32::try_from(buffer.len() * 8)
+                        .expect("the token buffer is a few hundred bytes"),
                     &mut len,
                 )
             };
@@ -352,7 +355,9 @@ mod windows {
                 )
             };
             if status != ERROR_SUCCESS {
-                return Err(io::Error::from_raw_os_error(status as i32));
+                return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(
+                    status.to_ne_bytes(),
+                )));
             }
             Ok(())
         })();

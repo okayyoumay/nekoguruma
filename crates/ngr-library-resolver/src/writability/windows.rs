@@ -266,7 +266,9 @@ mod probe {
             )
         };
         if status != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(status as i32));
+            return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(
+                status.to_ne_bytes(),
+            )));
         }
         // `owner` and `dacl` point into the descriptor; everything is copied out before it is
         // freed when this guard drops.
@@ -355,7 +357,7 @@ mod probe {
                 token.0,
                 TokenUser,
                 buffer.as_mut_ptr().cast(),
-                (buffer.len() * 8) as u32,
+                u32::try_from(buffer.len() * 8).expect("the token buffer is a few hundred bytes"),
                 &mut needed,
             )
         };

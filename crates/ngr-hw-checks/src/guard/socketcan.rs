@@ -306,7 +306,8 @@ mod raw {
             let socket = Self(unsafe { OwnedFd::from_raw_fd(fd) });
             // SAFETY: an all-zero `sockaddr_can` is valid; the fields set below are plain data.
             let mut address: libc::sockaddr_can = unsafe { std::mem::zeroed() };
-            address.can_family = libc::AF_CAN as libc::sa_family_t;
+            address.can_family =
+                libc::sa_family_t::try_from(libc::AF_CAN).expect("AF_CAN fits sa_family_t");
             address.can_ifindex = i32::try_from(index).map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -318,7 +319,8 @@ mod raw {
                 libc::bind(
                     socket.0.as_raw_fd(),
                     (&raw const address).cast(),
-                    std::mem::size_of::<libc::sockaddr_can>() as libc::socklen_t,
+                    libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_can>())
+                        .expect("sockaddr_can is a few bytes, so its size fits socklen_t"),
                 )
             };
             if bound < 0 {
@@ -343,14 +345,14 @@ mod raw {
             } else {
                 frame.id & libc::CAN_SFF_MASK
             };
-            raw.can_dlc = frame.data.len() as u8;
+            raw.can_dlc = u8::try_from(frame.data.len()).expect("checked above to be at most 8");
             raw.data[..frame.data.len()].copy_from_slice(&frame.data);
             let size = std::mem::size_of::<libc::can_frame>();
             // SAFETY: `raw` is a `can_frame` of `size` bytes, alive across the call.
             let written = unsafe { libc::write(self.0.as_raw_fd(), (&raw const raw).cast(), size) };
             match written {
                 n if n < 0 => Err(std::io::Error::last_os_error()),
-                n if n as usize == size => Ok(()),
+                n if usize::try_from(n) == Ok(size) => Ok(()),
                 _ => Err(std::io::Error::other("the frame was written in part")),
             }
         }
@@ -391,7 +393,7 @@ mod raw {
                 if read < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if read as usize != size {
+                if usize::try_from(read) != Ok(size) {
                     return Err(std::io::Error::other("a short CAN frame was read"));
                 }
                 // Error and remote frames are not data a loopback compares.

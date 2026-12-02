@@ -69,7 +69,7 @@ impl IsoTpSocket {
             tx_id,
         };
         let address = libc::sockaddr_can {
-            can_family: libc::AF_CAN as libc::sa_family_t,
+            can_family: libc::sa_family_t::try_from(libc::AF_CAN).expect("AF_CAN fits sa_family_t"),
             can_ifindex: i32::try_from(index).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -85,7 +85,8 @@ impl IsoTpSocket {
             libc::bind(
                 socket.fd.as_raw_fd(),
                 (&raw const address).cast(),
-                std::mem::size_of::<libc::sockaddr_can>() as libc::socklen_t,
+                libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_can>())
+                    .expect("sockaddr_can is a few bytes, so its size fits socklen_t"),
             )
         };
         if bound < 0 {

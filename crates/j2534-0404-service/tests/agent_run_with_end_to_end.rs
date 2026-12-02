@@ -59,7 +59,7 @@ const LIMIT: Duration = Duration::from_secs(60);
 
 /// Width of J2534 `unsigned long` in `sim-vci` on this platform.
 fn long_size() -> u8 {
-    std::mem::size_of::<std::os::raw::c_ulong>() as u8
+    u8::try_from(std::mem::size_of::<std::os::raw::c_ulong>()).expect("a C integer is a few bytes")
 }
 
 /// A T3 profile on `sim-vci` with the fictional ECM's link (`ecm/protocols.csv`), the link the

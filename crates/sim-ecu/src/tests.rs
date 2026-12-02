@@ -895,7 +895,7 @@ fn transfer_data_block_sequence_counter_wraps_to_zero() {
     let mut ecu = ready_to_download();
     ecu.request(&request_download(0, 256));
     for block in 1..=256u32 {
-        let bsc = block as u8;
+        let bsc = block.to_le_bytes()[0];
         assert_eq!(ecu.request(&transfer(bsc, &[bsc])), pos(&[0x76, bsc]));
     }
     assert_eq!(ecu.request(&[0x37]), pos(&[0x77]));
@@ -1133,7 +1133,10 @@ fn request_download_accepts_the_end_of_flash() {
 fn transfer_data_accepts_a_block_of_max_length() {
     let mut ecu = ready_to_download();
     let data_len = usize::from(MAX_BLOCK_LENGTH) - 2;
-    ecu.request(&request_download(0, data_len as u32));
+    ecu.request(&request_download(
+        0,
+        u32::try_from(data_len).expect("a block length fits in u32"),
+    ));
     assert_eq!(
         ecu.request(&transfer(1, &vec![0x5A; data_len])),
         pos(&[0x76, 0x01])
@@ -3122,17 +3125,20 @@ fn dids_ecu() -> SimEcu {
 }
 
 fn write(did: u16, record: &[u8]) -> Vec<u8> {
-    let mut m = vec![0x2E, (did >> 8) as u8, did as u8];
+    let [hi, lo] = did.to_be_bytes();
+    let mut m = vec![0x2E, hi, lo];
     m.extend_from_slice(record);
     m
 }
 
 fn read(ecu: &mut SimEcu, did: u16) -> SimResponse {
-    ecu.request(&[0x22, (did >> 8) as u8, did as u8])
+    let [hi, lo] = did.to_be_bytes();
+    ecu.request(&[0x22, hi, lo])
 }
 
 fn wrote(did: u16) -> SimResponse {
-    pos(&[0x6E, (did >> 8) as u8, did as u8])
+    let [hi, lo] = did.to_be_bytes();
+    pos(&[0x6E, hi, lo])
 }
 
 #[test]

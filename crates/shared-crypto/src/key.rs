@@ -390,7 +390,7 @@ mod tests {
             if d < 0 {
                 d += 256;
             }
-            out[i] = d as u8;
+            out[i] = u8::try_from(d).expect("a byte difference with its borrow is in 0..=255");
         }
         out
     }

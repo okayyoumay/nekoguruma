@@ -81,8 +81,14 @@ fn reply(sf: &SubFunction, response: Vec<u8>) -> ServiceResult {
     Ok((!sf.suppress).then_some(response))
 }
 
-fn be_uint(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0, |acc, &b| (acc << 8) | u64::from(b))
+/// The big-endian value of at most four bytes.
+fn be_uint(bytes: &[u8]) -> u32 {
+    assert!(
+        bytes.len() <= 4,
+        "be_uint takes at most four bytes, got {}",
+        bytes.len()
+    );
+    bytes.iter().fold(0, |acc, &b| (acc << 8) | u32::from(b))
 }
 
 impl SimEcu {
@@ -393,7 +399,7 @@ impl SimEcu {
         if message.len() != 4 {
             return Err(Nrc::IncorrectMessageLengthOrInvalidFormat);
         }
-        let group = be_uint(&message[1..4]) as u32;
+        let group = be_uint(&message[1..4]);
         let mut matched = false;
         for record in &mut self.dtcs {
             if group == ALL_DTC_GROUPS || record.dtc & 0x00FF_FFFF == group {
@@ -536,10 +542,12 @@ impl SimEcu {
         let address = be_uint(&message[3..3 + address_len]);
         let size = be_uint(&message[3 + address_len..]);
         let flash_end = u64::from(FLASH_START) + u64::from(FLASH_SIZE);
-        if size == 0 || address < u64::from(FLASH_START) || address + size > flash_end {
+        if size == 0
+            || u64::from(address) < u64::from(FLASH_START)
+            || u64::from(address) + u64::from(size) > flash_end
+        {
             return Err(Nrc::RequestOutOfRange);
         }
-        let (address, size) = (address as u32, size as u32);
         if !self.security_satisfied() {
             return Err(Nrc::SecurityAccessDenied);
         }
@@ -608,9 +616,13 @@ impl SimEcu {
         if dl.received == dl.size {
             return Err(Nrc::RequestSequenceError);
         }
-        if u64::from(dl.received) + data.len() as u64 > u64::from(dl.size) {
+        // A block that does not fit in the rest of the image also fits in a `u32`.
+        let Some(len) = u32::try_from(data.len())
+            .ok()
+            .filter(|&len| u64::from(dl.received) + u64::from(len) <= u64::from(dl.size))
+        else {
             return Err(Nrc::TransferDataSuspended);
-        }
+        };
         if bsc != dl.expected_bsc {
             return Err(Nrc::WrongBlockSequenceCounter);
         }
@@ -628,9 +640,9 @@ impl SimEcu {
             return Err(Nrc::GeneralProgrammingFailure);
         }
         self.image.extend_from_slice(data);
-        dl.received += data.len() as u32;
+        dl.received += len;
         dl.last_bsc = Some(bsc);
-        dl.last_len = data.len() as u32;
+        dl.last_len = len;
         dl.expected_bsc = bsc.wrapping_add(1);
         self.download = Some(dl);
         self.flash = FlashPhase::Transferring {

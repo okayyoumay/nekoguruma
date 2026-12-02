@@ -211,7 +211,7 @@ mod tests {
 
     #[test]
     fn a_version_string_that_is_not_utf8_keeps_the_utf8_error() {
-        let buffer: [c_char; 3] = [0xC3u8 as c_char, 0, 0];
+        let buffer: [c_char; 3] = [c_char::from_ne_bytes([0xC3]), 0, 0];
         let err = c_buf_to_string(&buffer).unwrap_err();
         assert!(matches!(err, Error::InvalidVersionString(_)), "{err:?}");
         assert!(std::error::Error::source(&err).is_some());
@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn a_text_buffer_without_a_nul_is_an_error() {
-        let buffer: [c_char; 80] = [b'A' as c_char; 80];
+        let buffer: [c_char; 80] = [c_char::from_ne_bytes(*b"A"); 80];
         let err = c_buf_to_string(&buffer).unwrap_err();
         assert!(
             matches!(err, Error::UnterminatedText { len: 80 }),
@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn a_text_buffer_ends_at_the_first_nul() {
-        let mut buffer: [c_char; 80] = [b'A' as c_char; 80];
+        let mut buffer: [c_char; 80] = [c_char::from_ne_bytes(*b"A"); 80];
         buffer[3] = 0;
         assert_eq!(c_buf_to_string(&buffer).unwrap(), "AAA");
     }

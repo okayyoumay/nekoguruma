@@ -667,7 +667,11 @@ mod tests {
         want.extend(PROTOCOL_VERSION.to_be_bytes());
         want.extend(16u32.to_be_bytes());
         want.extend(b"http://127.0.0.1");
-        want.extend((AGENT.len() as u32).to_be_bytes());
+        want.extend(
+            u32::try_from(AGENT.len())
+                .expect("the agent name is short")
+                .to_be_bytes(),
+        );
         want.extend(AGENT.as_bytes());
         want.extend(c);
         want.extend(n);

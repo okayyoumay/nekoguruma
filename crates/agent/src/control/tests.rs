@@ -1629,7 +1629,7 @@ fn assert_after(base: Instant, at: Instant, want: u64, what: &str) {
 fn gaps(times: &[Instant]) -> Vec<u64> {
     times
         .windows(2)
-        .map(|pair| (pair[1] - pair[0]).as_secs_f64().round() as u64)
+        .map(|pair| (pair[1] - pair[0] + Duration::from_millis(500)).as_secs())
         .collect()
 }
 

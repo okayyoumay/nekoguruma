@@ -362,7 +362,8 @@ mod tests {
         );
         // Many hashes, in order, past the bound.
         let mut i = base();
-        i.document_hashes = (0..=(MAX_INSTRUCTION_LEN / 32) as u32)
+        i.document_hashes = (0..=u32::try_from(MAX_INSTRUCTION_LEN / 32)
+            .expect("the hash count bound fits in u32"))
             .map(|n| {
                 let mut h = [0u8; 32];
                 h[..4].copy_from_slice(&n.to_be_bytes());

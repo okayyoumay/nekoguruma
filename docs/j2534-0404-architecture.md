@@ -2872,9 +2872,9 @@ in the existing arithmetic `_CHx` mapping unchanged, keyed by
 by instead. Two new `ChannelID`-scoped IOCTLs, `PDU_IOCTL_SET_POLL_RESPONSE`/
 `PDU_IOCTL_BECOME_MASTER` (the 26th/27th D-PDU commands), both thin
 `PassThruIoctl` forwarders — `BECOME_MASTER`'s own ~2 second worst-case
-native-side blocking wait (clause 11.3.3.2) runs inside `spawn_blocking`
-(not the ordinary async-lock path every other native call uses, which
-would otherwise tie up a tokio worker thread for the wait's duration),
+native-side blocking wait (clause 11.3.3.2) runs on the worker's
+dedicated native thread like every other native call (ADR-519; it does not
+hold `shared_channels` while it waits),
 gated on a per-channel `become_master_in_flight` reservation flag so a
 sibling CLL can't join the same physical channel mid-bid (rejected
 `PDU_ERR_RSC_LOCKED_BY_OTHER_CLL` while the flag is set); see ADR-189

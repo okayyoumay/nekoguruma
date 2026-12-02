@@ -845,7 +845,6 @@ mod tests {
     use std::ffi::CString;
     use std::sync::Arc;
 
-    use j2534_0404_sys::libloading::{Library, Symbol};
     use tokio::sync::Mutex;
 
     /// Reads the mock's count of `IOCTL_GET_DEVICE_INFO` calls made on the
@@ -867,22 +866,12 @@ mod tests {
     /// `check_chx_capacity` or an RPC handler) ran in parallel, which broke
     /// the exact before/after deltas below under `cargo test`. Delta-measured
     /// all the same, since earlier tests may have run on a reused thread.
-    #[expect(
-        unsafe_code,
-        reason = "loads the mock library and looks up its `__mock_*` test-control symbol; libloading's `Library::new` and `get` are unsafe (ADR-502)"
-    )]
-    fn get_device_info_call_count() -> usize {
-        let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
-        // SAFETY: the mock cdylib exports `__mock_get_get_device_info_count_on_current_thread` with the signature the `Symbol` type
-        // below declares, and `lib` stays loaded until the block ends, so the symbol is
-        // valid for every call in it.
-        unsafe {
-            let lib = Library::new(&lib_path).expect("mock library should be loadable");
-            let f: Symbol<unsafe extern "system" fn() -> usize> = lib
-                .get(b"__mock_get_get_device_info_count_on_current_thread\0")
-                .expect("__mock_get_get_device_info_count_on_current_thread should be exported");
-            f()
-        }
+    async fn get_device_info_call_count(service: &J2534Service) -> usize {
+        crate::service::native::mock_thread_counter(
+            &service.api,
+            b"__mock_get_get_device_info_count_on_current_thread\0",
+        )
+        .await
     }
 
     use super::*;
@@ -1264,12 +1253,12 @@ mod tests {
         // lazily reopens rather than failing on a closed/absent device
         // (edge-case-hunter finding: that version passed whether or not
         // caching worked at all).
-        let before = get_device_info_call_count();
+        let before = get_device_info_call_count(&service).await;
         let first = service
             .discovery_device_info(TEST_HANDLE, parameter, 0)
             .await
             .unwrap();
-        let after_first = get_device_info_call_count();
+        let after_first = get_device_info_call_count(&service).await;
         assert_eq!(
             after_first - before,
             1,
@@ -1281,7 +1270,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            get_device_info_call_count(),
+            get_device_info_call_count(&service).await,
             after_first,
             "a cache hit must not issue another native call"
         );
@@ -1324,12 +1313,12 @@ mod tests {
     async fn device_epoch_bump_invalidates_a_stale_cache_entry() {
         let service = service_with_pname(Some("J2534-2:mock")).await;
         let parameter = j2534_0404_sys::bindings::DEVICE_INFO_CAN_SUPPORTED;
-        let before = get_device_info_call_count();
+        let before = get_device_info_call_count(&service).await;
         service
             .discovery_device_info(TEST_HANDLE, parameter, 0)
             .await
             .unwrap();
-        let after_first = get_device_info_call_count();
+        let after_first = get_device_info_call_count(&service).await;
         assert_eq!(after_first - before, 1);
 
         // Bump the epoch directly (simulating a ModuleDisconnect + reopen)
@@ -1357,7 +1346,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            get_device_info_call_count() - after_first,
+            get_device_info_call_count(&service).await - after_first,
             1,
             "a stale-epoch entry must trigger exactly one fresh native call"
         );

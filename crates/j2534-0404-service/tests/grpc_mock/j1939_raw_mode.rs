@@ -300,7 +300,7 @@ async fn raw_mode_j1939_rx_drops_destination_address() {
     // cop_data is never actually transmitted (still validated synchronously
     // against the >= 4-byte RawMode J1939 floor, ADR-100 Decision §5 (S8)'s
     // established pattern).
-    client
+    let monitor = client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
             cll_handle: Some(cll_handle),
@@ -322,7 +322,11 @@ async fn raw_mode_j1939_rx_drops_destination_address() {
             }),
         })
         .await
-        .expect("start_com_primitive(CoptSendrecv, raw-mode receive-only monitor) should succeed");
+        .expect("start_com_primitive(CoptSendrecv, raw-mode receive-only monitor) should succeed")
+        .into_inner()
+        .cop_handle
+        .expect("start_com_primitive should return the COP handle");
+    wait_for_cop_executing(&mut client, monitor).await;
 
     // Native 5-byte frame: CAN ID (0x18, 0x00, 0x21, 0x91) + DA (0x21) +
     // payload (0x01, 0x02).
@@ -370,7 +374,7 @@ async fn raw_mode_j1939_ps_and_chx_links_use_the_destination_address_shim() {
             "{name}: the destination address is derived from the PS byte"
         );
 
-        client
+        let monitor = client
             .start_com_primitive(StartComPrimitiveRequest {
                 cop_tag: None,
                 cll_handle: Some(cll_handle),
@@ -392,7 +396,11 @@ async fn raw_mode_j1939_ps_and_chx_links_use_the_destination_address_shim() {
                 }),
             })
             .await
-            .expect("the receive-only monitor starts");
+            .expect("the receive-only monitor starts")
+            .into_inner()
+            .cop_handle
+            .expect("start_com_primitive should return the COP handle");
+        wait_for_cop_executing(&mut client, monitor).await;
         let frame = vec![0x18, 0x00, 0x21, 0x91, 0x21, 0x01, 0x02];
         server
             .backdoor

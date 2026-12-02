@@ -6843,22 +6843,12 @@ mod tp20_broadcast_periodic_api_fence_tests {
     /// Same technique as `finalize_or_orphan_broadcast_periodic_start_tests::
     /// stop_periodic_call_count` (see that function's own doc comment for the
     /// same-loaded-shared-object rationale this relies on).
-    #[expect(
-        unsafe_code,
-        reason = "loads the mock library and looks up its `__mock_*` test-control symbol; libloading's `Library::new` and `get` are unsafe (ADR-502)"
-    )]
-    fn stop_periodic_call_count() -> usize {
-        let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
-        // SAFETY: the mock cdylib exports `__mock_get_stop_periodic_count_on_current_thread` with the signature the `Symbol` type
-        // below declares, and `lib` stays loaded until the block ends, so the symbol is
-        // valid for every call in it.
-        unsafe {
-            let lib = Library::new(&lib_path).expect("mock library should be loadable");
-            let f: Symbol<unsafe extern "system" fn() -> usize> = lib
-                .get(b"__mock_get_stop_periodic_count_on_current_thread\0")
-                .expect("__mock_get_stop_periodic_count_on_current_thread should be exported");
-            f()
-        }
+    async fn stop_periodic_call_count(service: &J2534Service) -> usize {
+        crate::service::native::mock_thread_counter(
+            &service.api,
+            b"__mock_get_stop_periodic_count_on_current_thread\0",
+        )
+        .await
     }
 
     /// Number of periodic messages currently live on `channel_id`
@@ -7401,7 +7391,7 @@ mod tp20_broadcast_periodic_api_fence_tests {
     #[serial(tp20_stop_periodic_call_counter)]
     async fn cancel_takes_the_sentinel_under_the_fence_without_a_native_stop() {
         let service = service_with_a_live_reservation().await;
-        let before = stop_periodic_call_count();
+        let before = stop_periodic_call_count(&service).await;
 
         service
             .rpc_cancel_com_primitive(Request::new(
@@ -7417,7 +7407,7 @@ mod tp20_broadcast_periodic_api_fence_tests {
             .expect("CancelComPrimitive should succeed against an in-flight reservation");
 
         assert_eq!(
-            stop_periodic_call_count(),
+            stop_periodic_call_count(&service).await,
             before,
             "a `None`-sentinel reservation has no real id to stop natively"
         );
@@ -8115,7 +8105,6 @@ mod tp20_broadcast_periodic_api_fence_tests {
 /// CoptCancel/suspension-termination/`CLEAR_PERIODIC_MSGS`/teardown.
 #[cfg(test)]
 mod finalize_or_orphan_broadcast_periodic_start_tests {
-    use j2534_0404_sys::libloading::{Library, Symbol};
     use serial_test::serial;
 
     use super::rollback_stop_comm_pending_tests::{TEST_HANDLE, service_with_one_link};
@@ -8130,22 +8119,12 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
     /// Per-thread for the same reason as that function: the process-wide
     /// count also moves whenever another test in this binary stops a
     /// periodic message in parallel, which broke the exact deltas below.
-    #[expect(
-        unsafe_code,
-        reason = "loads the mock library and looks up its `__mock_*` test-control symbol; libloading's `Library::new` and `get` are unsafe (ADR-502)"
-    )]
-    fn stop_periodic_call_count() -> usize {
-        let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
-        // SAFETY: the mock cdylib exports `__mock_get_stop_periodic_count_on_current_thread` with the signature the `Symbol` type
-        // below declares, and `lib` stays loaded until the block ends, so the symbol is
-        // valid for every call in it.
-        unsafe {
-            let lib = Library::new(&lib_path).expect("mock library should be loadable");
-            let f: Symbol<unsafe extern "system" fn() -> usize> = lib
-                .get(b"__mock_get_stop_periodic_count_on_current_thread\0")
-                .expect("__mock_get_stop_periodic_count_on_current_thread should be exported");
-            f()
-        }
+    async fn stop_periodic_call_count(service: &J2534Service) -> usize {
+        crate::service::native::mock_thread_counter(
+            &service.api,
+            b"__mock_get_stop_periodic_count_on_current_thread\0",
+        )
+        .await
     }
 
     const TEST_COP_HANDLE: u32 = 200;
@@ -8565,7 +8544,7 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
             },
         );
 
-        let before = stop_periodic_call_count();
+        let before = stop_periodic_call_count(&service).await;
         finalize_via_start_bracket(
             &service,
             TEST_HANDLE,
@@ -8576,7 +8555,7 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
         )
         .await;
         assert_eq!(
-            stop_periodic_call_count(),
+            stop_periodic_call_count(&service).await,
             before,
             "a live resolution must not issue a native stop_periodic_message call"
         );
@@ -8667,7 +8646,7 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
             },
         );
 
-        let before = stop_periodic_call_count();
+        let before = stop_periodic_call_count(&service).await;
         finalize_via_start_bracket(
             &service,
             TEST_HANDLE,
@@ -8678,7 +8657,7 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
         )
         .await;
         assert_eq!(
-            stop_periodic_call_count(),
+            stop_periodic_call_count(&service).await,
             before,
             "a Finished resolution must not issue a native stop_periodic_message call -- the \
              channel-wide clear already handled it"
@@ -8924,22 +8903,12 @@ mod rpc_cancel_com_primitive_zero_message_id_tests {
     /// Same technique as `finalize_or_orphan_broadcast_periodic_start_tests::
     /// stop_periodic_call_count` (see that function's own doc comment for
     /// the same-loaded-shared-object rationale this relies on).
-    #[expect(
-        unsafe_code,
-        reason = "loads the mock library and looks up its `__mock_*` test-control symbol; libloading's `Library::new` and `get` are unsafe (ADR-502)"
-    )]
-    fn stop_periodic_call_count() -> usize {
-        let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
-        // SAFETY: the mock cdylib exports `__mock_get_stop_periodic_count_on_current_thread` with the signature the `Symbol` type
-        // below declares, and `lib` stays loaded until the block ends, so the symbol is
-        // valid for every call in it.
-        unsafe {
-            let lib = Library::new(&lib_path).expect("mock library should be loadable");
-            let f: Symbol<unsafe extern "system" fn() -> usize> = lib
-                .get(b"__mock_get_stop_periodic_count_on_current_thread\0")
-                .expect("__mock_get_stop_periodic_count_on_current_thread should be exported");
-            f()
-        }
+    async fn stop_periodic_call_count(service: &J2534Service) -> usize {
+        crate::service::native::mock_thread_counter(
+            &service.api,
+            b"__mock_get_stop_periodic_count_on_current_thread\0",
+        )
+        .await
     }
 
     /// Mirrors `terminate_tp20_broadcast_periodic_for_suspension_tests::
@@ -8999,7 +8968,7 @@ mod rpc_cancel_com_primitive_zero_message_id_tests {
             },
         );
 
-        let before = stop_periodic_call_count();
+        let before = stop_periodic_call_count(&service).await;
 
         service
             .rpc_cancel_com_primitive(Request::new(
@@ -9015,7 +8984,7 @@ mod rpc_cancel_com_primitive_zero_message_id_tests {
             .expect("CancelComPrimitive should succeed");
 
         assert_eq!(
-            stop_periodic_call_count(),
+            stop_periodic_call_count(&service).await,
             before + 1,
             "Some(PeriodicMessageId(0)) is a real, committed message and must trigger a native \
              stop_periodic_message call -- if it were wrongly treated as the None-sentinel, this \

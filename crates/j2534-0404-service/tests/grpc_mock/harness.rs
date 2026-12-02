@@ -97,6 +97,7 @@
 //! path), applied in [`TestServer::try_start_with_extra_config`] below.
 
 use std::os::raw::{c_long, c_void};
+use std::sync::OnceLock;
 
 use j2534_0404_service::service::J2534Service;
 use j2534_0404_sys::bindings::{
@@ -110,13 +111,13 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Channel, Server};
 use vci_service_interface::{
     CllCreateFlag, CllCreateFlagBit, ComLogicalLinkHandle, ComPrimitiveCtrlData,
-    ConnectComLogicalLinkRequest, CreateComLogicalLinkRequest, EcuUniqueRespData,
-    EventNotification, ExpectedResponseData, GetEventItemRequest, GetUniqueRespIdTableRequest,
-    ModuleHandle, ParamItem, ResourceData, SetComParamRequest, SetUniqueRespIdTableRequest,
-    StartComPrimitiveRequest, TxFlag, TxFlagBit, UniqueRespIdTableItem, com_primitive_ctrl_data,
-    create_com_logical_link_request, event_item, event_notification, get_event_item_request,
-    param_item, resource_data, vci_service_client::VciServiceClient,
-    vci_service_server::VciServiceServer,
+    ComPrimitiveHandle, ConnectComLogicalLinkRequest, CreateComLogicalLinkRequest,
+    EcuUniqueRespData, EventNotification, ExpectedResponseData, GetEventItemRequest,
+    GetStatusRequest, GetUniqueRespIdTableRequest, ModuleHandle, ParamItem, ResourceData,
+    SetComParamRequest, SetUniqueRespIdTableRequest, StartComPrimitiveRequest, TxFlag, TxFlagBit,
+    UniqueRespIdTableItem, com_primitive_ctrl_data, create_com_logical_link_request, event_item,
+    event_notification, get_event_item_request, get_status_request, param_item, resource_data,
+    status_response, vci_service_client::VciServiceClient, vci_service_server::VciServiceServer,
 };
 use vci_service_launcher::vci_server::VciServer;
 
@@ -163,7 +164,16 @@ impl MockBackdoor {
         // `__mock_*` exports below act on the state the service uses. Loading runs the library's
         // initialisers, which for the Rust mock cdylib are the standard ones; the library stays
         // loaded for the life of `MockBackdoor`, which owns `lib`.
-        let lib = unsafe { Library::new(path) }.expect("mock library should be loadable");
+        let lib = unsafe { Library::new(&path) }.expect("mock library should be loadable");
+        // The service drops its own handle on its native thread, after a test has returned
+        // (ADR-519), and a test can leave a thread running inside the mock (a leaked repeat
+        // message). One more handle that is never dropped keeps the mock mapped until the process
+        // ends, so neither can run into unmapped code.
+        static KEPT_LOADED: OnceLock<Library> = OnceLock::new();
+        KEPT_LOADED.get_or_init(|| {
+            // SAFETY: as above; the library is loaded already, so this only takes another handle.
+            unsafe { Library::new(&path) }.expect("mock library should be loadable")
+        });
         Self { lib }
     }
 
@@ -2324,7 +2334,7 @@ static VCI_CONFIG_STARTUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::con
 pub(crate) struct TestServer {
     port: u16,
     shutdown_tx: Option<oneshot::Sender<()>>,
-    _service_shutdown_tx: tokio::sync::watch::Sender<bool>,
+    service_shutdown_tx: tokio::sync::watch::Sender<bool>,
     server_handle: JoinHandle<Result<(), tonic::transport::Error>>,
     pub(crate) backdoor: MockBackdoor,
 }
@@ -2487,7 +2497,7 @@ impl TestServer {
         Ok(Self {
             port,
             shutdown_tx: Some(shutdown_tx),
-            _service_shutdown_tx: service_shutdown_tx,
+            service_shutdown_tx,
             server_handle,
             backdoor,
         })
@@ -2523,6 +2533,19 @@ impl TestServer {
             .await
             .expect("server task should complete")
             .expect("server should stop cleanly");
+
+        // The service's shutdown task closes a device that is still open on its native thread
+        // (ADR-519 item 6). The mock's state is process-global, so a later server of the same
+        // process (one that starts with `reset`) must not meet that close half done. The task
+        // and the service each hold a receiver of this channel; the sender sees them all gone
+        // once the task has finished and the service has been dropped.
+        let _ = self.service_shutdown_tx.send(true);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.service_shutdown_tx.closed(),
+        )
+        .await
+        .expect("the service should finish its shutdown within 10 s of stopping");
     }
 }
 
@@ -2933,7 +2956,7 @@ pub(crate) async fn arm_receive_only_monitor(
     client: &mut VciServiceClient<Channel>,
     cll_handle: ComLogicalLinkHandle,
 ) {
-    client
+    let cop_handle = client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
             cll_handle: Some(cll_handle),
@@ -2955,7 +2978,66 @@ pub(crate) async fn arm_receive_only_monitor(
             }),
         })
         .await
-        .expect("start_com_primitive(CoptSendrecv, receive-only monitor) should succeed");
+        .expect("start_com_primitive(CoptSendrecv, receive-only monitor) should succeed")
+        .into_inner()
+        .cop_handle
+        .expect("start_com_primitive should return the COP handle");
+    wait_for_cop_executing(client, cop_handle).await;
+}
+
+/// Polls `GetStatus` until `cop_handle` is `PduCopstExecuting`. The poll task
+/// dispatches a COP from start to finish without reading the channel, so a frame
+/// injected after this returns is read only once the COP's dispatch is done --
+/// for a receive-only monitor, once it is registered to receive it.
+pub(crate) async fn wait_for_cop_executing(
+    client: &mut VciServiceClient<Channel>,
+    cop_handle: ComPrimitiveHandle,
+) {
+    for _ in 0..1000 {
+        let status = client
+            .get_status(GetStatusRequest {
+                handle: Some(get_status_request::Handle::CopHandle(cop_handle)),
+            })
+            .await
+            .expect("get_status(cop) should succeed")
+            .into_inner();
+        if status.status
+            == Some(status_response::Status::CopStatus(
+                vci_service_interface::PduComPrimitiveStatus::PduCopstExecuting as i32,
+            ))
+        {
+            return;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+    }
+    panic!("the COP did not start executing within 10 s");
+}
+
+/// Waits for the poll task to dispatch a `CoptSendrecv` sent by [`send_data`],
+/// before the caller inspects the mock's written-message log: polls `GetStatus`
+/// until the COP is `PduCopstFinished` (the poll task writes after the RPC
+/// returns, and each native call takes a hop to the native thread), for at most
+/// 2 s -- a COP that is held back on purpose stays unfinished -- and then keeps
+/// a short sleep.
+async fn settle_after_send(client: &mut VciServiceClient<Channel>, cop_handle: ComPrimitiveHandle) {
+    for _ in 0..200 {
+        let status = client
+            .get_status(GetStatusRequest {
+                handle: Some(get_status_request::Handle::CopHandle(cop_handle)),
+            })
+            .await
+            .expect("get_status(cop) should succeed")
+            .into_inner();
+        if status.status
+            == Some(status_response::Status::CopStatus(
+                vci_service_interface::PduComPrimitiveStatus::PduCopstFinished as i32,
+            ))
+        {
+            break;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 }
 
 /// Sends `data` via `CoptSendrecv`, optionally with named `tx_flag` bits, and
@@ -2976,7 +3058,7 @@ pub(crate) async fn send_data(
         }))
     };
 
-    client
+    let cop_handle = client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
             cll_handle: Some(cll_handle),
@@ -2992,11 +3074,12 @@ pub(crate) async fn send_data(
             }),
         })
         .await
-        .expect("start_com_primitive should succeed");
+        .expect("start_com_primitive should succeed")
+        .into_inner()
+        .cop_handle
+        .expect("start_com_primitive should return the COP handle");
 
-    // The poll task dispatches PassThruWriteMsgs asynchronously; give it a
-    // moment to run before inspecting the mock's written-message log.
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    settle_after_send(client, cop_handle).await;
 }
 
 /// Like `send_data`, but sets `tx_flag_raw` (the ISO 22900-2 D.2.1 Table D.4
@@ -3008,7 +3091,7 @@ pub(crate) async fn send_data_with_raw_tx_flag(
     data: Vec<u8>,
     tx_flag_raw: Vec<u8>,
 ) {
-    client
+    let cop_handle = client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
             cll_handle: Some(cll_handle),
@@ -3024,11 +3107,12 @@ pub(crate) async fn send_data_with_raw_tx_flag(
             }),
         })
         .await
-        .expect("start_com_primitive should succeed");
+        .expect("start_com_primitive should succeed")
+        .into_inner()
+        .cop_handle
+        .expect("start_com_primitive should return the COP handle");
 
-    // The poll task dispatches PassThruWriteMsgs asynchronously; give it a
-    // moment to run before inspecting the mock's written-message log.
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    settle_after_send(client, cop_handle).await;
 }
 
 /// Like `send_data`, but for a `cop_data` this service is expected to reject
@@ -3849,14 +3933,23 @@ pub(crate) async fn get_unique_resp_table(
 /// apply it -- promoting both the Working ComParam set and the Working
 /// UniqueRespIdTable to Active (ADR-068, mirroring ADR-067's ComParamSet
 /// promotion), including reconciling ISO15765 `FLOW_CONTROL_FILTER`s from
-/// any table change since the last promotion. Uses a short sleep rather than
-/// an event subscription, like `send_data`, since the mock applies
-/// `SET_CONFIG`/filter I/O synchronously and near-instantly.
+/// any table change since the last promotion. Waits until the poll task has
+/// taken the COP up (it applies it after the RPC returns, and each native call
+/// takes a hop to the native thread, so the apply can start later than the RPC's
+/// answer on a loaded machine), then waits for the COP to finish as
+/// `settle_after_send` does and discards the events the update left in the CLL's queue. Without that, a
+/// subscriber that attaches afterwards finds the update's `PduCopstFinished`
+/// ahead of the COP it started and takes it for its own. It does not wait for
+/// the COP to finish beyond that bound: an update that re-arms tester-present
+/// stays executing until the outstanding answer is in or its window ends. Polls `GetStatus`
+/// and `GetEventItem` rather than subscribing, because a live subscription
+/// would take over the CLL's event queue from `GetEventItem` callers
+/// (ADR-115).
 pub(crate) async fn promote_via_update_param(
     client: &mut VciServiceClient<Channel>,
     cll_handle: ComLogicalLinkHandle,
 ) {
-    client
+    let cop_handle = client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
             cll_handle: Some(cll_handle),
@@ -3865,8 +3958,57 @@ pub(crate) async fn promote_via_update_param(
             cop_ctrl_data: None,
         })
         .await
-        .expect("start_com_primitive(CoptUpdateparam) should succeed");
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        .expect("start_com_primitive(CoptUpdateparam) should succeed")
+        .into_inner()
+        .cop_handle
+        .expect("start_com_primitive should return the COP handle");
+    wait_for_cop_dispatched(client, cop_handle).await;
+    // Waits for `PduCopstFinished`, for at most 2 s: an update that re-arms
+    // tester-present stays executing on purpose, and then the drain below
+    // runs without it.
+    settle_after_send(client, cop_handle).await;
+    // The queue holds a handful of events at most; the bound turns an
+    // endless supply into a failure.
+    for _ in 0..1000 {
+        let event = client
+            .get_event_item(GetEventItemRequest {
+                handle: Some(get_event_item_request::Handle::CllHandle(cll_handle)),
+            })
+            .await
+            .expect("get_event_item should succeed")
+            .into_inner()
+            .event_item;
+        if event.is_none() {
+            return;
+        }
+    }
+    panic!("the CLL's event queue did not drain within 1000 items");
+}
+
+/// Polls `GetStatus` until `cop_handle` has left the queue unstarted state
+/// (`PduCopstIdle`), that is, the poll task has taken it up.
+async fn wait_for_cop_dispatched(
+    client: &mut VciServiceClient<Channel>,
+    cop_handle: ComPrimitiveHandle,
+) {
+    for _ in 0..1000 {
+        let status = client
+            .get_status(GetStatusRequest {
+                handle: Some(get_status_request::Handle::CopHandle(cop_handle)),
+            })
+            .await
+            .expect("get_status(cop) should succeed")
+            .into_inner();
+        if status.status
+            != Some(status_response::Status::CopStatus(
+                vci_service_interface::PduComPrimitiveStatus::PduCopstIdle as i32,
+            ))
+        {
+            return;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+    }
+    panic!("the COP was not taken up within 10 s");
 }
 
 /// Like `set_unique_resp_table`, but also promotes the table to Active via

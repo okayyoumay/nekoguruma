@@ -60,9 +60,13 @@ either, since its pool threads change from call to call.
    `BECOME_MASTER`; `shared_channels` is still released first. The in-flight guard of ADR-189 is
    created before the `api` lock is awaited and moves into the job, so it clears when the job ends
    or when it was never submitted. The handle has no `Drop` that closes the device, so the
-   shutdown task submits "disconnect all, then close" as one job. It is best effort and the thread
-   is not joined: waiting for it would put the runtime's teardown behind a native call, the hang
-   the GM UART test records. A call that never returns is recovered by the worker's host (its
+   shutdown task submits "disconnect all, then close" as one job and holds its stop-signal
+   receiver until the job ends. The launcher's `stop` waits, up to 3 s, until every receiver of
+   the signal is dropped, because the process would otherwise exit while the native thread is
+   inside `PassThruDisconnect` or `PassThruClose` and cut the close off (an inline call used to
+   keep the runtime's teardown waiting for it). The bound is fixed for now and leaves room inside
+   the agent's 5 s stop grace. The thread itself is still not joined: waiting for it would put
+   the runtime's teardown behind a native call, the hang the GM UART test records. A call that never returns is recovered by the worker's host (its
    deadline, the stop with a grace period, then the kill), as today.
 
 ## Consequences
@@ -72,13 +76,16 @@ either, since its pool threads change from call to call.
   the place to look for its cost.
 - A native call still holds the `api` lock for its duration, and the lock still serialises every
   other native call, as ADR-189 accepted for `BECOME_MASTER`.
-- The decision is carried out in stages. `NativeApi` and `call` land first with the handle held
-  inline, so call sites can move to `call` one module at a time; the thread, the load on the
-  thread, the detached handlers and the `BECOME_MASTER` and shutdown changes follow once the call
-  sites have moved. Until then the code runs the closure inline, and callers must not rely on the
-  thread they run on.
+- A closure given to `call` runs on the native thread, never on the caller's thread, so it cannot
+  borrow the caller's state; it takes owned or `Copy` values and returns an owned result.
+- A handler's body runs as its own task, so a client's deadline no longer drops a handler in the
+  middle of a multi-call sequence; the work finishes and its answer is discarded. A panic in a
+  body resumes in the handler.
 - Two choices are deferred as backlog items: clamping the J1850 probe's read window (and deciding
   whether any other non-zero native timeout is allowed), and releasing the outer state locks
   (`shared_channels`, `logical_links`) during long calls as `BECOME_MASTER` does.
-- A test holds a connect in the mock and checks that an unrelated request and a runtime timer still
-  complete on a single-worker runtime.
+- Two tests in `tests/grpc_mock/ffi_thread.rs` hold a connect in the mock. One checks that an
+  unrelated request and a runtime timer still complete on a single-thread runtime; the other
+  checks that a client that drops the held connect still gets it completed and recorded, and that
+  stopping the service closes the device before the process exits, or after the 3 s
+  bound at the latest.

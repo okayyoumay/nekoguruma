@@ -6698,19 +6698,8 @@ async fn opt_out_startcomm_fails_closed_while_a_relinquished_claim_remains_leake
     drop(events);
 
     set_com_param_unum32(&mut client, cll_a, j2534_0404::NODE_ADDRESS, 0x50).await;
-    client
-        .start_com_primitive(StartComPrimitiveRequest {
-            cop_tag: None,
-            cll_handle: Some(cll_a),
-            cop_type: vci_service_interface::ComOperationType::CoptUpdateparam as i32,
-            cop_data: vec![],
-            cop_ctrl_data: None,
-        })
-        .await
-        .expect(
-            "CoptUpdateparam changing CP_TesterSourceAddress should now succeed -- the opt-out \
-             genuinely took effect",
-        );
+    // The update must be applied before `send_data` binds its TX address at call time.
+    promote_via_update_param(&mut client, cll_a).await;
 
     send_data(&mut client, cll_a, vec![0xAA], vec![]).await;
     let written = server.backdoor.written_data(MOCK_CHANNEL_ID, 0);

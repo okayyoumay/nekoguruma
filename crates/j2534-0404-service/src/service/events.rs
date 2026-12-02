@@ -15327,7 +15327,7 @@ pub(super) async fn revert_hardware_to_live_active(
 }
 
 /// Same as [`revert_hardware_to_live_active`], but takes an already-locked
-/// `&mut J2534Api0404` instead of the `Arc<Mutex<...>>` wrapper (Codex review
+/// `&mut NativeApi` instead of the `Arc<Mutex<...>>` wrapper (Codex review
 /// round 8 Finding 1, PR #101, ADR-192/Phase 7 Stage 7c): lets
 /// `rpc_primitive.rs`'s `rpc_start_com_primitive` hold `api` continuously
 /// across the whole TP2.0 broadcast-periodic `ParamBinding::Temp` apply ->
@@ -15484,7 +15484,7 @@ pub(super) async fn apply_params_to_hardware(
 }
 
 /// Same as [`apply_params_to_hardware`], but takes an already-locked
-/// `&mut J2534Api0404` instead of the `Arc<Mutex<...>>` wrapper (ADR-110
+/// `&mut NativeApi` instead of the `Arc<Mutex<...>>` wrapper (ADR-110
 /// amendment, Finding 2): lets `handle_update_param` compute the
 /// lock-conflict exclusion and perform this hardware push inside one
 /// continuously-held `api` critical section, serialized against

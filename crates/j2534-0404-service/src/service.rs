@@ -3193,10 +3193,10 @@ struct SharedChannel {
     /// `shared_channels`, alongside the pre-existing `ref_count == 1`
     /// sole-owner check `ioctl_become_master` already gates on) BEFORE
     /// `shared_channels` is released and the ~2s blocking native call is
-    /// handed off to `spawn_blocking`, and cleared by a `Drop`-guard
-    /// constructed as the FIRST statement inside that blocking closure (so
-    /// it clears on normal return, on panic/unwind, and even if the
-    /// awaiting async future is later cancelled by the caller). Closes the
+    /// handed to the native thread, and cleared by a `Drop`-guard
+    /// moved into that job (so it clears on normal return, on panic/unwind,
+    /// when the job is never submitted, and not before the job ends even if
+    /// the caller is cancelled). Closes the
     /// window the plain `ref_count == 1` gate alone leaves open: released
     /// before the call runs, that gate cannot see a sibling CLL's
     /// `ConnectComLogicalLink` joining this SAME channel while the bid is
@@ -5562,9 +5562,12 @@ impl VciServer for J2534Service {
         };
         let modules = Arc::new(modules);
         let vendor_ioctls = Arc::new(vendor_ioctls);
-        let api = Arc::new(Mutex::new(native::NativeApi::new(
-            J2534Api0404::from_path(&resolved.definition.library).map_err(map_construct_error)?,
-        )));
+        // The native thread loads the library itself (ADR-519).
+        let api = Arc::new(Mutex::new(
+            native::NativeApi::spawn(resolved.definition.library)
+                .await
+                .map_err(map_construct_error)?,
+        ));
         // The library is mapped now, so the checked file need not be held
         // open any longer (ADR-278).
         drop(checked);
@@ -5646,11 +5649,16 @@ fn spawn_shutdown_task(
         let channels: HashMap<_, _> = std::mem::take(&mut *shared_channels.lock().await);
         let device = device_id.lock().await.take();
         if let Some((_, id)) = device {
-            let api = api.lock().await;
-            for (_, sc) in channels {
-                let _ = api.disconnect(sc.channel_id);
-            }
-            let _ = api.close(id);
+            let mut api = api.lock().await;
+            // One job, best effort; the native thread is not joined (ADR-519
+            // item 6).
+            api.call(move |api| {
+                for (_, sc) in channels {
+                    let _ = api.disconnect(sc.channel_id);
+                }
+                let _ = api.close(id);
+            })
+            .await;
         }
     });
 }
@@ -6256,118 +6264,151 @@ impl J2534Service {
     }
 }
 
+/// Runs a handler's body as its own task and waits for it, so a client that
+/// drops the call (the agent's per-call deadline) cannot cut a sequence of
+/// native calls between one call's return and the bookkeeping after it
+/// (ADR-519 item 4). A panic in the body resumes here.
+async fn detach<T>(
+    body: impl std::future::Future<Output = Result<T, Status>> + Send + 'static,
+) -> Result<T, Status>
+where
+    T: Send + 'static,
+{
+    match tokio::spawn(body).await {
+        Ok(result) => result,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(_) => Err(Status::cancelled("the request was cancelled")),
+    }
+}
+
 #[tonic::async_trait]
 impl VciService for J2534Service {
     async fn get_module_ids(
         &self,
         request: Request<vci_service_interface::GetModuleIdsRequest>,
     ) -> Result<Response<vci_service_interface::ModuleIdsResponse>, Status> {
-        self.rpc_get_module_ids(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_get_module_ids(request).await }).await
     }
 
     async fn module_connect(
         &self,
         request: Request<vci_service_interface::ModuleConnectRequest>,
     ) -> Result<Response<vci_service_interface::Response>, Status> {
-        self.rpc_module_connect(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_module_connect(request).await }).await
     }
 
     async fn module_disconnect(
         &self,
         request: Request<vci_service_interface::ModuleDisconnectRequest>,
     ) -> Result<Response<vci_service_interface::Response>, Status> {
-        self.rpc_module_disconnect(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_module_disconnect(request).await }).await
     }
 
     async fn get_version(
         &self,
         request: Request<vci_service_interface::GetVersionRequest>,
     ) -> Result<Response<vci_service_interface::VersionResponse>, Status> {
-        self.rpc_get_version(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_get_version(request).await }).await
     }
 
     async fn get_timestamp(
         &self,
         request: Request<vci_service_interface::GetTimestampRequest>,
     ) -> Result<Response<vci_service_interface::TimestampResponse>, Status> {
-        self.rpc_get_timestamp(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_get_timestamp(request).await }).await
     }
 
     async fn get_resource_status(
         &self,
         request: Request<vci_service_interface::GetResourceStatusRequest>,
     ) -> Result<Response<vci_service_interface::ResourceStatusResponse>, Status> {
-        self.rpc_get_resource_status(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_get_resource_status(request).await }).await
     }
 
     async fn get_resource_ids(
         &self,
         request: Request<vci_service_interface::GetResourceIdsRequest>,
     ) -> Result<Response<vci_service_interface::ResourceIdsResponse>, Status> {
-        self.rpc_get_resource_ids(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_get_resource_ids(request).await }).await
     }
 
     async fn get_conflicting_resources(
         &self,
         request: Request<vci_service_interface::GetConflictingResourcesRequest>,
     ) -> Result<Response<vci_service_interface::ConflictingResourcesResponse>, Status> {
-        self.rpc_get_conflicting_resources(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_get_conflicting_resources(request).await }).await
     }
 
     async fn create_com_logical_link(
         &self,
         request: Request<vci_service_interface::CreateComLogicalLinkRequest>,
     ) -> Result<Response<vci_service_interface::ComLogicalLinkResponse>, Status> {
-        self.rpc_create_com_logical_link(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_create_com_logical_link(request).await }).await
     }
 
     async fn destroy_com_logical_link(
         &self,
         request: Request<vci_service_interface::DestroyComLogicalLinkRequest>,
     ) -> Result<Response<vci_service_interface::Response>, Status> {
-        self.rpc_destroy_com_logical_link(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_destroy_com_logical_link(request).await }).await
     }
 
     async fn connect_com_logical_link(
         &self,
         request: Request<vci_service_interface::ConnectComLogicalLinkRequest>,
     ) -> Result<Response<vci_service_interface::Response>, Status> {
-        self.rpc_connect_com_logical_link(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_connect_com_logical_link(request).await }).await
     }
 
     async fn disconnect_com_logical_link(
         &self,
         request: Request<vci_service_interface::DisconnectComLogicalLinkRequest>,
     ) -> Result<Response<vci_service_interface::Response>, Status> {
-        self.rpc_disconnect_com_logical_link(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_disconnect_com_logical_link(request).await }).await
     }
 
     async fn lock_resource(
         &self,
         request: Request<vci_service_interface::LockResourceRequest>,
     ) -> Result<Response<vci_service_interface::Response>, Status> {
-        self.rpc_lock_resource(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_lock_resource(request).await }).await
     }
 
     async fn unlock_resource(
         &self,
         request: Request<vci_service_interface::UnlockResourceRequest>,
     ) -> Result<Response<vci_service_interface::Response>, Status> {
-        self.rpc_unlock_resource(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_unlock_resource(request).await }).await
     }
 
     async fn get_com_param(
         &self,
         request: Request<vci_service_interface::GetComParamRequest>,
     ) -> Result<Response<vci_service_interface::ComParamResponse>, Status> {
-        self.rpc_get_com_param(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_get_com_param(request).await }).await
     }
 
     async fn set_com_param(
         &self,
         request: Request<vci_service_interface::SetComParamRequest>,
     ) -> Result<Response<vci_service_interface::Response>, Status> {
-        self.rpc_set_com_param(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_set_com_param(request).await }).await
     }
 
     async fn start_com_primitive(
@@ -6375,7 +6416,8 @@ impl VciService for J2534Service {
         request: Request<vci_service_interface::StartComPrimitiveRequest>,
     ) -> Result<Response<vci_service_interface::ComPrimitiveResponse>, Status> {
         // A refusal names its reason when it shows the request was not sent (ADR-350).
-        self.rpc_start_com_primitive(request)
+        let this = self.clone();
+        detach(async move { this.rpc_start_com_primitive(request).await })
             .await
             .map_err(vci_service_interface::start_refusal)
     }
@@ -6384,21 +6426,24 @@ impl VciService for J2534Service {
         &self,
         request: Request<vci_service_interface::CancelComPrimitiveRequest>,
     ) -> Result<Response<vci_service_interface::Response>, Status> {
-        self.rpc_cancel_com_primitive(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_cancel_com_primitive(request).await }).await
     }
 
     async fn get_status(
         &self,
         request: Request<vci_service_interface::GetStatusRequest>,
     ) -> Result<Response<vci_service_interface::StatusResponse>, Status> {
-        self.rpc_get_status(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_get_status(request).await }).await
     }
 
     async fn get_event_item(
         &self,
         request: Request<vci_service_interface::GetEventItemRequest>,
     ) -> Result<Response<vci_service_interface::EventItemResponse>, Status> {
-        self.rpc_get_event_item(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_get_event_item(request).await }).await
     }
 
     type SubscribeEventStream = EventStream;
@@ -6407,35 +6452,40 @@ impl VciService for J2534Service {
         &self,
         request: Request<vci_service_interface::SubscribeEventRequest>,
     ) -> Result<Response<Self::SubscribeEventStream>, Status> {
-        self.rpc_subscribe_event(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_subscribe_event(request).await }).await
     }
 
     async fn io_ctl(
         &self,
         request: Request<vci_service_interface::IoCtlRequest>,
     ) -> Result<Response<vci_service_interface::IoCtlResponse>, Status> {
-        self.rpc_io_ctl(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_io_ctl(request).await }).await
     }
 
     async fn get_object_id(
         &self,
         request: Request<vci_service_interface::GetObjectIdRequest>,
     ) -> Result<Response<vci_service_interface::ObjectIdResponse>, Status> {
-        self.rpc_get_object_id(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_get_object_id(request).await }).await
     }
 
     async fn get_unique_resp_id_table(
         &self,
         request: Request<vci_service_interface::GetUniqueRespIdTableRequest>,
     ) -> Result<Response<vci_service_interface::UniqueRespIdTableResponse>, Status> {
-        self.rpc_get_unique_resp_id_table(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_get_unique_resp_id_table(request).await }).await
     }
 
     async fn set_unique_resp_id_table(
         &self,
         request: Request<vci_service_interface::SetUniqueRespIdTableRequest>,
     ) -> Result<Response<vci_service_interface::Response>, Status> {
-        self.rpc_set_unique_resp_id_table(request).await
+        let this = self.clone();
+        detach(async move { this.rpc_set_unique_resp_id_table(request).await }).await
     }
 }
 #[cfg(test)]

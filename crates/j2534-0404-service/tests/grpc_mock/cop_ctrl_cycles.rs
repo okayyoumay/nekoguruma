@@ -55,7 +55,7 @@ async fn start_send_recv(
     num_receive_cycles: i32,
     expected_response_array: Vec<ExpectedResponseData>,
 ) -> Result<ComPrimitiveHandle, tonic::Status> {
-    client
+    let cop_handle = client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
             cll_handle: Some(cll_handle),
@@ -76,7 +76,38 @@ async fn start_send_recv(
                 .into_inner()
                 .cop_handle
                 .expect("cop_handle should be present")
+        })?;
+    if num_send_cycles == 0 {
+        // A receive-only COP reads the channel only once the poll task has taken it up, and the
+        // poll task takes a hop to the native thread per native call: frames a test injects
+        // before then are not kept for it. A COP queued behind a busy one stays unstarted, so
+        // the wait is bounded and the caller carries on.
+        for _ in 0..200 {
+            if cop_executing(client, cop_handle).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+    Ok(cop_handle)
+}
+
+/// `true` while `GetStatus` reports `cop_handle` as `PduCopstExecuting`.
+async fn cop_executing(
+    client: &mut VciServiceClient<tonic::transport::Channel>,
+    cop_handle: ComPrimitiveHandle,
+) -> bool {
+    client
+        .get_status(vci_service_interface::GetStatusRequest {
+            handle: Some(vci_service_interface::get_status_request::Handle::CopHandle(cop_handle)),
         })
+        .await
+        .expect("get_status(cop) should succeed")
+        .into_inner()
+        .status
+        == Some(vci_service_interface::status_response::Status::CopStatus(
+            vci_service_interface::PduComPrimitiveStatus::PduCopstExecuting as i32,
+        ))
 }
 
 /// An `ExpectedResponseData` accepting any positive ReadDataByIdentifier

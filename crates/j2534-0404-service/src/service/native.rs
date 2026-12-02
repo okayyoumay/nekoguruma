@@ -1,52 +1,190 @@
 //! The worker's route to the vendor library (ADR-519).
 //!
-//! [`NativeApi`] owns the library handle. The service keeps it in an
-//! `Arc<Mutex<NativeApi>>` (the `api` fence of ADR-110) and reaches the library
-//! through [`NativeApi::call`], which takes the work as a closure over the handle.
+//! [`NativeApi`] owns one OS thread. The thread loads the library, runs every
+//! native call and drops the library handle when the last [`NativeApi`] goes.
+//! The service keeps it in an `Arc<Mutex<NativeApi>>` (the `api` fence of
+//! ADR-110) and reaches the library through [`NativeApi::call`], which sends
+//! the work as a closure over the handle.
 
-use std::ops::{Deref, DerefMut};
+use std::any::Any;
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::path::PathBuf;
+use std::sync::mpsc;
 
 use j2534_0404::J2534Api0404;
+use tokio::sync::oneshot;
 
-/// Owner of the loaded J2534 library handle.
+/// One unit of work for the native thread.
+type Job = Box<dyn FnOnce(&J2534Api0404) + Send>;
+
+/// Why [`NativeApi::spawn`] failed.
+#[derive(Debug)]
+pub(crate) enum NativeStartError {
+    /// The operating system refused to start the thread.
+    Thread(std::io::Error),
+    /// The thread could not load the library.
+    Load(j2534_0404::Error),
+    /// Loading the library panicked; holds the panic's message.
+    Panicked(String),
+    /// The thread ended before it reported whether the load worked.
+    Lost,
+}
+
+impl fmt::Display for NativeStartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Thread(e) => write!(f, "starting the native thread failed: {e}"),
+            Self::Load(e) => write!(f, "loading the library failed: {e}"),
+            Self::Panicked(message) => {
+                write!(f, "loading the library panicked: {message}")
+            }
+            Self::Lost => f.write_str("the native thread ended before it loaded the library"),
+        }
+    }
+}
+
+impl std::error::Error for NativeStartError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Thread(e) => Some(e),
+            Self::Load(e) => Some(e),
+            Self::Panicked(_) | Self::Lost => None,
+        }
+    }
+}
+
+/// Handle to the thread that owns the loaded J2534 library.
+///
+/// Dropping it lets the thread finish the jobs already queued, drop the
+/// library handle and end. Nothing joins the thread (ADR-519 item 6).
 pub(crate) struct NativeApi {
-    api: J2534Api0404,
+    jobs: mpsc::Sender<Job>,
 }
 
 impl NativeApi {
-    /// Takes ownership of a loaded library handle.
-    pub(crate) fn new(api: J2534Api0404) -> Self {
-        Self { api }
+    /// Starts the native thread, which loads the library at `path` itself, and
+    /// waits, without holding a runtime worker, for the outcome of the load.
+    pub(crate) async fn spawn(path: PathBuf) -> Result<Self, NativeStartError> {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<(), NativeStartError>>();
+        std::thread::Builder::new()
+            .name("j2534-ffi".to_owned())
+            .spawn(move || {
+                match catch_unwind(AssertUnwindSafe(|| J2534Api0404::from_path(&path))) {
+                    Ok(Ok(api)) => {
+                        let _ = ready_tx.send(Ok(()));
+                        run_jobs(&api, &queue);
+                    }
+                    Ok(Err(e)) => {
+                        let _ = ready_tx.send(Err(NativeStartError::Load(e)));
+                    }
+                    Err(payload) => {
+                        let _ = ready_tx.send(Err(NativeStartError::Panicked(panic_message(
+                            payload.as_ref(),
+                        ))));
+                    }
+                }
+            })
+            .map_err(NativeStartError::Thread)?;
+        match ready_rx.await {
+            Ok(Ok(())) => Ok(Self { jobs }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(NativeStartError::Lost),
+        }
     }
 
-    /// Runs `f` against the library handle and returns its result.
+    /// Moves an already loaded handle onto a new native thread. For tests that
+    /// load the mock library themselves.
+    #[cfg(test)]
+    pub(crate) fn new(api: J2534Api0404) -> Self {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("j2534-ffi".to_owned())
+            .spawn(move || run_jobs(&api, &queue))
+            .expect("the operating system should start the native test thread");
+        Self { jobs }
+    }
+
+    /// Runs `f` against the library handle on the native thread and returns
+    /// its result.
     ///
-    /// The closure runs to completion before the returned future resolves, and
-    /// it may run on any thread: a caller must not rely on it running on the
-    /// calling thread. `&mut self` keeps one guard's sequence of calls atomic
-    /// across awaits.
+    /// The closure runs on the native thread, never on the calling one. It runs
+    /// to completion even if the returned future is dropped after its first
+    /// poll, which is when the job is sent; its result is then discarded. A
+    /// future dropped before that never submits the job. A panic in `f` is resumed here, and the thread survives
+    /// it. `&mut self` keeps one guard's sequence of calls atomic across
+    /// awaits.
     pub(crate) async fn call<R, F>(&mut self, f: F) -> R
     where
         F: FnOnce(&J2534Api0404) -> R + Send + 'static,
         R: Send + 'static,
     {
-        f(&self.api)
+        let (reply, answer) = oneshot::channel::<Result<R, Box<dyn Any + Send>>>();
+        let job: Job = Box::new(move |api| {
+            let outcome = catch_unwind(AssertUnwindSafe(|| f(api)));
+            // A caller that was dropped no longer wants the result.
+            let _ = reply.send(outcome);
+        });
+        self.jobs
+            .send(job)
+            .expect("the native thread outlives every NativeApi that can queue a job");
+        match answer.await {
+            Ok(Ok(result)) => result,
+            Ok(Err(payload)) => resume_unwind(payload),
+            Err(_) => panic!("the native thread dropped a job without answering it"),
+        }
     }
 }
 
-/// Lets existing call sites use the handle directly while they move to
-/// [`NativeApi::call`] one module at a time.
-impl Deref for NativeApi {
-    type Target = J2534Api0404;
-
-    fn deref(&self) -> &J2534Api0404 {
-        &self.api
+/// The text of a panic payload, for the usual `&str` and `String` payloads.
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "a panic with a payload that is not text".to_owned()
     }
 }
 
-/// See the [`Deref`] impl: a bridge for call sites that have not moved to `call`.
-impl DerefMut for NativeApi {
-    fn deref_mut(&mut self) -> &mut J2534Api0404 {
-        &mut self.api
+/// Runs queued jobs until every sender is gone, then returns so the caller
+/// drops the library handle on this thread.
+fn run_jobs(api: &J2534Api0404, queue: &mpsc::Receiver<Job>) {
+    while let Ok(job) = queue.recv() {
+        job(api);
     }
+}
+
+/// Reads one of the mock library's per-thread call counters on the native
+/// thread, the only thread whose calls it counts. `symbol` is the NUL-terminated
+/// name of a `__mock_get_*_count_on_current_thread` export.
+#[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "loads the mock library and looks up a `__mock_*` test-control symbol; libloading's `Library::new` and `get` are unsafe (ADR-502)"
+)]
+pub(crate) async fn mock_thread_counter(
+    api: &tokio::sync::Mutex<NativeApi>,
+    symbol: &'static [u8],
+) -> usize {
+    api.lock()
+        .await
+        .call(move |_| {
+            let lib_path =
+                j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
+            // SAFETY: the mock cdylib exports every `*_count_on_current_thread` symbol with the
+            // signature the `Symbol` type below declares, and `lib` stays loaded until the block
+            // ends, so the symbol is valid for the call. The path names the file the service
+            // loaded, so the loader returns the same loaded module.
+            unsafe {
+                let lib = j2534_0404_sys::libloading::Library::new(&lib_path)
+                    .expect("mock library should be loadable");
+                let f: j2534_0404_sys::libloading::Symbol<unsafe extern "system" fn() -> usize> =
+                    lib.get(symbol)
+                        .expect("the counter symbol should be exported");
+                f()
+            }
+        })
+        .await
 }

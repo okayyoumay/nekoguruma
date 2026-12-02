@@ -118,11 +118,36 @@ impl std::fmt::Debug for VciServerContext {
     }
 }
 
+/// How long `stop` waits, after the gRPC server has ended, for the service to finish its own
+/// cleanup (ADR-519 item 6). The agent gives a worker 5 s after `stop` before it kills it, so
+/// this leaves room for the stop round trip and the server's shutdown.
+const SHUTDOWN_CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 impl JsonRpcContext for VciServerContext {
     async fn shutdown(self) {
-        info!("shutting down gRPC server");
-        let _ = self.shutdown_tx.send(true);
-        let _ = self.handle.await;
+        shutdown_and_wait(self.shutdown_tx, self.handle, SHUTDOWN_CLEANUP_WAIT).await;
+    }
+}
+
+/// Sends the stop signal, waits for the gRPC server to end, then waits up to `bound` until every
+/// receiver of the signal is dropped, which is how a service says its cleanup is done. Returning
+/// earlier would let the process exit while the service still closes its device.
+async fn shutdown_and_wait(
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    handle: VciServerHandle,
+    bound: std::time::Duration,
+) {
+    info!("shutting down gRPC server");
+    let _ = shutdown_tx.send(true);
+    let _ = handle.await;
+    if tokio::time::timeout(bound, shutdown_tx.closed())
+        .await
+        .is_err()
+    {
+        warn!(
+            bound_ms = bound.as_millis(),
+            "the service did not finish its shutdown cleanup within the bound; exiting anyway"
+        );
     }
 }
 
@@ -182,6 +207,11 @@ pub trait VciServer:
     /// Creates the service. `config_file` is the launcher's verdict on the configuration file
     /// (ADR-285): the service takes its settings from the file only when
     /// [`ConfigFile::settings_apply`](crate::ConfigFile::settings_apply) says so.
+    ///
+    /// `shutdown` becomes `true` when the worker is asked to stop. The launcher waits, up to a
+    /// bound (3 s), until every receiver is dropped before the process exits, so a service that
+    /// keeps a receiver until its cleanup (closing the device) is done gets that time. A task
+    /// that outlives the stop signal must not hold a receiver past its own end.
     fn new(
         args: Self::StartupConfig,
         config_file: crate::ConfigFile,
@@ -506,5 +536,44 @@ mod tests {
 
         let result = bind_loopback_listeners(port).await;
         assert!(result.is_err(), "binding an occupied port should fail");
+    }
+
+    /// A task that holds a receiver of the stop signal is waited for until it drops it.
+    #[tokio::test]
+    async fn shutdown_waits_for_a_receiver_holder_to_finish_its_cleanup() {
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_in_task = std::sync::Arc::clone(&done);
+        tokio::spawn(async move {
+            let _ = rx.changed().await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            done_in_task.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let handle = tokio::spawn(async { Ok(()) });
+
+        shutdown_and_wait(tx, handle, std::time::Duration::from_secs(30)).await;
+
+        assert!(
+            done.load(std::sync::atomic::Ordering::SeqCst),
+            "shutdown returned before the cleanup finished"
+        );
+    }
+
+    /// A holder that never drops its receiver delays the exit only up to the bound.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_returns_after_the_bound_when_a_receiver_is_never_dropped() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(async { Ok(()) });
+        let bound = std::time::Duration::from_secs(3);
+        let start = tokio::time::Instant::now();
+
+        shutdown_and_wait(tx, handle, bound).await;
+
+        assert!(start.elapsed() >= bound, "returned before the bound");
+        assert!(
+            start.elapsed() < bound * 2,
+            "waited much longer than the bound"
+        );
+        drop(rx);
     }
 }

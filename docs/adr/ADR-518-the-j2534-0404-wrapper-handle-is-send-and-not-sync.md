@@ -1,7 +1,7 @@
 # ADR-518: The j2534-0404 Wrapper Handle Is Send and Not Sync
 
 **Date:** 2026-12-01
-**Status:** Accepted
+**Status:** Accepted (the thread that makes the calls is fixed by ADR-519)
 **Affects:** `crates/j2534-0404` (`src/lib.rs`), `crates/j2534-0404-service` (`src/service/`); ADR-502, ADR-517
 
 ## Context
@@ -23,16 +23,16 @@ an implementation to support multi-threaded operation by one client. J2534 has n
 
 The type has no thread affinity. Read strictly, clause 6.2 could also pin the communication to one
 particular thread; this decision reads it as forbidding concurrent calls, which the type now
-enforces, and leaves which thread makes them to the caller. The worker's calls move between its
-runtime's threads under its lock; a dedicated FFI thread, if adopted later, would also meet the
-strict reading. The change is unconditional, unlike ADR-517's `serialized-calls` feature: the
+enforces, and leaves which thread makes them to the caller. ADR-519 then pins the worker's calls
+to one dedicated thread, which also meets the strict reading. The change is unconditional, unlike ADR-517's `serialized-calls` feature: the
 worker already serialises its calls, so it needs only the reference change below, and no other
 crate shares the handle.
 
-`j2534-0404-service`'s async helpers that hold the handle across an `.await` take
+`j2534-0404-service`'s async helpers that held the handle across an `.await` took
 `&mut J2534Api0404` from the mutex guard, since a shared reference to a type that is not `Sync` is
-not `Send` and their futures must be. Lock scopes, call order and awaits are unchanged; helpers
-that do not await while holding it keep taking `&J2534Api0404`.
+not `Send` and their futures must be. Since ADR-519 they take `&mut NativeApi`, which sends each
+call to the thread that owns the handle; helpers that do not await while holding it take
+`&J2534Api0404` inside the job.
 
 A compile-time assertion keeps the type `Send`, and two doctests on the type show that it is
 `Send` and that it is not `Sync`.

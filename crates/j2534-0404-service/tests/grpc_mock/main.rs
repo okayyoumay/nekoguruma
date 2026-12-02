@@ -171,6 +171,7 @@ mod ethernet_ndis;
 mod fault_tolerant_can;
 mod fd_can;
 mod fd_iso15765;
+mod ffi_thread;
 mod flow_control_filters;
 mod ft_can;
 mod functional_txdone;

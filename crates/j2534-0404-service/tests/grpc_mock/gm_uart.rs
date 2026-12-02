@@ -719,10 +719,9 @@ async fn become_master_succeeds_surfaces_injected_failure_and_is_rejected_on_a_n
 async fn become_master_in_flight_rejects_a_concurrent_sibling_connect_then_clears() {
     // `edge-case-hunter` finding (PR #98): without this guard, a failed
     // assertion between arming and releasing the hold below would leave the
-    // mock's `IOCTL_BECOME_MASTER` native-call thread blocked forever --
-    // repro-confirmed to hang the whole test binary at Tokio runtime
-    // teardown (waiting on the orphaned `spawn_blocking` task) rather than
-    // failing cleanly with the assertion's own message. `Drop` releases the
+    // mock's `IOCTL_BECOME_MASTER` native-call thread blocked forever, and the
+    // test binary could hang at teardown instead of failing cleanly with the
+    // assertion's own message. `Drop` releases the
     // hold unconditionally on every exit path (normal return, `?`, or a
     // panicking assertion via unwind), so a real regression here fails fast
     // with a clear message instead of reading as an infra hang.

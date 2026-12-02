@@ -1555,7 +1555,7 @@ pub(super) async fn run_j1939_reclaim_duties(ctx: &ChannelPollCtx) {
 /// `cll_handle` stays unconditional and still happens exactly once for the
 /// whole call, not per-address (unchanged from before this restructuring).
 ///
-/// `api` is taken as an already-locked `&mut J2534Api0404` (mirroring how the
+/// `api` is taken as an already-locked `&mut NativeApi` (mirroring how the
 /// sibling `client_filters`/`repeat_message_ids` teardown loops at both
 /// call sites already hold `self.api.lock().await` across their own
 /// per-address native calls) -- this function must NOT lock it itself, or

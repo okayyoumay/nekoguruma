@@ -179,7 +179,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-186](ADR-186-repeat-message-periodic-datasize-cap.md) | SAE J2534-1 §7.2.7 Periodic-Message DataSize Cap for Repeat Messaging | Accepted | `j2534-0404-service` service/rpc_misc, service/rpc_link |
 | [ADR-187](ADR-187-get-cable-id-rejects-with-id-not-supported.md) | `GET_CABLE_ID` Rejects With `PDU_ERR_ID_NOT_SUPPORTED` (Supersedes ADR-135's Decision) | Accepted | `j2534-0404-service` rpc_misc |
 | [ADR-188](ADR-188-j2534-2-tp20-phase7-stage-7a-active-connections.md) | SAE J2534-2 TP2.0 (VW/Audi, SAE J2819) — Phase 7 Stage 7a: Active Connections | Accepted (Consequences §7's RxFlag-forwarding deferral resolved by ADR-191; §5's Stage 7c fulfilled by ADR-192; §7's `TP2_0_CHx` deferral fulfilled by ADR-210) | `j2534-0404-service` protocol/resources/names/comparam_support/comparam_defaults/comparam_id/service_params/rpc_link/tx_header/events/events_tp20_connection/events_rx_routing, `j2534-0404/src/lib.rs`, `j2534-0404-mock` |
-| [ADR-189](ADR-189-j2534-2-gm-uart-phase8.md) | SAE J2534-2 GM UART Protocol (SAE J2740) — Phase 8 | Accepted | `j2534-0404-service` resources/names/protocol/rpc_misc/service_params/comparam_defaults, `j2534-0404/src/lib.rs`, `j2534-0404-mock` |
+| [ADR-189](ADR-189-j2534-2-gm-uart-phase8.md) | SAE J2534-2 GM UART Protocol (SAE J2740) — Phase 8 | Accepted (dispatch of BECOME_MASTER via spawn_blocking superseded by ADR-519) | `j2534-0404-service` resources/names/protocol/rpc_misc/service_params/comparam_defaults, `j2534-0404/src/lib.rs`, `j2534-0404-mock` |
 | [ADR-190](ADR-190-j2534-2-tp20-phase7-stage-7b-passive-connections.md) | SAE J2534-2 TP2.0 (VW/Audi, SAE J2819) — Phase 7 Stage 7b: Passive Connections | Accepted (RxFlag-forwarding residual resolved by ADR-191) | `j2534-0404-service` service_params/comparam_support/comparam_id/events/events_tp20_connection/rpc_link/service, `j2534-0404-mock` |
 | [ADR-191](ADR-191-j2534-2-rxstatus-16-18-rxflag-forwarding.md) | SAE J2534-2 RxStatus Bits 16-18 — RxFlag Forwarding Decision | Accepted | `j2534-0404-service` events, `j2534-0404-mock` |
 | [ADR-192](ADR-192-j2534-2-tp20-phase7-stage-7c-broadcast-frames.md) | SAE J2534-2 TP2.0 (VW/Audi, SAE J2819) — Phase 7 Stage 7c: Broadcast Frames and Periodic Re-Trigger | Accepted (ADR-093's "ADR-010 fully superseded" claim partially annotated; Decision item 2's in-flight-reservation/terminator-race mechanism superseded by ADR-193) | `j2534-0404-service` service_params/comparam_id/comparam_support/comparam_defaults/rpc_primitive/rpc_link/rpc_misc/events/events_tp20_connection/events_rx_routing/service/error, `j2534-0404-mock` |
@@ -506,7 +506,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-514](ADR-514-the-server-harness-runs-the-binary-and-the-agent-takes-a-harness-worker-client.md) | The Server Harness Runs the Binary, and the Agent Takes a Worker Client from a Harness | Accepted (item 4 refined by ADR-515) | `crates/ngr-server-harness`, `crates/server/tests/postgres/`, `crates/agent` (`intake::Parts`, `connect`), `crates/ngr-hw-checks`, design 13.5; ADR-247, ADR-275, ADR-334, ADR-397, ADR-458, ADR-491 |
 | [ADR-515](ADR-515-the-agents-session-takes-its-worker-from-a-supply-and-keeps-its-locks.md) | The Agent's Session Takes Its Worker from a Supply and Keeps Its Locks | Accepted | `crates/agent` (`vci_shell`, `intake`, `connect`, the `harness-worker` feature), `crates/ngr-hw-checks`, design 13.5; refines ADR-514 item 4; ADR-247, ADR-258, ADR-334, ADR-394, ADR-397 |
 | [ADR-516](ADR-516-the-iso22900-borrowed-items-are-built-only-unsafely-and-read-only-as-their-types.md) | The iso22900 Borrowed Items Are Built Only Unsafely and Read Only as Their Types | Accepted | `crates/iso22900` (`src/item.rs`, `src/item/`, `src/encode.rs`, `src/lib.rs`, `src/safety.rs`), `crates/iso22900-service` (`convert.rs`), `.github/workflows/ci.yml` (`miri`); ADR-502 |
-| [ADR-518](ADR-518-the-j2534-0404-wrapper-handle-is-send-and-not-sync.md) | The j2534-0404 Wrapper Handle Is Send and Not Sync | Accepted | `crates/j2534-0404` (`src/lib.rs`), `crates/j2534-0404-service` (`src/service/`); ADR-502, ADR-517 |
+| [ADR-518](ADR-518-the-j2534-0404-wrapper-handle-is-send-and-not-sync.md) | The j2534-0404 Wrapper Handle Is Send and Not Sync | Accepted (the thread that makes the calls is fixed by ADR-519) | `crates/j2534-0404` (`src/lib.rs`), `crates/j2534-0404-service` (`src/service/`); ADR-502, ADR-517 |
 | [ADR-517](ADR-517-the-iso22900-wrapper-assumes-a-multi-threaded-library-and-refuses-calls-from-event-callbacks.md) | The iso22900 Wrapper Assumes a Multi-Threaded Library and Refuses Calls From Event Callbacks | Accepted | `crates/iso22900` (`src/lib.rs`, `src/events.rs`, `src/library.rs`, `src/item/data_item.rs`, `Cargo.toml`), `.github/workflows/ci.yml`, design 3.4 and 10.2; ADR-502 |
 | [ADR-519](ADR-519-the-j2534-worker-calls-its-library-from-one-dedicated-thread.md) | The J2534 Worker Calls Its Library From One Dedicated Thread | Accepted | `crates/j2534-0404-service` (`src/service.rs`, `src/service/`), `docs/j2534-0404-architecture.md`; ADR-110, ADR-189, ADR-235, ADR-518 |
 
@@ -693,7 +693,7 @@ the predecessor repository these ADRs came from.
 - ADR-179 (Decision 3's claim-registration atomicity/timeout-cancel mechanism and optional-CoptStartcomm-message scoping superseded by ADR-180; Decision 9's note amended by ADR-184; Decision 1's `J1939_CHx` deferral fulfilled by ADR-206)
 - ADR-185
 - ADR-188 (Stage 7b's passive-connection client-surface deferral fulfilled by ADR-190; Consequences §7's RxFlag-forwarding deferral resolved by ADR-191; §5's Stage 7c fulfilled by ADR-192; §7's `TP2_0_CHx` deferral fulfilled by ADR-210)
-- ADR-189
+- ADR-189 (dispatch of BECOME_MASTER via spawn_blocking superseded by ADR-519)
 - ADR-190 (its own "no client-visible establish/loss event" residual resolved by ADR-191)
 - ADR-191
 - ADR-192 (Decision item 2's in-flight-reservation/terminator-race mechanism superseded by ADR-193)
@@ -860,7 +860,7 @@ the predecessor repository these ADRs came from.
 - ADR-232
 - ADR-516
 - ADR-517
-- ADR-518
+- ADR-518 (the thread that makes the calls is fixed by ADR-519)
 - ADR-519
 
 ### Development Tooling & CI

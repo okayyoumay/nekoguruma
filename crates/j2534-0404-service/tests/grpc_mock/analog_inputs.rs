@@ -1935,16 +1935,7 @@ async fn live_averaging_method_change_survives_an_unrelated_update_from_a_siblin
         live_averaging_method,
     )
     .await;
-    client
-        .start_com_primitive(StartComPrimitiveRequest {
-            cop_tag: None,
-            cll_handle: Some(handle_a),
-            cop_type: vci_service_interface::ComOperationType::CoptUpdateparam as i32,
-            cop_data: vec![],
-            cop_ctrl_data: None,
-        })
-        .await
-        .expect("CLL A's live CP_AnalogAveragingMethod update should succeed");
+    promote_via_update_param(&mut client, handle_a).await;
 
     assert_eq!(
         server

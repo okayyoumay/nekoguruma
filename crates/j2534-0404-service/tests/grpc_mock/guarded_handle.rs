@@ -1340,6 +1340,18 @@ async fn a_raw_monitor_returns_the_expected_frame_and_buffers_the_others() {
         panic!("one link");
     };
     handle.raw_listen(cll).await.expect("the monitor starts");
+    // Frames injected before the poll task has the monitor registered are not kept for it.
+    // The monitor is the link's first ComPrimitive.
+    let mut client = server.client().await;
+    wait_for_cop_executing(
+        &mut client,
+        vci_service_interface::ComPrimitiveHandle {
+            module_handle: cll.module_handle,
+            cll_handle: cll.cll_handle,
+            cop_handle: 1,
+        },
+    )
+    .await;
     // The other end's frames carry its request identifier (0x123).
     let first = can_frame(0x123, &[0x01]);
     let second = can_frame(0x123, &[0x02, 0x03]);

@@ -61,10 +61,10 @@ tower = { version = "0.5", default-features = false }
 # Builds and signs the requests to the object server (SigV4 presigned URLs) and parses its XML
 # answers, without a client of its own (ADR-492). Only the RustCrypto signing and the XML actions:
 # no base64, MD5 or JSON parts, and no aws-lc.
-rusty-s3 = { version = "0.11", default-features = false, features = ["rustcrypto", "xml"] }
+rusty-s3 = { version = "0.12", default-features = false, features = ["rustcrypto", "xml"] }
 # The timestamp type of rusty-s3's `signing::sign`, which the hand-written ListMultipartUploads
 # request calls directly. The version rusty-s3 itself uses, so the build holds one copy.
-jiff = { version = "0.2", default-features = false, features = ["std"] }
+jiff = { version = "1.0", default-features = false, features = ["std"] }
 # The XML reader of rusty-s3, used for the ListMultipartUploads answer, which rusty-s3 has no
 # action for (ADR-492). The version rusty-s3 uses.
 instant-xml = "0.7"

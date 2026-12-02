@@ -906,15 +906,17 @@ impl Inner {
                 .map_err(|error| bad(200, Some(Box::new(error))))?;
             let page = xml::parse_uploads(text).ok_or_else(|| bad(200, None))?;
             for entry in page.uploads {
-                let initiated = entry.initiated.parse::<Timestamp>().ok();
+                // A start time that does not parse, or that the system clock cannot hold, did
+                // not read.
+                let initiated = entry
+                    .initiated
+                    .parse::<Timestamp>()
+                    .ok()
+                    .and_then(|time| std::time::SystemTime::try_from(time).ok());
                 let key = ObjectKey::parse(&entry.key).ok();
                 let id = UploadId::parse(&entry.upload_id).ok();
                 match (key, id) {
-                    (Some(key), Some(id)) => found.push(ListedUpload {
-                        key,
-                        id,
-                        initiated: initiated.map(Into::into),
-                    }),
+                    (Some(key), Some(id)) => found.push(ListedUpload { key, id, initiated }),
                     _ => skipped += 1,
                 }
             }

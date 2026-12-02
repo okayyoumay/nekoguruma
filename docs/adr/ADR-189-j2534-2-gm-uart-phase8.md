@@ -1,7 +1,7 @@
 # ADR-189: SAE J2534-2 GM UART Protocol (Phase 8)
 
 **Date:** 2026-08-24
-**Status:** Accepted
+**Status:** Accepted (dispatch of BECOME_MASTER via spawn_blocking superseded by ADR-519)
 **Affects:** `j2534-0404-service/src/service/{resources,names,protocol,rpc_misc,rpc_link,rpc_primitive,service_params,comparam_defaults}.rs`, `j2534-0404-service/src/service.rs`, `j2534-0404-service/src/error.rs`, `j2534-0404-mock/src/lib.rs`, `j2534-0404/src/lib.rs`, `j2534-0404-service/tests/grpc_mock/{gm_uart,harness}.rs`, `docs/j2534-2-support-plan.md`, `j2534-0404-service/docs/implementation-notes.md`, `docs/adr/INDEX.md`
 
 ## Context

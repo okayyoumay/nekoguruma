@@ -91,7 +91,7 @@ Build cause:
 
 Runtime-driver cause:
 
-13. **A runtime timer awaited while a held native call blocks the worker that drives it.** `connect_filter_refusal.rs::auto_mode_joiner_waits_for_the_creators_probe_before_installing` hung forever about one run in thirty: it held `core-linux`'s nextest step for hours three times, until the CI profiles' time limit named it (ADR-404). A's connect blocks a tokio worker in the mock's connect hold, which only the test releases, and the test body waited for the hold to engage with `tokio::time::sleep`. When the blocked worker was the last to drive the runtime's timers and I/O, nothing handed the driver to another worker (tokio does so only when a worker is woken, and the others were parked with nothing to wake them), so the sleep never fired and the hold was never released; gdb on the stuck processes showed no thread in the driver's park. Nothing in the service deadlocks: in production a native call returns once the adapter answers. The test body, which runs on the test's own thread and not on a worker, now waits with `std::thread::sleep`, and checks B with `is_finished` after a fixed sleep instead of `tokio::time::timeout`; spawning B wakes a parked worker, which drives B's connect. The hang reproduced 16 times in 120 parallel runs before the change and passed 150 of 150 after it, and 120 nextest stress runs. A test that holds a native call on a worker without limit must not wait for its release on that runtime's timers or I/O. That a slow native call stalls the runtime's timers for its duration is the existing item on moving native calls to a dedicated thread.
+13. **A runtime timer awaited while a held native call blocks the worker that drives it.** `connect_filter_refusal.rs::auto_mode_joiner_waits_for_the_creators_probe_before_installing` hung forever about one run in thirty: it held `core-linux`'s nextest step for hours three times, until the CI profiles' time limit named it (ADR-404). A's connect blocks a tokio worker in the mock's connect hold, which only the test releases, and the test body waited for the hold to engage with `tokio::time::sleep`. When the blocked worker was the last to drive the runtime's timers and I/O, nothing handed the driver to another worker (tokio does so only when a worker is woken, and the others were parked with nothing to wake them), so the sleep never fired and the hold was never released; gdb on the stuck processes showed no thread in the driver's park. Nothing in the service deadlocks: in production a native call returns once the adapter answers. The test body, which runs on the test's own thread and not on a worker, now waits with `std::thread::sleep`, and checks B with `is_finished` after a fixed sleep instead of `tokio::time::timeout`; spawning B wakes a parked worker, which drives B's connect. The hang reproduced 16 times in 120 parallel runs before the change and passed 150 of 150 after it, and 120 nextest stress runs. A test that holds a native call on a worker without limit must not wait for its release on that runtime's timers or I/O. Native calls now run on a dedicated thread (ADR-519), so a held call no longer stalls the runtime's timers; `ffi_thread.rs::held_native_call_does_not_stall_other_requests_or_timers` holds a connect on a current-thread runtime and waits on a runtime timer, with a watchdog thread that releases the hold so a regression fails the test instead of hanging it. The hop also ends the order the inline calls gave for free: the poll task takes a COP up after the `StartComPrimitive` answer, so a test that starts a receive-only monitor and then injects a frame, or issues `CoptUpdateparam` and then reads the mock or starts a send that binds its addressing at call time, must wait for the COP (`harness::wait_for_cop_executing`, `promote_via_update_param`, `send_data`) instead of relying on the answer. `TestServer::shutdown` waits for the service's shutdown task, because the next server of the same process resets the mock's process-global state and must not meet the previous service's close half done, and `MockBackdoor::open` keeps one mock handle for the life of the process, since the service drops its handle on its native thread after a test has returned.
 
 Probe cause:
 
@@ -6785,14 +6785,11 @@ Phase 12/14 minted theirs:
   `u8`) — not `bytearray_data`, since the proto's `DataItem` oneof has no
   dedicated single-byte variant; no output. This native call's own ~2s
   worst-case blocking wait (clause 11.3.3.2) needs no service-side
-  timeout/cancellation logic, but does need its own dispatch treatment
-  (Codex review finding, PR #98, round 1): unlike every other native call
-  this service issues, all near-instant and so far always awaited directly
-  under `self.api`'s ordinary async `Mutex` guard, `become_master`'s own
-  call runs inside `tokio::task::spawn_blocking`, acquiring `self.api` via
-  `Mutex::blocking_lock` from within that closure instead — a multi-second
-  wait held under the async guard would otherwise tie up a tokio runtime
-  worker thread for the whole duration. `shared_channels` is also released
+  timeout/cancellation logic, but does need its own dispatch treatment:
+  the call is a job on the worker's dedicated native thread
+  (`NativeApi::call`, ADR-519), so the multi-second wait stalls no runtime
+  worker; it replaced a `spawn_blocking` dispatch that took `self.api` with
+  `blocking_lock` (ADR-189). `shared_channels` is also released
   before this call, not held across it, unlike the original round-1
   implementation (it was only needed to resolve `channel_id`). `self.api`'s
   own pre-existing global mutex still serializes this call against every
@@ -6820,7 +6817,7 @@ lied to the caller about having attempted the IOCTL at all.
 **`BECOME_MASTER`-in-flight sibling-join race (round 2, Codex P2 finding,
 PR #98, design-advisor consult).** The `ref_count == 1` gate above is
 checked, `shared_channels` is released, and only then does the ~2s
-blocking native call run inside `spawn_blocking` — leaving a window where
+blocking native call run as a job on the native thread — leaving a window where
 a sibling CLL's `ConnectComLogicalLink` could join the SAME physical
 channel (bumping `ref_count` under its own, separate `shared_channels`
 acquisition in `rpc_link.rs`, which never touches `self.api`) while the
@@ -6830,12 +6827,12 @@ Arc<AtomicBool>` field: set under the SAME `shared_channels` critical
 section as the `ref_count == 1` gate itself (armed atomically with it, so
 no sibling join — which needs this same lock — can land in between), and
 cleared by an RAII guard (`rpc_misc.rs`'s private
-`BecomeMasterInFlightGuard`) constructed as the FIRST statement inside the
-`spawn_blocking` closure — deliberately not in the surrounding async fn —
-so the clear survives every exit path: normal return, a panic/unwind
-inside the native call, and a tonic RPC cancellation of the awaiting async
-future (which does not stop a blocking closure `spawn_blocking` has
-already started running on its own worker thread). Both
+`BecomeMasterInFlightGuard`) created before the `api` lock is awaited and
+moved into the native-thread job, so the clear survives every exit path:
+normal return, a panic/unwind inside the native call, a future dropped
+while it waits for the lock (the job is never submitted), and a dropped
+caller (a submitted job runs to completion whatever happens to its caller,
+and the handler runs as its own task, ADR-519). Both
 existing-channel-join branches now reject a join while the flag is set,
 the same shape as the pre-existing `dead`-channel rejection:
 `rpc_connect_com_logical_link` (`rpc_link.rs`) gets a new check;
@@ -6897,10 +6894,10 @@ received the identical fix (hoisting its own `shared_channels` acquisition
 ahead of the `logical_links` snapshot) without going through
 `require_gm_uart_link`, since its own gate predicate and no-op/reject
 semantics differ. New accepted residual: once `become_master_in_flight` is
-armed and `shared_channels` is dropped for the `spawn_blocking` call, the
+armed and `shared_channels` is dropped for the native call, the
 *requesting* CLL's own disconnect is not blocked by the flag and can race
 its own in-flight bid — bounded by the pre-existing global `self.api`
-mutex (held by the `spawn_blocking` closure), which still serializes
+mutex (held across the native-thread job), which still serializes
 disconnect's own native teardown behind `become_master`'s return, so no
 interleaved hardware calls occur; the bid simply completes on a channel
 that closes immediately after.

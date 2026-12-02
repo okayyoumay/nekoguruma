@@ -1348,23 +1348,12 @@ mod tests {
     /// `__mock_set_stop_periodic_message_error` injection are in it too, so
     /// none of them sees another's injected error. (Untagged callers of
     /// `PassThruStopPeriodicMsg` elsewhere in the crate are not covered.)
-    #[expect(
-        unsafe_code,
-        reason = "loads the mock library and looks up its `__mock_*` test-control symbol; libloading's `Library::new` and `get` are unsafe (ADR-502)"
-    )]
-    fn stop_periodic_call_count() -> usize {
-        let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
-        // SAFETY: the mock cdylib exports `__mock_get_stop_periodic_count_on_current_thread` with the signature the `Symbol` type
-        // below declares, and `lib` stays loaded until the block ends, so the symbol is
-        // valid for every call in it.
-        unsafe {
-            let lib = j2534_0404_sys::libloading::Library::new(&lib_path)
-                .expect("mock library should be loadable");
-            let f: j2534_0404_sys::libloading::Symbol<unsafe extern "system" fn() -> usize> = lib
-                .get(b"__mock_get_stop_periodic_count_on_current_thread\0")
-                .expect("__mock_get_stop_periodic_count_on_current_thread should be exported");
-            f()
-        }
+    async fn stop_periodic_call_count(service: &J2534Service) -> usize {
+        crate::service::native::mock_thread_counter(
+            &service.api,
+            b"__mock_get_stop_periodic_count_on_current_thread\0",
+        )
+        .await
     }
 
     /// Round 18 (Codex review, P1, PR #101, ADR-193 amendment): supersedes
@@ -1374,7 +1363,7 @@ mod tests {
     /// now gets an explicit best-effort `PassThruStopPeriodicMsg` attempt of
     /// its own (see `rpc_module_disconnect`'s own doc comment at the
     /// collection site for the full rationale/precedent this supersedes).
-    /// Proves that attempt actually fires -- `stop_periodic_call_count()`
+    /// Proves that attempt actually fires -- `stop_periodic_call_count(&service).await`
     /// increments by exactly one -- while keeping every pre-existing
     /// assertion from the superseded test unchanged: the call still
     /// succeeds without panicking, and every map this teardown touches still
@@ -1391,7 +1380,7 @@ mod tests {
      {
         let service =
             service_with_a_broadcast_periodic_cll(Some(j2534_0404::PeriodicMessageId(777))).await;
-        let before = stop_periodic_call_count();
+        let before = stop_periodic_call_count(&service).await;
 
         service
             .rpc_module_disconnect(Request::new(
@@ -1408,7 +1397,7 @@ mod tests {
             );
 
         assert_eq!(
-            stop_periodic_call_count(),
+            stop_periodic_call_count(&service).await,
             before + 1,
             "a committed broadcast periodic on a still-live (non-dead) SharedChannel must get \
              exactly one explicit best-effort PassThruStopPeriodicMsg attempt of its own"

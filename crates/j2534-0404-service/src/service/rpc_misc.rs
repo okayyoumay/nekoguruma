@@ -839,26 +839,20 @@ mod unpack_repeat_message_setup_tests {
 const SHORT_TO_GROUND: u32 = 0xFFFF_FFFE;
 
 /// RAII guard clearing [`SharedChannel::become_master_in_flight`]
-/// (ADR-189/Phase 8, Codex review P2 fix, PR #98) -- constructed as the
-/// FIRST statement inside `ioctl_become_master`'s `spawn_blocking` closure,
-/// never in the surrounding async fn. Constructing it there (rather than on
-/// the async side, before `spawn_blocking` is even called) is what makes
-/// the clear survive every exit path that matters:
+/// (ADR-189/Phase 8). `ioctl_become_master` creates it before it awaits the
+/// `api` lock and moves it into the native-thread job (ADR-519 item 6), so
+/// the flag clears on every exit path that matters:
 ///
-/// - normal return from the blocking closure,
+/// - normal return from the job,
 /// - a panic/unwind inside the native `become_master` call (`Drop` runs
 ///   during unwind same as normal return), and
-/// - the awaiting async future being dropped/cancelled by a tonic RPC
-///   cancellation -- once `spawn_blocking` has started running this
-///   closure on its own worker thread, dropping the `JoinHandle`'s async
-///   side does NOT stop or unwind the blocking closure itself, so this
-///   guard still runs its `Drop` when the closure eventually finishes,
-///   even though nothing async-side is left awaiting the result. An
-///   async-side guard (constructed before `spawn_blocking`, dropped when
-///   that outer future is dropped) would clear the flag the instant the
-///   RPC is cancelled -- while the native call could still be genuinely
-///   in flight on its worker thread -- reopening exactly the race this
-///   flag exists to close.
+/// - the future being dropped while it waits for the lock, when the job is
+///   never submitted.
+///
+/// Once the job is submitted it runs to completion whatever happens to the
+/// caller, and the guard moves with it, so a cancelled caller cannot clear
+/// the flag while the native call is still in flight -- the race the flag
+/// exists to close.
 struct BecomeMasterInFlightGuard(Arc<AtomicBool>);
 
 impl Drop for BecomeMasterInFlightGuard {
@@ -3983,24 +3977,14 @@ impl J2534Service {
     /// left to `map_native_error_for_link`'s existing generic mapping -- no
     /// protocol-specific error-code handling, per ADR-189.
     ///
-    /// Codex review finding (P2, PR #98): unlike every other native call in
-    /// this service, whose duration is near-instant, this one has a
-    /// documented multi-second worst case -- issuing it the ordinary way
-    /// (`self.api.lock().await`, held across the call) would tie up a tokio
-    /// worker thread for up to ~2s AND (since `shared_channels` was still
-    /// held too) block every other RPC needing either lock, including
-    /// unrelated channels' connects/disconnects. Fixed by resolving
-    /// `channel_id` and releasing `shared_channels` first, then running the
-    /// native call itself inside `spawn_blocking` (off the async runtime's
-    /// worker pool), acquiring `self.api` via `Mutex::blocking_lock` from
-    /// within that blocking closure rather than holding an async guard
-    /// across it -- the first native call in this codebase needing this
-    /// treatment (see ADR-189's own Consequences for why the pre-existing
-    /// global `self.api` mutex itself still serializes this call against
-    /// every other native call for its own ~2s duration, same as it always
-    /// has for every native call; only the artificially-added extra cost
-    /// this function itself introduced -- the worker-thread block and the
-    /// unnecessary `shared_channels` hold -- is what this fix removes).
+    /// This call has a documented multi-second worst case, so it releases
+    /// `shared_channels` after resolving `channel_id` instead of holding it
+    /// across the call, which would block every other RPC needing it,
+    /// including unrelated channels' connects/disconnects. The native call
+    /// is a job on the worker's native thread (`NativeApi::call`, ADR-519),
+    /// so the wait stalls no runtime worker either. The global `self.api`
+    /// mutex still serializes this call against every other native call for
+    /// its duration (see ADR-189's Consequences).
     ///
     /// design-advisor consult (Codex P2 finding, PR #98 round 2): the
     /// gate-then-release-then-call shape above still left a window between
@@ -4013,11 +3997,11 @@ impl J2534Service {
     /// `SharedChannel::become_master_in_flight`: set under the SAME
     /// `shared_channels` critical section as the `ref_count == 1` gate
     /// itself (so the two are checked and armed atomically), cleared by an
-    /// RAII guard ([`BecomeMasterInFlightGuard`]) constructed as the first
-    /// statement inside the `spawn_blocking` closure -- not in this async
-    /// fn -- so it clears on normal return, on panic/unwind, and even if
-    /// this RPC's own future is later dropped/cancelled by the caller
-    /// before `spawn_blocking` resolves. Both join branches
+    /// RAII guard ([`BecomeMasterInFlightGuard`]) created before the `api`
+    /// lock is awaited and moved into the native-thread job -- so it clears
+    /// on normal return, on panic/unwind, and when this RPC's own future is
+    /// dropped before the job is submitted, but not while a submitted job is
+    /// still running. Both join branches
     /// (`rpc_connect_com_logical_link`; `ensure_uudt_companion_channel` is
     /// confirmed unreachable for a GM_UART_PS channel, see that function's
     /// own `channel_key` -- always CAN-keyed) reject a join while the flag
@@ -4106,24 +4090,21 @@ impl J2534Service {
                 None => return Ok(()),
             }
         };
-        let api = self.api.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            // Constructed FIRST, before anything else in this blocking
-            // closure: guarantees `become_master_in_flight` clears on every
-            // exit path (normal return, native-call panic/unwind, or the
-            // closure simply never being cancelled once spawn_blocking has
-            // started it -- unlike an async-side guard, which tonic RPC
-            // cancellation could drop before this closure even runs).
-            let _guard = BecomeMasterInFlightGuard(in_flight_flag);
-            let api = api.blocking_lock();
-            api.become_master(channel_id, poll_id)
-        })
-        .await
-        .map_err(|err| {
-            Status::internal(format!(
-                "PDU_IOCTL_BECOME_MASTER's blocking native call panicked: {err}"
-            ))
-        })?;
+        // Created before the `api` lock is awaited and moved into the job: the
+        // flag clears when the job ends (normal return or panic), and when the
+        // job is never submitted because this future was dropped while
+        // waiting for the lock. A cancelled caller cannot clear it while the
+        // native call is still running (ADR-189, ADR-519 item 6).
+        let guard = BecomeMasterInFlightGuard(in_flight_flag);
+        let result = self
+            .api
+            .lock()
+            .await
+            .call(move |api| {
+                let _guard = guard;
+                api.become_master(channel_id, poll_id)
+            })
+            .await;
         result.map_err(|err| {
             map_native_error_for_link("PassThruIoctl BECOME_MASTER", &err, last_error)
         })
@@ -10125,7 +10106,6 @@ mod clear_periodic_msgs_epoch_gating_tests {
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::sync::Arc;
 
-    use j2534_0404_sys::libloading::{Library, Symbol};
     use tokio::sync::Mutex;
     use tonic::Request;
 
@@ -10803,22 +10783,12 @@ mod clear_periodic_msgs_epoch_gating_tests {
     /// channel before returning `no_error()` -- so this counter is the only
     /// available signal for whether `ioctl_clear_tx_queue`'s native call was
     /// actually reached.
-    #[expect(
-        unsafe_code,
-        reason = "loads the mock library and looks up its `__mock_*` test-control symbol; libloading's `Library::new` and `get` are unsafe (ADR-502)"
-    )]
-    fn clear_tx_buffer_count() -> usize {
-        let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
-        // SAFETY: the mock cdylib exports `__mock_get_clear_tx_buffer_count_on_current_thread` with the signature the `Symbol` type
-        // below declares, and `lib` stays loaded until the block ends, so the symbol is
-        // valid for every call in it.
-        unsafe {
-            let lib = Library::new(&lib_path).expect("mock library should be loadable");
-            let f: Symbol<unsafe extern "system" fn() -> usize> = lib
-                .get(b"__mock_get_clear_tx_buffer_count_on_current_thread\0")
-                .expect("__mock_get_clear_tx_buffer_count_on_current_thread should be exported");
-            f()
-        }
+    async fn clear_tx_buffer_count(service: &J2534Service) -> usize {
+        crate::service::native::mock_thread_counter(
+            &service.api,
+            b"__mock_get_clear_tx_buffer_count_on_current_thread\0",
+        )
+        .await
     }
 
     /// Regression test for `edge-case-hunter` finding #2 (PR #105 close-out
@@ -10843,12 +10813,12 @@ mod clear_periodic_msgs_epoch_gating_tests {
 
         let service = service_with_link(link, 0, Some(sc)).await;
 
-        let before = clear_tx_buffer_count();
+        let before = clear_tx_buffer_count(&service).await;
         service
             .rpc_io_ctl(clear_tx_queue_request(TEST_CLL))
             .await
             .expect("CLEAR_TX_QUEUE must still succeed as a no-op on a hard-errored CLL");
-        let after = clear_tx_buffer_count();
+        let after = clear_tx_buffer_count(&service).await;
         assert_eq!(
             before, after,
             "a hard-errored CLL's retained channel_key must not reach the native \
@@ -10889,7 +10859,7 @@ mod clear_periodic_msgs_epoch_gating_tests {
     /// Regression test for `edge-case-hunter` finding #2 (PR #105 close-out
     /// backlog entry, fixed here), covering `require_gm_uart_link`'s shared
     /// `connected` gate via `ioctl_set_poll_response` (simpler input
-    /// requirements than `ioctl_become_master`'s `spawn_blocking`/in-flight
+    /// requirements than `ioctl_become_master`'s native-thread/in-flight
     /// machinery -- this file's own "one test for a shared mechanism is
     /// enough" convention, matching how `legacy_ioctl_rejects_a_hard_
     /// errored_cll_despite_its_retained_channel_key` above covers all 4

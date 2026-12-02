@@ -416,11 +416,13 @@ pub fn expected_value(kind: ExpectedKind, expected: &[u8]) -> Option<PhysicalVal
     match kind {
         ExpectedKind::Bytes => Some(PhysicalValue::Bytes(expected.to_vec())),
         ExpectedKind::Unsigned => big_endian(expected).map(PhysicalValue::Unsigned),
-        ExpectedKind::Signed => big_endian(expected).map(|raw| {
-            // Sign-extend from the width `expected` was written in.
-            let shift = 64 - 8 * expected.len() as u32;
-            PhysicalValue::Signed(((raw << shift) as i64) >> shift)
-        }),
+        ExpectedKind::Signed => {
+            let raw = big_endian(expected)?;
+            // Sign-extend from the width `expected` was written in; `big_endian` took at most
+            // 8 bytes, so the width is 64 bits at most and the length fits a u32.
+            let shift = 64 - 8 * u32::try_from(expected.len()).ok()?;
+            Some(PhysicalValue::Signed((raw << shift).cast_signed() >> shift))
+        }
     }
 }
 
@@ -845,7 +847,13 @@ fn whole(field: &Field<'_>, seen: Seen, reason: &'static str) -> Result<u64, Dec
             source,
         }),
         Some(Number::Float(f)) if f >= 0.0 && f.fract() == 0.0 && f < u64::MAX as f64 => {
-            Ok(f as u64)
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "the guard keeps f whole, at least 0 and below 2^64"
+            )]
+            let n = f as u64;
+            Ok(n)
         }
         Some(Number::Float(_)) => Err(invalid(field, reason)),
         None => Err(plan(field, "a referenced field that is not numeric")),
@@ -912,7 +920,7 @@ impl Key {
     fn within(self, lower: i64, upper: i64) -> bool {
         match self {
             Key::Signed(k) => lower <= k && k <= upper,
-            Key::Unsigned(k) => (lower as u64) <= k && k <= (upper as u64),
+            Key::Unsigned(k) => lower.cast_unsigned() <= k && k <= upper.cast_unsigned(),
         }
     }
 }
@@ -1005,13 +1013,18 @@ fn extract_with_width(
             let raw = extract_bits(field, message, byte, bit, width)?;
             let shift = 64 - width;
             // Sign-extend from the field's top bit.
-            PhysicalValue::Signed(((raw << shift) as i64) >> shift)
+            PhysicalValue::Signed((raw << shift).cast_signed() >> shift)
         }
         DataKind::Float => {
             check_width(field, width == 32 || width == 64)?;
             let raw = extract_bits(field, message, byte, bit, width)?;
             PhysicalValue::Float(if width == 32 {
-                f64::from(f32::from_bits(raw as u32))
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "extract_bits masks the value to width = 32 bits"
+                )]
+                let single = raw as u32;
+                f64::from(f32::from_bits(single))
             } else {
                 f64::from_bits(raw)
             })
@@ -1069,13 +1082,18 @@ fn extract_bits(
     } else {
         (1u64 << width) - 1
     };
-    Ok(((normalized >> bit) as u64) & mask)
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the mask keeps at most 64 bits, so the bits above them that the cast drops are cleared anyway"
+    )]
+    let shifted = (normalized >> bit) as u64;
+    Ok(shifted & mask)
 }
 
 /// The number of bytes a value of `width` bits touches when it starts at bit position `bit`.
 fn byte_count(bit: u32, width: u32) -> usize {
-    // At most (7 + 2^32 - 1) / 8 rounded up, which fits in a u32.
-    as_usize((u64::from(bit) + u64::from(width)).div_ceil(8) as u32)
+    // At most (7 + 2^32 - 1) / 8 rounded up; a count a usize cannot hold reaches past any message.
+    usize::try_from((u64::from(bit) + u64::from(width)).div_ceil(8)).unwrap_or(usize::MAX)
 }
 
 /// A `FromField` length: the physical value of the field `length_field_id`, in bits, decoded

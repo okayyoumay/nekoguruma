@@ -505,6 +505,13 @@ pub const PLAIN_PROCEDURE_STAGE: u32 = u32::MAX;
 /// flash session, and an ECU has a handful of those at most.
 pub const MAX_FLASH_RECOVERIES: usize = 64;
 
+/// The position of the instruction at `index`. Positions are `u32`, so a larger index saturates.
+/// Loading does not refuse such a program, but [`crate::Vm::check_state`] does before it runs,
+/// so a saturated position is never used to run one.
+fn position(index: usize) -> u32 {
+    u32::try_from(index).unwrap_or(u32::MAX)
+}
+
 fn is_erase(op: Option<&Op>) -> bool {
     matches!(
         op,
@@ -617,13 +624,13 @@ impl Program {
                     .and_then(|bytes| std::str::from_utf8(bytes).ok())
                     .is_some_and(|text| (1..=MAX_FAILURE_CODE_LEN).contains(&text.len()))
             {
-                return Err(ProgramError::BadFailureCode { pc: pc as u32 });
+                return Err(ProgramError::BadFailureCode { pc: position(pc) });
             }
             if let Op::SelectTarget { target } = op
                 && usize::from(*target) >= self.target_count()
             {
                 return Err(ProgramError::TargetOutOfRange {
-                    pc: pc as u32,
+                    pc: position(pc),
                     target: *target,
                 });
             }
@@ -637,7 +644,7 @@ impl Program {
                     .and_then(|bytes| crate::hmi::decode_template(bytes).ok())
                     .is_some_and(|template| crate::hmi_template_fits(op, &template))
             {
-                return Err(ProgramError::BadHmiForm { pc: pc as u32 });
+                return Err(ProgramError::BadHmiForm { pc: position(pc) });
             }
         }
         // The overlap checks below would read a reversed section as empty.
@@ -698,7 +705,7 @@ impl Program {
         }
 
         for (index, op) in self.code.iter().enumerate() {
-            let pc = index as u32;
+            let pc = position(index);
             let in_transfer = self.flash.iter().any(|plan| {
                 (plan.boundaries.erase_pc..=plan.boundaries.transfer_exit_pc).contains(&pc)
             });
@@ -780,7 +787,7 @@ impl Program {
         {
             return Err(ProgramError::VinOffFirstAccessTarget {
                 target,
-                first_access_target: first as u8,
+                first_access_target: u8::try_from(first).unwrap_or(u8::MAX),
             });
         }
         for (kind, precondition) in self.preconditions.declared() {
@@ -1049,7 +1056,7 @@ impl Program {
                 });
             }
         }
-        let all = ((1u16 << self.target_count()) - 1) as u8;
+        let all = u8::try_from((1u16 << self.target_count()) - 1).unwrap_or(u8::MAX);
         let width = (b.erase_pc - b.entry_pc + 1) as usize;
         // 0 = not reached yet.
         let mut states = vec![0u8; width];
@@ -1100,7 +1107,7 @@ impl Program {
         let len = self.code.len();
         let mut predecessors = vec![Vec::new(); len];
         for (index, op) in self.code.iter().enumerate() {
-            let pc = index as u32;
+            let pc = position(index);
             for next in successors(op, pc).into_iter().flatten() {
                 if (next as usize) < len {
                     predecessors[next as usize].push(pc);
@@ -1108,7 +1115,7 @@ impl Program {
             }
         }
         let mut reaches = vec![false; len];
-        let mut pending: Vec<u32> = (0..len as u32).filter(|&pc| target(pc)).collect();
+        let mut pending: Vec<u32> = (0..position(len)).filter(|&pc| target(pc)).collect();
         for &pc in &pending {
             reaches[pc as usize] = true;
         }
@@ -1131,7 +1138,7 @@ impl Program {
             .find(|&pc| matches!(self.code[pc as usize], Op::ServiceRequest { service: 0x34 }))
             .unwrap_or(b.erase_pc);
         for (index, op) in self.code.iter().enumerate() {
-            let pc = index as u32;
+            let pc = position(index);
             let from_inside = inside(pc);
             // Neither a jump nor a call may take execution from at or after the recovery
             // point back before it: the pc would no longer order the interruption point.
@@ -1188,7 +1195,7 @@ impl Program {
             {
                 return Err(ProgramError::PlanInSubroutine {
                     flash_session,
-                    pc: index as u32,
+                    pc: position(index),
                 });
             }
         }

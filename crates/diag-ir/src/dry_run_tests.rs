@@ -947,7 +947,7 @@ fn in_plan(mut ops: Vec<Op>) -> Program {
         FlashRecovery, IdentitySources, NoApplication, RecoveryBoundaries, RecoveryRequired,
         RecoveryTiming, Source,
     };
-    let erase = ops.len() as u32 + 1;
+    let erase = u32::try_from(ops.len()).unwrap() + 1;
     ops.extend([
         Op::PushBytes(0),
         Op::RoutineControl { routine: 1, sub: 1 },
@@ -1053,7 +1053,7 @@ fn flash_blocks_are_not_charged_to_the_report() {
     // Eight blocks of the most one block holds are 128 MiB, twice the report's budget.
     let buf = flash_document(crate::declaration::FlashSegmentT {
         length: (crate::MAX_BYTES_LEN * 8) as u64,
-        block_size: crate::MAX_BYTES_LEN as u32,
+        block_size: u32::try_from(crate::MAX_BYTES_LEN).unwrap(),
         ..Default::default()
     });
     let mut code = Vec::new();
@@ -1548,7 +1548,7 @@ fn security_access_with(at: usize, inserted: &[Op]) -> Program {
         if let Op::JumpIfFalse(target) = op
             && *target as usize >= at
         {
-            *target += inserted.len() as u32;
+            *target += u32::try_from(inserted.len()).unwrap();
         }
     }
     code.splice(at..at, inserted.iter().cloned());
@@ -1562,7 +1562,7 @@ fn a_scripted_seed_addresses_one_target() {
     let first = security_access_program();
     let mut code = Vec::new();
     let expand = |code: &mut Vec<Op>| {
-        let shift = code.len() as u32;
+        let shift = u32::try_from(code.len()).unwrap();
         code.extend(first.code.iter().map(|op| match op {
             Op::JumpIfFalse(target) => Op::JumpIfFalse(target + shift),
             other => other.clone(),
@@ -1611,7 +1611,7 @@ fn a_select_target_past_the_budget_leaves_the_report_pc_on_it() {
     for _ in 0..8 {
         code.extend([Op::PushBytes(0), Op::LogFromStack { level: 1 }]);
     }
-    let select = code.len() as u32;
+    let select = u32::try_from(code.len()).unwrap();
     code.push(Op::SelectTarget { target: 1 });
     code.push(Op::Wait { millis: 1 });
     let program = program_with_targets(code, vec![message.into_bytes()], 2);

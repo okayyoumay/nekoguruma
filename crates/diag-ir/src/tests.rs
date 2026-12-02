@@ -2989,7 +2989,7 @@ fn reached(code: Vec<Op>, pc: u32, return_pcs: &[u32]) -> Vec<u32> {
         .iter()
         .enumerate()
         .filter(|(_, reached)| **reached)
-        .map(|(pc, _)| pc as u32)
+        .map(|(pc, _)| u32::try_from(pc).unwrap())
         .collect()
 }
 
@@ -3971,6 +3971,7 @@ mod flash_block {
     /// offset range, session 6 one whose end passes it, and session 7 a segment with a block
     /// longer than a byte string may be and a short one with such a block size.
     fn document() -> Vec<u8> {
+        let too_long = u32::try_from(MAX_BYTES_LEN).unwrap() + 1;
         encode_ecu_document(&EcuDocumentT {
             schema_version: IR_SCHEMA_VERSION,
             definition_id: None,
@@ -3997,8 +3998,8 @@ mod flash_block {
                     FlashSessionT {
                         id: 7,
                         segments: Some(vec![
-                            segment(0, MAX_BYTES_LEN as u64 + 1, MAX_BYTES_LEN as u32 + 1),
-                            segment(0, 6, MAX_BYTES_LEN as u32 + 1),
+                            segment(0, MAX_BYTES_LEN as u64 + 1, too_long),
+                            segment(0, 6, too_long),
                         ]),
                         ..Default::default()
                     },
@@ -4059,7 +4060,9 @@ mod flash_block {
     fn each_block_has_its_offset_and_length_and_the_last_may_be_shorter() {
         for (index, offset, len) in [(0, 100, 4), (1, 104, 4), (2, 108, 2)] {
             let mut host = MockHost::default();
-            let expected: Vec<u8> = (offset..offset + len).map(|n| (n % 251) as u8).collect();
+            let expected: Vec<u8> = (offset..offset + len)
+                .map(|n| u8::try_from(n % 251).unwrap())
+                .collect();
             assert_eq!(
                 block(4, 0, index, &mut host),
                 Ok(Value::Bytes(expected)),
@@ -5159,9 +5162,10 @@ fn a_finished_state_tells_the_host_nothing() {
 
 #[test]
 fn too_many_targets_are_refused() {
-    let at_limit = prog_with_targets(MAX_TARGETS as u8, Vec::new(), Vec::new());
+    let limit = u8::try_from(MAX_TARGETS).unwrap();
+    let at_limit = prog_with_targets(limit, Vec::new(), Vec::new());
     assert_eq!(at_limit.validate(), Ok(()));
-    let program = prog_with_targets(MAX_TARGETS as u8 + 1, Vec::new(), Vec::new());
+    let program = prog_with_targets(limit + 1, Vec::new(), Vec::new());
     assert_eq!(
         program.validate(),
         Err(ProgramError::TooManyTargets {
@@ -5200,7 +5204,7 @@ fn declared_targets(access: &[bool]) -> Program {
         .enumerate()
         .map(|(index, &access)| Target {
             access,
-            declarations: [index as u8 + 1; 32],
+            declarations: [u8::try_from(index).unwrap() + 1; 32],
         })
         .collect();
     // The plan (entry 0) selects its target first (ADR-412).
@@ -5482,14 +5486,14 @@ fn sel(target: u8) -> Op {
 /// A two-target program (plan on `plan_target`) whose code is `pre`, the erase, RequestDownload,
 /// RequestTransferExit and `post`, with the plan spanning all of it from instruction 0.
 fn plan_with_target_ops(pre: Vec<Op>, post: Vec<Op>, plan_target: u8) -> Program {
-    let erase = pre.len() as u32;
+    let erase = u32::try_from(pre.len()).unwrap();
     let mut code = pre;
     code.push(Op::RoutineControl { routine: 1, sub: 1 });
     code.push(Op::ServiceRequest { service: 0x34 });
     code.push(Op::ServiceRequest { service: 0x37 });
-    let exit = code.len() as u32 - 1;
+    let exit = u32::try_from(code.len()).unwrap() - 1;
     code.extend(post);
-    let end = code.len() as u32;
+    let end = u32::try_from(code.len()).unwrap();
     code.push(Op::Pop);
     let mut program = declared_targets(&[false, false]);
     program.code = code;

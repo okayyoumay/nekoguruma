@@ -2069,7 +2069,10 @@ the VCI plugged in again, takes the same restart order and completes. When the V
 unplugged at the next run, its worker cannot open the device (`ERR_DEVICE_NOT_CONNECTED`), so the
 run ends in `JobError::Link` before its link opens: nothing is sent, no resume is counted, the
 journal is unchanged and the guards are given back still held; the run after it, with the VCI
-back, completes the job. Three more tests kill the
+back, completes the job. Another interrupts the run in the wait after that block: the ECU drops
+one answer to the worker's tester-present, so the run ends there in `HostError::SessionLost`
+(ADR-420 item 8), keeping its guards and its journal, and the next run takes the same restart
+order and completes. Three more tests kill the
 agent after RequestTransferExit was sent: before its response was recorded, after it but before the
 post-transfer step ran, and after the post-transfer step was sent but before its response was
 recorded. The restart's teardown is passive (no ECUReset), and it redoes

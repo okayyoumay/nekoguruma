@@ -1,5 +1,6 @@
 use super::{
     EcuUniqueRespEntry, comparam_support, discovery, events,
+    native::NativeApi,
     rpc_link::{InstallFilterFailure, install_client_message_filters, install_pass_all_filter},
     rpc_primitive,
     rpc_primitive::tx_flag_bit_to_j2534,
@@ -2402,7 +2403,12 @@ impl J2534Service {
                 // locked across the `self.logical_links.lock().await` below --
                 // deadlock-prone if any code elsewhere acquires them in the opposite
                 // order.
-                let result = self.api.lock().await.clear_rx_buffer(channel_id);
+                let result = self
+                    .api
+                    .lock()
+                    .await
+                    .call(move |api| api.clear_rx_buffer(channel_id))
+                    .await;
                 drop(chans);
                 if let Err(err) = result {
                     let last_error = self
@@ -2419,7 +2425,12 @@ impl J2534Service {
                 }
             }
             id if id == j2534_0404::CLEAR_TX_BUFFER => {
-                let result = self.api.lock().await.clear_tx_buffer(channel_id);
+                let result = self
+                    .api
+                    .lock()
+                    .await
+                    .call(move |api| api.clear_tx_buffer(channel_id))
+                    .await;
                 drop(chans);
                 if let Err(err) = result {
                     let last_error = self
@@ -2449,20 +2460,22 @@ impl J2534Service {
                 // reason for this ioctl's error path to hold `self.api`
                 // any longer than the native call itself needs it).
                 let clear_result = {
-                    let api = self.api.lock().await;
-                    api.clear_periodic_messages(channel_id).map(|()| {
-                        // The bump happens only on a successful clear -- an
-                        // `Err` returns early below, matching the existing
-                        // control flow exactly. `clear_generation` is this
-                        // clear's own post-increment value: a committed
-                        // `Tp20BroadcastPeriodic::started_epoch` (or leaked
-                        // id's paired epoch) strictly less than it started
-                        // before this clear's native call and is therefore
-                        // provably already gone device-side.
-                        self.periodic_clear_epoch
-                            .fetch_add(1, portable_atomic::Ordering::Relaxed)
-                            + 1
-                    })
+                    let mut api = self.api.lock().await;
+                    api.call(move |api| api.clear_periodic_messages(channel_id))
+                        .await
+                        .map(|()| {
+                            // The bump happens only on a successful clear -- an
+                            // `Err` returns early below, matching the existing
+                            // control flow exactly. `clear_generation` is this
+                            // clear's own post-increment value: a committed
+                            // `Tp20BroadcastPeriodic::started_epoch` (or leaked
+                            // id's paired epoch) strictly less than it started
+                            // before this clear's native call and is therefore
+                            // provably already gone device-side.
+                            self.periodic_clear_epoch
+                                .fetch_add(1, portable_atomic::Ordering::Relaxed)
+                                + 1
+                        })
                 };
                 // TOCTOU fix: `chans` (the outer prologue's `shared_channels` guard,
                 // held since before `channel_id` resolution) is no longer needed once
@@ -2756,8 +2769,11 @@ impl J2534Service {
                 // fix) -- this arm is the first to potentially need it after
                 // the match, so no separate re-acquisition is needed.
                 {
-                    let api = self.api.lock().await;
-                    if let Err(err) = api.clear_message_filters(channel_id) {
+                    let mut api = self.api.lock().await;
+                    if let Err(err) = api
+                        .call(move |api| api.clear_message_filters(channel_id))
+                        .await
+                    {
                         drop(api);
                         // Drop `chans` here, before the `logical_links` read
                         // below, on the failure path only (`edge-case-hunter`
@@ -2878,9 +2894,12 @@ impl J2534Service {
                             }
                         }
                     };
-                    let api = self.api.lock().await;
-                    if let Err(err) =
-                        install_pass_all_filter(&api, channel_id, j2534_proto_id, connect_flags)
+                    let mut api = self.api.lock().await;
+                    if let Err(err) = api
+                        .call(move |api| {
+                            install_pass_all_filter(api, channel_id, j2534_proto_id, connect_flags)
+                        })
+                        .await
                     {
                         warn!(channel_id = ?channel_id, %err, "CLEAR_MSG_FILTERS: failed to re-install pass-all filter");
                     }
@@ -3048,25 +3067,33 @@ impl J2534Service {
         // pointer is not. Acquiring the lock first keeps `command`'s entire
         // lifetime on this side of that await, so this function's generated
         // future stays `Send` with no `unsafe impl Send` needed.
-        let api = self.api.lock().await;
-        let mut command = VendorIoCtl::new(
-            cmd_id,
-            request.wrapped,
-            request.input,
-            output_capacity,
-            raw_input_bytes,
-            raw_output_bytes,
-        );
+        let mut api = self.api.lock().await;
+        // `command` is built and consumed inside the closure, so the raw
+        // pointers it owns never cross the `call` boundary; only the output
+        // bytes come back.
+        let (wrapped, input) = (request.wrapped, request.input);
+        let result = api
+            .call(move |api| {
+                let mut command = VendorIoCtl::new(
+                    cmd_id,
+                    wrapped,
+                    input,
+                    output_capacity,
+                    raw_input_bytes,
+                    raw_output_bytes,
+                );
 
-        // Safety: `command` owns every buffer its `input_ptr`/`output_ptr`
-        // point into (see `VendorIoCtl`'s own doc comment); none of those
-        // buffers are resized for the rest of this function, so the
-        // pointers handed to the native call stay valid for its entire
-        // duration.
-        unsafe { api.ioctl(handle, &mut command) }?;
+                // Safety: `command` owns every buffer its `input_ptr`/`output_ptr`
+                // point into (see `VendorIoCtl`'s own doc comment); none of those
+                // buffers are resized for the rest of this closure, so the
+                // pointers handed to the native call stay valid for its entire
+                // duration.
+                unsafe { api.ioctl(handle, &mut command) }?;
+                Ok(command.into_output_bytes())
+            })
+            .await;
         drop(api);
-
-        let bytes = command.into_output_bytes();
+        let bytes = result?;
         Ok(bytes.map(|data| vci_service_interface::DataItem {
             data: Some(vci_service_interface::data_item::Data::BytearrayData(
                 vci_service_interface::IoBytearray { data },
@@ -3264,7 +3291,7 @@ impl J2534Service {
 
         for (&channel_id, group) in &by_channel {
             let chans = self.shared_channels.lock().await;
-            let api = self.api.lock().await;
+            let mut api = self.api.lock().await;
             let matching: Vec<&ResetTarget> = {
                 let links = self.logical_links.lock().await;
                 group
@@ -3302,7 +3329,10 @@ impl J2534Service {
                 let mut failed: HashMap<u32, Vec<MessageFilterId>> = HashMap::new();
                 for (filter_number, filter_ids) in &target.filters {
                     for &filter_id in filter_ids {
-                        if let Err(err) = api.stop_message_filter(channel_id, filter_id) {
+                        if let Err(err) = api
+                            .call(move |api| api.stop_message_filter(channel_id, filter_id))
+                            .await
+                        {
                             warn!(
                                 cll_handle = target.cll_handle,
                                 filter_number = *filter_number,
@@ -3324,8 +3354,8 @@ impl J2534Service {
             // (never the filter stops above) when a sibling's traffic would
             // otherwise be destroyed.
             if !matching.is_empty() && occupancy_unchanged {
-                let _ = api.clear_rx_buffer(channel_id);
-                let _ = api.clear_tx_buffer(channel_id);
+                let _ = api.call(move |api| api.clear_rx_buffer(channel_id)).await;
+                let _ = api.call(move |api| api.clear_tx_buffer(channel_id)).await;
             }
 
             drop(api);
@@ -3661,8 +3691,8 @@ impl J2534Service {
                 // cancellation, lock cycles above) separate entry from this call,
                 // any of which the poll task could race a hard-error update into
                 // (Codex review, edge-case-hunter follow-up, ADR-105).
-                let api = self.api.lock().await;
-                let result = api.clear_tx_buffer(channel_id);
+                let mut api = self.api.lock().await;
+                let result = api.call(move |api| api.clear_tx_buffer(channel_id)).await;
                 drop(api);
                 drop(chans);
                 if let Err(err) = result {
@@ -3828,12 +3858,16 @@ impl J2534Service {
             return Ok(());
         };
 
-        let api = self.api.lock().await;
-        let result = if high_speed {
-            api.sw_can_hs(channel_id)
-        } else {
-            api.sw_can_ns(channel_id)
-        };
+        let mut api = self.api.lock().await;
+        let result = api
+            .call(move |api| {
+                if high_speed {
+                    api.sw_can_hs(channel_id)
+                } else {
+                    api.sw_can_ns(channel_id)
+                }
+            })
+            .await;
         drop(api);
         drop(chans);
         result.map_err(|err| {
@@ -3924,8 +3958,10 @@ impl J2534Service {
             }
             None => return Ok(()),
         };
-        let api = self.api.lock().await;
-        let result = api.set_poll_response(channel_id, &poll_response);
+        let mut api = self.api.lock().await;
+        let result = api
+            .call(move |api| api.set_poll_response(channel_id, &poll_response))
+            .await;
         drop(api);
         drop(chans);
         result.map_err(|err| {
@@ -4183,8 +4219,10 @@ impl J2534Service {
             ));
         };
 
-        let api = self.api.lock().await;
-        let result = api.get_ndis_adapter_info(channel_id);
+        let mut api = self.api.lock().await;
+        let result = api
+            .call(move |api| api.get_ndis_adapter_info(channel_id))
+            .await;
         drop(api);
         drop(chans);
         result.map_err(|err| {
@@ -4305,10 +4343,13 @@ impl J2534Service {
         }) else {
             return;
         };
-        let api = self.api.lock().await;
+        let mut api = self.api.lock().await;
         let mut still_leaked = Vec::new();
         for msg_id in pending {
-            if let Err(err) = api.stop_repeat_message(channel_id, msg_id) {
+            if let Err(err) = api
+                .call(move |api| api.stop_repeat_message(channel_id, msg_id))
+                .await
+            {
                 // Finding F (Codex review, ADR-165 PR #42 round 3):
                 // ERR_INVALID_MSG_ID specifically means the device has
                 // already forgotten this slot (e.g. a `Condition == 1` slot
@@ -5624,8 +5665,10 @@ impl J2534Service {
             pattern,
         );
 
-        let api = self.api.lock().await;
-        let result = api.start_repeat_message(channel_id, &mut native_setup);
+        let mut api = self.api.lock().await;
+        let result = api
+            .call(move |api| api.start_repeat_message(channel_id, &mut native_setup))
+            .await;
         drop(api);
         let msg_id = result.map_err(|err| {
             map_native_error_for_link("PassThruIoctl START_REPEAT_MESSAGE", &err, last_error)
@@ -5702,31 +5745,39 @@ impl J2534Service {
     /// status-1 (live, Table 53) or an inconclusive `Err` (fail closed,
     /// since a wrong grant during autonomous device TX is the asymmetric
     /// harm) -- a status-0 id contributes `false`.
-    pub(super) fn prune_stale_repeat_message_ids(
-        api: &J2534Api0404,
+    pub(super) async fn prune_stale_repeat_message_ids(
+        api: &mut NativeApi,
         channel_id: ChannelId,
         ids: &mut Vec<u32>,
     ) -> bool {
-        let mut any_blocking = false;
-        ids.retain(
-            |&msg_id| match api.query_repeat_message(channel_id, msg_id) {
-                Ok(status) => {
-                    if status != 0 {
-                        any_blocking = true;
-                    }
-                    true
-                }
-                Err(j2534_0404::Error::ApiStatus { code, .. })
-                    if code.as_u32() == j2534_0404::ERR_INVALID_MSG_ID =>
-                {
-                    false
-                }
-                Err(_) => {
-                    any_blocking = true;
-                    true
-                }
-            },
-        );
+        // The queries run in one job; the id list moves in and back out.
+        let mut owned_ids = std::mem::take(ids);
+        let (any_blocking, owned_ids) = api
+            .call(move |api| {
+                let mut any_blocking = false;
+                owned_ids.retain(
+                    |&msg_id| match api.query_repeat_message(channel_id, msg_id) {
+                        Ok(status) => {
+                            if status != 0 {
+                                any_blocking = true;
+                            }
+                            true
+                        }
+                        Err(j2534_0404::Error::ApiStatus { code, .. })
+                            if code.as_u32() == j2534_0404::ERR_INVALID_MSG_ID =>
+                        {
+                            false
+                        }
+                        Err(_) => {
+                            any_blocking = true;
+                            true
+                        }
+                    },
+                );
+                (any_blocking, owned_ids)
+            })
+            .await;
+        *ids = owned_ids;
         any_blocking
     }
 
@@ -5755,37 +5806,43 @@ impl J2534Service {
     /// failed-stop keeps its original `started_epoch` for the NEXT
     /// `CLEAR_PERIODIC_MSGS`' own `clear_generation` gate to judge
     /// correctly, rather than losing that provenance here.
-    pub(super) fn retry_leaked_periodic_message_stops(
-        api: &J2534Api0404,
+    pub(super) async fn retry_leaked_periodic_message_stops(
+        api: &mut NativeApi,
         channel_id: ChannelId,
         ids: &mut Vec<(j2534_0404::PeriodicMessageId, u64)>,
     ) -> bool {
-        ids.retain(
-            |&(id, _epoch)| match api.stop_periodic_message(channel_id, id) {
-                Ok(()) => false,
-                Err(j2534_0404::Error::ApiStatus { code, .. })
-                    if code.as_u32() == j2534_0404::ERR_INVALID_MSG_ID =>
-                {
-                    debug!(
-                        channel_id = channel_id.0,
-                        message_id = id.0,
-                        "leaked TP2.0 broadcast periodic STOP retry got ERR_INVALID_MSG_ID -- \
-                         device already forgot this message, treating as cleaned up"
-                    );
-                    false
-                }
-                Err(err) => {
-                    debug!(
-                        channel_id = channel_id.0,
-                        message_id = id.0,
-                        %err,
-                        "opportunistic retry of a leaked TP2.0 broadcast periodic STOP failed, \
-                         left tracked"
-                    );
-                    true
-                }
-            },
-        );
+        // The stops run in one job; the id list moves in and back out.
+        let mut owned_ids = std::mem::take(ids);
+        let owned_ids = api
+            .call(move |api| {
+                owned_ids.retain(|&(id, _epoch)| match api.stop_periodic_message(channel_id, id) {
+                    Ok(()) => false,
+                    Err(j2534_0404::Error::ApiStatus { code, .. })
+                        if code.as_u32() == j2534_0404::ERR_INVALID_MSG_ID =>
+                    {
+                        debug!(
+                            channel_id = channel_id.0,
+                            message_id = id.0,
+                            "leaked TP2.0 broadcast periodic STOP retry got ERR_INVALID_MSG_ID -- \
+                             device already forgot this message, treating as cleaned up"
+                        );
+                        false
+                    }
+                    Err(err) => {
+                        debug!(
+                            channel_id = channel_id.0,
+                            message_id = id.0,
+                            %err,
+                            "opportunistic retry of a leaked TP2.0 broadcast periodic STOP \
+                             failed, left tracked"
+                        );
+                        true
+                    }
+                });
+                owned_ids
+            })
+            .await;
+        *ids = owned_ids;
         !ids.is_empty()
     }
 
@@ -5916,8 +5973,10 @@ impl J2534Service {
                 .await;
         }
 
-        let api = self.api.lock().await;
-        let result = api.query_repeat_message(channel_id, msg_id);
+        let mut api = self.api.lock().await;
+        let result = api
+            .call(move |api| api.query_repeat_message(channel_id, msg_id))
+            .await;
         drop(api);
 
         // Codex review PR #42 round 2 Finding C: a `Condition == 1` slot can
@@ -6001,8 +6060,10 @@ impl J2534Service {
                 .await;
         }
 
-        let api = self.api.lock().await;
-        let result = api.stop_repeat_message(channel_id, msg_id);
+        let mut api = self.api.lock().await;
+        let result = api
+            .call(move |api| api.stop_repeat_message(channel_id, msg_id))
+            .await;
         drop(api);
 
         // Codex review PR #42 round 2 Finding C: prune this MsgId from
@@ -6186,11 +6247,13 @@ impl J2534Service {
             // again before the restore-or-leak-track/finalization work below,
             // which needs no fence and must not hold `self.api` while
             // acquiring `shared_channels` (ADR-080's outermost lock).
-            let api = self.api.lock().await;
+            let mut api = self.api.lock().await;
             match (periodic.message_id, channel_id) {
-                (Some(id), Some(channel_id)) => {
-                    Some((id, api.stop_periodic_message(channel_id, id)))
-                }
+                (Some(id), Some(channel_id)) => Some((
+                    id,
+                    api.call(move |api| api.stop_periodic_message(channel_id, id))
+                        .await,
+                )),
                 _ => None,
             }
         };
@@ -6501,7 +6564,7 @@ impl J2534Service {
     /// `logical_links` is nested inside it, the ADR-110-sanctioned order.
     pub(super) async fn take_broadcast_periodic_under_api_locked(
         &self,
-        _api: &mut J2534Api0404,
+        _api: &mut NativeApi,
         cll_handle: u32,
         cop_handle: u32,
     ) -> Option<TakenBroadcastPeriodic> {
@@ -6703,7 +6766,12 @@ impl J2534Service {
         // keep the guard alive for the whole arm) can miss a hard-channel-error
         // update the poll task makes while this RPC is still waiting for the
         // same `self.api` lock (Codex review, ADR-105).
-        let result = self.api.lock().await.read_vbatt(device_id);
+        let result = self
+            .api
+            .lock()
+            .await
+            .call(move |api| api.read_vbatt(device_id))
+            .await;
         match result {
             Ok(mv) => Ok(mv),
             Err(err) => {
@@ -6787,11 +6855,13 @@ impl J2534Service {
         }
         // See ioctl_read_vbatt above: last_error is read after the native call
         // fails, not before waiting for the api lock (Codex review, ADR-105).
-        let result = self.api.lock().await.set_programming_voltage(
-            device_id,
-            prog_voltage.pin_on_dlc,
-            prog_voltage.prog_voltage_mv,
-        );
+        let (pin_on_dlc, prog_voltage_mv) = (prog_voltage.pin_on_dlc, prog_voltage.prog_voltage_mv);
+        let result = self
+            .api
+            .lock()
+            .await
+            .call(move |api| api.set_programming_voltage(device_id, pin_on_dlc, prog_voltage_mv))
+            .await;
         if let Err(err) = result {
             let last_error = self.module_state.lock().await.last_error.clone();
             // ISO 22900-2:2009 Table 49 reserves PDU_ERR_MUX_RSC_NOT_SUPPORTED
@@ -6845,7 +6915,12 @@ impl J2534Service {
         let (_device_guard, device_id) = self.require_connected_device_for(module_handle).await?;
         // See ioctl_read_vbatt above: last_error is read after the native call
         // fails, not before waiting for the api lock (Codex review, ADR-105).
-        let result = self.api.lock().await.read_prog_voltage(device_id);
+        let result = self
+            .api
+            .lock()
+            .await
+            .call(move |api| api.read_prog_voltage(device_id))
+            .await;
         match result {
             Ok(mv) => Ok(mv),
             Err(err) => {
@@ -6939,7 +7014,8 @@ impl J2534Service {
             .api
             .lock()
             .await
-            .read_j1962_pin_voltage(device_id, pin_number);
+            .call(move |api| api.read_j1962_pin_voltage(device_id, pin_number))
+            .await;
         match result {
             Ok(mv) => Ok(mv),
             Err(err) => {
@@ -7051,11 +7127,17 @@ impl J2534Service {
         }
         // See ioctl_read_vbatt above: last_error is read after the native call
         // fails, not before waiting for the api lock (Codex review, ADR-105).
-        let result = self
+        // The ids go into the job and come back with its result, which pairs
+        // them with the values.
+        let (parameter_ids, result) = self
             .api
             .lock()
             .await
-            .get_device_config(device_id, &parameter_ids);
+            .call(move |api| {
+                let result = api.get_device_config(device_id, &parameter_ids);
+                (parameter_ids, result)
+            })
+            .await;
         match result {
             Ok(values) => Ok(parameter_ids.into_iter().zip(values).collect()),
             Err(err) => {
@@ -7136,7 +7218,12 @@ impl J2534Service {
         }
         // See ioctl_read_vbatt above: last_error is read after the native call
         // fails, not before waiting for the api lock (Codex review, ADR-105).
-        let result = self.api.lock().await.set_device_config(device_id, &configs);
+        let result = self
+            .api
+            .lock()
+            .await
+            .call(move |api| api.set_device_config(device_id, &configs))
+            .await;
         if let Err(err) = result {
             let last_error = self.module_state.lock().await.last_error.clone();
             return Err(map_native_error_for_link(
@@ -7798,12 +7885,15 @@ impl J2534Service {
             }
         }
 
-        let api = self.api.lock().await;
+        let mut api = self.api.lock().await;
         let total_ids = filter_ids.len();
         let mut failed = Vec::with_capacity(total_ids);
         let mut first_error: Option<j2534_0404::Error> = None;
         for filter_id in filter_ids {
-            if let Err(err) = api.stop_message_filter(channel_id, filter_id) {
+            if let Err(err) = api
+                .call(move |api| api.stop_message_filter(channel_id, filter_id))
+                .await
+            {
                 warn!(
                     cll_handle,
                     filter_number,
@@ -7920,7 +8010,7 @@ impl J2534Service {
             }
         }
 
-        let api = self.api.lock().await;
+        let mut api = self.api.lock().await;
         // Per FilterNumber, any ids that fail to stop stay behind (best
         // effort, logged) -- the hardware filter may still be active, so the
         // client must still be able to see and retry
@@ -7932,7 +8022,10 @@ impl J2534Service {
         let mut first_error: Option<j2534_0404::Error> = None;
         for (filter_number, filter_ids) in &filters {
             for &filter_id in filter_ids {
-                if let Err(err) = api.stop_message_filter(channel_id, filter_id) {
+                if let Err(err) = api
+                    .call(move |api| api.stop_message_filter(channel_id, filter_id))
+                    .await
+                {
                     warn!(
                         cll_handle,
                         filter_number = *filter_number,
@@ -9342,7 +9435,7 @@ mod repeat_message_leak_tests {
         // for it, so its native STOP is guaranteed to succeed regardless
         // of timing.
         let alive_msg_id = {
-            let api = service.api.lock().await;
+            let mut api = service.api.lock().await;
             let message = j2534_0404::PassThruMessage::new(j2534_0404::CAN, 0, 0, 0, 0, &[0x01])
                 .expect("message should build");
             let mask = j2534_0404::PassThruMessage::new(j2534_0404::CAN, 0, 0, 0, 0, &[0x00])
@@ -9350,7 +9443,8 @@ mod repeat_message_leak_tests {
             let pattern = j2534_0404::PassThruMessage::new(j2534_0404::CAN, 0, 0, 0, 0, &[0x00])
                 .expect("pattern should build");
             let mut setup = j2534_0404::RepeatMsgSetup::new(1000, 0, message, mask, pattern);
-            api.start_repeat_message(channel_id, &mut setup)
+            api.call(move |api| api.start_repeat_message(channel_id, &mut setup))
+                .await
                 .expect("start_repeat_message should succeed against a real connected channel")
         };
 
@@ -9638,7 +9732,7 @@ mod repeat_message_leak_tests {
         // here since this test never injects any RX frame for it, so this
         // slot is guaranteed still alive when the grant below probes it.
         let alive_msg_id = {
-            let api = service.api.lock().await;
+            let mut api = service.api.lock().await;
             let message = j2534_0404::PassThruMessage::new(j2534_0404::CAN, 0, 0, 0, 0, &[0x01])
                 .expect("message should build");
             let mask = j2534_0404::PassThruMessage::new(j2534_0404::CAN, 0, 0, 0, 0, &[0x00])
@@ -9646,7 +9740,8 @@ mod repeat_message_leak_tests {
             let pattern = j2534_0404::PassThruMessage::new(j2534_0404::CAN, 0, 0, 0, 0, &[0x00])
                 .expect("pattern should build");
             let mut setup = j2534_0404::RepeatMsgSetup::new(1000, 0, message, mask, pattern);
-            api.start_repeat_message(channel_id, &mut setup)
+            api.call(move |api| api.start_repeat_message(channel_id, &mut setup))
+                .await
                 .expect("start_repeat_message should succeed against a real connected channel")
         };
 

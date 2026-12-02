@@ -7,6 +7,7 @@ use vci_service_interface::PduError;
 
 use super::{
     ExpectedResponse, comparam_support,
+    native::NativeApi,
     rpc_link::{effective_fd_tx_dl, fd_can_tx_message_size_range, fd_mode_staged},
     rpc_misc::TakenBroadcastPeriodic,
     *,
@@ -2657,7 +2658,7 @@ impl J2534Service {
     /// than as a rejection -- see [`BroadcastPeriodicRevalidation`].
     async fn revalidate_tp20_broadcast_periodic_reservation(
         &self,
-        _api: &mut J2534Api0404,
+        _api: &mut NativeApi,
         handle: u32,
         cop_handle: u32,
         snapshot_connect_generation: u64,
@@ -2814,7 +2815,7 @@ impl J2534Service {
     /// order.
     async fn finalize_or_orphan_broadcast_periodic_start_locked(
         &self,
-        api: &mut J2534Api0404,
+        api: &mut NativeApi,
         handle: u32,
         cop_handle: u32,
         channel_id: ChannelId,
@@ -2857,7 +2858,10 @@ impl J2534Service {
             }
         };
         if let Resolution::NotOwned = &resolution {
-            match api.stop_periodic_message(channel_id, message_id) {
+            match api
+                .call(move |api| api.stop_periodic_message(channel_id, message_id))
+                .await
+            {
                 Ok(()) => warn!(
                     cll_handle = handle,
                     cop_handle,
@@ -4012,15 +4016,19 @@ impl J2534Service {
                     // widened this to the WHOLE apply/start/revert bracket
                     // sharing one guard, rather than just this native call +
                     // epoch read pair having their own.
-                    let start_result =
-                        match api.start_periodic_message(channel_id, &mut message, cycle_time_ms) {
-                            Ok(id) => Ok((
-                                id,
-                                self.periodic_clear_epoch
-                                    .load(portable_atomic::Ordering::Relaxed),
-                            )),
-                            Err(err) => Err(err),
-                        };
+                    let start_result = match api
+                        .call(move |api| {
+                            api.start_periodic_message(channel_id, &mut message, cycle_time_ms)
+                        })
+                        .await
+                    {
+                        Ok(id) => Ok((
+                            id,
+                            self.periodic_clear_epoch
+                                .load(portable_atomic::Ordering::Relaxed),
+                        )),
+                        Err(err) => Err(err),
+                    };
                     let (message_id, started_epoch) = match start_result {
                         Ok(pair) => pair,
                         Err(err) => {
@@ -5752,7 +5760,8 @@ impl J2534Service {
                     (Some(message_id), Some(channel_id)) => Some((
                         message_id,
                         channel_id,
-                        api.stop_periodic_message(channel_id, message_id),
+                        api.call(move |api| api.stop_periodic_message(channel_id, message_id))
+                            .await,
                     )),
                     _ => None,
                 };
@@ -7029,14 +7038,20 @@ mod tp20_broadcast_periodic_api_fence_tests {
     /// a `_PS` channel accepts any I/O) so the native
     /// `PassThruStartPeriodicMsg` the real RPC issues actually succeeds.
     async fn connect_mock_tp20_channel(service: &J2534Service) -> ChannelId {
-        let api = service.api.lock().await;
-        let device = api.open(None).expect("mock PassThruOpen should succeed");
-        let channel = api
-            .connect(device, j2534_0404::PROTOCOL_TP2_0_PS, 0, 500_000)
-            .expect("mock PassThruConnect should succeed");
-        api.set_config(channel, &[(j2534_0404::CONFIG_J1962_PINS, 0x0000_0106)])
-            .expect("binding J1962 pins on a _PS channel should succeed");
-        channel
+        service
+            .api
+            .lock()
+            .await
+            .call(|api| {
+                let device = api.open(None).expect("mock PassThruOpen should succeed");
+                let channel = api
+                    .connect(device, j2534_0404::PROTOCOL_TP2_0_PS, 0, 500_000)
+                    .expect("mock PassThruConnect should succeed");
+                api.set_config(channel, &[(j2534_0404::CONFIG_J1962_PINS, 0x0000_0106)])
+                    .expect("binding J1962 pins on a _PS channel should succeed");
+                channel
+            })
+            .await
     }
 
     /// Drives the spawned RPC task until it parks on `self.api` (which the
@@ -7808,7 +7823,9 @@ mod tp20_broadcast_periodic_api_fence_tests {
             .expect("the entry the next fence holder sees must carry the real message id");
         // Housekeeping: leave no live periodic message behind on the mock's
         // process-global channel state.
-        let _ = api.stop_periodic_message(channel_id, message_id);
+        let _ = api
+            .call(move |api| api.stop_periodic_message(channel_id, message_id))
+            .await;
         drop(api);
     }
 
@@ -9590,7 +9607,13 @@ mod rpc_subscribe_event_live_sender_tests {
     async fn service_with_no_links_and_open_device() -> J2534Service {
         let service = service_with_one_link(1, false).await;
         service.logical_links.lock().await.clear();
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((DEFAULT_MODULE_HANDLE, device_id));
         service
     }

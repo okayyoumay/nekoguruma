@@ -308,7 +308,13 @@ impl J2534Service {
             parameter,
             value: input_value,
         }];
-        let result = match self.api.lock().await.get_device_info(device_id, &query) {
+        let result = match self
+            .api
+            .lock()
+            .await
+            .call(move |api| api.get_device_info(device_id, &query))
+            .await
+        {
             Ok(results) => results
                 .into_iter()
                 .next()
@@ -451,7 +457,8 @@ impl J2534Service {
             .api
             .lock()
             .await
-            .get_protocol_info(device_id, protocol_id, &query)
+            .call(move |api| api.get_protocol_info(device_id, protocol_id, &query))
+            .await
         {
             Ok(results) => results
                 .into_iter()
@@ -1095,7 +1102,8 @@ mod tests {
             .api
             .lock()
             .await
-            .get_device_info(device_id, &query)
+            .call(move |api| api.get_device_info(device_id, &query))
+            .await
             .expect("native GET_DEVICE_INFO call should succeed")
             .into_iter()
             .next()

@@ -438,7 +438,7 @@ impl J2534Service {
             // no longer clears them directly).
             self.device_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let api = self.api.lock().await;
+            let mut api = self.api.lock().await;
             // Round 18 (Codex review, P1, PR #101, ADR-193 amendment):
             // explicit best-effort native stop for every committed
             // broadcast-periodic/repeat-message pair the sweep above
@@ -451,7 +451,10 @@ impl J2534Service {
             // `handle_channel_hard_error` treat a failed stop when there is
             // truly nowhere further to escalate to.
             for (channel_id, message_id) in periodic_stop_pairs {
-                if let Err(err) = api.stop_periodic_message(channel_id, message_id) {
+                if let Err(err) = api
+                    .call(move |api| api.stop_periodic_message(channel_id, message_id))
+                    .await
+                {
                     warn!(
                         channel_id = channel_id.0,
                         message_id = message_id.0,
@@ -462,7 +465,10 @@ impl J2534Service {
                 }
             }
             for (channel_id, msg_id) in repeat_stop_pairs {
-                if let Err(err) = api.stop_repeat_message(channel_id, msg_id) {
+                if let Err(err) = api
+                    .call(move |api| api.stop_repeat_message(channel_id, msg_id))
+                    .await
+                {
                     warn!(
                         channel_id = channel_id.0,
                         msg_id,
@@ -473,7 +479,8 @@ impl J2534Service {
                 }
             }
             for (_, sc) in channels {
-                let _ = api.disconnect(sc.channel_id);
+                let channel_id = sc.channel_id;
+                let _ = api.call(move |api| api.disconnect(channel_id)).await;
             }
             let last_error = self.module_state.lock().await.last_error.clone();
             // ADR-422: the slot is cleared only when the close ended the
@@ -482,7 +489,7 @@ impl J2534Service {
             // 7.2.2; ISO 22900-2:2022 9.4.30), also on a first close. Any
             // other error keeps the slot, so a later ModuleDisconnect closes
             // again and the open paths reuse the id.
-            match api.close(id) {
+            match api.call(move |api| api.close(id)).await {
                 Ok(()) => {
                     *slot = None;
                     Ok(())
@@ -585,11 +592,14 @@ impl J2534Service {
             }
         }
 
-        let api = self.api.lock().await;
+        let mut api = self.api.lock().await;
         let last_error = self.module_state.lock().await.last_error.clone();
-        let version = api.read_version(device_id).map_err(|err| {
-            map_native_error_for_link("PassThruReadVersion", &err, Some(last_error))
-        })?;
+        let version = api
+            .call(move |api| api.read_version(device_id))
+            .await
+            .map_err(|err| {
+                map_native_error_for_link("PassThruReadVersion", &err, Some(last_error))
+            })?;
         drop(device_guard);
 
         let hw_version = Self::parse_u32_token(&version.firmware);
@@ -710,7 +720,13 @@ mod tests {
     #[tokio::test]
     async fn module_connect_rejects_a_device_a_hard_error_marked_not_avail() {
         let service = minimal_service().await;
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((DEFAULT_MODULE_HANDLE, device_id));
         service.module_state.lock().await.status =
             vci_service_interface::PduModuleStatus::PduModstNotAvail;
@@ -767,7 +783,13 @@ mod tests {
     #[tokio::test]
     async fn module_disconnect_then_module_connect_recovers_a_device_marked_not_avail() {
         let service = minimal_service().await;
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((DEFAULT_MODULE_HANDLE, device_id));
         service.module_state.lock().await.status =
             vci_service_interface::PduModuleStatus::PduModstNotAvail;
@@ -859,7 +881,13 @@ mod tests {
             },
         ])
         .await;
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((2, device_id));
         service.module_state.lock().await.status =
             vci_service_interface::PduModuleStatus::PduModstNotAvail;
@@ -903,7 +931,13 @@ mod tests {
             },
         ])
         .await;
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((1, device_id));
         service.module_state.lock().await.status =
             vci_service_interface::PduModuleStatus::PduModstNotAvail;
@@ -937,7 +971,13 @@ mod tests {
     #[tokio::test]
     async fn get_module_ids_reports_tracked_status_for_the_default_single_module() {
         let service = minimal_service().await;
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((DEFAULT_MODULE_HANDLE, device_id));
         service.module_state.lock().await.status =
             vci_service_interface::PduModuleStatus::PduModstNotAvail;
@@ -970,7 +1010,13 @@ mod tests {
     #[tokio::test]
     async fn get_version_rejects_a_device_a_hard_error_marked_not_avail() {
         let service = minimal_service().await;
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((DEFAULT_MODULE_HANDLE, device_id));
         service.module_state.lock().await.status =
             vci_service_interface::PduModuleStatus::PduModstNotAvail;
@@ -1113,7 +1159,13 @@ mod tests {
         dead: bool,
     ) -> J2534Service {
         let service = minimal_service().await;
-        let device_id = service.api.lock().await.open(None).expect("mock open");
+        let device_id = service
+            .api
+            .lock()
+            .await
+            .call(|api| api.open(None))
+            .await
+            .expect("mock open");
         *service.device_id.lock().await = Some((DEFAULT_MODULE_HANDLE, device_id));
 
         service.logical_links.lock().await.insert(

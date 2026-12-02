@@ -7853,7 +7853,7 @@ impl J2534Service {
         // acquisition (see ADR-110's amendment for the crate-wide sweep this
         // invariant was checked against). `shared_channels` is outermost of
         // all three (ADR-080/ADR-123).
-        let api = self.api.lock().await;
+        let mut api = self.api.lock().await;
 
         let mut links = self.logical_links.lock().await;
         let requesting = links
@@ -7946,10 +7946,11 @@ impl J2534Service {
                 // `SharedChannel`, not on any live `LogicalLinkState`.
                 if !sc.leaked_repeat_message_ids.is_empty()
                     && Self::prune_stale_repeat_message_ids(
-                        &api,
+                        &mut api,
                         sc.channel_id,
                         &mut sc.leaked_repeat_message_ids,
                     )
+                    .await
                 {
                     return Err(state_guard_status(
                         Code::FailedPrecondition,
@@ -7974,10 +7975,11 @@ impl J2534Service {
                 // exists) -- see that function's own doc comment.
                 if !sc.leaked_periodic_message_ids.is_empty()
                     && Self::retry_leaked_periodic_message_stops(
-                        &api,
+                        &mut api,
                         sc.channel_id,
                         &mut sc.leaked_periodic_message_ids,
                     )
+                    .await
                 {
                     return Err(state_guard_status(
                         Code::FailedPrecondition,
@@ -8085,10 +8087,12 @@ impl J2534Service {
                         continue;
                     };
                     if !Self::prune_stale_repeat_message_ids(
-                        &api,
+                        &mut api,
                         other_channel_id,
                         &mut other_link.repeat_message_ids,
-                    ) {
+                    )
+                    .await
+                    {
                         continue;
                     }
                     return Err(state_guard_status(

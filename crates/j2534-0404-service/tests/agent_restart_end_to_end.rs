@@ -32,9 +32,11 @@
 //! the job's, a precondition that fails) do not hold.
 //!
 //! Four more scenarios interrupt the first run the same way, but leave the worker alive: while the
-//! agent waits after block 4, the ECU loses power (`sim_ecu::Fault::PowerLoss`) or the VCI is
-//! unplugged (`disconnect_vci`, ADR-238), each handed to the worker through the control directory
-//! (`Env::fault_mid_run`). The next block's transfer gets no answer, or finds the link offline,
+//! agent waits after block 4, the ECU is set to lose power as the next block's request reaches it
+//! (`sim_ecu::Fault::PowerLoss`, aimed so that the worker's tester-present during the wait is
+//! still answered) or the VCI is unplugged (`disconnect_vci`, ADR-238), each handed to the worker
+//! through the control directory (`Env::fault_mid_run`). The next block's transfer gets no
+//! answer, or finds the link offline,
 //! since the worker's receive poll met the lost device (which the host reports as
 //! `HostError::VciLost`, ADR-294), and the run ends there with its guards and journal kept, as after a worker crash. Power comes
 //! back (`reconnect_ecu`) at the next run's first J2534 call, and that run's new worker finds the
@@ -912,12 +914,19 @@ fn assert_interrupted_at_the_next_block(
         .started_at
 }
 
-/// The ECU loses power while the agent waits after block 4 (design 5.6 "power loss", 8.2.5;
-/// ADR-229 item 1): the ECU answers nothing from then on, so the next block's transfer gets no
-/// response and the run ends there, keeping its guards and its journal. Power comes back before
-/// the agent's next run, which takes the same restart order as after an agent kill and
-/// completes. The power loss and the return of power are one power cycle each, and the restart's
-/// ECUReset a third.
+/// The ECU loses power after block 4 (design 5.6 "power loss", 8.2.5; ADR-229 item 1), as the
+/// next block's TransferData reaches it: the power loss is handed to the worker while the agent
+/// waits after block 4 and is aimed at that request, so the ECU answers nothing from it on, the
+/// next block's transfer gets no response and the run ends there, keeping its guards and its
+/// journal. Power comes back before the agent's next run, which takes the same restart order as
+/// after an agent kill and completes. The power loss and the return of power are one power cycle
+/// each, and the restart's ECUReset a third.
+///
+/// The power loss is aimed rather than taking effect at once because the worker keeps the
+/// session alive with a tester-present every 2 s (ADR-418, ADR-420): one that met an ECU already
+/// silent during the wait would go unanswered, and its error, raised when its P2 window (as long
+/// as the wait) ends, ends the run in `HostError::SessionLost` instead, at the wait or at the
+/// next block's refused transfer, whichever comes first (ADR-420 item 8).
 #[test]
 #[serial]
 fn an_ecu_power_loss_mid_transfer_is_restarted_once_power_returns() {
@@ -929,7 +938,10 @@ fn an_ecu_power_loss_mid_transfer_is_restarted_once_power_returns() {
         &spec,
         KILL_AFTER_BLOCK,
         WAIT_FOR_BLOCK,
-        r#"{"command": "inject_fault", "fault": "power_loss"}"#,
+        &format!(
+            r#"{{"command": "inject_fault", "fault": "power_loss", "request": [54, {}]}}"#,
+            KILL_AFTER_BLOCK + 1
+        ),
     );
     assert!(env.commands_applied(), "the power loss should be applied");
     assert!(

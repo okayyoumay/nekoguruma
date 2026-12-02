@@ -90,8 +90,6 @@ margin theory — stop widening and instrument instead (see
 in the "Test-suite reliability: past flaky-test root causes" section of
 `crates/j2534-0404-service/docs/implementation-notes.md` for a worked example).
 
-- `agent_restart_end_to_end::an_ecu_power_loss_mid_transfer_is_restarted_once_power_returns` (`crates/j2534-0404-service/tests/agent_restart_end_to_end.rs`). Symptom: on the `core-windows` job, `assert_interrupted_at_the_next_block` (line 884) found the first run ended on the next block's transfer with `HostError::SessionLost` instead of the power-loss cause the test expects; the other 20 restart tests passed in the same run, and a re-run of the job passed (2026-11-13, pull request #565's head 7d67333, an empty commit whose code is main 88a3cb5's). Confirm in isolation on Windows: `cargo nextest run -p j2534-0404-service --test agent_restart_end_to_end an_ecu_power_loss_mid_transfer_is_restarted_once_power_returns` in a loop. Known cause: none yet; the worker reporting the lost session before the simulator's power-off is observed as such on a loaded Windows runner is the first suspect.
-
 Past root causes and their fixes: `crates/j2534-0404-service/docs/implementation-notes.md`, section
 "Test-suite reliability: past flaky-test root causes".
 

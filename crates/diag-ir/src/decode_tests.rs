@@ -1764,12 +1764,16 @@ fn the_unit_is_carried() {
 fn a_64_bit_value_at_bit_position_7_spans_nine_bytes() {
     // Bytes 1..=9; the value is bits 7..71 of the normalized 72-bit number.
     let message = [SID, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x80];
-    let big = (0x0001_2345_6789_ABCD_EF80_u128 >> 7) as u64;
-    let little_value = (u128::from_le_bytes({
-        let mut b = [0u8; 16];
-        b[..9].copy_from_slice(&message[1..10]);
-        b
-    }) >> 7) as u64;
+    let big = u64::try_from(0x0001_2345_6789_ABCD_EF80_u128 >> 7).unwrap();
+    let little_value = u64::try_from(
+        (u128::from_le_bytes({
+            let mut b = [0u8; 16];
+            b[..9].copy_from_slice(&message[1..10]);
+            b
+        }) >> 7)
+            & u128::from(u64::MAX),
+    )
+    .unwrap();
     assert_eq!(
         values(decode(
             &[],

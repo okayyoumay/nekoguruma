@@ -169,11 +169,13 @@ fn write(
     let kind = field.kind();
     if is_string_like(kind) {
         let bytes = string_bytes(field, value)?;
-        let unit = if kind == DataKind::Unicode2 { 2 } else { 1 };
+        let wide = kind == DataKind::Unicode2;
+        let unit: usize = if wide { 2 } else { 1 };
+        let unit_bits: u32 = if wide { 16 } else { 8 };
         return match field.length_kind() {
             LengthKind::Fixed => {
                 let width = field.bit_length();
-                if bit != 0 || !width.is_multiple_of(8 * unit as u32) {
+                if bit != 0 || !width.is_multiple_of(unit_bits) {
                     return Err(plan(
                         field,
                         "bytes or a string that is not whole bytes at a byte edge",
@@ -239,7 +241,7 @@ fn write(
                 }
             }
             // Two's complement, cut to the field's width by `put_bits`.
-            n as u64
+            n.cast_unsigned()
         }
         DataKind::Bcd => {
             check_width(field, width.is_multiple_of(4) && (4..=64).contains(&width))?;
@@ -260,9 +262,7 @@ fn write(
             let x = match value {
                 ParamValue::Float(x) => x,
                 // An integer is taken when the float holds it exactly.
-                // Compared in i128, since `i64::MAX as f64` rounds up to 2^63, which an i64 cast
-                // would saturate back to i64::MAX.
-                ParamValue::Int(n) if (n as f64) as i128 == i128::from(n) => n as f64,
+                ParamValue::Int(n) if int_is_exact_float(n) => n as f64,
                 ParamValue::Int(_) => {
                     return Err(range(
                         field,
@@ -272,6 +272,10 @@ fn write(
                 _ => return Err(kind_error(field, "a float field takes a number")),
             };
             if width == 32 {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "the narrowing is checked on the next line by converting back"
+                )]
                 let narrow = x as f32;
                 if x.is_finite() && f64::from(narrow) != x {
                     return Err(range(field, "a value a 32-bit float does not hold exactly"));
@@ -434,7 +438,9 @@ fn put_bits(
     width: u32,
     raw: u64,
 ) -> Result<usize, EncodeError> {
-    let count = as_usize((u64::from(bit) + u64::from(width)).div_ceil(8) as u32);
+    // A count a usize cannot hold is past `MAX_ENCODED_BYTES`; `grow` refuses it.
+    let count =
+        usize::try_from((u64::from(bit) + u64::from(width)).div_ceil(8)).unwrap_or(usize::MAX);
     let end = byte.checked_add(count).ok_or(EncodeError::TooLarge)?;
     grow(message, end)?;
     let little = field.byte_order() == ByteOrder::Little;
@@ -446,7 +452,7 @@ fn put_bits(
     // The byte at index i of the window holds bits 8 * from_low(i) up of the normalized value.
     let from_low = |i: usize| if little { i } else { count - 1 - i };
     let masks: Vec<u8> = (0..count)
-        .map(|i| ((mask << bit) >> (8 * from_low(i))) as u8)
+        .map(|i| low_byte((mask << bit) >> (8 * from_low(i))))
         .collect();
     claim(message, field, byte, &masks)?;
     let window = &mut message.bytes[byte..end];
@@ -459,9 +465,26 @@ fn put_bits(
     };
     normalized = (normalized & !(mask << bit)) | ((u128::from(raw) & mask) << bit);
     for (i, slot) in window.iter_mut().enumerate() {
-        *slot = (normalized >> (8 * from_low(i))) as u8;
+        *slot = low_byte(normalized >> (8 * from_low(i)));
     }
     Ok(end)
+}
+
+/// The least significant byte of `v`.
+fn low_byte(v: u128) -> u8 {
+    v.to_le_bytes()[0]
+}
+
+/// Whether `n` is the same number as an `f64` that holds it.
+fn int_is_exact_float(n: i64) -> bool {
+    // The float is compared in i128, since `i64::MAX as f64` rounds up to 2^63, which an i64
+    // cast would saturate back to i64::MAX.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "an f64 made from an i64 is at most 2^63 in size, which an i128 holds"
+    )]
+    let back = (n as f64) as i128;
+    back == i128::from(n)
 }
 
 fn grow(message: &mut Message, end: usize) -> Result<(), EncodeError> {

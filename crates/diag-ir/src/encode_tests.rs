@@ -167,7 +167,7 @@ fn integers_of_full_width_and_floats_round_trip() {
         little(next("g", DataKind::Float, 64)),
     ];
     let values = [
-        ("u", Int(-1i64 as u64 as i64 & i64::MAX)),
+        ("u", Int(i64::MAX)),
         ("i", Int(i64::MIN)),
         ("f", Float(1.5)),
         ("g", Int(-3)),

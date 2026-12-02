@@ -9,12 +9,6 @@
 //!   conversion (8.2.4, ADR-406).
 //! - [`plan`]: the identification plan an identification job carries (8.8.2, ADR-395).
 //! - Procedure part: custom bytecode VM. The entire execution state must be serializable (8.2.3).
-#![expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    reason = "staged adoption, ADR-502"
-)]
 
 // The FlatBuffers bindings of the declaration part name `alloc::` paths (`declaration`).
 extern crate alloc;
@@ -963,7 +957,12 @@ impl Vm {
                         self.state.pc = frame.return_pc;
                     }
                     // A return from the top level ends the program.
-                    None => self.state.pc = program.code.len() as u32,
+                    // `step` has checked that positions fit a u32.
+                    None => {
+                        self.state.pc = u32::try_from(program.code.len())
+                            .ok()
+                            .ok_or(VmError::ProgramTooLarge)?;
+                    }
                 }
                 return Ok(Executed::Done);
             }
@@ -1477,9 +1476,14 @@ pub fn flash_session_extents(
     session: u32,
 ) -> Result<Vec<(u64, u64)>, VmError> {
     let declared = declared_session(variant, session)?;
-    let count = declared.segments().map_or(0, |segments| segments.len());
+    // A FlatBuffers vector has at most u32::MAX elements, so the count converts.
+    let count = declared
+        .segments()
+        .map_or(Ok(0), |segments| u32::try_from(segments.len()))
+        .ok()
+        .ok_or(VmError::Overflow)?;
     (0..count)
-        .map(|segment| flash_segment_extent(variant, session, segment as u32))
+        .map(|segment| flash_segment_extent(variant, session, segment))
         .collect()
 }
 
@@ -1547,8 +1551,8 @@ fn flash_block_range(
         .checked_add(within)
         .ok_or(VmError::Overflow)?;
     // At most the longest block, which `declared_segment` bounded by `MAX_BYTES_LEN`.
-    let len = size.min(length - within);
-    Ok((offset, len as u32))
+    let len = block_size.min(u32::try_from(length - within).unwrap_or(u32::MAX));
+    Ok((offset, len))
 }
 
 /// The positive response of `service` whose top-level field `field` is declared without a
@@ -1618,7 +1622,15 @@ fn decode_field(
 fn float_to_int(f: f64) -> Option<i64> {
     const LIMIT: f64 = 9_223_372_036_854_775_808.0; // 2^63
     let t = f.trunc();
-    (-LIMIT..LIMIT).contains(&t).then_some(t as i64)
+    if !(-LIMIT..LIMIT).contains(&t) {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "t is whole and within -2^63..2^63, which the range check above keeps"
+    )]
+    let n = t as i64;
+    Some(n)
 }
 
 /// The byte range of a slice from `start` to `stop` of `len` bytes, as Starlark computes it: a
@@ -1688,13 +1700,13 @@ fn bitwise(op: &Op, operands: &[Value]) -> Result<Value, VmError> {
             .filter(|&s| s < 64)
             .ok_or(VmError::ShiftOutOfRange(*b))
     };
-    let bits = *a as u64;
+    let bits = a.cast_unsigned();
     Ok(Value::I64(match op {
         Op::BitAnd => a & b,
         Op::BitOr => a | b,
         Op::BitXor => a ^ b,
-        Op::Shl => (bits << shift()?) as i64,
-        Op::Shr => (bits >> shift()?) as i64,
+        Op::Shl => (bits << shift()?).cast_signed(),
+        Op::Shr => (bits >> shift()?).cast_signed(),
         Op::ShlChecked => {
             let shift = shift()?;
             let shifted = a << shift;

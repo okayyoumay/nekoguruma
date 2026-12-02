@@ -107,15 +107,16 @@ impl StructFieldStorage {
     }
 
     /// The number of entries held; a vendor buffer counts `entry_size`-byte entries.
-    pub(crate) fn entries(&self, entry_size: usize) -> UNUM32 {
-        match &self.0 {
-            StructFieldKind::SessionTiming(items) => items.len() as UNUM32,
-            StructFieldKind::AccessTiming(items) => items.len() as UNUM32,
-            StructFieldKind::TlsVersionAndCipher(items) => items.len() as UNUM32,
+    pub(crate) fn entries(&self, entry_size: usize) -> Result<UNUM32, DPduApiError> {
+        let entries = match &self.0 {
+            StructFieldKind::SessionTiming(items) => items.len(),
+            StructFieldKind::AccessTiming(items) => items.len(),
+            StructFieldKind::TlsVersionAndCipher(items) => items.len(),
             StructFieldKind::VendorSpecific(bytes) => {
-                bytes.len().checked_div(entry_size).unwrap_or(0) as UNUM32
+                bytes.len().checked_div(entry_size).unwrap_or(0)
             }
-        }
+        };
+        crate::unum32_len(entries, "structfield entry count")
     }
 
     /// The pointer for `pStructArray`: null when no entry is held, else the aligned storage.
@@ -322,7 +323,7 @@ pub(crate) struct EncodedResourceDescriptor {
 }
 
 impl EncodedResourceDescriptor {
-    pub(crate) fn new(descriptor: &ResourceDescriptor) -> Self {
+    pub(crate) fn new(descriptor: &ResourceDescriptor) -> Result<Self, DPduApiError> {
         let mut pins: Vec<PDU_PIN_DATA> = descriptor
             .pins
             .iter()
@@ -334,14 +335,14 @@ impl EncodedResourceDescriptor {
         let ffi = PDU_RSC_DATA {
             BusTypeId: descriptor.bus_type_id.0,
             ProtocolId: descriptor.protocol_id.0,
-            NumPinData: pins.len() as UNUM32,
+            NumPinData: crate::unum32_len(pins.len(), "NumPinData")?,
             pDLCPinData: if pins.is_empty() {
                 ptr::null_mut()
             } else {
                 pins.as_mut_ptr()
             },
         };
-        Self { ffi, _pins: pins }
+        Ok(Self { ffi, _pins: pins })
     }
 }
 
@@ -351,17 +352,17 @@ pub(crate) struct EncodedFlagData {
 }
 
 impl EncodedFlagData {
-    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Self {
+    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Result<Self, DPduApiError> {
         let mut bytes = bytes;
         let ffi = PDU_FLAG_DATA {
-            NumFlagBytes: bytes.len() as UNUM32,
+            NumFlagBytes: crate::unum32_len(bytes.len(), "NumFlagBytes")?,
             pFlagData: if bytes.is_empty() {
                 ptr::null_mut()
             } else {
                 bytes.as_mut_ptr()
             },
         };
-        Self { ffi, _bytes: bytes }
+        Ok(Self { ffi, _bytes: bytes })
     }
 }
 
@@ -405,8 +406,8 @@ impl EncodedComParam {
             ComParamValue::Bytes(bytes) => {
                 let mut data = bytes;
                 let meta = HeapCell::new(PDU_PARAM_BYTEFIELD_DATA {
-                    ParamMaxLen: data.len() as UNUM32,
-                    ParamActLen: data.len() as UNUM32,
+                    ParamMaxLen: crate::unum32_len(data.len(), "ParamMaxLen")?,
+                    ParamActLen: crate::unum32_len(data.len(), "ParamActLen")?,
                     pDataArray: if data.is_empty() {
                         ptr::null_mut()
                     } else {
@@ -418,8 +419,8 @@ impl EncodedComParam {
             ComParamValue::Longs(values) => {
                 let mut data = values;
                 let meta = HeapCell::new(PDU_PARAM_LONGFIELD_DATA {
-                    ParamMaxLen: data.len() as UNUM32,
-                    ParamActLen: data.len() as UNUM32,
+                    ParamMaxLen: crate::unum32_len(data.len(), "ParamMaxLen")?,
+                    ParamActLen: crate::unum32_len(data.len(), "ParamActLen")?,
                     pDataArray: if data.is_empty() {
                         ptr::null_mut()
                     } else {
@@ -437,7 +438,7 @@ impl EncodedComParam {
                     encoding.entry_size,
                     &encoding.bytes,
                 )?;
-                let param_entries = typed_entries.entries(encoding.entry_size);
+                let param_entries = typed_entries.entries(encoding.entry_size)?;
 
                 let meta = HeapCell::new(PDU_PARAM_STRUCTFIELD_DATA {
                     ComParamStructType: struct_type,
@@ -502,7 +503,7 @@ impl EncodedComPrimitiveControl {
                 "an expected response's mask and pattern differ in length",
             ));
         }
-        let flags = EncodedFlagData::from_bytes(tx_flags.bytes);
+        let flags = EncodedFlagData::from_bytes(tx_flags.bytes)?;
 
         let n = expected_responses.len();
         let total_mask_bytes = expected_responses
@@ -538,7 +539,7 @@ impl EncodedComPrimitiveControl {
             response_ffi.push(PDU_EXP_RESP_DATA {
                 ResponseType: resp.response_type,
                 AcceptanceId: resp.acceptance_id,
-                NumMaskPatternBytes: mask_len as UNUM32,
+                NumMaskPatternBytes: crate::unum32_len(mask_len, "NumMaskPatternBytes")?,
                 pMaskData: if mask_len == 0 {
                     ptr::null_mut()
                 } else {
@@ -559,7 +560,7 @@ impl EncodedComPrimitiveControl {
                     // with its heap buffer in place.
                     unsafe { patterns_data.as_mut_ptr().add(pattern_start) }
                 },
-                NumUniqueRespIds: unique_ids_len as UNUM32,
+                NumUniqueRespIds: crate::unum32_len(unique_ids_len, "NumUniqueRespIds")?,
                 pUniqueRespIds: if unique_ids_len == 0 {
                     ptr::null_mut()
                 } else {
@@ -579,7 +580,10 @@ impl EncodedComPrimitiveControl {
             NumReceiveCycles: receive_cycles,
             TempParamUpdate: temp_param_update,
             TxFlag: flags.ffi,
-            NumPossibleExpectedResponses: response_ffi.len() as UNUM32,
+            NumPossibleExpectedResponses: crate::unum32_len(
+                response_ffi.len(),
+                "NumPossibleExpectedResponses",
+            )?,
             pExpectedResponseArray: if response_ffi.is_empty() {
                 ptr::null_mut()
             } else {
@@ -753,14 +757,14 @@ impl EncodedUniqueResponseTable {
 
             ffi_entries.push(PDU_ECU_UNIQUE_RESP_DATA {
                 UniqueRespIdentifier: unique_response_id,
-                NumParamItems: entry_len as UNUM32,
+                NumParamItems: crate::unum32_len(entry_len, "NumParamItems")?,
                 pParams: entry_params_ptr,
             });
         }
 
         let ffi = PDU_UNIQUE_RESP_ID_TABLE_ITEM {
             ItemType: E_PDU_IT::PDU_IT_UNIQUE_RESP_ID_TABLE,
-            NumEntries: ffi_entries.len() as UNUM32,
+            NumEntries: crate::unum32_len(ffi_entries.len(), "NumEntries")?,
             pUniqueData: if ffi_entries.is_empty() {
                 ptr::null_mut()
             } else {
@@ -853,7 +857,7 @@ mod tests {
             }],
         };
 
-        let encoded = EncodedResourceDescriptor::new(&descriptor);
+        let encoded = EncodedResourceDescriptor::new(&descriptor).expect("a small descriptor fits");
         let pins_ptr_before = encoded.ffi.pDLCPinData;
         assert!(!pins_ptr_before.is_null());
         // SAFETY: `pins_ptr_before` is `encoded`'s pin pointer, asserted non-null: it points to the

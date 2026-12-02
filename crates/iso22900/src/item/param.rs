@@ -576,8 +576,8 @@ mod tests {
     ) -> (OwnedParamItem, BorrowedParamItem) {
         let mut structfield = PDU_PARAM_STRUCTFIELD_DATA {
             ComParamStructType: struct_type,
-            ParamMaxEntries: entries.len() as UNUM32,
-            ParamActEntries: entries.len() as UNUM32,
+            ParamMaxEntries: crate::test_count(entries.len()),
+            ParamActEntries: crate::test_count(entries.len()),
             pStructArray: entries.as_mut_ptr().cast(),
         };
         let source = BorrowedParamItem(PDU_PARAM_ITEM {

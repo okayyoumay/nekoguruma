@@ -31,7 +31,7 @@ impl BorrowedResourceStatusItem {
 impl OwnedResourceStatusItem {
     pub(crate) fn from_entries<C: IntoIterator<Item = (ModuleHandle, ResourceId)>>(
         entries: C,
-    ) -> Self {
+    ) -> Result<Self, DPduApiError> {
         let iter = entries.into_iter();
         let (lower_bound, upper_bound) = iter.size_hint();
         let reserve = upper_bound.unwrap_or(lower_bound);
@@ -47,30 +47,31 @@ impl OwnedResourceStatusItem {
         Self::from_resource_status_data(resource_status_data)
     }
 
-    pub(crate) fn as_mut_raw(&mut self) -> &mut PDU_RSC_STATUS_ITEM {
-        self.borrowed.0.NumEntries = self.resource_status_data.len() as UNUM32;
+    pub(crate) fn as_mut_raw(&mut self) -> Result<&mut PDU_RSC_STATUS_ITEM, DPduApiError> {
+        self.borrowed.0.NumEntries =
+            crate::unum32_len(self.resource_status_data.len(), "NumEntries")?;
         self.borrowed.0.pResourceStatusData = vec_ptr_or_null(&mut self.resource_status_data);
 
-        &mut self.borrowed.0
+        Ok(&mut self.borrowed.0)
     }
 
-    fn from_resource_status_data(mut resource_status_data: Vec<PDU_RSC_STATUS_DATA>) -> Self {
+    fn from_resource_status_data(
+        mut resource_status_data: Vec<PDU_RSC_STATUS_DATA>,
+    ) -> Result<Self, DPduApiError> {
         let borrowed = BorrowedResourceStatusItem(PDU_RSC_STATUS_ITEM {
             ItemType: iso22900_sys::bindings::E_PDU_IT::PDU_IT_RSC_STATUS,
-            NumEntries: resource_status_data.len() as UNUM32,
+            NumEntries: crate::unum32_len(resource_status_data.len(), "NumEntries")?,
             pResourceStatusData: vec_ptr_or_null(&mut resource_status_data),
         });
 
-        Self {
+        Ok(Self {
             borrowed,
             resource_status_data,
-        }
+        })
     }
 
     fn from_borrowed(item: &BorrowedResourceStatusItem) -> Result<Self, DPduApiError> {
-        Ok(Self::from_resource_status_data(
-            item.entries_raw()?.to_vec(),
-        ))
+        Self::from_resource_status_data(item.entries_raw()?.to_vec())
     }
 }
 
@@ -137,7 +138,7 @@ impl OwnedResourceIdItem {
             resource_id_data.extend_from_slice(ids);
             module_data.push(PDU_RSC_ID_ITEM_DATA {
                 hMod: module.hMod,
-                NumIds: ids.len() as UNUM32,
+                NumIds: crate::unum32_len(ids.len(), "NumIds")?,
                 pResourceIdArray: if ids.is_empty() {
                     std::ptr::null_mut()
                 } else {
@@ -152,7 +153,7 @@ impl OwnedResourceIdItem {
 
         let mut borrowed = BorrowedResourceIdItem(item.0);
         borrowed.0.pResourceIdDataArray = vec_ptr_or_null(&mut module_data);
-        borrowed.0.NumModules = module_data.len() as UNUM32;
+        borrowed.0.NumModules = crate::unum32_len(module_data.len(), "NumModules")?;
         Ok(Self {
             borrowed,
             module_data,
@@ -219,7 +220,7 @@ impl OwnedResourceConflictItem {
         let mut conflict_data = item.entries_raw()?.to_vec();
         let mut borrowed = BorrowedResourceConflictItem(item.0);
         borrowed.0.pRscConflictData = vec_ptr_or_null(&mut conflict_data);
-        borrowed.0.NumEntries = conflict_data.len() as UNUM32;
+        borrowed.0.NumEntries = crate::unum32_len(conflict_data.len(), "NumEntries")?;
         Ok(Self {
             borrowed,
             conflict_data,
@@ -258,15 +259,22 @@ mod tests {
 
     #[test]
     fn owned_resource_status_item_keeps_data_pointer_after_move() {
-        let mut owned = OwnedResourceStatusItem::from_entries([(ModuleHandle(1), ResourceId(2))]);
-        let ptr_before = owned.as_mut_raw().pResourceStatusData;
+        let mut owned = OwnedResourceStatusItem::from_entries([(ModuleHandle(1), ResourceId(2))])
+            .expect("one entry fits");
+        let ptr_before = owned
+            .as_mut_raw()
+            .expect("one entry fits")
+            .pResourceStatusData;
         assert!(!ptr_before.is_null());
         // SAFETY: `ptr_before` was asserted non-null and points to the first of the one status
         // entry `owned` stores in its vector; `owned` is live.
         assert_eq!(unsafe { (*ptr_before).ResourceId }, 2);
 
         let mut owned = move_value(owned);
-        let ptr_after = owned.as_mut_raw().pResourceStatusData;
+        let ptr_after = owned
+            .as_mut_raw()
+            .expect("one entry fits")
+            .pResourceStatusData;
         assert_eq!(ptr_after, ptr_before);
         // SAFETY: `ptr_after` equals `ptr_before` (asserted): moving `owned` leaves the vector's
         // heap allocation in place, and `owned` is still live.
@@ -278,12 +286,12 @@ mod tests {
         let mut ids = vec![10_u32, 20_u32];
         let mut module_data = vec![PDU_RSC_ID_ITEM_DATA {
             hMod: 7,
-            NumIds: ids.len() as UNUM32,
+            NumIds: crate::test_count(ids.len()),
             pResourceIdArray: ids.as_mut_ptr(),
         }];
         let borrowed = BorrowedResourceIdItem(PDU_RSC_ID_ITEM {
             ItemType: E_PDU_IT::PDU_IT_RSC_ID,
-            NumModules: module_data.len() as UNUM32,
+            NumModules: crate::test_count(module_data.len()),
             pResourceIdDataArray: module_data.as_mut_ptr(),
         });
 
@@ -318,7 +326,7 @@ mod tests {
         }];
         let borrowed = BorrowedResourceConflictItem(PDU_RSC_CONFLICT_ITEM {
             ItemType: E_PDU_IT::PDU_IT_RSC_CONFLICT,
-            NumEntries: entries.len() as UNUM32,
+            NumEntries: crate::test_count(entries.len()),
             pRscConflictData: entries.as_mut_ptr(),
         });
 

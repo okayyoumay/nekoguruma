@@ -147,7 +147,7 @@ impl OwnedModuleItem {
             vendor_strings,
         };
         owned.borrowed.0.pModuleData = vec_ptr_or_null(&mut owned.module_data);
-        owned.borrowed.0.NumEntries = owned.module_data.len() as UNUM32;
+        owned.borrowed.0.NumEntries = crate::unum32_len(owned.module_data.len(), "NumEntries")?;
         Ok(owned)
     }
 
@@ -196,7 +196,7 @@ mod tests {
         }];
         let borrowed = BorrowedModuleItem(PDU_MODULE_ITEM {
             ItemType: E_PDU_IT::PDU_IT_MODULE_ID,
-            NumEntries: entries.len() as UNUM32,
+            NumEntries: crate::test_count(entries.len()),
             pModuleData: entries.as_mut_ptr(),
         });
 

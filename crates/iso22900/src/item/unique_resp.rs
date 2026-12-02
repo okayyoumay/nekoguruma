@@ -304,14 +304,14 @@ impl OwnedUniqueRespIdTableItem {
 
             unique_data.push(PDU_ECU_UNIQUE_RESP_DATA {
                 UniqueRespIdentifier: entry.UniqueRespIdentifier,
-                NumParamItems: entry_len as UNUM32,
+                NumParamItems: crate::unum32_len(entry_len, "NumParamItems")?,
                 pParams: params_ptr,
             });
         }
 
         let mut borrowed = BorrowedUniqueRespIdTableItem(item.0);
         borrowed.0.pUniqueData = vec_ptr_or_null(&mut unique_data);
-        borrowed.0.NumEntries = unique_data.len() as UNUM32;
+        borrowed.0.NumEntries = crate::unum32_len(unique_data.len(), "NumEntries")?;
         Ok(Self {
             borrowed,
             unique_data,
@@ -414,13 +414,13 @@ mod tests {
         }];
         let mut entries = vec![PDU_ECU_UNIQUE_RESP_DATA {
             UniqueRespIdentifier: 8,
-            NumParamItems: params.len() as UNUM32,
+            NumParamItems: crate::test_count(params.len()),
             pParams: params.as_mut_ptr(),
         }];
 
         let borrowed = BorrowedUniqueRespIdTableItem(PDU_UNIQUE_RESP_ID_TABLE_ITEM {
             ItemType: E_PDU_IT::PDU_IT_UNIQUE_RESP_ID_TABLE,
-            NumEntries: entries.len() as UNUM32,
+            NumEntries: crate::test_count(entries.len()),
             pUniqueData: entries.as_mut_ptr(),
         });
 
@@ -474,13 +474,13 @@ mod tests {
         }];
         let mut entries = vec![PDU_ECU_UNIQUE_RESP_DATA {
             UniqueRespIdentifier: 8,
-            NumParamItems: params.len() as UNUM32,
+            NumParamItems: crate::test_count(params.len()),
             pParams: params.as_mut_ptr(),
         }];
 
         let borrowed = BorrowedUniqueRespIdTableItem(PDU_UNIQUE_RESP_ID_TABLE_ITEM {
             ItemType: E_PDU_IT::PDU_IT_UNIQUE_RESP_ID_TABLE,
-            NumEntries: entries.len() as UNUM32,
+            NumEntries: crate::test_count(entries.len()),
             pUniqueData: entries.as_mut_ptr(),
         });
 
@@ -515,13 +515,13 @@ mod tests {
         }];
         let mut entries = vec![PDU_ECU_UNIQUE_RESP_DATA {
             UniqueRespIdentifier: 9,
-            NumParamItems: params.len() as UNUM32,
+            NumParamItems: crate::test_count(params.len()),
             pParams: params.as_mut_ptr(),
         }];
 
         let borrowed = BorrowedUniqueRespIdTableItem(PDU_UNIQUE_RESP_ID_TABLE_ITEM {
             ItemType: E_PDU_IT::PDU_IT_UNIQUE_RESP_ID_TABLE,
-            NumEntries: entries.len() as UNUM32,
+            NumEntries: crate::test_count(entries.len()),
             pUniqueData: entries.as_mut_ptr(),
         });
 
@@ -594,13 +594,13 @@ mod tests {
 
         let mut entries = vec![PDU_ECU_UNIQUE_RESP_DATA {
             UniqueRespIdentifier: 9,
-            NumParamItems: params.len() as UNUM32,
+            NumParamItems: crate::test_count(params.len()),
             pParams: params.as_mut_ptr(),
         }];
 
         let borrowed = BorrowedUniqueRespIdTableItem(PDU_UNIQUE_RESP_ID_TABLE_ITEM {
             ItemType: E_PDU_IT::PDU_IT_UNIQUE_RESP_ID_TABLE,
-            NumEntries: entries.len() as UNUM32,
+            NumEntries: crate::test_count(entries.len()),
             pUniqueData: entries.as_mut_ptr(),
         });
 
@@ -662,13 +662,13 @@ mod tests {
 
         let mut entries = vec![PDU_ECU_UNIQUE_RESP_DATA {
             UniqueRespIdentifier: 10,
-            NumParamItems: params.len() as UNUM32,
+            NumParamItems: crate::test_count(params.len()),
             pParams: params.as_mut_ptr(),
         }];
 
         let borrowed = BorrowedUniqueRespIdTableItem(PDU_UNIQUE_RESP_ID_TABLE_ITEM {
             ItemType: E_PDU_IT::PDU_IT_UNIQUE_RESP_ID_TABLE,
-            NumEntries: entries.len() as UNUM32,
+            NumEntries: crate::test_count(entries.len()),
             pUniqueData: entries.as_mut_ptr(),
         });
 

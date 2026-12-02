@@ -1,4 +1,3 @@
-#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 #![allow(
     unsafe_code,
     reason = "wraps the D-PDU API of a loaded vendor library; every call crosses the C ABI (ADR-502)"
@@ -570,6 +569,18 @@ impl std::error::Error for DPduApiError {
     }
 }
 
+/// Converts a length or count to the `UNUM32` a D-PDU API field holds, or fails with
+/// [`DPduApiError::UnsupportedSize`] naming `what` when it does not fit.
+pub(crate) fn unum32_len(len: usize, what: &'static str) -> Result<UNUM32, DPduApiError> {
+    UNUM32::try_from(len).map_err(|source| DPduApiError::UnsupportedSize { what, source })
+}
+
+/// The `UNUM32` for the length of a collection a test built.
+#[cfg(test)]
+pub(crate) fn test_count(len: usize) -> UNUM32 {
+    UNUM32::try_from(len).expect("a test collection holds fewer than UNUM32::MAX entries")
+}
+
 /// The error for a poisoned callback registry lock. The guard in the lock error cannot be kept,
 /// so its text is.
 fn poisoned<T>(error: std::sync::PoisonError<T>) -> DPduApiError {
@@ -759,13 +770,14 @@ impl DPduApi {
     ) -> Result<OwnedResourceStatusItem, DPduApiError> {
         self.refuse_inside_callback()?;
         // Collected before the guard is taken: the caller's iterator may call this instance.
-        let mut item = OwnedResourceStatusItem::from_entries(entries);
+        let mut item = OwnedResourceStatusItem::from_entries(entries)?;
+        let raw = item.as_mut_raw()?;
         let _call = self.sys.call_guard();
         // SAFETY: `sys.PDUGetResourceStatus` reads the entries of the item and writes each one's
-        // status. `as_mut_raw` refreshed the item's entry count and entry pointer from the vector
-        // `item` owns, so the pointer is null for zero entries or points to that many initialized
+        // status. `raw` is `item`'s item with its entry count and entry pointer refreshed from the
+        // vector `item` owns, so the pointer is null for zero entries or points to that many initialized
         // entries; `item` is alive and exclusively borrowed for the call.
-        check(unsafe { self.sys.PDUGetResourceStatus(item.as_mut_raw()) })?;
+        check(unsafe { self.sys.PDUGetResourceStatus(raw) })?;
         Ok(item)
     }
 
@@ -776,7 +788,7 @@ impl DPduApi {
         resource_descriptor: &ResourceDescriptor,
     ) -> Result<ApiItem<'_, BorrowedResourceIdItem>, DPduApiError> {
         let _call = self.enter()?;
-        let mut descriptor = EncodedResourceDescriptor::new(resource_descriptor);
+        let mut descriptor = EncodedResourceDescriptor::new(resource_descriptor)?;
         let mut item_ptr = ptr::null_mut();
         // SAFETY: `sys.PDUGetResourceIds` reads the descriptor and writes one pointer to an item it
         // allocates. `descriptor.ffi` is a `PDU_RSC_DATA` whose pin pointer is null or points to
@@ -809,7 +821,7 @@ impl DPduApi {
         }
         let mut module_item = PDU_MODULE_ITEM {
             ItemType: E_PDU_IT::PDU_IT_MODULE_ID,
-            NumEntries: module_data.len() as UNUM32,
+            NumEntries: crate::unum32_len(module_data.len(), "NumEntries")?,
             pModuleData: if module_data.is_empty() {
                 ptr::null_mut()
             } else {
@@ -842,10 +854,10 @@ impl DPduApi {
         let (mut resource_descriptor, resource_id) = match resource {
             Resource::ById(id) => (None, Some(id)),
             Resource::ByDescriptor(descriptor) => {
-                (Some(EncodedResourceDescriptor::new(&descriptor)), None)
+                (Some(EncodedResourceDescriptor::new(&descriptor)?), None)
             }
         };
-        let mut flags = EncodedFlagData::from_bytes(creation_flags.bytes);
+        let mut flags = EncodedFlagData::from_bytes(creation_flags.bytes)?;
         let mut handle = 0;
         // SAFETY: `sys.PDUCreateComLogicalLink` reads the descriptor (when given) and the flags and
         // writes the new handle. The descriptor pointer is null or points to
@@ -1041,6 +1053,7 @@ impl DPduApi {
     ) -> Result<ComPrimitiveHandle, DPduApiError> {
         let _call = self.enter()?;
         let mut control = EncodedComPrimitiveControl::new_owned(control)?;
+        let cop_data_len = crate::unum32_len(cop_data.len(), "cop_data length")?;
         let mut handle = 0;
         // SAFETY: `sys.PDUStartComPrimitive` reads the primitive data and control block and writes
         // the new handle. `cop_data` is a live vector, so the data pointer is null for zero bytes
@@ -1055,7 +1068,7 @@ impl DPduApi {
                 module_handle.0,
                 logical_link_handle.0,
                 primitive_type.as_raw(),
-                cop_data.len() as UNUM32,
+                cop_data_len,
                 if cop_data.is_empty() {
                     ptr::null_mut()
                 } else {
@@ -1464,3 +1477,38 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<DPduApi>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn unum32_len_passes_a_length_that_fits() {
+        assert_eq!(unum32_len(0, "n").expect("zero fits"), 0);
+        assert_eq!(
+            unum32_len(UNUM32::MAX as usize, "n").expect("the largest UNUM32 fits"),
+            UNUM32::MAX
+        );
+    }
+
+    /// A length above `UNUM32::MAX` exists only where `usize` is wider than 32 bits.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn unum32_len_refuses_a_length_above_the_field_and_keeps_the_cause() {
+        let error = unum32_len(UNUM32::MAX as usize + 1, "NumFlagBytes")
+            .expect_err("a length one above UNUM32::MAX does not fit");
+        assert!(matches!(
+            error,
+            DPduApiError::UnsupportedSize {
+                what: "NumFlagBytes",
+                ..
+            }
+        ));
+        assert!(
+            error.source().is_some(),
+            "the conversion error is the source"
+        );
+        assert!(error.to_string().contains("NumFlagBytes"));
+    }
+}

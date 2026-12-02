@@ -2,6 +2,11 @@
     unsafe_code,
     reason = "wraps the J2534 v04.04 API of a loaded vendor library; every call crosses the C ABI (ADR-502)"
 )]
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "staged adoption, ADR-502"
+)]
 //! Safe-ish Rust wrapper around the SAE J2534 v04.04 API.
 //!
 //! This crate loads a vendor J2534 shared library and exposes typed wrappers

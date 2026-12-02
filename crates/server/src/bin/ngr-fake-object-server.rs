@@ -34,6 +34,7 @@
 //! port from an end on purpose by that status, so `code` and `die_code` refuse 98.
 //!
 //! It always writes its process ID to `pid` and prints a line when it is up.
+#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 
 use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};

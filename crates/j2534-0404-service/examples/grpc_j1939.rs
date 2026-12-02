@@ -111,6 +111,7 @@
 //! among this workspace's locally available specs, so no clause number is
 //! cited here -- an earlier round of this file's own comments conflated the
 //! two, corrected per an `edge-case-hunter` review).
+#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 
 #[path = "common/mod.rs"]
 mod common;

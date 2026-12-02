@@ -6,6 +6,7 @@
 //! download and exits without closing anything, as a crashing worker would; the next ones read
 //! the flash state (DID FD00) and the session (DID F186) the ECU kept, before and after
 //! tS3_Server has run out. A fault armed by a control command in one process fires in the next.
+#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

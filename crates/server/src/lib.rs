@@ -8,6 +8,11 @@
 //! (ADR-462), starts the bundled object server as its child and waits until it is ready
 //! (ADR-491), and opens the object store, a bucket on that server (ADR-492), creating the bucket
 //! if it is absent. Local users sign in with a password and keep a cookie session (ADR-469).
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "staged adoption, ADR-502"
+)]
 
 pub(crate) mod agent_caller;
 pub(crate) mod agent_events;

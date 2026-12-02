@@ -1,3 +1,8 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "staged adoption, ADR-502"
+)]
 #![allow(
     clippy::too_many_arguments,
     reason = "the exported functions mirror the C signatures of the D-PDU API"

@@ -58,9 +58,8 @@ impl HoldWatchdog {
 
     /// Stops the watchdog and reports whether it had to release the hold.
     fn finish(self) -> bool {
-        self.done
-            .send(())
-            .expect("the watchdog thread waits until it is told to finish");
+        // A watchdog that already fired has ended and dropped its receiver.
+        let _ = self.done.send(());
         self.thread
             .join()
             .expect("the watchdog thread should not panic");
@@ -157,6 +156,8 @@ async fn cancelled_client_call_still_completes_and_the_device_closes_at_stop() {
     let server = TestServer::start().await;
     let mut client = server.client().await;
     let mut connect_client = server.client().await;
+    // Shares `connect_client`'s connection, which orders the probe below after the cancel.
+    let mut probe_client = connect_client.clone();
     let cll = staged_link(&mut client).await;
     let backdoor = MockBackdoor::open();
 
@@ -173,8 +174,17 @@ async fn cancelled_client_call_still_completes_and_the_device_closes_at_stop() {
             .is_cancelled(),
         "the client side of the connect should be cancelled"
     );
-    // Let the cancellation reach the server before the call returns.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The cancel is a stream reset on the connection `connect_client` uses. A request sent on
+    // the same connection afterwards is read by the server after that reset, so once the probe
+    // is answered the server has seen the cancel. The mock holds only the connect.
+    probe_client
+        .get_timestamp(GetTimestampRequest {
+            module_handle: Some(ModuleHandle {
+                module_handle: MOCK_MODULE_HANDLE,
+            }),
+        })
+        .await
+        .expect("the probe on the cancelled call's connection should be answered");
     server.backdoor.release_connect_hold();
 
     for _ in 0..500 {

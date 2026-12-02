@@ -767,7 +767,7 @@ The worker services use two channels:
 
 | Channel | Format | Use |
 |---|---|---|
-| stdin / stdout | JSON-RPC 2.0, one document per line | Control: `set_auth_key`, `get_status` (gRPC endpoints), `stop`. Closing stdin stops the worker |
+| stdin / stdout | JSON-RPC 2.0, one document per line | Control: `set_auth_key`, `get_status` (gRPC endpoints), `stop`. Closing stdin stops the worker. `stop` ends the gRPC server, then waits up to a bound (3 s) for the service's cleanup (closing the device) before the process exits |
 | Loopback TCP | gRPC (Protocol Buffers) | D-PDU API calls |
 
 The gRPC calls are described in `rpc-api-guide.md`, and the mapping of the D-PDU API onto J2534 in `j2534-0404-architecture.md`. Design decisions of the worker crates are recorded as ADRs in `adr/` (index: `adr/INDEX.md`).

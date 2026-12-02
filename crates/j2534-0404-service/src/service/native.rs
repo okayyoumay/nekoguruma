@@ -25,6 +25,8 @@ pub(crate) enum NativeStartError {
     Thread(std::io::Error),
     /// The thread could not load the library.
     Load(j2534_0404::Error),
+    /// Loading the library panicked; holds the panic's message.
+    Panicked(String),
     /// The thread ended before it reported whether the load worked.
     Lost,
 }
@@ -34,6 +36,9 @@ impl fmt::Display for NativeStartError {
         match self {
             Self::Thread(e) => write!(f, "starting the native thread failed: {e}"),
             Self::Load(e) => write!(f, "loading the library failed: {e}"),
+            Self::Panicked(message) => {
+                write!(f, "loading the library panicked: {message}")
+            }
             Self::Lost => f.write_str("the native thread ended before it loaded the library"),
         }
     }
@@ -44,7 +49,7 @@ impl std::error::Error for NativeStartError {
         match self {
             Self::Thread(e) => Some(e),
             Self::Load(e) => Some(e),
-            Self::Lost => None,
+            Self::Panicked(_) | Self::Lost => None,
         }
     }
 }
@@ -59,25 +64,32 @@ pub(crate) struct NativeApi {
 
 impl NativeApi {
     /// Starts the native thread, which loads the library at `path` itself, and
-    /// waits for the outcome of the load.
-    pub(crate) fn spawn(path: PathBuf) -> Result<Self, NativeStartError> {
+    /// waits, without holding a runtime worker, for the outcome of the load.
+    pub(crate) async fn spawn(path: PathBuf) -> Result<Self, NativeStartError> {
         let (jobs, queue) = mpsc::channel::<Job>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), j2534_0404::Error>>();
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<(), NativeStartError>>();
         std::thread::Builder::new()
             .name("j2534-ffi".to_owned())
-            .spawn(move || match J2534Api0404::from_path(&path) {
-                Ok(api) => {
-                    let _ = ready_tx.send(Ok(()));
-                    run_jobs(&api, &queue);
-                }
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
+            .spawn(move || {
+                match catch_unwind(AssertUnwindSafe(|| J2534Api0404::from_path(&path))) {
+                    Ok(Ok(api)) => {
+                        let _ = ready_tx.send(Ok(()));
+                        run_jobs(&api, &queue);
+                    }
+                    Ok(Err(e)) => {
+                        let _ = ready_tx.send(Err(NativeStartError::Load(e)));
+                    }
+                    Err(payload) => {
+                        let _ = ready_tx.send(Err(NativeStartError::Panicked(panic_message(
+                            payload.as_ref(),
+                        ))));
+                    }
                 }
             })
             .map_err(NativeStartError::Thread)?;
-        match ready_rx.recv() {
+        match ready_rx.await {
             Ok(Ok(())) => Ok(Self { jobs }),
-            Ok(Err(e)) => Err(NativeStartError::Load(e)),
+            Ok(Err(e)) => Err(e),
             Err(_) => Err(NativeStartError::Lost),
         }
     }
@@ -98,8 +110,9 @@ impl NativeApi {
     /// its result.
     ///
     /// The closure runs on the native thread, never on the calling one. It runs
-    /// to completion even if the returned future is dropped; its result is
-    /// then discarded. A panic in `f` is resumed here, and the thread survives
+    /// to completion even if the returned future is dropped after its first
+    /// poll, which is when the job is sent; its result is then discarded. A
+    /// future dropped before that never submits the job. A panic in `f` is resumed here, and the thread survives
     /// it. `&mut self` keeps one guard's sequence of calls atomic across
     /// awaits.
     pub(crate) async fn call<R, F>(&mut self, f: F) -> R
@@ -121,6 +134,17 @@ impl NativeApi {
             Ok(Err(payload)) => resume_unwind(payload),
             Err(_) => panic!("the native thread dropped a job without answering it"),
         }
+    }
+}
+
+/// The text of a panic payload, for the usual `&str` and `String` payloads.
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "a panic with a payload that is not text".to_owned()
     }
 }
 

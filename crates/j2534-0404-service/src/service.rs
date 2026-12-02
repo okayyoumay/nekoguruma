@@ -5564,7 +5564,9 @@ impl VciServer for J2534Service {
         let vendor_ioctls = Arc::new(vendor_ioctls);
         // The native thread loads the library itself (ADR-519).
         let api = Arc::new(Mutex::new(
-            native::NativeApi::spawn(resolved.definition.library).map_err(map_construct_error)?,
+            native::NativeApi::spawn(resolved.definition.library)
+                .await
+                .map_err(map_construct_error)?,
         ));
         // The library is mapped now, so the checked file need not be held
         // open any longer (ADR-278).

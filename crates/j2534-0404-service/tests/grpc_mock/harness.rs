@@ -3936,12 +3936,12 @@ pub(crate) async fn get_unique_resp_table(
 /// any table change since the last promotion. Waits until the poll task has
 /// taken the COP up (it applies it after the RPC returns, and each native call
 /// takes a hop to the native thread, so the apply can start later than the RPC's
-/// answer on a loaded machine), then keeps a short sleep, like `send_data`, and
-/// discards the events the update left in the CLL's queue. Without that, a
+/// answer on a loaded machine), then waits for the COP to finish as
+/// `settle_after_send` does and discards the events the update left in the CLL's queue. Without that, a
 /// subscriber that attaches afterwards finds the update's `PduCopstFinished`
 /// ahead of the COP it started and takes it for its own. It does not wait for
-/// the COP to finish: an update that re-arms tester-present stays executing
-/// until the outstanding answer is in or its window ends. Polls `GetStatus`
+/// the COP to finish beyond that bound: an update that re-arms tester-present
+/// stays executing until the outstanding answer is in or its window ends. Polls `GetStatus`
 /// and `GetEventItem` rather than subscribing, because a live subscription
 /// would take over the CLL's event queue from `GetEventItem` callers
 /// (ADR-115).
@@ -3963,17 +3963,26 @@ pub(crate) async fn promote_via_update_param(
         .cop_handle
         .expect("start_com_primitive should return the COP handle");
     wait_for_cop_dispatched(client, cop_handle).await;
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-    while client
-        .get_event_item(GetEventItemRequest {
-            handle: Some(get_event_item_request::Handle::CllHandle(cll_handle)),
-        })
-        .await
-        .expect("get_event_item should succeed")
-        .into_inner()
-        .event_item
-        .is_some()
-    {}
+    // Waits for `PduCopstFinished`, for at most 2 s: an update that re-arms
+    // tester-present stays executing on purpose, and then the drain below
+    // runs without it.
+    settle_after_send(client, cop_handle).await;
+    // The queue holds a handful of events at most; the bound turns an
+    // endless supply into a failure.
+    for _ in 0..1000 {
+        let event = client
+            .get_event_item(GetEventItemRequest {
+                handle: Some(get_event_item_request::Handle::CllHandle(cll_handle)),
+            })
+            .await
+            .expect("get_event_item should succeed")
+            .into_inner()
+            .event_item;
+        if event.is_none() {
+            return;
+        }
+    }
+    panic!("the CLL's event queue did not drain within 1000 items");
 }
 
 /// Polls `GetStatus` until `cop_handle` has left the queue unstarted state

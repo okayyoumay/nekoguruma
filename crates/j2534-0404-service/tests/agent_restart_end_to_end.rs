@@ -167,6 +167,14 @@ const KILL_AFTER_BLOCK: u32 = 4;
 /// fault, in this time, and the redone transfer waits them out again, so it must stay far below
 /// the ECU's tS3_Server.
 const PARK_MS: u32 = 1_000;
+/// The wait after block [`KILL_AFTER_BLOCK`] in the scenario whose ECU stops answering the
+/// worker's tester-present there. The worker sends one every 2 s, and the error of one that goes
+/// unanswered is raised when its response window (`CP_P2Max`, 1 s) ends, so the error is certain
+/// to arrive within 3 s of the fault being applied, whatever the tester-present's phase. The fault
+/// is applied once the harness has seen block 4 in the journal and the worker has made its next
+/// J2534 call, which a loaded runner can delay; the wait outlasts the 3 s by 2 s for that, so the
+/// run ends in the wait and never reaches block 5.
+const LOST_SESSION_PARK_MS: u32 = 5_000;
 /// The plan's stage.
 const STAGE: u32 = 7;
 /// The erase, the first instruction the restart does not replay.
@@ -190,6 +198,11 @@ const S3_MS: u32 = 10_000;
 /// at instruction 0, so a restart replays the session change; the supply voltage must stay within
 /// 11 to 15 V, read from the VCI.
 fn program() -> Program {
+    program_parking_after_kill_block(PARK_MS)
+}
+
+/// [`program`] with the wait after block [`KILL_AFTER_BLOCK`] lasting `park_ms`.
+fn program_parking_after_kill_block(park_ms: u32) -> Program {
     let image_len = BLOCKS as usize * BLOCK_LEN;
     let mut constants = vec![
         // 0: the programming session (ISO 14229-1:2026 clause 9.2).
@@ -224,7 +237,9 @@ fn program() -> Program {
     for i in 0..BLOCKS {
         code.push(Op::PushBytes(first_block + i));
         code.push(Op::FlashTransfer { block: i + 1 });
-        if i + 1 == KILL_AFTER_BLOCK || i + 1 == BLOCKS {
+        if i + 1 == KILL_AFTER_BLOCK {
+            code.push(Op::Wait { millis: park_ms });
+        } else if i + 1 == BLOCKS {
             code.push(Op::Wait { millis: PARK_MS });
         }
     }
@@ -882,12 +897,21 @@ fn assert_interrupted_at_the_next_block(
     run: &restart::InterruptedRun,
     cause: fn(&HostError) -> bool,
 ) -> StepRef {
-    let next_block_pc = next_block_pc(spec);
+    assert_interrupted_at(env, spec, run, next_block_pc(spec), cause)
+}
+
+/// [`assert_interrupted_at_the_next_block`] for a run that ended at instruction `end_pc`.
+fn assert_interrupted_at(
+    env: &Env,
+    spec: &JobSpec,
+    run: &restart::InterruptedRun,
+    end_pc: u32,
+    cause: fn(&HostError) -> bool,
+) -> StepRef {
     assert!(
         matches!(&run.result, Err(agent::JobError::Host { pc, source })
-            if *pc == next_block_pc && cause(source)),
-        "the first run should end on the next block's transfer at {next_block_pc}, for the \
-         interruption's cause: {:?}",
+            if *pc == end_pc && cause(source)),
+        "the first run should end at instruction {end_pc}, for the interruption's cause: {:?}",
         run.result
     );
     // The surviving job keeps its guards across the runs (design 8.2.5): nobody else can take
@@ -943,7 +967,10 @@ fn an_ecu_power_loss_mid_transfer_is_restarted_once_power_returns() {
             KILL_AFTER_BLOCK + 1
         ),
     );
-    assert!(env.commands_applied(), "the power loss should be applied");
+    assert!(
+        env.commands_applied(),
+        "the power loss should be armed (the run's end shows that it fired)"
+    );
     assert!(
         !run.link_unconfirmed,
         "the VCI is still there, so the link closes"
@@ -966,6 +993,61 @@ fn an_ecu_power_loss_mid_transfer_is_restarted_once_power_returns() {
         &spec,
         first_attempt,
         initial.power_cycles + 2,
+        &[1, 2],
+        Teardown::RESET,
+        result,
+    );
+}
+
+/// The ECU stops answering the worker's tester-present while the agent waits after block 4
+/// (design 5.6, 8.2.5; ADR-419 item 6, ADR-420 item 8): `sim-vci` loses the response to the next
+/// TesterPresent, the worker raises its tester-present error at the end of the response window,
+/// and the agent ends the run in `HostError::SessionLost` at that wait, before block 5 is sent,
+/// keeping its guards and its journal. The ECU itself stays in its programming session with the
+/// transfer running; the agent's next run takes the same restart order as after an agent kill and
+/// completes, with the restart's ECUReset the only power cycle.
+///
+/// The program's wait is [`LOST_SESSION_PARK_MS`], long enough that a tester-present always falls
+/// in it with its response window.
+#[test]
+#[serial]
+fn a_lost_session_mid_transfer_is_restarted() {
+    let spec = JobSpec {
+        program: program_parking_after_kill_block(LOST_SESSION_PARK_MS),
+        ..spec()
+    };
+    let env = Env::new("lost-session", ENTRY, &ecu_config(60_000));
+    let initial = env.probe();
+    let run = env.fault_mid_run(
+        &spec,
+        KILL_AFTER_BLOCK,
+        WAIT_FOR_BLOCK,
+        r#"{"command": "inject_fault", "service": 62, "fault": "drop_response"}"#,
+    );
+    assert!(
+        env.commands_applied(),
+        "the fault should be armed (the run's end shows that it fired)"
+    );
+    assert!(
+        !run.link_unconfirmed,
+        "the VCI is still there, so the link closes"
+    );
+    // The wait is two instructions before the next block's transfer: the block's constant is
+    // pushed in between.
+    let first_attempt =
+        assert_interrupted_at(&env, &spec, &run, next_block_pc(&spec) - 2, |cause| {
+            matches!(cause, HostError::SessionLost)
+        });
+    let result = env.restart_on(&spec, run.guards);
+    assert!(
+        !env.guards_are_held(),
+        "the ended job should release its guards"
+    );
+    assert_completed(
+        &env,
+        &spec,
+        first_attempt,
+        initial.power_cycles,
         &[1, 2],
         Teardown::RESET,
         result,

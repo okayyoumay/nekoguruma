@@ -65,7 +65,7 @@ Consequences).
 7. **Part URLs are valid 300 seconds**, a constant. The store's own requests are presigned for
    60 seconds. A control request is bounded by 30 seconds; a body being read by 30 seconds without
    a byte and no total bound; an XML answer by 4 MiB and an error body by 64 KiB.
-8. **The HTTP rules.** rusty-s3 (0.11, RustCrypto signing and XML only) builds and signs every
+8. **The HTTP rules.** rusty-s3 (0.12, RustCrypto signing and XML only) builds and signs every
    request and parses the answers; the requests are sent by hyper's HTTP/1 client, one request on
    one connection (`connection: close`), with no pool, no retry, no redirect and no HTTP/2. A
    request with a body always sends `content-length`, `0` included. ListMultipartUploads, which

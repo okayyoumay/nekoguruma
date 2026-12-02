@@ -198,7 +198,10 @@ fn reject_bad_search_path_text() {
 fn oversized_file_is_invalid() {
     let dir = tempfile::tempdir().unwrap();
     let mut text = minimal("Big");
-    text.push_str(&format!("# {}\n", "x".repeat(MAX_DEFINITION_SIZE as usize)));
+    text.push_str(&format!(
+        "# {}\n",
+        "x".repeat(usize::try_from(MAX_DEFINITION_SIZE).expect("the limit fits in memory"))
+    ));
     fs::write(dir.path().join("big.toml"), text).unwrap();
     let defs = read_definitions(dir.path()).unwrap();
     assert!(defs.valid.is_empty());

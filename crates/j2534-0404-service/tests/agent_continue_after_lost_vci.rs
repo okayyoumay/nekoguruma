@@ -1,3 +1,4 @@
+#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 // Relies on the debug-only runtime VCI_CONFIG_PATH override; see ADR-073.
 #![cfg(debug_assertions)]
 //! A run whose VCI is lost goes on in the same run when the VCI comes back in time (design

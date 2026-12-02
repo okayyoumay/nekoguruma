@@ -643,7 +643,12 @@ fn other_encodings_are_refused() {
 #[test]
 fn the_size_limit_is_exact() {
     let base = root(&entry("X", "x/lib.so"));
-    let pad = |total: u64| format!("{base}{}", " ".repeat(total as usize - base.len()));
+    let pad = |total: u64| {
+        format!(
+            "{base}{}",
+            " ".repeat(usize::try_from(total).expect("a test size fits in memory") - base.len())
+        )
+    };
 
     let (_dir, file) = write_root(&pad(MAX_ROOT_FILE_SIZE));
     assert_eq!(fs::metadata(&file).unwrap().len(), MAX_ROOT_FILE_SIZE);
@@ -659,7 +664,8 @@ fn the_size_limit_is_exact() {
 
 #[test]
 fn a_root_file_far_over_the_size_limit_is_refused() {
-    let padding = " ".repeat(MAX_ROOT_FILE_SIZE as usize);
+    let padding =
+        " ".repeat(usize::try_from(MAX_ROOT_FILE_SIZE).expect("the limit fits in memory"));
     let (_dir, file) = write_root(&root(&format!("{}{padding}", entry("X", "x/lib.so"))));
     assert!(matches!(
         resolve_in_root_file(&file, "X"),

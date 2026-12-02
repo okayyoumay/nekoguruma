@@ -1,3 +1,4 @@
+#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 // Relies on the debug-only runtime VCI_CONFIG_PATH override; see ADR-073.
 #![cfg(debug_assertions)]
 //! A link on a lost device is confirmed closed (ADR-393, which narrows ADR-258's mark for a lost

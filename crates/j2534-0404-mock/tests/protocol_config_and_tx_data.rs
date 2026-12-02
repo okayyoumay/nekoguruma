@@ -7,6 +7,7 @@
 //! in-process (no dynamic library loading), so the crate's Rust-side
 //! back-door accessors (`mock_get_config_value`, `mock_get_written_messages`)
 //! observe the same state the calls mutate.
+#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 
 use std::os::raw::{c_long, c_void};
 
@@ -24,6 +25,15 @@ use j2534_0404_sys::bindings::{
     IOCTL_SET_CONFIG, PASSTHRU_MSG, SCONFIG, SCONFIG_LIST, STATUS_NOERROR,
 };
 
+/// A J2534 status code as the `c_long` the entry points return.
+#[allow(
+    clippy::unnecessary_fallible_conversions,
+    reason = "c_long is 32 bits on Windows, where no infallible conversion from u32 exists"
+)]
+fn status(code: u32) -> c_long {
+    c_long::try_from(code).expect("a status code fits in c_long")
+}
+
 #[expect(
     unsafe_code,
     reason = "calls the mock library's exported J2534 C entry points directly (ADR-502)"
@@ -34,13 +44,13 @@ fn connect(protocol_id: u32, flags: u32, baud_rate: u32) -> u32 {
     // "no name"; `&mut device_id` points at a live local `u32` that the call
     // writes once.
     let rc = unsafe { PassThruOpen(std::ptr::null_mut(), &mut device_id) };
-    assert_eq!(rc, STATUS_NOERROR as c_long);
+    assert_eq!(rc, status(STATUS_NOERROR));
 
     let mut channel_id = 0u32;
     // SAFETY: `&mut channel_id` points at a live local `u32` that the call
     // writes once; the other arguments are plain values.
     let rc = unsafe { PassThruConnect(device_id, protocol_id, flags, baud_rate, &mut channel_id) };
-    assert_eq!(rc, STATUS_NOERROR as c_long);
+    assert_eq!(rc, status(STATUS_NOERROR));
     channel_id
 }
 
@@ -72,7 +82,7 @@ fn set_config(channel_id: u32, params: &[(u32, u32)]) {
             std::ptr::null_mut(),
         )
     };
-    assert_eq!(rc, STATUS_NOERROR as c_long);
+    assert_eq!(rc, status(STATUS_NOERROR));
 }
 
 fn assert_config(channel_id: u32, params: &[(u32, u32)]) {
@@ -102,7 +112,7 @@ fn write_message(channel_id: u32, message: &mut PassThruMessage) {
             1000,
         )
     };
-    assert_eq!(rc, STATUS_NOERROR as c_long);
+    assert_eq!(rc, status(STATUS_NOERROR));
     assert_eq!(num_messages, 1);
 }
 

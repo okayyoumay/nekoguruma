@@ -57,6 +57,7 @@
 //! `protocol.rs::tx_message_size_range`; `build_tx_message` (`tx_header.rs`)
 //! prepends no header for this protocol, so `request-data` IS the complete
 //! wire frame).
+#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 
 #[path = "common/mod.rs"]
 mod common;

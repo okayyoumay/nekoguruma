@@ -1,3 +1,4 @@
+#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 // Relies on the debug-only runtime VCI_CONFIG_PATH override; see ADR-073.
 #![cfg(debug_assertions)]
 //! The agent keeps a job's session alive end to end (design 8.2.5, ADR-418, ADR-420): the agent

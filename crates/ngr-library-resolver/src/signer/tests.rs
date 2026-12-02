@@ -24,9 +24,13 @@ fn pe_at(
     let full = dirs_at + 16 * 8;
     let mut h = vec![0u8; pe_offset + 24 + full];
     h[..2].copy_from_slice(b"MZ");
-    h[0x3C..0x40].copy_from_slice(&(pe_offset as u32).to_le_bytes());
+    h[0x3C..0x40].copy_from_slice(
+        &u32::try_from(pe_offset)
+            .expect("a small PE offset")
+            .to_le_bytes(),
+    );
     h[pe_offset..pe_offset + 4].copy_from_slice(b"PE\0\0");
-    let size = optional_size.unwrap_or(full as u16);
+    let size = optional_size.unwrap_or(u16::try_from(full).expect("the directory table is small"));
     h[pe_offset + 20..pe_offset + 22].copy_from_slice(&size.to_le_bytes());
     let opt = pe_offset + 24;
     h[opt..opt + 2].copy_from_slice(&magic.to_le_bytes());
@@ -188,7 +192,7 @@ fn hresults_map_to_failure_classes() {
         (0x8000_4005, SignatureFailure::Other),
     ];
     for (code, expected) in table {
-        assert_eq!(classify(code as i32), expected, "{code:#010X}");
+        assert_eq!(classify(hr(code)), expected, "{code:#010X}");
     }
     // A verified signature whose signer identity cannot be read is not called malformed.
     assert_eq!(classify(NO_SIGNER_DATA), SignatureFailure::Other);

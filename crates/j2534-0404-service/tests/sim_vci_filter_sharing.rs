@@ -1,3 +1,4 @@
+#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 // Relies on the debug-only NGR_J2534_DEFINITION_DIR override; see ADR-282.
 #![cfg(debug_assertions)]
 //! Links that share an ISO 15765 channel share the point-to-point filters their receive

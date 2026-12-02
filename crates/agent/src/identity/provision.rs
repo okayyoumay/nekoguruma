@@ -451,7 +451,7 @@ fn run_tool(
         let rc = unsafe {
             libc::waitid(
                 libc::P_PID,
-                pid as libc::id_t,
+                libc::id_t::try_from(pid).expect("a child's process ID is positive"),
                 &mut info,
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
             )

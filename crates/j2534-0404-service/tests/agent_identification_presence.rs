@@ -1,3 +1,4 @@
+#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 // Relies on the debug-only runtime VCI_CONFIG_PATH override; see ADR-073.
 #![cfg(debug_assertions)]
 //! An identification job's functional presence request end to end (ADR-327 item 2, ADR-396):

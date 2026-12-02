@@ -410,6 +410,10 @@ mod long64 {
 
     // Values coming back from the library are narrowed to the 32-bit API above it.
     // J2534 values are defined within 32 bits, so the high half is expected to be zero.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "J2534 values are defined within 32 bits, so the high half of a value from the library is zero"
+    )]
     fn n(v: Ul) -> u32 {
         v as u32
     }
@@ -623,7 +627,8 @@ mod long64 {
             }
             // SAFETY: `pNumMsgs` is non-null (checked above) and the caller guarantees it is valid
             // for a read and a write of a `u32`.
-            let capacity = unsafe { *pNumMsgs } as usize;
+            let requested = unsafe { *pNumMsgs };
+            let capacity = requested as usize;
             let mut buf: Vec<Msg> = vec![zero_msg(); capacity];
             let mut num: Ul = capacity as Ul;
             // SAFETY: `buf` is a `Vec<Msg>` of `capacity` zeroed messages owned here, each 4176
@@ -634,8 +639,10 @@ mod long64 {
             let status = unsafe {
                 (self.f.read_msgs)(ChannelID.into(), buf.as_mut_ptr(), &mut num, Timeout.into())
             };
-            let read = (num as usize).min(capacity);
-            for (i, m) in buf.iter().take(read).enumerate() {
+            // A count the library reports beyond `u32` is held to the capacity like any other
+            // count above it.
+            let read = u32::try_from(num).map_or(requested, |n| n.min(requested));
+            for (i, m) in buf.iter().take(read as usize).enumerate() {
                 // SAFETY: `pMsg` is non-null (checked above), `i` is below `read`, which is at most
                 // `capacity`, the count the caller put in `*pNumMsgs`, and the caller guarantees
                 // `pMsg` is valid for that many messages; `write` does not drop the old contents.
@@ -643,7 +650,7 @@ mod long64 {
             }
             // SAFETY: `pNumMsgs` is non-null (checked above) and the caller guarantees it is valid
             // for a write of a `u32`.
-            unsafe { *pNumMsgs = read as u32 };
+            unsafe { *pNumMsgs = read };
             status
         }
 
@@ -670,7 +677,8 @@ mod long64 {
             }
             // SAFETY: `pNumMsgs` is non-null (checked above) and the caller guarantees it is valid
             // for a read and a write of a `u32`.
-            let count = unsafe { *pNumMsgs } as usize;
+            let requested = unsafe { *pNumMsgs };
+            let count = requested as usize;
             let mut buf: Vec<Msg> = (0..count)
                 // SAFETY: `pMsg` is non-null (checked above), `i` is below `count`, the count the
                 // caller put in `*pNumMsgs`, and the caller guarantees `pMsg` points to that many
@@ -688,7 +696,7 @@ mod long64 {
             };
             // SAFETY: `pNumMsgs` is non-null (checked above) and the caller guarantees it is valid
             // for a write of a `u32`.
-            unsafe { *pNumMsgs = (num as usize).min(count) as u32 };
+            unsafe { *pNumMsgs = u32::try_from(num).map_or(requested, |n| n.min(requested)) };
             status
         }
 
@@ -1108,16 +1116,16 @@ mod long64 {
             // here, since the test passes non-null buffers.
             let cap = unsafe { *num };
             assert!(cap >= 2);
-            for i in 0..2 {
+            for i in 0..2u8 {
                 // SAFETY: `m` is the `Vec<Msg>` of three messages `PassThruReadMsgs` allocated for
                 // the test's `num` of 3, and `i` is below 2, which the assertion on `cap` above
                 // allows.
-                let msg = unsafe { &mut *m.add(i) };
+                let msg = unsafe { &mut *m.add(usize::from(i)) };
                 msg.protocol_id = 6;
                 msg.rx_status = 2;
-                msg.timestamp = 1000 + i as Ul;
+                msg.timestamp = 1000 + Ul::from(i);
                 msg.data_size = 3;
-                msg.data[..3].copy_from_slice(&[0x7E, 0x80, i as u8]);
+                msg.data[..3].copy_from_slice(&[0x7E, 0x80, i]);
             }
             // SAFETY: `num` is the address of the local `Ul` `PassThruReadMsgs` passes, valid for
             // one `unsigned long` write.
@@ -1189,12 +1197,14 @@ mod long64 {
             output: *mut c_void,
         ) -> c_long {
             use bindings::*;
-            match id as u32 {
+            match u32::try_from(id).expect("the test passes only IOCTL IDs within 32 bits") {
                 IOCTL_GET_CONFIG => {
                     // SAFETY: `input` is the `ConfigList` `with_config_list` built and passed for
                     // IOCTL_GET_CONFIG, a live local aligned for its type.
                     let list = unsafe { &*(input as *const ConfigList) };
-                    for i in 0..list.num_of_params as usize {
+                    for i in 0..usize::try_from(list.num_of_params)
+                        .expect("the test passes a small parameter count")
+                    {
                         // SAFETY: `config_ptr` points to the `Vec<Config>` `with_config_list`
                         // built, `num_of_params` entries long, and `i` is below that count.
                         let c = unsafe { &mut *list.config_ptr.add(i) };
@@ -1252,7 +1262,7 @@ mod long64 {
                     0
                 }
                 IOCTL_CLEAR_RX_BUFFER => 0,
-                _ => BIG as c_long,
+                _ => c_long::from_ne_bytes(BIG.to_ne_bytes()),
             }
         }
 
@@ -1279,7 +1289,7 @@ mod long64 {
             let mut m = msg_from64(&zero_msg());
             m.ProtocolID = protocol;
             m.TxFlags = tx_flags;
-            m.DataSize = data.len() as u32;
+            m.DataSize = u32::try_from(data.len()).expect("the test messages are short");
             m.Data[..data.len()].copy_from_slice(data);
             m
         }
@@ -1329,7 +1339,11 @@ mod long64 {
             assert_eq!(unsafe { api.PassThruWriteMsgs(9, &mut tx, &mut num, 0) }, 0);
 
             // A library that reports more messages written than it was given is held to the count.
-            let mut over = msg(OVERCOUNT as u32, 0, &[1]);
+            let mut over = msg(
+                u32::try_from(OVERCOUNT).expect("OVERCOUNT is a small protocol ID"),
+                0,
+                &[1],
+            );
             let mut num = 1u32;
             assert_eq!(
                 // SAFETY: `over` is one initialised message and `num` is 1, a live local valid for

@@ -605,7 +605,12 @@ mod wire_name_tests {
         ];
         for (index, code) in codes.iter().enumerate() {
             let bytes = postcard::to_allocvec(code).expect("encode");
-            assert_eq!(bytes, [index as u8], "{}", code.wire_name());
+            assert_eq!(
+                bytes,
+                [u8::try_from(index).expect("fewer than 256 failure codes")],
+                "{}",
+                code.wire_name()
+            );
             assert_eq!(&postcard::from_bytes::<FailureCode>(&bytes).unwrap(), code);
         }
         let failed = |code| JobState::Failed {

@@ -65,12 +65,12 @@ impl fmt::Display for SignatureFailure {
 // HRESULTs of the trust provider (winerror.h names), kept here as plain numbers so the mapping
 // compiles everywhere.
 const fn hr(code: u32) -> i32 {
-    code as i32
+    i32::from_ne_bytes(code.to_ne_bytes())
 }
 /// Reported (E_FAIL, class `Other`) when the provider says yes but the leaf certificate, its
 /// name (an empty subject included) or its SHA-256 property cannot be read. The signature
 /// verified, so it is not a malformed signature; the identity is simply unavailable.
-const NO_SIGNER_DATA: i32 = 0x8000_4005_u32 as i32;
+const NO_SIGNER_DATA: i32 = hr(0x8000_4005);
 const TRUST_E_BAD_DIGEST: i32 = hr(0x8009_6010);
 const CERT_E_UNTRUSTEDROOT: i32 = hr(0x800B_0109);
 const CERT_E_UNTRUSTEDTESTROOT: i32 = hr(0x800B_010D);
@@ -455,13 +455,15 @@ mod imp {
     fn verify(file: &File, path: &Path) -> Result<(String, String), i32> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut file_info = WINTRUST_FILE_INFO {
-            cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+            cbStruct: u32::try_from(size_of::<WINTRUST_FILE_INFO>())
+                .expect("a structure size fits in u32"),
             pcwszFilePath: wide.as_ptr(),
             hFile: file.as_raw_handle(),
             pgKnownSubject: ptr::null_mut(),
         };
         let mut data = WINTRUST_DATA {
-            cbStruct: size_of::<WINTRUST_DATA>() as u32,
+            cbStruct: u32::try_from(size_of::<WINTRUST_DATA>())
+                .expect("a structure size fits in u32"),
             dwUIChoice: WTD_UI_NONE,
             fdwRevocationChecks: WTD_REVOKE_NONE,
             dwUnionChoice: WTD_CHOICE_FILE,
@@ -559,7 +561,7 @@ mod imp {
             let subject = String::from_utf16_lossy(&name);
 
             let mut hash = [0u8; 32];
-            let mut size = hash.len() as u32;
+            let mut size = u32::try_from(hash.len()).expect("a SHA-256 buffer is 32 bytes");
             let ok = CertGetCertificateContextProperty(
                 cert,
                 CERT_SHA256_HASH_PROP_ID,

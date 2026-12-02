@@ -291,7 +291,8 @@ mod tests {
         for i in (0..32).rev() {
             let d = i16::from(N[i]) - i16::from(sig[32 + i]) - borrow;
             borrow = i16::from(d < 0);
-            flipped[32 + i] = (d + 256) as u8;
+            flipped[32 + i] =
+                u8::try_from(d.rem_euclid(256)).expect("a remainder modulo 256 fits in u8");
         }
         let high = Signature::from_bytes(&flipped).unwrap();
         assert!(matches!(

@@ -7653,7 +7653,11 @@ mod tests {
     /// the response's end, each when given.
     fn timed(mut evidence: Evidence, tx_done: Option<i64>, rx_end: Option<i64>) -> Evidence {
         let time = |us: i64| {
-            VciTime::new(us as u64, Some(Clock::Device)).at(Some(super::super::clocks::Placed {
+            VciTime::new(
+                u64::try_from(us).expect("the test times are not negative"),
+                Some(Clock::Device),
+            )
+            .at(Some(super::super::clocks::Placed {
                 epoch: 0,
                 unwrapped: us,
             }))

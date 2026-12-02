@@ -1,3 +1,9 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "staged adoption, ADR-502"
+)]
 #![allow(
     clippy::too_many_arguments,
     reason = "the exported functions mirror the C signatures of the J2534 API"

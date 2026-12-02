@@ -125,7 +125,8 @@ fn tx_flag_bytes(ctrl: &ComPrimitiveCtrlData) -> Result<[u8; 4], GuardRefusal> {
                 if !NAMED.iter().any(|&bit| bit as i32 == value) {
                     return Err(GuardRefusal::Frame("a TxFlag bit that is not a named one"));
                 }
-                let v = value as usize - 1;
+                let v = usize::try_from(value - 1)
+                    .expect("a value that is one of the named bits is at least 1");
                 bytes[v / 8] |= 1 << (v % 8);
             }
         }

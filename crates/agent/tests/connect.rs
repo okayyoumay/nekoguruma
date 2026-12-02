@@ -648,7 +648,12 @@ mod with_store {
     )]
     fn signal(child: &Child, signal: i32) {
         // SAFETY: `kill` takes a process ID and a signal number and touches no memory.
-        let result = unsafe { libc::kill(child.id() as i32, signal) };
+        let result = unsafe {
+            libc::kill(
+                i32::try_from(child.id()).expect("a process ID fits in pid_t"),
+                signal,
+            )
+        };
         assert_eq!(result, 0);
     }
 

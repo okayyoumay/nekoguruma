@@ -9,6 +9,12 @@
 //!   conversion (8.2.4, ADR-406).
 //! - [`plan`]: the identification plan an identification job carries (8.8.2, ADR-395).
 //! - Procedure part: custom bytecode VM. The entire execution state must be serializable (8.2.3).
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "staged adoption, ADR-502"
+)]
 
 // The FlatBuffers bindings of the declaration part name `alloc::` paths (`declaration`).
 extern crate alloc;

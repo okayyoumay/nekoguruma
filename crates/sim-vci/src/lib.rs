@@ -105,6 +105,17 @@ pub struct PassThruMsg {
     pub data: [u8; MAX_MSG_DATA],
 }
 
+/// A count or size field of a message as a `usize`; a value no `usize` holds (only on a 32-bit
+/// target with a 64-bit `unsigned long`) becomes `usize::MAX`, which every bound check refuses.
+fn to_usize(v: PassThruUlong) -> usize {
+    usize::try_from(v).unwrap_or(usize::MAX)
+}
+
+/// A message length as a `PassThruUlong`.
+fn ulong_from_len(len: usize) -> PassThruUlong {
+    PassThruUlong::try_from(len).expect("a message length is at most MAX_MSG_DATA, which fits")
+}
+
 // ---------------------------------------------------------------- Simulated bus
 
 /// Environment variable naming a JSON file with the `sim_ecu::EcuConfig` of the simulated ECU.
@@ -1136,7 +1147,7 @@ pub unsafe extern "system" fn PassThruReadMsgs(
         return ERR_NULL_PARAMETER;
     }
     // SAFETY: checked for null above; the caller guarantees it is valid.
-    let wanted = unsafe { num_msgs.read() } as usize;
+    let wanted = to_usize(unsafe { num_msgs.read() });
     // A timeout too large for `Instant` (e.g. `ULONG_MAX` on LP64) waits for a year instead of
     // panicking across the FFI boundary.
     let now = Instant::now();
@@ -1161,8 +1172,8 @@ pub unsafe extern "system" fn PassThruReadMsgs(
                 rx_status: pending.rx_status,
                 tx_flags: 0,
                 timestamp: timestamp(epoch, pending.ready_at),
-                data_size: pending.data.len() as PassThruUlong,
-                extra_data_index: pending.data.len() as PassThruUlong,
+                data_size: ulong_from_len(pending.data.len()),
+                extra_data_index: ulong_from_len(pending.data.len()),
                 data: [0; MAX_MSG_DATA],
             };
             msg.data[..pending.data.len()].copy_from_slice(&pending.data);
@@ -1229,7 +1240,7 @@ pub unsafe extern "system" fn PassThruWriteMsgs(
         return ERR_NULL_PARAMETER;
     }
     // SAFETY: checked for null above; the caller guarantees it is valid.
-    let wanted = unsafe { num_msgs.read() } as usize;
+    let wanted = to_usize(unsafe { num_msgs.read() });
     let Some(protocol_id) = bus.channels.get(&channel_id).map(|c| c.protocol_id) else {
         return fail(ERR_INVALID_CHANNEL_ID);
     };
@@ -1243,7 +1254,7 @@ pub unsafe extern "system" fn PassThruWriteMsgs(
                 // SAFETY: `msgs` is non-null (checked above) and the caller guarantees `wanted`
                 // readable messages; the first is read only when there is one.
                 let first = unsafe { &*msgs };
-                let size = (first.data_size as usize).min(MAX_MSG_DATA);
+                let size = to_usize(first.data_size).min(MAX_MSG_DATA);
                 first.data[..size].get(CAN_ID_LEN) == Some(&service)
             }
         }
@@ -1261,7 +1272,7 @@ pub unsafe extern "system" fn PassThruWriteMsgs(
         if msg.protocol_id != protocol_id {
             break ERR_MSG_PROTOCOL_ID;
         }
-        let size = msg.data_size as usize;
+        let size = to_usize(msg.data_size);
         if !(CAN_ID_LEN + 1..=MAX_MSG_DATA).contains(&size)
             || msg.tx_flags & UNSUPPORTED_TX_FLAGS != 0
         {
@@ -1330,7 +1341,7 @@ pub unsafe extern "system" fn PassThruStartMsgFilter(
     if mask.tx_flags & UNSUPPORTED_TX_FLAGS != 0 {
         return ERR_INVALID_MSG;
     }
-    if mask.data_size as usize != CAN_ID_LEN || mask.data[..CAN_ID_LEN] != [0xFF; CAN_ID_LEN] {
+    if to_usize(mask.data_size) != CAN_ID_LEN || mask.data[..CAN_ID_LEN] != [0xFF; CAN_ID_LEN] {
         return ERR_INVALID_MSG;
     }
     let new = FlowControlFilter {

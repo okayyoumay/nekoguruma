@@ -33,8 +33,10 @@ pub(super) fn ioctl_input_to_owned(input_data: DataItem) -> Result<OwnedDataItem
                 pin_on_dlc: value.pin_on_dlc,
             },
         )),
-        Some(DataItemData::BytearrayData(value)) => Ok(OwnedDataItem::from_byte_array(value.data)),
-        Some(DataItemData::FilterData(value)) => Ok(OwnedDataItem::from_filter_list(
+        Some(DataItemData::BytearrayData(value)) => {
+            OwnedDataItem::from_byte_array(value.data).map_err(map_runtime_error)
+        }
+        Some(DataItemData::FilterData(value)) => OwnedDataItem::from_filter_list(
             value
                 .filters
                 .into_iter()
@@ -71,7 +73,8 @@ pub(super) fn ioctl_input_to_owned(input_data: DataItem) -> Result<OwnedDataItem
                     })
                 })
                 .collect::<Result<Vec<_>, Status>>()?,
-        )),
+        )
+        .map_err(map_runtime_error),
         Some(DataItemData::EventQueueProperty(value)) => {
             let queue_mode = match vci_service_interface::PduQueueMode::try_from(value.queue_mode)
                 .map_err(|e| {
@@ -132,8 +135,8 @@ pub(super) fn ioctl_input_to_owned(input_data: DataItem) -> Result<OwnedDataItem
                 max_data_size: value.max_data_size,
             },
         )),
-        Some(DataItemData::TlsCertificate(value)) => Ok(OwnedDataItem::from_tls_certificate(
-            iso22900::IoTlsCertificateData {
+        Some(DataItemData::TlsCertificate(value)) => {
+            OwnedDataItem::from_tls_certificate(iso22900::IoTlsCertificateData {
                 cert_chains: value
                     .cert_chains
                     .into_iter()
@@ -143,8 +146,9 @@ pub(super) fn ioctl_input_to_owned(input_data: DataItem) -> Result<OwnedDataItem
                         })
                     })
                     .collect(),
-            },
-        )),
+            })
+            .map_err(map_runtime_error)
+        }
         None => Err(Status::invalid_argument(
             "input_data.data is required for IOCTL",
         )),

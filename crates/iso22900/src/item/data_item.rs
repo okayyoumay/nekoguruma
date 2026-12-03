@@ -273,23 +273,27 @@ impl OwnedDataItem {
     }
 
     /// Builds an IO byte-array data item.
-    pub fn from_byte_array(mut bytes: Vec<u8>) -> Self {
+    ///
+    /// Fails with [`DPduApiError::UnsupportedSize`] when the byte count exceeds `UNUM32`.
+    pub fn from_byte_array(mut bytes: Vec<u8>) -> Result<Self, DPduApiError> {
         let mut meta = HeapCell::new(PDU_IO_BYTEARRAY_DATA {
-            DataSize: bytes.len() as UNUM32,
+            DataSize: crate::unum32_len(bytes.len(), "DataSize")?,
             pData: vec_ptr_or_null(&mut bytes).cast(),
         });
         let borrowed = BorrowedDataItem(PDU_DATA_ITEM {
             ItemType: E_PDU_IT::PDU_IT_IO_BYTEARRAY,
             pData: meta.as_mut_ptr().cast(),
         });
-        Self {
+        Ok(Self {
             borrowed,
             storage: DataItemStorage::ByteArray { meta, bytes },
-        }
+        })
     }
 
     /// Builds an IO filter-list data item.
-    pub fn from_filter_list(filters: Vec<crate::IoFilterData>) -> Self {
+    ///
+    /// Fails with [`DPduApiError::UnsupportedSize`] when the filter count exceeds `UNUM32`.
+    pub fn from_filter_list(filters: Vec<crate::IoFilterData>) -> Result<Self, DPduApiError> {
         let mut raw_filters: Vec<PDU_IO_FILTER_DATA> = filters
             .into_iter()
             .map(|filter| {
@@ -317,7 +321,7 @@ impl OwnedDataItem {
             .collect();
 
         let mut meta = HeapCell::new(PDU_IO_FILTER_LIST {
-            NumFilterEntries: raw_filters.len() as UNUM32,
+            NumFilterEntries: crate::unum32_len(raw_filters.len(), "NumFilterEntries")?,
             pFilterData: vec_ptr_or_null(&mut raw_filters),
         });
 
@@ -325,13 +329,13 @@ impl OwnedDataItem {
             ItemType: E_PDU_IT::PDU_IT_IO_FILTER,
             pData: meta.as_mut_ptr().cast(),
         });
-        Self {
+        Ok(Self {
             borrowed,
             storage: DataItemStorage::FilterList {
                 meta,
                 filters: raw_filters,
             },
-        }
+        })
     }
 
     /// Builds an IO event-queue-property data item.
@@ -404,7 +408,10 @@ impl OwnedDataItem {
             PreselectionValue: c_string_ptr(preselection.as_deref()),
             CombinationMode: data.combination_mode,
             VehicleDiscoveryTime: data.vehicle_discovery_time,
-            NumDestinationAddresses: destinations.len() as UNUM32,
+            NumDestinationAddresses: crate::unum32_len(
+                destinations.len(),
+                "NumDestinationAddresses",
+            )?,
             pDestinationAddresses: vec_ptr_or_null(&mut destinations),
         });
 
@@ -474,7 +481,10 @@ impl OwnedDataItem {
     }
 
     /// Builds an IO TLS-certificate data item.
-    pub fn from_tls_certificate(data: crate::IoTlsCertificateData) -> Self {
+    ///
+    /// Fails with [`DPduApiError::UnsupportedSize`] when a certificate length or the certificate
+    /// count exceeds `UNUM32`.
+    pub fn from_tls_certificate(data: crate::IoTlsCertificateData) -> Result<Self, DPduApiError> {
         let mut cert_bytes: Vec<Vec<u8>> = data
             .cert_chains
             .into_iter()
@@ -482,17 +492,19 @@ impl OwnedDataItem {
             .collect();
         let mut certs: Vec<PDU_IO_TLS_CERT_DATA> = cert_bytes
             .iter_mut()
-            .map(|bytes| PDU_IO_TLS_CERT_DATA {
-                CertLen: bytes.len() as UNUM32,
-                CertBuffer: vec_ptr_or_null(bytes).cast(),
+            .map(|bytes| {
+                Ok(PDU_IO_TLS_CERT_DATA {
+                    CertLen: crate::unum32_len(bytes.len(), "CertLen")?,
+                    CertBuffer: vec_ptr_or_null(bytes).cast(),
+                })
             })
-            .collect();
+            .collect::<Result<_, DPduApiError>>()?;
         let mut chains = vec![PDU_IO_TLS_CERT_CHAIN_DATA {
-            NumCertificates: certs.len() as UNUM32,
+            NumCertificates: crate::unum32_len(certs.len(), "NumCertificates")?,
             pTlsCertData: vec_ptr_or_null(&mut certs),
         }];
         let mut meta = HeapCell::new(PDU_IO_TLS_CERTIFICATE {
-            NumCertChains: chains.len() as UNUM32,
+            NumCertChains: crate::unum32_len(chains.len(), "NumCertChains")?,
             pTlsCertChainData: vec_ptr_or_null(&mut chains),
         });
 
@@ -501,7 +513,7 @@ impl OwnedDataItem {
             pData: meta.as_mut_ptr().cast(),
         });
 
-        Self {
+        Ok(Self {
             borrowed,
             storage: DataItemStorage::TlsCertificate {
                 meta,
@@ -509,7 +521,7 @@ impl OwnedDataItem {
                 certs,
                 cert_bytes,
             },
-        }
+        })
     }
 
     fn from_borrowed(item: &BorrowedDataItem) -> Result<Self, DPduApiError> {
@@ -532,7 +544,7 @@ impl OwnedDataItem {
                     ffi_slice(data.pData.cast::<u8>(), data.DataSize, "io bytearray data")
                 }?
                 .to_vec();
-                Ok(Self::from_byte_array(bytes))
+                Self::from_byte_array(bytes)
             }
             E_PDU_IT::PDU_IT_IO_FILTER => {
                 let data = item.data::<PDU_IO_FILTER_LIST>()?;
@@ -554,7 +566,7 @@ impl OwnedDataItem {
                         filter_pattern_message: entry.FilterPatternMessage.to_vec(),
                     })
                     .collect();
-                Ok(Self::from_filter_list(filters))
+                Self::from_filter_list(filters)
             }
             E_PDU_IT::PDU_IT_IO_EVENT_QUEUE_PROPERTY => {
                 let data = item.data::<PDU_IO_EVENT_QUEUE_PROPERTY_DATA>()?;
@@ -693,9 +705,9 @@ impl OwnedDataItem {
                         cert_chain_entries.push(crate::IoTlsCertData { cert_buffer: bytes });
                     }
                 }
-                Ok(Self::from_tls_certificate(crate::IoTlsCertificateData {
+                Self::from_tls_certificate(crate::IoTlsCertificateData {
                     cert_chains: cert_chain_entries,
-                }))
+                })
             }
             _ => Err(DPduApiError::Unsupported("data item type")),
         }
@@ -842,8 +854,8 @@ mod tests {
                 prog_voltage_mv: 12_000,
                 pin_on_dlc: 13,
             }),
-            OwnedDataItem::from_byte_array(vec![1, 2, 3]),
-            OwnedDataItem::from_filter_list(Vec::new()),
+            OwnedDataItem::from_byte_array(vec![1, 2, 3]).expect("a small byte array"),
+            OwnedDataItem::from_filter_list(Vec::new()).expect("an empty filter list"),
             OwnedDataItem::from_event_queue_property(&crate::IoEventQueuePropertyData {
                 queue_size: 4,
                 queue_mode: T_PDU_QUEUE_MODE::PDU_QUE_CIRCULAR,
@@ -877,7 +889,8 @@ mod tests {
                 cert_chains: vec![crate::IoTlsCertData {
                     cert_buffer: vec![0x30, 0x82],
                 }],
-            }),
+            })
+            .expect("a small certificate"),
         ];
         // The message names the builder's position only: the items carry payloads (a TLS
         // certificate among them), which a test log should not print.
@@ -944,7 +957,7 @@ mod tests {
     fn borrowed_bytearray_to_owned_is_deep_copy() {
         let mut source = vec![1_u8, 2, 3, 4];
         let raw = PDU_IO_BYTEARRAY_DATA {
-            DataSize: source.len() as UNUM32,
+            DataSize: crate::test_count(source.len()),
             pData: source.as_mut_ptr().cast(),
         };
         let item = BorrowedDataItem(PDU_DATA_ITEM {
@@ -1061,7 +1074,7 @@ mod tests {
             PreselectionValue: std::ptr::null_mut(),
             CombinationMode: 0,
             VehicleDiscoveryTime: 0,
-            NumDestinationAddresses: addresses.len() as UNUM32,
+            NumDestinationAddresses: crate::test_count(addresses.len()),
             pDestinationAddresses: addresses.as_mut_ptr(),
         })
     }
@@ -1119,7 +1132,8 @@ mod tests {
                     cert_buffer: vec![0xCC],
                 },
             ],
-        });
+        })
+        .expect("small certificates");
 
         let tls = owned
             .as_ref()

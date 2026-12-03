@@ -243,11 +243,10 @@ impl<'a> BorrowedVendorSpecificStructArray<'a> {
                 .ok_or(DPduApiError::Unsupported(
                     "vendor specific structfield byte length overflow",
                 ))?;
-        let len_unum32 =
-            UNUM32::try_from(byte_len).map_err(|source| DPduApiError::UnsupportedSize {
-                what: "vendor specific structfield byte length exceeds UNUM32 range",
-                source,
-            })?;
+        let len_unum32 = crate::unum32_len(
+            byte_len,
+            "vendor specific structfield byte length exceeds UNUM32 range",
+        )?;
         // SAFETY: The caller of `bytes` guarantees `entry_size` is the real per-entry size, so
         // `entries * entry_size` bytes are valid at `ptr`. That product is checked for overflow and
         // for the `UNUM32` range above, `ffi_slice` rejects a null `ptr` with a nonzero length, and

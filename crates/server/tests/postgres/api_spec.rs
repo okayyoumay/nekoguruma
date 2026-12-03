@@ -22,8 +22,9 @@ use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use server::{AppState, Hasher, Hub, InstructionKey, OperatorSessions, Sessions};
 use shared_proto::{
-    AgentEventKind, AgentEventMessage, AgentMessage, HmiRequestBody, InstructionRejectReason,
-    JobId, LogUploadOutcome, ServerMessage,
+    AbiInterpretation, AgentEventKind, AgentEventMessage, AgentMessage, CapabilitiesReport,
+    HmiRequestBody, InstructionRejectReason, JobId, LogUploadOutcome, ReportedMode, ReportedOs,
+    ReportedPlatform, ReportedSigner, ReportedVci, ReportedWorker, ServerMessage, VciApi,
 };
 use tower::ServiceExt;
 
@@ -542,6 +543,47 @@ samples! { agent_samples, AgentMessage, Sample;
             held_jobs: vec![job()],
         },
     )];
+    AgentMessage::Capabilities(_) => {
+        let min = CapabilitiesReport {
+            agent_version: "0.1.0".into(),
+            protocol_version: 1,
+            platform: ReportedPlatform {
+                os: ReportedOs::Linux,
+                native_arch: "x86_64".into(),
+                emulated: false,
+                mode: ReportedMode::User,
+            },
+            workers: vec![],
+            vcis: vec![],
+            ir_schema_versions: vec![],
+        };
+        let full = CapabilitiesReport {
+            workers: vec![ReportedWorker {
+                service: VciApi::J2534V0404,
+                abi: "linux-x86_64".into(),
+                available: true,
+                reason: None,
+            }],
+            vcis: vec![ReportedVci {
+                vci_id: "sim-vci".into(),
+                standard: VciApi::J2534V0404,
+                abi: Some("linux-x86_64".into()),
+                abi_interpretation: Some(AbiInterpretation::ProductDefined),
+                loadable: true,
+                reason: None,
+                signer: Some(ReportedSigner {
+                    subject: "Vendor".into(),
+                    sha256: "AB".repeat(32),
+                }),
+            }],
+            ir_schema_versions: vec![22],
+            ..min.clone()
+        };
+        vec![agent(
+            AgentMessage::Capabilities(min),
+            AgentMessage::Capabilities(full),
+        )]
+    };
 }
 
 fn keys_of(text: &str) -> BTreeSet<String> {

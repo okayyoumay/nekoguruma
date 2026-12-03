@@ -34,6 +34,17 @@ pub const MAX_HEARTBEAT_SECS: u32 = 60;
 /// below [`MAX_CONTROL_MESSAGE_LEN`].
 pub const MAX_RECONCILE_HELD_JOBS: usize = 1024;
 
+/// The control channel's version, which `capabilities` reports as `protocolVersion`: 1 for
+/// [`CONTROL_SUBPROTOCOL`] (ADR-521 item 2).
+pub const CONTROL_PROTOCOL_VERSION: u32 = 1;
+
+/// The bounds of a `capabilities` report (ADR-521 item 4): the most VCIs, workers and IR schema
+/// versions it lists, and the longest string it holds, in bytes.
+pub const MAX_CAPABILITY_VCIS: usize = 64;
+pub const MAX_CAPABILITY_WORKERS: usize = 16;
+pub const MAX_CAPABILITY_SCHEMA_VERSIONS: usize = 16;
+pub const MAX_CAPABILITY_TEXT_LEN: usize = 256;
+
 /// The largest value of `progressPermille`.
 pub const MAX_PROGRESS_PERMILLE: u16 = 1000;
 
@@ -207,6 +218,9 @@ pub enum AgentMessage {
     Reconcile {
         held_jobs: Vec<JobId>,
     },
+    /// What the agent can run (9.5, ADR-521): sent right after `hello` on every connection and
+    /// again on that connection whenever it changes. Only the latest one means anything.
+    Capabilities(CapabilitiesReport),
     /// What the agent did with a `logUploadCommand` (8.11, ADR-508).
     LogUploadAnswer {
         job_id: JobId,
@@ -286,6 +300,188 @@ pub struct HmiRequestBody {
     pub template_id: String,
 }
 
+/// The agent's capabilities (9.5, ADR-521 item 2). Extension schema versions, direct monitoring,
+/// offline execution and held state are not reported yet; the server reads them as none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilitiesReport {
+    /// The agent's package version.
+    pub agent_version: String,
+    /// [`CONTROL_PROTOCOL_VERSION`].
+    pub protocol_version: u32,
+    pub platform: ReportedPlatform,
+    pub workers: Vec<ReportedWorker>,
+    pub vcis: Vec<ReportedVci>,
+    pub ir_schema_versions: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReportedPlatform {
+    pub os: ReportedOs,
+    /// The host's architecture, not the agent build's (7.1.2), as Rust names it (`x86_64`,
+    /// `aarch64`, `x86`, `arm`).
+    pub native_arch: String,
+    /// The agent build runs under emulation (7.1.2).
+    pub emulated: bool,
+    pub mode: ReportedMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReportedOs {
+    Windows,
+    Linux,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReportedMode {
+    User,
+    Device,
+}
+
+/// The API a worker service implements, or a VCI's library: J2534 v04.04 or the D-PDU API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VciApi {
+    #[serde(rename = "j2534_0404")]
+    J2534V0404,
+    #[serde(rename = "iso22900")]
+    Iso22900,
+}
+
+/// One worker service for one ABI, judged from its files (ADR-521 item 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReportedWorker {
+    pub service: VciApi,
+    /// The ABI's name (`win-x64`, `linux-armhf`, ...; design 7.3).
+    pub abi: String,
+    pub available: bool,
+    /// Present exactly when `available` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<WorkerReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkerReason {
+    /// The worker binary is not in the `workers` directory.
+    WorkerMissing,
+    /// The ABI's program loader is missing (a 32-bit ABI on a 64-bit Linux host).
+    RuntimeMissing,
+}
+
+/// One VCI the registration sources name, judged by the pre-load check (ADR-521 item 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReportedVci {
+    /// The VCI's name, as a job's `vciId` names it.
+    pub vci_id: String,
+    pub standard: VciApi,
+    /// The ABI the library's header names; absent when it names none the agent knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi: Option<String>,
+    /// Absent with `abi`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi_interpretation: Option<AbiInterpretation>,
+    pub loadable: bool,
+    /// Why the VCI is not loadable, or what user mode loads it despite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<VciReason>,
+    /// The signer of a library whose signature the system trusts (7.2, ADR-278 item 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer: Option<ReportedSigner>,
+}
+
+/// The ABI interpretation category of 7.1.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AbiInterpretation {
+    /// Defined by the standard (J2534 on Windows).
+    Standard,
+    /// Defined by this software (J2534 on Linux; 7.1.1).
+    ProductDefined,
+    /// Not specified by the standard; inferred (ARM; 7.1.2).
+    Inferred,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VciReason {
+    /// The name does not resolve to a library.
+    Unresolved,
+    /// Both APIs' registration sources name it.
+    Ambiguous,
+    /// The library's header names no ABI the agent knows.
+    UnknownAbi,
+    /// The worker for the library's ABI is not available.
+    WorkerUnavailable,
+    /// The writability check found a path others can write (7.2).
+    Writable,
+    /// The library carries a signature the system does not accept (7.2).
+    InvalidSignature,
+    /// The library could not be read.
+    Unreadable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReportedSigner {
+    /// The signer certificate's simple display name.
+    pub subject: String,
+    /// SHA-256 of the signer certificate, 64 upper-case hex digits.
+    pub sha256: String,
+}
+
+impl CapabilitiesReport {
+    /// Refuses a report outside the bounds of ADR-521 item 4, or one whose `reason`s do not
+    /// match its `available` flags.
+    fn check(&self) -> Result<(), ControlError> {
+        let text_ok = |text: &str| text.len() <= MAX_CAPABILITY_TEXT_LEN;
+        if !text_ok(&self.agent_version) || !text_ok(&self.platform.native_arch) {
+            return Err(ControlError::OutOfRange("capabilities text"));
+        }
+        if self.workers.len() > MAX_CAPABILITY_WORKERS {
+            return Err(ControlError::OutOfRange("workers"));
+        }
+        if self.vcis.len() > MAX_CAPABILITY_VCIS {
+            return Err(ControlError::OutOfRange("vcis"));
+        }
+        if self.ir_schema_versions.len() > MAX_CAPABILITY_SCHEMA_VERSIONS {
+            return Err(ControlError::OutOfRange("irSchemaVersions"));
+        }
+        for worker in &self.workers {
+            if !text_ok(&worker.abi) {
+                return Err(ControlError::OutOfRange("capabilities text"));
+            }
+            if worker.available == worker.reason.is_some() {
+                return Err(ControlError::Refused("worker reason"));
+            }
+        }
+        for vci in &self.vcis {
+            let texts = [Some(vci.vci_id.as_str()), vci.abi.as_deref()]
+                .into_iter()
+                .flatten()
+                .chain(
+                    vci.signer
+                        .iter()
+                        .flat_map(|signer| [signer.subject.as_str(), signer.sha256.as_str()]),
+                );
+            if texts.into_iter().any(|text| !text_ok(text)) {
+                return Err(ControlError::OutOfRange("capabilities text"));
+            }
+            if vci.abi.is_some() != vci.abi_interpretation.is_some() {
+                return Err(ControlError::Refused("abi without interpretation"));
+            }
+            if !vci.loadable && vci.reason.is_none() {
+                return Err(ControlError::Refused("vci reason"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The properties each message of each direction may have, besides `type`. Serde cannot refuse
 /// unknown properties on an internally tagged enum or a flattened one, so the check is made on
 /// the parsed object before the typed read (ADR-466 item 8).
@@ -303,6 +499,14 @@ fn allowed(direction: Direction, ty: &str) -> Option<&'static [&'static str]> {
         (ToServer, "commandRejected") => &["commandId", "reason"],
         (ToServer, "reconcile") => &["heldJobs"],
         (ToServer, "logUploadAnswer") => &["jobId", "generation", "outcome"],
+        (ToServer, "capabilities") => &[
+            "agentVersion",
+            "protocolVersion",
+            "platform",
+            "workers",
+            "vcis",
+            "irSchemaVersions",
+        ],
         (_, "heartbeat") => &[],
         // The properties of `agentEvent` depend on its `kind`; see `check_keys`.
         (ToServer, "agentEvent") => &["seq", "occurredAtAgent", "kind"],
@@ -454,6 +658,7 @@ impl AgentMessage {
             Self::Reconcile { held_jobs } if held_jobs.len() > MAX_RECONCILE_HELD_JOBS => {
                 Err(ControlError::OutOfRange("heldJobs"))
             }
+            Self::Capabilities(report) => report.check(),
             _ => Ok(()),
         }
     }
@@ -499,13 +704,14 @@ mod tests {
         "logUploadCommand",
         "heartbeat",
     ];
-    const AGENT_TYPES: [&str; 6] = [
+    const AGENT_TYPES: [&str; 7] = [
         "commandAck",
         "commandRejected",
         "agentEvent",
         "heartbeat",
         "reconcile",
         "logUploadAnswer",
+        "capabilities",
     ];
 
     #[test]
@@ -794,6 +1000,121 @@ mod tests {
                 matches!(AgentMessage::decode(text), Err(ControlError::Malformed(_))),
                 "{text}"
             );
+        }
+    }
+
+    /// A report with one worker and one VCI, as `api/asyncapi.yaml`'s example writes them.
+    fn report() -> CapabilitiesReport {
+        CapabilitiesReport {
+            agent_version: "0.1.0".to_owned(),
+            protocol_version: CONTROL_PROTOCOL_VERSION,
+            platform: ReportedPlatform {
+                os: ReportedOs::Linux,
+                native_arch: "x86_64".to_owned(),
+                emulated: false,
+                mode: ReportedMode::User,
+            },
+            workers: vec![ReportedWorker {
+                service: VciApi::J2534V0404,
+                abi: "linux-x86_64".to_owned(),
+                available: true,
+                reason: None,
+            }],
+            vcis: vec![ReportedVci {
+                vci_id: "sim-vci".to_owned(),
+                standard: VciApi::J2534V0404,
+                abi: Some("linux-x86_64".to_owned()),
+                abi_interpretation: Some(AbiInterpretation::ProductDefined),
+                loadable: true,
+                reason: None,
+                signer: Some(ReportedSigner {
+                    subject: "Vendor".to_owned(),
+                    sha256: "AB".repeat(32),
+                }),
+            }],
+            ir_schema_versions: vec![22],
+        }
+    }
+
+    fn round_trip(report: CapabilitiesReport) -> Result<AgentMessage, ControlError> {
+        // Encoded without the write side's check, so the read side's check is what is tested.
+        let text = serde_json::to_string(&AgentMessage::Capabilities(report)).unwrap();
+        AgentMessage::decode(&text)
+    }
+
+    #[test]
+    fn a_capabilities_report_is_refused_outside_its_bounds_and_with_reasons_that_contradict_it() {
+        round_trip(report()).unwrap();
+        // Each bound, at it and past it.
+        let mut at = report();
+        at.vcis = vec![at.vcis[0].clone(); MAX_CAPABILITY_VCIS];
+        at.workers = vec![at.workers[0].clone(); MAX_CAPABILITY_WORKERS];
+        at.ir_schema_versions = vec![22; MAX_CAPABILITY_SCHEMA_VERSIONS];
+        at.agent_version = "v".repeat(MAX_CAPABILITY_TEXT_LEN);
+        round_trip(at.clone()).unwrap();
+        let mut over = at.clone();
+        over.vcis.push(over.vcis[0].clone());
+        assert!(matches!(
+            round_trip(over),
+            Err(ControlError::OutOfRange("vcis"))
+        ));
+        let mut over = at.clone();
+        over.workers.push(over.workers[0].clone());
+        assert!(matches!(
+            round_trip(over),
+            Err(ControlError::OutOfRange("workers"))
+        ));
+        let mut over = at;
+        over.ir_schema_versions.push(22);
+        assert!(matches!(
+            round_trip(over),
+            Err(ControlError::OutOfRange("irSchemaVersions"))
+        ));
+        let long = "x".repeat(MAX_CAPABILITY_TEXT_LEN + 1);
+        let texts: [fn(&mut CapabilitiesReport, String); 6] = [
+            |r, t| r.agent_version = t,
+            |r, t| r.platform.native_arch = t,
+            |r, t| r.workers[0].abi = t,
+            |r, t| r.vcis[0].vci_id = t,
+            |r, t| r.vcis[0].abi = Some(t),
+            |r, t| r.vcis[0].signer.as_mut().unwrap().subject = t,
+        ];
+        for set in texts {
+            let mut over = report();
+            set(&mut over, long.clone());
+            assert!(matches!(
+                round_trip(over),
+                Err(ControlError::OutOfRange("capabilities text"))
+            ));
+        }
+        // A reason that contradicts the flags.
+        let mut worker = report();
+        worker.workers[0].reason = Some(WorkerReason::WorkerMissing);
+        assert!(matches!(round_trip(worker), Err(ControlError::Refused(_))));
+        let mut worker = report();
+        worker.workers[0].available = false;
+        assert!(matches!(round_trip(worker), Err(ControlError::Refused(_))));
+        let mut vci = report();
+        vci.vcis[0].loadable = false;
+        assert!(matches!(round_trip(vci), Err(ControlError::Refused(_))));
+        let mut vci = report();
+        vci.vcis[0].abi_interpretation = None;
+        assert!(matches!(round_trip(vci), Err(ControlError::Refused(_))));
+        // User mode loads a library despite a finding, and says which.
+        let mut warned = report();
+        warned.vcis[0].reason = Some(VciReason::Writable);
+        round_trip(warned).unwrap();
+        // The write side holds the same rules.
+        let mut worker = report();
+        worker.workers[0].available = false;
+        AgentMessage::Capabilities(worker).encode().unwrap_err();
+        // A property a report does not have, at the top and nested.
+        for text in [
+            r#"{"type":"capabilities","agentVersion":"0","protocolVersion":1,"platform":{"os":"linux","nativeArch":"x86_64","emulated":false,"mode":"user"},"workers":[],"vcis":[],"irSchemaVersions":[],"monitorDirect":true}"#,
+            r#"{"type":"capabilities","agentVersion":"0","protocolVersion":1,"platform":{"os":"linux","nativeArch":"x86_64","emulated":false,"mode":"user","extra":1},"workers":[],"vcis":[],"irSchemaVersions":[]}"#,
+        ] {
+            let error = AgentMessage::decode(text).unwrap_err();
+            assert_eq!(error.close_code(), CLOSE_CODE_PROTOCOL, "{text}");
         }
     }
 

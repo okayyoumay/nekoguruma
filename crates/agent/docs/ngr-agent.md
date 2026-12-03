@@ -728,11 +728,15 @@ blocking task.
   `runtimeMissing`.
 - **VCIs**: the names the registration sources give, read as each worker build reads them
   (`launch::resolution_views`): the J2534 definition directory (on Windows the registry view of
-  each build, or the debug override directory) and the D-PDU API root file. A name is
-  `ambiguous` when one source names it twice or both APIs name it; `unresolved` when no library
-  it names can be read (or the root file's entry is unusable); `unknownAbi` when the libraries'
-  headers name no ABI a build of the agent serves; `workerUnavailable` when the worker for the
-  ABI is not available. Otherwise the first library a build would load meets `check_library`
+  each build, or the debug override directory) and the D-PDU API root file. A name both APIs
+  name is `ambiguous`, as the lookup refuses it. While a source of one API cannot be read, every
+  name of the other API is `unresolved`, since the lookup cannot rule out that the unreadable
+  source names it too. Otherwise the builds are tried in the launch's
+  order, each skipped when its source names the name twice or in an unusable entry, or names a
+  library that cannot be read or is built for another ABI, and the first library built for its
+  build is taken. When none is, the name is `ambiguous` if a build's source named it twice,
+  else `unknownAbi` if a library's header named no ABI the build serves, else `unresolved`. A
+  library whose worker is not available is `workerUnavailable`. Otherwise it meets `check_library`
   under the system's trusted owners: it is loadable when the check passes; with findings it is
   `invalidSignature` or `writable` and is still loadable in user mode, which warns and loads
   (7.2); a library the signer check cannot read is `unreadable`. A trusted signer is reported

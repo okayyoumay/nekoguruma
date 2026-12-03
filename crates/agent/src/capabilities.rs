@@ -28,30 +28,65 @@ use crate::vci_shell::beside_executable;
 /// How often the report is rebuilt when nothing else asks for it (ADR-521 item 3).
 pub const REBUILD_PERIOD: Duration = Duration::from_secs(5 * 60);
 
-/// One library a registration source names for a VCI, as one worker build would load it.
+/// What one worker build's registration source says about a name, in the order the agent's
+/// builds are preferred (design 7.3). The launch tries each build in turn and loads the first
+/// library built for it, skipping a build whose lookup fails (`launch::resolve`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
-    pub library: PathBuf,
-    /// The files that named the library, which the writability check covers too (7.2).
-    pub naming: Vec<PathBuf>,
+    pub entry: Entry,
     /// The ABI the build that reads this source runs; `None` for a build that runs whichever ABI
     /// the header names (one build per host, design 7.3).
     pub build_abi: Option<Abi>,
 }
 
+/// One build's lookup of a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    /// The source names one library.
+    Library {
+        library: PathBuf,
+        /// The files that named the library, which the writability check covers too (7.2).
+        naming: Vec<PathBuf>,
+    },
+    /// The source names it more than once.
+    Ambiguous,
+    /// The source names it in an entry that cannot be used.
+    Invalid,
+}
+
 /// What the registration sources say about one name in one API.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Named {
-    /// The libraries, in the order the agent's worker builds are preferred.
     pub candidates: Vec<Candidate>,
-    /// One source names it more than once.
-    pub ambiguous: bool,
-    /// A source names it in an entry that cannot be used.
-    pub invalid: bool,
 }
 
-/// The VCIs the registration sources name, by API and name.
-pub type Registrations = BTreeMap<(String, Api), Named>;
+/// The VCIs the registration sources name, by name and API, and the APIs one of whose sources
+/// could not be read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Registrations {
+    pub names: BTreeMap<(String, Api), Named>,
+    /// The agent's lookup cannot rule out that such a source names any VCI, so it refuses every
+    /// name it does not find in that API (`launch::registered_api`).
+    pub unreadable: Vec<Api>,
+}
+
+impl Registrations {
+    fn named(&mut self, name: &str, api: Api) -> &mut Named {
+        self.names.entry((name.to_owned(), api)).or_default()
+    }
+
+    fn push(&mut self, name: &str, api: Api, entry: Entry, build_abi: Option<Abi>) {
+        self.named(name, api)
+            .candidates
+            .push(Candidate { entry, build_abi });
+    }
+
+    fn unreadable(&mut self, api: Api) {
+        if !self.unreadable.contains(&api) {
+            self.unreadable.push(api);
+        }
+    }
+}
 
 /// What [`build`] judges with.
 #[derive(Debug)]
@@ -108,7 +143,7 @@ pub fn build(inputs: &Inputs, registrations: &Registrations) -> CapabilitiesRepo
             .any(|w| w.service == wire_api(api) && w.abi == abi.name() && w.available)
     };
     let mut by_name: BTreeMap<&str, Vec<(Api, &Named)>> = BTreeMap::new();
-    for ((name, api), named) in registrations {
+    for ((name, api), named) in &registrations.names {
         by_name.entry(name).or_default().push((*api, named));
     }
     let named_total = by_name.len();
@@ -116,7 +151,7 @@ pub fn build(inputs: &Inputs, registrations: &Registrations) -> CapabilitiesRepo
         .into_iter()
         .filter(|(name, _)| name.len() <= MAX_CAPABILITY_TEXT_LEN)
         .take(MAX_CAPABILITY_VCIS)
-        .map(|(name, apis)| judge(inputs, name, &apis, &available))
+        .map(|(name, apis)| judge(inputs, registrations, name, &apis, &available))
         .collect();
     if named_total > vcis.len() {
         tracing::warn!(
@@ -181,6 +216,7 @@ fn workers(inputs: &Inputs) -> Vec<ReportedWorker> {
 /// 7.3), then the worker for its ABI and the pre-load check.
 fn judge(
     inputs: &Inputs,
+    registrations: &Registrations,
     name: &str,
     apis: &[(Api, &Named)],
     available: &dyn Fn(Api, Abi) -> bool,
@@ -200,30 +236,47 @@ fn judge(
         _ => return refused(wire_api(apis[0].0), VciReason::Ambiguous),
     };
     let standard = wire_api(api);
-    if named.ambiguous {
-        return refused(standard, VciReason::Ambiguous);
+    // The other API's source could not be read, so the lookup cannot tell that it does not name
+    // this VCI too, and refuses it.
+    if registrations.unreadable.iter().any(|&other| other != api) {
+        return refused(standard, VciReason::Unresolved);
     }
-    let mut reason = VciReason::Unresolved;
+    // Why no build had a library for it, the most telling reason first.
+    let mut ambiguous = false;
+    let mut unknown_abi = false;
     let mut chosen = None;
     for candidate in &named.candidates {
-        match abi::detect_file(&candidate.library) {
+        let (library, naming) = match &candidate.entry {
+            Entry::Library { library, naming } => (library, naming),
+            Entry::Ambiguous => {
+                ambiguous = true;
+                continue;
+            }
+            Entry::Invalid => continue,
+        };
+        match abi::detect_file(library) {
             // A build without an ABI of its own serves only the host's ABIs (`launch::restrict`).
             Ok(abi)
                 if candidate
                     .build_abi
                     .map_or(inputs.abis.contains(&abi), |built| built == abi) =>
             {
-                chosen = Some((candidate, abi));
+                chosen = Some((library, naming, abi));
                 break;
             }
             // Built for another of the agent's builds, or for none it knows.
-            Ok(_) | Err(AbiError::UnknownFormat | AbiError::Unsupported(_)) => {
-                reason = VciReason::UnknownAbi;
-            }
+            Ok(_) | Err(AbiError::UnknownFormat | AbiError::Unsupported(_)) => unknown_abi = true,
             Err(AbiError::Io(_)) => {}
         }
     }
-    let Some((candidate, abi)) = chosen else {
+    let reason = if ambiguous {
+        VciReason::Ambiguous
+    } else if unknown_abi {
+        VciReason::UnknownAbi
+    } else {
+        VciReason::Unresolved
+    };
+    let Some((library, naming, abi)) = chosen else {
         return refused(standard, reason);
     };
     let mut entry = ReportedVci {
@@ -243,8 +296,7 @@ fn judge(
         entry.reason = Some(VciReason::WorkerUnavailable);
         return entry;
     }
-    match ngr_library_resolver::check_library(&candidate.library, &candidate.naming, &inputs.policy)
-    {
+    match ngr_library_resolver::check_library(library, naming, &inputs.policy) {
         Ok(signer) => {
             entry.loadable = true;
             entry.signer = reported_signer(&signer);
@@ -397,19 +449,22 @@ fn runtime_present(abi: Abi) -> bool {
 }
 
 /// The VCIs the agent's registration sources name, read as each worker build would read them
-/// (design 7.1.1, as [`launch`] resolves a name). A source that cannot be read is logged and left
-/// out.
+/// (design 7.1.1, as [`launch`] resolves a name). A source that cannot be read is logged and
+/// recorded in [`Registrations::unreadable`].
 pub fn registrations() -> Registrations {
-    let mut out = Registrations::new();
+    let mut out = Registrations::default();
     for (build_abi, view, registry_view) in launch::resolution_views() {
         j2534_registrations(&mut out, build_abi, view);
         match iso22900::root_file_path(registry_view) {
             Ok(Some(root)) => dpdu_registrations(&mut out, build_abi, &root),
             Ok(None) => {}
-            Err(error) => tracing::warn!(
-                error = &error as &dyn std::error::Error,
-                "the D-PDU API root file could not be located for the capabilities report"
-            ),
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "the D-PDU API root file could not be located for the capabilities report"
+                );
+                out.unreadable(Api::Dpdu);
+            }
         }
     }
     out
@@ -442,25 +497,17 @@ fn j2534_registrations(
                 error = %error,
                 "the J2534 registry could not be read for the capabilities report"
             );
+            out.unreadable(Api::J2534);
             return;
         }
     };
-    let mut seen = BTreeMap::<String, usize>::new();
-    for device in &devices {
-        *seen.entry(device.device_name.clone()).or_default() += 1;
-    }
+    // A view's key names are unique, so each names one library.
     for device in devices {
-        let named = out
-            .entry((device.device_name.clone(), Api::J2534))
-            .or_default();
-        if seen[&device.device_name] > 1 {
-            named.ambiguous = true;
-        }
-        named.candidates.push(Candidate {
+        let entry = Entry::Library {
             library: device.library_path,
             naming: Vec::new(),
-            build_abi,
-        });
+        };
+        out.push(&device.device_name, Api::J2534, entry, build_abi);
     }
 }
 
@@ -473,28 +520,29 @@ pub fn j2534_dir_registrations(out: &mut Registrations, build_abi: Option<Abi>, 
                 error = &error as &dyn std::error::Error,
                 "the J2534 registration definitions could not be read for the capabilities report"
             );
+            out.unreadable(Api::J2534);
             return;
         }
     };
-    let mut seen = BTreeMap::<&str, usize>::new();
-    for (_, definition) in &definitions.valid {
-        *seen.entry(&definition.name).or_default() += 1;
-    }
-    let ambiguous: Vec<String> = seen
-        .into_iter()
-        .filter(|(_, count)| *count > 1)
-        .map(|(name, _)| name.to_owned())
-        .collect();
+    let mut by_name = BTreeMap::<String, Vec<(PathBuf, PathBuf)>>::new();
     for (path, definition) in definitions.valid {
-        let named = out
-            .entry((definition.name.clone(), Api::J2534))
-            .or_default();
-        named.ambiguous |= ambiguous.contains(&definition.name);
-        named.candidates.push(Candidate {
-            library: definition.library,
-            naming: vec![path],
-            build_abi,
-        });
+        by_name
+            .entry(definition.name)
+            .or_default()
+            .push((definition.library, path));
+    }
+    for (name, mut found) in by_name {
+        let entry = match found.len() {
+            1 => {
+                let (library, path) = found.remove(0);
+                Entry::Library {
+                    library,
+                    naming: vec![path],
+                }
+            }
+            _ => Entry::Ambiguous,
+        };
+        out.push(&name, Api::J2534, entry, build_abi);
     }
 }
 
@@ -512,48 +560,41 @@ pub fn dpdu_registrations(out: &mut Registrations, build_abi: Option<Abi>, root:
                 error = &error as &dyn std::error::Error,
                 "the D-PDU API root file could not be read for the capabilities report"
             );
+            out.unreadable(Api::Dpdu);
             return;
         }
     };
-    let mut seen = BTreeMap::<&str, usize>::new();
-    for name in parsed
-        .implementations
-        .iter()
-        .map(|i| i.short_name.as_str())
-        .chain(
-            parsed
-                .invalid
-                .iter()
-                .filter_map(|e| e.short_name.as_deref()),
-        )
-    {
-        *seen.entry(name).or_default() += 1;
-    }
-    let ambiguous: Vec<String> = seen
-        .into_iter()
-        .filter(|(_, count)| *count > 1)
-        .map(|(name, _)| name.to_owned())
-        .collect();
-    for entry in &parsed.invalid {
-        if let Some(name) = &entry.short_name {
-            let named = out.entry((name.clone(), Api::Dpdu)).or_default();
-            named.invalid = true;
-            named.ambiguous |= ambiguous.contains(name);
+    // Every entry by name, the unusable ones as `None`.
+    let mut by_name = BTreeMap::<String, Vec<Option<iso22900::Implementation>>>::new();
+    for entry in parsed.invalid {
+        if let Some(name) = entry.short_name {
+            by_name.entry(name).or_default().push(None);
         }
     }
     for implementation in parsed.implementations {
-        let resolved = iso22900::Resolved {
-            implementation,
-            root_file: root.to_owned(),
+        by_name
+            .entry(implementation.short_name.clone())
+            .or_default()
+            .push(Some(implementation));
+    }
+    for (name, mut found) in by_name {
+        let entry = match found.len() {
+            1 => match found.remove(0) {
+                Some(implementation) => {
+                    let resolved = iso22900::Resolved {
+                        implementation,
+                        root_file: root.to_owned(),
+                    };
+                    Entry::Library {
+                        naming: resolved.naming_files(),
+                        library: resolved.implementation.library_file,
+                    }
+                }
+                None => Entry::Invalid,
+            },
+            _ => Entry::Ambiguous,
         };
-        let name = resolved.implementation.short_name.clone();
-        let named = out.entry((name.clone(), Api::Dpdu)).or_default();
-        named.ambiguous |= ambiguous.contains(&name);
-        named.candidates.push(Candidate {
-            naming: resolved.naming_files(),
-            library: resolved.implementation.library_file,
-            build_abi,
-        });
+        out.push(&name, Api::Dpdu, entry, build_abi);
     }
 }
 

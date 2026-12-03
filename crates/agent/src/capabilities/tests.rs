@@ -66,7 +66,7 @@ impl Rig {
     }
 
     fn registrations(&self) -> Registrations {
-        let mut out = Registrations::new();
+        let mut out = Registrations::default();
         j2534_dir_registrations(&mut out, None, &self.root.join("definitions"));
         out
     }
@@ -95,7 +95,10 @@ fn a_worker_is_available_only_with_its_binary_and_its_program_loader() {
     let rig = Rig::new();
     rig.worker(Api::J2534, Abi::LinuxX86_64);
     rig.worker(Api::J2534, Abi::LinuxX86);
-    let report = build(&rig.inputs(OperatingMode::Device), &Registrations::new());
+    let report = build(
+        &rig.inputs(OperatingMode::Device),
+        &Registrations::default(),
+    );
     let seen: Vec<_> = report
         .workers
         .iter()
@@ -140,7 +143,7 @@ fn no_workers_directory_makes_every_worker_missing() {
         workers: None,
         ..rig.inputs(OperatingMode::Device)
     };
-    let report = build(&inputs, &Registrations::new());
+    let report = build(&inputs, &Registrations::default());
     assert!(
         report
             .workers
@@ -193,7 +196,9 @@ fn a_name_defined_twice_or_by_both_apis_is_ambiguous() {
     rig.define("b.toml", "TWICE", &lib);
     rig.define("c.toml", "BOTH", &lib);
     let mut registrations = rig.registrations();
-    registrations.insert(("BOTH".to_owned(), Api::Dpdu), Named::default());
+    registrations
+        .names
+        .insert(("BOTH".to_owned(), Api::Dpdu), Named::default());
     let report = build(&rig.inputs(OperatingMode::Device), &registrations);
     for name in ["TWICE", "BOTH"] {
         let v = vci(&report, name);
@@ -202,13 +207,78 @@ fn a_name_defined_twice_or_by_both_apis_is_ambiguous() {
 }
 
 #[test]
+fn an_ambiguous_source_of_one_build_leaves_the_next_build_to_load_it() {
+    let rig = Rig::new();
+    rig.worker(Api::J2534, Abi::LinuxX86_64);
+    let lib = rig.library("lib.so", &elf(X86_64.0, X86_64.1));
+    let mut registrations = Registrations::default();
+    let named = Named {
+        candidates: vec![
+            Candidate {
+                entry: Entry::Ambiguous,
+                build_abi: Some(Abi::LinuxX86),
+            },
+            Candidate {
+                entry: Entry::Library {
+                    library: lib,
+                    naming: Vec::new(),
+                },
+                build_abi: Some(Abi::LinuxX86_64),
+            },
+        ],
+    };
+    registrations
+        .names
+        .insert(("TWO-VIEWS".to_owned(), Api::J2534), named);
+    let report = build(
+        &Inputs {
+            policy: Policy::system().trusting_current_user(),
+            ..rig.inputs(OperatingMode::User)
+        },
+        &registrations,
+    );
+    let v = vci(&report, "TWO-VIEWS");
+    assert_eq!(v.abi.as_deref(), Some("linux-x86_64"));
+    assert_ne!(v.reason, Some(VciReason::Ambiguous));
+}
+
+#[test]
+fn an_unreadable_source_of_the_other_api_leaves_every_name_unresolved() {
+    let rig = Rig::new();
+    rig.worker(Api::J2534, Abi::LinuxX86_64);
+    let lib = rig.library("lib.so", &elf(X86_64.0, X86_64.1));
+    rig.define("ok.toml", "OK", &lib);
+    let mut registrations = rig.registrations();
+    registrations.unreadable(Api::Dpdu);
+    let report = build(&rig.inputs(OperatingMode::User), &registrations);
+    let v = vci(&report, "OK");
+    assert_eq!((v.loadable, v.reason), (false, Some(VciReason::Unresolved)));
+    // Its own API's source being unreadable in another build changes nothing.
+    let mut registrations = rig.registrations();
+    registrations.unreadable(Api::J2534);
+    let report = build(&rig.inputs(OperatingMode::User), &registrations);
+    assert_ne!(vci(&report, "OK").reason, Some(VciReason::Unresolved));
+}
+
+#[test]
+fn an_unreadable_definition_directory_is_recorded() {
+    let rig = Rig::new();
+    let not_a_dir = rig.library("file", b"x");
+    let mut registrations = Registrations::default();
+    j2534_dir_registrations(&mut registrations, None, &not_a_dir);
+    assert_eq!(registrations.unreadable, [Api::J2534]);
+}
+
+#[test]
 fn the_report_lists_at_most_its_bound_of_vcis_by_name() {
     let rig = Rig::new();
-    let mut registrations = Registrations::new();
+    let mut registrations = Registrations::default();
     for n in 0..MAX_CAPABILITY_VCIS + 6 {
-        registrations.insert((format!("VCI-{n:03}"), Api::J2534), Named::default());
+        registrations
+            .names
+            .insert((format!("VCI-{n:03}"), Api::J2534), Named::default());
     }
-    registrations.insert(
+    registrations.names.insert(
         ("X".repeat(MAX_CAPABILITY_TEXT_LEN + 1), Api::J2534),
         Named::default(),
     );
@@ -309,7 +379,7 @@ mod unix {
             ),
         )
         .unwrap();
-        let mut registrations = Registrations::new();
+        let mut registrations = Registrations::default();
         dpdu_registrations(&mut registrations, None, &root);
         let report = build(&rig.inputs(OperatingMode::Device), &registrations);
         let pdu = vci(&report, "PDU");
@@ -353,7 +423,7 @@ mod reporter {
                 abis: Vec::new(),
                 runtime: |_| true,
             },
-            &Registrations::new(),
+            &Registrations::default(),
         )
     }
 

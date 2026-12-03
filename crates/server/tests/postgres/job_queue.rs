@@ -82,6 +82,14 @@ pub(crate) async fn add_job(w: &World, agent: &str, order: i64, bytes: &[u8]) ->
     add_job_with(w, agent, order, bytes, &w.key.key_id(), 3600).await
 }
 
+/// The take's report parameters (`$6` to `$9`) of reports that allow the jobs [`add_job`] adds for
+/// `agents`: VCI `vci`, and the documents' schema version 1.
+pub(crate) fn allowing(agents: &[&str]) -> (Vec<String>, Vec<String>, Vec<String>, Vec<i32>) {
+    let agents: Vec<String> = agents.iter().map(|a| (*a).to_owned()).collect();
+    let vcis = vec!["vci".to_owned(); agents.len()];
+    (agents.clone(), vcis, agents.clone(), vec![1; agents.len()])
+}
+
 /// The delivery columns and the end of the job, as one line.
 pub(crate) async fn row(w: &World, job: &str) -> String {
     sqlx::query_scalar(
@@ -241,12 +249,17 @@ async fn a_take_skips_the_rows_another_take_holds_and_a_marked_row_is_not_taken_
     }
     type Row = (String, String, String, Vec<u8>, i32, Option<String>);
     let take = |limit: i64| {
+        let (va, vci, sa, sv) = allowing(&[u.id.as_str()]);
         sqlx::query_as::<_, Row>(TAKE_SQL)
             .bind(vec![u.id.clone()])
             .bind(60.0_f64)
             .bind(Vec::<String>::new())
             .bind(limit)
             .bind(1000_i64)
+            .bind(va)
+            .bind(vci)
+            .bind(sa)
+            .bind(sv)
     };
     let mark =
         "UPDATE jobs SET delivery_attempts = 1, delivery_sent_at = now() WHERE id = $1::uuid";
@@ -296,12 +309,17 @@ async fn a_take_skips_the_rows_another_take_holds_and_a_marked_row_is_not_taken_
         .execute(&mut *tx)
         .await
         .unwrap();
+    let (va, vci, sa, sv) = allowing(&[u.id.as_str()]);
     let plan: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN {TAKE_SQL}")))
         .bind(vec![u.id.clone()])
         .bind(60.0_f64)
         .bind(Vec::<String>::new())
         .bind(10_i64)
         .bind(64_i64)
+        .bind(va)
+        .bind(vci)
+        .bind(sa)
+        .bind(sv)
         .fetch_all(&mut *tx)
         .await
         .unwrap();
@@ -318,12 +336,17 @@ async fn a_take_that_is_dropped_before_the_send_marks_nothing_and_the_next_pass_
     let held = add_job(&u.w, &u.id, 1, b"held").await;
     let free = add_job(&u.w, &u.id, 2, b"free").await;
     let mut tx = u.w.pool.begin().await.unwrap();
+    let (va, vci, sa, sv) = allowing(&[u.id.as_str()]);
     let taken: Vec<Taken> = sqlx::query_as(TAKE_SQL)
         .bind(vec![u.id.clone()])
         .bind(60.0_f64)
         .bind(vec![free.clone()])
         .bind(1_i64)
         .bind(64_i64)
+        .bind(va)
+        .bind(vci)
+        .bind(sa)
+        .bind(sv)
         .fetch_all(&mut *tx)
         .await
         .unwrap();
@@ -646,12 +669,17 @@ fn dropped_message() -> Message {
 type Taken = (String, String, String, Vec<u8>, i32, Option<String>);
 
 async fn take(u: &Up, agents: &[&str], in_flight: &[&String], limit: i64) -> Vec<Taken> {
+    let (va, vci, sa, sv) = allowing(agents);
     sqlx::query_as::<_, Taken>(TAKE_SQL)
         .bind(agents.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
         .bind(60.0_f64)
         .bind(in_flight.iter().map(|j| (*j).clone()).collect::<Vec<_>>())
         .bind(limit)
         .bind(64_i64)
+        .bind(va)
+        .bind(vci)
+        .bind(sa)
+        .bind(sv)
         .fetch_all(&u.w.pool)
         .await
         .unwrap()
@@ -1433,5 +1461,152 @@ async fn the_sweep_logs_the_number_of_jobs_it_ended_and_nothing_when_it_ended_no
         .collect();
     assert_eq!(ended.len(), 1, "{ended:?}");
     assert!(ended[0].contains("jobs=3"), "{ended:?}");
+    u.finish().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The capabilities report (ADR-521 items 5 and 6): the queue delivers a job only on a connection
+// whose report lists its VCI as loadable and the schema version of each of its IR documents; a
+// held job stays `received` with no attempt counted.
+
+/// Sends a capabilities report that lists `vcis` as loadable and the schema versions `versions`.
+async fn send_report(client: &mut Client, vcis: &[&str], versions: &[u32]) {
+    let report = crate::control::report(vcis, versions);
+    client.send(Message::Text(report.into())).await.unwrap();
+}
+
+/// Gives `job` the VCI `vci` and one IR document of schema version `version`.
+async fn name_document(w: &World, job: &str, vci: &str, version: i32) {
+    let digest = format!("{:064x}", version);
+    sqlx::query(
+        "INSERT INTO ir_documents (tenant_id, digest, extension_id, schema_version, variant_name, \
+             source_format, storage_key) \
+         SELECT tenant_id, $2, NULL, $3, 'v', 'odx', gen_random_uuid()::text FROM jobs \
+         WHERE id = $1::uuid ON CONFLICT DO NOTHING",
+    )
+    .bind(job)
+    .bind(&digest)
+    .bind(version)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE jobs SET vci_id = $2, ir_digests = ARRAY[$3] WHERE id = $1::uuid")
+        .bind(job)
+        .bind(vci)
+        .bind(&digest)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+/// How many times the log says a job was held.
+fn held_lines(log: &crate::redeem::Captured, why: &str) -> usize {
+    log.text()
+        .lines()
+        .filter(|l| l.contains("a job is held, not delivered") && l.contains(why))
+        .count()
+}
+
+async fn until_held(log: &crate::redeem::Captured, why: &str, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while held_lines(log, why) < count {
+        assert!(Instant::now() < deadline, "the hold was not logged: {why}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// C1: a connection that has sent no report gets no job; its report delivers it.
+#[tokio::test]
+async fn a_connection_without_a_report_gets_no_job_until_it_reports() {
+    let u = up(LONG).await;
+    let a = add_job(&u.w, &u.id, 1, b"a").await;
+    let mut client = crate::control::open_unreported(u.s.addr, &token(&u).await).await;
+    heartbeat(&mut client).await;
+    tokio::time::sleep(PERIOD * 6).await;
+    quiet_for(&mut client, 100).await;
+    assert_eq!(row(&u.w, &a).await, FRESH);
+    send_report(&mut client, &["vci"], &[1]).await;
+    assert_eq!(command(&mut client).await.1, b"a");
+    until_row(&u.w, &a, SENT).await;
+    u.finish().await;
+}
+
+// C2: a VCI the report lacks, or lists as not loadable, holds the job, which is logged once per
+// connection; a report that allows it delivers it, and the agent's other jobs are not held back.
+#[tokio::test]
+async fn a_job_whose_vci_the_report_does_not_list_as_loadable_is_held_until_a_report_allows_it() {
+    let u = up(LONG).await;
+    let (log, _guard) = capture();
+    let held = add_job(&u.w, &u.id, 1, b"held").await;
+    name_document(&u.w, &held, "other-vci", 1).await;
+    let free = add_job(&u.w, &u.id, 2, b"free").await;
+    let mut client = crate::control::open_unreported(u.s.addr, &token(&u).await).await;
+    send_report(&mut client, &["vci"], &[1]).await;
+    assert_eq!(command(&mut client).await.1, b"free");
+    until_row(&u.w, &free, SENT).await;
+    let why = "does not list the job's VCI as loadable";
+    until_held(&log, why, 1).await;
+    tokio::time::sleep(PERIOD * 6).await;
+    assert_eq!(held_lines(&log, why), 1, "logged once for the connection");
+    assert_eq!(row(&u.w, &held).await, FRESH);
+    send_report(&mut client, &["vci", "other-vci"], &[1]).await;
+    assert_eq!(command(&mut client).await.1, b"held");
+    until_row(&u.w, &held, SENT).await;
+    u.finish().await;
+}
+
+// C3: a document of a schema version the report lacks holds the job.
+#[tokio::test]
+async fn a_job_whose_documents_need_a_schema_version_the_report_lacks_is_held() {
+    let u = up(LONG).await;
+    let (log, _guard) = capture();
+    let job = add_job(&u.w, &u.id, 1, b"job").await;
+    name_document(&u.w, &job, "vci", 7).await;
+    let mut client = crate::control::open_unreported(u.s.addr, &token(&u).await).await;
+    send_report(&mut client, &["vci"], &[1, 6]).await;
+    until_held(&log, "lacks an IR schema version", 1).await;
+    quiet_for(&mut client, 100).await;
+    assert_eq!(row(&u.w, &job).await, FRESH);
+    send_report(&mut client, &["vci"], &[7]).await;
+    assert_eq!(command(&mut client).await.1, b"job");
+    until_row(&u.w, &job, SENT).await;
+    u.finish().await;
+}
+
+// C4: the report of a connection is gone with it: the next connection gets nothing until it
+// reports, and the latest report is stored on the agent's row.
+#[tokio::test]
+async fn a_report_is_stored_and_the_next_connection_needs_its_own() {
+    let u = up(LONG).await;
+    let t = token(&u).await;
+    let mut first = crate::control::open_unreported(u.s.addr, &t).await;
+    send_report(&mut first, &["vci"], &[1]).await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let stored = loop {
+        let stored: Option<(serde_json::Value, bool, Option<String>)> = sqlx::query_as(
+            "SELECT capabilities, capabilities_at IS NOT NULL, agent_version FROM agents \
+             WHERE id = $1::uuid AND capabilities_at IS NOT NULL",
+        )
+        .bind(&u.id)
+        .fetch_optional(&u.w.pool)
+        .await
+        .unwrap();
+        if let Some(stored) = stored {
+            break stored;
+        }
+        assert!(Instant::now() < deadline, "the report was not stored");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(stored.0["vcis"][0]["vciId"], "vci");
+    assert_eq!(stored.2.as_deref(), Some("0.0.0-test"));
+    drop(first);
+    let a = add_job(&u.w, &u.id, 1, b"a").await;
+    let mut second = crate::control::open_unreported(u.s.addr, &t).await;
+    heartbeat(&mut second).await;
+    tokio::time::sleep(PERIOD * 6).await;
+    quiet_for(&mut second, 100).await;
+    assert_eq!(row(&u.w, &a).await, FRESH);
+    send_report(&mut second, &["vci"], &[1]).await;
+    assert_eq!(command(&mut second).await.1, b"a");
     u.finish().await;
 }

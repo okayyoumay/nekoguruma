@@ -191,6 +191,16 @@ is the time of the mark statement; the answer's writes and a release match the r
 current, and a mark older than the lease (90 seconds) makes the job takeable again: delivery is
 at least once, and a resend carries the same stored bytes under a new command ID.
 
+**A job is delivered only on a connection whose capabilities report allows it**
+The take reads only the jobs of the connected agents whose current connection has sent a
+`capabilities` report, and of those only the jobs whose `vci_id` the report lists as loadable and
+each of whose `ir_digests` has an `ir_documents` row with a `schema_version` the report lists
+(ADR-521 item 6). The other jobs are not touched: they stay `received` with no attempt counted,
+take no place in the pass's limits, and expire at their start deadline as before. The queue keeps
+each connection's report in memory and writes the latest one to `agents.capabilities` with
+`capabilities_at` (migration 0018) and `agent_version`, for operators; the stored row is never
+used to deliver.
+
 **Events are stored as the agent's exact frame text, beside a cursor**
 `agent_events` (migration 0009, ADR-479) holds one row per guaranteed event, keyed by tenant,
 agent and the outbox number `seq`, and `agent_event_cursor.last_seq` is the highest number stored.
@@ -318,6 +328,11 @@ in that range, so those rows are moved out of it before the range partition is a
 - `ir_documents.source_format`: `odx` or `csv-starlark` (the proprietary format, ADR-254).
   The comment in `0001_init.sql` still names the earlier `csv-js`; the column is free text, so
   no migration is needed.
+- `agents.capabilities`: the agent's latest capabilities report, in the shape of `Capabilities`
+  in `api/openapi.yaml` (ADR-521); `{}` until one is stored. The comment in `0001_init.sql` says
+  it is updated on every connection; it is written each time a connection sends a report, which
+  the agent does on every connection and when the report changes (migration 0018 adds
+  `capabilities_at`).
 - `agents.last_seen_at`: the control channel writes it at connect and at disconnect only (design
   15.1, ADR-468). The comment in `0001_init.sql`, which says the column is batch-written, no
   longer holds; a merged migration cannot change it (ADR-458 item 6).

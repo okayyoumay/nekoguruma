@@ -31,7 +31,8 @@
 //!   does (below), after `print_secret`'s output and before it binds; the later starts go on.
 //!
 //! A bind that fails because the address is in use ends it with status 98. The tests tell a lost
-//! port from an end on purpose by that status, so `code` and `die_code` refuse 98.
+//! port from an end on purpose by that status, so `code` and `die_code` refuse 98, and any status
+//! outside 0..=255, which could wrap to it.
 //!
 //! It always writes its process ID to `pid` and prints a line when it is up.
 
@@ -102,10 +103,14 @@ fn main() {
             "z".repeat(20_000)
         );
     }
-    // 98 is the status of a lost port (below): a test's own end must not look like one.
+    // 98 is the status of a lost port (below): a test's own end must not look like one. A
+    // status outside 0..=255 is refused too, since the process status keeps only its low byte
+    // and could wrap to 98.
     for key in ["code", "die_code"] {
-        if number(key) == Some(98) {
-            eprintln!("{key} 98 is reserved for a lost port");
+        if let Some(code) = status(key)
+            && (code == 98 || !(0..=255).contains(&code))
+        {
+            eprintln!("{key} {code} is reserved for a lost port or outside 0..=255");
             std::process::exit(2);
         }
     }

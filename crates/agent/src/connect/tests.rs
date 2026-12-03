@@ -146,6 +146,7 @@ fn start_session(
                 ledger: ledger_in(dir),
                 outcomes: outcomes_in(dir),
                 log_uploads: Arc::new(NoLogUploads),
+                capabilities: Reporter::fixed(None),
             },
         )
         .map(Started::from)

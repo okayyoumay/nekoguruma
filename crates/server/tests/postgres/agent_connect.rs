@@ -511,7 +511,10 @@ impl Fixture {
     async fn next(&mut self) -> Inbound {
         loop {
             let next = self.next_any().await;
-            if !matches!(next.message, AgentMessage::Reconcile { .. }) {
+            if !matches!(
+                next.message,
+                AgentMessage::Reconcile { .. } | AgentMessage::Capabilities(_)
+            ) {
                 return next;
             }
         }
@@ -659,11 +662,22 @@ async fn a_registered_agent_connects_answers_commands_and_stops_on_a_signal() {
     let mut f = Fixture::new().await;
     let mut agent = f.start_agent();
     f.wait_connected(Some(&mut agent), true).await;
-    // A new agent holds no job and has appended nothing: its reconcile comes first, at once
-    // (ADR-520 item 3).
-    match f.next_any().await.message {
-        AgentMessage::Reconcile { held_jobs } => assert!(held_jobs.is_empty(), "{held_jobs:?}"),
-        other => panic!("reconcile expected, got {other:?}"),
+    // A new agent holds no job and has appended nothing: its reconcile comes at once (ADR-520
+    // item 3), with its capabilities report, which goes first once its first build is done
+    // (ADR-521 item 3).
+    let (mut reconciled, mut reported) = (false, false);
+    while !(reconciled && reported) {
+        match f.next_any().await.message {
+            AgentMessage::Reconcile { held_jobs } if !reconciled => {
+                assert!(held_jobs.is_empty(), "{held_jobs:?}");
+                reconciled = true;
+            }
+            AgentMessage::Capabilities(report) if !reported => {
+                assert_eq!(report.ir_schema_versions, [diag_ir::IR_SCHEMA_VERSION]);
+                reported = true;
+            }
+            other => panic!("a reconcile and a capabilities report expected, got {other:?}"),
+        }
     }
 
     let good = f.signed_job(false).await;

@@ -570,7 +570,7 @@ connect`, above) loads the agent key and passes it in.
   no record is `NotRegistered`; a record that does not read, or whose `server_origin` is not
   `http://127.0.0.1` or `http://127.0.0.1:<port>`, is `Record`. Nothing of the record's path or
   content is logged. A record edited while the session runs is not read again.
-- **`Opened::start(key, Collaborators)`** (`Collaborators` holds `intake`, `outbox`, `marks`, `clock`, `ledger`, `outcomes` and `log_uploads`) refuses a key whose fingerprint is not the record's
+- **`Opened::start(key, Collaborators)`** (`Collaborators` holds `intake`, `outbox`, `marks`, `clock`, `ledger`, `outcomes`, `log_uploads` and `capabilities`) refuses a key whose fingerprint is not the record's
   (`KeyMismatch`), else spawns the task and returns a `Handle`: `stop()`, `stopped()` (resolves
   once both locks are released) and `status()`, a watch of the phase, the heartbeat interval, the
   next delay and `commands_acknowledged` and `commands_rejected`, the job commands answered
@@ -653,7 +653,14 @@ connect`, above) loads the agent key and passes it in.
   write drops the connection, and a stop during a stalled write drops it at once, with no
   answer. A command read after the stop was asked for, or behind the server's Close, is not
   answered.
-- **The reconciliation** (design 5.3, ADR-520 items 2 and 3). Right after `hello` the connection
+- **The capabilities report** (design 9.5, ADR-521). Right after `hello`, before anything else,
+  the connection writes `capabilities` with the latest report `capabilities` (an
+  `agent::capabilities::Reporter`) holds, and then again whenever the reporter publishes a report
+  that differs from the last one written on this connection. While the reporter has none yet
+  (its first build has not finished), the first report goes when it arrives. The message is not
+  numbered, not stored and not acknowledged, and every connection sends it anew. A report that
+  does not encode is logged at `warn` and not sent.
+- **The reconciliation** (design 5.3, ADR-520 items 2 and 3). After the report the connection
   reads the jobs the agent holds: the received-jobs ledger's job IDs whose highest generation the
   outcome record does not mark as reported (`ReceivedJobs::listed`, `OutcomeRecord::is_reported`),
   sorted. It then reads the outbox's highest number and its acknowledged one, in that order, and
@@ -703,6 +710,43 @@ connect`, above) loads the agent key and passes it in.
   1002 at `warn`. A refused job command writes one `warn` per reason on a connection and `debug`
   for the repeats, and when the connection ends one `info` line with the count per reason, if any
   command was refused (the operator refusals, the expired jobs, the duplicates and the commands for an earlier generation are counted in it too).
+
+## Capabilities report
+
+`agent::capabilities` builds the report the control channel sends (design 9.5, ADR-521 item 2).
+`build` judges from files and launches nothing; it is blocking, so `Reporter` runs it on a
+blocking task.
+
+- **Platform**: the OS, the operating mode, the host's architecture (`uname`'s machine on Unix,
+  `IsWow64Process2`'s native machine on Windows, in Rust's names; the build's own when the
+  system does not say) and `emulated`, true when that differs from the build's architecture.
+- **Workers**: one entry per worker service and ABI the build runs (`launch::runnable_abis`:
+  the ABI of each Windows worker build, the host table's on Linux). One is available when its
+  binary is a regular file in the `workers` directory beside the executable and, for
+  `linux-x86` on an x86_64 build or `linux-armhf` on an aarch64 one, the ABI's program loader
+  (`/lib/ld-linux.so.2`, `/lib/ld-linux-armhf.so.3`) exists; otherwise `workerMissing` or
+  `runtimeMissing`.
+- **VCIs**: the names the registration sources give, read as each worker build reads them
+  (`launch::resolution_views`): the J2534 definition directory (on Windows the registry view of
+  each build, or the debug override directory) and the D-PDU API root file. A name both APIs
+  name is `ambiguous`, as the lookup refuses it. While a source of one API cannot be read, every
+  name of the other API is `unresolved`, since the lookup cannot rule out that the unreadable
+  source names it too. Otherwise the builds are tried in the launch's
+  order, each skipped when its source names the name twice or in an unusable entry, or names a
+  library that cannot be read or is built for another ABI, and the first library built for its
+  build is taken. When none is, the name is `ambiguous` if a build's source named it twice,
+  else `unknownAbi` if a library's header named no ABI the build serves, else `unresolved`. A
+  library whose worker is not available is `workerUnavailable`. Otherwise it meets `check_library`
+  under the system's trusted owners: it is loadable when the check passes; with findings it is
+  `invalidSignature` or `writable` and is still loadable in user mode, which warns and loads
+  (7.2); a library the signer check cannot read is `unreadable`. A trusted signer is reported
+  with its subject and SHA-256 thumbprint. At most 64 names are listed, the first by name, and
+  a name over 256 bytes is left out, with one `warn` per build.
+- **IR schema versions**: the one this build runs.
+- **`Reporter`** builds the report when the session starts, again each time the outcome record
+  makes a job's end durable (`OutcomeRecord::watch_ends`) and every 5 minutes, and publishes it
+  only when it differs from the last one. A build that panics is logged and tried at the next
+  occasion.
 
 ## Start deadline
 

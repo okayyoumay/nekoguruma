@@ -205,3 +205,22 @@ fn a_job_id_that_is_not_a_uuid_is_refused() {
     ));
     assert!(!file_of(dir.path()).exists());
 }
+
+/// Each new end, and only a new end, changes the ends receiver (the capabilities report rebuilds
+/// on it, ADR-521 item 3).
+#[test]
+fn a_new_end_changes_the_ends_receiver() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = OutcomeRecord::open_in(dir.path(), AGENT).unwrap();
+    let mut ends = record.watch_ends();
+    assert!(!ends.has_changed().unwrap());
+    record.ended(&key(1, 1), &JobState::Completed).unwrap();
+    assert!(ends.has_changed().unwrap());
+    assert_eq!(*ends.borrow_and_update(), 1);
+    // The first end stands; a second one and a report change nothing.
+    record.ended(&key(1, 1), &JobState::Expired).unwrap();
+    record.reported(&key(1, 1)).unwrap();
+    assert!(!ends.has_changed().unwrap());
+    record.ended(&key(2, 1), &JobState::Completed).unwrap();
+    assert_eq!(*ends.borrow_and_update(), 2);
+}

@@ -65,6 +65,7 @@ use shared_crypto::PublicKey;
 use shared_proto::JobId;
 use worker_host::service::OperatingMode;
 
+use crate::capabilities::{self, Reporter};
 use crate::control::{self, Collaborators, ControlError, SharedOutbox};
 use crate::deadline::{IssueMark, MarkError, SystemClock};
 use crate::fetch::Fetcher;
@@ -435,6 +436,11 @@ async fn run_session<S: WorkerSupply>(
     let uploads = SharedLedger::new(uploads);
     let objects = ObjectStore::open(mode).map_err(|error| object_store_error(&error))?;
     let vcis = vcis()?;
+    let capabilities = Reporter::spawn(
+        capabilities::for_agent(mode),
+        outcomes.watch_ends(),
+        capabilities::REBUILD_PERIOD,
+    );
     let log_uploads = LogUploader::new(mode, ledger.clone(), uploads.clone());
     let intake_uploads = uploads.clone();
     let (intake_outbox, intake_marks) = (outbox.clone(), marks.clone());
@@ -489,6 +495,7 @@ async fn run_session<S: WorkerSupply>(
                     ledger,
                     outcomes: session_outcomes,
                     log_uploads: Arc::new(log_uploads),
+                    capabilities,
                 },
             )?;
             Ok(Started {

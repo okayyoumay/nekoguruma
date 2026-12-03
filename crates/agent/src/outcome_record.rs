@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use shared_proto::{JobId, JobState};
+use tokio::sync::watch;
 use worker_host::service::OperatingMode;
 
 use crate::frame_file::{FileError, FrameFile, Layout};
@@ -173,6 +174,9 @@ struct Inner {
     standings: Mutex<Standings>,
     /// The write path; one writer at a time.
     file: Mutex<FrameFile>,
+    /// How many ends this record made durable since it was opened, for those who act on a job's
+    /// end (the capabilities report, ADR-521 item 3).
+    ends: watch::Sender<u64>,
 }
 
 impl OutcomeRecord {
@@ -207,6 +211,7 @@ impl OutcomeRecord {
             inner: Arc::new(Inner {
                 standings: Mutex::new(standings),
                 file: Mutex::new(file),
+                ends: watch::Sender::new(0),
             }),
         })
     }
@@ -285,6 +290,7 @@ impl OutcomeRecord {
         if !needed {
             return Ok(());
         }
+        let is_end = matches!(what, What::Ended(_));
         let entry = Entry {
             seq: file.next(),
             job_id: key.job_id.0.clone(),
@@ -295,7 +301,15 @@ impl OutcomeRecord {
         self.standings()
             .apply(entry)
             .expect("an entry that passed the check above is consistent with the standings");
+        if is_end {
+            self.inner.ends.send_modify(|ends| *ends += 1);
+        }
         Ok(())
+    }
+
+    /// A receiver that changes each time [`OutcomeRecord::ended`] makes a new end durable.
+    pub fn watch_ends(&self) -> watch::Receiver<u64> {
+        self.inner.ends.subscribe()
     }
 
     /// Whether the record refuses writes until [`OutcomeRecord::reopen_if_poisoned`] succeeds.

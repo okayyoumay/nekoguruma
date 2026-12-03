@@ -55,6 +55,7 @@
 
 mod answer_proof;
 pub mod artifact;
+pub mod capabilities;
 pub mod client;
 pub mod comm_log;
 pub mod connect;

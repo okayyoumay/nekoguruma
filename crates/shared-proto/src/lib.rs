@@ -15,12 +15,15 @@ pub use answer_proof::{
 };
 mod control;
 pub use control::{
-    AgentEventKind, AgentEventMessage, AgentMessage, CLOSE_CODE_BINARY, CLOSE_CODE_GOING_AWAY,
-    CLOSE_CODE_IDLE, CLOSE_CODE_PROTOCOL, CLOSE_CODE_REPLACED, CLOSE_CODE_REVOKED,
-    CLOSE_CODE_TOO_BIG, CLOSE_CODES, CONTROL_SUBPROTOCOL, ControlError, DEFAULT_HEARTBEAT_SECS,
-    HEARTBEAT_MISSED_LIMIT, HmiRequestBody, LogUploadOutcome, MAX_CONTROL_MESSAGE_LEN,
+    AbiInterpretation, AgentEventKind, AgentEventMessage, AgentMessage, CLOSE_CODE_BINARY,
+    CLOSE_CODE_GOING_AWAY, CLOSE_CODE_IDLE, CLOSE_CODE_PROTOCOL, CLOSE_CODE_REPLACED,
+    CLOSE_CODE_REVOKED, CLOSE_CODE_TOO_BIG, CLOSE_CODES, CONTROL_PROTOCOL_VERSION,
+    CONTROL_SUBPROTOCOL, CapabilitiesReport, ControlError, DEFAULT_HEARTBEAT_SECS,
+    HEARTBEAT_MISSED_LIMIT, HmiRequestBody, LogUploadOutcome, MAX_CAPABILITY_SCHEMA_VERSIONS,
+    MAX_CAPABILITY_TEXT_LEN, MAX_CAPABILITY_VCIS, MAX_CAPABILITY_WORKERS, MAX_CONTROL_MESSAGE_LEN,
     MAX_HEARTBEAT_SECS, MAX_PROGRESS_PERMILLE, MAX_RECONCILE_HELD_JOBS, MIN_HEARTBEAT_SECS,
-    ServerMessage, close_reason,
+    ReportedMode, ReportedOs, ReportedPlatform, ReportedSigner, ReportedVci, ReportedWorker,
+    ServerMessage, VciApi, VciReason, WorkerReason, close_reason,
 };
 mod instruction;
 pub use instruction::{
@@ -86,10 +89,7 @@ pub struct AgentEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EventBody {
     /// Must-deliver event.
-    JobStateChanged {
-        job_id: JobId,
-        state: JobState,
-    },
+    JobStateChanged { job_id: JobId, state: JobState },
     /// Event that may be thinned out (5.4).
     Progress {
         job_id: JobId,
@@ -102,7 +102,6 @@ pub enum EventBody {
         request_id: String,
         form: String,
     },
-    Capabilities(Box<Capabilities>),
 }
 
 /// Corresponds to the state transitions in 5.6.
@@ -355,80 +354,6 @@ impl FailureCode {
             _ => return None,
         })
     }
-}
-
-// ---------------------------------------------------------------- capabilities
-
-/// 9.5. The server uses this to decide whether delivery is possible.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Capabilities {
-    pub agent_version: String,
-    pub protocol_version: u32,
-    pub platform: Platform,
-    pub workers: Vec<WorkerAbi>,
-    pub vcis: Vec<VciStatus>,
-    pub ir_schema_versions: Vec<u32>,
-    pub extension_schema_versions: Vec<u32>,
-    pub monitor_direct: bool,
-    pub offline_capable: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Platform {
-    pub os: String,          // "windows" | "linux"
-    pub native_arch: String, // Native architecture, obtained via IsWow64Process2 etc.
-    pub emulated: bool,
-    pub mode: AgentMode,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum AgentMode {
-    User,
-    Device,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkerAbi {
-    pub abi: String, // "win-x64" | "win-x86" | "linux-x86_64" | ...
-    pub available: bool,
-    pub reason: Option<FailureCode>, // Reason code when unavailable
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VciStatus {
-    pub vci: VciId,
-    pub name: String,
-    pub vendor: String,
-    pub standard: VciStandard,
-    /// ABI interpretation category from 7.1.2.
-    pub abi_interpretation: AbiInterpretation,
-    pub loadable: bool,
-    pub reason: Option<FailureCode>,
-    pub signature_verifier: SignatureVerifier,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum VciStandard {
-    J2534 { version: String },
-    DPduApi { version: String },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum AbiInterpretation {
-    /// Defined by the standard (J2534 on Windows).
-    Standard,
-    /// Defined by this software (J2534 on Linux; 7.1.1).
-    ProductDefined,
-    /// Not specified by the standard; inferred (ARM; 7.1.2).
-    Inferred,
-}
-
-/// 11.3.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum SignatureVerifier {
-    Library,
-    Adapter,
-    EcuOnly,
 }
 
 #[cfg(test)]

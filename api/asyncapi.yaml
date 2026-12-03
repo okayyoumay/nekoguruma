@@ -116,6 +116,7 @@ channels:
       agentEvent: { $ref: '#/components/messages/AgentEvent' }
       heartbeat: { $ref: '#/components/messages/Heartbeat' }
       reconcile: { $ref: '#/components/messages/Reconcile' }
+      capabilities: { $ref: '#/components/messages/Capabilities' }
       logUploadCommand: { $ref: '#/components/messages/LogUploadCommand' }
       logUploadAnswer: { $ref: '#/components/messages/LogUploadAnswer' }
       commandRejected: { $ref: '#/components/messages/CommandRejected' }
@@ -250,6 +251,13 @@ operations:
     summary: Reconciliation on reconnection, the jobs the agent holds (5.3, ADR-520)
     messages:
       - { $ref: '#/channels/agentControl/messages/reconcile' }
+
+  reportCapabilities:
+    action: send
+    channel: { $ref: '#/channels/agentControl' }
+    summary: Agent → server. What the agent can run (9.5, ADR-521)
+    messages:
+      - { $ref: '#/channels/agentControl/messages/capabilities' }
 
   streamMonitor:
     action: receive
@@ -393,8 +401,8 @@ components:
         The agent is the session's: the message carries no agent ID (ADR-466). `kind` selects
         which of the other properties are present, as the `oneOf` below states. A property
         that belongs to another kind is refused like any unknown one. Communication logs and
-        captured data travel over the data channel, not as events; reporting the agent's
-        capabilities is later work and will add its own kind.
+        captured data travel over the data channel, not as events; the agent's capabilities
+        are a message of their own, `capabilities`.
 
         The server stores each numbered event and acknowledges it (5.3, ADR-479). It also applies
         a stored jobState to the sender's own job in the same transaction (5.6, ADR-481): `received`
@@ -627,6 +635,87 @@ components:
             items: { type: string }
       examples:
         - payload: {"type": "reconcile", "heldJobs": ["0190d3c2-7b1e-7000-8000-000000000001"]}
+
+    Capabilities:
+      name: capabilities
+      summary: Agent → server. What the agent can run (9.5, ADR-521)
+      description: |
+        The agent sends it right after `hello` on every connection, before anything else, and
+        again on that connection whenever it changes; it rebuilds the report at each job end and
+        every 5 minutes. It is not numbered, stored in the outbox or acknowledged: only the
+        latest report means anything (ADR-521 items 1 and 3). The agent is the session's; the
+        message carries no agent ID (ADR-466).
+
+        A worker is reported for each worker service and each ABI the agent build can run, and
+        judged from its files without being launched. A VCI is reported for each name the
+        registration sources name (7.1.1) and judged by the pre-load check the worker runs
+        (7.2): it is loadable when its library resolves, its header names an ABI whose worker is
+        available, and the check passes, or in user mode finds only what user mode warns about;
+        `reason` then names the finding. A library with a trusted signature carries its signer.
+
+        The server keeps each connection's latest report and stores the agent's latest one. Its
+        delivery queue puts a job on a connection only when that connection has sent a report
+        that lists the job's vciId as loadable and every schema version of the job's IR
+        documents; until then the job is held, not failed, and expires at its start deadline if
+        no report allows it (ADR-521 items 5 and 6). A report outside the bounds below, or whose
+        `reason`s do not match its flags, closes the connection with 1002.
+      payload:
+        type: object
+        additionalProperties: false
+        required: [type, agentVersion, protocolVersion, platform, workers, vcis, irSchemaVersions]
+        properties:
+          type: { const: capabilities }
+          agentVersion: { type: string, maxLength: 256 }
+          protocolVersion: { type: integer, description: 1 for ngr-control.v1 }
+          platform:
+            type: object
+            additionalProperties: false
+            required: [os, nativeArch, emulated, mode]
+            properties:
+              os: { type: string, enum: [windows, linux] }
+              nativeArch: { type: string, maxLength: 256, description: "The host's architecture, not the build's (7.1.2)" }
+              emulated: { type: boolean }
+              mode: { type: string, enum: [user, device] }
+          workers:
+            type: array
+            maxItems: 16
+            items:
+              type: object
+              additionalProperties: false
+              required: [service, abi, available]
+              properties:
+                service: { type: string, enum: [j2534_0404, iso22900] }
+                abi: { type: string, maxLength: 256 }
+                available: { type: boolean }
+                reason: { type: string, enum: [workerMissing, runtimeMissing], description: Present exactly when available is false }
+          vcis:
+            type: array
+            maxItems: 64
+            description: At most 64; an agent with more sends the first 64 by vciId
+            items:
+              type: object
+              additionalProperties: false
+              required: [vciId, standard, loadable]
+              properties:
+                vciId: { type: string, maxLength: 256 }
+                standard: { type: string, enum: [j2534_0404, iso22900] }
+                abi: { type: string, maxLength: 256, description: Absent when the library's header names no ABI the agent knows }
+                abiInterpretation: { type: string, enum: [standard, productDefined, inferred], description: Present exactly with abi }
+                loadable: { type: boolean }
+                reason:
+                  type: string
+                  enum: [unresolved, ambiguous, unknownAbi, workerUnavailable, writable, invalidSignature, unreadable]
+                  description: Present when loadable is false, and when user mode loads the library despite a finding
+                signer:
+                  type: object
+                  additionalProperties: false
+                  required: [subject, sha256]
+                  properties:
+                    subject: { type: string, maxLength: 256 }
+                    sha256: { type: string, maxLength: 256, description: 64 upper-case hex digits }
+          irSchemaVersions: { type: array, maxItems: 16, items: { type: integer } }
+      examples:
+        - payload: {"type": "capabilities", "agentVersion": "0.1.0", "protocolVersion": 1, "platform": {"os": "linux", "nativeArch": "x86_64", "emulated": false, "mode": "user"}, "workers": [{"service": "j2534_0404", "abi": "linux-x86_64", "available": true}, {"service": "j2534_0404", "abi": "linux-x86", "available": false, "reason": "runtimeMissing"}], "vcis": [{"vciId": "sim-vci", "standard": "j2534_0404", "abi": "linux-x86_64", "abiInterpretation": "productDefined", "loadable": true}, {"vciId": "bench", "standard": "iso22900", "loadable": false, "reason": "unresolved"}], "irSchemaVersions": [22]}
 
     JobStateEvent:
       x-ngr-status: planned

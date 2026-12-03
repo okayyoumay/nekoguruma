@@ -76,10 +76,13 @@ impl Report {
 /// The name of the failure code the agent reported, kept when it is one an agent may report.
 /// `instructionRejected` is one: the agent's intake refuses an instruction it has acknowledged
 /// with it (ADR-511 item 3), as the server ends a job whose command the agent refused (ADR-476).
-/// The server's own `instructionKeyRetired`, an unknown name and no name are `other`.
+/// The server's own `instructionKeyRetired` and `notHeldByAgent`, an unknown name and no name are
+/// `other`.
 fn agent_failure_code(name: Option<&str>) -> &'static str {
     match name.and_then(FailureCode::from_wire_name) {
-        Some(FailureCode::InstructionKeyRetired) | None => FailureCode::Other.wire_name(),
+        Some(FailureCode::InstructionKeyRetired | FailureCode::NotHeldByAgent) | None => {
+            FailureCode::Other.wire_name()
+        }
         Some(code) => code.wire_name(),
     }
 }
@@ -108,6 +111,9 @@ pub(crate) struct Current {
     pub(crate) finished: bool,
     /// Whether the end is the `expired` the expiry task wrote (`expired_at_deadline`).
     pub(crate) expired_at_deadline: bool,
+    /// Whether the end is the server's for a job the agent no longer held (ADR-520 item 4): the
+    /// failure code `notHeldByAgent`, which the server writes on that end whatever its state.
+    pub(crate) not_held: bool,
 }
 
 /// The one write a report leads to.
@@ -145,7 +151,9 @@ pub(crate) fn decide(current: Option<&Current>, report: &Report) -> Decision {
     // The ends that a later report may replace; every other end is final.
     let deadline_end =
         current.finished && current.state == "expired" && current.expired_at_deadline;
-    let reopenable = deadline_end || (current.finished && current.state == "needsOnSiteRecovery");
+    // The server's own needsOnSiteRecovery, for a job the agent no longer held, is final.
+    let reopenable = deadline_end
+        || (current.finished && current.state == "needsOnSiteRecovery" && !current.not_held);
     if current.finished && !reopenable {
         return Decision::Ignore { warn: !received };
     }
@@ -196,6 +204,7 @@ mod tests {
             state: state.to_owned(),
             finished: false,
             expired_at_deadline: false,
+            not_held: false,
         }
     }
 
@@ -204,6 +213,15 @@ mod tests {
             state: state.to_owned(),
             finished: true,
             expired_at_deadline: false,
+            not_held: false,
+        }
+    }
+
+    /// The server's end for a job the agent no longer held (ADR-520 item 4).
+    fn not_held(state: &str) -> Current {
+        Current {
+            not_held: true,
+            ..finished(state)
         }
     }
 
@@ -212,6 +230,7 @@ mod tests {
             state: "expired".to_owned(),
             finished: true,
             expired_at_deadline: true,
+            not_held: false,
         }
     }
 
@@ -257,7 +276,13 @@ mod tests {
             Some("instructionNoLongerVerifies")
         );
         // Unknown, wrongly cased and the server's own retired key are `other`.
-        for odd in ["nope", "VinMismatch", "", "instructionKeyRetired"] {
+        for odd in [
+            "nope",
+            "VinMismatch",
+            "",
+            "instructionKeyRetired",
+            "notHeldByAgent",
+        ] {
             assert_eq!(code("failed", odd), Some("other"), "{odd:?}");
         }
         assert_eq!(report("failed").failure_code, Some("other"));
@@ -369,6 +394,15 @@ mod tests {
                     }
                 };
                 assert_eq!(ended, expected, "finished {current} <- {reported}");
+                // The server's end for a job the agent no longer held is final, whatever its
+                // state (ADR-520 item 4).
+                assert_eq!(
+                    decide(Some(&not_held(current)), &r),
+                    Decision::Ignore {
+                        warn: reported != "received"
+                    },
+                    "not held, {current} <- {reported}"
+                );
             }
             // The expiry task's own end (ADR-520 item 6): a later `received` is quiet, an end
             // replaces it, and any other state reopens the job with its lock.

@@ -38,6 +38,7 @@ pub mod local_user;
 pub mod object_server;
 pub mod operator_session;
 pub mod problem;
+pub(crate) mod reconcile;
 pub mod register;
 pub mod registration;
 pub(crate) mod revocation;

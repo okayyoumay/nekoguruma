@@ -285,6 +285,12 @@ pub enum FailureCode {
     /// Declared after `Other`: the agent's outcome record stores a `JobState` with its code in
     /// postcard, which encodes a variant by its position, so a new variant goes at the end.
     InstructionNoLongerVerifies,
+    /// The server's own, never an agent's: on reconnection the agent's `reconcile` did not name
+    /// a read-only job whose delivery it had acknowledged on an earlier connection, so the server
+    /// ended the job as failed (5.3, ADR-520 item 4). The server also writes it on the
+    /// `needsOnSiteRecovery` end it gives every other kind under the same rule, which marks that
+    /// end as final.
+    NotHeldByAgent,
 }
 
 impl FailureCode {
@@ -313,6 +319,7 @@ impl FailureCode {
             FailureCode::InstructionKeyRetired => "instructionKeyRetired",
             FailureCode::OperatorNotAllowed => "operatorNotAllowed",
             FailureCode::InstructionNoLongerVerifies => "instructionNoLongerVerifies",
+            FailureCode::NotHeldByAgent => "notHeldByAgent",
             FailureCode::Other => "other",
         }
     }
@@ -343,6 +350,7 @@ impl FailureCode {
             "instructionKeyRetired" => FailureCode::InstructionKeyRetired,
             "operatorNotAllowed" => FailureCode::OperatorNotAllowed,
             "instructionNoLongerVerifies" => FailureCode::InstructionNoLongerVerifies,
+            "notHeldByAgent" => FailureCode::NotHeldByAgent,
             "other" => FailureCode::Other,
             _ => return None,
         })
@@ -526,6 +534,7 @@ mod wire_name_tests {
             OperatorNotAllowed,
             Other,
             InstructionNoLongerVerifies,
+            NotHeldByAgent,
         ];
         // A new variant fails to compile here until it is in the list above.
         for code in &codes {
@@ -552,7 +561,8 @@ mod wire_name_tests {
                 | InstructionKeyRetired
                 | OperatorNotAllowed
                 | Other
-                | InstructionNoLongerVerifies => {}
+                | InstructionNoLongerVerifies
+                | NotHeldByAgent => {}
             }
             assert_eq!(
                 FailureCode::from_wire_name(code.wire_name()).as_ref(),
@@ -568,6 +578,7 @@ mod wire_name_tests {
             FailureCode::InstructionNoLongerVerifies.wire_name(),
             "instructionNoLongerVerifies"
         );
+        assert_eq!(FailureCode::NotHeldByAgent.wire_name(), "notHeldByAgent");
         assert!(FailureCode::from_wire_name("Procedure").is_none());
         assert!(FailureCode::from_wire_name("").is_none());
     }
@@ -602,6 +613,7 @@ mod wire_name_tests {
             OperatorNotAllowed,
             Other,
             InstructionNoLongerVerifies,
+            NotHeldByAgent,
         ];
         for (index, code) in codes.iter().enumerate() {
             let bytes = postcard::to_allocvec(code).expect("encode");

@@ -116,6 +116,9 @@ struct Handle {
     outbound: mpsc::Sender<String>,
     /// The highest number the connection's task is asked to acknowledge (`eventAck`); 0 is none.
     ack: watch::Sender<u64>,
+    /// The database's time, in seconds since the epoch, of the stamp the connection's task wrote
+    /// before it registered (ADR-520 item 4); `None` when the stamp failed.
+    since: Option<f64>,
 }
 
 /// What a session task gets when it becomes its agent's current connection.
@@ -202,7 +205,18 @@ impl Hub {
     /// Makes the caller `agent`'s current connection. The connection it displaces is told to
     /// end with the close code for replacement; both happen under one lock, so the agent never
     /// has two current connections or none (ADR-468).
+    #[cfg(test)]
     pub(crate) fn register(&self, agent: &AgentId) -> Result<Registration, Stopping> {
+        self.register_since(agent, None)
+    }
+
+    /// [`Hub::register`], keeping `since`, the database's time of the stamp written before the
+    /// registration, which [`Hub::connected_since`] gives back.
+    pub(crate) fn register_since(
+        &self,
+        agent: &AgentId,
+        since: Option<f64>,
+    ) -> Result<Registration, Stopping> {
         let mut state = self.0.lock();
         if state.tasks.is_none() {
             return Err(Stopping);
@@ -219,6 +233,7 @@ impl Hub {
                 close: Some(close_tx),
                 outbound: outbound_tx,
                 ack: ack_tx,
+                since,
             },
         );
         if let Some(close) = displaced.and_then(|old| old.close) {
@@ -417,6 +432,18 @@ impl Hub {
             .collect()
     }
 
+    /// The database's time, in seconds since the epoch, at which connection `connection` of
+    /// `agent` began (the stamp written before it registered): every delivery acknowledged on it
+    /// is later. `None` when it is not the agent's current connection, or its stamp failed.
+    pub(crate) fn connected_since(&self, agent: &AgentId, connection: ConnectionId) -> Option<f64> {
+        let state = self.0.lock();
+        state
+            .current
+            .get(agent)
+            .filter(|handle| handle.id == connection)
+            .and_then(|handle| handle.since)
+    }
+
     /// The stop flag, which turns true when the stop begins.
     pub(crate) fn stopping(&self) -> watch::Receiver<bool> {
         self.0.stopping.subscribe()
@@ -452,6 +479,22 @@ mod tests {
 
     fn agent(name: &str) -> AgentId {
         AgentId(name.to_owned())
+    }
+
+    // ADR-520 item 4: a connection's start is known only while it is the agent's current one.
+    #[test]
+    fn a_connections_start_is_given_only_for_the_current_connection_that_has_one() {
+        let hub = Hub::new();
+        let (a, b) = (agent("a"), agent("b"));
+        let first = hub.register_since(&a, Some(10.5)).unwrap().id;
+        assert_eq!(hub.connected_since(&a, first), Some(10.5));
+        let second = hub.register_since(&a, Some(20.25)).unwrap().id;
+        assert_eq!(hub.connected_since(&a, first), None);
+        assert_eq!(hub.connected_since(&a, second), Some(20.25));
+        let unstamped = hub.register_since(&b, None).unwrap().id;
+        assert_eq!(hub.connected_since(&b, unstamped), None);
+        assert!(hub.leave(&a, second));
+        assert_eq!(hub.connected_since(&a, second), None);
     }
 
     #[test]

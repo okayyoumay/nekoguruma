@@ -26,8 +26,11 @@
 //! ([`HELD_LIMIT`], past which the inbox is not read), and the next tick tries again; the first
 //! failure ends the round, and the failed agent's events go behind the others'. A connection closed for
 //! a bad event has its later events dropped until it leaves the hub's snapshot. `logUploadAnswer`
-//! messages are handed to the communication-log task ([`crate::comm_log_requests`]); `progress` and
-//! `reconcile` messages are dropped.
+//! messages are handed to the communication-log task ([`crate::comm_log_requests`]); a `reconcile`
+//! ends the delivered jobs its agent no longer holds ([`crate::reconcile`], ADR-520 item 4), after
+//! the iteration's events, in a transaction of its own, and only while its connection is still the
+//! agent's current one; one whose write fails is kept and tried again on the next tick. `progress`
+//! messages are dropped.
 //!
 //! The task ends when the stop begins, in its waits and in the pass's read; once a frame has been
 //! queued the pass finishes its mark. While a pass or a write waits on the database the inbox is
@@ -53,6 +56,7 @@ use crate::comm_log_requests::Answer;
 use crate::db::{delete_own_lock, failure, statement_timeouts};
 use crate::health::may_log;
 use crate::hub::{ConnectionId, Delivery, Hub, Inbound, OUTBOUND_CAPACITY};
+use crate::reconcile;
 use crate::session::now;
 
 /// A failed pass or write is logged at most this often.
@@ -539,6 +543,98 @@ fn forward_log_answers(
     rest
 }
 
+/// A `reconcile` waiting to be applied: the agent, the connection it came on and the jobs it holds.
+struct Reconcile {
+    agent: AgentId,
+    connection: ConnectionId,
+    held: Vec<shared_proto::JobId>,
+}
+
+/// Takes the `reconcile` messages out of `messages`, in order, and returns them with the rest.
+fn split_reconciles(messages: Vec<Inbound>) -> (Vec<Reconcile>, Vec<Inbound>) {
+    let mut reconciles = Vec::new();
+    let mut rest = Vec::new();
+    for item in messages {
+        match item.message {
+            AgentMessage::Reconcile { held_jobs } => reconciles.push(Reconcile {
+                agent: item.agent,
+                connection: item.connection,
+                held: held_jobs,
+            }),
+            message => rest.push(Inbound { message, ..item }),
+        }
+    }
+    (reconciles, rest)
+}
+
+/// Adds `asked` to the waiting `reconcile` messages and keeps, for each agent, only the latest one
+/// whose connection is in `snapshot` (the current connections): only the current connection's
+/// counts, so what waits is bounded by the connected agents whatever an agent sends.
+fn keep_reconciles(
+    waiting: &mut Vec<Reconcile>,
+    asked: Vec<Reconcile>,
+    snapshot: &[(AgentId, ConnectionId)],
+) {
+    for next in asked {
+        waiting.retain(|r| r.agent != next.agent);
+        waiting.push(next);
+    }
+    waiting.retain(|r| snapshot.contains(&(r.agent.clone(), r.connection)));
+}
+
+/// Applies the waiting `reconcile` messages in order, one transaction each (ADR-520 item 4). One
+/// whose connection is no longer the agent's current one, or whose connection's start is not known,
+/// ends nothing and is dropped. The first failure ends the call with `false` and keeps that message
+/// and the ones after it.
+async fn apply_reconciles(
+    hub: &Hub,
+    pool: &PgPool,
+    inbox: &mut mpsc::Receiver<Inbound>,
+    held: &mut Vec<Inbound>,
+    kept: usize,
+    reconciles: &mut Vec<Reconcile>,
+    gate: &Gate,
+) -> bool {
+    let mut waiting = std::mem::take(reconciles).into_iter();
+    while let Some(next) = waiting.next() {
+        let Some(since) = hub.connected_since(&next.agent, next.connection) else {
+            tracing::debug!(
+                agent_id = %next.agent.0, connection = %next.connection,
+                "a reconcile ends nothing: its connection is gone, or its start is not known"
+            );
+            continue;
+        };
+        let ended = draining(
+            inbox,
+            held,
+            kept,
+            reconcile::end_not_held(pool, &next.agent, since, &next.held),
+        )
+        .await;
+        match ended {
+            Ok(ended) => {
+                for (job_id, state) in &ended {
+                    tracing::warn!(
+                        agent_id = %next.agent.0, job_id, state,
+                        "the agent no longer holds a job delivered to it; the server ended the job"
+                    );
+                }
+            }
+            Err(error) => {
+                warn(
+                    gate,
+                    &error,
+                    "the delivery queue could not apply a reconcile",
+                );
+                reconciles.push(next);
+                reconciles.extend(waiting);
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// An agent's events, in the order they were read.
 type Groups = Vec<(AgentId, Vec<Event>)>;
 
@@ -726,6 +822,9 @@ pub(crate) async fn run(
     let mut write_failed = false;
     // The last store of events failed: the same, kept apart so that it does not delay the answers.
     let mut store_failed = false;
+    // The `reconcile` messages not yet applied, and whether the last attempt failed.
+    let mut reconciles: Vec<Reconcile> = Vec::new();
+    let mut reconcile_failed = false;
     // The connections closed with 1002 for a bad event, while the hub still shows them.
     let mut ended: HashSet<(AgentId, ConnectionId)> = HashSet::new();
     let mut marks: Vec<(String, i32, String)> = Vec::new();
@@ -758,6 +857,8 @@ pub(crate) async fn run(
             }
             let (numbered, others) = split_events(std::mem::take(&mut held));
             let others = forward_log_answers(answers.as_ref(), &answer_gate, others);
+            let (asked, others) = split_reconciles(others);
+            keep_reconciles(&mut reconciles, asked, &snapshot);
             if let Some(counts) = &counts {
                 counts
                     .seen
@@ -765,7 +866,7 @@ pub(crate) async fn run(
             }
             events.extend(numbered);
             carry.append(queue.step(&snapshot, others, now(), settings.lease));
-            if carry.is_empty() && events.is_empty() {
+            if carry.is_empty() && events.is_empty() && reconciles.is_empty() {
                 break;
             }
             let mut attempted = false;
@@ -799,6 +900,26 @@ pub(crate) async fn run(
                     break;
                 }
                 store_failed = false;
+            }
+            // After the events, so that the reports of the iteration are in before the jobs are
+            // judged (the agent's order already ensures those that explain a missing job are).
+            if !reconciles.is_empty() && (!reconcile_failed || due) {
+                attempted = true;
+                let kept = events.len();
+                let applied = apply_reconciles(
+                    &hub,
+                    &pool,
+                    &mut inbox,
+                    &mut held,
+                    kept,
+                    &mut reconciles,
+                    &gate,
+                );
+                if !applied.await {
+                    reconcile_failed = true;
+                    break;
+                }
+                reconcile_failed = false;
             }
             if !attempted {
                 break;
@@ -1513,6 +1634,56 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, ["c-1", "reconcile", "event", "c-2"]);
+    }
+
+    // ADR-520 item 4: a reconcile is split out of the answers, and only each agent's latest one
+    // on its current connection waits to be applied.
+    #[test]
+    fn reconciles_are_split_out_and_only_each_agents_latest_on_its_current_connection_waits() {
+        let hub = Hub::new();
+        let (a, b, c) = (agent("a"), agent("b"), agent("c"));
+        let old = hub.register(&a).unwrap().id;
+        let current = hub.register(&a).unwrap().id;
+        let of_b = hub.register(&b).unwrap().id;
+        let gone = hub.register(&c).unwrap().id;
+        assert!(hub.leave(&c, gone));
+        let held = |name: &str| AgentMessage::Reconcile {
+            held_jobs: vec![shared_proto::JobId(name.to_owned())],
+        };
+        let ack = inbound(
+            &a,
+            current,
+            AgentMessage::CommandAck {
+                command_id: "c-1".to_owned(),
+            },
+        );
+        let (asked, rest) = split_reconciles(vec![
+            inbound(&a, current, held("first")),
+            ack,
+            inbound(&b, of_b, held("b")),
+            inbound(&a, current, held("second")),
+            inbound(&c, gone, held("c")),
+        ]);
+        assert_eq!(rest.len(), 1);
+        assert!(matches!(rest[0].message, AgentMessage::CommandAck { .. }));
+        assert_eq!(asked.len(), 4);
+        let mut waiting = vec![Reconcile {
+            agent: a.clone(),
+            connection: old,
+            held: vec![],
+        }];
+        keep_reconciles(&mut waiting, asked, &hub.connected());
+        let kept: Vec<(String, ConnectionId, String)> = waiting
+            .iter()
+            .map(|r| (r.agent.0.clone(), r.connection, r.held[0].0.clone()))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (b.0, of_b, "b".to_owned()),
+                (a.0, current, "second".to_owned()),
+            ]
+        );
     }
 
     #[test]

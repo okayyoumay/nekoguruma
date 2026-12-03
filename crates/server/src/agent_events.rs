@@ -316,7 +316,8 @@ const INSERT_SQL: &str = "INSERT INTO agent_events \
 const COMPARE_SQL: &str = "SELECT body = $4 FROM agent_events \
      WHERE tenant_id = $1::uuid AND agent_id = $2::uuid AND seq = $3";
 /// The sender's own job, locked: `$3` is the sender, so another agent's job is no row.
-const JOB_LOCK_SQL: &str = "SELECT state, finished_at IS NOT NULL, expired_at_deadline FROM jobs \
+const JOB_LOCK_SQL: &str = "SELECT state, finished_at IS NOT NULL, expired_at_deadline, \
+     failure_code IS NOT DISTINCT FROM 'notHeldByAgent' FROM jobs \
      WHERE tenant_id = $1::uuid AND id = $2::uuid AND agent_id = $3::uuid FOR UPDATE";
 /// `received`: the stamps, never the state. The times are the transaction's, not the device's
 /// (design 16.3).
@@ -465,16 +466,17 @@ async fn apply(
     report: &Report,
     out: &mut Stored,
 ) -> Result<(), sqlx::Error> {
-    let row: Option<(String, bool, bool)> = sqlx::query_as(JOB_LOCK_SQL)
+    let row: Option<(String, bool, bool, bool)> = sqlx::query_as(JOB_LOCK_SQL)
         .bind(tenant)
         .bind(job)
         .bind(&agent.0)
         .fetch_optional(&mut *tx)
         .await?;
-    let current = row.map(|(state, finished, expired_at_deadline)| Current {
+    let current = row.map(|(state, finished, expired_at_deadline, not_held)| Current {
         state,
         finished,
         expired_at_deadline,
+        not_held,
     });
     let state = report.name();
     let query = match decide(current.as_ref(), report) {

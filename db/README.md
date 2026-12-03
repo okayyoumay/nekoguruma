@@ -217,6 +217,9 @@ events; no pass does yet. A job the agent reports as needsOnSiteRecovery has
 An `expired` end the expiry task wrote has `expired_at_deadline` true (migration 0017, ADR-520):
 a later report past `received` replaces that end, or reopens the job and takes its vehicle lock
 again, and every other end clears the flag.
+An end the server writes for a delivered job that the agent's `reconcile` no longer names (ADR-520
+item 4) has `failure_code = 'notHeldByAgent'`, on a `failed` and on a `needsOnSiteRecovery` end
+alike: that code marks the end as the server's, so no later report reopens it.
 `progress_permille` is not written from events.
 
 **`vehicle_locks`: one holder per tenant and VIN, expiry from the job kind**

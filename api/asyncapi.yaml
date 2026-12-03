@@ -596,8 +596,10 @@ components:
     Reconcile:
       name: reconcile
       description: |
-        The jobs the agent holds: those its received-jobs ledger has taken and its outcome record
-        has not ended (5.3, ADR-513 item 1). The agent is the session's; the message carries no
+        The jobs the agent holds: those its received-jobs ledger has taken whose end its outcome
+        record does not yet mark as reported, so a job whose end is recorded but not yet appended
+        to the outbox is listed, and a job left out has its end in the outbox (5.3, ADR-520 item 2).
+        The agent is the session's; the message carries no
         agent ID (ADR-466). A job's state never travels here, only in the outbox's `jobState`
         events, so that no state reaches the server by two paths (ADR-520). The agent sends it on
         each connection once the server has acknowledged the outbox up to the highest number
@@ -611,7 +613,7 @@ components:
           heldJobs:
             type: array
             maxItems: 1024
-            description: The held jobs' IDs, each once. Never the jobs the agent has ended
+            description: The held jobs' IDs, each once. Never a job whose end the outcome record marks as reported
             items: { type: string }
       examples:
         - payload: {"type": "reconcile", "heldJobs": ["0190d3c2-7b1e-7000-8000-000000000001"]}

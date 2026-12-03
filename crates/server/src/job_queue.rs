@@ -576,11 +576,14 @@ fn keep_reconciles(
     asked: Vec<Reconcile>,
     current: &[(AgentId, ConnectionId)],
 ) {
-    for next in asked {
+    let is_current = |r: &Reconcile| current.contains(&(r.agent.clone(), r.connection));
+    // A message of a replaced connection is dropped before it can displace the current one's,
+    // which it may follow in the inbox.
+    for next in asked.into_iter().filter(is_current) {
         waiting.retain(|r| r.agent != next.agent);
         waiting.push(next);
     }
-    waiting.retain(|r| current.contains(&(r.agent.clone(), r.connection)));
+    waiting.retain(is_current);
 }
 
 /// Applies the waiting `reconcile` messages in order, one transaction each (ADR-520 item 4). One
@@ -1663,16 +1666,18 @@ mod tests {
                 command_id: "c-1".to_owned(),
             },
         );
+        // The replaced connection's message comes after the current one's and does not displace it.
         let (asked, rest) = split_reconciles(vec![
             inbound(&a, current, held("first")),
             ack,
             inbound(&b, of_b, held("b")),
             inbound(&a, current, held("second")),
+            inbound(&a, old, held("stale")),
             inbound(&c, gone, held("c")),
         ]);
         assert_eq!(rest.len(), 1);
         assert!(matches!(rest[0].message, AgentMessage::CommandAck { .. }));
-        assert_eq!(asked.len(), 4);
+        assert_eq!(asked.len(), 5);
         let mut waiting = vec![Reconcile {
             agent: a.clone(),
             connection: old,

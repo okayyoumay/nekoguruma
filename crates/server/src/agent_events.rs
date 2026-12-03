@@ -24,6 +24,7 @@
 use shared_proto::{AgentEventKind, AgentId, AgentMessage, JobState, is_canonical_uuid};
 use sqlx::PgPool;
 
+use crate::audit;
 use crate::db::{delete_own_lock, statement_timeouts};
 use crate::hub::{ConnectionId, Inbound};
 use crate::job_state::{Current, Decision, Report, decide};
@@ -265,6 +266,9 @@ pub(crate) struct Stored {
     pub(crate) ignored: u64,
     /// The reports not applied that the caller logs, after the commit.
     pub(crate) unapplied: Vec<Unapplied>,
+    /// The jobs a report reopened without their vehicle lock, which another job held (ADR-520
+    /// item 6): each one's ID and the holder's, logged by the caller after the commit.
+    pub(crate) lock_conflicts: Vec<(String, String)>,
 }
 
 /// A report that was stored and not applied to its job, as the caller logs it: names only, never
@@ -312,7 +316,7 @@ const INSERT_SQL: &str = "INSERT INTO agent_events \
 const COMPARE_SQL: &str = "SELECT body = $4 FROM agent_events \
      WHERE tenant_id = $1::uuid AND agent_id = $2::uuid AND seq = $3";
 /// The sender's own job, locked: `$3` is the sender, so another agent's job is no row.
-const JOB_LOCK_SQL: &str = "SELECT state, finished_at IS NOT NULL FROM jobs \
+const JOB_LOCK_SQL: &str = "SELECT state, finished_at IS NOT NULL, expired_at_deadline FROM jobs \
      WHERE tenant_id = $1::uuid AND id = $2::uuid AND agent_id = $3::uuid FOR UPDATE";
 /// `received`: the stamps, never the state. The times are the transaction's, not the device's
 /// (design 16.3).
@@ -324,16 +328,35 @@ const TOUCH_SQL: &str = "UPDATE jobs SET last_reported_at = now() \
 /// `$3` the state. A job that an agent's needsOnSiteRecovery had ended is open again: no end, no
 /// failure. It takes no lock again.
 const MOVE_SQL: &str = "UPDATE jobs SET state = $3, finished_at = NULL, failure_code = NULL, \
-     procedure_code = NULL, failure_detail = NULL, last_reported_at = now(), \
-     delivered_at = coalesce(delivered_at, now()) \
+     procedure_code = NULL, failure_detail = NULL, expired_at_deadline = false, \
+     last_reported_at = now(), delivered_at = coalesce(delivered_at, now()) \
      WHERE tenant_id = $1::uuid AND id = $2::uuid";
+/// A job the expiry task ended at a deadline, reopened in the state `$3` (ADR-520 item 6), as
+/// [`MOVE_SQL`] (the expiry wrote no failure columns), and its vehicle lock taken again under the
+/// creation's rule: a row of another job that has not expired stays, and the take answers no row.
+/// The lock expires at the job's run limit, as the creation's did. Answers the VIN taken, so that a
+/// job with a VIN and no row back is a conflict.
+const REOPEN_SQL: &str = "WITH reopened AS ( \
+       UPDATE jobs SET state = $3, finished_at = NULL, expired_at_deadline = false, \
+           last_reported_at = now(), delivered_at = coalesce(delivered_at, now()) \
+       WHERE tenant_id = $1::uuid AND id = $2::uuid \
+       RETURNING tenant_id, id, agent_id, vin, coalesce(run_until, start_deadline) AS until) \
+     INSERT INTO vehicle_locks AS l (tenant_id, vin, job_id, agent_id, expires_at) \
+     SELECT tenant_id, vin, id, agent_id, until FROM reopened WHERE vin IS NOT NULL \
+     ON CONFLICT (tenant_id, vin) DO UPDATE SET job_id = EXCLUDED.job_id, \
+         agent_id = EXCLUDED.agent_id, acquired_at = now(), expires_at = EXCLUDED.expires_at \
+     WHERE l.expires_at <= now() RETURNING 1";
+/// The job a reopened job's VIN is locked by, when its take answered no row.
+const LOCK_HOLDER_SQL: &str = "SELECT l.job_id::text FROM jobs j JOIN vehicle_locks l \
+     ON l.tenant_id = j.tenant_id AND l.vin = j.vin \
+     WHERE j.tenant_id = $1::uuid AND j.id = $2::uuid";
 /// `$3` the state, `$4` the failure code, `$5` the procedure code, `$6` the detail. The job's own
 /// vehicle lock goes in the same statement (design 8.8, ADR-480); a lock another job took after
 /// this one's expired stays.
 const END_SQL: &str = concat!(
     "WITH ended AS ( \
        UPDATE jobs SET state = $3, failure_code = $4, procedure_code = $5, failure_detail = $6, \
-           finished_at = now(), last_reported_at = now(), \
+           finished_at = now(), last_reported_at = now(), expired_at_deadline = false, \
            delivered_at = coalesce(delivered_at, now()) \
        WHERE tenant_id = $1::uuid AND id = $2::uuid \
        RETURNING tenant_id, id, vin) ",
@@ -442,13 +465,17 @@ async fn apply(
     report: &Report,
     out: &mut Stored,
 ) -> Result<(), sqlx::Error> {
-    let row: Option<(String, bool)> = sqlx::query_as(JOB_LOCK_SQL)
+    let row: Option<(String, bool, bool)> = sqlx::query_as(JOB_LOCK_SQL)
         .bind(tenant)
         .bind(job)
         .bind(&agent.0)
         .fetch_optional(&mut *tx)
         .await?;
-    let current = row.map(|(state, finished)| Current { state, finished });
+    let current = row.map(|(state, finished, expired_at_deadline)| Current {
+        state,
+        finished,
+        expired_at_deadline,
+    });
     let state = report.name();
     let query = match decide(current.as_ref(), report) {
         Decision::NoJob => {
@@ -469,6 +496,11 @@ async fn apply(
         Decision::Delivered => sqlx::query(DELIVERED_SQL).bind(tenant).bind(job),
         Decision::Touch => sqlx::query(TOUCH_SQL).bind(tenant).bind(job),
         Decision::Move => sqlx::query(MOVE_SQL).bind(tenant).bind(job).bind(state),
+        Decision::Reopen => {
+            reopen(tx, tenant, job, state, out).await?;
+            out.applied += 1;
+            return Ok(());
+        }
         Decision::End => sqlx::query(END_SQL)
             .bind(tenant)
             .bind(job)
@@ -479,6 +511,43 @@ async fn apply(
     };
     query.execute(&mut *tx).await?;
     out.applied += 1;
+    Ok(())
+}
+
+/// [`Decision::Reopen`]: the job open again in `state` and its vehicle lock taken again. A job
+/// with a VIN whose lock another job holds stays open without it, and the conflict gets an audit
+/// row and a warning after the commit (ADR-520 item 6): the agent may be running the job, and the
+/// server cannot stop what the vehicle is doing, so the state is applied all the same.
+async fn reopen(
+    tx: &mut sqlx::PgConnection,
+    tenant: &str,
+    job: &str,
+    state: &str,
+    out: &mut Stored,
+) -> Result<(), sqlx::Error> {
+    let taken = sqlx::query(REOPEN_SQL)
+        .bind(tenant)
+        .bind(job)
+        .bind(state)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if taken > 0 {
+        return Ok(());
+    }
+    let holder: Option<(String,)> = sqlx::query_as(LOCK_HOLDER_SQL)
+        .bind(tenant)
+        .bind(job)
+        .fetch_optional(&mut *tx)
+        .await?;
+    // No row: the job has no VIN, so there was no lock to take. A row of the job's own (which its
+    // end deleted, so none is expected) is no conflict.
+    if let Some((holder,)) = holder
+        && holder != job
+    {
+        audit::job_reopened_without_lock(tx, tenant, job, state, &holder).await?;
+        out.lock_conflicts.push((job.to_owned(), holder));
+    }
     Ok(())
 }
 

@@ -3,8 +3,10 @@
 //! [`Report::of`] reads what a `jobState` event says and cleans the fields that reach a column;
 //! [`decide`] turns the row's current state and a report into the one write [`crate::agent_events`]
 //! runs. The server keeps no copy of the 5.6 transition table: the agent's outbox order is the
-//! order, the last report wins while the job is open, the first end is final, and an agent's
-//! needsOnSiteRecovery is the only end a later report may replace.
+//! order, the last report wins while the job is open, and the first end is final, except two ends
+//! a later report may replace: an agent's needsOnSiteRecovery, and an `expired` the server's expiry
+//! task wrote at a deadline (ADR-520 item 6), which a report past `received` replaces because the
+//! agent may have started the job before its report reached the server.
 //!
 //! Never logged: the detail, which is vehicle data (design 4.3).
 
@@ -104,6 +106,8 @@ pub(crate) struct Current {
     pub(crate) state: String,
     /// Whether `finished_at` is set.
     pub(crate) finished: bool,
+    /// Whether the end is the `expired` the expiry task wrote (`expired_at_deadline`).
+    pub(crate) expired_at_deadline: bool,
 }
 
 /// The one write a report leads to.
@@ -123,6 +127,10 @@ pub(crate) enum Decision {
     /// The job ends: the state, the failure columns, the end and the stamps; the job's own
     /// vehicle lock is deleted in the same statement.
     End,
+    /// A job the expiry task ended at a deadline is open again in a non-terminal state (ADR-520
+    /// item 6): as [`Decision::Move`], and the job takes its vehicle lock again when no other job
+    /// holds it.
+    Reopen,
 }
 
 /// The write for `report` on a job in `current` (none: the agent has no such job).
@@ -134,8 +142,10 @@ pub(crate) fn decide(current: Option<&Current>, report: &Report) -> Decision {
         return Decision::Ignore { warn: true };
     };
     let received = *state == JobState::Received;
-    // An end that a later report may replace; every other end is final.
-    let reopenable = current.finished && current.state == "needsOnSiteRecovery";
+    // The ends that a later report may replace; every other end is final.
+    let deadline_end =
+        current.finished && current.state == "expired" && current.expired_at_deadline;
+    let reopenable = deadline_end || (current.finished && current.state == "needsOnSiteRecovery");
     if current.finished && !reopenable {
         return Decision::Ignore { warn: !received };
     }
@@ -147,6 +157,9 @@ pub(crate) fn decide(current: Option<&Current>, report: &Report) -> Decision {
     }
     if report.terminal() {
         return Decision::End;
+    }
+    if deadline_end {
+        return Decision::Reopen;
     }
     if !current.finished && current.state == state.wire_name() {
         return Decision::Touch;
@@ -182,6 +195,7 @@ mod tests {
         Current {
             state: state.to_owned(),
             finished: false,
+            expired_at_deadline: false,
         }
     }
 
@@ -189,6 +203,15 @@ mod tests {
         Current {
             state: state.to_owned(),
             finished: true,
+            expired_at_deadline: false,
+        }
+    }
+
+    fn expired_at_deadline() -> Current {
+        Current {
+            state: "expired".to_owned(),
+            finished: true,
+            expired_at_deadline: true,
         }
     }
 
@@ -347,6 +370,20 @@ mod tests {
                 };
                 assert_eq!(ended, expected, "finished {current} <- {reported}");
             }
+            // The expiry task's own end (ADR-520 item 6): a later `received` is quiet, an end
+            // replaces it, and any other state reopens the job with its lock.
+            let expected = if reported == "received" {
+                Decision::Ignore { warn: false }
+            } else if terminal.contains(&reported) {
+                Decision::End
+            } else {
+                Decision::Reopen
+            };
+            assert_eq!(
+                decide(Some(&expired_at_deadline()), &r),
+                expected,
+                "expired at the deadline <- {reported}"
+            );
         }
     }
 }

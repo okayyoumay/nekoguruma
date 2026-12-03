@@ -1,16 +1,22 @@
 //! The server's end of a job that was not started by its deadline (design 5.3, 8.8, 16.3;
-//! ADR-487): one task of the hub's set that, every [`PERIOD`], ends the jobs still `received`
-//! whose `start_deadline` the database's clock has reached as `expired`, and deletes the vehicle
-//! lock each of them holds in the same statement.
+//! ADR-487, ADR-520 item 5): one task of the hub's set that, every [`PERIOD`], ends as `expired`
+//! the jobs still `received` that are past their time, and deletes the vehicle lock each of them
+//! holds in the same statement.
+//!
+//! A job's time is its start deadline while its delivery was never acknowledged (`delivered_at`
+//! null), and its run limit `run_until` (the deadline plus the kind's allowance, the lock's
+//! expiry) once it was: the agent then holds the job and judges its deadline itself, so a job it
+//! started while its first report past `received` has not reached the server keeps its lock until
+//! that report arrives or the run limit passes (a row without a run limit is judged by its
+//! deadline). The end marks the row `expired_at_deadline`, which lets a later report from the
+//! agent replace it ([`crate::job_state`]).
 //!
 //! A pass is one statement in one transaction. It judges only the database's `now()`; the
 //! process's clock paces the tick and nothing else. The rows are locked with `FOR UPDATE SKIP
 //! LOCKED`, as the retired-key sweep's are ([`crate::job_queue`]): a row a delivery's take, an
 //! answer or an event holds is left for the next pass, since waiting for it could deadlock with
-//! the transaction that holds it and waits for another row. The job's state is the only thing the
-//! statement judges: a job whose first report past `received` has not reached the server is
-//! `received` here, and is ended while it runs (ADR-487 Consequences). A delivered job's
-//! `delivered_at`, `last_reported_at` and mark stay as they are, and no failure code is written.
+//! the transaction that holds it and waits for another row. A delivered job's `delivered_at`,
+//! `last_reported_at` and mark stay as they are, and no failure code is written.
 //!
 //! The end writes no `agent_events` row (the server's end is not an agent's event, so the agent's
 //! cursor does not move), no `change_feed` row and no `audit_log` row (ADR-487). A failed pass
@@ -34,18 +40,21 @@ pub const PERIOD: Duration = Duration::from_secs(30);
 /// A failed pass is logged at most this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
 
-/// Ends the jobs that are `received`, not finished and at or past their start deadline, skipping
-/// rows another transaction holds; the result counts the ended jobs, as the delete's rows do not.
-/// A job that names a VIN loses the lock row that names it (design 8.8); another job's row, or
-/// none, stays.
+/// Ends the jobs that are `received`, not finished and at or past their time (the start deadline,
+/// or the run limit once the delivery was acknowledged), marking the end as the deadline's,
+/// skipping rows another transaction holds; the result counts the ended jobs, as the delete's rows
+/// do not. A job that names a VIN loses the lock row that names it (design 8.8); another job's
+/// row, or none, stays.
 #[doc(hidden)]
 pub const EXPIRE_SQL: &str = concat!(
     "\
 WITH ended AS ( \
-  UPDATE jobs SET state = 'expired', finished_at = now() \
+  UPDATE jobs SET state = 'expired', finished_at = now(), expired_at_deadline = true \
   WHERE (tenant_id, id) IN ( \
     SELECT tenant_id, id FROM jobs \
-    WHERE state = 'received' AND finished_at IS NULL AND start_deadline <= now() \
+    WHERE state = 'received' AND finished_at IS NULL \
+      AND CASE WHEN delivered_at IS NULL THEN start_deadline \
+               ELSE coalesce(run_until, start_deadline) END <= now() \
     FOR UPDATE SKIP LOCKED) \
   RETURNING tenant_id, id, vin), \
 released AS ( ",
@@ -111,7 +120,10 @@ pub(crate) async fn run(pool: PgPool, mut stopping: watch::Receiver<bool>, setti
         match result {
             Ok(ended) => {
                 if ended > 0 {
-                    tracing::info!(jobs = ended, "jobs past their start deadline were expired");
+                    tracing::info!(
+                        jobs = ended,
+                        "jobs past their start deadline or run limit were expired"
+                    );
                 }
                 if let Some(passes) = &settings.passes {
                     passes.fetch_add(1, Ordering::Relaxed);

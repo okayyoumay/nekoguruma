@@ -1635,47 +1635,192 @@ async fn a_reopened_recovery_jobs_later_end_leaves_the_lock_another_job_took() {
     r.finish().await;
 }
 
-// E1 to E4 (ADR-487): a job the server expired is final. The agent's reports on it are stored and
-// acknowledged and not applied; only a late `received` is quiet; the server's own end wrote no
-// event row and moved no cursor.
+/// Ends the job at its deadline by the expiry task: its deadline is moved into the past and one
+/// pass runs.
+async fn expire_at_deadline(u: &Up, job: &str) {
+    sqlx::query("UPDATE jobs SET start_deadline = now() - interval '1 second' WHERE id = $1::uuid")
+        .bind(job)
+        .execute(&u.w.pool)
+        .await
+        .unwrap();
+    assert_eq!(server::job_expiry::expire(&u.w.pool).await.unwrap(), 1);
+    assert_eq!(
+        u.w.sql(&format!(
+            "SELECT expired_at_deadline::text FROM jobs WHERE id = '{job}'"
+        ))
+        .await,
+        "true"
+    );
+}
+
+/// The audit rows of the job, as `action:detail` lines in order.
+async fn audit_rows(u: &Up, job: &str) -> String {
+    u.w.sql(&format!(
+        "SELECT coalesce(string_agg(action || ':' || detail::text, ',' ORDER BY recorded_at, id), '') \
+         FROM audit_log WHERE job_id = '{job}'"
+    ))
+    .await
+}
+
+// E1 to E4 (ADR-487, ADR-520 item 6): the server's end at a deadline wrote no event row and moved
+// no cursor. A late `received` on it is quiet; the agent's own `expired` replaces it and is then
+// final, so a later state is stored, acknowledged and not applied.
 #[tokio::test]
-async fn reports_on_a_job_the_server_expired_are_stored_acknowledged_and_not_applied() {
+async fn the_agents_own_end_replaces_a_deadline_end_and_is_final() {
     let (log, _guard) = capture();
     let r = Rig::new().await;
     let job = own_job(&r.u, &r.u.id, false).await;
     hold_lock(&r.u, &job).await;
-    sqlx::query("UPDATE jobs SET start_deadline = now() - interval '1 second'")
-        .execute(&r.u.w.pool)
-        .await
-        .unwrap();
-    assert_eq!(server::job_expiry::expire(&r.u.w.pool).await.unwrap(), 1);
-    let ended = line(&r.u, &job).await;
-    assert_eq!(ended, "expired|-|-|-|true|false|false");
+    expire_at_deadline(&r.u, &job).await;
+    assert_eq!(line(&r.u, &job).await, "expired|-|-|-|true|false|false");
+    assert_eq!(holders(&r.u).await, "");
     // E4: no event row, and the agent's cursor has no row yet.
     assert_eq!(rows(&r.u, &r.u.id).await.len(), 0);
     assert_eq!(cursor(&r.u, &r.u.id).await, -1);
     let mut client = r.connect().await;
-    // E1: a late `received`, then E2: the agent's own `expired`, then E3: a later state.
+    // E1: a late `received` changes nothing.
     say(&mut client, 1, &job, "received", "").await;
+    assert_eq!(line(&r.u, &job).await, "expired|-|-|-|true|false|false");
+    // E2: the agent's own `expired` replaces the server's end, and is no deadline end.
     say(&mut client, 2, &job, "expired", "").await;
+    assert_eq!(line(&r.u, &job).await, "expired|-|-|-|true|true|true");
+    assert_eq!(
+        r.u.w
+            .sql(&format!(
+                "SELECT expired_at_deadline::text FROM jobs WHERE id = '{job}'"
+            ))
+            .await,
+        "false"
+    );
+    // E3: a later state is not applied.
     say(&mut client, 3, &job, "running", "").await;
     until_logged(&log, "were not applied").await;
-    assert_eq!(line(&r.u, &job).await, ended);
+    assert_eq!(line(&r.u, &job).await, "expired|-|-|-|true|true|true");
     assert_eq!(holders(&r.u).await, "", "the lock is not taken again");
     assert_eq!(rows(&r.u, &r.u.id).await.len(), 3);
     assert_eq!(cursor(&r.u, &r.u.id).await, 3);
-    assert_eq!(r.counts.applied.load(Ordering::Relaxed), 0);
-    // The late `received` is quiet: the one warning is about what came after it.
+    assert_eq!(r.counts.applied.load(Ordering::Relaxed), 1);
+    // The late `received` is quiet: the one warning is about the state after the agent's end.
     let text = log.text();
     let warning = text
         .lines()
         .find(|l| l.contains("were not applied"))
         .expect("the warning was written");
     assert!(
-        warning.contains(&job) && warning.contains("expired"),
+        warning.contains(&job) && warning.contains("expired") && warning.contains("running"),
         "{warning}"
     );
     assert!(!warning.contains("received"), "{warning}");
+    assert_eq!(audit_rows(&r.u, &job).await, "");
+    r.finish().await;
+}
+
+// ADR-520 item 6: a job the expiry task ended at its deadline, which the agent had started, is
+// reopened by the agent's later state and takes its vehicle lock again until its run limit; its
+// end then frees the lock as any end does.
+#[tokio::test]
+async fn a_later_state_reopens_a_deadline_end_and_takes_the_lock_again() {
+    let r = Rig::new().await;
+    let job = own_job(&r.u, &r.u.id, false).await;
+    hold_lock(&r.u, &job).await;
+    sqlx::query("UPDATE jobs SET run_until = now() + interval '10 minutes' WHERE id = $1::uuid")
+        .bind(&job)
+        .execute(&r.u.w.pool)
+        .await
+        .unwrap();
+    expire_at_deadline(&r.u, &job).await;
+    assert_eq!(holders(&r.u).await, "");
+    let mut client = r.connect().await;
+    say(&mut client, 1, &job, "running", "").await;
+    assert_eq!(line(&r.u, &job).await, "running|-|-|-|false|true|true");
+    assert_eq!(holders(&r.u).await, job);
+    assert_eq!(
+        r.u.w
+            .sql(&format!(
+                "SELECT (l.expires_at = j.run_until)::text || '|' || j.expired_at_deadline::text \
+             FROM vehicle_locks l JOIN jobs j ON j.id = l.job_id WHERE j.id = '{job}'"
+            ))
+            .await,
+        "true|false",
+        "the lock expires at the run limit"
+    );
+    say(&mut client, 2, &job, "completed", "").await;
+    assert_eq!(line(&r.u, &job).await, "completed|-|-|-|true|true|true");
+    assert_eq!(holders(&r.u).await, "");
+    assert_eq!(audit_rows(&r.u, &job).await, "");
+    assert_eq!(r.counts.applied.load(Ordering::Relaxed), 2);
+    r.finish().await;
+}
+
+// ADR-520 item 6: when another job took the VIN's lock after the deadline end, the reopened job
+// runs without it, leaves the holder's row alone, and the conflict gets an audit row and a
+// warning. A job without a VIN reopens with no lock and no conflict, and an end report replaces
+// a deadline end directly.
+#[tokio::test]
+async fn a_reopened_job_whose_lock_another_job_holds_runs_without_it_and_is_recorded() {
+    let (log, _guard) = capture();
+    let r = Rig::new().await;
+    let job = own_job(&r.u, &r.u.id, false).await;
+    let other = own_job(&r.u, &r.u.id, true).await;
+    hold_lock(&r.u, &job).await;
+    expire_at_deadline(&r.u, &job).await;
+    // The VIN was free after the end, and the other job took it.
+    hold_lock(&r.u, &other).await;
+    let without_vin = own_job(&r.u, &r.u.id, false).await;
+    expire_at_deadline(&r.u, &without_vin).await;
+    let ended = own_job(&r.u, &r.u.id, false).await;
+    expire_at_deadline(&r.u, &ended).await;
+    let mut client = r.connect().await;
+    say(&mut client, 1, &job, "running", "").await;
+    assert_eq!(line(&r.u, &job).await, "running|-|-|-|false|true|true");
+    assert_eq!(holders(&r.u).await, other, "the holder's row stays");
+    assert_eq!(
+        audit_rows(&r.u, &job).await,
+        format!(r#"jobReopenedWithoutLock:{{"state": "running", "lockHeldBy": "{other}"}}"#)
+    );
+    assert_eq!(
+        r.u.w
+            .sql(&format!(
+                "SELECT concat_ws('|', (operator_id IS NULL)::text, (agent_id::text = '{}')::text, vin) \
+             FROM audit_log WHERE job_id = '{job}'",
+                r.u.id
+            ))
+            .await,
+        format!("true|true|{LOCK_VIN}")
+    );
+    until_logged(&log, "another job holds its vehicle lock").await;
+    let warning = log
+        .text()
+        .lines()
+        .find(|l| l.contains("another job holds its vehicle lock"))
+        .expect("the warning was written")
+        .to_owned();
+    assert!(
+        warning.contains(&job) && warning.contains(&other),
+        "{warning}"
+    );
+    assert!(!warning.contains(LOCK_VIN), "no VIN in the log: {warning}");
+    // No VIN: reopened, nothing to take, nothing recorded.
+    say(&mut client, 2, &without_vin, "running", "").await;
+    assert_eq!(
+        line(&r.u, &without_vin).await,
+        "running|-|-|-|false|true|true"
+    );
+    assert_eq!(audit_rows(&r.u, &without_vin).await, "");
+    // An end replaces a deadline end directly, with its failure.
+    say(
+        &mut client,
+        3,
+        &ended,
+        "failed",
+        r#","failureCode":"exchangeFailed""#,
+    )
+    .await;
+    assert_eq!(
+        line(&r.u, &ended).await,
+        "failed|exchangeFailed|-|-|true|true|true"
+    );
+    assert_eq!(holders(&r.u).await, other);
     r.finish().await;
 }
 

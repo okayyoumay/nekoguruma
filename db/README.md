@@ -214,6 +214,9 @@ report into a failure of the agent's whole transaction. `failure_detail` is vehi
 4.3): the retention and the VIN deletion of design 4.3 must cover it and the job's stored
 events; no pass does yet. A job the agent reports as needsOnSiteRecovery has
 `finished_at` set; a later report that reopens it clears `finished_at` and the failure columns.
+An `expired` end the expiry task wrote has `expired_at_deadline` true (migration 0017, ADR-520):
+a later report past `received` replaces that end, or reopens the job and takes its vehicle lock
+again, and every other end clears the flag.
 `progress_permille` is not written from events.
 
 **`vehicle_locks`: one holder per tenant and VIN, expiry from the job kind**
@@ -227,9 +230,12 @@ the kind (the column has no default; no migration is needed):
 | `acquire` | 600 seconds |
 | `writeSettings` | 1800 seconds |
 
-A row whose `expires_at` has passed is replaced by the next take for the VIN; no sweeper deletes
-expired rows. The job's end deletes its own row, whether the server writes it (the delivery queue's ends, ADR-480, and the
-expiry of a job past its start deadline, ADR-487) or the agent reports it (ADR-481); a reopened needsOnSiteRecovery job holds no row. A new job
+The job row keeps the same time as `run_until` (migration 0017), for a job without a VIN too: the
+expiry task ends a `received` job whose delivery was acknowledged only once `run_until` has
+passed, and a job that a report reopens after the expiry task ended it takes its lock again with
+`run_until` as `expires_at` (ADR-520 items 5 and 6). A row whose `expires_at` has passed is
+replaced by the next take for the VIN; no sweeper deletes expired rows. The job's end deletes its own row, whether the server writes it (the delivery queue's ends, ADR-480, and the
+expiry of a job past its start deadline, ADR-487) or the agent reports it (ADR-481); a reopened needsOnSiteRecovery job holds no row, and a reopened deadline end holds one only when no other job's unexpired row holds the VIN. A new job
 kind that the route creates needs a `confirmation_defaults` row from a migration and its
 `Kind::lock_secs` arm.
 The columns hold no foreign keys and a stale row keeps its VIN until a take replaces it.
@@ -256,6 +262,12 @@ updated or deleted; the server only writes them. The actions written today:
   or a refusal): `operator_id` is the caller, `agent_id`, `job_id`, `vin` and
   `confirmation_level` are the job's, and `detail` has `generation` only: no VIN and no scope
   digest, which is derived from the VINs. `on_site_approved` and `agent_reported_at` are NULL.
+- `jobReopenedWithoutLock` (a stored `jobState` report that reopened a job the expiry task had
+  ended at a deadline, while another job held the VIN's unexpired lock; ADR-520 item 6; in the
+  transaction that stores the report): `operator_id` is NULL, since no operator acted; `agent_id`,
+  `job_id`, `vin` and `confirmation_level` are the job's, and `detail` has `state` (the reported
+  state) and `lockHeldBy` (the holding job's ID). `on_site_approved` and `agent_reported_at` are
+  NULL.
 - `documentStored` (`PUT /api/v1/documents/{sha256}`, ADR-500; one row per stored document, in the
   insert's transaction, none for a second store or a refusal): `tenant_id` and `operator_id`
   name the caller; `detail` has `digest` and `size` (bytes). `agent_id`, `job_id`, `vin`,

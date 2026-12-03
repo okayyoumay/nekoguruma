@@ -368,6 +368,8 @@ impl Signer for BrokenSigner {
 
 struct Opts {
     random: fn() -> Result<[u8; 32], RandomError>,
+    /// The reconnection jitter's draw; `u32::MAX`, the whole delay, unless a test sets it.
+    jitter: fn() -> u32,
     broken_signer: bool,
     origin: &'static str,
     /// The record's preset.
@@ -389,6 +391,7 @@ impl Default for Opts {
     fn default() -> Self {
         Opts {
             random: shared_crypto::random_32,
+            jitter: || u32::MAX,
             broken_signer: false,
             origin: ORIGIN,
             preset: "personal",
@@ -749,6 +752,7 @@ impl Env {
             dial: dial.clone(),
             signer,
             random: opts.random,
+            jitter: opts.jitter,
             intake: session_intake,
             outbox: outbox.clone(),
             marks: marks.clone(),
@@ -818,6 +822,7 @@ impl Env {
             dial: self.dial.clone(),
             signer: self.fx.key.clone(),
             random: shared_crypto::random_32,
+            jitter: || u32::MAX,
             intake: self.intake.clone(),
             outbox: outbox.clone(),
             marks: marks.clone(),
@@ -1845,6 +1850,7 @@ async fn a7_a_key_with_another_fingerprint_is_a_key_mismatch() {
         }),
         signer: fx.key.clone(),
         random: shared_crypto::random_32,
+        jitter: || u32::MAX,
         intake: Arc::new(LogIntake),
         outbox: open_outbox(&fx, None),
         marks: open_marks(&fx, None),
@@ -1917,6 +1923,7 @@ async fn a11_a_second_open_in_the_same_process_is_already_running() {
         }),
         signer: fx.key.clone(),
         random: shared_crypto::random_32,
+        jitter: || u32::MAX,
         intake: Arc::new(LogIntake),
         outbox: open_outbox(&fx, None),
         marks: open_marks(&fx, None),
@@ -1982,6 +1989,7 @@ fn a12_runtime_shutdown_and_an_unstarted_opened_release_both_locks() {
             }),
             signer: fx.key.clone(),
             random: shared_crypto::random_32,
+            jitter: || u32::MAX,
             intake: Arc::new(LogIntake),
             outbox: open_outbox(&fx, None),
             marks: open_marks(&fx, None),
@@ -2124,6 +2132,53 @@ async fn b3_the_status_shows_the_wait_a_long_retry_after_sets() {
     assert_eq!(gaps(&[at, next]), vec![30]);
     // The wait is over: the delay it doubled to is shown.
     assert_eq!(env.status().next_delay, secs(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn b3_the_wait_takes_its_jitter_and_never_shortens_a_retry_after() {
+    // The smallest draw: each wait is half the delay (ADR-520 item 5).
+    let mut env = Env::with(Opts {
+        jitter: || 0,
+        ..Opts::default()
+    });
+    let mut times = vec![env.fail_challenge(503, &[], b"").await];
+    times.push(env.fail_challenge(503, &[], b"").await);
+    times.push(env.fail_challenge(503, &[], b"").await);
+    times.push(env.fail_challenge(429, &[("Retry-After", "3")], b"").await);
+    env.wait_phase(Phase::Waiting).await;
+    // The delay is 8: half of it is 4, which the Retry-After of 3 does not lengthen.
+    assert_eq!(env.status().next_delay, secs(4));
+    times.push(env.request().await.0);
+    let gaps_ms: Vec<u128> = times
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).as_millis())
+        .collect();
+    assert_eq!(gaps_ms, vec![500, 1_000, 2_000, 4_000]);
+    // A Retry-After longer than the jittered delay is waited in full.
+    let mut env = Env::with(Opts {
+        jitter: || 0,
+        ..Opts::default()
+    });
+    let first = env.fail_challenge(429, &[("Retry-After", "30")], b"").await;
+    let (second, ..) = env.request().await;
+    assert_eq!(gaps(&[first, second]), vec![30]);
+}
+
+#[test]
+fn i_the_jitter_spreads_the_wait_over_the_upper_half_of_the_delay() {
+    assert_eq!(backoff::jittered(secs(8), 0), secs(4));
+    assert_eq!(backoff::jittered(secs(8), u32::MAX), secs(8));
+    let middle = backoff::jittered(secs(8), u32::MAX / 2);
+    assert!(
+        middle > Duration::from_millis(5_999) && middle < Duration::from_millis(6_001),
+        "{middle:?}"
+    );
+    assert_eq!(backoff::jittered(backoff::CAP, 0), secs(30));
+    assert_eq!(backoff::jittered(Duration::ZERO, 12_345), Duration::ZERO);
+    let delay = Backoff::new();
+    assert_eq!(delay.wait_jittered(None, 0), Duration::from_millis(500));
+    assert_eq!(delay.wait_jittered(Some(2), 0), secs(2));
+    assert_eq!(delay.wait_jittered(None, u32::MAX), secs(1));
 }
 
 #[tokio::test(start_paused = true)]

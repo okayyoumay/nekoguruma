@@ -1317,7 +1317,7 @@ mod tests {
             inbound(
                 &a,
                 connection,
-                AgentMessage::Reconcile { open_jobs: vec![] },
+                AgentMessage::Reconcile { held_jobs: vec![] },
             )
         };
         let producer = tokio::spawn(async move {
@@ -1428,7 +1428,7 @@ mod tests {
                 phase: "run".to_owned(),
             },
         });
-        let reconcile = AgentMessage::Reconcile { open_jobs: vec![] };
+        let reconcile = AgentMessage::Reconcile { held_jobs: vec![] };
         let step = queue.step(
             &hub.connected(),
             vec![
@@ -1481,7 +1481,7 @@ mod tests {
         let reconcile = inbound(
             &a,
             connection,
-            AgentMessage::Reconcile { open_jobs: vec![] },
+            AgentMessage::Reconcile { held_jobs: vec![] },
         );
         // A numbered event without its text cannot be stored: it stays, and the step drops it.
         let mut textless = numbered(&a, connection, 9);

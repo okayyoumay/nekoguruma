@@ -247,7 +247,7 @@ operations:
   reconcileOnReconnect:
     action: send
     channel: { $ref: '#/channels/agentControl' }
-    summary: State reconciliation on reconnection (open jobs only)
+    summary: Reconciliation on reconnection, the jobs the agent holds (5.3, ADR-520)
     messages:
       - { $ref: '#/channels/agentControl/messages/reconcile' }
 
@@ -595,33 +595,28 @@ components:
 
     Reconcile:
       name: reconcile
-      description: The agent is the session's; the message carries no agent ID (ADR-466)
+      description: |
+        The jobs the agent holds: those its received-jobs ledger has taken whose end its outcome
+        record does not yet mark as reported, so a job whose end is recorded but not yet appended
+        to the outbox is listed, and a job left out has its end in the outbox (5.3, ADR-520 item 2).
+        The agent is the session's; the message carries no
+        agent ID (ADR-466). A job's state never travels here, only in the outbox's `jobState`
+        events, so that no state reaches the server by two paths (ADR-520). The agent sends it on
+        each connection once the server has acknowledged the outbox up to the highest number
+        appended when the list was taken, so every report before it is stored when it arrives.
       payload:
         type: object
         additionalProperties: false
-        required: [type, openJobs]
+        required: [type, heldJobs]
         properties:
           type: { const: reconcile }
-          openJobs:
+          heldJobs:
             type: array
-            description: Open jobs only. Never sends the full set
-            items:
-              type: object
-              additionalProperties: false
-              required: [jobId, state]
-              properties:
-                jobId: { type: string }
-                state: { type: string }
-                checkpoint:
-                  type: object
-                  additionalProperties: false
-                  description: Summary for handover to another device (8.2.5)
-                  properties:
-                    section: { type: integer }
-                    vin: { type: string }
-                    artifactDigest: { type: string }
+            maxItems: 1024
+            description: The held jobs' IDs, each once. Never a job whose end the outcome record marks as reported
+            items: { type: string }
       examples:
-        - payload: {"type": "reconcile", "openJobs": [{"jobId": "j-1", "state": "running", "checkpoint": {"section": 2, "vin": "WVWZZZ1KZAW000001", "artifactDigest": "ab12"}}]}
+        - payload: {"type": "reconcile", "heldJobs": ["0190d3c2-7b1e-7000-8000-000000000001"]}
 
     JobStateEvent:
       x-ngr-status: planned

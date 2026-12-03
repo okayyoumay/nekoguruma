@@ -639,7 +639,7 @@ async fn a_failed_pass_sends_nothing_warns_once_keeps_draining_and_the_next_tick
 /// A message the queue reads and drops (a reconciliation), as a stand-in for traffic that fills
 /// the inbox; a numbered event would be stored and acknowledged now (ADR-479).
 fn dropped_message() -> Message {
-    Message::Text(r#"{"type":"reconcile","openJobs":[]}"#.into())
+    Message::Text(r#"{"type":"reconcile","heldJobs":[]}"#.into())
 }
 
 /// A row as the take returns it.

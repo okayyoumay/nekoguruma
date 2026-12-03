@@ -678,8 +678,10 @@ connect`, above) loads the agent key and passes it in.
   seconds; 403, a 429 on the session route, an unproven answer and Close 4001 or 4002 set it to 60 seconds at once.
   A 429 on the challenge route with a `Retry-After` of 1 to 60 seconds waits the longer of the two.
   A connection that received frames for at least 60 seconds after its `hello` sets the delay back
-  to 1 second when it ends, unless it ended with 4001 or 4002. The first attempt starts at once,
-  and the delays have no jitter. All timing uses tokio's clock, never the wall clock.
+  to 1 second when it ends, unless it ended with 4001 or 4002. The first attempt starts at once.
+  Each wait is the delay times a uniform share of 50 to 100 percent, drawn from the operating
+  system's random source (a failed draw waits the whole delay), and a longer `Retry-After` is
+  waited in full (ADR-520 item 7). All timing uses tokio's clock, never the wall clock.
 - **A stop** drops an HTTP call or an upgrade in progress, and after the 101 sends Close 1001
   (at most 10 seconds to write it and 5 to read the answer); a stop during a heartbeat write
   drops the connection.

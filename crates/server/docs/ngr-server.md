@@ -1128,10 +1128,17 @@ connection with hyper's `with_upgrades()`.
   (`SELECT ... FOR UPDATE` on the tenant, job ID and the sender as `agent_id`: another agent's
   job is no row) and the pure `decide` picks one write: nothing (no row, which a job ID that is
   not canonical is too; finished and final;
-  unknown name; a `received` on a finished needsOnSiteRecovery), the `received` stamps
+  unknown name; a `received` on a finished needsOnSiteRecovery or on an `expired` the expiry task
+  wrote), the `received` stamps
   (`last_reported_at`, `delivered_at` when null; never the state), the report time alone (the
   state is the row's), a move (the state and both stamps; on a reopened needsOnSiteRecovery also
-  the end and the failure columns cleared, no lock taken again) or an end (the state, the failure
+  the end and the failure columns cleared, no lock taken again), a reopen of an `expired` the
+  expiry task wrote at a deadline (`expired_at_deadline`, ADR-520 item 6: the state and both
+  stamps, the end cleared, and in the same statement the vehicle lock taken again under the
+  creation's rule with the job's run limit as its expiry; when another job holds an unexpired lock
+  the job stays open without it, a `jobReopenedWithoutLock` audit row names the holder, and the
+  queue logs one warning per such job after the commit, with the two job IDs and no VIN) or an end
+  (the state, the failure
   columns, `finished_at` and the stamps, in one statement with the deletion of the job's own
   vehicle lock, `WITH ended AS (UPDATE ... RETURNING) DELETE FROM vehicle_locks ... WHERE job_id
   = ended.id`, ADR-480). Every time is the transaction's `now()`. A report that wrote nothing
@@ -1161,18 +1168,22 @@ connection with hyper's `with_upgrades()`.
   passes and failures a test waits on). The first tick is one period after the start, a missed
   tick is delayed (one pass, not a burst). A pass is `expire`: one transaction with the 5 second
   timeouts and one statement (`EXPIRE_SQL`) that sets the jobs with `state = 'received' AND
-  finished_at IS NULL AND start_deadline <= now()` to `expired` with `finished_at = now()`, chosen
+  finished_at IS NULL` and past their time to `expired` with `finished_at = now()` and
+  `expired_at_deadline = true` (ADR-520 item 5): the time is `start_deadline` while `delivered_at`
+  is null and `run_until` (the deadline plus the kind's allowance, written by the creation route;
+  `start_deadline` for a row without one) once the delivery was acknowledged, chosen
   inside `WHERE (tenant_id, id) IN (SELECT ... FOR UPDATE SKIP LOCKED)` as the retired-key sweep
   does, and deletes the vehicle lock row that names each ended job in the same statement (the
   fragment `db::delete_own_lock!`, shared with the queue's ends and the agent's reported end). It
-  compares only the database's clock, has no term for `delivered_at`, the mark or the lease, and
+  compares only the database's clock, has no term for the mark or the lease, and
   leaves the failure columns, `delivered_at`, `last_reported_at` and the mark as they are. It
   writes no `agent_events` row, moves no cursor and writes no `change_feed` or `audit_log` row. A
   row another transaction holds is skipped and ended by the next pass. A pass that ends jobs logs
   the count at info; a failed pass writes nothing and is one gated warning (60 seconds), tried
   again at the next tick. The task ends when the stop begins, in its wait and in its statement
-  (the dropped statement rolls back), before the pool closes. A job that an agent reports on
-  after its end is stored, acknowledged and not applied (`job_state::decide`).
+  (the dropped statement rolls back), before the pool closes. A report past `received` that the
+  agent sends after this end replaces it (an end) or reopens the job (any other state), since the
+  agent may have started the job before its report arrived (`job_state::decide`, ADR-520 item 6).
 - **The communication-log Web API (`comm_log_uploads.rs`, ADR-508 items 1 and 2).**
   `GET /api/v1/comm-log-uploads/scope?jobId=...` and `POST /api/v1/comm-log-uploads`, both behind
   the operator session layer (the POST also checks the Origin). Both take 1 to 32 distinct

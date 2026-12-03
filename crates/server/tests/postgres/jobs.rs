@@ -1513,6 +1513,16 @@ async fn a_job_with_a_vin_takes_the_lock_and_each_kind_holds_it_until_its_defaul
             .await;
         assert_eq!(row, format!("t|t|t|{allowance}|t"), "{kind}");
         assert_eq!(lab.field(&id, "vin").await, vin);
+        // The job's run limit is the lock's expiry (ADR-520 item 5), and the job is no deadline
+        // end.
+        let limit = lab
+            .w
+            .sql(&format!(
+                "SELECT concat_ws('|', j.run_until = l.expires_at, j.expired_at_deadline) \
+                 FROM vehicle_locks l JOIN jobs j ON j.id = l.job_id WHERE l.vin = '{vin}'"
+            ))
+            .await;
+        assert_eq!(limit, "t|f", "{kind}");
 
         // V5: 30 s before the default expiry the lock holds; 1 s after it, it is replaced.
         lab.exec(&format!(

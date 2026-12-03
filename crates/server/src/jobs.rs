@@ -876,9 +876,10 @@ impl Inner {
         let inserted: Option<StoredRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO jobs (tenant_id, id, kind, agent_id, operator_id, vci_id, vin, \
                  ir_digests, artifact_digest, confirmation_level, start_deadline, signed_job, \
-                 signing_key_id, idempotency_key, request_hash) \
+                 signing_key_id, idempotency_key, request_hash, run_until) \
              VALUES ($1::uuid, $2::uuid, $3, $4::uuid, $5::uuid, $6, $7, $8, $9, $10, \
-                 to_timestamp($11::bigint::float8), $12, $13, $14, $15) \
+                 to_timestamp($11::bigint::float8), $12, $13, $14, $15, \
+                 to_timestamp($11::bigint::float8) + make_interval(secs => $16::float8)) \
              ON CONFLICT (tenant_id, idempotency_key) DO NOTHING RETURNING {JOB_COLUMNS}"
         )))
         .bind(&operator.tenant_id)
@@ -896,6 +897,9 @@ impl Inner {
         .bind(&key_id)
         .bind(key)
         .bind(&hash[..])
+        // The run limit (ADR-520 item 5): the deadline plus the kind's allowance, the lock's
+        // expiry below.
+        .bind(spec.kind.lock_secs() as f64)
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(row) = inserted {

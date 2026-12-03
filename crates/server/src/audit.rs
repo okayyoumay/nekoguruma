@@ -3,7 +3,8 @@
 //! Job creation writes one, copied from the job's own row by the database inside the creating
 //! transaction, so that it cannot differ from the job and is never written for a creation that
 //! rolls back. The document store writes one for a document it stored (ADR-500), in the
-//! transaction of the row's insert.
+//! transaction of the row's insert. A job reopened without its vehicle lock gets one in the
+//! transaction that stores the report (ADR-520 item 6).
 
 use sqlx::PgConnection;
 
@@ -101,5 +102,35 @@ pub(crate) async fn comm_log_upload_requested(
             "the audit row of a log request was written {written} times"
         )));
     }
+    Ok(())
+}
+
+/// Writes the `jobReopenedWithoutLock` row of a job that a report from its agent reopened after the
+/// expiry task had ended it at a deadline, and whose vehicle lock another job held (ADR-520 item 6),
+/// in the transaction that stores the report.
+///
+/// No operator acted, so `operator_id` is NULL; the agent, the job, the VIN and the confirmation
+/// level are copied from the job's row. The detail holds the reported state and the job that holds
+/// the lock: no VIN.
+pub(crate) async fn job_reopened_without_lock(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    job_id: &str,
+    state: &str,
+    holder: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, agent_id, job_id, vin, action, confirmation_level, \
+             detail) \
+         SELECT tenant_id, agent_id, id, vin, 'jobReopenedWithoutLock', confirmation_level, \
+             jsonb_build_object('state', $3::text, 'lockHeldBy', $4::text) \
+         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid",
+    )
+    .bind(tenant_id)
+    .bind(job_id)
+    .bind(state)
+    .bind(holder)
+    .execute(tx)
+    .await?;
     Ok(())
 }

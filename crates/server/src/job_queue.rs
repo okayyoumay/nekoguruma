@@ -604,6 +604,13 @@ fn answer(
     if stored.ignored > 0 {
         tracing::debug!(agent_id = %agent.0, count = stored.ignored, "reports changed no job");
     }
+    // A job reopened without its vehicle lock (ADR-520 item 6): rare, and each is worth a line.
+    for (job_id, holder) in &stored.lock_conflicts {
+        tracing::warn!(
+            agent_id = %agent.0, job_id, lock_held_by = holder,
+            "a report reopened a job the server had expired at its deadline; another job holds its vehicle lock"
+        );
+    }
     // One line per answer, with the count and the first report's names, never the frame's text.
     if let Some(first) = stored.unapplied.first()
         && may_log(unapplied_gate, now(), LOG_EVERY)

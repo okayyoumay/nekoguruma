@@ -51,8 +51,8 @@ use crate::profile::{Intent, Part, ResultMap, Source, StepKind, UDS, ZeroSeed};
 
 use super::{
     Annotation, BUILTINS, Checked, FlashFacts, Pending, RequestConstant, RequestIndex,
-    STRING_METHODS, SectionKind, StarCode, StarError, collect_locals, is_string_expression,
-    resolve, to_u32,
+    STRING_METHODS, SectionKind, StarCode, StarError, collect_locals, fits, is_string_expression,
+    resolve, slot_count, to_u32,
 };
 
 /// The largest constant a fold or literal may build ([`Const::size`]), so a constant expression
@@ -1294,7 +1294,7 @@ impl<'a> Lowerer<'a> {
                     .span
                     .begin()
                     .get();
-                Some((codemap.find_line(stmt.span.begin()) as u32 + 1, at))
+                Some((to_u32(codemap.find_line(stmt.span.begin()) + 1), at))
             })
             .collect()
     }
@@ -1356,23 +1356,19 @@ impl<'a> Lowerer<'a> {
             // Sorted, so the slots do not depend on hashing.
             others.sort();
             names.extend(others);
-            if names.len() > usize::from(u16::MAX) {
+            let Ok(temps) = u16::try_from(names.len()) else {
                 self.not_lowerable(def.name.span, "a function may have at most 65,535 locals");
                 continue;
-            }
-            let slots: HashMap<String, u16> = names
-                .iter()
-                .enumerate()
-                .map(|(at, name)| (name.clone(), at as u16))
-                .collect();
+            };
+            let slots: HashMap<String, u16> = names.iter().cloned().zip(0..temps).collect();
             let label = self.label();
             let id = self.funcs.len();
-            let line = codemap.find_line(stmt.span.begin()) as u32 + 1;
+            let line = to_u32(codemap.find_line(stmt.span.begin()) + 1);
             self.by_name.insert(def.name.node.ident.clone(), id);
             self.funcs.push(Func {
                 def,
                 name: def.name.node.ident.clone(),
-                temps: names.len() as u16,
+                temps,
                 slot_tys: vec![Tys::default(); names.len()],
                 params,
                 slots,
@@ -1549,10 +1545,10 @@ impl<'a> Lowerer<'a> {
     fn body(&mut self, id: usize, code: &mut Code) {
         let def = self.funcs[id].def;
         let span = def.name.span;
-        self.funcs[id].temps = self.funcs[id].slots.len() as u16;
+        self.funcs[id].temps = slot_count(self.funcs[id].slots.len());
         // The caller pushed the arguments in order.
         for at in (0..self.funcs[id].params.len()).rev() {
-            code.push((Ins::Op(Op::StoreLocal(at as u16)), span));
+            code.push((Ins::Op(Op::StoreLocal(slot_count(at))), span));
         }
         for (index, stmt) in super::Checker::statements(&def.body)
             .into_iter()
@@ -4168,13 +4164,13 @@ impl<'a> Lowerer<'a> {
             );
             return Val::Run(Tys::default(), Vec::new());
         }
-        for (at, arg) in args.iter().enumerate() {
+        for (arg, at) in args.iter().zip(0u16..) {
             let value = self.expr(id, arg);
             let Some((tys, more)) = self.force(value, arg.span) else {
                 return Val::Run(Tys::default(), Vec::new());
             };
             code.extend(more);
-            self.widen_slot(callee, at as u16, tys);
+            self.widen_slot(callee, at, tys);
         }
         code.push((Ins::Call(callee), span));
         if self.funcs[callee].returns_value {
@@ -4238,13 +4234,13 @@ impl<'a> Lowerer<'a> {
             return failed();
         }
         let mut code = Vec::new();
-        for (at, arg) in args.iter().enumerate() {
+        for (arg, at) in args.iter().zip(0u16..) {
             let value = self.expr(id, arg);
             let Some((tys, more)) = self.force(value, arg.span) else {
                 return failed();
             };
             code.extend(more);
-            self.widen_slot(callee, at as u16, tys);
+            self.widen_slot(callee, at, tys);
         }
         if self.run_loops > 0
             && let Some(name) = self.maybe_unset_local(callee)
@@ -4384,7 +4380,7 @@ impl<'a> Lowerer<'a> {
             (info.erase_at, info.recovery_at)
         };
         let def = self.funcs[plan].def;
-        self.funcs[plan].temps = self.funcs[plan].slots.len() as u16;
+        self.funcs[plan].temps = slot_count(self.funcs[plan].slots.len());
         let annotated = std::mem::take(&mut self.annotated);
         let loops = std::mem::take(&mut self.loops);
         self.active_plan = Some(plan);
@@ -4613,7 +4609,7 @@ impl<'a> Lowerer<'a> {
             ]
             .map(|ins| (ins, span)),
         );
-        let bound = vec![(Ins::Op(Op::PushI64(blocks as i64)), span)];
+        let bound = vec![(Ins::Op(Op::PushI64(fits(blocks))), span)];
         let body = [
             Ins::Op(Op::LoadLocal(i)),
             Ins::Op(Op::FlashBlock {
@@ -4822,7 +4818,7 @@ impl<'a> Lowerer<'a> {
                     return Val::Void(Vec::new());
                 };
                 // In range by the check above.
-                let millis = millis as u32;
+                let millis: u32 = fits(millis);
                 let op = if name == "wait" {
                     Op::Wait { millis }
                 } else {
@@ -4869,7 +4865,7 @@ impl<'a> Lowerer<'a> {
                     code.push((
                         Ins::Op(Op::LogFromStack {
                             // In range by the check above.
-                            level: level as u8,
+                            level: fits(level),
                         }),
                         span,
                     ));
@@ -4895,7 +4891,7 @@ impl<'a> Lowerer<'a> {
                         Val::Void(vec![(
                             Ins::Op(Op::Log {
                                 // In range by the check above.
-                                level: level as u8,
+                                level: fits(level),
                                 message,
                             }),
                             span,
@@ -5644,7 +5640,7 @@ impl<'a> Lowerer<'a> {
             return Val::Run(Tys::of(Ty::Response), Vec::new());
         };
         // In range by the check above.
-        let sid = sid as u8;
+        let sid: u8 = fits(sid);
         let Some((service, request, constants)) = self.select_request(sid, &params) else {
             let mut keys: Vec<&str> = params.iter().map(|(key, _)| &**key).collect();
             keys.sort_unstable();
@@ -5887,7 +5883,7 @@ impl<'a> Lowerer<'a> {
         let operand = self.pool(&base);
         let mut ops = vec![Op::PushBytes(operand)];
         for (byte, runs) in writes {
-            ops.extend([Op::PushI64(byte as i64), Op::PushI64(i64::from(base[byte]))]);
+            ops.extend([Op::PushI64(fits(byte)), Op::PushI64(i64::from(base[byte]))]);
             for (at, first, len, pos) in runs {
                 ops.push(Op::LoadLocal(slots[at].0));
                 if first > 0 {
@@ -6099,7 +6095,7 @@ impl<'a> Lowerer<'a> {
             return failed;
         };
         // In range by the checks above.
-        let level = level as u8;
+        let level: u8 = fits(level);
         let args = [
             (Source::Level, u64::from(level)),
             (Source::LevelPlusOne, u64::from(level) + 1),
@@ -6259,9 +6255,13 @@ impl<'a> Lowerer<'a> {
         let rid = self.constant_int(id, rid_arg, "routine", "routine_id", 0..=0xFFFF);
         let sub = self.constant_int(id, sub_arg, "routine", "sub", 0..=0xFF);
         // In range by the checks above.
-        let selected = rid
-            .zip(sub)
-            .map(|(rid, sub)| [&[sub as u8][..], &(rid as u16).to_be_bytes()].concat());
+        let selected = rid.zip(sub).map(|(rid, sub)| {
+            [
+                &[fits::<_, u8>(sub)][..],
+                &fits::<_, u16>(rid).to_be_bytes(),
+            ]
+            .concat()
+        });
         let (params, run) =
             match self.request_params(id, "routine", Some(0x31), selected.as_deref(), params_arg) {
                 None => (None, Vec::new()),
@@ -6338,7 +6338,7 @@ impl<'a> Lowerer<'a> {
             return Val::Run(Tys::of(Ty::Response), Vec::new());
         };
         // In range by the checks above.
-        let (rid, sub) = (rid as u16, sub as u8);
+        let (rid, sub): (u16, u8) = (fits(rid), fits(sub));
         let selected: Vec<u8> = [&[sub][..], &rid.to_be_bytes()].concat();
         let Some((service, request, constants)) = self.select_routine(&selected, &params) else {
             let mut keys: Vec<&str> = params.iter().map(|(key, _)| &**key).collect();
@@ -6506,7 +6506,7 @@ impl<'a> Lowerer<'a> {
             return Val::Run(Tys::of(Ty::Response), Vec::new());
         };
         // In range by the check above.
-        let args = [(Source::Mask, mask as u64)];
+        let args = [(Source::Mask, fits(mask))];
         let Some((service, bytes)) = self.select_template(&step.request, &args, span) else {
             return Val::Run(Tys::of(Ty::Response), Vec::new());
         };
@@ -6687,7 +6687,7 @@ impl<'a> Lowerer<'a> {
                 // prefix, as the profile's response has them.
                 Some(_) => fields[..=usize::from(dtcs.0)]
                     .iter()
-                    .scan(Some((1 + prefix as u32) * 8), |next, field| {
+                    .scan(Some((1 + fits::<_, u32>(prefix)) * 8), |next, field| {
                         // A field after one whose length is not fixed has no known start, so
                         // the records' start could not be counted (`dtc_records`).
                         let Some(start) = *next else {
@@ -7891,6 +7891,16 @@ fn number_order(a: &Const, b: &Const) -> Option<std::cmp::Ordering> {
     }
 }
 
+/// A whole-number float in the 64-bit integer range as that integer; the callers check the range
+/// first.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the callers check the value is within -2^63 to 2^63 - 1 and whole, so it is exact"
+)]
+fn int_of_whole(whole: f64) -> i64 {
+    whole as i64
+}
+
 /// The exact order of an `int` and a `float`, NaN the greatest.
 fn int_float_order(x: i64, y: f64) -> std::cmp::Ordering {
     use std::cmp::Ordering::*;
@@ -7904,7 +7914,7 @@ fn int_float_order(x: i64, y: f64) -> std::cmp::Ordering {
     }
     // Here y's integer part fits an i64 exactly.
     let whole = y.trunc();
-    match x.cmp(&(whole as i64)) {
+    match x.cmp(&int_of_whole(whole)) {
         Equal => 0.0.partial_cmp(&(y - whole)).unwrap_or(Equal),
         other => other,
     }
@@ -7935,7 +7945,7 @@ fn equal(a: &Const, b: &Const) -> bool {
 
 fn fold_index(object: &Const, index: &Const) -> Result<Const, String> {
     let position = |n: i64, len: usize| -> Result<usize, String> {
-        let at = if n < 0 { n + len as i64 } else { n };
+        let at = if n < 0 { n + fits::<_, i64>(len) } else { n };
         usize::try_from(at)
             .ok()
             .filter(|&at| at < len)
@@ -7964,7 +7974,7 @@ fn fold_index(object: &Const, index: &Const) -> Result<Const, String> {
 fn fold_builtin(name: &str, args: &[Const]) -> Result<Const, String> {
     match (name, args) {
         ("len", [Const::Bytes(_) | Const::List(..) | Const::Dict(..)]) => {
-            Ok(Const::Int(args[0].len() as i64))
+            Ok(Const::Int(fits(args[0].len())))
         }
         ("abs", [Const::Int(n)]) => n
             .checked_abs()
@@ -7978,7 +7988,7 @@ fn fold_builtin(name: &str, args: &[Const]) -> Result<Const, String> {
         ("int", [Const::Float(f)])
             if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f.trunc()) =>
         {
-            Ok(Const::Int(f.trunc() as i64))
+            Ok(Const::Int(int_of_whole(f.trunc())))
         }
         ("float", [Const::Int(n)]) => Ok(Const::Float(*n as f64)),
         ("float", [Const::Float(f)]) => Ok(Const::Float(*f)),

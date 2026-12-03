@@ -111,11 +111,16 @@ fn one_plan(files: Vec<(String, Vec<u8>)>, source: &str) -> (Program, FlashRecov
     (program, plan)
 }
 
+fn one_byte(service: u16) -> u8 {
+    u8::try_from(service).expect("a one-byte service id")
+}
+
 /// The pc of the first instruction at or after `from` that satisfies `is`.
 fn find(program: &Program, from: usize, is: impl Fn(&Op) -> bool) -> u32 {
     (from..program.code.len())
         .find(|&pc| is(&program.code[pc]))
-        .unwrap_or_else(|| panic!("no such instruction: {:?}", program.code)) as u32
+        .map(|pc| u32::try_from(pc).expect("a pc fits u32"))
+        .unwrap_or_else(|| panic!("no such instruction: {:?}", program.code))
 }
 
 fn routine(id: u16) -> impl Fn(&Op) -> bool {
@@ -149,7 +154,7 @@ fn a_plan_with_the_default_recovery_point_requires_intervention_from_the_erase()
             erase_pc: erase,
             transfer_exit_pc: exit,
             // The pc of `main`'s closing return, after the plan's last statement.
-            post_transfer_end_pc: program.code.len() as u32 - 1,
+            post_transfer_end_pc: u32::try_from(program.code.len()).expect("a pc fits u32") - 1,
         }
     );
     assert_eq!(program.code.last(), Some(&Op::Ret));
@@ -301,7 +306,7 @@ def main():
     let mut resets = Vec::new();
     let mut from = 0;
     while let Some(pc) = (from..program.code.len()).find(|&pc| service(0x11)(&program.code[pc])) {
-        resets.push(pc as u32);
+        resets.push(u32::try_from(pc).expect("a pc fits u32"));
         from = pc + 1;
     }
     let [unannotated, unsafe_, safe, after] = resets[..] else {
@@ -510,7 +515,7 @@ impl diag_ir::DiagHost for PlanHost {
         self.log
             .push(format!("request {service:02x} {}", hex(payload)));
         // Positive: the SID plus 0x40, and a non-zero seed past the two bytes the seed step skips.
-        Ok(vec![service as u8 + 0x40, 0x01, 0x01])
+        Ok(vec![one_byte(service) + 0x40, 0x01, 0x01])
     }
     fn send_receive(&mut self, _: u32, _: &[u8]) -> Result<Vec<u8>, NotSent> {
         Err(NotSent)
@@ -526,7 +531,8 @@ impl diag_ir::DiagHost for PlanHost {
     ) -> Result<Vec<u8>, NotSent> {
         self.log
             .push(format!("routine {routine:04x} {sub:02x} {}", hex(payload)));
-        Ok(vec![0x71, sub, (routine >> 8) as u8, routine as u8])
+        let [high, low] = routine.to_be_bytes();
+        Ok(vec![0x71, sub, high, low])
     }
     fn security_access(&mut self, _: u64, level: u8, _: &[u8]) -> Result<Option<Vec<u8>>, NotSent> {
         self.log.push(format!("key {level:02x}"));
@@ -549,7 +555,7 @@ impl diag_ir::DiagHost for PlanHost {
         Err(NotSent)
     }
     fn artifact_bytes(&mut self, offset: u64, len: u32) -> Result<Vec<u8>, NotSent> {
-        let from = offset as usize;
+        let from = usize::try_from(offset).expect("an offset into the artifact");
         Ok(self.artifact[from..from + len as usize].to_vec())
     }
     fn runtime_input(&mut self, _: diag_ir::RuntimeInput) -> Result<i64, NotSent> {
@@ -651,9 +657,13 @@ def main():
                 // The blocks are zeros, so the digest is that of `len` zero bytes.
                 assert_eq!(
                     *digest,
-                    diag_ir::dry_run::block_digest(&vec![0; *len as usize])
+                    diag_ir::dry_run::block_digest(&vec![
+                        0;
+                        usize::try_from(*len)
+                            .expect("a block length")
+                    ])
                 );
-                Some(*len as usize)
+                Some(usize::try_from(*len).expect("a block length"))
             }
             _ => None,
         })

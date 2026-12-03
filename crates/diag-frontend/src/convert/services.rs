@@ -642,8 +642,8 @@ impl<'a> Index<'a> {
                         repeat.count = RepeatCount::UntilMarker;
                         repeat.marker = Some(Box::new(marker));
                         // Stored bit for bit in int64 (5.4).
-                        repeat.marker_lower = lower as i64;
-                        repeat.marker_upper = upper as i64;
+                        repeat.marker_lower = lower.cast_signed();
+                        repeat.marker_upper = upper.cast_signed();
                     }
                     rows::RepeatCount::End => repeat.count = RepeatCount::UntilEndOfPdu,
                 }
@@ -663,10 +663,8 @@ impl<'a> Index<'a> {
                         Some((lower, upper)) => {
                             let mut case = SelectCaseT::default();
                             case.short_name = Some(row.case.clone());
-                            // A limit of 2^63 or more is stored bit for bit in int64 (5.4); the
-                            // low 64 bits of the i128 are exactly that.
-                            case.lower = lower as i64;
-                            case.upper = upper as i64;
+                            case.lower = int64_bits(lower);
+                            case.upper = int64_bits(upper);
                             case.layout_id = layout_id(row.layout.as_ref());
                             cases.push(case);
                         }
@@ -757,6 +755,17 @@ impl<'a> Index<'a> {
 /// (ADR-306), in eight bytes: the digits `12 34` become 1234, `00 00 00 00 00 00 04 D2`. The
 /// table check has kept the digits to at most eight bytes, which spell less than 2^64, and each
 /// digit to 0 to 9.
+/// A select-case limit as the int64 the IR stores (5.4): a limit of 2^63 or more is kept bit for
+/// bit. The table reader bounds a limit to -2^63 through 2^64 - 1, so one of those two
+/// conversions holds.
+pub(super) fn int64_bits(limit: i128) -> i64 {
+    i64::try_from(limit).unwrap_or_else(|_| {
+        u64::try_from(limit)
+            .expect("a select case limit is read within -2^63 to 2^64 - 1")
+            .cast_signed()
+    })
+}
+
 fn bcd_number(digits: &[u8]) -> Vec<u8> {
     let number = digits.iter().fold(0u64, |n, &b| {
         n * 100 + u64::from(b >> 4) * 10 + u64::from(b & 0x0F)

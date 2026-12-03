@@ -755,6 +755,29 @@ fn to_u32(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
+/// `value` converted to `T`, where an earlier check bounds it to `T`'s range. Panics, naming the
+/// value, if that check was missing.
+fn fits<S, T>(value: S) -> T
+where
+    S: Copy + std::fmt::Display,
+    T: TryFrom<S>,
+    T::Error: std::fmt::Display,
+{
+    T::try_from(value).unwrap_or_else(|e| {
+        panic!(
+            "{value} was checked to fit {}: {e}",
+            std::any::type_name::<T>()
+        )
+    })
+}
+
+/// A count of a function's slots or an index among them. The lowering refuses a function with
+/// more than 65,535 locals before it takes a slot, and the counts it asks for are bounded by
+/// that.
+fn slot_count(n: usize) -> u16 {
+    u16::try_from(n).expect("a function has at most 65,535 slots, checked when they are assigned")
+}
+
 /// A call from one function to another, for the recursion check (4.1). Functions are numbered,
 /// so a call holds no name but the callee's as the call writes it, for the hint.
 struct Call {

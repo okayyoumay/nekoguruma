@@ -5,7 +5,6 @@
 //! An intended change to any of them is recorded by running the test with
 //! `NGR_UPDATE_GOLDEN=1`, which rewrites the expected files; review their diff before committing
 //! it.
-#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -296,7 +295,7 @@ fn assert_sections_split(program: &Program) {
         }
     }
     let mut primitives = 0;
-    for pc in 0..program.code.len() as u32 {
+    for pc in 0..u32::try_from(program.code.len()).expect("a pc fits u32") {
         if primitive(pc) {
             primitives += 1;
             let covering: Vec<_> = program

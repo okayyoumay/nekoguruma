@@ -160,6 +160,7 @@ Conversion is in `service/convert.rs`.
 | `DPduApiError::PduStatus(PDU_ERR_INVALID_PARAMETERS)` | `INVALID_ARGUMENT` |
 | `DPduApiError::PduStatus(PDU_ERR_SHARING_VIOLATION)` | `ALREADY_EXISTS` |
 | `DPduApiError::InvalidArgument` (a vehicle ID request destination address whose length does not match its IP version, or whose version is not 4 or 6; ISO 22900-2:2022, clause 10.1.4.3.7) | `INVALID_ARGUMENT` |
+| `DPduApiError::UnsupportedSize` (a length or count too large for the API's 32-bit count field, refused before any call; the message carries the cause, ADR-510) | `INVALID_ARGUMENT` |
 | Other `PduStatus` | `INTERNAL` |
 | `ResolveError::NotFound` (no root description file entry for the name) | `NOT_FOUND` |
 | Other `ResolveError` (no or unreadable root description file, invalid entry) | `INTERNAL` |

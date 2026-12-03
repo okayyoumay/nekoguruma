@@ -50,9 +50,10 @@ use futures_util::{SinkExt, StreamExt};
 use hyper::header::HeaderName;
 use shared_proto::{
     AgentMessage, CLOSE_CODE_BINARY, CLOSE_CODE_GOING_AWAY, CLOSE_CODE_IDLE, CLOSE_CODE_PROTOCOL,
-    CLOSE_CODE_REPLACED, CLOSE_CODE_REVOKED, CLOSE_CODE_TOO_BIG, CONTROL_SUBPROTOCOL, FailureCode,
-    HEARTBEAT_MISSED_LIMIT, JobId, JobState, MAX_CONTROL_MESSAGE_LEN, MAX_RECONCILE_HELD_JOBS,
-    NONCE_HEADER, PROOF_HEADER, ServerMessage, close_reason,
+    CLOSE_CODE_REPLACED, CLOSE_CODE_REVOKED, CLOSE_CODE_TOO_BIG, CONTROL_SUBPROTOCOL,
+    CapabilitiesReport, FailureCode, HEARTBEAT_MISSED_LIMIT, JobId, JobState,
+    MAX_CONTROL_MESSAGE_LEN, MAX_RECONCILE_HELD_JOBS, NONCE_HEADER, PROOF_HEADER, ServerMessage,
+    close_reason,
 };
 use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
@@ -540,6 +541,17 @@ async fn connected(
     let mut last_frame_at = hello_at;
     // Ticks fall at `hello_at + k * interval`.
     let mut tick = 1u32;
+    // The capabilities report goes first, before anything else is handled, and again whenever
+    // it changes (ADR-521 item 3).
+    let mut reports = w.capabilities.subscribe();
+    let mut reports_open = true;
+    let mut report_sent = None;
+    let current = reports.borrow_and_update().clone();
+    if let Some(text) = report_due(current, &mut report_sent)
+        && let Err(end) = write_or_stop(socket, &text, state.stop, false).await
+    {
+        return end;
+    }
     let (mut reconcile, acked) = prepare_reconcile(w).await;
     if let Some(due) = reconcile.take_if(|due| acked >= due.after)
         && let Err(end) = write_or_stop(socket, &due.text, state.stop, false).await
@@ -668,12 +680,47 @@ async fn connected(
                     return end;
                 }
             }
+            changed = reports.changed(), if reports_open => {
+                if changed.is_err() {
+                    // The report no longer changes: the last one sent stands.
+                    reports_open = false;
+                    continue;
+                }
+                let current = reports.borrow_and_update().clone();
+                if let Some(text) = report_due(current, &mut report_sent)
+                    && let Err(end) = write_or_stop(socket, &text, state.stop, lived_now).await
+                {
+                    return end;
+                }
+            }
             (seq, text) = sender.next() => {
                 if let Err(end) = write_or_stop(socket, &text, state.stop, lived_now).await {
                     return end;
                 }
                 sender.wrote(seq);
             }
+        }
+    }
+}
+
+/// The `capabilities` message to write when `current` differs from the report last sent on this
+/// connection, which it then becomes. A report that does not encode is logged and not sent.
+fn report_due(
+    current: Option<Arc<CapabilitiesReport>>,
+    sent: &mut Option<Arc<CapabilitiesReport>>,
+) -> Option<String> {
+    let current = current?;
+    if sent.as_deref() == Some(&*current) {
+        return None;
+    }
+    // A copy per changed report, which the message owns; reports change rarely.
+    let encoded = AgentMessage::Capabilities((*current).clone()).encode();
+    *sent = Some(current);
+    match encoded {
+        Ok(text) => Some(text),
+        Err(error) => {
+            tracing::warn!(%error, "the capabilities report could not be encoded; it is not sent");
+            None
         }
     }
 }

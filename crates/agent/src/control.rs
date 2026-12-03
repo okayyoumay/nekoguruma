@@ -55,6 +55,7 @@ use tokio::time::Instant;
 use worker_host::service::OperatingMode;
 
 use crate::answer_proof::{UNPROVEN_CAUSES, Verifier};
+use crate::capabilities::Reporter;
 use crate::deadline::{Clock, IssueMark, MarkError};
 use crate::identity::AgentKey;
 use crate::journal::{JournalError, WriterLock};
@@ -351,6 +352,9 @@ struct Wiring {
     outcomes: OutcomeRecord,
     /// What a `logUploadCommand` goes to (ADR-508).
     log_uploads: Arc<dyn LogUploads>,
+    /// The latest capabilities report, which each connection sends after `hello` and whenever it
+    /// changes (ADR-521 item 3).
+    capabilities: Reporter,
     /// The key, the audience and the agent ID the server's answers are checked with (ADR-504).
     verifier: Verifier,
     /// The `Host` header's value.
@@ -531,6 +535,7 @@ struct Seams {
     ledger: ReceivedJobs,
     outcomes: OutcomeRecord,
     log_uploads: Arc<dyn LogUploads>,
+    capabilities: Reporter,
 }
 
 /// What [`Opened::start`] connects the session to.
@@ -550,6 +555,8 @@ pub struct Collaborators {
     pub outcomes: OutcomeRecord,
     /// Takes every `logUploadCommand` (ADR-508).
     pub log_uploads: Arc<dyn LogUploads>,
+    /// The capabilities report each connection sends (ADR-521).
+    pub capabilities: Reporter,
 }
 
 impl std::fmt::Debug for Collaborators {
@@ -582,6 +589,7 @@ impl Opened {
             ledger: with.ledger,
             outcomes: with.outcomes,
             log_uploads: with.log_uploads,
+            capabilities: with.capabilities,
         };
         self.start_with(&key.public_key(), seams)
     }
@@ -615,6 +623,7 @@ impl Opened {
             ledger,
             outcomes,
             log_uploads: Arc::new(crate::log_upload::NoLogUploads),
+            capabilities: Reporter::fixed(None),
         };
         self.start_with(&key.public_key(), seams)
     }
@@ -650,6 +659,7 @@ impl Opened {
             ledger: seams.ledger,
             outcomes: seams.outcomes,
             log_uploads: seams.log_uploads,
+            capabilities: seams.capabilities,
             instruction_key: verifier.key,
             record: self.record,
             verifier,

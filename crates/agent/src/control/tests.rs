@@ -45,6 +45,7 @@ use super::dial::{Dial, Dialled, Stream};
 use super::exchange::{CHALLENGE_PATH, SESSION_PATH};
 use super::*;
 use crate::answer_proof::TestProver;
+use crate::capabilities::Reporter;
 use crate::deadline::{Clock, IssueMark};
 use crate::identity::load_or_create;
 use crate::identity::store::{MemoryStore, SecretName};
@@ -386,6 +387,8 @@ struct Opts {
     /// Gives the session the agent's own job intake over the fixture's stores, in place of the
     /// recording one.
     job_intake: bool,
+    /// The capabilities report the session sends; none unless a test brings one.
+    capabilities: Option<Reporter>,
 }
 
 impl Default for Opts {
@@ -401,6 +404,7 @@ impl Default for Opts {
             ledger_probe: None,
             log_uploads: None,
             job_intake: false,
+            capabilities: None,
         }
     }
 }
@@ -653,6 +657,8 @@ struct Env {
     dial: Arc<FakeDial>,
     log: Log,
     started: Instant,
+    /// The session's capabilities report, kept for a restart.
+    capabilities: Reporter,
     /// The agent's own intake, when the test asked for it.
     _job_intake: Option<crate::intake::Handle>,
     // Dropped last: the log stays captured until the loop has ended.
@@ -750,6 +756,7 @@ impl Env {
         let ledger = open_ledger(&fx, opts.ledger_probe);
         let outcomes = open_outcomes(&fx);
         let clock = TestClock::at(DEVICE_NOW);
+        let capabilities = opts.capabilities.unwrap_or_else(|| Reporter::fixed(None));
         let (session_intake, job_intake): (Arc<dyn Intake>, _) = if opts.job_intake {
             let (job_intake, handle) = job_intake(&fx, &outbox, &marks, &ledger, &outcomes, &clock);
             (job_intake, Some(handle))
@@ -768,6 +775,7 @@ impl Env {
             ledger: ledger.clone(),
             outcomes: outcomes.clone(),
             log_uploads: log_seam.clone(),
+            capabilities: capabilities.clone(),
         };
         let started = Instant::now();
         let handle = fx
@@ -790,6 +798,7 @@ impl Env {
             dial,
             log,
             started,
+            capabilities,
             _job_intake: job_intake,
             _subscriber: guard,
         }
@@ -842,6 +851,7 @@ impl Env {
             ledger: ledger.clone(),
             outcomes: outcomes.clone(),
             log_uploads: self.log_seam.clone(),
+            capabilities: self.capabilities.clone(),
         };
         self.handle = self
             .fx
@@ -1885,6 +1895,7 @@ async fn a7_a_key_with_another_fingerprint_is_a_key_mismatch() {
         ledger: open_ledger(&fx, None),
         outcomes: open_outcomes(&fx),
         log_uploads: Arc::new(NoLogUploads),
+        capabilities: Reporter::fixed(None),
     };
     let error = fx.open().unwrap().start_with(&other, seams).unwrap_err();
     assert!(matches!(error, ControlError::KeyMismatch));
@@ -1959,6 +1970,7 @@ async fn a11_a_second_open_in_the_same_process_is_already_running() {
         ledger: open_ledger(&fx, None),
         outcomes: open_outcomes(&fx),
         log_uploads: Arc::new(NoLogUploads),
+        capabilities: Reporter::fixed(None),
     };
     let handle = first.start_with(&fx.key.public_key(), seams).unwrap();
     assert!(matches!(fx.open(), Err(ControlError::AlreadyRunning)));
@@ -2026,6 +2038,7 @@ fn a12_runtime_shutdown_and_an_unstarted_opened_release_both_locks() {
             ledger: open_ledger(&fx, None),
             outcomes: open_outcomes(&fx),
             log_uploads: Arc::new(NoLogUploads),
+            capabilities: Reporter::fixed(None),
         };
         let handle = fx
             .open()
@@ -5431,6 +5444,7 @@ async fn r1_over_real_loopback_an_exchange_an_upgrade_a_heartbeat_and_a_stop() {
                 ledger: open_ledger(&fx, None),
                 outcomes: open_outcomes(&fx),
                 log_uploads: Arc::new(NoLogUploads),
+                capabilities: Reporter::fixed(None),
             },
         )
         .unwrap();
@@ -5500,6 +5514,7 @@ async fn r1_over_real_loopback_a_refused_connection_and_then_the_server_appears(
                 ledger: open_ledger(&fx, None),
                 outcomes: open_outcomes(&fx),
                 log_uploads: Arc::new(NoLogUploads),
+                capabilities: Reporter::fixed(None),
             },
         )
         .unwrap();
@@ -7301,6 +7316,7 @@ async fn i1_an_impostor_on_a_real_port_gets_no_upgrade_and_no_frame_is_read() {
                 ledger: open_ledger(&fx, None),
                 outcomes: open_outcomes(&fx),
                 log_uploads: Arc::new(NoLogUploads),
+                capabilities: Reporter::fixed(None),
             },
         )
         .unwrap();
@@ -7349,6 +7365,7 @@ async fn i1_an_impostor_on_a_real_port_gets_no_upgrade_and_no_frame_is_read() {
                 ledger: open_ledger(&fx2, None),
                 outcomes: open_outcomes(&fx2),
                 log_uploads: Arc::new(NoLogUploads),
+                capabilities: Reporter::fixed(None),
             },
         )
         .unwrap();
@@ -7776,4 +7793,77 @@ async fn q3_more_held_jobs_than_a_reconcile_names_send_none_and_warn() {
             .warns("the agent holds more jobs than one reconcile names"),
         1
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// S. The capabilities report (ADR-521 item 3): sent after `hello` on every connection, before
+// anything else, and again whenever it changes.
+
+fn report(agent_version: &str) -> shared_proto::CapabilitiesReport {
+    shared_proto::CapabilitiesReport {
+        agent_version: agent_version.to_owned(),
+        protocol_version: shared_proto::CONTROL_PROTOCOL_VERSION,
+        platform: shared_proto::ReportedPlatform {
+            os: shared_proto::ReportedOs::Linux,
+            native_arch: "x86_64".to_owned(),
+            emulated: false,
+            mode: shared_proto::ReportedMode::User,
+        },
+        workers: Vec::new(),
+        vcis: Vec::new(),
+        ir_schema_versions: vec![diag_ir::IR_SCHEMA_VERSION],
+    }
+}
+
+/// The next message, which must be a `capabilities` report; its `agentVersion`.
+async fn report_of(ws: &mut Ws) -> String {
+    match got_any(ws).await.1 {
+        Got::Text(text) if text.starts_with(r#"{"type":"capabilities""#) => {
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            json["agentVersion"].as_str().unwrap().to_owned()
+        }
+        other => panic!("the capabilities report is next, got {other:?}"),
+    }
+}
+
+// S1: the report is the first message after `hello`, ahead of the reconcile, and every
+// connection sends it again.
+#[tokio::test(start_paused = true)]
+async fn s1_the_report_goes_first_on_every_connection() {
+    let (_tx, reporter) = Reporter::manual(Some(report("1")));
+    let mut env = Env::with(Opts {
+        capabilities: Some(reporter),
+        ..Opts::default()
+    });
+    let (_, mut ws) = env.connected(60).await;
+    assert_eq!(report_of(&mut ws).await, "1");
+    assert_eq!(reconcile_of(&mut ws).await, reconcile_text(&[]));
+    drop(ws);
+    let (_, mut ws) = env.connected(60).await;
+    assert_eq!(report_of(&mut ws).await, "1");
+    assert_eq!(reconcile_of(&mut ws).await, reconcile_text(&[]));
+}
+
+// S2: a changed report is sent once; one equal to the last sent is not; a report that only
+// arrives after `hello` is sent when it does.
+#[tokio::test(start_paused = true)]
+async fn s2_a_report_is_sent_again_only_when_it_changes() {
+    let (tx, reporter) = Reporter::manual(None);
+    let mut env = Env::with(Opts {
+        capabilities: Some(reporter),
+        ..Opts::default()
+    });
+    let (_, mut ws) = env.connected(60).await;
+    assert_eq!(reconcile_of(&mut ws).await, reconcile_text(&[]));
+    silent(&mut ws, 5).await;
+    tx.send_replace(Some(Arc::new(report("1"))));
+    assert_eq!(report_of(&mut ws).await, "1");
+    // The same content in a new value: nothing to send.
+    tx.send_replace(Some(Arc::new(report("1"))));
+    silent(&mut ws, 5).await;
+    tx.send_replace(Some(Arc::new(report("2"))));
+    assert_eq!(report_of(&mut ws).await, "2");
+    // A reporter that is gone leaves the connection as it is.
+    drop(tx);
+    silent(&mut ws, 5).await;
 }

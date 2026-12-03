@@ -32,7 +32,8 @@ use crate::session::{Up, audience_of};
 use crate::storage::{MIB, content, put_answer, sha256};
 use crate::support::{Answered, assert_unproved};
 
-const SMALL: u64 = 512 * 1024;
+const SMALL_LEN: usize = 512 * 1024;
+const SMALL: u64 = SMALL_LEN as u64;
 
 fn digest() -> String {
     "ab".repeat(32)
@@ -813,7 +814,7 @@ impl Fx {
         kind: &str,
         size: i64,
         state: &str,
-        part_bytes: i64,
+        part_bytes: u64,
     ) -> String {
         self.row_with_upload_id(
             job,
@@ -839,7 +840,7 @@ impl Fx {
         kind: &str,
         size: i64,
         state: &str,
-        part_bytes: i64,
+        part_bytes: u64,
         upload_id: &str,
     ) -> String {
         sqlx::query_scalar(
@@ -855,7 +856,7 @@ impl Fx {
         .bind(kind)
         .bind(size)
         .bind(state)
-        .bind(part_bytes)
+        .bind(i64::try_from(part_bytes).expect("a part size fits a BIGINT column"))
         .bind(digest())
         .bind(upload_id)
         .fetch_one(&self.u.w.pool)
@@ -903,7 +904,7 @@ async fn send(fx: &Fx, id: &str, number: u16, len: usize) {
     assert_eq!(v["expiresInSecs"], 300);
     let url = v["url"].as_str().unwrap().to_owned();
     assert!(url.starts_with("https://127.0.0.1:"), "the URL's host");
-    let (status, etag) = put_answer(&r, content(number as u8, len)).await;
+    let (status, etag) = put_answer(&r, content(number, len)).await;
     assert_eq!(status, 200, "PUT part {number}");
     assert!(etag.is_some());
 }
@@ -1222,9 +1223,7 @@ async fn a_revoked_agent_is_401_and_loses_its_tokens() {
 async fn another_agents_job_or_upload_is_404_like_an_unknown_one() {
     let fx = Fx::new(With::Fake).await;
     let job = fx.job().await;
-    let id = fx
-        .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     let (other_id, other) = fx.other_agent().await;
     // A second tenant's agent.
     fx.u.w.add_operator("bob").await;
@@ -1344,9 +1343,7 @@ async fn begin_makes_a_row_and_answers_the_same_row_again() {
 async fn a_failed_row_is_ignored_and_a_new_begin_makes_a_new_one() {
     let fx = Fx::new(With::Fake).await;
     let job = fx.job().await;
-    let failed = fx
-        .row(&job, 1, "result", 10, "failed", PART_BYTES as i64)
-        .await;
+    let failed = fx.row(&job, 1, "result", 10, "failed", PART_BYTES).await;
     // Another declaration than the failed row's, and the same one, are both a new upload.
     for size in [11, 10] {
         let r = fx.begin(&result_of(&job, size)).await;
@@ -1485,8 +1482,7 @@ async fn a_repeated_comm_log_begin_after_the_upload_finished_is_answered_finishe
     for state in ["requested", "accepted", "expired"] {
         let job = fx.job().await;
         fx.comm_log_request(&job, 1, &fx.u.id, state).await;
-        fx.row(&job, 1, "commLog", 3, "finished", PART_BYTES as i64)
-            .await;
+        fx.row(&job, 1, "commLog", 3, "finished", PART_BYTES).await;
         let same = fx.begin(&decl(&job, 1, "commLog", 3, &digest())).await;
         assert_eq!(same.status, 200, "{state}: {}", same.head);
         assert_eq!(json(&same)["state"], "finished", "{state}");
@@ -1537,8 +1533,7 @@ async fn begin_judges_the_job_and_its_generation() {
     // A live row of another agent for the same job, generation and kind is a conflict.
     let (other_id, _) = fx.other_agent().await;
     let shared = fx.job().await;
-    fx.row(&shared, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    fx.row(&shared, 1, "result", 10, "open", PART_BYTES).await;
     sqlx::query("UPDATE job_objects SET agent_id = $1::uuid WHERE job_id = $2::uuid")
         .bind(&other_id)
         .bind(&shared)
@@ -1585,9 +1580,7 @@ async fn begin_answers_what_the_store_does_and_writes_nothing_on_failure() {
     let fx = Fx::new(With::Nothing).await;
     let job = fx.job().await;
     problem(&fx.begin(&result_of(&job, 10)).await, 503, "no store");
-    let id = fx
-        .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     let r = fx.begin(&result_of(&job, 10)).await;
     assert_eq!(r.status, 200, "{}", r.head);
     assert_eq!(upload_id(&r), id);
@@ -1725,9 +1718,7 @@ async fn no_pooled_connection_is_held_across_a_store_call() {
 async fn the_database_being_down_is_503() {
     let mut fx = Fx::new(With::Fake).await;
     let job = fx.job().await;
-    let id = fx
-        .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     fx.u.w.pg.stop();
     problem(&fx.begin(&result_of(&job, 10)).await, 503, "begin");
     problem(&fx.part(&id, "1").await, 503, "part");
@@ -1756,7 +1747,7 @@ async fn the_part_number_is_judged_before_the_token_and_the_upload_after_it() {
             "result",
             3 * 1024 * 1024 * 1024,
             "open",
-            PART_BYTES as i64,
+            PART_BYTES,
         )
         .await;
     // 614.4 parts: 615.
@@ -1789,14 +1780,7 @@ async fn the_part_number_is_judged_before_the_token_and_the_upload_after_it() {
     assert_eq!(fx.part(&id, "616").await.status, 400);
     // The part that is in range is not in a state to be asked for, either way: 400 comes first.
     let done = fx
-        .row(
-            &fx.job().await,
-            1,
-            "result",
-            10,
-            "completing",
-            PART_BYTES as i64,
-        )
+        .row(&fx.job().await, 1, "result", 10, "completing", PART_BYTES)
         .await;
     assert_eq!(fx.part(&done, "2").await.status, 400);
     fx.finish().await;
@@ -1809,9 +1793,7 @@ async fn a_part_url_for_a_row_that_is_not_open_is_409_with_its_state() {
     let fx = Fx::new(With::Real).await;
     for state in ["completing", "finished", "failed"] {
         let job = fx.job().await;
-        let id = fx
-            .row(&job, 1, "result", 10, state, PART_BYTES as i64)
-            .await;
+        let id = fx.row(&job, 1, "result", 10, state, PART_BYTES).await;
         let r = fx.part(&id, "1").await;
         problem(&r, 409, state);
         assert_eq!(json(&r)["state"], state);
@@ -1845,30 +1827,19 @@ async fn a_part_url_for_a_row_that_is_not_open_is_409_with_its_state() {
 async fn a_part_url_and_a_status_need_the_store_and_say_so_when_it_fails() {
     let fx = Fx::new(With::Nothing).await;
     let job = fx.job().await;
-    let id = fx
-        .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     problem(&fx.part(&id, "1").await, 503, "no store, part");
     problem(&fx.status(&id).await, 503, "no store, status");
     // A closed row needs none.
     let closed = fx
-        .row(
-            &fx.job().await,
-            1,
-            "result",
-            10,
-            "failed",
-            PART_BYTES as i64,
-        )
+        .row(&fx.job().await, 1, "result", 10, "failed", PART_BYTES)
         .await;
     assert_eq!(fx.status(&closed).await.status, 200);
     fx.finish().await;
 
     let fx = Fx::new(With::Fake).await;
     let job = fx.job().await;
-    let id = fx
-        .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     // The store refuses the URL: 503; it has no randomness: 500; the row's key does not parse: 500.
     Wrap::set(&fx.wrap.presign_fail, Some(Fail::Io));
     problem(&fx.part(&id, "1").await, 503, "presign fails");
@@ -1929,9 +1900,7 @@ fn status_request(fx: &Fx, id: &str) -> String {
 /// An `open` row on a fixture whose store has lost every upload.
 async fn lost_row(fx: &Fx) -> (String, String) {
     let job = fx.job().await;
-    let id = fx
-        .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     Wrap::set(&fx.wrap.list_fail, Some(Fail::NotFound));
     (job, id)
 }
@@ -2130,25 +2099,25 @@ async fn a_put_to_a_part_url_is_stored_and_the_status_counts_the_leading_parts()
     assert_eq!(held(&fx, &id).await, 0);
 
     // Part 1, then 3 (a gap at 2), then a part of another size at 2.
-    send(&fx, &id, 1, SMALL as usize).await;
+    send(&fx, &id, 1, SMALL_LEN).await;
     assert_eq!(held(&fx, &id).await, 1);
-    send(&fx, &id, 3, SMALL as usize).await;
+    send(&fx, &id, 3, SMALL_LEN).await;
     assert_eq!(
         held(&fx, &id).await,
         1,
         "a part beyond a gap is not counted"
     );
-    send(&fx, &id, 2, SMALL as usize - 1).await;
+    send(&fx, &id, 2, SMALL_LEN - 1).await;
     assert_eq!(
         held(&fx, &id).await,
         1,
         "a part of another size is not counted"
     );
     // Sending it again, as asked for again, replaces it.
-    send(&fx, &id, 2, SMALL as usize).await;
+    send(&fx, &id, 2, SMALL_LEN).await;
     assert_eq!(held(&fx, &id).await, 3);
     // The last part has the remainder as its size; a whole part there is another size.
-    send(&fx, &id, 4, SMALL as usize).await;
+    send(&fx, &id, 4, SMALL_LEN).await;
     assert_eq!(held(&fx, &id).await, 3);
     send(&fx, &id, 4, 10).await;
     assert_eq!(held(&fx, &id).await, 4);
@@ -2168,10 +2137,7 @@ async fn the_last_part_of_an_exact_multiple_is_a_whole_part_and_an_empty_object_
     let id = upload_id(&r);
     for n in 1..=2u16 {
         let r = fx.part(&id, &n.to_string()).await;
-        assert_eq!(
-            put_answer(&r, content(n as u8, SMALL as usize)).await.0,
-            200
-        );
+        assert_eq!(put_answer(&r, content(n, SMALL_LEN)).await.0, 200);
         assert_eq!(json(&fx.status(&id).await)["partsHeld"], n);
     }
     let job = fx.job().await;
@@ -2197,7 +2163,7 @@ async fn the_part_size_of_the_server_is_5_mib() {
     let id = upload_id(&r);
     for (n, len) in [(1u16, 5 * MIB), (2, 3)] {
         let r = fx.part(&id, &n.to_string()).await;
-        assert_eq!(put_answer(&r, content(n as u8, len)).await.0, 200);
+        assert_eq!(put_answer(&r, content(n, len)).await.0, 200);
     }
     assert_eq!(json(&fx.status(&id).await)["partsHeld"], 2);
     fx.finish().await;
@@ -2259,7 +2225,7 @@ async fn the_log_holds_no_token_digest_key_upload_id_url_or_database_text() {
     let id = upload_id(&r);
     let r = fx.part(&id, "1").await;
     let url = json(&r)["url"].as_str().unwrap().to_owned();
-    assert_eq!(put_answer(&r, content(1, SMALL as usize)).await.0, 200);
+    assert_eq!(put_answer(&r, content(1, SMALL_LEN)).await.0, 200);
     assert_eq!(fx.status(&id).await.status, 200);
     // Failures of every kind the routes log: the store, the database, a lost race's abort.
     Wrap::set(&fx.wrap.list_fail, Some(Fail::Io));
@@ -2330,7 +2296,7 @@ async fn the_log_holds_no_token_digest_key_upload_id_url_or_database_text() {
 fn object_of(parts: &[(u16, usize)]) -> Vec<u8> {
     parts
         .iter()
-        .flat_map(|(n, len)| content(*n as u8, *len))
+        .flat_map(|(n, len)| content(*n, *len))
         .collect()
 }
 
@@ -2456,9 +2422,7 @@ async fn the_stores_answers_decide_the_row_and_the_status() {
     ];
     for (fail, status, row_state) in cases {
         let job = fx.job().await;
-        let id = fx
-            .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-            .await;
+        let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
         Wrap::set(&fx.wrap.complete_fail, Some(fail));
         let r = fx.complete(&id).await;
         problem(&r, status, row_state);
@@ -2490,9 +2454,7 @@ async fn the_stores_answers_decide_the_row_and_the_status() {
 async fn two_concurrent_completions_run_one_store_completion() {
     let fx = Fx::new(With::Fake).await;
     let job = fx.job().await;
-    let id = fx
-        .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     let hold = Hold::new();
     *fx.wrap.complete_hold.lock().unwrap() = Some(Arc::clone(&hold));
     let first = fx.complete(&id);
@@ -2654,7 +2616,7 @@ async fn set_state(fx: &Fx, id: &str, state: &str) {
 /// A `completing` row made by hand, which the fake store completes.
 async fn completing_row(fx: &Fx) -> String {
     let job = fx.job().await;
-    fx.row(&job, 1, "result", 10, "completing", PART_BYTES as i64)
+    fx.row(&job, 1, "result", 10, "completing", PART_BYTES)
         .await
 }
 
@@ -2689,7 +2651,7 @@ async fn order_rows(fx: &Fx, ids: &[String]) {
                  + $2 * interval '1 second' WHERE id = $1::uuid",
         )
         .bind(id)
-        .bind(n as i64)
+        .bind(i64::try_from(n).expect("a few ids"))
         .execute(&fx.u.w.pool)
         .await
         .unwrap();
@@ -2793,7 +2755,7 @@ async fn an_unparsable_row_is_left_completing_and_the_others_are_finished() {
             "result",
             10,
             "completing",
-            PART_BYTES as i64,
+            PART_BYTES,
             "not parsable",
         )
         .await;
@@ -2815,7 +2777,7 @@ async fn a_pass_leaves_open_finished_and_failed_rows_alone() {
     for (generation, state) in [(1, "open"), (2, "finished"), (3, "failed")] {
         let job = fx.job().await;
         let id = fx
-            .row(&job, generation, "result", 10, state, PART_BYTES as i64)
+            .row(&job, generation, "result", 10, state, PART_BYTES)
             .await;
         others.push((id, state));
     }
@@ -2842,15 +2804,8 @@ async fn a_pass_takes_the_100_oldest_rows_and_a_later_pass_the_rest() {
     let mut ids = Vec::new();
     for generation in 1..=101 {
         ids.push(
-            fx.row(
-                &job,
-                generation,
-                "result",
-                10,
-                "completing",
-                PART_BYTES as i64,
-            )
-            .await,
+            fx.row(&job, generation, "result", 10, "completing", PART_BYTES)
+                .await,
         );
     }
     order_rows(&fx, &ids).await;
@@ -2980,9 +2935,7 @@ async fn a_pass_finishes_the_completing_row_of_a_revoked_agent() {
 async fn a_slow_store_is_202_the_task_goes_on_and_a_repeat_is_200() {
     let fx = Fx::waiting(With::Fake, Duration::from_millis(300)).await;
     let job = fx.job().await;
-    let id = fx
-        .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     let hold = Hold::new();
     *fx.wrap.complete_hold.lock().unwrap() = Some(Arc::clone(&hold));
     let r = fx.complete(&id).await;
@@ -3005,9 +2958,7 @@ async fn a_slow_store_is_202_the_task_goes_on_and_a_repeat_is_200() {
 async fn a_client_that_leaves_does_not_stop_the_completion() {
     let fx = Fx::new(With::Fake).await;
     let job = fx.job().await;
-    let id = fx
-        .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     let hold = Hold::new();
     *fx.wrap.complete_hold.lock().unwrap() = Some(Arc::clone(&hold));
     let waiting = tokio::time::timeout(Duration::from_millis(500), fx.complete(&id)).await;
@@ -3054,9 +3005,7 @@ async fn a_status_racing_a_completion_answers_the_finished_row() {
 async fn the_stop_ends_a_running_completion_and_the_next_servers_first_pass_finishes_it() {
     let mut fx = Fx::new(With::Fake).await;
     let job = fx.job().await;
-    let id = fx
-        .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     let hold = Hold::new();
     *fx.wrap.complete_hold.lock().unwrap() = Some(Arc::clone(&hold));
     let addr = fx.addr();
@@ -3110,9 +3059,7 @@ async fn a_request_that_starts_a_task_after_the_first_finished_answers_the_state
     let pause = Pause::new();
     let fx = Fx::paused(With::Fake, Arc::clone(&pause)).await;
     let job = fx.job().await;
-    let id = fx
-        .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     let addr = fx.addr();
     let raw = fx.request_text(
         "POST",
@@ -3144,9 +3091,7 @@ async fn a_request_that_starts_a_task_after_the_first_finished_answers_the_state
 async fn a_task_that_panics_is_503_and_the_repeat_starts_a_new_one() {
     let fx = Fx::new(With::Fake).await;
     let job = fx.job().await;
-    let id = fx
-        .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     fx.wrap.complete_panics.store(true, Ordering::SeqCst);
     problem(&fx.complete(&id).await, 503, "the task panicked");
     assert_eq!(fx.state(&id).await, "completing");
@@ -3169,9 +3114,7 @@ async fn no_pooled_connection_is_held_while_a_completion_waits_for_the_store() {
     let mut tasks = Vec::new();
     for _ in 0..N {
         let job = fx.job().await;
-        let id = fx
-            .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-            .await;
+        let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
         let raw = fx.request_text(
             "POST",
             &format!("/api/v1/agent/uploads/{id}/complete"),
@@ -3218,9 +3161,7 @@ async fn no_pooled_connection_is_held_while_a_completion_waits_for_the_store() {
 async fn complete_judges_the_body_then_the_token_then_the_upload_then_the_store() {
     let fx = Fx::new(With::Nothing).await;
     let job = fx.job().await;
-    let id = fx
-        .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     let target = format!("/api/v1/agent/uploads/{id}/complete");
     // The body: a byte of it is a 400, more than 4096 a 413, both with no token.
     for token in [None, Some(fx.token.as_str())] {
@@ -3260,25 +3201,11 @@ async fn complete_judges_the_body_then_the_token_then_the_upload_then_the_store(
     assert_eq!(fx.state(&id).await, "open");
     // A `finished` or `failed` row is answered with no store.
     let done = fx
-        .row(
-            &fx.job().await,
-            1,
-            "result",
-            10,
-            "finished",
-            PART_BYTES as i64,
-        )
+        .row(&fx.job().await, 1, "result", 10, "finished", PART_BYTES)
         .await;
     assert_eq!(fx.complete(&done).await.status, 200);
     let failed = fx
-        .row(
-            &fx.job().await,
-            1,
-            "result",
-            10,
-            "failed",
-            PART_BYTES as i64,
-        )
+        .row(&fx.job().await, 1, "result", 10, "failed", PART_BYTES)
         .await;
     let r = fx.complete(&failed).await;
     problem(&r, 409, "failed");
@@ -3288,9 +3215,7 @@ async fn complete_judges_the_body_then_the_token_then_the_upload_then_the_store(
     // A row that does not parse is the server's fault, and nothing is written.
     let fx = Fx::new(With::Fake).await;
     let job = fx.job().await;
-    let id = fx
-        .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     sqlx::query("UPDATE job_objects SET storage_key = repeat('x', 36) WHERE id = $1::uuid")
         .bind(&id)
         .execute(&fx.u.w.pool)
@@ -3307,9 +3232,7 @@ async fn complete_judges_the_body_then_the_token_then_the_upload_then_the_store(
 async fn a_database_that_fails_in_the_completion_is_503_and_the_repeat_finishes() {
     let fx = Fx::new(With::Fake).await;
     let job = fx.job().await;
-    let id = fx
-        .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     // The write of the result fails after the store completed: the row stays `completing`.
     fx.u.w
         .pg
@@ -3349,9 +3272,7 @@ async fn the_log_of_a_failed_completion_holds_no_upload_id_key_digest_or_databas
     // The store fails.
     let fx = Fx::new(With::Fake).await;
     let job = fx.job().await;
-    let id = fx
-        .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     Wrap::set(&fx.wrap.complete_fail, Some(Fail::Io));
     problem(&fx.complete(&id).await, 503, "store");
     secrets.push(id);
@@ -3368,9 +3289,7 @@ async fn the_log_of_a_failed_completion_holds_no_upload_id_key_digest_or_databas
     // The database fails (a gate of its own on this server's routes).
     let fx = Fx::new(With::Fake).await;
     let job = fx.job().await;
-    let id = fx
-        .row(&job, 1, "result", 10, "open", PART_BYTES as i64)
-        .await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     fx.u.w
         .pg
         .execute("ALTER TABLE job_objects ADD CONSTRAINT refuse CHECK (false) NOT VALID")
@@ -3618,7 +3537,7 @@ async fn an_answer_without_a_nonce_carries_no_proof() {
     let fx = Fx::new(With::Fake).await;
     let job = fx.job().await;
     let id = fx
-        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES as i64)
+        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES)
         .await;
     let mut all = calls(&result_of(&job, 10), &id);
     // Answers of several statuses: the created row, the same row again, a 404 and the errors.
@@ -3641,7 +3560,7 @@ async fn no_answer_before_the_token_carries_a_proof() {
     let fx = Fx::new(With::Fake).await;
     let job = fx.job().await;
     let id = fx
-        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES as i64)
+        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES)
         .await;
     let good = result_of(&job, 10);
     let line = [nonce_line(&fresh())];
@@ -3828,7 +3747,7 @@ async fn a_malformed_nonce_is_400_before_the_token() {
     let fx = Fx::new(With::Fake).await;
     let job = fx.job().await;
     let id = fx
-        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES as i64)
+        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES)
         .await;
     let all = calls(&result_of(&job, 10), &id);
     let rows_before = fx.sql("SELECT count(*) FROM job_objects").await;
@@ -3896,7 +3815,7 @@ async fn a_target_the_transcript_cannot_take_is_400() {
     let fx = Fx::new(With::Fake).await;
     let job = fx.job().await;
     let id = fx
-        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES as i64)
+        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES)
         .await;
     let line = [nonce_line(&fresh())];
     let long_query = format!("?q={}", "a".repeat(2100));
@@ -3988,7 +3907,7 @@ async fn a_status_answer_is_proved() {
     let fx = Fx::new(With::Fake).await;
     for state in ["open", "completing", "finished", "failed"] {
         let id = fx
-            .row(&fx.job().await, 1, "result", 10, state, PART_BYTES as i64)
+            .row(&fx.job().await, 1, "result", 10, state, PART_BYTES)
             .await;
         let r = fx.proved(&call_of("status", "", &id), 200).await;
         assert_eq!(json(&r)["state"], state);
@@ -4003,7 +3922,7 @@ async fn a_status_answer_is_proved() {
 async fn a_completion_answer_is_proved() {
     let fx = Fx::new(With::Fake).await;
     let open = || async {
-        fx.row(&fx.job().await, 1, "result", 10, "open", PART_BYTES as i64)
+        fx.row(&fx.job().await, 1, "result", 10, "open", PART_BYTES)
             .await
     };
     // 200: the object matches.
@@ -4027,7 +3946,7 @@ async fn a_completion_answer_is_proved() {
 async fn a_completing_answer_is_proved() {
     let fx = Fx::waiting(With::Fake, Duration::from_millis(300)).await;
     let id = fx
-        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES as i64)
+        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES)
         .await;
     let hold = Hold::new();
     *fx.wrap.complete_hold.lock().unwrap() = Some(Arc::clone(&hold));
@@ -4045,20 +3964,13 @@ async fn every_answer_after_the_token_and_row_is_proved() {
     let job = fx.job().await;
     let declaration = result_of(&job, 10);
     let open = fx
-        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES as i64)
+        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES)
         .await;
     let finished = fx
-        .row(
-            &fx.job().await,
-            1,
-            "result",
-            10,
-            "finished",
-            PART_BYTES as i64,
-        )
+        .row(&fx.job().await, 1, "result", 10, "finished", PART_BYTES)
         .await;
     let unparsable = fx
-        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES as i64)
+        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES)
         .await;
     sqlx::query("UPDATE job_objects SET storage_key = repeat('x', 36) WHERE id = $1::uuid")
         .bind(&unparsable)
@@ -4110,7 +4022,7 @@ async fn every_answer_after_the_token_and_row_is_proved() {
     // No object store.
     let fx = Fx::new(With::Nothing).await;
     let open = fx
-        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES as i64)
+        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES)
         .await;
     fx.proved(&call_of("part", "", &open), 503).await;
     fx.proved(&call_of("status", "", &open), 503).await;
@@ -4126,7 +4038,7 @@ async fn a_signing_failure_is_an_unproved_503() {
     let (fx, fail) = Fx::flaky(With::Fake).await;
     let job = fx.job().await;
     let open = fx
-        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES as i64)
+        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES)
         .await;
     let begin_call = |job: &str| call_of("begin", &result_of(job, 10), "");
     let begin = begin_call(&job);
@@ -4170,7 +4082,7 @@ async fn a_signing_failure_is_an_unproved_503() {
 async fn a_head_status_is_proved_over_zero_answer_bytes() {
     let fx = Fx::new(With::Fake).await;
     let open = fx
-        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES as i64)
+        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES)
         .await;
     let call = Call {
         method: "HEAD",
@@ -4189,7 +4101,7 @@ async fn the_signed_target_is_the_bytes_the_agent_sends() {
     let job = fx.job().await;
     let declaration = result_of(&job, 10);
     let open = fx
-        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES as i64)
+        .row(&fx.job().await, 1, "result", 10, "open", PART_BYTES)
         .await;
     // The first round finds the row open (the fake store has no URL to give: 503) and finishes it,
     // so the second finds it finished (409).

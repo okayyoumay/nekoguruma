@@ -52,7 +52,7 @@ use crate::audit;
 use crate::comm_log_requests::{self, RequestState, Written};
 use crate::db;
 use crate::health::may_log;
-use crate::jobs::{JobError, hex, parse_digest, put_once, put_text};
+use crate::jobs::{JobError, hex, length_prefix, parse_digest, put_once, put_text};
 use crate::operator_session::SessionOperator;
 use crate::problem::Problem;
 use crate::register::{bounded_body_within, is_json};
@@ -353,7 +353,7 @@ fn scope_digest(jobs: &[ScopeJob]) -> [u8; 32] {
     ordered.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     let mut hasher = Sha256::new();
     put_text(&mut hasher, DIGEST_TAG);
-    hasher.update((ordered.len() as u32).to_be_bytes());
+    hasher.update(length_prefix(ordered.len()));
     for job in ordered {
         put_text(&mut hasher, job.id.as_bytes());
         hasher.update(job.generation.to_be_bytes());
@@ -963,7 +963,7 @@ mod tests {
         jobs[0].ended = None;
         let mut preimage = Vec::new();
         let text = |out: &mut Vec<u8>, t: &str| {
-            out.extend((t.len() as u32).to_be_bytes());
+            out.extend(crate::jobs::length_prefix(t.len()));
             out.extend(t.as_bytes());
         };
         text(&mut preimage, "ngr-comm-log-scope-v1");

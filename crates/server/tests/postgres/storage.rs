@@ -26,10 +26,16 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
+/// [`server::uploads::PART_BYTES`] as a length in memory.
+pub(crate) fn part_len() -> usize {
+    usize::try_from(server::uploads::PART_BYTES).expect("a part fits the address space")
+}
+
 /// Deterministic content of `len` bytes that differs from part to part.
-pub(crate) fn content(seed: u8, len: usize) -> Vec<u8> {
+pub(crate) fn content(seed: u16, len: usize) -> Vec<u8> {
+    let seed = seed.to_le_bytes()[0];
     (0..len)
-        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .map(|i| i.to_le_bytes()[0].wrapping_mul(31).wrapping_add(seed))
         .collect()
 }
 
@@ -554,7 +560,7 @@ async fn parts_are_listed_one_page_at_a_time_against_the_real_server() {
             &store,
             &upload,
             number,
-            content(number as u8, 10 * number as usize),
+            content(number, 10 * usize::from(number)),
         )
         .await;
     }

@@ -1,11 +1,5 @@
 //! The server's tests that need a database, or that run beside the ones that do (ADR-458): one
 //! test binary, so the PostgreSQL helper in `support` links once and nextest names one binary.
-#![expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    reason = "staged adoption, ADR-502"
-)]
 
 #[cfg(debug_assertions)]
 mod agent_connect;

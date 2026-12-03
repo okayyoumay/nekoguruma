@@ -178,7 +178,7 @@ impl Spec {
             }
             None => hasher.update([0]),
         }
-        hasher.update((self.hashes.len() as u32).to_be_bytes());
+        hasher.update(length_prefix(self.hashes.len()));
         for hash in &self.hashes {
             hasher.update(hash);
         }
@@ -200,8 +200,17 @@ impl Spec {
 /// Feeds `bytes` to `hasher` after a 4-byte big-endian length: the encoding of every text in the
 /// digests this API computes (a request's hash, a communication-log scope's digest).
 pub(crate) fn put_text(hasher: &mut Sha256, bytes: &[u8]) {
-    hasher.update((bytes.len() as u32).to_be_bytes());
+    hasher.update(length_prefix(bytes.len()));
     hasher.update(bytes);
+}
+
+/// The 4-byte big-endian length that precedes a text or a list in the digests of this API. Every
+/// input is a bounded request field or a bounded query result, so a length over `u32::MAX` is a
+/// fault of the caller's bounds, not of a request.
+pub(crate) fn length_prefix(len: usize) -> [u8; 4] {
+    u32::try_from(len)
+        .expect("a hashed length is below 4 GiB: request bodies and query results are bounded")
+        .to_be_bytes()
 }
 
 /// Stores `value` in `slot` and fails when the slot is taken: a property of a JSON object that
@@ -867,6 +876,8 @@ impl Inner {
         tail.copy_from_slice(&random[..10]);
         let id = job_id(now_ms, tail);
         let instruction = instruction(&id, &operator.operator_id, spec, issued_at);
+        let start_deadline = i64::try_from(instruction.start_deadline)
+            .map_err(|e| JobError::Internal(format!("start deadline: {e}")))?;
         let sealed = self
             .key
             .seal(&instruction)
@@ -891,7 +902,7 @@ impl Inner {
         .bind(&digests)
         .bind(&artifact)
         .bind(&level)
-        .bind(instruction.start_deadline as i64)
+        .bind(start_deadline)
         .bind(&sealed)
         .bind(&key_id)
         .bind(key)
@@ -922,7 +933,7 @@ impl Inner {
                 .bind(vin)
                 .bind(&id)
                 .bind(&spec.agent_id)
-                .bind(instruction.start_deadline as i64)
+                .bind(start_deadline)
                 .bind(lock_secs)
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -1532,7 +1543,8 @@ mod tests {
     #[test]
     fn the_bounds_are_a_minute_to_a_day_after_the_issue_time_inclusive() {
         let issued = 1_800_000_000_u64;
-        let at = |after: i64| deadline_in_bounds(Some(issued as i64 + after), issued);
+        let at =
+            |after: i64| deadline_in_bounds(Some(i64::try_from(issued).unwrap() + after), issued);
         assert!(at(60) && at(86_400) && at(900));
         assert!(!at(59) && !at(86_401) && !at(0) && !at(-5) && !at(i64::MIN / 2));
         assert!(deadline_in_bounds(None, issued));
@@ -1552,7 +1564,7 @@ mod tests {
             instruction(&id, operator, &spec, issued).start_deadline,
             issued + 900
         );
-        spec.start_deadline = Some(issued as i64 + 61);
+        spec.start_deadline = Some(i64::try_from(issued).unwrap() + 61);
         let named = instruction(&id, operator, &spec, issued);
         assert_eq!(named.start_deadline, issued + 61);
         assert_eq!(named.issued_at, issued);

@@ -787,7 +787,10 @@ async fn a_delivered_and_ended_job_is_requested_in_each_end_state() {
         assert_eq!(json(&shown)["jobs"][0]["requestable"], true, "{state}");
         assert_eq!(posted.status, 202, "{state}: {}", posted.body);
     }
-    assert_eq!(count(&u, "comm_log_requests").await, ENDED.len() as i64);
+    assert_eq!(
+        count(&u, "comm_log_requests").await,
+        i64::try_from(ENDED.len()).unwrap()
+    );
     u.finish().await;
 }
 

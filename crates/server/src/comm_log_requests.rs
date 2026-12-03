@@ -64,6 +64,10 @@ pub const EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
 const BATCH: i64 = 100;
 /// How many rows of one agent a pass reads: what an agent's outbound queue holds, since it takes
 /// no more in one pass.
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "OUTBOUND_CAPACITY is 16, far below i64::MAX"
+)]
 const PER_AGENT: i64 = OUTBOUND_CAPACITY as i64;
 /// How many answers wait for the task. A full channel drops the answer, which the agent repeats.
 pub(crate) const ANSWER_CAPACITY: usize = 64;

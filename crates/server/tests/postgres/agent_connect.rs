@@ -569,7 +569,12 @@ impl Agent {
         #[cfg(unix)]
         {
             // SAFETY: `kill` takes a process ID and a signal number and touches no memory.
-            let result = unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+            let result = unsafe {
+                libc::kill(
+                    i32::try_from(child.id()).expect("a process ID fits an i32"),
+                    libc::SIGINT,
+                )
+            };
             assert_eq!(result, 0);
         }
         #[cfg(not(unix))]

@@ -62,7 +62,7 @@ use crate::agent_register::{AgentEnv, fingerprint, run, text};
 use crate::comm_log_uploads::{Site, alice, request};
 use crate::redeem::World;
 use crate::serving::Running;
-use crate::storage::{content, read_all, sha256};
+use crate::storage::{content, part_len, read_all, sha256};
 use crate::uploads::{hex, v4};
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -647,7 +647,7 @@ async fn a_killed_agent_resumes_a_half_stored_log_and_sends_no_stored_part_again
     let fx = Fixture::new().await;
     let result = content(1, 3_000);
     // Three parts: two whole ones and a rest.
-    let log = content(2, 2 * PART_BYTES as usize + 123_456);
+    let log = content(2, 2 * part_len() + 123_456);
     let result_file = fx.env.home.path().join("result.json");
     let log_file = fx.env.home.path().join("comm.log");
     std::fs::write(&result_file, &result).unwrap();
@@ -762,7 +762,10 @@ async fn a_killed_agent_resumes_a_half_stored_log_and_sends_no_stored_part_again
         .fetch_one(&fx.world.pool)
         .await
         .unwrap();
-        assert_eq!((size as usize, digest), (bytes.len(), hex(&sha256(bytes))));
+        assert_eq!(
+            (usize::try_from(size).unwrap(), digest),
+            (bytes.len(), hex(&sha256(bytes)))
+        );
     }
 
     // The ledger is empty: the same objects enqueue as new entries, numbered after the two the
@@ -790,7 +793,7 @@ async fn a_killed_agent_resumes_a_half_stored_log_and_sends_no_stored_part_again
 async fn a_killed_agent_resumes_a_part_cut_inside_its_put_and_sends_the_stored_part_no_more() {
     let fx = Fixture::through_relay().await;
     let relay = fx.relay.as_ref().expect("the fixture has a relay");
-    let log = content(3, 2 * PART_BYTES as usize + 123_456);
+    let log = content(3, 2 * part_len() + 123_456);
     let log_file = fx.env.home.path().join("comm.log");
     std::fs::write(&log_file, &log).unwrap();
     assert_eq!(fx.enqueue("commLog", &log_file).await, 1);
@@ -865,7 +868,10 @@ async fn a_killed_agent_resumes_a_part_cut_inside_its_put_and_sends_the_stored_p
             .fetch_one(&fx.world.pool)
             .await
             .unwrap();
-    assert_eq!((size as usize, digest), (log.len(), hex(&sha256(&log))));
+    assert_eq!(
+        (usize::try_from(size).unwrap(), digest),
+        (log.len(), hex(&sha256(&log)))
+    );
     let stored = read_all(&fx.store, &log_key).await.unwrap();
     assert_eq!(stored.len(), log.len());
     assert_eq!(hex(&sha256(&stored)), hex(&sha256(&log)));
@@ -965,7 +971,7 @@ async fn a_requested_log_is_stored_up_to_its_last_line_and_an_unrequested_one_is
     .await
     .unwrap();
     assert_eq!(
-        (size as usize, digest),
+        (usize::try_from(size).unwrap(), digest),
         (complete.len(), hex(&sha256(&complete)))
     );
 

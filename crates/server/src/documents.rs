@@ -59,6 +59,10 @@ use crate::uploads::{is_digest, json_answer, parse_sha256, store_error_response}
 /// The route's path.
 pub const PATH: &str = "/api/v1/documents/{sha256}";
 /// The largest document, in bytes; exactly this many pass.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "MAX_DOCUMENT_BYTES is 16 MiB, which fits a usize on every target the server builds for"
+)]
 pub const MAX_BYTES: usize = MAX_DOCUMENT_BYTES as usize;
 /// The most stores that run at once; one more is turned away with 503. Each holds up to
 /// [`MAX_BYTES`] in memory.
@@ -667,7 +671,10 @@ mod tests {
         assert_eq!(meta.part_numbers, ["P-1", "P-2"]);
         assert_eq!(meta.sw_versions, ["1.0"]);
         assert_eq!(meta.source_format, "odx");
-        assert_eq!(meta.schema_version, IR_SCHEMA_VERSION as i32);
+        assert_eq!(
+            meta.schema_version,
+            i32::try_from(IR_SCHEMA_VERSION).expect("the schema version fits an i32")
+        );
 
         // The names of a variant: present, not empty, within the bound, no control character.
         let longest = "n".repeat(MAX_TEXT);

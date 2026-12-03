@@ -1074,7 +1074,8 @@ connection with hyper's `with_upgrades()`.
   replacement connection is never judged by its predecessor's report. `Hub::reports()` lists the
   current connections that have one. On each tick the delivery queue writes a report it has not
   stored yet (compared by identity) to `agents.capabilities`, with `capabilities_at` and
-  `agent_version`; a failed write is one warn line and the pass goes on. The stored copy is for
+  `agent_version`, in one transaction under the lock and statement timeouts; a failed write is
+  one warn line, is tried again on the next tick, and the pass goes on. The stored copy is for
   operators and is never read for delivery. A job is taken only for a connection whose report
   lists the job's `vci_id` as loadable and, for every digest in `ir_digests`, the
   `schema_version` of that stored IR document; a digest with no document blocks it too. Any other
@@ -1082,8 +1083,9 @@ connection with hyper's `with_upgrades()`.
   start deadline. A held job is logged once per job and connection at info, with whether the VCI
   or a schema version was missing (at most 64 jobs looked at per pass); the record of logged
   pairs drops a connection once it is gone. The instruction is queued with
-  `Hub::send_job_command_on(agent, connection, signed_job)`, which answers `NotConnected` when
-  the agent's current connection is no longer the one whose report allowed the job.
+  `Hub::send_job_command_on(agent, connection, report, signed_job)`, which answers
+  `NotConnected`, leaving the job for a later pass, when the agent's current connection or its
+  latest report is no longer the one that allowed the job.
 - **The delivery queue (`job_queue.rs`, ADR-476).** One task of the hub's set, spawned by
   `Server::run` when the queue is on (`Server::start` turns it on with a 2 second period and a 90
   second lease; `Server::bind` leaves it off, and a test turns it on with `with_job_queue`), and

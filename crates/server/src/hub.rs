@@ -329,22 +329,23 @@ impl Hub {
         self.job_command(agent, None, signed_job)
     }
 
-    /// [`Hub::send_job_command`] only while `connection` is still `agent`'s current one, else
-    /// `NotConnected`: the delivery queue sends a job on the connection whose capabilities report
-    /// allowed it (ADR-521 item 6).
+    /// [`Hub::send_job_command`] only while `connection` is still `agent`'s current one and
+    /// `report` is still its latest capabilities report, else `NotConnected`: the delivery queue
+    /// sends a job only on the connection, and under the report, that allowed it (ADR-521 item 6).
     pub(crate) fn send_job_command_on(
         &self,
         agent: &AgentId,
         connection: ConnectionId,
+        report: &Arc<CapabilitiesReport>,
         signed_job: String,
     ) -> Result<Delivery, SendError> {
-        self.job_command(agent, Some(connection), signed_job)
+        self.job_command(agent, Some((connection, report)), signed_job)
     }
 
     fn job_command(
         &self,
         agent: &AgentId,
-        connection: Option<ConnectionId>,
+        connection: Option<(ConnectionId, &Arc<CapabilitiesReport>)>,
         signed_job: String,
     ) -> Result<Delivery, SendError> {
         let number = self.0.next_command.fetch_add(1, Ordering::Relaxed);
@@ -425,7 +426,7 @@ impl Hub {
     fn queue_frame(
         &self,
         agent: &AgentId,
-        expected: Option<ConnectionId>,
+        expected: Option<(ConnectionId, &Arc<CapabilitiesReport>)>,
         frame: String,
     ) -> Result<ConnectionId, SendError> {
         let state = self.0.lock();
@@ -433,7 +434,14 @@ impl Hub {
             return Err(SendError::NotConnected);
         }
         let handle = state.current.get(agent).ok_or(SendError::NotConnected)?;
-        if handle.close.is_none() || expected.is_some_and(|id| id != handle.id) {
+        let superseded = expected.is_some_and(|(id, report)| {
+            id != handle.id
+                || !handle
+                    .capabilities
+                    .as_ref()
+                    .is_some_and(|latest| Arc::ptr_eq(latest, report))
+        });
+        if handle.close.is_none() || superseded {
             return Err(SendError::NotConnected);
         }
         match handle.outbound.try_send(frame) {

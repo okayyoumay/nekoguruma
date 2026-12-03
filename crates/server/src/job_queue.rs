@@ -328,8 +328,10 @@ struct Taken {
     tenant: String,
     id: String,
     agent: AgentId,
-    /// The agent's connection whose report allowed the job: the job is sent on it only.
+    /// The agent's connection whose report allowed the job, and that report: the job is sent
+    /// only while both are still the agent's current ones.
     connection: ConnectionId,
+    report: Arc<CapabilitiesReport>,
     signed_job: Vec<u8>,
     /// The attempts recorded before this one.
     attempts: i32,
@@ -354,7 +356,14 @@ fn dispatch(hub: &Hub, taken: Vec<Taken>, stopped: impl Fn() -> bool) -> Dispatc
         taken,
         |job| &job.agent,
         stopped,
-        |job| hub.send_job_command_on(&job.agent, job.connection, STANDARD.encode(&job.signed_job)),
+        |job| {
+            hub.send_job_command_on(
+                &job.agent,
+                job.connection,
+                &job.report,
+                STANDARD.encode(&job.signed_job),
+            )
+        },
     );
     for (job, result) in settled {
         match result {
@@ -1155,17 +1164,19 @@ async fn read(
         .bind(&allowed.versions)
         .fetch_all(&mut *tx)
         .await?;
-    let connection_of = |agent: &str| {
+    let report_of = |agent: &str| {
         reports
             .iter()
             .find(|(id, _, _)| id.0 == agent)
-            .map(|(_, connection, _)| *connection)
+            .map(|(_, connection, report)| (*connection, Arc::clone(report)))
     };
     let taken = rows
         .into_iter()
         .filter_map(|(tenant, id, agent, signed_job, attempts, prior_mark)| {
+            let (connection, report) = report_of(&agent)?;
             Some(Taken {
-                connection: connection_of(&agent)?,
+                connection,
+                report,
                 tenant,
                 id,
                 agent: AgentId(agent),
@@ -1210,13 +1221,23 @@ async fn store_reports(
     stored: &mut HashMap<AgentId, Arc<CapabilitiesReport>>,
 ) -> Result<(), sqlx::Error> {
     stored.retain(|agent, _| reports.iter().any(|(id, _, _)| id == agent));
-    for (agent, _, report) in reports {
-        if stored
-            .get(agent)
-            .is_some_and(|known| Arc::ptr_eq(known, report))
-        {
-            continue;
-        }
+    let fresh: Vec<_> = reports
+        .iter()
+        .filter(|(agent, _, report)| {
+            !stored
+                .get(agent)
+                .is_some_and(|known| Arc::ptr_eq(known, report))
+        })
+        .collect();
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    // One transaction under the lock and statement timeouts, so that a row another session
+    // holds fails the write instead of stalling the queue; nothing is recorded as stored unless
+    // it commits.
+    let mut tx = pool.begin().await?;
+    statement_timeouts(&mut tx).await?;
+    for (agent, _, report) in &fresh {
         let json = serde_json::to_value(&**report).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
         sqlx::query(
             "UPDATE agents SET capabilities = $2, capabilities_at = now(), agent_version = $3 \
@@ -1225,8 +1246,11 @@ async fn store_reports(
         .bind(&agent.0)
         .bind(json)
         .bind(&report.agent_version)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    }
+    tx.commit().await?;
+    for (agent, _, report) in fresh {
         stored.insert(agent.clone(), Arc::clone(report));
     }
     Ok(())
@@ -1324,19 +1348,42 @@ mod tests {
             id: format!("job-{agent_name}-{n}"),
             agent: agent(agent_name),
             connection: ConnectionId::NONE,
+            report: report(),
             signed_job: vec![n as u8; 4],
             attempts: 0,
             prior_mark: None,
         }
     }
 
-    /// [`dispatch`] with each job on its agent's current connection, as a take of that
-    /// connection's report gives it.
+    /// A capabilities report; its content does not matter to [`dispatch`], only its identity.
+    fn report() -> Arc<CapabilitiesReport> {
+        Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "agentVersion": "0.0.0-test",
+                "protocolVersion": 1,
+                "platform": {"os": "linux", "nativeArch": "x86_64", "emulated": false, "mode": "user"},
+                "workers": [],
+                "vcis": [],
+                "irSchemaVersions": [],
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// [`dispatch`] with each job on its agent's current connection and under a report that
+    /// connection holds, as a take of that report gives it.
     fn send(hub: &Hub, mut taken: Vec<Taken>, stopped: impl Fn() -> bool) -> Dispatched {
         let connected = hub.connected();
+        for (agent, connection) in &connected {
+            hub.set_capabilities(agent, *connection, report());
+        }
+        let reports = hub.reports();
         for job in &mut taken {
-            if let Some((_, connection)) = connected.iter().find(|(agent, _)| *agent == job.agent) {
+            if let Some((_, connection, report)) =
+                reports.iter().find(|(agent, _, _)| *agent == job.agent)
+            {
                 job.connection = *connection;
+                job.report = Arc::clone(report);
             }
         }
         dispatch(hub, taken, stopped)
@@ -1500,10 +1547,30 @@ mod tests {
         let _first = hub.register(&a).unwrap();
         let mut taken = job("a", 0);
         taken.connection = hub.connected()[0].1;
+        assert!(hub.set_capabilities(&a, taken.connection, Arc::clone(&taken.report)));
         let mut second = hub.register(&a).unwrap();
+        assert!(hub.set_capabilities(&a, second.id, Arc::clone(&taken.report)));
         let out = dispatch(&hub, vec![taken], || false);
         assert!(out.sent.is_empty() && out.too_large.is_empty());
         assert!(second.outbound.try_recv().is_err(), "nothing was queued");
+    }
+
+    // A new report on the same connection, read after the take, holds the job until the next pass
+    #[test]
+    fn a_job_allowed_by_a_superseded_report_is_not_sent() {
+        let hub = Hub::new();
+        let a = agent("a");
+        let mut reg = hub.register(&a).unwrap();
+        let mut taken = job("a", 0);
+        taken.connection = reg.id;
+        assert!(hub.set_capabilities(&a, reg.id, Arc::clone(&taken.report)));
+        assert!(hub.set_capabilities(&a, reg.id, report()));
+        let out = dispatch(&hub, vec![taken], || false);
+        assert!(out.sent.is_empty() && out.too_large.is_empty());
+        assert!(reg.outbound.try_recv().is_err(), "nothing was queued");
+        // Under the latest report it goes.
+        let out = send(&hub, vec![job("a", 0)], || false);
+        assert_eq!(ids(&out.sent), ["job-a-0"]);
     }
 
     // The stop is asked before each send (20b's pure half)

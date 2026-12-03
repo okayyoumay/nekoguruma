@@ -60,6 +60,7 @@ use crate::identity::AgentKey;
 use crate::journal::{JournalError, WriterLock};
 use crate::log_upload::{LogUploadError, LogUploads};
 use crate::outbox::OutboxError;
+use crate::outcome_record::OutcomeRecord;
 use crate::received_jobs::{LedgerError, ReceivedJobs};
 use crate::registration::origin::ServerOrigin;
 use crate::registration::record::{self, Record, RecordError};
@@ -345,6 +346,9 @@ struct Wiring {
     clock: Arc<dyn Clock>,
     /// The jobs this agent has taken (ADR-489).
     ledger: ReceivedJobs,
+    /// Which of them have their end in the outbox (ADR-511 item 7): the `reconcile` leaves those
+    /// out (ADR-520 item 2).
+    outcomes: OutcomeRecord,
     /// What a `logUploadCommand` goes to (ADR-508).
     log_uploads: Arc<dyn LogUploads>,
     /// The key, the audience and the agent ID the server's answers are checked with (ADR-504).
@@ -525,6 +529,7 @@ struct Seams {
     marks: IssueMark,
     clock: Arc<dyn Clock>,
     ledger: ReceivedJobs,
+    outcomes: OutcomeRecord,
     log_uploads: Arc<dyn LogUploads>,
 }
 
@@ -540,6 +545,9 @@ pub struct Collaborators {
     pub clock: Arc<dyn Clock>,
     /// The jobs this agent has taken (ADR-489).
     pub ledger: ReceivedJobs,
+    /// The open outcome record of the record's agent ID (ADR-511 item 7), which says which of the
+    /// ledger's jobs `reconcile` leaves out (ADR-520 item 2).
+    pub outcomes: OutcomeRecord,
     /// Takes every `logUploadCommand` (ADR-508).
     pub log_uploads: Arc<dyn LogUploads>,
 }
@@ -572,6 +580,7 @@ impl Opened {
             marks: with.marks,
             clock: with.clock,
             ledger: with.ledger,
+            outcomes: with.outcomes,
             log_uploads: with.log_uploads,
         };
         self.start_with(&key.public_key(), seams)
@@ -586,6 +595,7 @@ impl Opened {
         outbox: SharedOutbox,
         marks: IssueMark,
         ledger: ReceivedJobs,
+        outcomes: OutcomeRecord,
     ) -> Result<Handle, ControlError> {
         struct PanicDial;
         impl Dial for PanicDial {
@@ -603,6 +613,7 @@ impl Opened {
             marks,
             clock: Arc::new(crate::deadline::SystemClock),
             ledger,
+            outcomes,
             log_uploads: Arc::new(crate::log_upload::NoLogUploads),
         };
         self.start_with(&key.public_key(), seams)
@@ -637,6 +648,7 @@ impl Opened {
             marks: seams.marks,
             clock: seams.clock,
             ledger: seams.ledger,
+            outcomes: seams.outcomes,
             log_uploads: seams.log_uploads,
             instruction_key: verifier.key,
             record: self.record,

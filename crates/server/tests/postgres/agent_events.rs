@@ -24,6 +24,10 @@
 //! J16 a report and an answer to the command in one round, J20 a refused commit. J17 to J19 are
 //! in `jobs.rs`, J21 in `agent_connect.rs`, J22 in `migrations.rs`.
 //!
+//! R1 and R2 are the agent's `reconcile` (ADR-520 item 4): R1 which jobs it ends and how, R2 a job
+//! delivered on the reconciling connection. Which `reconcile` waits to be applied, and the
+//! connection's start, are unit tests in `src/job_queue.rs` and `src/hub.rs`.
+//!
 //! The tests run on the current-thread runtime and wait in real time, never on a paused clock; a
 //! negative (a frame that must not come, a row that must not exist) is asserted only after
 //! something positive that comes later in the same order has been seen. Every wait is bounded.
@@ -1847,5 +1851,123 @@ async fn a_job_of_the_sender_in_another_tenant_is_not_changed() {
     assert_eq!(line(&r.u, &foreign).await, before);
     assert_eq!(line(&r.u, &own).await, "running|-|-|-|false|true|true");
     assert_eq!(r.counts.applied.load(Ordering::Relaxed), 1);
+    r.finish().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The agent's `reconcile` (design 5.3, ADR-520 item 4)
+
+/// Waits until the job's [`line`] is `expected`.
+async fn until_line(u: &Up, job: &str, expected: &str) {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let now = line(u, job).await;
+        if now == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the job is {now}, not {expected}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn set_kind(u: &Up, job: &str, kind: &str) {
+    sqlx::query("UPDATE jobs SET kind = $2 WHERE id = $1::uuid")
+        .bind(job)
+        .bind(kind)
+        .execute(&u.w.pool)
+        .await
+        .unwrap();
+}
+
+fn reconcile_of(held: &[&str]) -> String {
+    let held: Vec<String> = held.iter().map(|id| format!("\"{id}\"")).collect();
+    format!(r#"{{"type":"reconcile","heldJobs":[{}]}}"#, held.join(","))
+}
+
+// R1: a delivered job the agent does not name ends by its kind: a read-only kind failed, any other
+// needsOnSiteRecovery, both with `notHeldByAgent`, and its lock goes with it. A named job, an
+// undelivered one, an ended one and one in another tenant stay; a name that is not a UUID is
+// harmless. The server's needsOnSiteRecovery is final: a later report is stored, not applied.
+#[tokio::test]
+async fn a_reconcile_ends_by_kind_the_delivered_jobs_the_agent_no_longer_holds() {
+    let r = Rig::new().await;
+    let held = own_job(&r.u, &r.u.id, true).await;
+    let writes = own_job(&r.u, &r.u.id, true).await;
+    hold_lock(&r.u, &writes).await;
+    let mut reads = Vec::new();
+    for kind in ["acquire", "identify", "monitorSession", "monitorCapture"] {
+        let job = own_job(&r.u, &r.u.id, true).await;
+        set_kind(&r.u, &job, kind).await;
+        reads.push(job);
+    }
+    let undelivered = own_job(&r.u, &r.u.id, false).await;
+    let ended = own_job(&r.u, &r.u.id, true).await;
+    sqlx::query("UPDATE jobs SET state = 'completed', finished_at = now() WHERE id = $1::uuid")
+        .bind(&ended)
+        .execute(&r.u.w.pool)
+        .await
+        .unwrap();
+    let foreign = own_job(&r.u, &r.u.id, true).await;
+    sqlx::query(
+        "WITH t AS (INSERT INTO tenants (id, name) VALUES (gen_random_uuid(), 'other') \
+             RETURNING id) \
+         UPDATE jobs SET tenant_id = (SELECT id FROM t) WHERE id = $1::uuid",
+    )
+    .bind(&foreign)
+    .execute(&r.u.w.pool)
+    .await
+    .unwrap();
+    let mut client = r.connect().await;
+    send(&mut client, &reconcile_of(&[&held, "not-a-job"])).await;
+    until_line(
+        &r.u,
+        &writes,
+        "needsOnSiteRecovery|notHeldByAgent|-|-|true|false|true",
+    )
+    .await;
+    for job in &reads {
+        until_line(&r.u, job, "failed|notHeldByAgent|-|-|true|false|true").await;
+    }
+    assert_eq!(holders(&r.u).await, "");
+    assert_eq!(line(&r.u, &held).await, "received|-|-|-|false|false|true");
+    assert_eq!(
+        line(&r.u, &undelivered).await,
+        "received|-|-|-|false|false|false"
+    );
+    assert_eq!(line(&r.u, &ended).await, "completed|-|-|-|true|false|true");
+    assert_eq!(
+        line(&r.u, &foreign).await,
+        "received|-|-|-|false|false|true"
+    );
+    // The server's end is final: the agent's late report is stored and acknowledged only.
+    say(&mut client, 1, &writes, "running", "").await;
+    assert_eq!(
+        line(&r.u, &writes).await,
+        "needsOnSiteRecovery|notHeldByAgent|-|-|true|false|true"
+    );
+    assert_eq!(r.counts.applied.load(Ordering::Relaxed), 0);
+    r.finish().await;
+}
+
+// R2: a job whose delivery was acknowledged after the connection began is not judged by the
+// reconcile on that connection, which an earlier delivery's end shows was applied.
+#[tokio::test]
+async fn a_job_delivered_on_the_reconciling_connection_is_not_ended() {
+    let r = Rig::new().await;
+    let earlier = own_job(&r.u, &r.u.id, true).await;
+    let mut client = r.connect().await;
+    heartbeat(&mut client).await;
+    let later = own_job(&r.u, &r.u.id, true).await;
+    send(&mut client, &reconcile_of(&[])).await;
+    until_line(
+        &r.u,
+        &earlier,
+        "needsOnSiteRecovery|notHeldByAgent|-|-|true|false|true",
+    )
+    .await;
+    assert_eq!(line(&r.u, &later).await, "received|-|-|-|false|false|true");
     r.finish().await;
 }

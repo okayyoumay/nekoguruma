@@ -570,7 +570,7 @@ connect`, above) loads the agent key and passes it in.
   no record is `NotRegistered`; a record that does not read, or whose `server_origin` is not
   `http://127.0.0.1` or `http://127.0.0.1:<port>`, is `Record`. Nothing of the record's path or
   content is logged. A record edited while the session runs is not read again.
-- **`Opened::start(key, Collaborators)`** (`Collaborators` holds `intake`, `outbox`, `marks`, `clock`, `ledger` and `log_uploads`) refuses a key whose fingerprint is not the record's
+- **`Opened::start(key, Collaborators)`** (`Collaborators` holds `intake`, `outbox`, `marks`, `clock`, `ledger`, `outcomes` and `log_uploads`) refuses a key whose fingerprint is not the record's
   (`KeyMismatch`), else spawns the task and returns a `Handle`: `stop()`, `stopped()` (resolves
   once both locks are released) and `status()`, a watch of the phase, the heartbeat interval, the
   next delay and `commands_acknowledged` and `commands_rejected`, the job commands answered
@@ -653,6 +653,15 @@ connect`, above) loads the agent key and passes it in.
   write drops the connection, and a stop during a stalled write drops it at once, with no
   answer. A command read after the stop was asked for, or behind the server's Close, is not
   answered.
+- **The reconciliation** (design 5.3, ADR-520 items 2 and 3). Right after `hello` the connection
+  reads the jobs the agent holds: the received-jobs ledger's job IDs whose highest generation the
+  outcome record does not mark as reported (`ReceivedJobs::listed`, `OutcomeRecord::is_reported`),
+  sorted. It then reads the outbox's highest number and its acknowledged one, in that order, and
+  writes `reconcile {heldJobs}` once the server has acknowledged up to that highest number: at
+  once when it already has, otherwise right after the `eventAck` that reaches it. An event
+  appended after the read does not hold it back. It goes once per connection; a connection that
+  ends first has sent none, and the next one reads the list again. An agent that holds more than
+  1024 jobs sends none on that connection and logs a `warn`.
 - **The outbox is sent** on every connection (design 5.3, ADR-478). After `hello` the connection
   writes the pending events in order from the oldest, one `agentEvent` text each, byte for byte
   as stored, and an event appended later at once; it never has more than 64 numbers on the wire

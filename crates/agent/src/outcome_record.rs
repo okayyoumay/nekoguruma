@@ -251,6 +251,11 @@ impl OutcomeRecord {
         Some((standing.state.clone(), standing.reported))
     }
 
+    /// Whether the event of `key`'s end is recorded as in the outbox. From memory.
+    pub fn is_reported(&self, key: &JobKey) -> bool {
+        self.standing(key).is_some_and(|(_, reported)| reported)
+    }
+
     /// Makes the end of `key` in `state` durable, and only then counts it. A job that has ended
     /// already is left as it is: the first end stands. Blocking (file syncs).
     pub fn ended(&self, key: &JobKey, state: &JobState) -> Result<(), RecordError> {

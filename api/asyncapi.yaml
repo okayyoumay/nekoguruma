@@ -445,7 +445,7 @@ components:
                   libraryLoadFailed, unsupportedAbi, runtime32BitMissing, cpuOrKernelNo32Bit,
                   gatewayAuthExpired, ticketExpired, procedure, procedureError, jobRefused, linkNotOpened,
                   exchangeFailed, internal, instructionRejected, instructionKeyRetired, operatorNotAllowed,
-                  instructionNoLongerVerifies and other.
+                  instructionNoLongerVerifies, notHeldByAgent and other.
                   instructionRejected and instructionKeyRetired are the server's, for a job it ends before
                   the agent runs it: the first when the agent refused the delivered command (the detail is the
                   agent's coarse reason), the second when the job's instruction was signed by a key that is
@@ -456,7 +456,10 @@ components:
                   (5.3, 6.6, ADR-483); a restarted agent sends it too, for a job it holds whose operator is not
                   allowed any more (ADR-513). instructionNoLongerVerifies is an agent's code, for a job the agent
                   holds whose recorded instruction no longer verifies, with no detail (ADR-513); the agent sends
-                  it from a restart, and the server keeps it as it keeps the agent's other codes. Only internal asserts a fault of the diagnostic system
+                  it from a restart, and the server keeps it as it keeps the agent's other codes.
+                  notHeldByAgent is the server's, for a read-only job whose delivery the agent had
+                  acknowledged and that its reconcile no longer named (ADR-520 item 4); an agent does
+                  not send it, and one that does gets other. Only internal asserts a fault of the diagnostic system
                   (the agent's, or the server's when it ends a job whose instruction is too large to send);
                   exchangeFailed asserts neither a fault of the vehicle nor of the system, which the
                   communication log tells apart (8.11).
@@ -604,6 +607,13 @@ components:
         events, so that no state reaches the server by two paths (ADR-520). The agent sends it on
         each connection once the server has acknowledged the outbox up to the highest number
         appended when the list was taken, so every report before it is stored when it arrives.
+        An agent that holds more than 1024 jobs sends none on that connection. The server ends
+        each open job of the agent whose delivery was acknowledged before this connection began
+        and that the list leaves out: a read-only kind (acquire, identify, monitorSession,
+        monitorCapture) ends failed and any other kind needsOnSiteRecovery, both with the failure
+        code notHeldByAgent and the job's vehicle lock freed; the job is never sent again
+        (ADR-520 item 4). A reconcile from a connection that is no longer the agent's current one
+        ends nothing.
       payload:
         type: object
         additionalProperties: false

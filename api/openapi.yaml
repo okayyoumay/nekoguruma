@@ -1954,8 +1954,10 @@ components:
         failure:
           type: object
           description: |
-            Present when the job ended as failed or preconditionFailed. The failure's detail is
-            vehicle data and is not part of this resource (design 4.3, ADR-481).
+            Present when the job ended as failed or preconditionFailed, and when the server ended it
+            as needsOnSiteRecovery because its agent no longer held it, with the code notHeldByAgent
+            (5.3, ADR-520 item 4). The failure's detail is vehicle data and is not part of this
+            resource (design 4.3, ADR-481).
           properties:
             code: { type: string, description: The failure code's name (5.6); one the agent sent that the server does not know is other }
             procedureCode: { type: string, description: With code procedure only, the code the procedure gave (1 to 128 bytes) }

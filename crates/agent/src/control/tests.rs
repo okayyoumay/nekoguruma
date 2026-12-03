@@ -51,6 +51,7 @@ use crate::identity::store::{MemoryStore, SecretName};
 use crate::instruction::VerifiedInstruction;
 use crate::log_upload::{Handled as LogHandled, NoLogUploads};
 use crate::outbox::{Kind, Outbox, Probe};
+use crate::outcome_record::OutcomeRecord;
 use crate::received_jobs::ReceivedJobs;
 use crate::registration::{Request as RegisterRequest, register_in};
 use crate::server_http::Timeouts;
@@ -452,6 +453,7 @@ fn job_intake(
     outbox: &SharedOutbox,
     marks: &IssueMark,
     ledger: &ReceivedJobs,
+    outcomes: &OutcomeRecord,
     clock: &Arc<TestClock>,
 ) -> (Arc<crate::intake::JobIntake>, crate::intake::Handle) {
     let uploads = fx.dir.path().join("uploads");
@@ -470,8 +472,7 @@ fn job_intake(
         ),
         marks: marks.clone(),
         clock: clock.clone(),
-        outcomes: crate::outcome_record::OutcomeRecord::open_in(&fx.registration_dir(), AGENT_ID)
-            .unwrap(),
+        outcomes: outcomes.clone(),
         resume: crate::intake::Resume::for_test(
             ledger.clone(),
             &fx.registration_dir(),
@@ -534,6 +535,10 @@ fn open_marks(fx: &Fixture, probe: Option<Probe>) -> IssueMark {
 fn open_ledger(fx: &Fixture, probe: Option<Probe>) -> ReceivedJobs {
     let probe = probe.unwrap_or_else(|| Box::new(|_| Ok(())));
     ReceivedJobs::open_with(&fx.registration_dir(), AGENT_ID, probe).unwrap()
+}
+
+fn open_outcomes(fx: &Fixture) -> OutcomeRecord {
+    OutcomeRecord::open_in(&fx.registration_dir(), AGENT_ID).unwrap()
 }
 
 /// An intake that keeps what it was given: the job ID and the envelope. It can be made to fail
@@ -640,6 +645,8 @@ struct Env {
     marks: Option<IssueMark>,
     /// `None` only while a restart has the ledger closed.
     ledger: Option<ReceivedJobs>,
+    /// `None` only while a restart has the outcome record closed.
+    outcomes: Option<OutcomeRecord>,
     clock: Arc<TestClock>,
     handle: Handle,
     conns: mpsc::UnboundedReceiver<Dialed>,
@@ -741,9 +748,10 @@ impl Env {
         let outbox = open_outbox(&fx, opts.probe);
         let marks = open_marks(&fx, opts.mark_probe);
         let ledger = open_ledger(&fx, opts.ledger_probe);
+        let outcomes = open_outcomes(&fx);
         let clock = TestClock::at(DEVICE_NOW);
         let (session_intake, job_intake): (Arc<dyn Intake>, _) = if opts.job_intake {
-            let (job_intake, handle) = job_intake(&fx, &outbox, &marks, &ledger, &clock);
+            let (job_intake, handle) = job_intake(&fx, &outbox, &marks, &ledger, &outcomes, &clock);
             (job_intake, Some(handle))
         } else {
             (intake.clone(), None)
@@ -758,6 +766,7 @@ impl Env {
             marks: marks.clone(),
             clock: clock.clone(),
             ledger: ledger.clone(),
+            outcomes: outcomes.clone(),
             log_uploads: log_seam.clone(),
         };
         let started = Instant::now();
@@ -774,6 +783,7 @@ impl Env {
             outbox: Some(outbox),
             marks: Some(marks),
             ledger: Some(ledger),
+            outcomes: Some(outcomes),
             clock,
             handle,
             conns: rx,
@@ -815,9 +825,11 @@ impl Env {
         self.outbox = None;
         self.marks = None;
         self.ledger = None;
+        self.outcomes = None;
         let outbox = open_outbox(&self.fx, None);
         let marks = open_marks(&self.fx, mark_probe);
         let ledger = open_ledger(&self.fx, ledger_probe);
+        let outcomes = open_outcomes(&self.fx);
         let seams = Seams {
             dial: self.dial.clone(),
             signer: self.fx.key.clone(),
@@ -828,6 +840,7 @@ impl Env {
             marks: marks.clone(),
             clock: self.clock.clone(),
             ledger: ledger.clone(),
+            outcomes: outcomes.clone(),
             log_uploads: self.log_seam.clone(),
         };
         self.handle = self
@@ -839,6 +852,7 @@ impl Env {
         self.outbox = Some(outbox);
         self.marks = Some(marks);
         self.ledger = Some(ledger);
+        self.outcomes = Some(outcomes);
     }
 
     /// The commands answered `commandAck` and `commandRejected` so far.
@@ -1481,7 +1495,20 @@ enum Got {
     Eof,
 }
 
+/// The next message from the agent, past the `reconcile` it sends once per connection (ADR-520
+/// item 3), which the tests of the reconciliation read with [`got_any`].
 async fn got<S: AsyncRead + AsyncWrite + Unpin>(ws: &mut WebSocketStream<S>) -> (Instant, Got) {
+    loop {
+        let (at, got) = got_any(ws).await;
+        match &got {
+            Got::Text(text) if text.starts_with(r#"{"type":"reconcile""#) => {}
+            _ => return (at, got),
+        }
+    }
+}
+
+/// The next message from the agent, whatever it is.
+async fn got_any<S: AsyncRead + AsyncWrite + Unpin>(ws: &mut WebSocketStream<S>) -> (Instant, Got) {
     let next = tokio::time::timeout(DEADLINE, ws.next())
         .await
         .expect("the agent sent nothing in time");
@@ -1856,6 +1883,7 @@ async fn a7_a_key_with_another_fingerprint_is_a_key_mismatch() {
         marks: open_marks(&fx, None),
         clock: TestClock::at(DEVICE_NOW),
         ledger: open_ledger(&fx, None),
+        outcomes: open_outcomes(&fx),
         log_uploads: Arc::new(NoLogUploads),
     };
     let error = fx.open().unwrap().start_with(&other, seams).unwrap_err();
@@ -1929,6 +1957,7 @@ async fn a11_a_second_open_in_the_same_process_is_already_running() {
         marks: open_marks(&fx, None),
         clock: TestClock::at(DEVICE_NOW),
         ledger: open_ledger(&fx, None),
+        outcomes: open_outcomes(&fx),
         log_uploads: Arc::new(NoLogUploads),
     };
     let handle = first.start_with(&fx.key.public_key(), seams).unwrap();
@@ -1995,6 +2024,7 @@ fn a12_runtime_shutdown_and_an_unstarted_opened_release_both_locks() {
             marks: open_marks(&fx, None),
             clock: TestClock::at(DEVICE_NOW),
             ledger: open_ledger(&fx, None),
+            outcomes: open_outcomes(&fx),
             log_uploads: Arc::new(NoLogUploads),
         };
         let handle = fx
@@ -4117,12 +4147,17 @@ async fn texts(ws: &mut Ws, count: usize) -> Vec<String> {
     out
 }
 
-/// Nothing arrives within `wait` (the paused clock moves on while the test waits).
+/// Nothing but the connection's `reconcile` arrives within `wait` (the paused clock moves on while
+/// the test waits).
 async fn quiet(ws: &mut Ws, wait: u64) {
-    assert!(
-        tokio::time::timeout(secs(wait), ws.next()).await.is_err(),
-        "nothing was to be sent"
-    );
+    let until = tokio::time::Instant::now() + secs(wait);
+    loop {
+        match tokio::time::timeout_at(until, ws.next()).await {
+            Err(_) => return,
+            Ok(Some(Ok(Message::Text(text)))) if text.starts_with(r#"{"type":"reconcile""#) => {}
+            Ok(other) => panic!("nothing was to be sent, got {other:?}"),
+        }
+    }
 }
 
 /// A `jobState` event text whose size makes a few of them fill the outbox.
@@ -5394,6 +5429,7 @@ async fn r1_over_real_loopback_an_exchange_an_upgrade_a_heartbeat_and_a_stop() {
                 marks: open_marks(&fx, None),
                 clock: Arc::new(crate::deadline::SystemClock),
                 ledger: open_ledger(&fx, None),
+                outcomes: open_outcomes(&fx),
                 log_uploads: Arc::new(NoLogUploads),
             },
         )
@@ -5411,6 +5447,13 @@ async fn r1_over_real_loopback_an_exchange_an_upgrade_a_heartbeat_and_a_stop() {
         // A 5 s interval gives a 15 s idle deadline in real time: a stalled CI thread does not
         // trip it.
         ws.send(Message::Text(hello(5).into())).await.unwrap();
+        // The agent holds no job and has appended nothing: its reconcile goes at once (ADR-520
+        // item 3).
+        let message = ws.next().await.unwrap().unwrap();
+        assert_eq!(
+            message,
+            Message::Text(r#"{"type":"reconcile","heldJobs":[]}"#.into())
+        );
         // One heartbeat from the agent after the interval, and one echo from here.
         let message = ws.next().await.unwrap().unwrap();
         assert_eq!(message, Message::Text(HEARTBEAT.into()));
@@ -5455,6 +5498,7 @@ async fn r1_over_real_loopback_a_refused_connection_and_then_the_server_appears(
                 marks: open_marks(&fx, None),
                 clock: Arc::new(crate::deadline::SystemClock),
                 ledger: open_ledger(&fx, None),
+                outcomes: open_outcomes(&fx),
                 log_uploads: Arc::new(NoLogUploads),
             },
         )
@@ -7255,6 +7299,7 @@ async fn i1_an_impostor_on_a_real_port_gets_no_upgrade_and_no_frame_is_read() {
                 marks: open_marks(&fx, None),
                 clock: Arc::new(crate::deadline::SystemClock),
                 ledger: open_ledger(&fx, None),
+                outcomes: open_outcomes(&fx),
                 log_uploads: Arc::new(NoLogUploads),
             },
         )
@@ -7302,6 +7347,7 @@ async fn i1_an_impostor_on_a_real_port_gets_no_upgrade_and_no_frame_is_read() {
                 marks: open_marks(&fx2, None),
                 clock: Arc::new(crate::deadline::SystemClock),
                 ledger: open_ledger(&fx2, None),
+                outcomes: open_outcomes(&fx2),
                 log_uploads: Arc::new(NoLogUploads),
             },
         )
@@ -7610,4 +7656,124 @@ async fn l7_a_log_read_cut_off_by_a_reconnect_frees_the_lock_for_the_next_comman
     );
     let entries = uploads.entries_for_test().await;
     assert_eq!((entries.len(), entries[0].length), (1, 4));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Q. The reconciliation (ADR-520 items 2 and 3): which jobs `reconcile` names, and when it goes.
+
+const HELD_RUNNING: &str = "0194f0a2-7c3e-7d11-8a52-000000000001";
+const HELD_ENDED: &str = "0194f0a2-7c3e-7d11-8a52-000000000002";
+const REPORTED: &str = "0194f0a2-7c3e-7d11-8a52-000000000003";
+
+fn reconcile_text(held: &[&str]) -> String {
+    let held: Vec<String> = held.iter().map(|id| format!("\"{id}\"")).collect();
+    format!(r#"{{"type":"reconcile","heldJobs":[{}]}}"#, held.join(","))
+}
+
+/// The next message, which must be the connection's `reconcile`.
+async fn reconcile_of(ws: &mut Ws) -> String {
+    match got_any(ws).await.1 {
+        Got::Text(text) if text.starts_with(r#"{"type":"reconcile""#) => text,
+        other => panic!("the reconcile is next, got {other:?}"),
+    }
+}
+
+/// Nothing at all arrives within `wait`.
+async fn silent(ws: &mut Ws, wait: u64) {
+    assert!(
+        tokio::time::timeout(secs(wait), ws.next()).await.is_err(),
+        "nothing was to be sent"
+    );
+}
+
+/// The ledger takes three jobs; one has ended and its end is not in the outbox yet, one's end is.
+fn take_three_jobs(env: &Env) {
+    let ledger = env.ledger.as_ref().expect("the ledger is open");
+    let outcomes = env.outcomes.as_ref().expect("the outcome record is open");
+    for job in [HELD_RUNNING, HELD_ENDED, REPORTED] {
+        ledger.record(job, 1, b"envelope").unwrap();
+    }
+    for job in [HELD_ENDED, REPORTED] {
+        outcomes
+            .ended(
+                &crate::journal::JobKey {
+                    job_id: JobId(job.to_owned()),
+                    generation: 1,
+                },
+                &shared_proto::JobState::Completed,
+            )
+            .unwrap();
+    }
+    outcomes
+        .reported(&crate::journal::JobKey {
+            job_id: JobId(REPORTED.to_owned()),
+            generation: 1,
+        })
+        .unwrap();
+}
+
+// Q1: the reconcile names the held jobs, an ended one whose end is not in the outbox among them,
+// and goes only once the server has acknowledged every event appended before it was read; the
+// next connection sends it again, at once when nothing is left to acknowledge.
+#[tokio::test(start_paused = true)]
+async fn q1_the_reconcile_names_the_held_jobs_once_the_events_before_it_are_acknowledged() {
+    let mut env = Env::new();
+    take_three_jobs(&env);
+    for state in ["received", "running"] {
+        env.append(state).await;
+    }
+    let (_, mut ws) = env.connected(60).await;
+    for seq in [1, 2] {
+        let (_, message) = got_any(&mut ws).await;
+        let Got::Text(text) = message else {
+            panic!("an event is next, got {message:?}");
+        };
+        assert!(text.contains(&format!(r#""seq":{seq}"#)), "{text}");
+    }
+    send(&mut ws, &ack(1)).await;
+    silent(&mut ws, 5).await;
+    send(&mut ws, &ack(2)).await;
+    assert_eq!(
+        reconcile_of(&mut ws).await,
+        reconcile_text(&[HELD_RUNNING, HELD_ENDED])
+    );
+    silent(&mut ws, 5).await;
+    drop(ws);
+    let (_, mut ws) = env.connected(60).await;
+    assert_eq!(
+        reconcile_of(&mut ws).await,
+        reconcile_text(&[HELD_RUNNING, HELD_ENDED])
+    );
+}
+
+// Q2: an event appended after the held set was read does not hold the reconcile back.
+#[tokio::test(start_paused = true)]
+async fn q2_an_event_appended_after_the_connection_began_does_not_hold_the_reconcile_back() {
+    let mut env = Env::new();
+    env.append("received").await;
+    let (_, mut ws) = env.connected(60).await;
+    assert_eq!(events(&mut ws, 1).await, [1]);
+    env.append("running").await;
+    assert_eq!(events(&mut ws, 1).await, [2]);
+    send(&mut ws, &ack(1)).await;
+    assert_eq!(reconcile_of(&mut ws).await, reconcile_text(&[]));
+}
+
+// Q3: an agent that holds more jobs than one reconcile names sends none, and says so once.
+#[tokio::test(start_paused = true)]
+async fn q3_more_held_jobs_than_a_reconcile_names_send_none_and_warn() {
+    let mut env = Env::new();
+    let ledger = env.ledger.as_ref().expect("the ledger is open");
+    for n in 0..=shared_proto::MAX_RECONCILE_HELD_JOBS {
+        ledger
+            .record(&format!("0194f0a2-7c3e-7d11-8a52-{n:012x}"), 1, b"envelope")
+            .unwrap();
+    }
+    let (_, mut ws) = env.connected(60).await;
+    silent(&mut ws, 5).await;
+    assert_eq!(
+        env.log
+            .warns("the agent holds more jobs than one reconcile names"),
+        1
+    );
 }

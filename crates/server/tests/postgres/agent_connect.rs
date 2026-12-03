@@ -506,7 +506,19 @@ impl Fixture {
         (shown, cursor)
     }
 
+    /// The agent's next message past its `reconcile`, which it sends once per connection (ADR-520
+    /// item 3) and which [`Fixture::next_any`] reads.
     async fn next(&mut self) -> Inbound {
+        loop {
+            let next = self.next_any().await;
+            if !matches!(next.message, AgentMessage::Reconcile { .. }) {
+                return next;
+            }
+        }
+    }
+
+    /// The agent's next message, whatever it is.
+    async fn next_any(&mut self) -> Inbound {
         tokio::time::timeout(
             LIMIT,
             self.inbox
@@ -647,6 +659,12 @@ async fn a_registered_agent_connects_answers_commands_and_stops_on_a_signal() {
     let mut f = Fixture::new().await;
     let mut agent = f.start_agent();
     f.wait_connected(Some(&mut agent), true).await;
+    // A new agent holds no job and has appended nothing: its reconcile comes first, at once
+    // (ADR-520 item 3).
+    match f.next_any().await.message {
+        AgentMessage::Reconcile { held_jobs } => assert!(held_jobs.is_empty(), "{held_jobs:?}"),
+        other => panic!("reconcile expected, got {other:?}"),
+    }
 
     let good = f.signed_job(false).await;
     let sent = f

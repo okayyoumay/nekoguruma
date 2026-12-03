@@ -439,6 +439,7 @@ async fn run_session<S: WorkerSupply>(
     let intake_uploads = uploads.clone();
     let (intake_outbox, intake_marks) = (outbox.clone(), marks.clone());
     let intake_ledger = ledger.clone();
+    let session_outcomes = outcomes.clone();
     run_opened(
         opened,
         move || agent_key(mode),
@@ -486,6 +487,7 @@ async fn run_session<S: WorkerSupply>(
                     marks,
                     clock: Arc::new(SystemClock),
                     ledger,
+                    outcomes: session_outcomes,
                     log_uploads: Arc::new(log_uploads),
                 },
             )?;

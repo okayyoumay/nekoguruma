@@ -1,0 +1,76 @@
+//! The server's side of the agent's `reconcile` (design 5.3, ADR-520 item 4): the delivered jobs
+//! that the agent no longer holds are ended, never sent again.
+//!
+//! The agent sends `reconcile` once per connection, after the server has acknowledged every event
+//! appended before the agent read the highest number (ADR-520 item 3), so by the time it arrives
+//! every report that explains a job missing from `heldJobs` is stored and applied. A job of the
+//! agent, in the agent's own tenant, is ended when it is open, its delivery was acknowledged before
+//! the connection that carries the `reconcile` began (`delivered_at` before the database's time of
+//! the stamp the connection wrote before it registered, so that a job delivered on this connection
+//! is never judged by a list taken before it), and `heldJobs` does not name it. A read-only kind
+//! ends `failed`, any other `needsOnSiteRecovery`, both with the failure code `notHeldByAgent`,
+//! which marks the end as the server's and so final (a later report does not replace it, unlike an
+//! agent's own needsOnSiteRecovery). Each end deletes the job's own vehicle lock in the same
+//! statement (8.8).
+//!
+//! The judgement needs the connection's start: a `reconcile` from a connection that is no longer
+//! the agent's current one, or whose stamp failed, ends nothing, and the expiry task still bounds
+//! every job (ADR-520 items 2 and 5). A job ID that is not a canonical UUID names no job and is left
+//! out.
+
+use shared_proto::{AgentId, JobId};
+use sqlx::PgPool;
+
+use crate::db::{delete_own_lock, statement_timeouts};
+
+/// `$1` the agent, `$2` the connection's start (seconds since the epoch), `$3` the held job IDs.
+/// The rows are locked in ID order. Answers the ended jobs with their end. The kinds that change
+/// nothing on the vehicle end `failed`; any other kind ends `needsOnSiteRecovery`, since the agent
+/// may have changed the vehicle before its state was lost.
+const END_SQL: &str = concat!(
+    "WITH ended AS ( \
+       UPDATE jobs SET \
+           state = CASE WHEN kind IN ('acquire','identify','monitorSession','monitorCapture') \
+               THEN 'failed' ELSE 'needsOnSiteRecovery' END, \
+           failure_code = 'notHeldByAgent', procedure_code = NULL, failure_detail = NULL, \
+           finished_at = now(), expired_at_deadline = false \
+       WHERE (tenant_id, id) IN ( \
+         SELECT tenant_id, id FROM jobs \
+         WHERE agent_id = $1::uuid \
+           AND tenant_id = (SELECT tenant_id FROM agents WHERE id = $1::uuid) \
+           AND finished_at IS NULL \
+           AND delivered_at < to_timestamp($2::float8) \
+           AND NOT (id = ANY($3::uuid[])) \
+         ORDER BY tenant_id, id FOR UPDATE) \
+       RETURNING tenant_id, id, vin, state), \
+     released AS ( ",
+    delete_own_lock!(),
+    ") \
+     SELECT id::text, state FROM ended ORDER BY id"
+);
+
+/// Ends, in one transaction, every job of `agent` delivered before `since` (the database's time
+/// at which the connection began, in seconds since the epoch) that is open and not in `held`, and
+/// answers each ended job's ID with its end.
+pub(crate) async fn end_not_held(
+    pool: &PgPool,
+    agent: &AgentId,
+    since: f64,
+    held: &[JobId],
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    let held: Vec<&str> = held
+        .iter()
+        .map(|job| job.0.as_str())
+        .filter(|id| shared_proto::is_canonical_uuid(id))
+        .collect();
+    let mut tx = pool.begin().await?;
+    statement_timeouts(&mut tx).await?;
+    let ended: Vec<(String, String)> = sqlx::query_as(END_SQL)
+        .bind(&agent.0)
+        .bind(since)
+        .bind(&held)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(ended)
+}

@@ -1004,7 +1004,9 @@ connection with hyper's `with_upgrades()`.
   deadline. Every write is bounded by `WRITE_TIMEOUT` (10 seconds); one that fails or times out
   ends the connection with no frame.
 - **The stamp (ADR-468 item 11).** One statement, `UPDATE agents SET last_seen_at =
-  GREATEST(last_seen_at, now()) ... RETURNING revoked_at IS NOT NULL`, in a transaction with
+  GREATEST(last_seen_at, now()) ... RETURNING revoked_at IS NOT NULL` and the transaction's `now()`
+  in seconds since the epoch, which the registration keeps as the connection's start (ADR-520
+  item 4), in a transaction with
   `db::statement_timeouts`, inside a 5 second bound (`stamp` in `control.rs`, `db::stamp_agent`).
   At connect it runs after the 101 and before the registration and `hello`, so a client that has
   read `hello` knows it is done. A failure or timeout is one gated warning and the connection
@@ -1106,8 +1108,17 @@ connection with hyper's `with_upgrades()`.
   (`failed`, `instructionRejected`, the agent's reason as the detail); both, and a release, write only while the
   job is neither finished nor delivered and still carries a mark that delivery expects (see above)
   with the attempts that go with it. `logUploadAnswer` messages are handed to the communication-log task
-  (below) and `progress` and `reconcile` messages are dropped with a
-  debug line. The numbered `agentEvent`s are split out of the buffered messages before the
+  (below) and `progress` messages are dropped with a debug line. A `reconcile` (ADR-520 item 4,
+  `reconcile.rs`) waits until the iteration's events are stored, and only each agent's latest
+  one on its current connection waits; it ends, in one transaction, every open job of the agent
+  in its tenant whose `delivered_at` is before the connection's start and that `heldJobs` does
+  not name (an ID that is not a canonical UUID is left out): `acquire`, `identify`,
+  `monitorSession` and `monitorCapture` end `failed`, every other kind `needsOnSiteRecovery`,
+  both with `failure_code = 'notHeldByAgent'`, which makes the end final, and the job's own
+  vehicle lock is deleted in the same statement. Each ended job is one `warn`. A failed write
+  keeps the message for the next tick. The connection's start is the database's time of the
+  connect stamp, which the hub keeps with the connection (`Hub::connected_since`); a
+  `reconcile` whose connection is no longer current, or whose stamp failed, ends nothing. The numbered `agentEvent`s are split out of the buffered messages before the
   answers are applied and stored by `agent_events.rs` (ADR-478 item 6, ADR-479): the answers of
   the iteration are written first, then each agent's events, in the order read, in one
   transaction per agent (at most 64 agents per round). The transaction takes the tenant from the

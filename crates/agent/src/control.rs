@@ -332,6 +332,8 @@ struct Wiring {
     dial: Arc<dyn Dial>,
     signer: Arc<dyn Signer + Send + Sync>,
     random: fn() -> Result<[u8; 32], RandomError>,
+    /// The draw the reconnection wait's jitter takes (ADR-520 item 5).
+    jitter: fn() -> u32,
     record: Record,
     /// The record's instruction key, which the gate verifies against.
     instruction_key: PublicKey,
@@ -517,6 +519,7 @@ struct Seams {
     dial: Arc<dyn Dial>,
     signer: Arc<dyn Signer + Send + Sync>,
     random: fn() -> Result<[u8; 32], RandomError>,
+    jitter: fn() -> u32,
     intake: Arc<dyn Intake>,
     outbox: SharedOutbox,
     marks: IssueMark,
@@ -563,6 +566,7 @@ impl Opened {
             dial: Arc::new(Loopback { port }),
             signer: key.signer(),
             random: shared_crypto::random_32,
+            jitter: backoff::random_draw,
             intake: with.intake,
             outbox: with.outbox,
             marks: with.marks,
@@ -593,6 +597,7 @@ impl Opened {
             dial: Arc::new(PanicDial),
             signer: key.signer(),
             random: shared_crypto::random_32,
+            jitter: backoff::random_draw,
             intake: Arc::new(LogIntake),
             outbox,
             marks,
@@ -626,6 +631,7 @@ impl Opened {
             dial: seams.dial,
             signer: seams.signer,
             random: seams.random,
+            jitter: seams.jitter,
             intake: seams.intake,
             outbox: seams.outbox,
             marks: seams.marks,
@@ -742,8 +748,8 @@ async fn run(wiring: Wiring, stop: Stop, status: StatusTx, ended: Arc<OnceLock<E
                 if lived && how != Fail::Cap {
                     backoff.reset();
                 }
-                let wait = backoff.wait(retry_after);
-                // The wait itself, which a longer Retry-After lengthens.
+                let wait = backoff.wait_jittered(retry_after, (wiring.jitter)());
+                // The wait itself, with its jitter, which a longer Retry-After lengthens.
                 status.waiting(wait);
                 // Never before the close handshake ended: the attempt returns after it.
                 tokio::select! {

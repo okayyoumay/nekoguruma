@@ -22,8 +22,8 @@ use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use server::{AppState, Hasher, Hub, InstructionKey, OperatorSessions, Sessions};
 use shared_proto::{
-    AgentEventKind, AgentEventMessage, AgentMessage, Checkpoint, HmiRequestBody,
-    InstructionRejectReason, JobId, LogUploadOutcome, OpenJob, ServerMessage,
+    AgentEventKind, AgentEventMessage, AgentMessage, HmiRequestBody, InstructionRejectReason,
+    JobId, LogUploadOutcome, ServerMessage,
 };
 use tower::ServiceExt;
 
@@ -537,13 +537,9 @@ samples! { agent_samples, AgentMessage, Sample;
         vec![agent(m.clone(), m)]
     };
     AgentMessage::Reconcile { .. } => vec![agent(
-        AgentMessage::Reconcile { open_jobs: vec![] },
+        AgentMessage::Reconcile { held_jobs: vec![] },
         AgentMessage::Reconcile {
-            open_jobs: vec![OpenJob {
-                job_id: job(),
-                state: "running".into(),
-                checkpoint: Some(Checkpoint { section: Some(1), vin: None, artifact_digest: None }),
-            }],
+            held_jobs: vec![job()],
         },
     )];
 }

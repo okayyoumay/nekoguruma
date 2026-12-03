@@ -729,7 +729,7 @@ mod tests {
             },
         });
         Event::of(inbound(progress, Some("f"))).unwrap_err();
-        let reconcile = AgentMessage::Reconcile { open_jobs: vec![] };
+        let reconcile = AgentMessage::Reconcile { held_jobs: vec![] };
         Event::of(inbound(reconcile, Some("f"))).unwrap_err();
     }
 }

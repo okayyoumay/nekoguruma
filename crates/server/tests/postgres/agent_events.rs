@@ -983,7 +983,7 @@ async fn progress_and_reconcile_messages_are_not_stored_and_do_not_count_as_even
         ),
     )
     .await;
-    send(&mut client, r#"{"type":"reconcile","openJobs":[]}"#).await;
+    send(&mut client, r#"{"type":"reconcile","heldJobs":[]}"#).await;
     send(&mut client, &frame(1)).await;
     assert_eq!(read_ack(&mut client).await, 1);
     assert_eq!(rows(&r.u, &r.u.id).await.len(), 1);

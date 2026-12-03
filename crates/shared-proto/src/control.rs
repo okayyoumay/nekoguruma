@@ -30,6 +30,10 @@ pub const DEFAULT_HEARTBEAT_SECS: u32 = 20;
 pub const MIN_HEARTBEAT_SECS: u32 = 1;
 pub const MAX_HEARTBEAT_SECS: u32 = 60;
 
+/// The most jobs one `reconcile` names (ADR-520 item 2): as many job IDs, each a UUID, stay far
+/// below [`MAX_CONTROL_MESSAGE_LEN`].
+pub const MAX_RECONCILE_HELD_JOBS: usize = 1024;
+
 /// The largest value of `progressPermille`.
 pub const MAX_PROGRESS_PERMILLE: u16 = 1000;
 
@@ -197,8 +201,11 @@ pub enum AgentMessage {
     },
     AgentEvent(AgentEventMessage),
     Heartbeat,
+    /// The jobs the agent holds, sent once the server has acknowledged the outbox up to the
+    /// highest number appended when the list was taken (5.3, ADR-520). A job's state never
+    /// travels here: only the outbox's `jobState` events carry it.
     Reconcile {
-        open_jobs: Vec<OpenJob>,
+        held_jobs: Vec<JobId>,
     },
     /// What the agent did with a `logUploadCommand` (8.11, ADR-508).
     LogUploadAnswer {
@@ -279,28 +286,6 @@ pub struct HmiRequestBody {
     pub template_id: String,
 }
 
-/// One open job in a reconciliation (5.3); only open jobs are sent.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct OpenJob {
-    pub job_id: JobId,
-    pub state: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkpoint: Option<Checkpoint>,
-}
-
-/// Summary for handover to another device (8.2.5).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Checkpoint {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub section: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vin: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artifact_digest: Option<String>,
-}
-
 /// The properties each message of each direction may have, besides `type`. Serde cannot refuse
 /// unknown properties on an internally tagged enum or a flattened one, so the check is made on
 /// the parsed object before the typed read (ADR-466 item 8).
@@ -316,7 +301,7 @@ fn allowed(direction: Direction, ty: &str) -> Option<&'static [&'static str]> {
         (ToAgent, "logUploadCommand") => &["jobId", "generation"],
         (ToServer, "commandAck") => &["commandId"],
         (ToServer, "commandRejected") => &["commandId", "reason"],
-        (ToServer, "reconcile") => &["openJobs"],
+        (ToServer, "reconcile") => &["heldJobs"],
         (ToServer, "logUploadAnswer") => &["jobId", "generation", "outcome"],
         (_, "heartbeat") => &[],
         // The properties of `agentEvent` depend on its `kind`; see `check_keys`.
@@ -466,6 +451,9 @@ impl AgentMessage {
                 Some(_) => Ok(()),
                 None => Err(ControlError::Refused("no seq")),
             },
+            Self::Reconcile { held_jobs } if held_jobs.len() > MAX_RECONCILE_HELD_JOBS => {
+                Err(ControlError::OutOfRange("heldJobs"))
+            }
             _ => Ok(()),
         }
     }
@@ -750,7 +738,9 @@ mod tests {
         for text in [
             r#"{"type":"commandAck","commandId":"c","extra":1}"#,
             r#"{"type":"commandRejected","commandId":"c","reason":"malformed","detail":"x"}"#,
-            r#"{"type":"reconcile","openJobs":[],"agentId":"a"}"#,
+            r#"{"type":"reconcile","heldJobs":[],"agentId":"a"}"#,
+            // The properties a reconciliation had before ADR-520.
+            r#"{"type":"reconcile","openJobs":[]}"#,
             // A property of another kind of event.
             r#"{"type":"agentEvent","seq":1,"kind":"jobState","jobId":"j","state":"running","progressPermille":5}"#,
             r#"{"type":"agentEvent","kind":"progress","jobId":"j","progressPermille":5,"phase":"p","state":"x"}"#,
@@ -761,10 +751,43 @@ mod tests {
                 "{text}"
             );
         }
+        // A reconciliation names at most MAX_RECONCILE_HELD_JOBS jobs.
+        let ids = |n: usize| -> Vec<JobId> {
+            (0..n)
+                .map(|i| JobId(format!("00000000-0000-7000-8000-{i:012}")))
+                .collect()
+        };
+        let full = AgentMessage::Reconcile {
+            held_jobs: ids(MAX_RECONCILE_HELD_JOBS),
+        };
+        let text = full.encode().unwrap();
+        assert!(matches!(
+            AgentMessage::decode(&text).unwrap(),
+            AgentMessage::Reconcile { held_jobs } if held_jobs.len() == MAX_RECONCILE_HELD_JOBS
+        ));
+        let over = AgentMessage::Reconcile {
+            held_jobs: ids(MAX_RECONCILE_HELD_JOBS + 1),
+        };
+        assert!(matches!(
+            over.encode(),
+            Err(ControlError::OutOfRange("heldJobs"))
+        ));
+        let text = format!(
+            r#"{{"type":"reconcile","heldJobs":[{}]}}"#,
+            ids(MAX_RECONCILE_HELD_JOBS + 1)
+                .iter()
+                .map(|id| format!("{:?}", id.0))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(matches!(
+            AgentMessage::decode(&text),
+            Err(ControlError::OutOfRange("heldJobs"))
+        ));
         // Nested payloads.
         for text in [
-            r#"{"type":"reconcile","openJobs":[{"jobId":"j","state":"running","extra":1}]}"#,
-            r#"{"type":"reconcile","openJobs":[{"jobId":"j","state":"running","checkpoint":{"section":1,"extra":1}}]}"#,
+            // A held job is its ID, not an object.
+            r#"{"type":"reconcile","heldJobs":[{"jobId":"j"}]}"#,
             r#"{"type":"agentEvent","seq":1,"kind":"hmiRequest","jobId":"j","hmiRequest":{"requestId":"r","templateId":"t","extra":1}}"#,
         ] {
             assert!(

@@ -1429,7 +1429,7 @@ async fn the_inbox_gives_outcomes_and_events_in_read_order_with_the_agent_and_co
             r#"{{"type":"commandRejected","commandId":"{}","reason":"malformed"}}"#,
             two.command_id
         ),
-        r#"{"type":"reconcile","openJobs":[]}"#.to_owned(),
+        r#"{"type":"reconcile","heldJobs":[]}"#.to_owned(),
     ];
     for body in &bodies {
         client

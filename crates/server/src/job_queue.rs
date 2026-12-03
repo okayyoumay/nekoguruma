@@ -568,18 +568,19 @@ fn split_reconciles(messages: Vec<Inbound>) -> (Vec<Reconcile>, Vec<Inbound>) {
 }
 
 /// Adds `asked` to the waiting `reconcile` messages and keeps, for each agent, only the latest one
-/// whose connection is in `snapshot` (the current connections): only the current connection's
-/// counts, so what waits is bounded by the connected agents whatever an agent sends.
+/// whose connection is in `current` (the hub's current connections, read after the messages were):
+/// only the current connection's counts, so what waits is bounded by the connected agents whatever
+/// an agent sends.
 fn keep_reconciles(
     waiting: &mut Vec<Reconcile>,
     asked: Vec<Reconcile>,
-    snapshot: &[(AgentId, ConnectionId)],
+    current: &[(AgentId, ConnectionId)],
 ) {
     for next in asked {
         waiting.retain(|r| r.agent != next.agent);
         waiting.push(next);
     }
-    waiting.retain(|r| snapshot.contains(&(r.agent.clone(), r.connection)));
+    waiting.retain(|r| current.contains(&(r.agent.clone(), r.connection)));
 }
 
 /// Applies the waiting `reconcile` messages in order, one transaction each (ADR-520 item 4). One
@@ -858,7 +859,12 @@ pub(crate) async fn run(
             let (numbered, others) = split_events(std::mem::take(&mut held));
             let others = forward_log_answers(answers.as_ref(), &answer_gate, others);
             let (asked, others) = split_reconciles(others);
-            keep_reconciles(&mut reconciles, asked, &snapshot);
+            // The hub as it is now, after the inbox was read: a message always comes from a
+            // connection that registered before it was read, so a connection that registered after
+            // `snapshot` was taken is current here, and its only reconcile is kept.
+            if !asked.is_empty() || !reconciles.is_empty() {
+                keep_reconciles(&mut reconciles, asked, &hub.connected());
+            }
             if let Some(counts) = &counts {
                 counts
                     .seen

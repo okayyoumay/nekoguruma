@@ -760,8 +760,8 @@ impl<'a> Resolver<'a> {
             (Some(FieldType::Uint), Some(bits)) if bits <= 64 => bits < 64 && number >> bits != 0,
             (Some(FieldType::Int), Some(bits)) if bits <= 64 && !expected.is_empty() => {
                 // Sign-extend from the width the value is written in, then check the range.
-                let shift = 64 - 8 * expected.len() as u32;
-                let value = ((number << shift) as i64) >> shift;
+                let shift = 64 - 8 * expected.len();
+                let value = (number << shift).cast_signed() >> shift;
                 bits < 64 && (value < -(1i64 << (bits - 1)) || value >= 1i64 << (bits - 1))
             }
             (Some(FieldType::Bytes), Some(bits)) => expected.len() > (bits / 8) as usize,
@@ -959,10 +959,7 @@ impl<'a> Resolver<'a> {
                 ConversionKind::TextTable { .. } => {
                     self.limits(
                         row,
-                        |c| {
-                            values::integer(c, true, i64::MIN.into(), i64::MAX.into())
-                                .map(|v| v as i64)
-                        },
+                        |c| values::integer_in(c, true, i64::MIN, i64::MAX),
                         |a, b| a <= b,
                     );
                     if row.text.is_none() {

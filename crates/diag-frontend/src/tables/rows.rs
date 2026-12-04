@@ -14,31 +14,31 @@ pub type Line = u32;
 /// The variants a scoped row belongs to: empty means every variant.
 pub type Scope = Vec<String>;
 
-fn unsigned(min: i128, max: i128) -> impl Fn(&str) -> Parsed<i128> {
-    move |cell| values::integer(cell, false, min, max)
-}
-
 fn as_u8(min: u8, max: u8) -> impl Fn(&str) -> Parsed<u8> {
-    move |cell| values::integer(cell, false, min.into(), max.into()).map(|v| v as u8)
+    move |cell| values::integer_in(cell, false, min, max)
 }
 
 /// The largest CAN identifier a protocol row takes: the agent's link sets 11-bit ones only
 /// (`diag_ir::link`, ADR-406).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the assertion above the cast bounds the identifier by u16::MAX; TryFrom is not const"
+)]
 const MAX_CAN_ID: u16 = {
     assert!(diag_ir::link::MAX_CAN_ID <= u16::MAX as u32);
     diag_ir::link::MAX_CAN_ID as u16
 };
 
 fn as_u16(max: u16) -> impl Fn(&str) -> Parsed<u16> {
-    move |cell| values::integer(cell, false, 0, max.into()).map(|v| v as u16)
+    move |cell| values::integer_in(cell, false, 0, max)
 }
 
 fn as_u32(min: u32) -> impl Fn(&str) -> Parsed<u32> {
-    move |cell| values::integer(cell, false, min.into(), u32::MAX.into()).map(|v| v as u32)
+    move |cell| values::integer_in(cell, false, min, u32::MAX)
 }
 
 fn as_u64(min: u64) -> impl Fn(&str) -> Parsed<u64> {
-    move |cell| values::integer(cell, false, min.into(), u64::MAX.into()).map(|v| v as u64)
+    move |cell| values::integer_in(cell, false, min, u64::MAX)
 }
 
 fn names(cell: &str) -> Parsed<Vec<String>> {
@@ -121,7 +121,7 @@ pub(crate) fn variant_patterns(sheet: &Sheet, errors: &mut Errors) -> Vec<Varian
         let field = row.required(e, "field", values::name);
         let expected = row.required(e, "expected", values::bytes);
         let pattern = row.or(e, "pattern", 1, |cell| {
-            values::integer(cell, false, 1, u16::MAX.into()).map(|v| v as u16)
+            values::integer_in(cell, false, 1, u16::MAX)
         });
         Some(VariantPatternRow {
             line: row.line,
@@ -248,7 +248,7 @@ pub(crate) fn comparams(sheet: &Sheet, errors: &mut Errors) -> Vec<ComParamRow> 
         let protocol = row.required(e, "protocol", values::text);
         let name = row.required(e, "name", values::text);
         let value = row.required(e, "value", |c| {
-            values::integer(c, false, 0, u32::MAX.into()).map(|v| v as i64)
+            values::integer_in(c, false, 0, u32::MAX).map(i64::from)
         });
         Some(ComParamRow {
             line: row.line,
@@ -843,7 +843,9 @@ pub(crate) const DTCS: Spec = Spec {
 pub(crate) fn dtcs(sheet: &Sheet, errors: &mut Errors) -> Vec<DtcRow> {
     sheet.rows(errors, |row, e| {
         let variants = scope(row, e);
-        let code = row.required(e, "code", unsigned(0, 0xFF_FFFF));
+        let code = row.required(e, "code", |c| {
+            values::integer_in(c, false, 0, 0xFF_FFFF_u32)
+        });
         let display = row.required(e, "display", values::text);
         let text = row.optional(e, "text", values::key);
         let status = row.required(e, "status", values::name);
@@ -852,7 +854,7 @@ pub(crate) fn dtcs(sheet: &Sheet, errors: &mut Errors) -> Vec<DtcRow> {
         Some(DtcRow {
             line: row.line,
             variants: variants?,
-            code: code? as u32,
+            code: code?,
             display: display?,
             text: text.ok()?,
             status: status?,
@@ -1197,12 +1199,8 @@ pub(crate) fn preconditions(sheet: &Sheet, errors: &mut Errors) -> Vec<Precondit
                     | PreconditionKind::Engine
             )
         );
-        let (min, max) = if flag {
-            (0, 1)
-        } else {
-            (i64::MIN.into(), i64::MAX.into())
-        };
-        let bound = |c: &str| values::integer(c, true, min, max).map(|v| v as i64);
+        let (min, max) = if flag { (0, 1) } else { (i64::MIN, i64::MAX) };
+        let bound = |c: &str| values::integer_in(c, true, min, max);
         let lower = row.required(e, "lower", bound);
         let upper = row.required(e, "upper", bound);
         if let (Some(lower), Some(upper)) = (lower, upper)
@@ -1450,7 +1448,7 @@ pub(crate) fn fields(sheet: &Sheet, errors: &mut Errors) -> Vec<FieldRow> {
         let container = row.required(e, "container", container);
         let name = row.required(e, "name", values::name);
         let byte = row.optional(e, "byte", |c| {
-            values::integer(c, false, 0, (1 << 29) - 1).map(|v| v as u32)
+            values::integer_in(c, false, 0, (1 << 29) - 1_u32)
         });
         let bit = row.or(e, "bit", 0, as_u8(0, 7));
         let shape = row.optional(e, "shape", |c| {
@@ -1654,7 +1652,7 @@ pub(crate) fn repeats(sheet: &Sheet, errors: &mut Errors) -> Vec<RepeatRow> {
                     Some(bits) if bits < 64 => (1u64 << bits) - 1,
                     _ => u64::MAX,
                 };
-                let limit = |c: &str| values::integer(c, false, 0, max.into()).map(|v| v as u64);
+                let limit = |c: &str| values::integer_in(c, false, 0, max);
                 let lower = row.required(e, "marker_lower", limit);
                 let upper = row.optional(e, "marker_upper", limit);
                 // The limits are compared even when the width is wrong.

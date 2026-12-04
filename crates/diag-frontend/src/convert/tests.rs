@@ -456,7 +456,9 @@ impl diag_ir::DiagHost for Recording {
 
     fn service_request(&mut self, service: u16, payload: &[u8]) -> Result<Vec<u8>, NotSent> {
         self.0.push((service, payload.to_vec()));
-        Ok(vec![service as u8 + 0x40])
+        Ok(vec![
+            u8::try_from(service).expect("a one-byte service id") + 0x40,
+        ])
     }
     fn send_receive(&mut self, _: u32, _: &[u8]) -> Result<Vec<u8>, NotSent> {
         Err(NotSent)
@@ -2189,4 +2191,15 @@ fn every_document_carries_the_definition_s_identifier() {
             .iter()
             .all(|document| document.definition_id.is_none())
     );
+}
+
+#[test]
+fn select_case_limits_are_stored_bit_for_bit_in_int64() {
+    use super::services::int64_bits;
+    assert_eq!(int64_bits(0), 0);
+    assert_eq!(int64_bits(-1), -1);
+    assert_eq!(int64_bits(i128::from(i64::MIN)), i64::MIN);
+    assert_eq!(int64_bits(i128::from(i64::MAX)), i64::MAX);
+    assert_eq!(int64_bits(1 << 63), i64::MIN);
+    assert_eq!(int64_bits(i128::from(u64::MAX)), -1);
 }

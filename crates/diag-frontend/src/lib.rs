@@ -4,12 +4,6 @@
 //! checked tables into the IR declaration part, [`star`] checks a Starlark procedure against
 //! the subset (`docs/starlark-subset.md`), and [`profile`] holds the application-layer profiles
 //! the protocol-neutral calls expand through (ADR-309, ADR-314).
-#![expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    reason = "staged adoption, ADR-502"
-)]
 
 pub mod convert;
 pub mod profile;

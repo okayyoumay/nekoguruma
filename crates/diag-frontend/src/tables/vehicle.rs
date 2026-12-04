@@ -328,7 +328,7 @@ fn read(
             let component = row.required(e, "component", component);
             let value = row.required(e, "value", values::text);
             let position = |cell: &str| {
-                values::integer(cell, false, 1, VIN_LENGTH.into()).map(|value| value as u8)
+                values::integer_in(cell, false, 1, VIN_LENGTH)
             };
             let start = row.required(e, "start", position);
             let end = row.required(e, "end", position);
@@ -394,7 +394,7 @@ fn read(
         entry_definitions: sheets[ENTRY_DEFINITIONS.file].rows(e, |row, e| {
             let role = row.required(e, "role", values::name);
             let order = row.required(e, "order", |cell| {
-                values::integer(cell, false, 1, u16::MAX.into()).map(|value| value as u16)
+                values::integer_in(cell, false, 1, u16::MAX)
             });
             let definition = row.required(e, "definition", values::name);
             Some(EntryDefinitionRow {

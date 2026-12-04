@@ -54,6 +54,18 @@ pub(crate) fn integer(cell: &str, signed: bool, min: i128, max: i128) -> Parsed<
     }
 }
 
+/// [`integer`] in `min..=max` of the integer type `T`, which holds the whole range, so the
+/// parsed value converts without loss. A range wider than `T` cannot happen, since both bounds
+/// are `T`.
+pub(crate) fn integer_in<T>(cell: &str, signed: bool, min: T, max: T) -> Parsed<T>
+where
+    T: Copy + Into<i128> + TryFrom<i128>,
+    <T as TryFrom<i128>>::Error: std::fmt::Display,
+{
+    let value = integer(cell, signed, min.into(), max.into())?;
+    T::try_from(value).map_err(|e| format!("{cell} does not fit the column's type: {e}"))
+}
+
 /// A finite decimal float: an optional `-`, digits, an optional fraction with digits on both
 /// sides of the `.`, and an optional exponent.
 pub(crate) fn float(cell: &str) -> Parsed<f64> {
@@ -339,5 +351,23 @@ mod tests {
         );
         assert_eq!(list("1;1", false, float), Ok(vec![1.0, 1.0]));
         boolean("Yes").unwrap_err();
+    }
+
+    #[test]
+    fn typed_integers_keep_their_value_and_range() {
+        assert_eq!(integer_in("255", false, 0u8, u8::MAX), Ok(255));
+        assert_eq!(integer_in("0xFFFF", false, 1u16, u16::MAX), Ok(u16::MAX));
+        assert_eq!(
+            integer_in("-9223372036854775808", true, i64::MIN, i64::MAX),
+            Ok(i64::MIN)
+        );
+        assert_eq!(
+            integer_in("18446744073709551615", false, 0u64, u64::MAX),
+            Ok(u64::MAX)
+        );
+        integer_in("256", false, 0u8, u8::MAX).unwrap_err();
+        integer_in("0", false, 1u16, u16::MAX).unwrap_err();
+        integer_in("-1", false, 0u32, u32::MAX).unwrap_err();
+        integer_in("9223372036854775808", true, i64::MIN, i64::MAX).unwrap_err();
     }
 }

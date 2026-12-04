@@ -320,8 +320,9 @@ fn logs_of(program: &Program, message: &str) -> Vec<u32> {
         .constants
         .iter()
         .position(|c| c == message.as_bytes())
-        .expect("the message is a constant") as u32;
-    (0..program.code.len() as u32)
+        .expect("the message is a constant");
+    let index = to_u32(index);
+    (0..to_u32(program.code.len()))
         .filter(
             |&pc| matches!(program.code[pc as usize], Op::Log { message, .. } if message == index),
         )
@@ -342,7 +343,7 @@ fn jumps_stay_in_their_copies(program: &Program) {
     let mut jumps = 0;
     for (pc, op) in program.code.iter().enumerate() {
         if let Op::Jump(target) | Op::JumpIfFalse(target) = op {
-            assert_eq!(covering(pc as u32), covering(*target), "jump at {pc}");
+            assert_eq!(covering(to_u32(pc)), covering(*target), "jump at {pc}");
             jumps += 1;
         }
     }
@@ -360,13 +361,13 @@ fn calls_to(program: &Program, message: &str) -> Vec<(bool, bool)> {
         .filter_map(|(pc, op)| match op {
             // The copy entered at `target` holds a log before its first `Ret`.
             Op::Call(target) => {
-                let end = (*target..program.code.len() as u32)
+                let end = (*target..to_u32(program.code.len()))
                     .find(|&at| matches!(program.code[at as usize], Op::Ret))?;
                 logs.iter()
                     .any(|&log| (*target..end).contains(&log))
                     .then(|| {
                         (
-                            !in_a_section(program, pc as u32).is_empty(),
+                            !in_a_section(program, to_u32(pc)).is_empty(),
                             !in_a_section(program, *target).is_empty(),
                         )
                     })
@@ -412,7 +413,7 @@ fn assert_sections_split(program: &Program) {
             _ => panic!("one primitive at most: {section:?}"),
         }
     }
-    for pc in (0..program.code.len() as u32).filter(|&pc| primitive(pc)) {
+    for pc in (0..to_u32(program.code.len())).filter(|&pc| primitive(pc)) {
         let [section] = in_a_section(program, pc)[..] else {
             panic!("exactly one section covers the primitive at {pc}");
         };
@@ -429,7 +430,7 @@ fn assert_sections_split(program: &Program) {
 
 /// The primitives of `program` in pc order, each with the idempotency of its section.
 fn primitives_of(program: &Program) -> Vec<String> {
-    (0..program.code.len() as u32)
+    (0..to_u32(program.code.len()))
         .filter(|&pc| program.code[pc as usize].is_diagnostic_primitive())
         .map(|pc| {
             let [section] = in_a_section(program, pc)[..] else {
@@ -724,7 +725,7 @@ def main():
     program.validate().expect("valid");
     assert_sections_split(&program);
     // Two copies of `helper`: each has the annotation on its wait and the default on its log.
-    let found: Vec<(String, String, u32)> = (0..program.code.len() as u32)
+    let found: Vec<(String, String, u32)> = (0..to_u32(program.code.len()))
         .filter(|&pc| program.code[pc as usize].is_diagnostic_primitive())
         .map(|pc| {
             let [section] = in_a_section(&program, pc)[..] else {
@@ -841,7 +842,9 @@ def main():
         .code
         .iter()
         .enumerate()
-        .filter(|(pc, op)| matches!(op, Op::Call(at) if in_section(*at) && !in_section(*pc as u32)))
+        .filter(
+            |(pc, op)| matches!(op, Op::Call(at) if in_section(*at) && !in_section(to_u32(*pc))),
+        )
         .count();
     assert_eq!(calls, 2);
     assert_eq!(run(source), Ok(None));
@@ -929,7 +932,7 @@ fn sections_need_at_most_a_thousand_copies() {
         .enumerate()
         .filter(|(_, line)| *line == "    h498()")
         .last()
-        .map(|(at, _)| at as u32 + 1)
+        .map(|(at, _)| to_u32(at) + 1)
         .unwrap();
     assert_eq!(found, vec![(StarCode::SpecializationLimit, call_line)]);
 }
@@ -3287,7 +3290,7 @@ def main():
         program
             .sections
             .iter()
-            .all(|s| !(s.start_pc..s.end_pc).contains(&(read_at as u32)))
+            .all(|s| !(s.start_pc..s.end_pc).contains(&to_u32(read_at)))
     );
     program.validate().expect("valid");
 }
@@ -3417,7 +3420,7 @@ def main():
         .position(|op| matches!(op, Op::Call(_)))
         .expect("a call");
     assert!(call < ret, "main's call comes before its Ret");
-    assert_eq!(program.code[call], Op::Call(ret as u32 + 1));
+    assert_eq!(program.code[call], Op::Call(to_u32(ret) + 1));
     assert!(program.code[..call].iter().any(Op::is_diagnostic_primitive));
     assert!(!program.code.iter().any(|op| matches!(op, Op::Call(0))));
     // The source map starts at pc 0 with `main`'s first statement (line 5).
@@ -3436,7 +3439,8 @@ fn a_validate_refusal_naming_a_pc_is_plan_invalid_at_its_span() {
     let program = lowered(source).expect("lowers");
     let module = &checked.module;
     let base = module.statement().span.begin().get();
-    let second = source.find("diag.wait(2)").expect("the second call") as u32;
+    let second = source.find("diag.wait(2)").expect("the second call");
+    let second = to_u32(second);
     let spans = vec![
         Span::new(
             starlark_syntax::codemap::Pos::new(base),
@@ -3778,7 +3782,8 @@ fn a_flash_plan_lowers_with_its_recovery_plan_and_a_transfer_outside_one_is_refu
 fn position(program: &Program, from: usize, is: impl Fn(&Op) -> bool) -> u32 {
     (from..program.code.len())
         .find(|&pc| is(&program.code[pc]))
-        .expect("the instruction") as u32
+        .map(to_u32)
+        .expect("the instruction")
 }
 
 #[test]
@@ -3812,7 +3817,7 @@ fn a_plan_is_laid_out_at_its_call_with_boundaries_derived_from_the_code() {
             entry_pc: 0,
             erase_pc: download,
             transfer_exit_pc: exit,
-            post_transfer_end_pc: program.code.len() as u32 - 1,
+            post_transfer_end_pc: to_u32(program.code.len()) - 1,
         }
     );
     // The default recovery point is the erase point; the rest comes from the session's row.
@@ -4059,7 +4064,7 @@ def scale(a, b):
     );
     assert_eq!(
         boundaries.post_transfer_end_pc,
-        program.code.len() as u32 - 1
+        to_u32(program.code.len()) - 1
     );
     assert_eq!(
         program.flash[0].recovery_required,
@@ -4173,7 +4178,7 @@ def hold(n):
     assert!(range.contains(&(held.last().expect("pieces").end_pc as usize - 1)));
     // The wait and the log inside each have a one-instruction section of the function, and one
     // of the plan: the plan stays uninterruptible over the whole expansion.
-    for pc in 0..program.code.len() as u32 {
+    for pc in 0..to_u32(program.code.len()) {
         if !range.contains(&(pc as usize)) {
             continue;
         }
@@ -4306,8 +4311,8 @@ fn line_of(source: &str, needle: &str) -> u32 {
     source
         .lines()
         .position(|line| line.contains(needle))
-        .expect("the line") as u32
-        + 1
+        .map(|at| to_u32(at) + 1)
+        .expect("the line")
 }
 
 /// The log calls of `calls`, as `log <level> <text>`.
@@ -4704,7 +4709,7 @@ def outer():
         found.sort();
         found
     };
-    let waits: Vec<u32> = (0..program.code.len() as u32)
+    let waits: Vec<u32> = (0..to_u32(program.code.len()))
         .filter(|&pc| matches!(program.code[pc as usize], Op::Wait { .. }))
         .collect();
     // The waits of `outer` lie in the plan's and in `outer`'s sections, the inner one also in
@@ -4858,7 +4863,7 @@ fn a_value_that_does_not_fit_the_format_widths_is_not_lowerable() {
 
 #[test]
 fn a_block_size_above_what_a_transfer_takes_is_not_lowerable() {
-    let most = diag_ir::MAX_BYTES_LEN as u32 - 2;
+    let most = to_u32(diag_ir::MAX_BYTES_LEN) - 2;
     // The largest block size lowers (one block of that size); one more does not.
     lower_plan(PLAN_NO_ERASE, vec![segment(u64::from(most), most, 0x44, 0)]).expect("lowers");
     // Only the longest block that exists counts: a block size above the length is one block.
@@ -4880,7 +4885,7 @@ fn more_blocks_than_the_journal_numbers_are_not_lowerable() {
     // 2^32 - 1 blocks of one byte lower; 2^32 do not (the length fits six bytes).
     let blocks = u64::from(u32::MAX);
     let program = lower_plan(PLAN_NO_ERASE, vec![segment(blocks, 1, 0x64, 0)]).expect("lowers");
-    assert!(program.code.contains(&Op::PushI64(blocks as i64)));
+    assert!(program.code.contains(&Op::PushI64(blocks.cast_signed())));
     let errors =
         lower_plan(PLAN_NO_ERASE, vec![segment(blocks + 1, 1, 0x64, 0)]).expect_err("refused");
     assert_eq!(

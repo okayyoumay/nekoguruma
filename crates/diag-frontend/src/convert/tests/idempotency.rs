@@ -29,7 +29,7 @@ fn idempotency_in(files: Vec<(String, Vec<u8>)>, source: &str) -> Vec<String> {
         .iter()
         .map(|program| {
             program.validate().expect("valid");
-            (0..program.code.len() as u32)
+            (0..u32::try_from(program.code.len()).expect("a pc fits u32"))
                 .filter(|&pc| program.code[pc as usize].is_diagnostic_primitive())
                 .map(|pc| {
                     let covering: Vec<_> = program

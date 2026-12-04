@@ -73,7 +73,7 @@ def main():
             },
             Annotation::Idempotency {
                 line: 11,
-                statement_at: source.find("diag.flash_transfer").unwrap() as u32,
+                statement_at: to_u32(source.find("diag.flash_transfer").unwrap()),
                 value: Idempotency::CheckState
             },
             Annotation::MaxIterations {
@@ -874,7 +874,7 @@ fn loops_that_reset_each_others_bindings_stay_cheap() {
     for level in 0..=depth {
         source.push_str(&format!("    v{level} = 0\n"));
     }
-    let mut lines = 2 + depth as u32 + 1;
+    let mut lines = 2 + to_u32(depth) + 1;
     for level in 0..depth {
         let indent = "    ".repeat(level + 1);
         source.push_str(&format!(
@@ -945,7 +945,7 @@ fn only_one_comment_marker_starts_an_annotation() {
         checked.annotations,
         [Annotation::Idempotency {
             line: 4,
-            statement_at: source.find("diag.wait").unwrap() as u32,
+            statement_at: to_u32(source.find("diag.wait").unwrap()),
             value: Idempotency::CheckState
         }]
     );
@@ -1560,7 +1560,7 @@ fn a_hundred_thousand_levels_are_refused() {
     assert_eq!(errors[0].code, StarCode::NestingTooDeep);
     assert_eq!(
         (errors[0].line, errors[0].column),
-        (2, 9 + MAX_BRACKET_DEPTH as u32)
+        (2, 9 + to_u32(MAX_BRACKET_DEPTH))
     );
     assert!(errors[0].hint.contains("brackets"), "{}", errors[0].hint);
 }
@@ -1642,7 +1642,7 @@ fn a_valid_flash_plan_passes_with_its_annotations() {
             line: 4,
             def: 3,
             span: span(&checked, 4).unwrap(),
-            statement_at: PLAN.find("diag.routine").unwrap() as u32
+            statement_at: to_u32(PLAN.find("diag.routine").unwrap())
         }
     );
     // Every attribute, in any order, and `@recoveryRequired` on a statement of the plan.

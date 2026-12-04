@@ -747,6 +747,12 @@ blocking task.
   makes a job's end durable (`OutcomeRecord::watch_ends`) and every 5 minutes, and publishes it
   only when it differs from the last one. A build that panics is logged and tried at the next
   occasion.
+- **A supplied session** (`connect::run_with`, the `harness-worker` feature): the session sends
+  the report its caller gives and never rebuilds it, since the agent's own report judges the
+  workers beside its executable, which the caller's supply replaces. `capabilities::supplied`
+  makes one: the platform and IR schema version as above, no workers, and each VCI the caller
+  serves loadable through its API. Without it the server would hold every job of a hardware
+  check (design 9.5, ADR-521 item 6).
 
 ## Start deadline
 
@@ -2569,7 +2575,7 @@ launches the worker build for the VCI's API and owns its process, which the shel
 job ends. The intake and the control-channel session are generic over the supply, and
 `connect::run` uses `LaunchedWorkers` with the registration definitions' lookup. With the
 `harness-worker` cargo feature, which only `ngr-hw-checks` turns on, `connect::run_with` runs the
-same session with a supply and a VCI lookup the caller gives, and `vci_shell::Supplied::not_owned`
+same session with a supply, a VCI lookup and a capabilities report the caller gives, and `vci_shell::Supplied::not_owned`
 builds a worker the supply keeps: the hardware harness hands every job its guarded client that
 way (design 13.5 "Guarded VCI access"), and `Supplied::with_margins` the VCI's margins its profile
 gives, which the job then takes instead of the defaults. The shell stops no such worker (`WorkerEnd::NotOwned`);

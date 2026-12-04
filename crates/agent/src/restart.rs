@@ -1441,13 +1441,32 @@ fn passive_wait(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called on the job's thread once a quiet wait has passed its first cancel check and
+    /// before it sleeps, so that a test can make a cancel arrive inside the wait without
+    /// racing a timer.
+    pub(crate) static ON_QUIET_WAIT: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Sleeps for `total` in steps of `poll`, sending nothing. A cancel, checked at the start of
 /// every step and when `total` is zero, ends it in [`JobError::Cancelled`].
 fn wait_quietly(total: Duration, poll: Duration, cancelled: &AtomicBool) -> Result<(), JobError> {
     let deadline = Instant::now() + total;
+    #[cfg(test)]
+    let mut first_step = true;
     loop {
         if cancelled.load(Ordering::Relaxed) {
             return Err(JobError::Cancelled);
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut first_step) {
+            ON_QUIET_WAIT.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().as_mut() {
+                    hook();
+                }
+            });
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {

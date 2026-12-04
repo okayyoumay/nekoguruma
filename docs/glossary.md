@@ -363,6 +363,9 @@ The server's storage of large objects: a bucket of an S3-compatible server, whic
 **Object cache** (agent, design 4.1, 8.2.6, 14.3, ADR-497)  
 The agent's directory `<state>/objects/` of the IR documents and artifacts it fetched through the data channel's download route: `documents/<hex>` and `artifacts/<hex>`, named by SHA-256, plus `tmp/` for a download in progress. A download is renamed into place only when it hashes to the instruction's hash, and every load hashes the file again and deletes one that no longer matches. It is shared across jobs, owner-only and guarded by one directory lock per state root, and nothing evicts it yet. See **Data channel**.
 
+**Offline kit** (design 5.7.2, ADR-523)  
+A signed set of read-only procedures, with the vehicle and ECU definitions that select them, that the server issues to the owner of a personal-preset agent while it is online. Offline, the agent runs them on any vehicle from the cached UI, for 24 hours or 100 runs at most, and the server records each run as an offline `acquire` job on reconnection.
+
 **Open outcome** (design 5.6, ADR-475)  
 The end of a run that does not end its job: the agent reports no terminal state, and the job is resumed as after a crash until it completes or its resume limits end it as needing on-site recovery. See **Journal standing**.
 

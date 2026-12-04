@@ -3,7 +3,8 @@
 //! Production opens a TCP stream to `127.0.0.1:<port>` and nothing else: the address is a
 //! literal, so no name is resolved (ADR-456, ADR-470). Tests hand the loop one end of an
 //! in-memory duplex pipe instead, so the whole session runs against an in-process fake server on
-//! a paused clock.
+//! a paused clock. A debug agent can be made to cut or slow its connections for a test
+//! ([`fault`], ADR-522).
 
 use std::future::Future;
 use std::io;
@@ -13,6 +14,9 @@ use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
+
+#[cfg(debug_assertions)]
+pub(crate) mod fault;
 
 /// A byte stream the session runs HTTP or WebSocket over.
 pub(crate) trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -41,12 +45,39 @@ pub(crate) struct LoopbackPorts;
 
 impl PortDial for LoopbackPorts {
     fn dial_port(&self, port: u16) -> Dialled<'_> {
-        Box::pin(async move {
-            let stream = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await?;
-            // A heartbeat is a few bytes; do not hold it back. A failure here changes nothing.
-            let _ = stream.set_nodelay(true);
-            Ok(Box::new(stream) as Stream)
-        })
+        // A debug agent goes through the test's fault file when one is named (ADR-522).
+        #[cfg(debug_assertions)]
+        let faults = fault::fault_file(&|name| std::env::var_os(name));
+        #[cfg(not(debug_assertions))]
+        let faults = None;
+        Box::pin(dial_loopback(port, faults))
+    }
+}
+
+/// [`LoopbackPorts`]'s connect, through the fault file `faults` names when there is one (always
+/// none in a release build).
+async fn dial_loopback(port: u16, faults: Option<std::path::PathBuf>) -> io::Result<Stream> {
+    #[cfg(debug_assertions)]
+    if faults
+        .as_deref()
+        .is_some_and(|file| fault::refuses(file, port))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "the connection was refused by a test fault (ADR-522)",
+        ));
+    }
+    let stream = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await?;
+    // A heartbeat is a few bytes; do not hold it back. A failure here changes nothing.
+    let _ = stream.set_nodelay(true);
+    match faults {
+        #[cfg(debug_assertions)]
+        Some(file) => Ok(Box::new(fault::FaultStream::new(
+            Box::new(stream),
+            file,
+            port,
+        ))),
+        _ => Ok(Box::new(stream)),
     }
 }
 

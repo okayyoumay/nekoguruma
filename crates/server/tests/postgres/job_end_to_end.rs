@@ -18,6 +18,10 @@
 //! profile serves only requests that name the listener's own `127.0.0.1` port (design 13.3), and
 //! the server's answer proof rests on no other socket listening there (ADR-504).
 //!
+//! A fourth test cuts and slows the agent's own connections while it runs the two jobs, with the
+//! debug agent's fault file (design 13.4; ADR-522): the server and its listener stay as they are,
+//! and the agent sees a reset link and a slow one, to the server and to the object server.
+//!
 //! The agent is a copy of the built binary with a `workers` directory beside it, which is where
 //! `connect` looks for workers. A debug agent takes the simulator's registration definition and
 //! the simulator's files from its environment, so this module is compiled in debug builds, and on
@@ -113,6 +117,18 @@ impl Sim {
 
     fn control_dir(&self) -> PathBuf {
         self.root.path().join("control")
+    }
+
+    /// The agent's fault file (ADR-522); until a test writes it, there is no fault.
+    fn faults(&self) -> PathBuf {
+        self.root.path().join("net-faults")
+    }
+
+    /// Replaces the fault file's text in one step, so the agent never reads half of it.
+    fn set_faults(&self, text: &str) {
+        let next = self.root.path().join("net-faults.next");
+        std::fs::write(&next, text).unwrap();
+        std::fs::rename(&next, self.faults()).unwrap();
     }
 
     fn trace(&self) -> PathBuf {
@@ -218,6 +234,11 @@ impl Lab {
         }
     }
 
+    /// The object server's port, which the agent's uploads dial.
+    fn object_port(&self) -> u16 {
+        self.real.as_ref().unwrap().port()
+    }
+
     fn addr(&self) -> std::net::SocketAddr {
         self.server.as_ref().unwrap().addr
     }
@@ -249,6 +270,7 @@ impl Lab {
             .env("NGR_SIM_ECU_STATE", sim.ecu_state())
             .env("NGR_SIM_VCI_CONTROL_DIR", sim.control_dir())
             .env("NGR_SIM_VCI_TRACE", sim.trace())
+            .env("NGR_AGENT_NET_FAULT_FILE", sim.faults())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr);
@@ -949,6 +971,143 @@ async fn an_agent_comes_back_after_jittered_waits_and_its_jobs_cut_off_end_once(
     );
     assert_eq!(sim.coding(), CODING_AFTER);
     assert_eq!(lab.created_rows(&second).await, "1");
+    assert_eq!(agent.stop().await, Some(0), "{}", agent.log_text());
+    lab.finish().await;
+}
+
+/// The agent's own link fails under two jobs (design 5.3, 13.4; ADR-522). Each job starts on a slow
+/// link, every read and write to the server and to the object server held back by 100 ms. While
+/// the ECU keeps one of the job's requests pending, the link to the server is cut: the open control
+/// channel is reset, so the server drops the connection, and each reconnection is refused. The cut
+/// is lifted only once the program has sent its last request, so the job ends while the agent is
+/// cut off, and its end and its result travel over the slow link that is left.
+///
+/// - The acquisition job ends `completed`, with each of its events stored once, one delivery and
+///   one VIN read.
+/// - The configuration write job ends the same way, its write sent once and the coding changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_acquisition_job_and_a_write_job_run_once_across_a_cut_and_a_slow_link() {
+    let sim = Sim::new().await;
+    let lab = Lab::new().await;
+    let addr = lab.addr();
+    let server_port = addr.port();
+    let cookie = login(addr, "alice").await;
+    let acquisition = sim_worker::document(&sim_worker::program());
+    let coding = fictional_ecm::coding_document();
+    for bytes in [&acquisition, &coding] {
+        let reply = put_document(addr, &cookie, bytes).await;
+        assert_eq!(reply.status / 100, 2, "{} {}", reply.head, reply.body);
+    }
+    let slow = "* delay 100\n";
+    let cut = format!("* delay 100\n{server_port} cut\n");
+    // The cut names the server's port, so the object server's link is only slow.
+    assert_ne!(server_port, lab.object_port());
+
+    // The acquisition: the ECU answers the VIN read pending for about 4.5 s.
+    fictional_ecm::send(
+        &sim.control_dir(),
+        "001",
+        r#"{"command": "inject_fault", "request": [34, 241, 144],
+            "fault": {"response_pending": {"count": 15, "interval_ms": 300}}}"#,
+    );
+    let mut agent = lab.start_agent(&sim);
+    lab.until("the agent to connect", &mut agent, || async {
+        lab.is_connected().await
+    })
+    .await;
+    sim.set_faults(slow);
+    let first = create(
+        &lab,
+        &cookie,
+        "acquire",
+        &request("acquire", &lab.agent_id, &acquisition),
+    )
+    .await;
+    lab.until("the run to wait for the VIN", &mut agent, || async {
+        lab.event_states(&first).await == ["received", "running"]
+            && sim.requests().iter().any(|line| line == "uds 22 F190")
+    })
+    .await;
+    sim.set_faults(&cut);
+    lab.until_disconnected().await;
+    lab.until("the run's last read", &mut agent, || async {
+        sim.requests().iter().any(|line| line == "uds 22 1234")
+    })
+    .await;
+    assert!(!lab.is_connected().await, "the cut kept the agent away");
+    sim.set_faults(slow);
+    lab.until_completed(&first, &mut agent).await;
+    assert_eq!(
+        lab.event_states(&first).await,
+        ["received", "running", "completed"]
+    );
+    assert_eq!(lab.delivery_attempts(&first).await, 1);
+    let mut vin = vec![0x62, 0xF1, 0x90];
+    vin.extend_from_slice(VIN.as_bytes());
+    let acquired = lab.result(&first, &mut agent).await;
+    assert_eq!(
+        acquired.stack,
+        [Value::Bytes(vin), Value::Bytes(vec![0x7F, 0x22, 0x31])]
+    );
+    assert_eq!(sim.requests(), ["uds 22 F190", "uds 22 1234"]);
+    assert_eq!(lab.created_rows(&first).await, "1");
+
+    // The write: the gateway's authentication, and the ECU answers the write pending for about
+    // 4.5 s.
+    sim.set_faults("");
+    fictional_ecm::send(
+        &sim.control_dir(),
+        "002",
+        r#"{"command": "set_gateway_authentication", "authenticated": true}"#,
+    );
+    fictional_ecm::send(
+        &sim.control_dir(),
+        "003",
+        r#"{"command": "inject_fault", "request": [46, 1, 32],
+            "fault": {"response_pending": {"count": 15, "interval_ms": 300}}}"#,
+    );
+    let before_write = sim.requests().len();
+    sim.set_faults(slow);
+    let second = create(
+        &lab,
+        &cookie,
+        "write",
+        &request("writeSettings", &lab.agent_id, &coding),
+    )
+    .await;
+    lab.until("the run to wait for the write", &mut agent, || async {
+        lab.event_states(&second).await == ["received", "running"]
+            && sim.requests().iter().any(|line| line == "uds 2E 0120")
+    })
+    .await;
+    sim.set_faults(&cut);
+    lab.until_disconnected().await;
+    lab.until("the coding to be read back", &mut agent, || async {
+        sim.requests().len() == before_write + 6
+    })
+    .await;
+    assert!(!lab.is_connected().await, "the cut kept the agent away");
+    sim.set_faults(slow);
+    lab.until_completed(&second, &mut agent).await;
+    assert_eq!(
+        lab.event_states(&second).await,
+        ["received", "running", "completed"]
+    );
+    assert_eq!(lab.delivery_attempts(&second).await, 1);
+    assert_eq!(
+        sim.requests().split_off(before_write),
+        [
+            "uds 22 0120",
+            "uds 10 03",
+            "uds 27",
+            "uds 27",
+            "uds 2E 0120",
+            "uds 22 0120"
+        ]
+    );
+    assert_eq!(sim.coding(), CODING_AFTER);
+    assert_eq!(lab.created_rows(&second).await, "1");
+    sim.set_faults("");
     assert_eq!(agent.stop().await, Some(0), "{}", agent.log_text());
     lab.finish().await;
 }

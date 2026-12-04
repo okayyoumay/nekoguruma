@@ -1,7 +1,7 @@
 # ADR-520: On Reconnection the Agent Names the Jobs It Holds, and the Server Ends Only What It No Longer Holds
 
 **Date:** 2026-12-03
-**Status:** Accepted
+**Status:** Accepted (item 4 never ends an offline run, ADR-523 item 8)
 **Affects:** design 5.3, 5.6; `api/asyncapi.yaml` (`reconcile`); `crates/shared-proto` (`AgentMessage::Reconcile`, `FailureCode`); `crates/agent` (`control`, `control/backoff`, `outcome_record`, `received_jobs`); `crates/server` (`job_expiry`, `job_state`, `agent_events`, `job_queue`, `db`), `crates/server/docs/ngr-server.md`; `db/migrations/`, `db/README.md`; `docs/glossary.md`; amends ADR-481 item 3 and ADR-487 item 3
 
 ## Context

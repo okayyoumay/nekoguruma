@@ -75,11 +75,21 @@ impl Rig {
         Inputs {
             mode,
             workers: Some(self.layout()),
-            policy: Policy::system().trusting_current_user(),
+            policy: trusted(),
             abis: vec![Abi::LinuxX86_64, Abi::LinuxX86],
             runtime: |abi| abi != Abi::LinuxX86,
         }
     }
+}
+
+/// The policy the tests' own files pass: the current user trusted as their owner, which only a
+/// debug build can ask for (`Policy::trusting_current_user`). A release build uses the system's,
+/// and the tests whose outcome needs the files to pass the check run in a debug build only.
+fn trusted() -> Policy {
+    #[cfg(debug_assertions)]
+    return Policy::system().trusting_current_user();
+    #[cfg(not(debug_assertions))]
+    return Policy::system();
 }
 
 fn vci<'a>(report: &'a CapabilitiesReport, name: &str) -> &'a ReportedVci {
@@ -232,7 +242,7 @@ fn an_ambiguous_source_of_one_build_leaves_the_next_build_to_load_it() {
         .insert(("TWO-VIEWS".to_owned(), Api::J2534), named);
     let report = build(
         &Inputs {
-            policy: Policy::system().trusting_current_user(),
+            policy: trusted(),
             ..rig.inputs(OperatingMode::User)
         },
         &registrations,
@@ -309,8 +319,9 @@ fn the_host_machine_names_map_to_rust_names() {
     }
 }
 
-/// The pre-load check on real files: Unix modes decide writability.
-#[cfg(unix)]
+/// The pre-load check on real files: Unix modes decide writability. The files are the test's
+/// own, which pass the check only with the current user trusted (a debug build).
+#[cfg(all(unix, debug_assertions))]
 mod unix {
     use std::os::unix::fs::PermissionsExt;
 

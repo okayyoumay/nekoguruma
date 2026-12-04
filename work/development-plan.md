@@ -13,7 +13,7 @@ Standards: `vehicle-comm-specs` holds SAE J2534-1 (v04.04), SAE J2534-2 (DEC2020
 | Milestone | Goal | Main crates | Standards needed |
 |---|---|---|---|
 | M3 Server and job control (local profile) | A job created through the Web API is executed by the agent over the control channel and its result is stored | `server`, `agent`, `shared-proto`, `shared-crypto`, `db/` | none (RFC/IT specs only) |
-| M4 Web UI and acquired data | Operators run jobs and view/edit acquired data in the browser; offline start works | UI framework, reference UI, `server` | none |
+| M4 Web UI and acquired data | Operators run jobs and view/edit acquired data in the browser; offline start and the offline kit work | UI framework, reference UI, `server` | none |
 | M6 Trust, approval and reprogramming | Signed packages and artifacts, approval levels, ECU reprogramming with preconditions | `shared-crypto`, `vendor-manifest`, `agent`, `server` | ISO 14229-1 clause 16 (held); SAE J3138 (not held) |
 | M5 Real-time monitoring | Monitoring at the 10 ms target, interval capture, multiple subscribers; a SocketCAN worker on Linux | `agent`, worker, `ngr-socketcan-service`, `server`, UI | none |
 | M7 Standard formats and external API | ODX/PDX and OTX ingestion; SOVD / ExVe compatible endpoints; generic OBD package | `diag-frontend`, `server`; for generic OBD also `agent` (L2), worker L1 (functional requests), `diag-ir` and `sim-ecu` | ISO 22901-1 (ODX), ISO 17978 (SOVD) (held); ISO 13209 (OTX), ISO 20077/20078, SAE J1979 / J1979-2, ISO 15031-5, ISO 15765-4, ISO 27145 (not held) |
@@ -53,9 +53,9 @@ M5 and M6 do not depend on each other; M6 comes first (maintainer's decision, 20
 
 ## M4 Web UI and acquired data
 
-**Goal.** Operators use the system from an ordinary browser (R4): run jobs, view and edit acquired data, and start pre-fetched jobs offline.
+**Goal.** Operators use the system from an ordinary browser (R4): run jobs, view and edit acquired data, start pre-fetched jobs offline, and run read-only diagnosis offline from an offline kit.
 
-**Scope.** Viewing a job's communication log (8.11) in the browser (decided by the maintainer, 2026-11-11). UI framework and reference implementation (9.6); acquired data, record templates and annotations (4.3, 4.3.1, R21); concurrent editing and merge (R7); local-first sync (4.4, R6); PWA caching and the offline local connection (5.7, 5.7.1); confirmation levels for the job types (5.1, 6.3).
+**Scope.** Viewing a job's communication log (8.11) in the browser (decided by the maintainer, 2026-11-11). UI framework and reference implementation (9.6); acquired data, record templates and annotations (4.3, 4.3.1, R21); concurrent editing and merge (R7); local-first sync (4.4, R6); PWA caching and the offline local connection (5.7, 5.7.1); the offline kit for read-only diagnosis and the automatic switch to it (5.7.2, ADR-523, decided by the maintainer, 2026-12-04); confirmation levels for the job types (5.1, 6.3).
 
 **Exit criteria.**
 
@@ -64,6 +64,7 @@ M5 and M6 do not depend on each other; M6 comes first (maintainer's decision, 20
 3. From the browser, an operator runs an actuator test on the fictional test vehicle's engine controller (an InputOutputControlByIdentifier item, ISO 14229-1 (2026) 12.2, and an actuator routine) at the confirmation level design 5.1 and 6.3 give actuator tests, and every IO control the job started is back under the ECU's control after the job ends, after it is cancelled, and after its agent is killed and restarted (added at the maintainer's request, 2026-11-12).
 4. Maintenance records carry a retention derived from an operator setting per tenant and record kind (4.3, 16.2), and deleting an expired maintenance record leaves the write-job audit records of the same vehicle in place (added at the maintainer's request, 2026-11-12).
 5. When several variants match an ECU, the operator chooses one in the browser by the attributes its definition gives each variant (ADR-327 item 7) (added at the maintainer's request, 2026-11-12).
+6. With the server unreachable and no job pre-fetched, the cached UI switches to offline mode by itself, the owner of a personal-preset agent runs identification and a DTC read from the agent's offline kit against the simulators, a write or SecurityAccess procedure is refused, and once the server is back it records the run as an offline acquisition job with its audit row (5.7.2, ADR-523; added at the maintainer's request, 2026-12-04).
 
 **Hardware checks to implement (design 13.5; running them on hardware is optional).**
 

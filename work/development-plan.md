@@ -53,9 +53,9 @@ M5 and M6 do not depend on each other; M6 comes first (maintainer's decision, 20
 
 ## M4 Web UI and acquired data
 
-**Goal.** Operators use the system from an ordinary browser (R4): run jobs, view and edit acquired data, and start pre-fetched jobs offline.
+**Goal.** Operators use the system from an ordinary browser (R4): run jobs, view and edit acquired data, start pre-fetched jobs offline, and run read-only diagnosis offline from an offline kit.
 
-**Scope.** Viewing a job's communication log (8.11) in the browser (decided by the maintainer, 2026-11-11). UI framework and reference implementation (9.6); acquired data, record templates and annotations (4.3, 4.3.1, R21); concurrent editing and merge (R7); local-first sync (4.4, R6); PWA caching and the offline local connection (5.7, 5.7.1); confirmation levels for the job types (5.1, 6.3).
+**Scope.** Viewing a job's communication log (8.11) in the browser (decided by the maintainer, 2026-11-11). UI framework and reference implementation (9.6); acquired data, record templates and annotations (4.3, 4.3.1, R21); concurrent editing and merge (R7); local-first sync (4.4, R6); PWA caching and the offline local connection (5.7, 5.7.1); the offline kit for read-only diagnosis and the automatic switch to it (5.7.2, ADR-523, decided by the maintainer, 2026-12-04); confirmation levels for the job types (5.1, 6.3).
 
 **Exit criteria.**
 
@@ -64,6 +64,7 @@ M5 and M6 do not depend on each other; M6 comes first (maintainer's decision, 20
 3. From the browser, an operator runs an actuator test on the fictional test vehicle's engine controller (an InputOutputControlByIdentifier item, ISO 14229-1 (2026) 12.2, and an actuator routine) at the confirmation level design 5.1 and 6.3 give actuator tests, and every IO control the job started is back under the ECU's control after the job ends, after it is cancelled, and after its agent is killed and restarted (added at the maintainer's request, 2026-11-12).
 4. Maintenance records carry a retention derived from an operator setting per tenant and record kind (4.3, 16.2), and deleting an expired maintenance record leaves the write-job audit records of the same vehicle in place (added at the maintainer's request, 2026-11-12).
 5. When several variants match an ECU, the operator chooses one in the browser by the attributes its definition gives each variant (ADR-327 item 7) (added at the maintainer's request, 2026-11-12).
+6. With the server unreachable and no job pre-fetched, the cached UI switches to offline mode by itself, the owner of a personal-preset agent runs identification and a DTC read from the agent's offline kit against the simulators, a write or SecurityAccess procedure is refused, and once the server is back it records the run as an offline acquisition job with its audit row (5.7.2, ADR-523; added at the maintainer's request, 2026-12-04).
 
 **Hardware checks to implement (design 13.5; running them on hardware is optional).**
 

@@ -43,7 +43,7 @@ D-PDU API and J2534 terms used by the worker crates are defined in `glossary.md`
 | R13 | External interfaces are SOVD / ExVe compatible |
 | R14 | Support ODX / OTX. The supply format must be replaceable, and proprietary formats (CSV tables + scripts, etc.) must also be supported. D-Server (MCD-3D) is out of scope |
 | R15 | Implement as a framework. VCI-specific items and target vehicle/ECU definitions can be added freely without redistributing the core |
-| R16 | Pre-fetched jobs can be started offline. However, operations requiring seed/key need to be online |
+| R16 | Pre-fetched jobs can be started offline, and read-only diagnosis runs offline from a signed kit on any vehicle (5.7.2). However, operations requiring seed/key need to be online |
 | R17 | The UI is usable offline (PWA caching, plus a local connection allowed only when offline) |
 | R18 | Any interval during monitoring can be committed as acquired data by an after-the-fact operation |
 | R19 | A single monitoring session can be subscribed to from multiple browsers |
@@ -61,7 +61,7 @@ D-PDU API and J2534 terms used by the worker crates are defined in `glossary.md`
 - The target is a three-level hierarchy: VCI -> vehicle bus -> ECU. Vehicle access may require OEM online authentication (security gateway)
 - Vehicle knowledge primarily targets ODX / OTX, but the supply format is abstracted by an intermediate representation and is replaceable. D-Server (ISO 22900-3 / MCD-3D) is out of scope
 - Devices are not necessarily under organizational management
-- Always-online is the baseline, but disconnection during processing and slow environments must be handled. Offline start is allowed only for pre-fetched jobs; operations requiring seed/key and vehicles requiring OEM authentication must be online (5.7)
+- Always-online is the baseline, but disconnection during processing and slow environments must be handled. Offline start is allowed only for pre-fetched jobs and for the read-only procedures of an offline kit (5.7.2); operations requiring seed/key and vehicles requiring OEM authentication must be online (5.7)
 
 ---
 
@@ -127,7 +127,7 @@ This framework provides a UI framework and a reference implementation; business-
 - Saving edits to IndexedDB first, per operator, and synchronizing to the server via an Outbox
 - Storing received monitoring data in a ring buffer and drawing it to Canvas / WebGL with `requestAnimationFrame`. A capture operation turns any interval into acquired data (4.6)
 - Responding to HMI requests (confirmation, value input)
-- Caching app assets and job packages as a PWA, and connecting locally to the agent when offline (5.7.1)
+- Caching app assets, job packages and the offline kit's procedure list as a PWA, and switching to a local connection to the agent by itself when offline (5.7.1, 5.7.2)
 - Admin functions: ingesting and publishing artifacts and extension packages, policies, and managing who may use each agent
 
 ### 3.2 Server
@@ -149,7 +149,7 @@ This framework provides a UI framework and a reference implementation; business-
 - Resumable upload of acquired data
 - Write jobs: signature verification -> pre-check -> write -> read-back verification -> resume via journal
 - Monitoring: negotiating update intervals based on measurements and delivering frames, holding the ring buffer and capture (4.6)
-- Holding offline job packages, and listening locally when offline (5.7.1)
+- Holding offline job packages and the offline kit, and listening locally when offline (5.7.1, 5.7.2)
 - Reporting status and `capabilities`, approvals and notifications in the system tray, self-update (on hold while a job is running)
 
 Each device's operating mode is fixed to exactly one of "user mode" or "device mode."
@@ -299,7 +299,7 @@ Monitoring frames before capture are not treated as records and are not synchron
 
 | Job | Required role | Default confirmation level | Offline start | Re-execution |
 |---|---|---|---|---|
-| Acquisition | Operator | Notification only | Yes | Safe |
+| Acquisition | Operator | Notification only | Yes (read-only procedures also from the offline kit, 5.7.2) | Safe |
 | Monitoring session | Operator | Notification only | Yes | Safe |
 | Capture of a monitoring interval | Operator | Notification only | Yes | Safe |
 | Procedure execution (inspection, routines) | Operator | With grace period | Yes (to the extent preconditions are met) | Depends on procedure attributes |
@@ -317,7 +317,7 @@ Section 6.3 is authoritative for confirmation level definitions and defaults; th
 | Control | WSS (outbound, 443) at `/api/v1/agent/control` | Commands and events only. One connection per agent (below) |
 | Data | HTTPS, four routes under `/api/v1/agent/uploads` (ADR-493; the server serves all four; `ngr-agent connect` runs the agent's uploader over its upload ledger), and `POST /api/v1/agent/downloads` (ADR-497; the agent's `fetch` module uses it, not yet started by a job) | Resumable multipart upload of an object straight to the object store through presigned part URLs (ADR-493); a presigned GET of a job's IR document or artifact (ADR-497, 14.3) |
 | Monitoring | WebRTC DataChannel | No ordering guarantee, no retransmission. Second and later subscriptions go through the server (10.4) |
-| Offline operation | Loopback (HTTP / WebSocket) | Listens only while disconnected. Limited to starting pre-fetched jobs and retrieving progress (5.7.1) |
+| Offline operation | Loopback (HTTP / WebSocket) | Listens only while disconnected. Limited to starting pre-fetched jobs and offline-kit procedures and retrieving progress (5.7.1, 5.7.2) |
 
 Channels are separated so that bulk transfers do not clog the control channel. Fallbacks such as long polling are provided for proxy environments; they are not part of the first control channel, and reuse its session token and messages when added (ADR-466).
 
@@ -430,7 +430,7 @@ Cancellation by the user does not take effect immediately. In an uninterruptible
 
 ### 5.7 Starting Work Offline
 
-Sites can have poor reception: workshop basements, inside metal structures, roadsides in suburban areas, and so on. Always-on connectivity is the baseline, but **offline start is permitted only for pre-fetched jobs**.
+Sites can have poor reception: workshop basements, inside metal structures, roadsides in suburban areas, and so on. Always-on connectivity is the baseline, but **offline start is permitted only for pre-fetched jobs**, and for the read-only procedures of an offline kit, which need no job planned in advance (5.7.2).
 
 | Job type | Offline start | Conditions |
 |---|---|---|
@@ -452,8 +452,9 @@ Because the UI is a web app served by the server, the screen itself cannot be op
 
 - **Service Worker cache contents**: app assets, fetched job packages, IR, vehicle and ECU definitions
 - **Listener control**: The agent listens on loopback only while its connection to the server is down. When the connection is restored, it stops listening and returns to the normal server-mediated path
-- **Restricted operations**: Only starting pre-fetched jobs and retrieving progress. Creating new jobs, changing settings and adding extensions are not accepted
-- **Authentication**: An offline token is fetched together with the job package while online. Its validity period is kept short
+- **Restricted operations**: Only starting pre-fetched jobs and offline-kit procedures (5.7.2) and retrieving progress. Creating new jobs, changing settings and adding extensions are not accepted
+- **Authentication**: An offline token is fetched together with the job package or the offline kit while online. Its validity period is kept short; a kit's token is valid as long as the kit
+- **Automatic switch**: The cached UI switches to the local connection on its own when the server cannot be reached and the agent's listener answers, shows that it is offline, and switches back when the server returns. A run started offline goes on to its end after the connection returns; the listener then accepts no new start (ADR-523 item 9)
 - **Origin handling**: The PWA runs on the server's origin, so requests to `127.0.0.1` are cross-origin. The agent configures CORS and limits allowed origins to the PWA's serving origin. Connections from an HTTPS page to `http://127.0.0.1` are not mixed content, because loopback is treated as a secure context
 - **Security**: Origin validation, Host header validation and CSRF protection are applied, and Origin is not used for authorization decisions (the cautions for local deployment in 13.3 apply as-is)
 - **Permission prompt**: Granting permission once for the PWA's origin is sufficient. This is covered as part of the installation instructions
@@ -462,6 +463,19 @@ Because the UI is a web app served by the server, the screen itself cannot be op
 **Rationale for this exception**: The purpose of design principle 2 is to avoid the attack surface of a localhost listener and the permission prompt, and while offline there is no server-mediated alternative. The risk is contained by restricting accepted operations and limiting listening to disconnected periods only.
 
 If the decision is made to drop offline work from the requirements, this exception becomes unnecessary and is replaced operationally by providing mobile connectivity on site.
+
+#### 5.7.2 Offline Kit for Read-Only Diagnosis
+
+A pre-fetched job needs its vehicle and operation planned while online. For the minimal diagnosis an operator needs at a vehicle nobody planned for, the server gives an agent an **offline kit** (ADR-523):
+
+| | Rule |
+|---|---|
+| Contents | Read-only procedures (ECU identification and VIN, reading DTCs, reading the data identifiers vehicle definitions declare; generic OBD reads once the OBD application layer has its read-only list) with the vehicle and ECU definitions that select them, in a signed envelope under the instruction key (11.1) |
+| Read-only | The agent accepts a kit, and starts each run, only when every procedure passes its read-only check in every build. SecurityAccess, routines, writes and clearing diagnostic information never run from a kit |
+| Validity | 24 hours from issue and at most 100 runs, judged as a start deadline is (5.3, ADR-486); each run is counted in the journal before it starts. The server renews the kit while the agent is connected |
+| Who | Only the owner of an agent on the `personal` or `personalRemote` preset (6.6), whose agent reports that it can run offline (9.5); the agent matches the kit's operator against its owner. Shared devices get no kit |
+| Vehicle | Any: identification runs first and selects the procedures whose definitions match, else only those that need no definition. The agent's own exclusive control applies; the server's vehicle lock does not (8.8) |
+| Recording | The agent creates the run's job ID and reports through the outbox. On reconnection the server checks the kit and its run limit, creates an `acquire` job marked offline with its audit row, and records the device's times as device times (16.3). A run outside an issued kit is refused and audited. Reconnection reconciliation never ends an offline run (ADR-520) |
 
 ---
 
@@ -475,7 +489,7 @@ If the decision is made to drop offline work from the requirements, this excepti
 | Authentication | Agent key | Web login |
 | Permissions | Receiving and reporting jobs only | All operation permissions |
 
-The agent key proves only that "this is this execution environment on this device". Only operators logged in on the web can issue jobs, and jobs are authorized by the "operator x agent" combination. While offline, the only thing possible is starting jobs already issued while online; no new jobs can be issued (5.7). Even when OS accounts are shared, individuals can be identified from server-side logs.
+The agent key proves only that "this is this execution environment on this device". Only operators logged in on the web can issue jobs, and jobs are authorized by the "operator x agent" combination. While offline, the only things possible are starting jobs already issued while online and running the read-only procedures of the offline kit the server issued to the device's owner (5.7.2); no other new jobs can be issued (5.7). Even when OS accounts are shared, individuals can be identified from server-side logs.
 
 ### 6.2 Operating Modes
 
@@ -1405,7 +1419,7 @@ The capability information reported by the agent is defined in one place. Based 
 | VCI | Detected VCIs, conformance, ABI interpretation category (standard-conformant / proprietary / inferred; none for a SocketCAN VCI, which loads no library, 7.1.3), loadability and reason, who performs signature verification; for a SocketCAN VCI, the ISO-TP backend in use (7.1.3) |
 | Schema versions | IR schema version, extension package schema version, protocol version |
 | Features | Whether direct monitoring connection is possible, measured minimum update period, whether offline execution is possible |
-| State | Offline job packages held, versions of cached extensions |
+| State | Offline job packages and the offline kit held (5.7.2), versions of cached extensions |
 
 **The report (ADR-521).** The agent sends `capabilities` as a control message of its own, not a numbered event, right after `hello` on every connection and again on that connection whenever it changes; it rebuilds the report at each job end and every 5 minutes. The first version fills the platform, the workers, the VCIs and the IR schema versions, with the agent and protocol versions:
 

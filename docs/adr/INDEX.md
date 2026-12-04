@@ -512,6 +512,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-520](ADR-520-on-reconnection-the-agent-names-the-jobs-it-holds-and-the-server-ends-only-what-it-no-longer-holds.md) | On Reconnection the Agent Names the Jobs It Holds, and the Server Ends Only What It No Longer Holds | Accepted | design 5.3, 5.6, `api/asyncapi.yaml`, `crates/shared-proto`, `crates/agent`, `crates/server`, `db/migrations/`; amends ADR-481 item 3, ADR-487 item 3 |
 | [ADR-521](ADR-521-the-agent-reports-its-capabilities-on-each-connection-and-the-server-delivers-only-what-they-allow.md) | The Agent Reports Its Capabilities on Each Connection, and the Server Delivers Only What They Allow | Accepted | design 9.5, 5.3, `api/asyncapi.yaml`, `api/openapi.yaml`, `crates/shared-proto`, `crates/agent`, `crates/server`, `db/migrations/`; annotates ADR-476 |
 | [ADR-522](ADR-522-a-debug-agent-cuts-and-slows-its-own-connections-for-network-fault-tests.md) | A Debug Agent Cuts and Slows Its Own Connections for Network-Fault Tests | Accepted | design 13.4, `crates/agent` |
+| [ADR-523](ADR-523-an-offline-agent-runs-read-only-procedures-from-a-signed-kit-and-the-server-records-the-runs-on-reconnection.md) | An Offline Agent Runs Read-Only Procedures From a Signed Kit, and the Server Records the Runs on Reconnection | Accepted | design 5.7, 5.7.1, 5.7.2, 6.1, 9.5 |
 
 ## Status Legend
 
@@ -1152,5 +1153,6 @@ the predecessor repository these ADRs came from.
 - ADR-507
 - ADR-511 (items 4, 5, 6 and 11 and the last Consequence amended by ADR-513)
 - ADR-513
-- ADR-520
-- ADR-521
+- ADR-520 (item 4 never applies to an offline run, ADR-523 item 8)
+- ADR-521 (the offline execution capability is defined by ADR-523 item 4)
+- ADR-523

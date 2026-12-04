@@ -1083,7 +1083,7 @@ the predecessor repository these ADRs came from.
 - ADR-336 (Consequences' step figure corrected: a block costs 12 steps, about 83,000 blocks at the default limit; item 12's artifact is bound to the write-job journal by ADR-344)
 - ADR-338
 - ADR-339 (the example ECU declares all three identity rows since its fixed-length part number and version DIDs, so `part_number` and `software_version` read there)
-- ADR-340 (item 4: a computed `params` key, or one that is not a string, is `STAR_DYNAMIC_KEY_NOT_ALLOWED` by Starlark subset 4.1's rule for every dict literal; item 3: an answer may be passed to and returned from a user function, as a response may under ADR-317)
+- ADR-340 (design 5.7.1's local connection also starts offline-kit procedures, kept free of HMI and record instructions, ADR-523 item 2; item 4: a computed `params` key, or one that is not a string, is `STAR_DYNAMIC_KEY_NOT_ALLOWED` by Starlark subset 4.1's rule for every dict literal; item 3: an answer may be passed to and returned from a user function, as a response may under ADR-317)
 - ADR-341
 - ADR-363
 - ADR-390 (item 3 amended by ADR-405; item 1's scan also ends at a `SelectTarget`, by ADR-411)

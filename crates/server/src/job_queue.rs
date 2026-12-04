@@ -201,8 +201,9 @@ FOR UPDATE OF j SKIP LOCKED"
 
 /// The jobs of the connected agents that have sent a report which the queue would deliver but
 /// for that report (ADR-521 item 6), at most `$4`, oldest first, with whether the report lists
-/// the job's VCI as loadable: `$1` the agents, `$2` to `$9` as in [`TAKE_SQL`] (`$5` unused). The
-/// queue logs each once per connection.
+/// the job's VCI as loadable: `$1` the agents, `$2` to `$9` as in [`TAKE_SQL`] (`$5` unused),
+/// except that `$3` also skips the jobs already logged on their agent's current connection, so
+/// the scan moves on to the next held jobs. The queue logs each once per connection.
 const HELD_SQL: &str = concat!(
     "\
 SELECT t.id::text, t.agent_id::text, \
@@ -1026,9 +1027,17 @@ pub(crate) async fn run(
             );
         }
         let skip: Vec<String> = queue.in_flight().into_iter().chain(carry.ids()).collect();
+        // A held job logged on its agent's current connection is not looked at again, so the
+        // bounded scan reaches the held jobs behind it.
+        logged_held.retain(|(_, connection)| reports.iter().any(|(_, c, _)| c == connection));
+        let held_skip: Vec<String> = skip
+            .iter()
+            .cloned()
+            .chain(logged_held.iter().map(|(job, _)| job.clone()))
+            .collect();
         let read = tokio::select! {
             () = stopped(&mut stopping) => return,
-            read = draining(&mut inbox, &mut held, events.len(), read(&pool, &reports, skip, settings.lease)) => read,
+            read = draining(&mut inbox, &mut held, events.len(), read(&pool, &reports, skip, held_skip, settings.lease)) => read,
         };
         match read {
             Ok((tx, taken, held_back)) => {
@@ -1118,6 +1127,7 @@ async fn read(
     pool: &PgPool,
     reports: &[(AgentId, ConnectionId, Arc<CapabilitiesReport>)],
     skip: Vec<String>,
+    held_skip: Vec<String>,
     lease: Duration,
 ) -> Result<
     (
@@ -1155,7 +1165,7 @@ async fn read(
     let held: Vec<HeldRow> = sqlx::query_as(HELD_SQL)
         .bind(&allowed.agents)
         .bind(lease.as_secs_f64())
-        .bind(&skip)
+        .bind(&held_skip)
         .bind(PASS_LIMIT)
         .bind(PASS_LIMIT)
         .bind(&allowed.vci_agents)
@@ -1189,14 +1199,13 @@ async fn read(
     Ok((tx, taken, held))
 }
 
-/// Logs each job a report holds back once per job and connection (ADR-521 Consequences), and
-/// forgets the jobs of connections that are no longer current.
+/// Logs each job a report holds back once per job and connection (ADR-521 Consequences); the run
+/// loop forgets the jobs of connections that are no longer current.
 fn log_held(
     held: &[HeldRow],
     reports: &[(AgentId, ConnectionId, Arc<CapabilitiesReport>)],
     logged: &mut HashSet<(String, ConnectionId)>,
 ) {
-    logged.retain(|(_, connection)| reports.iter().any(|(_, c, _)| c == connection));
     for (job_id, agent, vci_listed) in held {
         let Some((_, connection, _)) = reports.iter().find(|(id, _, _)| id.0 == *agent) else {
             continue;

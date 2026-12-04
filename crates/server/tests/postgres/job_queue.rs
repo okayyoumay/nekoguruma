@@ -1610,3 +1610,31 @@ async fn a_report_is_stored_and_the_next_connection_needs_its_own() {
     assert_eq!(command(&mut second).await.1, b"a");
     u.finish().await;
 }
+
+// C5: more held jobs than one scan looks at are each logged, a later pass reaching the ones the
+// first passes did not.
+#[tokio::test]
+async fn every_held_job_is_logged_although_one_scan_reaches_only_some_of_them() {
+    let u = up(LONG).await;
+    let (log, _guard) = capture();
+    let count = 70;
+    for n in 0..count {
+        add_job(&u.w, &u.id, n, format!("held-{n}").as_bytes()).await;
+    }
+    sqlx::query("UPDATE jobs SET vci_id = 'other-vci' WHERE agent_id = $1::uuid")
+        .bind(&u.id)
+        .execute(&u.w.pool)
+        .await
+        .unwrap();
+    let mut client = crate::control::open_unreported(u.s.addr, &token(&u).await).await;
+    send_report(&mut client, &["vci"], &[1]).await;
+    let why = "does not list the job's VCI as loadable";
+    until_held(&log, why, usize::try_from(count).unwrap()).await;
+    tokio::time::sleep(PERIOD * 6).await;
+    assert_eq!(
+        held_lines(&log, why),
+        usize::try_from(count).unwrap(),
+        "each logged once"
+    );
+    u.finish().await;
+}

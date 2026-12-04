@@ -1081,7 +1081,7 @@ connection with hyper's `with_upgrades()`.
   `schema_version` of that stored IR document; a digest with no document blocks it too. Any other
   job is held: it stays `received`, gets no attempt and no mark, and the sweep expires it at its
   start deadline. A held job is logged once per job and connection at info, with whether the VCI
-  or a schema version was missing (at most 64 jobs looked at per pass); the record of logged
+  or a schema version was missing (at most 64 jobs looked at per pass, leaving out those already logged on the current connection, so a later pass reaches the next ones); the record of logged
   pairs drops a connection once it is gone. The instruction is queued with
   `Hub::send_job_command_on(agent, connection, report, signed_job)`, which answers
   `NotConnected`, leaving the job for a later pass, when the agent's current connection or its

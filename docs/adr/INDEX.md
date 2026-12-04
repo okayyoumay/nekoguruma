@@ -511,6 +511,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-519](ADR-519-the-j2534-worker-calls-its-library-from-one-dedicated-thread.md) | The J2534 Worker Calls Its Library From One Dedicated Thread | Accepted | `crates/j2534-0404-service` (`src/service.rs`, `src/service/`), `docs/j2534-0404-architecture.md`; ADR-110, ADR-189, ADR-235, ADR-518 |
 | [ADR-520](ADR-520-on-reconnection-the-agent-names-the-jobs-it-holds-and-the-server-ends-only-what-it-no-longer-holds.md) | On Reconnection the Agent Names the Jobs It Holds, and the Server Ends Only What It No Longer Holds | Accepted | design 5.3, 5.6, `api/asyncapi.yaml`, `crates/shared-proto`, `crates/agent`, `crates/server`, `db/migrations/`; amends ADR-481 item 3, ADR-487 item 3 |
 | [ADR-521](ADR-521-the-agent-reports-its-capabilities-on-each-connection-and-the-server-delivers-only-what-they-allow.md) | The Agent Reports Its Capabilities on Each Connection, and the Server Delivers Only What They Allow | Accepted | design 9.5, 5.3, `api/asyncapi.yaml`, `api/openapi.yaml`, `crates/shared-proto`, `crates/agent`, `crates/server`, `db/migrations/`; annotates ADR-476 |
+| [ADR-522](ADR-522-a-debug-agent-cuts-and-slows-its-own-connections-for-network-fault-tests.md) | A Debug Agent Cuts and Slows Its Own Connections for Network-Fault Tests | Accepted | design 13.4, `crates/agent` |
 
 ## Status Legend
 
@@ -917,6 +918,7 @@ the predecessor repository these ADRs came from.
 - ADR-509
 - ADR-514 (item 4 refined by ADR-515)
 - ADR-515
+- ADR-522
 
 ### Timestamps / Clock
 - ADR-057 (amended by ADR-102)

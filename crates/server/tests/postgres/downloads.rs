@@ -12,12 +12,11 @@ use ngr_pinned_tls::CertPin;
 use ngr_server_harness::http::Reply;
 use rusty_s3::{Bucket, Credentials as S3Credentials, S3Action, UrlStyle};
 use server::storage::{GET_URL_EXPIRY, MultipartStore, ObjectKey};
-use server::uploads::PART_BYTES;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::control::{nonce_line, token};
 use crate::redeem::{Agent, bytes_of, capture, json};
-use crate::storage::{content, put, sha256};
+use crate::storage::{content, part_len, put, sha256};
 use crate::support::assert_unproved;
 use crate::uploads::{Call, Fail, Fx, With, bad_nonce_lines, hex, problem, v4};
 
@@ -120,8 +119,8 @@ async fn named(fx: &Fx, generation: u64) -> Named {
 /// Puts `bytes` in the store as an object read back and matching, and returns its key.
 async fn seed(fx: &Fx, bytes: &[u8]) -> ObjectKey {
     let upload = fx.wrap.begin().await.unwrap();
-    for (i, chunk) in bytes.chunks(PART_BYTES as usize).enumerate() {
-        let number = (i + 1) as u16;
+    for (i, chunk) in bytes.chunks(part_len()).enumerate() {
+        let number = u16::try_from(i + 1).expect("a few parts");
         let url = fx.wrap.presign_part(&upload, number).unwrap();
         let (status, _) = put(url.expose(), url.pin(), chunk.to_vec()).await;
         assert_eq!(status, 200, "PUT part {number}");
@@ -565,7 +564,7 @@ async fn the_url_returns_the_object_byte_for_byte() {
     let fx = Fx::new(With::Real).await;
     let n = named(&fx, 2).await;
     // An object of two parts, so that the GET reads more than one chunk.
-    let document = content(7, PART_BYTES as usize + 1234);
+    let document = content(7, part_len() + 1234);
     let artifact = content(9, 4321);
     let (document_key, artifact_key) = (seed(&fx, &document).await, seed(&fx, &artifact).await);
     for (table, digest, key) in [

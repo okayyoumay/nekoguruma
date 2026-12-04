@@ -31,10 +31,10 @@
 //!   does (below), after `print_secret`'s output and before it binds; the later starts go on.
 //!
 //! A bind that fails because the address is in use ends it with status 98. The tests tell a lost
-//! port from an end on purpose by that status, so `code` and `die_code` refuse 98.
+//! port from an end on purpose by that status, so `code` and `die_code` refuse 98, and any status
+//! outside 0..=255, which could wrap to it.
 //!
 //! It always writes its process ID to `pid` and prints a line when it is up.
-#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 
 use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
@@ -51,6 +51,8 @@ fn main() {
     let cfg = read_config();
     let get = |key: &str| cfg.get(key).map(String::as_str);
     let number = |key: &str| get(key).and_then(|v| v.parse::<u64>().ok());
+    // An exit status: a value that is not an `i32` counts as absent, as a non-number does.
+    let status = |key: &str| get(key).and_then(|v| v.parse::<i32>().ok());
     let started = Instant::now();
     let _ = std::fs::write("pid", std::process::id().to_string());
 
@@ -101,10 +103,14 @@ fn main() {
             "z".repeat(20_000)
         );
     }
-    // 98 is the status of a lost port (below): a test's own end must not look like one.
+    // 98 is the status of a lost port (below): a test's own end must not look like one. A
+    // status outside 0..=255 is refused too, since the process status keeps only its low byte
+    // and could wrap to 98.
     for key in ["code", "die_code"] {
-        if number(key) == Some(98) {
-            eprintln!("{key} 98 is reserved for a lost port");
+        if let Some(code) = status(key)
+            && (code == 98 || !(0..=255).contains(&code))
+        {
+            eprintln!("{key} {code} is reserved for a lost port or outside 0..=255");
             std::process::exit(2);
         }
     }
@@ -119,7 +125,7 @@ fn main() {
         std::process::exit(98);
     }
     match get("mode").unwrap_or("ok") {
-        "exit" => std::process::exit(number("code").unwrap_or(3) as i32),
+        "exit" => std::process::exit(status("code").unwrap_or(3)),
         "silent" => loop {
             std::thread::sleep(Duration::from_secs(3600));
         },
@@ -148,7 +154,7 @@ fn main() {
         (
             ms,
             get("die_signal") == Some("1"),
-            number("die_code").unwrap_or(4) as i32,
+            status("die_code").unwrap_or(4),
         )
     });
     let acceptor = (get("tls") != Some("off")).then(load_acceptor);

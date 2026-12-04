@@ -26,6 +26,8 @@ pub(super) fn ensure() -> Result<(), io::ErrorKind> {
     reason = "creates a kill-on-close Win32 job object for the server process and assigns the process to it (ADR-502)"
 )]
 fn create() -> io::Result<()> {
+    let info_size = u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+        .expect("a Win32 limit-information structure is a few hundred bytes");
     // SAFETY: plain Win32 calls with valid arguments. `info` is a zeroed plain-data structure of
     // the size the call is told; the job handle is checked and then deliberately leaked.
     unsafe {
@@ -39,7 +41,7 @@ fn create() -> io::Result<()> {
             job,
             JobObjectExtendedLimitInformation,
             std::ptr::addr_of!(info).cast(),
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            info_size,
         );
         if set == 0 || AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
             // The handle is not leaked on failure, and nothing is in the job yet.

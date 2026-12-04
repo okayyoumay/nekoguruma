@@ -2206,14 +2206,15 @@ async fn a_start_deadline_in_the_bounds_is_signed_stored_and_normalized_to_utc_s
     let first = lab.post(&cookie, "k", &body).await;
     let id = job_id(&first);
     let instruction = lab.instruction(&id).await;
-    assert_eq!(instruction.start_deadline, deadline as u64);
+    assert_eq!(instruction.start_deadline, u64::try_from(deadline).unwrap());
     assert_eq!(
         lab.field(&id, "extract(epoch FROM start_deadline)::bigint")
             .await,
         deadline.to_string()
     );
     assert!(
-        (now as u64..=now as u64 + 5).contains(&instruction.issued_at),
+        (u64::try_from(now).unwrap()..=u64::try_from(now).unwrap() + 5)
+            .contains(&instruction.issued_at),
         "{}",
         instruction.issued_at
     );
@@ -2342,7 +2343,8 @@ async fn a_replay_with_another_deadline_or_the_field_added_or_dropped_is_a_key_c
     let absent = lab.body(&json!({}));
     let id2 = job_id(&lab.post(&cookie, "k2", &absent).await);
     let default = lab.instruction(&id2).await.issued_at + 900;
-    let explicit = lab.body(&json!({ "startDeadline": utc(&lab, default as i64).await }));
+    let explicit =
+        lab.body(&json!({ "startDeadline": utc(&lab, i64::try_from(default).unwrap()).await }));
     assert_problem(&lab.post(&cookie, "k2", &explicit).await, 422, "F10");
     // And the reverse: named, then absent.
     assert_problem(&lab.post(&cookie, "k", &absent).await, 422, "F10 reverse");

@@ -79,6 +79,13 @@ pub(crate) fn failure(error: &sqlx::Error) -> Failure {
     }
 }
 
+/// A `u64` for a `BIGINT` column: the column is signed, so a value over `i64::MAX` is not stored
+/// but refused as an encode error (a fault in this code, which [`failure`] answers as internal),
+/// never wrapped to a negative number.
+pub(crate) fn bigint(value: u64) -> Result<i64, sqlx::Error> {
+    i64::try_from(value).map_err(|error| sqlx::Error::Encode(Box::new(error)))
+}
+
 /// The tail every statement that ends a job shares (design 8.8, ADR-480, ADR-397): deletes the
 /// vehicle lock the ended job holds, in the statement that ended it, from a CTE named `ended` that
 /// returns `tenant_id`, `id` and `vin`. A lock another job holds, or none, stays untouched.
@@ -334,6 +341,20 @@ pub async fn close(pool: &PgPool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_over_the_bigint_range_is_an_internal_failure_not_a_negative_number() {
+        assert_eq!(bigint(0).unwrap(), 0);
+        assert_eq!(bigint(i64::MAX as u64).unwrap(), i64::MAX);
+        for over in [i64::MAX as u64 + 1, u64::MAX] {
+            let error = bigint(over).expect_err("a value that a BIGINT cannot hold");
+            assert!(matches!(error, sqlx::Error::Encode(_)), "{error}");
+            assert_eq!(
+                failure(&error),
+                Failure::Internal("unexpected database client error".to_owned())
+            );
+        }
+    }
 
     #[test]
     fn the_embedded_migrations_are_the_files_of_the_directory() {

@@ -68,6 +68,10 @@ use crate::session::now;
 /// A failed pass or write is logged at most this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
 /// How many rows one pass reads for one agent: what the agent's outbound queue holds.
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "OUTBOUND_CAPACITY is 16, far below i64::MAX"
+)]
 const PER_AGENT_LIMIT: i64 = OUTBOUND_CAPACITY as i64;
 /// How many rows one pass takes in all, so that its transaction stays short.
 const PASS_LIMIT: i64 = 64;
@@ -1358,7 +1362,7 @@ mod tests {
             agent: agent(agent_name),
             connection: ConnectionId::NONE,
             report: report(),
-            signed_job: vec![n as u8; 4],
+            signed_job: vec![n.to_le_bytes()[0]; 4],
             attempts: 0,
             prior_mark: None,
         }

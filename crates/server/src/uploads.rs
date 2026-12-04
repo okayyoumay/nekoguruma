@@ -1045,6 +1045,7 @@ async fn is_requested(
     agent: &str,
     declared: &Declared,
 ) -> Result<bool, sqlx::Error> {
+    let generation = db::bigint(declared.generation)?;
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM comm_log_requests WHERE tenant_id = $1::uuid \
          AND job_id = $2::uuid AND generation = $3 AND agent_id = $4::uuid \
@@ -1052,7 +1053,7 @@ async fn is_requested(
     )
     .bind(tenant)
     .bind(&declared.job_id)
-    .bind(declared.generation as i64)
+    .bind(generation)
     .bind(agent)
     .fetch_one(tx)
     .await
@@ -1074,6 +1075,7 @@ async fn live_row(
     tenant: &str,
     declared: &Declared,
 ) -> Result<Option<Row>, sqlx::Error> {
+    let generation = db::bigint(declared.generation)?;
     let raw: Option<RawRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {ROW_COLUMNS} FROM job_objects WHERE tenant_id = $1::uuid AND job_id = $2::uuid \
          AND generation = $3 AND kind = $4 AND {}",
@@ -1081,7 +1083,7 @@ async fn live_row(
     )))
     .bind(tenant)
     .bind(&declared.job_id)
-    .bind(declared.generation as i64)
+    .bind(generation)
     .bind(declared.kind)
     .fetch_optional(tx)
     .await?;
@@ -1118,6 +1120,9 @@ async fn insert_statement(
     part_bytes: u64,
 ) -> Result<Option<String>, InsertFailure> {
     use InsertFailure::{Commit, Statement};
+    let generation = db::bigint(declared.generation).map_err(Statement)?;
+    let part_bytes = db::bigint(part_bytes).map_err(Statement)?;
+    let size = db::bigint(declared.size).map_err(Statement)?;
     let mut tx = pool.begin().await.map_err(Statement)?;
     db::statement_timeouts(&mut tx).await.map_err(Statement)?;
     let id: Option<(String,)> = sqlx::query_as(
@@ -1129,13 +1134,13 @@ async fn insert_statement(
     )
     .bind(tenant)
     .bind(&declared.job_id)
-    .bind(declared.generation as i64)
+    .bind(generation)
     .bind(declared.kind)
     .bind(agent)
     .bind(upload.key.as_str())
     .bind(upload.id.expose())
-    .bind(part_bytes as i64)
-    .bind(declared.size as i64)
+    .bind(part_bytes)
+    .bind(size)
     .bind(&declared.digest)
     .fetch_optional(&mut *tx)
     .await

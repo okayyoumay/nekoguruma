@@ -465,7 +465,10 @@ impl Lab {
         let stored = read_all(&self.store, &ObjectKey::parse(&key).unwrap())
             .await
             .unwrap();
-        assert_eq!((stored.len() as i64, hex(&sha256(&stored))), (size, digest));
+        assert_eq!(
+            (i64::try_from(stored.len()).unwrap(), hex(&sha256(&stored))),
+            (size, digest)
+        );
         serde_json::from_slice(&stored).expect("the result is the job's final state")
     }
 
@@ -697,7 +700,7 @@ async fn an_acquisition_job_goes_on_from_its_journal_when_the_agent_is_killed_an
     let mut program = sim_worker::program();
     program.sections = vec![diag_ir::Section {
         start_pc: 0,
-        end_pc: program.code.len() as u32,
+        end_pc: u32::try_from(program.code.len()).unwrap(),
         interruptible: diag_ir::Interruptible::Yes,
         idempotency: diag_ir::Idempotency::Safe,
         expected_millis: 0,

@@ -520,7 +520,10 @@ fn the_fake_ends_with_the_lost_port_status_and_reserves_it() {
     let taken = holder.local_addr().unwrap().to_string();
     assert_eq!(run("", taken.clone()), Some(98));
     assert_eq!(run("mode exit\ncode 98\n", taken.clone()), Some(2));
-    assert_eq!(run("die_code 98\n", taken), Some(2));
+    assert_eq!(run("die_code 98\n", taken.clone()), Some(2));
+    // A status that would wrap to 98 in the low byte the process keeps is refused too.
+    assert_eq!(run("mode exit\ncode 354\n", taken.clone()), Some(2));
+    assert_eq!(run("mode exit\ncode -158\n", taken), Some(2));
     assert_eq!(
         run("mode exit\ncode 7\n", "127.0.0.1:1".to_owned()),
         Some(7)

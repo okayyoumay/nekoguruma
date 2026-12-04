@@ -41,7 +41,7 @@ servers:
     protocol: ws
     description: |
       Enabled only when offline (5.7.1). Listens while the agent is disconnected.
-      Performs Origin checks and CORS; limited to starting prefetched jobs and reading progress.
+      Performs Origin checks and CORS; limited to starting prefetched jobs and offline-kit procedures (5.7.2, ADR-523) and reading progress.
 
 channels:
   agentControl:

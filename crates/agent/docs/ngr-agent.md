@@ -1025,6 +1025,23 @@ A debug build has two commands more, `ngr-agent debug enqueue` and `ngr-agent de
 
 `ngr-agent debug fetch --mode <device|user> --instruction <file> --kind <document|artifact> --sha256 <hex> [--attempts <n>]`, for the end-to-end tests (design 13.4); a release build does not compile it, and its parser reports `unknown command`. `--instruction` is a file holding one signed instruction envelope as the server delivered it. The command reads the installation file as every command does, reads the registration record without the control channel's locks (the cache has its own lock), verifies the envelope against the record's instruction key and the agent's ID, loads the key, opens the cache and runs `fetch_retrying` (`--attempts` defaults to 4). It prints `{"path": ..., "length": ...}` of the cached file on stdout. Exit status: 0 fetched; 1 it cannot as asked (not registered, an envelope that does not verify, a digest the instruction does not name, a refusal, a digest that did not match twice, a key just created); 2 a usage error; 3 it may work later (retries ran out, an exchange refused for a revoked agent, an answer the server did not prove, the disk, the cache locked, the key store).
 
+### Network faults
+
+A debug build cuts and slows its own connections for the network-fault tests (design 13.4,
+ADR-522). When `NGR_AGENT_NET_FAULT_FILE` names a file, every connection the dial seam opens
+(`control::dial::LoopbackPorts`: the control channel, the downloads and the uploads, not
+registration) obeys it. Each line is `<port> cut`, `<port> delay <milliseconds>`, or the same with
+`*` for every port; blank lines and `#` comments are skipped, and a line that does not parse is
+ignored with a `warn`. A missing or empty file means no fault. A cut refuses each new connect to
+the port (`ConnectionRefused`) and fails the next read, write or flush of an open connection with
+`ConnectionReset`; that connection stays failed after the cut is lifted. A delay holds back each
+read and each write by its length; the longest delay for a port counts, and a cut wins. A
+connection rereads the file at most every 20 ms, on its own I/O, an operation that waits (on the
+peer or out a delay) is woken every 20 ms to look again, so a cut reaches an idle connection and a
+changed delay a waiting operation, and each connect reads it. A delay counts from when the
+operation began waiting, against the delay the file names now. A
+release build has neither the variable nor the code.
+
 ## The job intake
 
 `agent::intake` is what a verified instruction becomes (design 5.3, 5.6, 8.2.6; ADR-511). `JobIntake` is the `control::Intake` the `connect` command gives the session, and `intake::start(Parts)` returns it with a `Handle` (`stop()`, `stopped()`; dropping the handle stops the task). `Parts` holds the seams (the jobs held at the start and what judges them again are `Parts::resume`, "Resuming held jobs" below): `Objects` (the `Fetcher` in production), a `PlanSource` (`NoPlans`), a `VciLookup` (`RegisteredVcis`, which gives the `workers` directory next to the executable and the mode's lock directory, `locks` in its state directory, "Job guards"), the journal directory's source (`journal::dir_source(mode)`), the shared outbox and upload ledger, the issue-time mark and clock, and the outcome record.

@@ -14,8 +14,9 @@
 //!   is done, so the peer sees a slow link. With several lines for a port, the longest delay
 //!   counts, and a cut wins over a delay.
 //!
-//! The file is read at most once per [`REREAD`] per connection, on that connection's I/O, so a
-//! change takes effect within that time.
+//! The file is read at most once per [`REREAD`] per connection, on that connection's I/O, and a
+//! read that waits on the peer is woken every [`REREAD`] to look again, so a change takes effect
+//! within about that time, on an idle connection too.
 
 use std::ffi::OsString;
 use std::io;
@@ -116,6 +117,8 @@ pub(crate) struct FaultStream {
     /// The wait before the read or the write that is under way.
     read_wait: Option<Pin<Box<tokio::time::Sleep>>>,
     write_wait: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Wakes a read that waits on the peer, so that a cut reaches an idle connection.
+    recheck: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl FaultStream {
@@ -128,6 +131,7 @@ impl FaultStream {
             broken: false,
             read_wait: None,
             write_wait: None,
+            recheck: None,
         }
     }
 
@@ -179,10 +183,27 @@ impl AsyncRead for FaultStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         ready!(self.gate(cx, true))?;
-        let result = ready!(Pin::new(&mut self.inner).poll_read(cx, buf));
-        // This read is done (data, an end or an error): the next one waits again.
-        self.read_wait = None;
-        Poll::Ready(result)
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(result) => {
+                // This read is done (data, an end or an error): the next one waits again.
+                self.read_wait = None;
+                self.recheck = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => {
+                // Nothing from the peer yet: come back within `REREAD`, so that a cut written
+                // meanwhile fails this read although no byte arrives.
+                loop {
+                    let recheck = self
+                        .recheck
+                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(REREAD)));
+                    if recheck.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    self.recheck = None;
+                }
+            }
+        }
     }
 }
 

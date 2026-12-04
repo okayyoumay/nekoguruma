@@ -192,3 +192,25 @@ async fn the_loopback_dial_follows_the_fault_file() {
         io::ErrorKind::ConnectionReset
     );
 }
+
+// A connection that only waits for the peer, as the control channel does between heartbeats,
+// sees a cut without sending or receiving anything.
+#[tokio::test]
+async fn a_cut_reaches_a_read_that_waits_on_a_silent_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("faults");
+    let port = echo().await;
+    let mut stream = connect(port, &file).await.unwrap();
+    let reader = tokio::spawn(async move {
+        let mut buf = [0u8; 4];
+        stream.read(&mut buf).await
+    });
+    tokio::time::sleep(REREAD * 3).await;
+    assert!(!reader.is_finished(), "the read waits on the peer");
+    std::fs::write(&file, format!("{port} cut\n")).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), reader)
+        .await
+        .expect("the cut ends the read")
+        .unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+}

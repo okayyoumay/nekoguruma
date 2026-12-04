@@ -48,8 +48,9 @@ The maintainer chose among three ways in on 2026-12-04:
    - Bandwidth limits and corrupted bytes are not modelled: TCP does not deliver corrupted bytes,
      and the time a transfer takes is what a delay already changes.
 4. **When a change takes effect.** Each connection rereads the file at most every 20 ms, on its
-   own I/O, and each connect reads it, so a change applies within that time without a task of
-   its own. A line the parser does not take is ignored with a warning in the agent's log.
+   own I/O, and a read that waits on the peer is woken every 20 ms to look again; each connect
+   reads it too. A change therefore applies within about that time, on an idle connection as
+   well (the control channel between heartbeats), without a task of its own. A line the parser does not take is ignored with a warning in the agent's log.
 5. **The tests.** The fault layer has unit tests of its own. The M3 tests run the real agent, the
    worker and the simulated VCI against a local server, and turn the faults on during an
    acquisition job and during a `writeSettings` job.

@@ -214,3 +214,39 @@ async fn a_cut_reaches_a_read_that_waits_on_a_silent_peer() {
         .unwrap();
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
 }
+
+// A delay lifted, or a cut written, while an operation already waits applies to that operation.
+#[tokio::test]
+async fn a_change_reaches_an_operation_that_already_waits_out_a_delay() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("faults");
+    let port = echo().await;
+    std::fs::write(&file, "* delay 60000\n").unwrap();
+    let mut stream = connect(port, &file).await.unwrap();
+    let writer = tokio::spawn(async move {
+        stream.write_all(b"ping").await?;
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).await?;
+        Ok::<_, io::Error>((stream, buf))
+    });
+    tokio::time::sleep(REREAD * 3).await;
+    assert!(!writer.is_finished(), "the write waits out the delay");
+    std::fs::write(&file, "").unwrap();
+    let (mut stream, buf) = tokio::time::timeout(Duration::from_secs(5), writer)
+        .await
+        .expect("lifting the delay lets the write go")
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"ping");
+
+    std::fs::write(&file, "* delay 60000\n").unwrap();
+    tokio::time::sleep(REREAD * 2).await;
+    let writer = tokio::spawn(async move { stream.write_all(b"ping").await });
+    tokio::time::sleep(REREAD * 3).await;
+    std::fs::write(&file, format!("{port} cut\n")).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), writer)
+        .await
+        .expect("the cut ends the waiting write")
+        .unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+}

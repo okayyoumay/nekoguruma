@@ -1036,9 +1036,10 @@ ignored with a `warn`. A missing or empty file means no fault. A cut refuses eac
 the port (`ConnectionRefused`) and fails the next read, write or flush of an open connection with
 `ConnectionReset`; that connection stays failed after the cut is lifted. A delay holds back each
 read and each write by its length; the longest delay for a port counts, and a cut wins. A
-connection rereads the file at most every 20 ms, on its own I/O, a read that waits on the peer
-is woken every 20 ms to look again (so a cut reaches an idle connection), and each connect reads
-it. A
+connection rereads the file at most every 20 ms, on its own I/O, an operation that waits (on the
+peer or out a delay) is woken every 20 ms to look again, so a cut reaches an idle connection and a
+changed delay a waiting operation, and each connect reads it. A delay counts from when the
+operation began waiting, against the delay the file names now. A
 release build has neither the variable nor the code.
 
 ## The job intake

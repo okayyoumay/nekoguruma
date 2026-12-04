@@ -106,6 +106,36 @@ struct Seen {
     at: Instant,
 }
 
+/// One direction of a connection: when its operation under way started waiting, and the timer
+/// that wakes it to look at the file again.
+#[derive(Default)]
+struct Direction {
+    since: Option<Instant>,
+    tick: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl Direction {
+    /// Wakes the task within `wait` (at most [`REREAD`]): `Pending` once a timer is armed.
+    fn wake_within(&mut self, cx: &mut Context<'_>, wait: Duration) -> Poll<()> {
+        let wait = wait.min(REREAD);
+        loop {
+            let tick = self
+                .tick
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(wait)));
+            if tick.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.tick = None;
+        }
+    }
+
+    /// The operation is done: the next one waits afresh.
+    fn done(&mut self) {
+        self.since = None;
+        self.tick = None;
+    }
+}
+
 /// A connection whose I/O obeys the fault file.
 pub(crate) struct FaultStream {
     inner: Stream,
@@ -114,11 +144,15 @@ pub(crate) struct FaultStream {
     seen: Option<Seen>,
     /// The connection was cut; it fails from now on.
     broken: bool,
-    /// The wait before the read or the write that is under way.
-    read_wait: Option<Pin<Box<tokio::time::Sleep>>>,
-    write_wait: Option<Pin<Box<tokio::time::Sleep>>>,
-    /// Wakes a read that waits on the peer, so that a cut reaches an idle connection.
-    recheck: Option<Pin<Box<tokio::time::Sleep>>>,
+    read: Direction,
+    write: Direction,
+}
+
+fn reset() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionReset,
+        "the connection was cut by a test fault (ADR-522)",
+    )
 }
 
 impl FaultStream {
@@ -129,9 +163,8 @@ impl FaultStream {
             port,
             seen: None,
             broken: false,
-            read_wait: None,
-            write_wait: None,
-            recheck: None,
+            read: Direction::default(),
+            write: Direction::default(),
         }
     }
 
@@ -149,30 +182,29 @@ impl FaultStream {
         }
     }
 
-    /// Fails a cut connection, and polls the delay of the operation that is under way: `Ready`
-    /// when the operation may go ahead.
+    /// Fails a cut connection, and holds the operation under way until the delay the file names
+    /// now has passed since it began waiting: `Ready` when it may go ahead. While it waits, the
+    /// task is woken every [`REREAD`] at most, so a cut, or a delay shortened or lifted, applies
+    /// to an operation that is already waiting.
     fn gate(&mut self, cx: &mut Context<'_>, reading: bool) -> Poll<io::Result<()>> {
         let fault = self.fault();
         if fault.cut {
             self.broken = true;
         }
         if self.broken {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "the connection was cut by a test fault (ADR-522)",
-            )));
+            return Poll::Ready(Err(reset()));
         }
-        let wait = if reading {
-            &mut self.read_wait
+        let direction = if reading {
+            &mut self.read
         } else {
-            &mut self.write_wait
+            &mut self.write
         };
-        if fault.delay.is_zero() && wait.is_none() {
+        let waited = direction.since.get_or_insert_with(Instant::now).elapsed();
+        if waited >= fault.delay {
             return Poll::Ready(Ok(()));
         }
-        let sleep = wait.get_or_insert_with(|| Box::pin(tokio::time::sleep(fault.delay)));
-        ready!(sleep.as_mut().poll(cx));
-        Poll::Ready(Ok(()))
+        ready!(direction.wake_within(cx, fault.delay - waited));
+        Poll::Pending
     }
 }
 
@@ -186,22 +218,14 @@ impl AsyncRead for FaultStream {
         match Pin::new(&mut self.inner).poll_read(cx, buf) {
             Poll::Ready(result) => {
                 // This read is done (data, an end or an error): the next one waits again.
-                self.read_wait = None;
-                self.recheck = None;
+                self.read.done();
                 Poll::Ready(result)
             }
+            // Nothing from the peer yet: come back within `REREAD`, so that a cut written
+            // meanwhile fails this read although no byte arrives.
             Poll::Pending => {
-                // Nothing from the peer yet: come back within `REREAD`, so that a cut written
-                // meanwhile fails this read although no byte arrives.
-                loop {
-                    let recheck = self
-                        .recheck
-                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(REREAD)));
-                    if recheck.as_mut().poll(cx).is_pending() {
-                        return Poll::Pending;
-                    }
-                    self.recheck = None;
-                }
+                ready!(self.read.wake_within(cx, REREAD));
+                Poll::Pending
             }
         }
     }
@@ -214,18 +238,23 @@ impl AsyncWrite for FaultStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         ready!(self.gate(cx, false))?;
-        let result = ready!(Pin::new(&mut self.inner).poll_write(cx, buf));
-        self.write_wait = None;
-        Poll::Ready(result)
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(result) => {
+                self.write.done();
+                Poll::Ready(result)
+            }
+            // The peer does not take more yet: look at the file again meanwhile.
+            Poll::Pending => {
+                ready!(self.write.wake_within(cx, REREAD));
+                Poll::Pending
+            }
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.fault().cut || self.broken {
             self.broken = true;
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "the connection was cut by a test fault (ADR-522)",
-            )));
+            return Poll::Ready(Err(reset()));
         }
         Pin::new(&mut self.inner).poll_flush(cx)
     }

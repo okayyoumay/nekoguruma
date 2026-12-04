@@ -18,6 +18,12 @@
 //! the mark returned, until the commit is known); a rejection ends the job, and nothing is resent
 //! after it.
 //!
+//! A pass takes only the jobs a connection's capabilities report allows (ADR-521 item 6): the
+//! report must list the job's VCI as loadable and the schema version of each IR document it names.
+//! Other jobs are held, stay `received` with no attempt, and are logged once per job and
+//! connection; the frame goes on the connection whose report allowed it, never on a successor.
+//! Each new report is also written to `agents.capabilities` (item 5), which delivery never reads.
+//!
 //! The numbered events in the inbox (ADR-478 item 6, ADR-479) are split out before the answers are
 //! applied and are stored by [`crate::agent_events::store`], one transaction per agent, after the
 //! iteration's answers have been written. An event is acknowledged on the connection it came on,
@@ -46,7 +52,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use shared_proto::{AgentId, AgentMessage, CLOSE_CODE_PROTOCOL};
+use shared_proto::{AgentId, AgentMessage, CLOSE_CODE_PROTOCOL, CapabilitiesReport};
 use sqlx::{PgConnection, PgPool};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
@@ -116,8 +122,40 @@ impl Default for Settings {
     }
 }
 
-/// The take: `$1` the connected agents (`text[]`), `$2` the lease in seconds, `$3` the jobs that
-/// are in flight in this process, `$4` the limit for each agent, `$5` the limit for the pass.
+/// What a job needs of its agent's capabilities report (ADR-521 item 6), on the job row `t`: the
+/// report lists the job's `vciId` as loadable (`$6` and `$7`, the agents and the VCIs of the
+/// loadable pairs) and the schema version of each of the job's IR documents (`$8` and `$9`, the
+/// agents and the versions of the reported pairs). A document without a row allows nothing.
+macro_rules! allowed {
+    () => {
+        "EXISTS (SELECT 1 FROM unnest($6::uuid[], $7::text[]) AS v(agent, vci) \
+           WHERE v.agent = t.agent_id AND v.vci = t.vci_id) \
+         AND NOT EXISTS (SELECT 1 FROM unnest(t.ir_digests) AS d(digest) \
+           LEFT JOIN ir_documents doc ON doc.tenant_id = t.tenant_id AND doc.digest = d.digest \
+           WHERE doc.schema_version IS NULL OR NOT EXISTS ( \
+             SELECT 1 FROM unnest($8::uuid[], $9::int4[]) AS s(agent, version) \
+             WHERE s.agent = t.agent_id AND s.version = doc.schema_version))"
+    };
+}
+
+/// The conditions of a job the queue may deliver, on the job row `t`, besides its agent's report:
+/// `$2` the lease in seconds and `$3` the jobs in flight in this process.
+macro_rules! deliverable {
+    () => {
+        "t.state = 'received' AND t.finished_at IS NULL AND t.delivered_at IS NULL \
+         AND (t.delivery_sent_at IS NULL \
+           OR t.delivery_sent_at < now() - make_interval(secs => $2::float8)) \
+         AND t.start_deadline > now() \
+         AND t.signing_key_id = (SELECT key_id FROM instruction_keys WHERE retired_at IS NULL) \
+         AND t.id <> ALL($3::uuid[])"
+    };
+}
+
+/// The take: `$1` the connected agents that have sent a capabilities report (`text[]`), `$2` the
+/// lease in seconds, `$3` the jobs that are in flight in this process, `$4` the limit for each
+/// agent, `$5` the limit for the pass, `$6` to `$9` the reports' pairs ([`allowed`]). A job its
+/// agent's report does not allow is left where it is, `received` with no attempt counted (ADR-521
+/// item 6), and takes no place in the limits.
 ///
 /// `ranked` reads, for each agent, its oldest `$4` rows (a lateral select, which lets the planner
 /// reach them through `jobs_pending`) and numbers them within the agent. `chosen` keeps the first
@@ -131,19 +169,19 @@ impl Default for Settings {
 /// have changed since it was read. The last column is the row's mark before the send (null, or an
 /// expired one), the token a delivery whose mark does not commit still expects.
 #[doc(hidden)]
-pub const TAKE_SQL: &str = "\
+pub const TAKE_SQL: &str = concat!(
+    "\
 WITH ranked AS ( \
   SELECT c.tenant_id, c.id, c.created_at, \
          row_number() OVER (PARTITION BY c.agent_id ORDER BY c.created_at, c.id) AS pos \
   FROM agents a CROSS JOIN LATERAL ( \
     SELECT t.tenant_id, t.id, t.agent_id, t.created_at \
     FROM jobs t \
-    WHERE t.tenant_id = a.tenant_id AND t.agent_id = a.id \
-      AND t.state = 'received' AND t.finished_at IS NULL AND t.delivered_at IS NULL \
-      AND (t.delivery_sent_at IS NULL OR t.delivery_sent_at < now() - make_interval(secs => $2::float8)) \
-      AND t.start_deadline > now() \
-      AND t.signing_key_id = (SELECT key_id FROM instruction_keys WHERE retired_at IS NULL) \
-      AND t.id <> ALL($3::uuid[]) \
+    WHERE t.tenant_id = a.tenant_id AND t.agent_id = a.id AND ",
+    deliverable!(),
+    " AND ",
+    allowed!(),
+    " \
     ORDER BY t.created_at, t.id \
     LIMIT $4 \
   ) c \
@@ -158,7 +196,28 @@ WHERE j.state = 'received' AND j.finished_at IS NULL AND j.delivered_at IS NULL 
   AND (j.delivery_sent_at IS NULL OR j.delivery_sent_at < now() - make_interval(secs => $2::float8)) \
   AND j.start_deadline > now() \
 ORDER BY c.pos, c.created_at, c.id \
-FOR UPDATE OF j SKIP LOCKED";
+FOR UPDATE OF j SKIP LOCKED"
+);
+
+/// The jobs of the connected agents that have sent a report which the queue would deliver but
+/// for that report (ADR-521 item 6), at most `$4`, oldest first, with whether the report lists
+/// the job's VCI as loadable: `$1` the agents, `$2` to `$9` as in [`TAKE_SQL`] (`$5` unused),
+/// except that `$3` also skips the jobs already logged on their agent's current connection, so
+/// the scan moves on to the next held jobs. The queue logs each once per connection.
+const HELD_SQL: &str = concat!(
+    "\
+SELECT t.id::text, t.agent_id::text, \
+       EXISTS (SELECT 1 FROM unnest($6::uuid[], $7::text[]) AS v(agent, vci) \
+         WHERE v.agent = t.agent_id AND v.vci = t.vci_id) \
+FROM jobs t JOIN agents a ON a.tenant_id = t.tenant_id AND a.id = t.agent_id \
+WHERE a.revoked_at IS NULL AND t.agent_id = ANY($1::uuid[]) AND $5::int8 >= 0 AND ",
+    deliverable!(),
+    " AND NOT (",
+    allowed!(),
+    ") \
+ORDER BY t.created_at, t.id \
+LIMIT $4"
+);
 
 /// Ends the undelivered jobs whose key is not the active one and whose instruction is not
 /// outstanding, skipping rows another pass holds; with no active key the comparison is null and
@@ -270,6 +329,10 @@ struct Taken {
     tenant: String,
     id: String,
     agent: AgentId,
+    /// The agent's connection whose report allowed the job, and that report: the job is sent
+    /// only while both are still the agent's current ones.
+    connection: ConnectionId,
+    report: Arc<CapabilitiesReport>,
     signed_job: Vec<u8>,
     /// The attempts recorded before this one.
     attempts: i32,
@@ -284,8 +347,9 @@ struct Dispatched {
     too_large: Vec<Taken>,
 }
 
-/// Queues the taken rows, in the order given. An agent whose queue is full or which has no
-/// current connection gets nothing more this pass, so its later jobs keep their place; a frame
+/// Queues the taken rows, in the order given, each on the connection whose report allowed it. An
+/// agent whose queue is full or whose current connection is not that one gets nothing more this
+/// pass, so its later jobs keep their place; a frame
 /// over the limit can never be sent and ends its job. `stopped` is asked before each send.
 fn dispatch(hub: &Hub, taken: Vec<Taken>, stopped: impl Fn() -> bool) -> Dispatched {
     let mut out = Dispatched::default();
@@ -293,7 +357,14 @@ fn dispatch(hub: &Hub, taken: Vec<Taken>, stopped: impl Fn() -> bool) -> Dispatc
         taken,
         |job| &job.agent,
         stopped,
-        |job| hub.send_job_command(&job.agent, STANDARD.encode(&job.signed_job)),
+        |job| {
+            hub.send_job_command_on(
+                &job.agent,
+                job.connection,
+                &job.report,
+                STANDARD.encode(&job.signed_job),
+            )
+        },
     );
     for (job, result) in settled {
         match result {
@@ -832,6 +903,9 @@ pub(crate) async fn run(
     // The connections closed with 1002 for a bad event, while the hub still shows them.
     let mut ended: HashSet<(AgentId, ConnectionId)> = HashSet::new();
     let mut marks: Vec<(String, i32, String)> = Vec::new();
+    // The reports stored on the agents' rows, and the held jobs logged, by connection.
+    let mut stored_reports: HashMap<AgentId, Arc<CapabilitiesReport>> = HashMap::new();
+    let mut logged_held: HashSet<(String, ConnectionId)> = HashSet::new();
     let counts = settings.events.clone();
     loop {
         let due = tokio::select! {
@@ -850,9 +924,8 @@ pub(crate) async fn run(
         // in the inbox (or already held) by then, so it is applied before the release. What is
         // buffered while a write waits is applied at once, without waiting for the next tick.
         // The answers are written before the events are stored.
-        let mut snapshot = Vec::new();
         for _ in 0..APPLY_ROUNDS {
-            snapshot = hub.connected();
+            let snapshot = hub.connected();
             ended.retain(|key| snapshot.contains(key));
             while held.len() + events.len() < HELD_LIMIT
                 && let Ok(item) = inbox.try_recv()
@@ -940,13 +1013,35 @@ pub(crate) async fn run(
         if !due {
             continue;
         }
+        // The reports as they are now: a connection that is gone has none, a new one none yet.
+        let reports = hub.reports();
+        let stored = tokio::select! {
+            () = stopped(&mut stopping) => return,
+            stored = draining(&mut inbox, &mut held, events.len(), store_reports(&pool, &reports, &mut stored_reports)) => stored,
+        };
+        if let Err(error) = stored {
+            warn(
+                &gate,
+                &error,
+                "the delivery queue could not store a capabilities report",
+            );
+        }
         let skip: Vec<String> = queue.in_flight().into_iter().chain(carry.ids()).collect();
+        // A held job logged on its agent's current connection is not looked at again, so the
+        // bounded scan reaches the held jobs behind it.
+        logged_held.retain(|(_, connection)| reports.iter().any(|(_, c, _)| c == connection));
+        let held_skip: Vec<String> = skip
+            .iter()
+            .cloned()
+            .chain(logged_held.iter().map(|(job, _)| job.clone()))
+            .collect();
         let read = tokio::select! {
             () = stopped(&mut stopping) => return,
-            read = draining(&mut inbox, &mut held, events.len(), read(&pool, &snapshot, skip, settings.lease)) => read,
+            read = draining(&mut inbox, &mut held, events.len(), read(&pool, &reports, skip, held_skip, settings.lease)) => read,
         };
         match read {
-            Ok((tx, taken)) => {
+            Ok((tx, taken, held_back)) => {
+                log_held(&held_back, &reports, &mut logged_held);
                 // From here the pass is not cancelled: a frame that is queued gets its mark.
                 let dispatched = dispatch(&hub, taken, || *stopping.borrow());
                 queue.register(&dispatched.sent, now());
@@ -988,14 +1083,60 @@ fn warn(gate: &Mutex<Option<std::time::Instant>>, error: &sqlx::Error, what: &st
     }
 }
 
-/// The first half of a pass: ends the jobs of a retired key and takes the rows of the connected
-/// agents. The transaction stays open, holding the locks.
+/// What the connected agents' capabilities reports allow (ADR-521 item 6), as the parameters of
+/// [`TAKE_SQL`] and [`HELD_SQL`]: the agents, and the pairs of the loadable VCIs and of the IR
+/// schema versions.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Allowed {
+    agents: Vec<String>,
+    vci_agents: Vec<String>,
+    vcis: Vec<String>,
+    version_agents: Vec<String>,
+    versions: Vec<i32>,
+}
+
+impl Allowed {
+    fn of(reports: &[(AgentId, ConnectionId, Arc<CapabilitiesReport>)]) -> Allowed {
+        let mut out = Allowed::default();
+        for (agent, _, report) in reports {
+            out.agents.push(agent.0.clone());
+            for vci in report.vcis.iter().filter(|vci| vci.loadable) {
+                out.vci_agents.push(agent.0.clone());
+                out.vcis.push(vci.vci_id.clone());
+            }
+            // A version past `int4` matches no stored document.
+            for version in &report.ir_schema_versions {
+                if let Ok(version) = i32::try_from(*version) {
+                    out.version_agents.push(agent.0.clone());
+                    out.versions.push(version);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A job a report holds back (ADR-521 item 6): its ID, its agent, and whether the report lists
+/// its VCI as loadable (if it does, an IR schema version is missing).
+type HeldRow = (String, String, bool);
+
+/// The first half of a pass: ends the jobs of a retired key and takes the rows that the connected
+/// agents' reports allow, each with the connection whose report allowed it, and reads the jobs
+/// those reports hold back. The transaction stays open, holding the locks.
 async fn read(
     pool: &PgPool,
-    connected: &[(AgentId, ConnectionId)],
+    reports: &[(AgentId, ConnectionId, Arc<CapabilitiesReport>)],
     skip: Vec<String>,
+    held_skip: Vec<String>,
     lease: Duration,
-) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, Vec<Taken>), sqlx::Error> {
+) -> Result<
+    (
+        sqlx::Transaction<'static, sqlx::Postgres>,
+        Vec<Taken>,
+        Vec<HeldRow>,
+    ),
+    sqlx::Error,
+> {
     let mut tx = pool.begin().await?;
     statement_timeouts(&mut tx).await?;
     let (ended,): (i64,) = sqlx::query_as(SWEEP_SQL)
@@ -1005,32 +1146,123 @@ async fn read(
     if ended > 0 {
         tracing::info!(jobs = ended, "jobs signed by a retired key were ended");
     }
-    if connected.is_empty() {
-        return Ok((tx, Vec::new()));
+    if reports.is_empty() {
+        return Ok((tx, Vec::new(), Vec::new()));
     }
-    let agents: Vec<String> = connected.iter().map(|(agent, _)| agent.0.clone()).collect();
+    let allowed = Allowed::of(reports);
     let rows: Vec<TakenRow> = sqlx::query_as(TAKE_SQL)
-        .bind(agents)
+        .bind(&allowed.agents)
         .bind(lease.as_secs_f64())
-        .bind(skip)
+        .bind(&skip)
         .bind(PER_AGENT_LIMIT)
         .bind(PASS_LIMIT)
+        .bind(&allowed.vci_agents)
+        .bind(&allowed.vcis)
+        .bind(&allowed.version_agents)
+        .bind(&allowed.versions)
         .fetch_all(&mut *tx)
         .await?;
+    let held: Vec<HeldRow> = sqlx::query_as(HELD_SQL)
+        .bind(&allowed.agents)
+        .bind(lease.as_secs_f64())
+        .bind(&held_skip)
+        .bind(PASS_LIMIT)
+        .bind(PASS_LIMIT)
+        .bind(&allowed.vci_agents)
+        .bind(&allowed.vcis)
+        .bind(&allowed.version_agents)
+        .bind(&allowed.versions)
+        .fetch_all(&mut *tx)
+        .await?;
+    let report_of = |agent: &str| {
+        reports
+            .iter()
+            .find(|(id, _, _)| id.0 == agent)
+            .map(|(_, connection, report)| (*connection, Arc::clone(report)))
+    };
     let taken = rows
         .into_iter()
-        .map(
-            |(tenant, id, agent, signed_job, attempts, prior_mark)| Taken {
+        .filter_map(|(tenant, id, agent, signed_job, attempts, prior_mark)| {
+            let (connection, report) = report_of(&agent)?;
+            Some(Taken {
+                connection,
+                report,
                 tenant,
                 id,
                 agent: AgentId(agent),
                 signed_job,
                 attempts,
                 prior_mark,
-            },
-        )
+            })
+        })
         .collect();
-    Ok((tx, taken))
+    Ok((tx, taken, held))
+}
+
+/// Logs each job a report holds back once per job and connection (ADR-521 Consequences); the run
+/// loop forgets the jobs of connections that are no longer current.
+fn log_held(
+    held: &[HeldRow],
+    reports: &[(AgentId, ConnectionId, Arc<CapabilitiesReport>)],
+    logged: &mut HashSet<(String, ConnectionId)>,
+) {
+    for (job_id, agent, vci_listed) in held {
+        let Some((_, connection, _)) = reports.iter().find(|(id, _, _)| id.0 == *agent) else {
+            continue;
+        };
+        if logged.insert((job_id.clone(), *connection)) {
+            let why = if *vci_listed {
+                "the agent's capabilities report lacks an IR schema version the job needs"
+            } else {
+                "the agent's capabilities report does not list the job's VCI as loadable"
+            };
+            tracing::info!(agent_id = %agent, job_id, connection = %connection, why, "a job is held, not delivered");
+        }
+    }
+}
+
+/// Stores the latest report of each agent whose current report has not been stored yet (ADR-521
+/// item 5): `stored` holds the reports written, and keeps only the agents in `reports`. A write
+/// that fails is tried again on the next pass.
+async fn store_reports(
+    pool: &PgPool,
+    reports: &[(AgentId, ConnectionId, Arc<CapabilitiesReport>)],
+    stored: &mut HashMap<AgentId, Arc<CapabilitiesReport>>,
+) -> Result<(), sqlx::Error> {
+    stored.retain(|agent, _| reports.iter().any(|(id, _, _)| id == agent));
+    let fresh: Vec<_> = reports
+        .iter()
+        .filter(|(agent, _, report)| {
+            !stored
+                .get(agent)
+                .is_some_and(|known| Arc::ptr_eq(known, report))
+        })
+        .collect();
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    // One transaction under the lock and statement timeouts, so that a row another session
+    // holds fails the write instead of stalling the queue; nothing is recorded as stored unless
+    // it commits.
+    let mut tx = pool.begin().await?;
+    statement_timeouts(&mut tx).await?;
+    for (agent, _, report) in &fresh {
+        let json = serde_json::to_value(&**report).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+        sqlx::query(
+            "UPDATE agents SET capabilities = $2, capabilities_at = now(), agent_version = $3 \
+             WHERE id = $1::uuid",
+        )
+        .bind(&agent.0)
+        .bind(json)
+        .bind(&report.agent_version)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    for (agent, _, report) in fresh {
+        stored.insert(agent.clone(), Arc::clone(report));
+    }
+    Ok(())
 }
 
 /// The second half of a pass: marks what was queued, ends what could not be, commits. The marks
@@ -1124,10 +1356,46 @@ mod tests {
             tenant: "t".to_owned(),
             id: format!("job-{agent_name}-{n}"),
             agent: agent(agent_name),
+            connection: ConnectionId::NONE,
+            report: report(),
             signed_job: vec![n as u8; 4],
             attempts: 0,
             prior_mark: None,
         }
+    }
+
+    /// A capabilities report; its content does not matter to [`dispatch`], only its identity.
+    fn report() -> Arc<CapabilitiesReport> {
+        Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "agentVersion": "0.0.0-test",
+                "protocolVersion": 1,
+                "platform": {"os": "linux", "nativeArch": "x86_64", "emulated": false, "mode": "user"},
+                "workers": [],
+                "vcis": [],
+                "irSchemaVersions": [],
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// [`dispatch`] with each job on its agent's current connection and under a report that
+    /// connection holds, as a take of that report gives it.
+    fn send(hub: &Hub, mut taken: Vec<Taken>, stopped: impl Fn() -> bool) -> Dispatched {
+        let connected = hub.connected();
+        for (agent, connection) in &connected {
+            hub.set_capabilities(agent, *connection, report());
+        }
+        let reports = hub.reports();
+        for job in &mut taken {
+            if let Some((_, connection, report)) =
+                reports.iter().find(|(agent, _, _)| *agent == job.agent)
+            {
+                job.connection = *connection;
+                job.report = Arc::clone(report);
+            }
+        }
+        dispatch(hub, taken, stopped)
     }
 
     fn ids(sent: &[(Taken, Delivery)]) -> Vec<String> {
@@ -1212,7 +1480,7 @@ mod tests {
     /// One job queued for `a` on its connection; the flight is registered.
     fn one_flight(hub: &Hub, queue: &mut Queue, a: &AgentId) -> (Registration, Delivery) {
         let reg = hub.register(a).unwrap();
-        let out = dispatch(hub, vec![job(&a.0, 1)], || false);
+        let out = send(hub, vec![job(&a.0, 1)], || false);
         queue.register(&out.sent, at());
         let delivery = out.sent[0].1.clone();
         (reg, delivery)
@@ -1223,18 +1491,18 @@ mod tests {
     fn a_job_for_an_agent_that_is_not_connected_or_is_closing_is_neither_marked_nor_remembered() {
         let hub = Hub::new();
         let mut queue = Queue::default();
-        let out = dispatch(&hub, vec![job("a", 1)], || false);
+        let out = send(&hub, vec![job("a", 1)], || false);
         assert!(out.sent.is_empty() && out.too_large.is_empty());
         let _reg = hub.register(&agent("b")).unwrap();
         assert!(hub.close_agent(&agent("b"), 4002));
-        let out = dispatch(&hub, vec![job("b", 1)], || false);
+        let out = send(&hub, vec![job("b", 1)], || false);
         assert!(out.sent.is_empty() && out.too_large.is_empty());
         queue.register(&out.sent, at());
         assert!(queue.in_flight().is_empty());
         // The stop has begun: no connection takes a frame.
         let _reg = hub.register(&agent("c")).unwrap();
         let _tasks = hub.begin_stop();
-        assert!(dispatch(&hub, vec![job("c", 1)], || false).sent.is_empty());
+        assert!(send(&hub, vec![job("c", 1)], || false).sent.is_empty());
     }
 
     // Case 4
@@ -1246,7 +1514,7 @@ mod tests {
         let _reg_b = hub.register(&b).unwrap();
         let mut taken: Vec<Taken> = (0..OUTBOUND_CAPACITY + 3).map(|n| job("a", n)).collect();
         taken.push(job("b", 0));
-        let out = dispatch(&hub, taken, || false);
+        let out = send(&hub, taken, || false);
         let sent = ids(&out.sent);
         assert_eq!(sent.len(), OUTBOUND_CAPACITY + 1);
         assert_eq!(
@@ -1259,7 +1527,7 @@ mod tests {
         let later: Vec<Taken> = (OUTBOUND_CAPACITY..OUTBOUND_CAPACITY + 3)
             .map(|n| job("a", n))
             .collect();
-        let out = dispatch(&hub, later, || false);
+        let out = send(&hub, later, || false);
         assert_eq!(
             ids(&out.sent),
             [16, 17, 18].map(|n| format!("job-a-{n}")).to_vec()
@@ -1274,10 +1542,44 @@ mod tests {
         let _reg = hub.register(&a).unwrap();
         let mut big = job("a", 0);
         big.signed_job = vec![0; shared_proto::MAX_CONTROL_MESSAGE_LEN];
-        let out = dispatch(&hub, vec![big, job("a", 1)], || false);
+        let out = send(&hub, vec![big, job("a", 1)], || false);
         assert_eq!(out.too_large.len(), 1);
         assert_eq!(out.too_large[0].id, "job-a-0");
         assert_eq!(ids(&out.sent), ["job-a-1"]);
+    }
+
+    // ADR-521 item 6: a job goes only on the connection whose report allowed it.
+    #[test]
+    fn a_job_allowed_by_a_replaced_connection_is_not_sent_on_its_successor() {
+        let hub = Hub::new();
+        let a = agent("a");
+        let _first = hub.register(&a).unwrap();
+        let mut taken = job("a", 0);
+        taken.connection = hub.connected()[0].1;
+        assert!(hub.set_capabilities(&a, taken.connection, Arc::clone(&taken.report)));
+        let mut second = hub.register(&a).unwrap();
+        assert!(hub.set_capabilities(&a, second.id, Arc::clone(&taken.report)));
+        let out = dispatch(&hub, vec![taken], || false);
+        assert!(out.sent.is_empty() && out.too_large.is_empty());
+        assert!(second.outbound.try_recv().is_err(), "nothing was queued");
+    }
+
+    // A new report on the same connection, read after the take, holds the job until the next pass
+    #[test]
+    fn a_job_allowed_by_a_superseded_report_is_not_sent() {
+        let hub = Hub::new();
+        let a = agent("a");
+        let mut reg = hub.register(&a).unwrap();
+        let mut taken = job("a", 0);
+        taken.connection = reg.id;
+        assert!(hub.set_capabilities(&a, reg.id, Arc::clone(&taken.report)));
+        assert!(hub.set_capabilities(&a, reg.id, report()));
+        let out = dispatch(&hub, vec![taken], || false);
+        assert!(out.sent.is_empty() && out.too_large.is_empty());
+        assert!(reg.outbound.try_recv().is_err(), "nothing was queued");
+        // Under the latest report it goes.
+        let out = send(&hub, vec![job("a", 0)], || false);
+        assert_eq!(ids(&out.sent), ["job-a-0"]);
     }
 
     // The stop is asked before each send (20b's pure half)
@@ -1286,7 +1588,7 @@ mod tests {
         let hub = Hub::new();
         let _reg = hub.register(&agent("a")).unwrap();
         let asked = std::cell::Cell::new(0);
-        let out = dispatch(&hub, vec![job("a", 0), job("a", 1)], || {
+        let out = send(&hub, vec![job("a", 0), job("a", 1)], || {
             asked.set(asked.get() + 1);
             asked.get() > 1
         });
@@ -1517,7 +1819,7 @@ mod tests {
         let mut taken = job("a", 1);
         taken.attempts = 2;
         taken.prior_mark = Some("p".to_owned());
-        let out = dispatch(&hub, vec![taken], || false);
+        let out = send(&hub, vec![taken], || false);
         queue.register(&out.sent, at());
         let delivery = out.sent[0].1.clone();
         // The mark returned a token, and then the commit reported a failure.

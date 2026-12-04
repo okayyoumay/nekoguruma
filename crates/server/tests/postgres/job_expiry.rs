@@ -246,12 +246,17 @@ async fn an_acknowledged_job_is_kept_until_its_run_limit_and_its_end_is_marked()
 
 /// The rows the delivery queue's take returns for the agent in this transaction.
 async fn take(tx: &mut sqlx::PgConnection, agent: &str) -> Vec<sqlx::postgres::PgRow> {
+    let (va, vci, sa, sv) = crate::job_queue::allowing(&[agent]);
     sqlx::query(TAKE_SQL)
         .bind(vec![agent.to_owned()])
         .bind(90.0_f64)
         .bind(Vec::<String>::new())
         .bind(8_i64)
         .bind(64_i64)
+        .bind(va)
+        .bind(vci)
+        .bind(sa)
+        .bind(sv)
         .fetch_all(tx)
         .await
         .unwrap()

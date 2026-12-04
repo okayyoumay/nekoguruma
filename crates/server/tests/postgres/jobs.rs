@@ -173,11 +173,13 @@ async fn hold(pool: &sqlx::PgPool, tenant: &str, documents: &[&str], artifacts: 
     sqlx::query(
         "INSERT INTO ir_documents (tenant_id, digest, extension_id, schema_version, \
              variant_name, source_format, storage_key) \
-         SELECT $1::uuid, d, 'ext', 1, 'variant', 'odx', gen_random_uuid()::text \
+         SELECT $1::uuid, d, 'ext', $3, 'variant', 'odx', gen_random_uuid()::text \
          FROM unnest($2::text[]) AS d",
     )
     .bind(tenant)
     .bind(documents)
+    // The version the agent runs, so that a real agent's report allows the job (ADR-521 item 6).
+    .bind(i32::try_from(diag_ir::IR_SCHEMA_VERSION).unwrap())
     .execute(pool)
     .await
     .unwrap();

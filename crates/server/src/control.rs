@@ -430,6 +430,11 @@ async fn run(
                                 return Finish::Drop("write");
                             }
                         }
+                        // The hub keeps it for the delivery queue, which also stores it (ADR-521
+                        // items 5 and 6); it does not go through the inbox.
+                        Ok(AgentMessage::Capabilities(report)) => {
+                            control.hub.set_capabilities(agent, *id, Arc::new(report));
+                        }
                         Ok(message) => {
                             // The text is kept for a numbered event, which the queue stores as
                             // it was sent (ADR-479).

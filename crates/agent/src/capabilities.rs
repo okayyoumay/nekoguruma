@@ -133,6 +133,33 @@ pub fn for_agent(mode: OperatingMode) -> Arc<dyn Fn() -> CapabilitiesReport + Se
     Arc::new(move || build(&Inputs::for_agent(mode), &registrations()))
 }
 
+/// The report of a session whose workers a supply gives ([`crate::connect::run_with`], design
+/// 13.5): the platform and the IR schema versions as the agent reports them, no worker of its
+/// own, and each of `vcis` loadable through its API, since the supply hands every job on it its
+/// worker. Built only with the `harness-worker` feature.
+#[cfg(feature = "harness-worker")]
+pub fn supplied(mode: OperatingMode, vcis: &[(String, Api)]) -> CapabilitiesReport {
+    CapabilitiesReport {
+        agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol_version: CONTROL_PROTOCOL_VERSION,
+        platform: platform(mode),
+        workers: Vec::new(),
+        vcis: vcis
+            .iter()
+            .map(|(name, api)| ReportedVci {
+                vci_id: name.clone(),
+                standard: wire_api(*api),
+                abi: None,
+                abi_interpretation: None,
+                loadable: true,
+                reason: None,
+                signer: None,
+            })
+            .collect(),
+        ir_schema_versions: vec![diag_ir::IR_SCHEMA_VERSION],
+    }
+}
+
 /// Builds the report from `inputs` and the VCIs `registrations` names (ADR-521 item 2). Blocking:
 /// it reads files and runs the pre-load check for each VCI.
 pub fn build(inputs: &Inputs, registrations: &Registrations) -> CapabilitiesReport {
@@ -658,7 +685,8 @@ impl Reporter {
         Reporter { latest }
     }
 
-    /// A reporter that holds `report` and never changes it, for tests.
+    /// A reporter that holds `report` and never changes it: a session whose workers a supply
+    /// gives, and tests.
     pub fn fixed(report: Option<CapabilitiesReport>) -> Reporter {
         let (tx, latest) = watch::channel(report.map(Arc::new));
         // The value stays readable after the sender is gone.

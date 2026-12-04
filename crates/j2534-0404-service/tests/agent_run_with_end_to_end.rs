@@ -361,6 +361,10 @@ fn a_session_run_with_a_harness_supply_runs_jobs_from_the_web_api_through_the_gu
                     },
                     supply,
                     lookup,
+                    agent::capabilities::supplied(
+                        OperatingMode::User,
+                        &[(LIBRARY_NAME.to_owned(), Api::J2534)],
+                    ),
                 )
                 .await
             }

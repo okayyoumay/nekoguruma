@@ -12,6 +12,12 @@
 //! The write job is checked on the simulator's side too: the request trace shows the session, the
 //! seed, the key, the write and the read-back, and the ECU's state file holds the new coding.
 //!
+//! A third test stops the server under the agent, as a restart does, and starts it again on the
+//! same port (design 5.3; ADR-520): the agent's reconnection waits and an acquisition job and a
+//! write job that end while the server is away. A TCP proxy cannot stand in for the cut: the local
+//! profile serves only requests that name the listener's own `127.0.0.1` port (design 13.3), and
+//! the server's answer proof rests on no other socket listening there (ADR-504).
+//!
 //! The agent is a copy of the built binary with a `workers` directory beside it, which is where
 //! `connect` looks for workers. A debug agent takes the simulator's registration definition and
 //! the simulator's files from its environment, so this module is compiled in debug builds, and on
@@ -19,10 +25,11 @@
 //!
 //! The ECU's state is kept in a file, since each job launches a worker of its own.
 
+use std::net::Ipv4Addr;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use diag_ir::{Value, VmState};
@@ -177,27 +184,7 @@ impl Lab {
             .expect("open must not hang")
             .unwrap(),
         );
-        let backend = Backend::new(Some(Arc::clone(&store) as Arc<dyn MultipartStore>));
-        let http = Http {
-            port: 0,
-            shutdown_grace_secs: 2,
-        };
-        let server = Server::bind_with_store(
-            &http,
-            world.pg.pool_connected().await,
-            world.key.clone(),
-            backend,
-        )
-        .await
-        .unwrap();
-        let hub = server.hub();
-        let server = server.with_job_queue(Settings {
-            period: Duration::from_millis(50),
-            lease: LIMIT,
-            passes: None,
-            events: None,
-        });
-        let server = Running::spawn(server);
+        let (server, hub) = serve(&world, &store, 0).await;
         let env = AgentEnv::new();
         let fingerprint = fingerprint(&env).await;
         let request =
@@ -370,6 +357,36 @@ impl Lab {
         .await;
     }
 
+    /// Stops the server as a restart does: it stops listening and closes the agent's connection
+    /// (1001), and a [`StandIn`] takes its port. Answers when the stop began.
+    async fn stop_server(&mut self) -> (Instant, StandIn) {
+        let mut running = self.server.take().unwrap();
+        let port = running.addr.port();
+        let began = Instant::now();
+        running.begin_stop().await;
+        let stand_in = StandIn::bind(port).await;
+        running.joined().await;
+        (began, stand_in)
+    }
+
+    /// Starts the server again on the port the stand-in held, with the same database and store.
+    async fn start_server(&mut self, stand_in: StandIn) {
+        let port = stand_in.port;
+        stand_in.close().await;
+        let (server, hub) = serve(&self.world, &self.store, port).await;
+        self.server = Some(server);
+        self.hub = hub;
+    }
+
+    /// How many times the delivery queue put the job's command on a connection.
+    async fn delivery_attempts(&self, job: &str) -> i32 {
+        sqlx::query_scalar("SELECT delivery_attempts FROM jobs WHERE id = $1::uuid")
+            .bind(job)
+            .fetch_one(&self.world.pool)
+            .await
+            .unwrap()
+    }
+
     async fn locks(&self, vin: &str) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM vehicle_locks WHERE vin = $1")
             .bind(vin)
@@ -446,6 +463,71 @@ impl Lab {
         self.server.take().unwrap().finish().await;
         self.real.take().unwrap().stop(std::future::pending()).await;
         self.world.finish().await;
+    }
+}
+
+/// Starts the server on `port` (0 for one the system picks) over the lab's database and object
+/// store, with its delivery queue on.
+async fn serve(world: &World, store: &Arc<S3Store>, port: u16) -> (Running, server::Hub) {
+    let backend = Backend::new(Some(Arc::clone(store) as Arc<dyn MultipartStore>));
+    let http = Http {
+        port,
+        shutdown_grace_secs: 2,
+    };
+    let server = Server::bind_with_store(
+        &http,
+        world.pg.pool_connected().await,
+        world.key.clone(),
+        backend,
+    )
+    .await
+    .unwrap();
+    let hub = server.hub();
+    let server = server.with_job_queue(Settings {
+        period: Duration::from_millis(50),
+        lease: LIMIT,
+        passes: None,
+        events: None,
+    });
+    (Running::spawn(server), hub)
+}
+
+/// What listens on the server's port while the server is stopped: it closes each connection as it
+/// arrives, which fails the agent's attempt, and records when it came.
+struct StandIn {
+    port: u16,
+    arrivals: Arc<Mutex<Vec<Instant>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StandIn {
+    async fn bind(port: u16) -> StandIn {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let arrivals = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&arrivals);
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                recorded.lock().unwrap().push(Instant::now());
+                drop(stream);
+            }
+        });
+        StandIn {
+            port,
+            arrivals,
+            task,
+        }
+    }
+
+    fn arrivals(&self) -> Vec<Instant> {
+        self.arrivals.lock().unwrap().clone()
+    }
+
+    /// Stops listening, freeing the port.
+    async fn close(self) {
+        self.task.abort();
+        let _ = self.task.await;
     }
 }
 
@@ -684,5 +766,189 @@ async fn an_acquisition_job_goes_on_from_its_journal_when_the_agent_is_killed_an
     assert_eq!(lab.created_rows(&job).await, "1");
     let status = agent.stop().await;
     assert_eq!(status, Some(0), "{}", agent.log_text());
+    lab.finish().await;
+}
+
+/// How much longer than its wait a reconnection attempt may come: for the attempt before it to
+/// fail, the agent's timer to fire and, for the last one, the connection to be made.
+const ATTEMPT_SLACK: Duration = Duration::from_millis(750);
+
+/// An agent whose server is stopped comes back after the waits of its backoff with jitter, and a
+/// job it runs while the server is away ends once, with the state the agent reported, and is not
+/// sent again (design 5.3; ADR-520). The server is stopped as a restart stops it, and while it is
+/// away a stand-in on its port closes each connection as it arrives:
+///
+/// - With no job, the server stays away for two attempts. They come after a wait of 50 to 100
+///   percent of 1 s and then of 2 s, and the agent connects to the server started again after a
+///   wait of 50 to 100 percent of 4 s.
+/// - An acquisition job is cut off while the ECU keeps its VIN read pending, and the server comes
+///   back only once the program has sent its last read. The job ends `completed`, with each of its
+///   events stored once, one delivery and one VIN read.
+/// - A configuration write job is cut off while the ECU keeps its write pending, and the server
+///   comes back once the program has read the coding back. It ends the same way, the write sent
+///   once and the coding changed.
+///
+/// The agent is started again between the parts, gracefully, so that each part starts from the
+/// first delay: the delay goes back to it only after a connection lived 60 seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_comes_back_after_jittered_waits_and_its_jobs_cut_off_end_once() {
+    let sim = Sim::new().await;
+    let mut lab = Lab::new().await;
+    let addr = lab.addr();
+    let cookie = login(addr, "alice").await;
+    let acquisition = sim_worker::document(&sim_worker::program());
+    let coding = fictional_ecm::coding_document();
+    for bytes in [&acquisition, &coding] {
+        let reply = put_document(addr, &cookie, bytes).await;
+        assert_eq!(reply.status / 100, 2, "{} {}", reply.head, reply.body);
+    }
+
+    // The waits: two refused attempts, then the server is back for the third.
+    let mut agent = lab.start_agent(&sim);
+    lab.until("the agent to connect", &mut agent, || async {
+        lab.is_connected().await
+    })
+    .await;
+    let (stopped, stand_in) = lab.stop_server().await;
+    lab.until("two refused attempts", &mut agent, || async {
+        stand_in.arrivals().len() >= 2
+    })
+    .await;
+    let mut attempts = stand_in.arrivals();
+    lab.start_server(stand_in).await;
+    lab.until("the agent to connect again", &mut agent, || async {
+        lab.is_connected().await
+    })
+    .await;
+    attempts.push(Instant::now());
+    assert_eq!(attempts.len(), 3, "the stand-in saw {attempts:?}");
+    let delays = [1, 2, 4].map(Duration::from_secs);
+    let mut previous = stopped;
+    let mut waits = Vec::new();
+    for (attempt, delay) in attempts.iter().zip(delays) {
+        let wait = *attempt - previous;
+        assert!(
+            wait >= delay / 2 && wait <= delay + ATTEMPT_SLACK,
+            "an attempt came {wait:?} after the one before it, for a delay of {delay:?}; the \
+             attempts came at {attempts:?}, the stop at {stopped:?}"
+        );
+        waits.push(wait);
+        previous = *attempt;
+    }
+    // Without the jitter each wait is the whole delay and more. With it, all three draws landing
+    // in the top few percent that the time an attempt takes covers is a chance of about one in
+    // a hundred thousand.
+    assert!(
+        waits.iter().zip(delays).any(|(wait, delay)| *wait < delay),
+        "no wait was shorter than its delay: {waits:?}"
+    );
+    assert_eq!(agent.stop().await, Some(0), "{}", agent.log_text());
+
+    // The acquisition: the ECU answers the VIN read pending for about 4.5 s.
+    fictional_ecm::send(
+        &sim.control_dir(),
+        "001",
+        r#"{"command": "inject_fault", "request": [34, 241, 144],
+            "fault": {"response_pending": {"count": 15, "interval_ms": 300}}}"#,
+    );
+    let mut agent = lab.start_agent(&sim);
+    lab.until("the agent to connect", &mut agent, || async {
+        lab.is_connected().await
+    })
+    .await;
+    // A restart ends the operator's sessions.
+    let cookie = login(addr, "alice").await;
+    let first = create(
+        &lab,
+        &cookie,
+        "acquire",
+        &request("acquire", &lab.agent_id, &acquisition),
+    )
+    .await;
+    lab.until("the run to wait for the VIN", &mut agent, || async {
+        lab.event_states(&first).await == ["received", "running"]
+            && sim.requests().iter().any(|line| line == "uds 22 F190")
+    })
+    .await;
+    let (_, stand_in) = lab.stop_server().await;
+    lab.until("the run's last read", &mut agent, || async {
+        sim.requests().iter().any(|line| line == "uds 22 1234")
+    })
+    .await;
+    lab.start_server(stand_in).await;
+    lab.until_completed(&first, &mut agent).await;
+    assert_eq!(
+        lab.event_states(&first).await,
+        ["received", "running", "completed"]
+    );
+    assert_eq!(lab.delivery_attempts(&first).await, 1);
+    let mut vin = vec![0x62, 0xF1, 0x90];
+    vin.extend_from_slice(VIN.as_bytes());
+    let acquired = lab.result(&first, &mut agent).await;
+    assert_eq!(
+        acquired.stack,
+        [Value::Bytes(vin), Value::Bytes(vec![0x7F, 0x22, 0x31])]
+    );
+    assert_eq!(sim.requests(), ["uds 22 F190", "uds 22 1234"]);
+    assert_eq!(lab.created_rows(&first).await, "1");
+    assert_eq!(agent.stop().await, Some(0), "{}", agent.log_text());
+
+    // The write: the gateway's authentication, and the ECU answers the write pending for about
+    // 4.5 s.
+    fictional_ecm::send(
+        &sim.control_dir(),
+        "002",
+        r#"{"command": "set_gateway_authentication", "authenticated": true}"#,
+    );
+    fictional_ecm::send(
+        &sim.control_dir(),
+        "003",
+        r#"{"command": "inject_fault", "request": [46, 1, 32],
+            "fault": {"response_pending": {"count": 15, "interval_ms": 300}}}"#,
+    );
+    let before_write = sim.requests().len();
+    let mut agent = lab.start_agent(&sim);
+    lab.until("the agent to connect", &mut agent, || async {
+        lab.is_connected().await
+    })
+    .await;
+    let cookie = login(addr, "alice").await;
+    let second = create(
+        &lab,
+        &cookie,
+        "write",
+        &request("writeSettings", &lab.agent_id, &coding),
+    )
+    .await;
+    lab.until("the run to wait for the write", &mut agent, || async {
+        sim.requests().iter().any(|line| line == "uds 2E 0120")
+    })
+    .await;
+    let (_, stand_in) = lab.stop_server().await;
+    lab.until("the coding to be read back", &mut agent, || async {
+        sim.requests().len() == before_write + 6
+    })
+    .await;
+    lab.start_server(stand_in).await;
+    lab.until_completed(&second, &mut agent).await;
+    assert_eq!(
+        lab.event_states(&second).await,
+        ["received", "running", "completed"]
+    );
+    assert_eq!(lab.delivery_attempts(&second).await, 1);
+    assert_eq!(
+        sim.requests().split_off(before_write),
+        [
+            "uds 22 0120",
+            "uds 10 03",
+            "uds 27",
+            "uds 27",
+            "uds 2E 0120",
+            "uds 22 0120"
+        ]
+    );
+    assert_eq!(sim.coding(), CODING_AFTER);
+    assert_eq!(lab.created_rows(&second).await, "1");
+    assert_eq!(agent.stop().await, Some(0), "{}", agent.log_text());
     lab.finish().await;
 }

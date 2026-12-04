@@ -191,6 +191,16 @@ is the time of the mark statement; the answer's writes and a release match the r
 current, and a mark older than the lease (90 seconds) makes the job takeable again: delivery is
 at least once, and a resend carries the same stored bytes under a new command ID.
 
+**A job is delivered only on a connection whose capabilities report allows it**
+The take reads only the jobs of the connected agents whose current connection has sent a
+`capabilities` report, and of those only the jobs whose `vci_id` the report lists as loadable and
+each of whose `ir_digests` has an `ir_documents` row with a `schema_version` the report lists
+(ADR-521 item 6). The other jobs are not touched: they stay `received` with no attempt counted,
+take no place in the pass's limits, and expire at their start deadline as before. The queue keeps
+each connection's report in memory and writes the latest one to `agents.capabilities` with
+`capabilities_at` (migration 0018) and `agent_version`, for operators; the stored row is never
+used to deliver.
+
 **Events are stored as the agent's exact frame text, beside a cursor**
 `agent_events` (migration 0009, ADR-479) holds one row per guaranteed event, keyed by tenant,
 agent and the outbox number `seq`, and `agent_event_cursor.last_seq` is the highest number stored.
@@ -214,6 +224,12 @@ report into a failure of the agent's whole transaction. `failure_detail` is vehi
 4.3): the retention and the VIN deletion of design 4.3 must cover it and the job's stored
 events; no pass does yet. A job the agent reports as needsOnSiteRecovery has
 `finished_at` set; a later report that reopens it clears `finished_at` and the failure columns.
+An `expired` end the expiry task wrote has `expired_at_deadline` true (migration 0017, ADR-520):
+a later report past `received` replaces that end, or reopens the job and takes its vehicle lock
+again, and every other end clears the flag.
+An end the server writes for a delivered job that the agent's `reconcile` no longer names (ADR-520
+item 4) has `failure_code = 'notHeldByAgent'`, on a `failed` and on a `needsOnSiteRecovery` end
+alike: that code marks the end as the server's, so no later report reopens it.
 `progress_permille` is not written from events.
 
 **`vehicle_locks`: one holder per tenant and VIN, expiry from the job kind**
@@ -227,9 +243,12 @@ the kind (the column has no default; no migration is needed):
 | `acquire` | 600 seconds |
 | `writeSettings` | 1800 seconds |
 
-A row whose `expires_at` has passed is replaced by the next take for the VIN; no sweeper deletes
-expired rows. The job's end deletes its own row, whether the server writes it (the delivery queue's ends, ADR-480, and the
-expiry of a job past its start deadline, ADR-487) or the agent reports it (ADR-481); a reopened needsOnSiteRecovery job holds no row. A new job
+The job row keeps the same time as `run_until` (migration 0017), for a job without a VIN too: the
+expiry task ends a `received` job whose delivery was acknowledged only once `run_until` has
+passed, and a job that a report reopens after the expiry task ended it takes its lock again with
+`run_until` as `expires_at` (ADR-520 items 5 and 6). A row whose `expires_at` has passed is
+replaced by the next take for the VIN; no sweeper deletes expired rows. The job's end deletes its own row, whether the server writes it (the delivery queue's ends, ADR-480, and the
+expiry of a job past its start deadline, ADR-487) or the agent reports it (ADR-481); a reopened needsOnSiteRecovery job holds no row, and a reopened deadline end holds one only when no other job's unexpired row holds the VIN. A new job
 kind that the route creates needs a `confirmation_defaults` row from a migration and its
 `Kind::lock_secs` arm.
 The columns hold no foreign keys and a stale row keeps its VIN until a take replaces it.
@@ -256,6 +275,12 @@ updated or deleted; the server only writes them. The actions written today:
   or a refusal): `operator_id` is the caller, `agent_id`, `job_id`, `vin` and
   `confirmation_level` are the job's, and `detail` has `generation` only: no VIN and no scope
   digest, which is derived from the VINs. `on_site_approved` and `agent_reported_at` are NULL.
+- `jobReopenedWithoutLock` (a stored `jobState` report that reopened a job the expiry task had
+  ended at a deadline, while another job held the VIN's unexpired lock; ADR-520 item 6; in the
+  transaction that stores the report): `operator_id` is NULL, since no operator acted; `agent_id`,
+  `job_id`, `vin` and `confirmation_level` are the job's, and `detail` has `state` (the reported
+  state) and `lockHeldBy` (the holding job's ID). `on_site_approved` and `agent_reported_at` are
+  NULL.
 - `documentStored` (`PUT /api/v1/documents/{sha256}`, ADR-500; one row per stored document, in the
   insert's transaction, none for a second store or a refusal): `tenant_id` and `operator_id`
   name the caller; `detail` has `digest` and `size` (bytes). `agent_id`, `job_id`, `vin`,
@@ -303,6 +328,11 @@ in that range, so those rows are moved out of it before the range partition is a
 - `ir_documents.source_format`: `odx` or `csv-starlark` (the proprietary format, ADR-254).
   The comment in `0001_init.sql` still names the earlier `csv-js`; the column is free text, so
   no migration is needed.
+- `agents.capabilities`: the agent's latest capabilities report, in the shape of `Capabilities`
+  in `api/openapi.yaml` (ADR-521); `{}` until one is stored. The comment in `0001_init.sql` says
+  it is updated on every connection; it is written each time a connection sends a report, which
+  the agent does on every connection and when the report changes (migration 0018 adds
+  `capabilities_at`).
 - `agents.last_seen_at`: the control channel writes it at connect and at disconnect only (design
   15.1, ADR-468). The comment in `0001_init.sql`, which says the column is batch-written, no
   longer holds; a merged migration cannot change it (ADR-458 item 6).

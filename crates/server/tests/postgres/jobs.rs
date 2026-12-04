@@ -173,11 +173,13 @@ async fn hold(pool: &sqlx::PgPool, tenant: &str, documents: &[&str], artifacts: 
     sqlx::query(
         "INSERT INTO ir_documents (tenant_id, digest, extension_id, schema_version, \
              variant_name, source_format, storage_key) \
-         SELECT $1::uuid, d, 'ext', 1, 'variant', 'odx', gen_random_uuid()::text \
+         SELECT $1::uuid, d, 'ext', $3, 'variant', 'odx', gen_random_uuid()::text \
          FROM unnest($2::text[]) AS d",
     )
     .bind(tenant)
     .bind(documents)
+    // The version the agent runs, so that a real agent's report allows the job (ADR-521 item 6).
+    .bind(i32::try_from(diag_ir::IR_SCHEMA_VERSION).unwrap())
     .execute(pool)
     .await
     .unwrap();
@@ -1513,6 +1515,16 @@ async fn a_job_with_a_vin_takes_the_lock_and_each_kind_holds_it_until_its_defaul
             .await;
         assert_eq!(row, format!("t|t|t|{allowance}|t"), "{kind}");
         assert_eq!(lab.field(&id, "vin").await, vin);
+        // The job's run limit is the lock's expiry (ADR-520 item 5), and the job is no deadline
+        // end.
+        let limit = lab
+            .w
+            .sql(&format!(
+                "SELECT concat_ws('|', j.run_until = l.expires_at, j.expired_at_deadline) \
+                 FROM vehicle_locks l JOIN jobs j ON j.id = l.job_id WHERE l.vin = '{vin}'"
+            ))
+            .await;
+        assert_eq!(limit, "t|f", "{kind}");
 
         // V5: 30 s before the default expiry the lock holds; 1 s after it, it is replaced.
         lab.exec(&format!(

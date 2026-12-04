@@ -3,8 +3,10 @@
 //! [`Report::of`] reads what a `jobState` event says and cleans the fields that reach a column;
 //! [`decide`] turns the row's current state and a report into the one write [`crate::agent_events`]
 //! runs. The server keeps no copy of the 5.6 transition table: the agent's outbox order is the
-//! order, the last report wins while the job is open, the first end is final, and an agent's
-//! needsOnSiteRecovery is the only end a later report may replace.
+//! order, the last report wins while the job is open, and the first end is final, except two ends
+//! a later report may replace: an agent's needsOnSiteRecovery, and an `expired` the server's expiry
+//! task wrote at a deadline (ADR-520 item 6), which a report past `received` replaces because the
+//! agent may have started the job before its report reached the server.
 //!
 //! Never logged: the detail, which is vehicle data (design 4.3).
 
@@ -74,10 +76,13 @@ impl Report {
 /// The name of the failure code the agent reported, kept when it is one an agent may report.
 /// `instructionRejected` is one: the agent's intake refuses an instruction it has acknowledged
 /// with it (ADR-511 item 3), as the server ends a job whose command the agent refused (ADR-476).
-/// The server's own `instructionKeyRetired`, an unknown name and no name are `other`.
+/// The server's own `instructionKeyRetired` and `notHeldByAgent`, an unknown name and no name are
+/// `other`.
 fn agent_failure_code(name: Option<&str>) -> &'static str {
     match name.and_then(FailureCode::from_wire_name) {
-        Some(FailureCode::InstructionKeyRetired) | None => FailureCode::Other.wire_name(),
+        Some(FailureCode::InstructionKeyRetired | FailureCode::NotHeldByAgent) | None => {
+            FailureCode::Other.wire_name()
+        }
         Some(code) => code.wire_name(),
     }
 }
@@ -104,6 +109,11 @@ pub(crate) struct Current {
     pub(crate) state: String,
     /// Whether `finished_at` is set.
     pub(crate) finished: bool,
+    /// Whether the end is the `expired` the expiry task wrote (`expired_at_deadline`).
+    pub(crate) expired_at_deadline: bool,
+    /// Whether the end is the server's for a job the agent no longer held (ADR-520 item 4): the
+    /// failure code `notHeldByAgent`, which the server writes on that end whatever its state.
+    pub(crate) not_held: bool,
 }
 
 /// The one write a report leads to.
@@ -123,6 +133,10 @@ pub(crate) enum Decision {
     /// The job ends: the state, the failure columns, the end and the stamps; the job's own
     /// vehicle lock is deleted in the same statement.
     End,
+    /// A job the expiry task ended at a deadline is open again in a non-terminal state (ADR-520
+    /// item 6): as [`Decision::Move`], and the job takes its vehicle lock again when no other job
+    /// holds it.
+    Reopen,
 }
 
 /// The write for `report` on a job in `current` (none: the agent has no such job).
@@ -134,8 +148,12 @@ pub(crate) fn decide(current: Option<&Current>, report: &Report) -> Decision {
         return Decision::Ignore { warn: true };
     };
     let received = *state == JobState::Received;
-    // An end that a later report may replace; every other end is final.
-    let reopenable = current.finished && current.state == "needsOnSiteRecovery";
+    // The ends that a later report may replace; every other end is final.
+    let deadline_end =
+        current.finished && current.state == "expired" && current.expired_at_deadline;
+    // The server's own needsOnSiteRecovery, for a job the agent no longer held, is final.
+    let reopenable = deadline_end
+        || (current.finished && current.state == "needsOnSiteRecovery" && !current.not_held);
     if current.finished && !reopenable {
         return Decision::Ignore { warn: !received };
     }
@@ -147,6 +165,9 @@ pub(crate) fn decide(current: Option<&Current>, report: &Report) -> Decision {
     }
     if report.terminal() {
         return Decision::End;
+    }
+    if deadline_end {
+        return Decision::Reopen;
     }
     if !current.finished && current.state == state.wire_name() {
         return Decision::Touch;
@@ -182,6 +203,8 @@ mod tests {
         Current {
             state: state.to_owned(),
             finished: false,
+            expired_at_deadline: false,
+            not_held: false,
         }
     }
 
@@ -189,6 +212,25 @@ mod tests {
         Current {
             state: state.to_owned(),
             finished: true,
+            expired_at_deadline: false,
+            not_held: false,
+        }
+    }
+
+    /// The server's end for a job the agent no longer held (ADR-520 item 4).
+    fn not_held(state: &str) -> Current {
+        Current {
+            not_held: true,
+            ..finished(state)
+        }
+    }
+
+    fn expired_at_deadline() -> Current {
+        Current {
+            state: "expired".to_owned(),
+            finished: true,
+            expired_at_deadline: true,
+            not_held: false,
         }
     }
 
@@ -234,7 +276,13 @@ mod tests {
             Some("instructionNoLongerVerifies")
         );
         // Unknown, wrongly cased and the server's own retired key are `other`.
-        for odd in ["nope", "VinMismatch", "", "instructionKeyRetired"] {
+        for odd in [
+            "nope",
+            "VinMismatch",
+            "",
+            "instructionKeyRetired",
+            "notHeldByAgent",
+        ] {
             assert_eq!(code("failed", odd), Some("other"), "{odd:?}");
         }
         assert_eq!(report("failed").failure_code, Some("other"));
@@ -346,7 +394,30 @@ mod tests {
                     }
                 };
                 assert_eq!(ended, expected, "finished {current} <- {reported}");
+                // The server's end for a job the agent no longer held is final, whatever its
+                // state (ADR-520 item 4).
+                assert_eq!(
+                    decide(Some(&not_held(current)), &r),
+                    Decision::Ignore {
+                        warn: reported != "received"
+                    },
+                    "not held, {current} <- {reported}"
+                );
             }
+            // The expiry task's own end (ADR-520 item 6): a later `received` is quiet, an end
+            // replaces it, and any other state reopens the job with its lock.
+            let expected = if reported == "received" {
+                Decision::Ignore { warn: false }
+            } else if terminal.contains(&reported) {
+                Decision::End
+            } else {
+                Decision::Reopen
+            };
+            assert_eq!(
+                decide(Some(&expired_at_deadline()), &r),
+                expected,
+                "expired at the deadline <- {reported}"
+            );
         }
     }
 }

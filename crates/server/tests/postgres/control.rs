@@ -121,8 +121,52 @@ async fn handshake(
     client_async(request, stream).await
 }
 
-/// Opens a connection with `token` and reads its `hello`.
+/// The VCIs the tests' jobs name, which [`open`]'s report lists as loadable.
+pub(crate) const TEST_VCIS: &[&str] = &["vci", "vci-1", "vci-2", "vci-9", "vci-a", "v", "sim-vci"];
+
+/// A capabilities report that lists `vcis` as loadable and the IR schema versions `versions`.
+pub(crate) fn report(vcis: &[&str], versions: &[u32]) -> String {
+    let vcis: Vec<shared_proto::ReportedVci> = vcis
+        .iter()
+        .map(|vci| shared_proto::ReportedVci {
+            vci_id: (*vci).to_owned(),
+            standard: shared_proto::VciApi::J2534V0404,
+            abi: Some("linux-x86_64".to_owned()),
+            abi_interpretation: Some(shared_proto::AbiInterpretation::ProductDefined),
+            loadable: true,
+            reason: None,
+            signer: None,
+        })
+        .collect();
+    AgentMessage::Capabilities(shared_proto::CapabilitiesReport {
+        agent_version: "0.0.0-test".to_owned(),
+        protocol_version: shared_proto::CONTROL_PROTOCOL_VERSION,
+        platform: shared_proto::ReportedPlatform {
+            os: shared_proto::ReportedOs::Linux,
+            native_arch: "x86_64".to_owned(),
+            emulated: false,
+            mode: shared_proto::ReportedMode::User,
+        },
+        workers: Vec::new(),
+        vcis,
+        ir_schema_versions: versions.to_vec(),
+    })
+    .encode()
+    .unwrap()
+}
+
+/// Opens a connection with `token`, reads its `hello` and sends a capabilities report that allows
+/// every job of the tests: the [`TEST_VCIS`], and the schema versions of the tests' documents (1)
+/// and of the IR.
 pub(crate) async fn open(addr: SocketAddr, token: &str) -> Client {
+    let mut client = open_unreported(addr, token).await;
+    let allowing = report(TEST_VCIS, &[1, diag_ir::IR_SCHEMA_VERSION]);
+    client.send(Message::Text(allowing.into())).await.unwrap();
+    client
+}
+
+/// Opens a connection with `token` and reads its `hello`; it sends no capabilities report.
+pub(crate) async fn open_unreported(addr: SocketAddr, token: &str) -> Client {
     let request = request(addr, Some(&format!("Bearer {token}")), &[SUBPROTOCOL]);
     let (mut client, response) = handshake(addr, request)
         .await
@@ -1429,7 +1473,7 @@ async fn the_inbox_gives_outcomes_and_events_in_read_order_with_the_agent_and_co
             r#"{{"type":"commandRejected","commandId":"{}","reason":"malformed"}}"#,
             two.command_id
         ),
-        r#"{"type":"reconcile","openJobs":[]}"#.to_owned(),
+        r#"{"type":"reconcile","heldJobs":[]}"#.to_owned(),
     ];
     for body in &bodies {
         client
@@ -1580,7 +1624,8 @@ async fn a_stop_ends_a_task_that_waits_on_a_full_inbox_within_the_grace_period()
 async fn a_command_written_to_a_silent_agent_does_not_restart_the_idle_clock() {
     let u = Up::new().await;
     let t = token(&u).await;
-    let mut client = open(u.s.addr, &t).await;
+    // No report: the server could read it only after the jump, and it would restart the clock.
+    let mut client = open_unreported(u.s.addr, &t).await;
     jump(40).await;
     u.hub
         .send_job_command(&agent_id(&u), "j".to_owned())

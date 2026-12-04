@@ -1004,7 +1004,9 @@ connection with hyper's `with_upgrades()`.
   deadline. Every write is bounded by `WRITE_TIMEOUT` (10 seconds); one that fails or times out
   ends the connection with no frame.
 - **The stamp (ADR-468 item 11).** One statement, `UPDATE agents SET last_seen_at =
-  GREATEST(last_seen_at, now()) ... RETURNING revoked_at IS NOT NULL`, in a transaction with
+  GREATEST(last_seen_at, now()) ... RETURNING revoked_at IS NOT NULL` and the transaction's `now()`
+  in seconds since the epoch, which the registration keeps as the connection's start (ADR-520
+  item 4), in a transaction with
   `db::statement_timeouts`, inside a 5 second bound (`stamp` in `control.rs`, `db::stamp_agent`).
   At connect it runs after the 101 and before the registration and `hello`, so a client that has
   read `hello` knows it is done. A failure or timeout is one gated warning and the connection
@@ -1065,6 +1067,25 @@ connection with hyper's `with_upgrades()`.
   connected and not returned (a missing row included) has its tokens dropped, then its
   connection told to close with 4002, with one warn line; a failed read is one gated warning
   and closes nobody. It ends when the stop begins, in its wait and in its read.
+- **Capabilities reports (ADR-521 items 5 and 6).** The control channel does not put an agent's
+  `capabilities` message in the inbox: it hands the report to `Hub::set_capabilities(agent,
+  connection, report)`, which records it on that connection only while the connection is the
+  agent's current one, each new report replacing the last. A connection starts with none, so a
+  replacement connection is never judged by its predecessor's report. `Hub::reports()` lists the
+  current connections that have one. On each tick the delivery queue writes a report it has not
+  stored yet (compared by identity) to `agents.capabilities`, with `capabilities_at` and
+  `agent_version`, in one transaction under the lock and statement timeouts; a failed write is
+  one warn line, is tried again on the next tick, and the pass goes on. The stored copy is for
+  operators and is never read for delivery. A job is taken only for a connection whose report
+  lists the job's `vci_id` as loadable and, for every digest in `ir_digests`, the
+  `schema_version` of that stored IR document; a digest with no document blocks it too. Any other
+  job is held: it stays `received`, gets no attempt and no mark, and the sweep expires it at its
+  start deadline. A held job is logged once per job and connection at info, with whether the VCI
+  or a schema version was missing (at most 64 jobs looked at per pass, leaving out those already logged on the current connection, so a later pass reaches the next ones); the record of logged
+  pairs drops a connection once it is gone. The instruction is queued with
+  `Hub::send_job_command_on(agent, connection, report, signed_job)`, which answers
+  `NotConnected`, leaving the job for a later pass, when the agent's current connection or its
+  latest report is no longer the one that allowed the job.
 - **The delivery queue (`job_queue.rs`, ADR-476).** One task of the hub's set, spawned by
   `Server::run` when the queue is on (`Server::start` turns it on with a 2 second period and a 90
   second lease; `Server::bind` leaves it off, and a test turns it on with `with_job_queue`), and
@@ -1072,8 +1093,8 @@ connection with hyper's `with_upgrades()`.
   inbox, settles what it holds and releases the deliveries of connections that are no longer
   current, then, on a tick, runs a pass: one transaction that ends the jobs of a retired key
   (`failed`, `instructionKeyRetired`), takes the `received` rows of the connected, unrevoked
-  agents `FOR UPDATE SKIP LOCKED`, queues each stored instruction (base64 of the stored bytes)
-  through `Hub::send_job_command` and marks the rows queued (`delivery_attempts`, and `delivery_sent_at`
+  agents that its connection's capabilities report allows (above) `FOR UPDATE SKIP LOCKED`, queues each stored instruction (base64 of the stored bytes)
+  through `Hub::send_job_command_on` and marks the rows queued (`delivery_attempts`, and `delivery_sent_at`
   as the time of the mark statement, which the flight keeps as the token of that delivery). The
   take reads, for each connected agent, a lateral select of its oldest rows (at most the outbound
   queue's 16), ranks them within the agent and keeps the first 64 of all by (rank, creation time,
@@ -1106,8 +1127,17 @@ connection with hyper's `with_upgrades()`.
   (`failed`, `instructionRejected`, the agent's reason as the detail); both, and a release, write only while the
   job is neither finished nor delivered and still carries a mark that delivery expects (see above)
   with the attempts that go with it. `logUploadAnswer` messages are handed to the communication-log task
-  (below) and `progress` and `reconcile` messages are dropped with a
-  debug line. The numbered `agentEvent`s are split out of the buffered messages before the
+  (below) and `progress` messages are dropped with a debug line. A `reconcile` (ADR-520 item 4,
+  `reconcile.rs`) waits until the iteration's events are stored, and only each agent's latest
+  one on its current connection waits; it ends, in one transaction, every open job of the agent
+  in its tenant whose `delivered_at` is before the connection's start and that `heldJobs` does
+  not name (an ID that is not a canonical UUID is left out): `acquire`, `identify`,
+  `monitorSession` and `monitorCapture` end `failed`, every other kind `needsOnSiteRecovery`,
+  both with `failure_code = 'notHeldByAgent'`, which makes the end final, and the job's own
+  vehicle lock is deleted in the same statement. Each ended job is one `warn`. A failed write
+  keeps the message for the next tick. The connection's start is the database's time of the
+  connect stamp, which the hub keeps with the connection (`Hub::connected_since`); a
+  `reconcile` whose connection is no longer current, or whose stamp failed, ends nothing. The numbered `agentEvent`s are split out of the buffered messages before the
   answers are applied and stored by `agent_events.rs` (ADR-478 item 6, ADR-479): the answers of
   the iteration are written first, then each agent's events, in the order read, in one
   transaction per agent (at most 64 agents per round). The transaction takes the tenant from the
@@ -1128,10 +1158,17 @@ connection with hyper's `with_upgrades()`.
   (`SELECT ... FOR UPDATE` on the tenant, job ID and the sender as `agent_id`: another agent's
   job is no row) and the pure `decide` picks one write: nothing (no row, which a job ID that is
   not canonical is too; finished and final;
-  unknown name; a `received` on a finished needsOnSiteRecovery), the `received` stamps
+  unknown name; a `received` on a finished needsOnSiteRecovery or on an `expired` the expiry task
+  wrote), the `received` stamps
   (`last_reported_at`, `delivered_at` when null; never the state), the report time alone (the
   state is the row's), a move (the state and both stamps; on a reopened needsOnSiteRecovery also
-  the end and the failure columns cleared, no lock taken again) or an end (the state, the failure
+  the end and the failure columns cleared, no lock taken again), a reopen of an `expired` the
+  expiry task wrote at a deadline (`expired_at_deadline`, ADR-520 item 6: the state and both
+  stamps, the end cleared, and in the same statement the vehicle lock taken again under the
+  creation's rule with the job's run limit as its expiry; when another job holds an unexpired lock
+  the job stays open without it, a `jobReopenedWithoutLock` audit row names the holder, and the
+  queue logs one warning per such job after the commit, with the two job IDs and no VIN) or an end
+  (the state, the failure
   columns, `finished_at` and the stamps, in one statement with the deletion of the job's own
   vehicle lock, `WITH ended AS (UPDATE ... RETURNING) DELETE FROM vehicle_locks ... WHERE job_id
   = ended.id`, ADR-480). Every time is the transaction's `now()`. A report that wrote nothing
@@ -1161,18 +1198,22 @@ connection with hyper's `with_upgrades()`.
   passes and failures a test waits on). The first tick is one period after the start, a missed
   tick is delayed (one pass, not a burst). A pass is `expire`: one transaction with the 5 second
   timeouts and one statement (`EXPIRE_SQL`) that sets the jobs with `state = 'received' AND
-  finished_at IS NULL AND start_deadline <= now()` to `expired` with `finished_at = now()`, chosen
+  finished_at IS NULL` and past their time to `expired` with `finished_at = now()` and
+  `expired_at_deadline = true` (ADR-520 item 5): the time is `start_deadline` while `delivered_at`
+  is null and `run_until` (the deadline plus the kind's allowance, written by the creation route;
+  `start_deadline` for a row without one) once the delivery was acknowledged, chosen
   inside `WHERE (tenant_id, id) IN (SELECT ... FOR UPDATE SKIP LOCKED)` as the retired-key sweep
   does, and deletes the vehicle lock row that names each ended job in the same statement (the
   fragment `db::delete_own_lock!`, shared with the queue's ends and the agent's reported end). It
-  compares only the database's clock, has no term for `delivered_at`, the mark or the lease, and
+  compares only the database's clock, has no term for the mark or the lease, and
   leaves the failure columns, `delivered_at`, `last_reported_at` and the mark as they are. It
   writes no `agent_events` row, moves no cursor and writes no `change_feed` or `audit_log` row. A
   row another transaction holds is skipped and ended by the next pass. A pass that ends jobs logs
   the count at info; a failed pass writes nothing and is one gated warning (60 seconds), tried
   again at the next tick. The task ends when the stop begins, in its wait and in its statement
-  (the dropped statement rolls back), before the pool closes. A job that an agent reports on
-  after its end is stored, acknowledged and not applied (`job_state::decide`).
+  (the dropped statement rolls back), before the pool closes. A report past `received` that the
+  agent sends after this end replaces it (an end) or reopens the job (any other state), since the
+  agent may have started the job before its report arrived (`job_state::decide`, ADR-520 item 6).
 - **The communication-log Web API (`comm_log_uploads.rs`, ADR-508 items 1 and 2).**
   `GET /api/v1/comm-log-uploads/scope?jobId=...` and `POST /api/v1/comm-log-uploads`, both behind
   the operator session layer (the POST also checks the Origin). Both take 1 to 32 distinct

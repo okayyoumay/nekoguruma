@@ -571,7 +571,7 @@ impl Fixture {
         let args: Vec<String> = ["connect", "--mode", "user"].map(str::to_owned).to_vec();
         let child = self
             .env
-            .command(&args)
+            .command_offering("vci-a", &args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(stderr)

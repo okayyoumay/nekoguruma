@@ -117,6 +117,11 @@ fn ledger_in(dir: &std::path::Path) -> ReceivedJobs {
     ReceivedJobs::open_in(&dir.join("registration"), AGENT_ID).unwrap()
 }
 
+/// The outcome record of the record's agent in `dir`, as `run` opens it.
+fn outcomes_in(dir: &std::path::Path) -> crate::outcome_record::OutcomeRecord {
+    crate::outcome_record::OutcomeRecord::open_in(&dir.join("registration"), AGENT_ID).unwrap()
+}
+
 /// The upload ledger of the record's agent in `dir`, as `run` opens it.
 fn uploads_in(dir: &std::path::Path) -> uploader::SharedLedger {
     let dir = dir.join("uploads");
@@ -139,7 +144,9 @@ fn start_session(
                 marks: marks_in(dir),
                 clock: Arc::new(SystemClock),
                 ledger: ledger_in(dir),
+                outcomes: outcomes_in(dir),
                 log_uploads: Arc::new(NoLogUploads),
+                capabilities: Reporter::fixed(None),
             },
         )
         .map(Started::from)
@@ -388,6 +395,7 @@ async fn a_session_that_ends_on_its_own_is_exit_1() {
                     outbox_in(dirs.dir.path()),
                     marks_in(dirs.dir.path()),
                     ledger_in(dirs.dir.path()),
+                    outcomes_in(dirs.dir.path()),
                 )
                 .map(Started::from)
         },

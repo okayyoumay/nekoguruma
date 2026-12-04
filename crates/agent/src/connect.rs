@@ -62,9 +62,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shared_crypto::PublicKey;
-use shared_proto::JobId;
+use shared_proto::{CapabilitiesReport, JobId};
 use worker_host::service::OperatingMode;
 
+use crate::capabilities::{self, Reporter};
 use crate::control::{self, Collaborators, ControlError, SharedOutbox};
 use crate::deadline::{IssueMark, MarkError, SystemClock};
 use crate::fetch::Fetcher;
@@ -379,12 +380,14 @@ pub async fn run(
         })?;
         Ok(Arc::new(vcis))
     };
-    run_session(mode, installed, stop, Arc::new(LaunchedWorkers), vcis).await
+    run_session(mode, installed, stop, Arc::new(LaunchedWorkers), vcis, None).await
 }
 
 /// [`run`], with each job's worker from `workers` and its VCI from `vcis` (ADR-514 item 4): a
 /// hardware check's supply hands every job its guarded worker client (design 13.5 "Guarded VCI
-/// access"). Built only with the `harness-worker` feature.
+/// access"). The session sends `capabilities` as its report and never rebuilds it, since the
+/// agent's own report judges the workers beside its executable, which the supply replaces
+/// (ADR-521); [`capabilities::supplied`] makes one. Built only with the `harness-worker` feature.
 #[cfg(feature = "harness-worker")]
 pub async fn run_with<S: WorkerSupply>(
     mode: OperatingMode,
@@ -392,8 +395,17 @@ pub async fn run_with<S: WorkerSupply>(
     stop: impl Future<Output = ()>,
     workers: Arc<S>,
     vcis: Arc<dyn VciLookup + Send + Sync>,
+    capabilities: CapabilitiesReport,
 ) -> Result<(), ConnectError> {
-    run_session(mode, installed, stop, workers, move || Ok(vcis)).await
+    run_session(
+        mode,
+        installed,
+        stop,
+        workers,
+        move || Ok(vcis),
+        Some(capabilities),
+    )
+    .await
 }
 
 /// The session of [`run`] and [`run_with`]. `vcis` gives the lookup at the point where the
@@ -405,6 +417,7 @@ async fn run_session<S: WorkerSupply>(
     stop: impl Future<Output = ()>,
     workers: Arc<S>,
     vcis: impl FnOnce() -> Result<Arc<dyn VciLookup + Send + Sync>, ConnectError>,
+    fixed_report: Option<CapabilitiesReport>,
 ) -> Result<(), ConnectError> {
     // Both locks and the record first: no record ends the command with the key store untouched.
     let opened = control::open(mode, installed).map_err(|error| control_error(&error))?;
@@ -435,10 +448,19 @@ async fn run_session<S: WorkerSupply>(
     let uploads = SharedLedger::new(uploads);
     let objects = ObjectStore::open(mode).map_err(|error| object_store_error(&error))?;
     let vcis = vcis()?;
+    let capabilities = match fixed_report {
+        Some(report) => Reporter::fixed(Some(report)),
+        None => Reporter::spawn(
+            capabilities::for_agent(mode),
+            outcomes.watch_ends(),
+            capabilities::REBUILD_PERIOD,
+        ),
+    };
     let log_uploads = LogUploader::new(mode, ledger.clone(), uploads.clone());
     let intake_uploads = uploads.clone();
     let (intake_outbox, intake_marks) = (outbox.clone(), marks.clone());
     let intake_ledger = ledger.clone();
+    let session_outcomes = outcomes.clone();
     run_opened(
         opened,
         move || agent_key(mode),
@@ -486,7 +508,9 @@ async fn run_session<S: WorkerSupply>(
                     marks,
                     clock: Arc::new(SystemClock),
                     ledger,
+                    outcomes: session_outcomes,
                     log_uploads: Arc::new(log_uploads),
+                    capabilities,
                 },
             )?;
             Ok(Started {

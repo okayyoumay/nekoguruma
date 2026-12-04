@@ -121,25 +121,25 @@ pub(crate) async fn statement_timeouts(tx: &mut sqlx::PgConnection) -> Result<()
     .map(|_| ())
 }
 
-/// Stamps the agent's last-seen time and says whether its row is revoked (ADR-468 item 11): `None`
-/// when there is no such row. One statement in a transaction that commits, whatever the answer;
+/// Stamps the agent's last-seen time and says whether its row is revoked (ADR-468 item 11), with
+/// the database's time of the stamp in seconds since the epoch: `None` when there is no such row. One statement in a transaction that commits, whatever the answer;
 /// the stamp never moves back. `agent_id` is an agent ID the session route accepted, so the cast
 /// cannot fail. The caller bounds the whole call in time.
 pub(crate) async fn stamp_agent(
     pool: &PgPool,
     agent_id: &str,
-) -> Result<Option<bool>, sqlx::Error> {
+) -> Result<Option<(bool, f64)>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     statement_timeouts(&mut tx).await?;
-    let revoked: Option<(bool,)> = sqlx::query_as(
+    let revoked: Option<(bool, f64)> = sqlx::query_as(
         "UPDATE agents SET last_seen_at = GREATEST(last_seen_at, now()) WHERE id = $1::uuid \
-         RETURNING revoked_at IS NOT NULL",
+         RETURNING revoked_at IS NOT NULL, extract(epoch FROM now())::float8",
     )
     .bind(agent_id)
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(revoked.map(|(revoked,)| revoked))
+    Ok(revoked)
 }
 
 /// Which of `agent_ids` have a row that is not revoked (ADR-468 item 11): one read in a

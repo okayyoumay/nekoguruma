@@ -31,7 +31,7 @@ use crate::host::HostError;
 
 /// The API a VCI's library implements, which decides the worker service that loads it. The
 /// names are those of a VCI profile's `standard.kind` (`schemas/vci-profile.schema.json`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Api {
     /// J2534 v04.04, loaded by `j2534-0404-service`.
     J2534,
@@ -94,10 +94,6 @@ pub enum LaunchError {
 /// order serve both APIs.
 #[derive(Debug, Clone, Copy)]
 struct Resolution {
-    #[cfg_attr(
-        not(windows),
-        expect(dead_code, reason = "only Windows reads a registry view")
-    )]
     view: RegistryViewMode,
     abi: Option<Abi>,
 }
@@ -179,6 +175,29 @@ fn restrict(resolutions: &[Resolution], abi: Abi, served: &[Abi]) -> Vec<Resolut
 /// installed is found when it is launched). A hardware profile checks it when it is loaded.
 pub fn host_runs(abi: Abi) -> bool {
     !restrict(RESOLUTIONS, abi, HOST_ABIS).is_empty()
+}
+
+/// The ABIs this agent build can run a worker for (7.3), preferred first: the ABI of each worker
+/// build that names one, and the host table's for a build that does not.
+pub fn runnable_abis() -> Vec<Abi> {
+    let mut abis = Vec::new();
+    for resolution in RESOLUTIONS {
+        match resolution.abi {
+            Some(abi) => abis.push(abi),
+            None => abis.extend_from_slice(HOST_ABIS),
+        }
+    }
+    abis.dedup();
+    abis
+}
+
+/// Each worker build's way of reading the registration sources, preferred first: the ABI it is
+/// built for (`None`: the header decides), its J2534 registry view and its D-PDU API registry view.
+pub fn resolution_views() -> Vec<(Option<Abi>, RegistryViewMode, RegistryView)> {
+    RESOLUTIONS
+        .iter()
+        .map(|r| (r.abi, r.view, registry_view(r)))
+        .collect()
 }
 
 /// What one worker build would load for a VCI: the library, and the `LongSize` its J2534

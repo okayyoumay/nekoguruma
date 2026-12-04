@@ -187,14 +187,76 @@ async fn a_received_job_is_ended_as_expired_from_its_deadline_and_not_before() {
     u.finish().await;
 }
 
+// ADR-520 item 5: a job whose delivery was acknowledged is ended at its run limit, not at its
+// deadline, since the agent holds it; one never acknowledged is still ended at its deadline, and
+// so is an acknowledged one without a run limit. Each end is marked as the deadline's.
+#[tokio::test]
+async fn an_acknowledged_job_is_kept_until_its_run_limit_and_its_end_is_marked() {
+    let u = quiet().await;
+    let held = job(&u, -1).await;
+    set(
+        &u,
+        &held,
+        "delivered_at = now(), run_until = now() + interval '10 minutes'",
+    )
+    .await;
+    hold(&u, &held, VIN_A).await;
+    let unacknowledged = job(&u, -1).await;
+    set(
+        &u,
+        &unacknowledged,
+        "run_until = now() + interval '10 minutes'",
+    )
+    .await;
+    let no_limit = job(&u, -1).await;
+    set(&u, &no_limit, "delivered_at = now()").await;
+    let held_before = snapshot(&u, &held).await;
+
+    assert_eq!(expire(&u.w.pool).await.unwrap(), 2);
+    assert_eq!(
+        snapshot(&u, &held).await,
+        held_before,
+        "kept while it may run"
+    );
+    assert_eq!(holders(&u).await, format!("{VIN_A}>{held}"));
+    for ended in [&unacknowledged, &no_limit] {
+        assert_eq!(
+            u.w.sql(&format!(
+                "SELECT state || '|' || expired_at_deadline::text FROM jobs WHERE id = '{ended}'"
+            ))
+            .await,
+            "expired|true"
+        );
+    }
+
+    // Past its run limit the acknowledged job is ended too, with its lock.
+    set(&u, &held, "run_until = now() - interval '1 second'").await;
+    assert_eq!(expire(&u.w.pool).await.unwrap(), 1);
+    assert_eq!(line(&u, &held).await, "expired|true|-|-|true|false|false");
+    assert_eq!(
+        u.w.sql(&format!(
+            "SELECT expired_at_deadline::text FROM jobs WHERE id = '{held}'"
+        ))
+        .await,
+        "true"
+    );
+    assert_eq!(holders(&u).await, "");
+    u.finish().await;
+}
+
 /// The rows the delivery queue's take returns for the agent in this transaction.
 async fn take(tx: &mut sqlx::PgConnection, agent: &str) -> Vec<sqlx::postgres::PgRow> {
+    let (va, vci, sa, sv) = crate::job_queue::allowing(&[agent]);
     sqlx::query(TAKE_SQL)
         .bind(vec![agent.to_owned()])
         .bind(90.0_f64)
         .bind(Vec::<String>::new())
         .bind(8_i64)
         .bind(64_i64)
+        .bind(va)
+        .bind(vci)
+        .bind(sa)
+        .bind(sv)
         .fetch_all(tx)
         .await
         .unwrap()

@@ -114,6 +114,40 @@ impl AgentEnv {
         command
     }
 
+    /// As [`AgentEnv::command`], for an agent whose capabilities report lists `vci` as loadable,
+    /// so that the server delivers its jobs (ADR-521 item 6). The executable is a link to the
+    /// built agent with a `workers` directory beside it holding a placeholder J2534 worker for
+    /// the agent's own ABI, and a registration definition names `vci` with the agent's own file
+    /// as its library: the report judges both from their files, and nothing is ever loaded or
+    /// started from them, since the jobs of these tests name no document.
+    pub(crate) fn command_offering(&self, vci: &str, args: &[String]) -> Command {
+        let built = ngr_agent_binary::ngr_agent_path();
+        let root = self.home.path().join("offer");
+        let bin = root.join("bin");
+        let exe = bin.join("ngr-agent");
+        let definitions = root.join("definitions");
+        if !exe.is_file() {
+            std::fs::create_dir_all(&bin).unwrap();
+            if std::fs::hard_link(&built, &exe).is_err() {
+                std::fs::copy(&built, &exe).unwrap();
+            }
+            let abi = worker_host::abi::detect_file(&exe).unwrap_or_else(|error| {
+                panic!("the agent at {} has no known ABI: {error}", exe.display())
+            });
+            let layout = worker_host::service::WorkerLayout {
+                root: bin.join("workers"),
+            };
+            let worker = layout.binary_path(worker_host::service::ServiceKind::J2534V0404, abi);
+            std::fs::create_dir_all(worker.parent().unwrap()).unwrap();
+            std::fs::write(&worker, b"").unwrap();
+            std::fs::create_dir_all(&definitions).unwrap();
+            j2534_0404_mock::write_definition(&definitions, vci, &exe).unwrap();
+        }
+        let mut command = self.command_with(&exe, args);
+        command.env("NGR_J2534_DEFINITION_DIR", &definitions);
+        command
+    }
+
     fn record(&self) -> PathBuf {
         self.state
             .path()

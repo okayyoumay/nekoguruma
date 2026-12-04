@@ -178,6 +178,8 @@ pub async fn run(
             locks: work.join("agent-locks"),
         });
         let origin = installed.server().clone();
+        let report =
+            agent::capabilities::supplied(OperatingMode::User, &[(vci.to_owned(), facts.api)]);
         async move {
             agent::connect::run_with(
                 OperatingMode::User,
@@ -187,6 +189,7 @@ pub async fn run(
                 },
                 supply,
                 lookup,
+                report,
             )
             .await
         }

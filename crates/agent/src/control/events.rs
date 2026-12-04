@@ -140,6 +140,12 @@ impl SharedOutbox {
         self.inner.outbox.lock().await.is_poisoned()
     }
 
+    /// The highest number assigned and the highest acknowledged, read together.
+    pub(super) async fn numbers(&self) -> (u64, u64) {
+        let outbox = self.inner.outbox.lock().await;
+        (outbox.highest(), outbox.acked())
+    }
+
     /// The next event to send after number `sent`, once there is one within the window. Not
     /// cancel-unsafe: it only reads.
     async fn next_event(&self, sent: u64) -> (u64, String) {

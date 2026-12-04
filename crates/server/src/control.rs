@@ -268,10 +268,10 @@ impl Drop for Leave {
     }
 }
 
-/// Stamps the agent's `last_seen_at` and says whether its row is revoked (`None`: there is no
-/// row), within [`STAMP_TIMEOUT`]. The error is a fixed word, never the database's text. The
+/// Stamps the agent's `last_seen_at` and says whether its row is revoked, with the database's
+/// time of the stamp (`None`: there is no row), within [`STAMP_TIMEOUT`]. The error is a fixed word, never the database's text. The
 /// transaction is dropped, and so rolled back, when the time is up.
-async fn stamp(pool: &PgPool, agent: &AgentId) -> Result<Option<bool>, &'static str> {
+async fn stamp(pool: &PgPool, agent: &AgentId) -> Result<Option<(bool, f64)>, &'static str> {
     match tokio::time::timeout(STAMP_TIMEOUT, crate::db::stamp_agent(pool, &agent.0)).await {
         Ok(Ok(revoked)) => Ok(revoked),
         Ok(Err(error)) => Err(match crate::db::failure(&error) {
@@ -287,8 +287,10 @@ async fn session(control: Control, agent: AgentId, mut socket: WebSocket) {
     // The stamp comes first, so that a client that has read `hello` knows it is done, and so
     // that a revoked agent displaces nobody (ADR-468 item 11). A stop that begins meanwhile is
     // not raced: the registration below refuses it.
-    match stamp(&control.pool, &agent).await {
-        Ok(Some(false)) => {}
+    // The stamp's time is when the connection began, as the database tells time: every delivery
+    // acknowledged on it is later (ADR-520 item 4).
+    let since = match stamp(&control.pool, &agent).await {
+        Ok(Some((false, at))) => Some(at),
         Ok(_) => {
             control.sessions.revoke_agent(&agent);
             tracing::warn!(agent_id = %agent.0, "control channel refused: the agent is revoked or unknown");
@@ -301,9 +303,10 @@ async fn session(control: Control, agent: AgentId, mut socket: WebSocket) {
             if may_log(&control.gates.connect, now(), LOG_EVERY) {
                 tracing::warn!(agent_id = %agent.0, what, "control channel: last_seen_at was not written at connect");
             }
+            None
         }
-    }
-    let mut registration = match control.hub.register(&agent) {
+    };
+    let mut registration = match control.hub.register_since(&agent, since) {
         Ok(registration) => registration,
         Err(Stopping) => {
             // The stop began after the hub adopted this session and before it registered.
@@ -426,6 +429,11 @@ async fn run(
                             if !write(socket, Message::Text(HEARTBEAT_ECHO.into())).await {
                                 return Finish::Drop("write");
                             }
+                        }
+                        // The hub keeps it for the delivery queue, which also stores it (ADR-521
+                        // items 5 and 6); it does not go through the inbox.
+                        Ok(AgentMessage::Capabilities(report)) => {
+                            control.hub.set_capabilities(agent, *id, Arc::new(report));
                         }
                         Ok(message) => {
                             // The text is kept for a numbered event, which the queue stores as

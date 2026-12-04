@@ -55,11 +55,13 @@ use tokio::time::Instant;
 use worker_host::service::OperatingMode;
 
 use crate::answer_proof::{UNPROVEN_CAUSES, Verifier};
+use crate::capabilities::Reporter;
 use crate::deadline::{Clock, IssueMark, MarkError};
 use crate::identity::AgentKey;
 use crate::journal::{JournalError, WriterLock};
 use crate::log_upload::{LogUploadError, LogUploads};
 use crate::outbox::OutboxError;
+use crate::outcome_record::OutcomeRecord;
 use crate::received_jobs::{LedgerError, ReceivedJobs};
 use crate::registration::origin::ServerOrigin;
 use crate::registration::record::{self, Record, RecordError};
@@ -332,6 +334,8 @@ struct Wiring {
     dial: Arc<dyn Dial>,
     signer: Arc<dyn Signer + Send + Sync>,
     random: fn() -> Result<[u8; 32], RandomError>,
+    /// The draw the reconnection wait's jitter takes (ADR-520 item 5).
+    jitter: fn() -> u32,
     record: Record,
     /// The record's instruction key, which the gate verifies against.
     instruction_key: PublicKey,
@@ -343,8 +347,14 @@ struct Wiring {
     clock: Arc<dyn Clock>,
     /// The jobs this agent has taken (ADR-489).
     ledger: ReceivedJobs,
+    /// Which of them have their end in the outbox (ADR-511 item 7): the `reconcile` leaves those
+    /// out (ADR-520 item 2).
+    outcomes: OutcomeRecord,
     /// What a `logUploadCommand` goes to (ADR-508).
     log_uploads: Arc<dyn LogUploads>,
+    /// The latest capabilities report, which each connection sends after `hello` and whenever it
+    /// changes (ADR-521 item 3).
+    capabilities: Reporter,
     /// The key, the audience and the agent ID the server's answers are checked with (ADR-504).
     verifier: Verifier,
     /// The `Host` header's value.
@@ -517,12 +527,15 @@ struct Seams {
     dial: Arc<dyn Dial>,
     signer: Arc<dyn Signer + Send + Sync>,
     random: fn() -> Result<[u8; 32], RandomError>,
+    jitter: fn() -> u32,
     intake: Arc<dyn Intake>,
     outbox: SharedOutbox,
     marks: IssueMark,
     clock: Arc<dyn Clock>,
     ledger: ReceivedJobs,
+    outcomes: OutcomeRecord,
     log_uploads: Arc<dyn LogUploads>,
+    capabilities: Reporter,
 }
 
 /// What [`Opened::start`] connects the session to.
@@ -537,8 +550,13 @@ pub struct Collaborators {
     pub clock: Arc<dyn Clock>,
     /// The jobs this agent has taken (ADR-489).
     pub ledger: ReceivedJobs,
+    /// The open outcome record of the record's agent ID (ADR-511 item 7), which says which of the
+    /// ledger's jobs `reconcile` leaves out (ADR-520 item 2).
+    pub outcomes: OutcomeRecord,
     /// Takes every `logUploadCommand` (ADR-508).
     pub log_uploads: Arc<dyn LogUploads>,
+    /// The capabilities report each connection sends (ADR-521).
+    pub capabilities: Reporter,
 }
 
 impl std::fmt::Debug for Collaborators {
@@ -563,12 +581,15 @@ impl Opened {
             dial: Arc::new(Loopback { port }),
             signer: key.signer(),
             random: shared_crypto::random_32,
+            jitter: backoff::random_draw,
             intake: with.intake,
             outbox: with.outbox,
             marks: with.marks,
             clock: with.clock,
             ledger: with.ledger,
+            outcomes: with.outcomes,
             log_uploads: with.log_uploads,
+            capabilities: with.capabilities,
         };
         self.start_with(&key.public_key(), seams)
     }
@@ -582,6 +603,7 @@ impl Opened {
         outbox: SharedOutbox,
         marks: IssueMark,
         ledger: ReceivedJobs,
+        outcomes: OutcomeRecord,
     ) -> Result<Handle, ControlError> {
         struct PanicDial;
         impl Dial for PanicDial {
@@ -593,12 +615,15 @@ impl Opened {
             dial: Arc::new(PanicDial),
             signer: key.signer(),
             random: shared_crypto::random_32,
+            jitter: backoff::random_draw,
             intake: Arc::new(LogIntake),
             outbox,
             marks,
             clock: Arc::new(crate::deadline::SystemClock),
             ledger,
+            outcomes,
             log_uploads: Arc::new(crate::log_upload::NoLogUploads),
+            capabilities: Reporter::fixed(None),
         };
         self.start_with(&key.public_key(), seams)
     }
@@ -626,12 +651,15 @@ impl Opened {
             dial: seams.dial,
             signer: seams.signer,
             random: seams.random,
+            jitter: seams.jitter,
             intake: seams.intake,
             outbox: seams.outbox,
             marks: seams.marks,
             clock: seams.clock,
             ledger: seams.ledger,
+            outcomes: seams.outcomes,
             log_uploads: seams.log_uploads,
+            capabilities: seams.capabilities,
             instruction_key: verifier.key,
             record: self.record,
             verifier,
@@ -742,8 +770,8 @@ async fn run(wiring: Wiring, stop: Stop, status: StatusTx, ended: Arc<OnceLock<E
                 if lived && how != Fail::Cap {
                     backoff.reset();
                 }
-                let wait = backoff.wait(retry_after);
-                // The wait itself, which a longer Retry-After lengthens.
+                let wait = backoff.wait_jittered(retry_after, (wiring.jitter)());
+                // The wait itself, with its jitter, which a longer Retry-After lengthens.
                 status.waiting(wait);
                 // Never before the close handshake ended: the attempt returns after it.
                 tokio::select! {

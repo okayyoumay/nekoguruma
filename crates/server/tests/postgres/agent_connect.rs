@@ -145,7 +145,7 @@ impl Fixture {
         let args: Vec<String> = ["connect", "--mode", "user"].map(str::to_owned).to_vec();
         let child = self
             .env
-            .command(&args)
+            .command_offering("vci-a", &args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(stderr)
@@ -506,7 +506,39 @@ impl Fixture {
         (shown, cursor)
     }
 
+    /// The agent's next message past its `reconcile`, which it sends once per connection (ADR-520
+    /// item 3) and which [`Fixture::next_any`] reads.
     async fn next(&mut self) -> Inbound {
+        loop {
+            let next = self.next_any().await;
+            if !matches!(next.message, AgentMessage::Reconcile { .. }) {
+                return next;
+            }
+        }
+    }
+
+    /// The capabilities report the hub holds for the agent's current connection, once there is one.
+    async fn capabilities(&self) -> std::sync::Arc<shared_proto::CapabilitiesReport> {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            if let Some((_, _, report)) = self
+                .hub
+                .reports()
+                .into_iter()
+                .find(|(agent, _, _)| agent.0 == self.agent_id)
+            {
+                return report;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the agent sent no capabilities report"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The agent's next message, whatever it is.
+    async fn next_any(&mut self) -> Inbound {
         tokio::time::timeout(
             LIMIT,
             self.inbox
@@ -652,6 +684,22 @@ async fn a_registered_agent_connects_answers_commands_and_stops_on_a_signal() {
     let mut f = Fixture::new().await;
     let mut agent = f.start_agent();
     f.wait_connected(Some(&mut agent), true).await;
+    // A new agent holds no job and has appended nothing: its reconcile comes at once (ADR-520
+    // item 3). Its capabilities report does not go through the inbox: the hub holds it for the
+    // connection (ADR-521 item 5), and it lists the VCI the agent was given as loadable.
+    match f.next_any().await.message {
+        AgentMessage::Reconcile { held_jobs } => assert!(held_jobs.is_empty(), "{held_jobs:?}"),
+        other => panic!("a reconcile expected, got {other:?}"),
+    }
+    let report = f.capabilities().await;
+    assert_eq!(report.ir_schema_versions, [diag_ir::IR_SCHEMA_VERSION]);
+    assert!(
+        report
+            .vcis
+            .iter()
+            .any(|vci| vci.vci_id == "vci-a" && vci.loadable),
+        "{report:?}"
+    );
 
     let good = f.signed_job(false).await;
     let sent = f

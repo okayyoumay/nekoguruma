@@ -570,7 +570,7 @@ connect`, above) loads the agent key and passes it in.
   no record is `NotRegistered`; a record that does not read, or whose `server_origin` is not
   `http://127.0.0.1` or `http://127.0.0.1:<port>`, is `Record`. Nothing of the record's path or
   content is logged. A record edited while the session runs is not read again.
-- **`Opened::start(key, Collaborators)`** (`Collaborators` holds `intake`, `outbox`, `marks`, `clock`, `ledger` and `log_uploads`) refuses a key whose fingerprint is not the record's
+- **`Opened::start(key, Collaborators)`** (`Collaborators` holds `intake`, `outbox`, `marks`, `clock`, `ledger`, `outcomes`, `log_uploads` and `capabilities`) refuses a key whose fingerprint is not the record's
   (`KeyMismatch`), else spawns the task and returns a `Handle`: `stop()`, `stopped()` (resolves
   once both locks are released) and `status()`, a watch of the phase, the heartbeat interval, the
   next delay and `commands_acknowledged` and `commands_rejected`, the job commands answered
@@ -653,6 +653,22 @@ connect`, above) loads the agent key and passes it in.
   write drops the connection, and a stop during a stalled write drops it at once, with no
   answer. A command read after the stop was asked for, or behind the server's Close, is not
   answered.
+- **The capabilities report** (design 9.5, ADR-521). Right after `hello`, before anything else,
+  the connection writes `capabilities` with the latest report `capabilities` (an
+  `agent::capabilities::Reporter`) holds, and then again whenever the reporter publishes a report
+  that differs from the last one written on this connection. While the reporter has none yet
+  (its first build has not finished), the first report goes when it arrives. The message is not
+  numbered, not stored and not acknowledged, and every connection sends it anew. A report that
+  does not encode is logged at `warn` and not sent.
+- **The reconciliation** (design 5.3, ADR-520 items 2 and 3). After the report the connection
+  reads the jobs the agent holds: the received-jobs ledger's job IDs whose highest generation the
+  outcome record does not mark as reported (`ReceivedJobs::listed`, `OutcomeRecord::is_reported`),
+  sorted. It then reads the outbox's highest number and its acknowledged one, in that order, and
+  writes `reconcile {heldJobs}` once the server has acknowledged up to that highest number: at
+  once when it already has, otherwise right after the `eventAck` that reaches it. An event
+  appended after the read does not hold it back. It goes once per connection; a connection that
+  ends first has sent none, and the next one reads the list again. An agent that holds more than
+  1024 jobs sends none on that connection and logs a `warn`.
 - **The outbox is sent** on every connection (design 5.3, ADR-478). After `hello` the connection
   writes the pending events in order from the oldest, one `agentEvent` text each, byte for byte
   as stored, and an event appended later at once; it never has more than 64 numbers on the wire
@@ -678,8 +694,10 @@ connect`, above) loads the agent key and passes it in.
   seconds; 403, a 429 on the session route, an unproven answer and Close 4001 or 4002 set it to 60 seconds at once.
   A 429 on the challenge route with a `Retry-After` of 1 to 60 seconds waits the longer of the two.
   A connection that received frames for at least 60 seconds after its `hello` sets the delay back
-  to 1 second when it ends, unless it ended with 4001 or 4002. The first attempt starts at once,
-  and the delays have no jitter. All timing uses tokio's clock, never the wall clock.
+  to 1 second when it ends, unless it ended with 4001 or 4002. The first attempt starts at once.
+  Each wait is the delay times a uniform share of 50 to 100 percent, drawn from the operating
+  system's random source (a failed draw waits the whole delay), and a longer `Retry-After` is
+  waited in full (ADR-520 item 7). All timing uses tokio's clock, never the wall clock.
 - **A stop** drops an HTTP call or an upgrade in progress, and after the 101 sends Close 1001
   (at most 10 seconds to write it and 5 to read the answer); a stop during a heartbeat write
   drops the connection.
@@ -692,6 +710,49 @@ connect`, above) loads the agent key and passes it in.
   1002 at `warn`. A refused job command writes one `warn` per reason on a connection and `debug`
   for the repeats, and when the connection ends one `info` line with the count per reason, if any
   command was refused (the operator refusals, the expired jobs, the duplicates and the commands for an earlier generation are counted in it too).
+
+## Capabilities report
+
+`agent::capabilities` builds the report the control channel sends (design 9.5, ADR-521 item 2).
+`build` judges from files and launches nothing; it is blocking, so `Reporter` runs it on a
+blocking task.
+
+- **Platform**: the OS, the operating mode, the host's architecture (`uname`'s machine on Unix,
+  `IsWow64Process2`'s native machine on Windows, in Rust's names; the build's own when the
+  system does not say) and `emulated`, true when that differs from the build's architecture.
+- **Workers**: one entry per worker service and ABI the build runs (`launch::runnable_abis`:
+  the ABI of each Windows worker build, the host table's on Linux). One is available when its
+  binary is a regular file in the `workers` directory beside the executable and, for
+  `linux-x86` on an x86_64 build or `linux-armhf` on an aarch64 one, the ABI's program loader
+  (`/lib/ld-linux.so.2`, `/lib/ld-linux-armhf.so.3`) exists; otherwise `workerMissing` or
+  `runtimeMissing`.
+- **VCIs**: the names the registration sources give, read as each worker build reads them
+  (`launch::resolution_views`): the J2534 definition directory (on Windows the registry view of
+  each build, or the debug override directory) and the D-PDU API root file. A name both APIs
+  name is `ambiguous`, as the lookup refuses it. While a source of one API cannot be read, every
+  name of the other API is `unresolved`, since the lookup cannot rule out that the unreadable
+  source names it too. Otherwise the builds are tried in the launch's
+  order, each skipped when its source names the name twice or in an unusable entry, or names a
+  library that cannot be read or is built for another ABI, and the first library built for its
+  build is taken. When none is, the name is `ambiguous` if a build's source named it twice,
+  else `unknownAbi` if a library's header named no ABI the build serves, else `unresolved`. A
+  library whose worker is not available is `workerUnavailable`. Otherwise it meets `check_library`
+  under the system's trusted owners: it is loadable when the check passes; with findings it is
+  `invalidSignature` or `writable` and is still loadable in user mode, which warns and loads
+  (7.2); a library the signer check cannot read is `unreadable`. A trusted signer is reported
+  with its subject and SHA-256 thumbprint. At most 64 names are listed, the first by name, and
+  a name over 256 bytes is left out, with one `warn` per build.
+- **IR schema versions**: the one this build runs.
+- **`Reporter`** builds the report when the session starts, again each time the outcome record
+  makes a job's end durable (`OutcomeRecord::watch_ends`) and every 5 minutes, and publishes it
+  only when it differs from the last one. A build that panics is logged and tried at the next
+  occasion.
+- **A supplied session** (`connect::run_with`, the `harness-worker` feature): the session sends
+  the report its caller gives and never rebuilds it, since the agent's own report judges the
+  workers beside its executable, which the caller's supply replaces. `capabilities::supplied`
+  makes one: the platform and IR schema version as above, no workers, and each VCI the caller
+  serves loadable through its API. Without it the server would hold every job of a hardware
+  check (design 9.5, ADR-521 item 6).
 
 ## Start deadline
 
@@ -2514,7 +2575,7 @@ launches the worker build for the VCI's API and owns its process, which the shel
 job ends. The intake and the control-channel session are generic over the supply, and
 `connect::run` uses `LaunchedWorkers` with the registration definitions' lookup. With the
 `harness-worker` cargo feature, which only `ngr-hw-checks` turns on, `connect::run_with` runs the
-same session with a supply and a VCI lookup the caller gives, and `vci_shell::Supplied::not_owned`
+same session with a supply, a VCI lookup and a capabilities report the caller gives, and `vci_shell::Supplied::not_owned`
 builds a worker the supply keeps: the hardware harness hands every job its guarded client that
 way (design 13.5 "Guarded VCI access"), and `Supplied::with_margins` the VCI's margins its profile
 gives, which the job then takes instead of the defaults. The shell stops no such worker (`WorkerEnd::NotOwned`);

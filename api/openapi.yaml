@@ -1954,8 +1954,10 @@ components:
         failure:
           type: object
           description: |
-            Present when the job ended as failed or preconditionFailed. The failure's detail is
-            vehicle data and is not part of this resource (design 4.3, ADR-481).
+            Present when the job ended as failed or preconditionFailed, and when the server ended it
+            as needsOnSiteRecovery because its agent no longer held it, with the code notHeldByAgent
+            (5.3, ADR-520 item 4). The failure's detail is vehicle data and is not part of this
+            resource (design 4.3, ADR-481).
           properties:
             code: { type: string, description: The failure code's name (5.6); one the agent sent that the server does not know is other }
             procedureCode: { type: string, description: With code procedure only, the code the procedure gave (1 to 128 bytes) }
@@ -2028,42 +2030,56 @@ components:
 
     Capabilities:
       type: object
-      description: 9.5. The server uses this to decide whether delivery is possible
+      description: |
+        9.5. What an agent can run, as its `capabilities` control message reports it
+        (`api/asyncapi.yaml`, ADR-521). The server's delivery queue uses the report of the agent's
+        current connection; extension schema versions, direct monitoring and offline execution are
+        not reported yet and read as none.
       properties:
         agentVersion: { type: string }
         protocolVersion: { type: integer }
         platform:
           type: object
           properties:
-            os: { type: string }
+            os: { type: string, enum: [windows, linux] }
             nativeArch: { type: string }
             emulated: { type: boolean }
-            mode: { type: string }
+            mode: { type: string, enum: [user, device] }
         workers:
           type: array
           items:
             type: object
             properties:
+              service: { type: string, enum: [j2534_0404, iso22900] }
               abi: { type: string }
               available: { type: boolean }
-              reason: { type: string }
+              reason: { type: string, enum: [workerMissing, runtimeMissing] }
         vcis:
           type: array
           items:
             type: object
             properties:
               vciId: { type: string }
-              name: { type: string }
-              vendor: { type: string }
-              standard: { type: string }
+              name: { type: string, description: Not reported yet }
+              vendor: { type: string, description: Not reported yet }
+              standard: { type: string, enum: [j2534_0404, iso22900] }
+              abi: { type: string }
               abiInterpretation: { type: string, enum: [standard, productDefined, inferred] }
               loadable: { type: boolean }
-              reason: { type: string }
-              signatureVerifier: { type: string, enum: [library, adapter, ecuOnly] }
+              reason:
+                type: string
+                enum: [unresolved, ambiguous, unknownAbi, workerUnavailable, writable, invalidSignature, unreadable]
+              signer:
+                type: object
+                description: The signer of a library whose signature the system trusts (7.2, ADR-278 item 3)
+                properties:
+                  subject: { type: string }
+                  sha256: { type: string }
+              signatureVerifier: { type: string, enum: [library, adapter, ecuOnly], description: Not reported yet }
         irSchemaVersions: { type: array, items: { type: integer } }
-        extensionSchemaVersions: { type: array, items: { type: integer } }
-        monitorDirect: { type: boolean }
-        offlineCapable: { type: boolean }
+        extensionSchemaVersions: { type: array, items: { type: integer }, description: Not reported yet }
+        monitorDirect: { type: boolean, description: Not reported yet }
+        offlineCapable: { type: boolean, description: Not reported yet }
 
     Artifact:
       type: object

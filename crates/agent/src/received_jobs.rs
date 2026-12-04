@@ -239,6 +239,19 @@ impl ReceivedJobs {
         self.index().get(job_id).copied()
     }
 
+    /// The job IDs the ledger holds whose highest generation `reported` does not call reported,
+    /// sorted: the jobs the agent names in `reconcile` (ADR-520 item 2). From memory.
+    pub fn listed(&self, reported: impl Fn(&str, u64) -> bool) -> Vec<String> {
+        let mut listed: Vec<String> = self
+            .index()
+            .iter()
+            .filter(|(job_id, generation)| !reported(job_id, **generation))
+            .map(|(job_id, _)| job_id.clone())
+            .collect();
+        listed.sort_unstable();
+        listed
+    }
+
     /// How many job IDs have a record.
     pub fn jobs(&self) -> usize {
         self.index().len()

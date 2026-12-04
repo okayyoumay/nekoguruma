@@ -50,9 +50,10 @@ use futures_util::{SinkExt, StreamExt};
 use hyper::header::HeaderName;
 use shared_proto::{
     AgentMessage, CLOSE_CODE_BINARY, CLOSE_CODE_GOING_AWAY, CLOSE_CODE_IDLE, CLOSE_CODE_PROTOCOL,
-    CLOSE_CODE_REPLACED, CLOSE_CODE_REVOKED, CLOSE_CODE_TOO_BIG, CONTROL_SUBPROTOCOL, FailureCode,
-    HEARTBEAT_MISSED_LIMIT, JobId, JobState, MAX_CONTROL_MESSAGE_LEN, NONCE_HEADER, PROOF_HEADER,
-    ServerMessage, close_reason,
+    CLOSE_CODE_REPLACED, CLOSE_CODE_REVOKED, CLOSE_CODE_TOO_BIG, CONTROL_SUBPROTOCOL,
+    CapabilitiesReport, FailureCode, HEARTBEAT_MISSED_LIMIT, JobId, JobState,
+    MAX_CONTROL_MESSAGE_LEN, MAX_RECONCILE_HELD_JOBS, NONCE_HEADER, PROOF_HEADER, ServerMessage,
+    close_reason,
 };
 use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
@@ -69,6 +70,7 @@ use super::{Fail, Outcome, Phase, SessionState, Stop, Wiring};
 use crate::answer_proof::Sent;
 use crate::deadline::{MarkError, Verdict};
 use crate::instruction::VerifiedInstruction;
+use crate::journal::JobKey;
 use crate::log_upload::{LogUploadError, LogUploads};
 use crate::outbox::{Kind, OutboxError};
 use crate::received_jobs::LedgerError;
@@ -539,6 +541,23 @@ async fn connected(
     let mut last_frame_at = hello_at;
     // Ticks fall at `hello_at + k * interval`.
     let mut tick = 1u32;
+    // The capabilities report goes first, before anything else is handled, and again whenever
+    // it changes (ADR-521 item 3).
+    let mut reports = w.capabilities.subscribe();
+    let mut reports_open = true;
+    let mut report_sent = None;
+    let current = reports.borrow_and_update().clone();
+    if let Some(text) = report_due(current, &mut report_sent)
+        && let Err(end) = write_or_stop(socket, &text, state.stop, false).await
+    {
+        return end;
+    }
+    let (mut reconcile, acked) = prepare_reconcile(w).await;
+    if let Some(due) = reconcile.take_if(|due| acked >= due.after)
+        && let Err(end) = write_or_stop(socket, &due.text, state.stop, false).await
+    {
+        return end;
+    }
     loop {
         let lived_now = lived(hello_at, last_frame_at);
         tokio::select! {
@@ -590,7 +609,19 @@ async fn connected(
                             acked = sender.ack(seq) => acked,
                         };
                         match acked {
-                            Acked::Taken => {}
+                            Acked::Taken => {
+                                // The acknowledgement that reaches the number read after the
+                                // held set lets the reconcile go (ADR-520 item 3).
+                                if let Some(due) = reconcile.take_if(|due| seq >= due.after) {
+                                    let lived_now = lived(hello_at, last_frame_at);
+                                    if let Err(end) =
+                                        write_or_stop(socket, &due.text, state.stop, lived_now)
+                                            .await
+                                    {
+                                        return end;
+                                    }
+                                }
+                            }
                             Acked::OutOfRange => {
                                 let lived_now = lived(hello_at, last_frame_at);
                                 return End::close(CLOSE_CODE_PROTOCOL, "event-ack", lived_now);
@@ -649,12 +680,88 @@ async fn connected(
                     return end;
                 }
             }
+            changed = reports.changed(), if reports_open => {
+                if changed.is_err() {
+                    // The report no longer changes: the last one sent stands.
+                    reports_open = false;
+                    continue;
+                }
+                let current = reports.borrow_and_update().clone();
+                if let Some(text) = report_due(current, &mut report_sent)
+                    && let Err(end) = write_or_stop(socket, &text, state.stop, lived_now).await
+                {
+                    return end;
+                }
+            }
             (seq, text) = sender.next() => {
                 if let Err(end) = write_or_stop(socket, &text, state.stop, lived_now).await {
                     return end;
                 }
                 sender.wrote(seq);
             }
+        }
+    }
+}
+
+/// The `capabilities` message to write when `current` differs from the report last sent on this
+/// connection, which it then becomes. A report that does not encode is logged and not sent.
+fn report_due(
+    current: Option<Arc<CapabilitiesReport>>,
+    sent: &mut Option<Arc<CapabilitiesReport>>,
+) -> Option<String> {
+    let current = current?;
+    if sent.as_deref() == Some(&*current) {
+        return None;
+    }
+    // A copy per changed report, which the message owns; reports change rarely.
+    let encoded = AgentMessage::Capabilities((*current).clone()).encode();
+    *sent = Some(current);
+    match encoded {
+        Ok(text) => Some(text),
+        Err(error) => {
+            tracing::warn!(%error, "the capabilities report could not be encoded; it is not sent");
+            None
+        }
+    }
+}
+
+/// This connection's `reconcile` until it is written (ADR-520 items 2 and 3).
+struct DueReconcile {
+    /// The highest outbox number appended when the held set had been read: the message goes once
+    /// the server has acknowledged up to it.
+    after: u64,
+    text: String,
+}
+
+/// Reads the jobs the agent holds (the ledger's jobs whose end is not recorded as in the outbox),
+/// then the outbox's highest number and its acknowledged one, in that order (ADR-520 item 3), and
+/// returns the `reconcile` to send with the acknowledged number. An agent that holds more than
+/// [`MAX_RECONCILE_HELD_JOBS`] jobs sends none on this connection and logs a warning (item 2).
+async fn prepare_reconcile(w: &Wiring) -> (Option<DueReconcile>, u64) {
+    let outcomes = &w.outcomes;
+    let held = w.ledger.listed(|job_id, generation| {
+        outcomes.is_reported(&JobKey {
+            job_id: JobId(job_id.to_owned()),
+            generation,
+        })
+    });
+    let (after, acked) = w.outbox.numbers().await;
+    if held.len() > MAX_RECONCILE_HELD_JOBS {
+        tracing::warn!(
+            held = held.len(),
+            limit = MAX_RECONCILE_HELD_JOBS,
+            "the agent holds more jobs than one reconcile names; it sends none on this connection"
+        );
+        return (None, acked);
+    }
+    let message = AgentMessage::Reconcile {
+        held_jobs: held.into_iter().map(JobId).collect(),
+    };
+    match message.encode() {
+        Ok(text) => (Some(DueReconcile { after, text }), acked),
+        Err(error) => {
+            tracing::warn!(%error, "the reconcile could not be built; it is not sent on this connection");
+            (None, acked)
         }
     }
 }

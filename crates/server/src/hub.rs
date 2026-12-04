@@ -18,6 +18,10 @@
 //! connection the event came on, and do nothing for a connection that is no longer the agent's
 //! current one, so a successor is never acknowledged or closed for its predecessor's events.
 //!
+//! The hub keeps the latest capabilities report of each current connection (ADR-521 item 5),
+//! which [`Hub::set_capabilities`] records and [`Hub::reports`] gives to the delivery queue: a
+//! new connection has none until its agent sends one, and it is gone with the connection.
+//!
 //! The lock is a `std` mutex and is never held across an await.
 
 use std::collections::HashMap;
@@ -27,8 +31,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use shared_proto::{
-    AgentId, AgentMessage, CLOSE_CODE_REPLACED, CLOSE_CODES, ControlError, JobId,
-    MAX_CONTROL_MESSAGE_LEN, ServerMessage,
+    AgentId, AgentMessage, CLOSE_CODE_REPLACED, CLOSE_CODES, CapabilitiesReport, ControlError,
+    JobId, MAX_CONTROL_MESSAGE_LEN, ServerMessage,
 };
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -46,6 +50,12 @@ const WIDEST_COMMAND_ID_LEN: usize = 2 + 20;
 /// larger value, so a connection that ends late cannot remove its successor's entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConnectionId(u64);
+
+impl ConnectionId {
+    /// A number no connection of a test's hub has (the hub counts from 1).
+    #[cfg(test)]
+    pub(crate) const NONE: ConnectionId = ConnectionId(0);
+}
 
 impl fmt::Display for ConnectionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -116,6 +126,12 @@ struct Handle {
     outbound: mpsc::Sender<String>,
     /// The highest number the connection's task is asked to acknowledge (`eventAck`); 0 is none.
     ack: watch::Sender<u64>,
+    /// The database's time, in seconds since the epoch, of the stamp the connection's task wrote
+    /// before it registered (ADR-520 item 4); `None` when the stamp failed.
+    since: Option<f64>,
+    /// The latest capabilities report the connection sent (ADR-521 item 5); `None` until it sends
+    /// one.
+    capabilities: Option<Arc<CapabilitiesReport>>,
 }
 
 /// What a session task gets when it becomes its agent's current connection.
@@ -202,7 +218,18 @@ impl Hub {
     /// Makes the caller `agent`'s current connection. The connection it displaces is told to
     /// end with the close code for replacement; both happen under one lock, so the agent never
     /// has two current connections or none (ADR-468).
+    #[cfg(test)]
     pub(crate) fn register(&self, agent: &AgentId) -> Result<Registration, Stopping> {
+        self.register_since(agent, None)
+    }
+
+    /// [`Hub::register`], keeping `since`, the database's time of the stamp written before the
+    /// registration, which [`Hub::connected_since`] gives back.
+    pub(crate) fn register_since(
+        &self,
+        agent: &AgentId,
+        since: Option<f64>,
+    ) -> Result<Registration, Stopping> {
         let mut state = self.0.lock();
         if state.tasks.is_none() {
             return Err(Stopping);
@@ -219,6 +246,8 @@ impl Hub {
                 close: Some(close_tx),
                 outbound: outbound_tx,
                 ack: ack_tx,
+                since,
+                capabilities: None,
             },
         );
         if let Some(close) = displaced.and_then(|old| old.close) {
@@ -297,6 +326,28 @@ impl Hub {
         agent: &AgentId,
         signed_job: String,
     ) -> Result<Delivery, SendError> {
+        self.job_command(agent, None, signed_job)
+    }
+
+    /// [`Hub::send_job_command`] only while `connection` is still `agent`'s current one and
+    /// `report` is still its latest capabilities report, else `NotConnected`: the delivery queue
+    /// sends a job only on the connection, and under the report, that allowed it (ADR-521 item 6).
+    pub(crate) fn send_job_command_on(
+        &self,
+        agent: &AgentId,
+        connection: ConnectionId,
+        report: &Arc<CapabilitiesReport>,
+        signed_job: String,
+    ) -> Result<Delivery, SendError> {
+        self.job_command(agent, Some((connection, report)), signed_job)
+    }
+
+    fn job_command(
+        &self,
+        agent: &AgentId,
+        connection: Option<(ConnectionId, &Arc<CapabilitiesReport>)>,
+        signed_job: String,
+    ) -> Result<Delivery, SendError> {
         let number = self.0.next_command.fetch_add(1, Ordering::Relaxed);
         let command_id = format!("c-{number}");
         // Encoded outside the lock; an oversized frame is refused before the connection is looked at.
@@ -312,7 +363,7 @@ impl Hub {
         {
             return Err(SendError::TooLarge { source: None });
         }
-        let connection = self.queue_frame(agent, frame)?;
+        let connection = self.queue_frame(agent, connection, frame)?;
         Ok(Delivery {
             connection,
             command_id,
@@ -337,7 +388,7 @@ impl Hub {
         }
         .encode()
         .map_err(|e| SendError::TooLarge { source: Some(e) })?;
-        self.queue_frame(agent, frame)
+        self.queue_frame(agent, None, frame)
     }
 
     /// Calls `send` for each of `items` in order, and returns the ones it settled, with its
@@ -371,14 +422,26 @@ impl Hub {
     }
 
     /// Puts an encoded frame on the agent's current connection's outbound queue, and says which
-    /// connection took it.
-    fn queue_frame(&self, agent: &AgentId, frame: String) -> Result<ConnectionId, SendError> {
+    /// connection took it. With `expected`, only while that is the current connection.
+    fn queue_frame(
+        &self,
+        agent: &AgentId,
+        expected: Option<(ConnectionId, &Arc<CapabilitiesReport>)>,
+        frame: String,
+    ) -> Result<ConnectionId, SendError> {
         let state = self.0.lock();
         if state.tasks.is_none() {
             return Err(SendError::NotConnected);
         }
         let handle = state.current.get(agent).ok_or(SendError::NotConnected)?;
-        if handle.close.is_none() {
+        let superseded = expected.is_some_and(|(id, report)| {
+            id != handle.id
+                || !handle
+                    .capabilities
+                    .as_ref()
+                    .is_some_and(|latest| Arc::ptr_eq(latest, report))
+        });
+        if handle.close.is_none() || superseded {
             return Err(SendError::NotConnected);
         }
         match handle.outbound.try_send(frame) {
@@ -417,6 +480,50 @@ impl Hub {
             .collect()
     }
 
+    /// Records `report` as the latest capabilities report of connection `connection` of `agent`,
+    /// and says whether it was recorded: nothing is recorded for a connection that is not the
+    /// agent's current one.
+    pub(crate) fn set_capabilities(
+        &self,
+        agent: &AgentId,
+        connection: ConnectionId,
+        report: Arc<CapabilitiesReport>,
+    ) -> bool {
+        let mut state = self.0.lock();
+        match state.current.get_mut(agent) {
+            Some(handle) if handle.id == connection => {
+                handle.capabilities = Some(report);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The current connections that have sent a capabilities report, with the latest one.
+    pub fn reports(&self) -> Vec<(AgentId, ConnectionId, Arc<CapabilitiesReport>)> {
+        let state = self.0.lock();
+        state
+            .current
+            .iter()
+            .filter_map(|(agent, handle)| {
+                let report = handle.capabilities.clone()?;
+                Some((agent.clone(), handle.id, report))
+            })
+            .collect()
+    }
+
+    /// The database's time, in seconds since the epoch, at which connection `connection` of
+    /// `agent` began (the stamp written before it registered): every delivery acknowledged on it
+    /// is later. `None` when it is not the agent's current connection, or its stamp failed.
+    pub(crate) fn connected_since(&self, agent: &AgentId, connection: ConnectionId) -> Option<f64> {
+        let state = self.0.lock();
+        state
+            .current
+            .get(agent)
+            .filter(|handle| handle.id == connection)
+            .and_then(|handle| handle.since)
+    }
+
     /// The stop flag, which turns true when the stop begins.
     pub(crate) fn stopping(&self) -> watch::Receiver<bool> {
         self.0.stopping.subscribe()
@@ -452,6 +559,22 @@ mod tests {
 
     fn agent(name: &str) -> AgentId {
         AgentId(name.to_owned())
+    }
+
+    // ADR-520 item 4: a connection's start is known only while it is the agent's current one.
+    #[test]
+    fn a_connections_start_is_given_only_for_the_current_connection_that_has_one() {
+        let hub = Hub::new();
+        let (a, b) = (agent("a"), agent("b"));
+        let first = hub.register_since(&a, Some(10.5)).unwrap().id;
+        assert_eq!(hub.connected_since(&a, first), Some(10.5));
+        let second = hub.register_since(&a, Some(20.25)).unwrap().id;
+        assert_eq!(hub.connected_since(&a, first), None);
+        assert_eq!(hub.connected_since(&a, second), Some(20.25));
+        let unstamped = hub.register_since(&b, None).unwrap().id;
+        assert_eq!(hub.connected_since(&b, unstamped), None);
+        assert!(hub.leave(&a, second));
+        assert_eq!(hub.connected_since(&a, second), None);
     }
 
     #[test]

@@ -6352,6 +6352,7 @@ async fn poll_rx_inner(
                 channel_id,
                 connect_generation,
                 channel_key,
+                (channel_id == Some(ctx.channel_id)).then_some(&ctx.api),
             )
             .await;
     }
@@ -10547,6 +10548,7 @@ async fn reap_expired_cyclic_registrants(ctx: &ChannelPollCtx) {
                 channel_id,
                 connect_generation,
                 channel_key,
+                (channel_id == Some(ctx.channel_id)).then_some(&ctx.api),
             )
             .await;
     }
@@ -18617,6 +18619,7 @@ async fn wait_for_expected_response_inner(
                     channel_id,
                     connect_generation,
                     channel_key,
+                    (channel_id == Some(ctx.channel_id)).then_some(&ctx.api),
                 )
                 .await;
         }

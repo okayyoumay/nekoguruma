@@ -6205,6 +6205,7 @@ impl J2534Service {
         channel_id: Option<ChannelId>,
         connect_generation: u64,
         channel_key: Option<ChannelKey>,
+        poll_channel: Option<&super::native::ChannelApi>,
     ) {
         let stop_result = {
             // Codex review round 15 Fix 2 (P1, PR #101, ADR-193): `self.api`
@@ -6228,9 +6229,18 @@ impl J2534Service {
             // again before the restore-or-leak-track/finalization work below,
             // which needs no fence and must not hold `self.api` while
             // acquiring `shared_channels` (ADR-080's outermost lock).
-            let mut api = self.api.lock().await;
-            match (periodic.message_id, channel_id) {
-                (Some(id), Some(channel_id)) => Some((
+            //
+            // A poll task passes its own `ChannelApi` (`poll_channel`), which
+            // takes the same fence but refuses once the service has closed
+            // the channel (ADR-524). A refused stop makes no native call and
+            // is finalized as a message already gone: the periodic ended
+            // with the channel.
+            let guard = match poll_channel {
+                Some(channel) => channel.lock().await.ok(),
+                None => Some(self.api.lock().await),
+            };
+            match (guard, periodic.message_id, channel_id) {
+                (Some(mut api), Some(id), Some(channel_id)) => Some((
                     id,
                     api.call(move |api| api.stop_periodic_message(channel_id, id))
                         .await,
@@ -6609,6 +6619,7 @@ impl J2534Service {
                 channel_id,
                 connect_generation,
                 channel_key,
+                None,
             )
             .await;
         }
@@ -11173,6 +11184,7 @@ mod terminate_tp20_broadcast_periodic_for_suspension_tests {
                 Some(TEST_CHANNEL_ID),
                 CAPTURED_GENERATION,
                 Some(TEST_CHANNEL_KEY),
+                None,
             )
             .await;
 
@@ -11219,6 +11231,7 @@ mod terminate_tp20_broadcast_periodic_for_suspension_tests {
                 Some(TEST_CHANNEL_ID),
                 CAPTURED_GENERATION,
                 Some(TEST_CHANNEL_KEY),
+                None,
             )
             .await;
 
@@ -11268,6 +11281,7 @@ mod terminate_tp20_broadcast_periodic_for_suspension_tests {
                 Some(TEST_CHANNEL_ID),
                 CAPTURED_GENERATION,
                 Some(TEST_CHANNEL_KEY),
+                None,
             )
             .await;
 
@@ -11326,6 +11340,7 @@ mod terminate_tp20_broadcast_periodic_for_suspension_tests {
                 Some(TEST_CHANNEL_ID),
                 LIVE_GENERATION,
                 Some(TEST_CHANNEL_KEY),
+                None,
             )
             .await;
 
@@ -11445,6 +11460,7 @@ mod terminate_tp20_broadcast_periodic_for_suspension_tests {
                 Some(TEST_CHANNEL_ID),
                 LIVE_GENERATION,
                 Some(TEST_CHANNEL_KEY),
+                None,
             )
             .await;
 

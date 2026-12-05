@@ -7532,6 +7532,7 @@ mod tp20_broadcast_periodic_api_fence_tests {
                 taken_channel_id,
                 connect_generation,
                 channel_key,
+                None,
             )
             .await;
 
@@ -7608,6 +7609,7 @@ mod tp20_broadcast_periodic_api_fence_tests {
                         channel_id,
                         connect_generation,
                         channel_key,
+                        None,
                     )
                     .await;
             }

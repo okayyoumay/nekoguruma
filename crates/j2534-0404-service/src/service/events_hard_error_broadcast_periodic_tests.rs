@@ -538,3 +538,52 @@ async fn a_poll_pass_after_the_service_closed_the_channel_leaves_the_module_read
         "closing a channel should queue no module event"
     );
 }
+
+/// ADR-524: a poll task that suspends a TP2.0 broadcast periodic on a channel
+/// the service has closed makes no native stop (the periodic ended with the
+/// channel) and does not track the message as leaked.
+#[tokio::test]
+async fn a_suspension_on_a_closed_channel_makes_no_native_periodic_stop() {
+    let ctx = ctx_with_a_live_broadcast_periodic().await;
+    let fence = Arc::clone(ctx.api.fence());
+    let closed_channel = crate::service::native::ChannelApi::new(
+        Arc::clone(&fence),
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    );
+    let periodic = ctx
+        .logical_links
+        .lock()
+        .await
+        .get_mut(&HEBP_TEST_CLL)
+        .and_then(|link| link.tp20_broadcast_periodic.take())
+        .expect("the fixture's link carries a live broadcast periodic");
+
+    ctx.service
+        .terminate_tp20_broadcast_periodic_for_suspension(
+            HEBP_TEST_CLL,
+            periodic,
+            Some(HEBP_CHANNEL_ID),
+            1,
+            Some(HEBP_CHANNEL_KEY),
+            Some(&closed_channel),
+        )
+        .await;
+
+    assert_eq!(
+        crate::service::native::mock_thread_counter(
+            &fence,
+            b"__mock_get_stop_periodic_count_on_current_thread\0",
+        )
+        .await,
+        0,
+        "no PassThruStopPeriodicMsg should reach the library for a closed channel"
+    );
+    let chans = ctx.service.shared_channels.lock().await;
+    let sc = chans
+        .get(&HEBP_CHANNEL_KEY)
+        .expect("the fixture's SharedChannel entry");
+    assert!(
+        sc.leaked_periodic_message_ids.is_empty(),
+        "a periodic that ended with its channel is not leaked"
+    );
+}

@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use tracing::{info, warn};
 use vci_service_interface::PduComLogicalLinkStatus;
 

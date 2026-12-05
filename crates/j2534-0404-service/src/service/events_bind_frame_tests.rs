@@ -1296,7 +1296,7 @@ fn indication_frame_never_binds_to_a_registrant() {
             timestamp: 0,
             header_bytes: &[],
             footer_bytes: &[],
-            rx_status_flags: rx_flag_bits(RX_START_OF_MESSAGE),
+            rx_status_flags: const { rx_flag_bits(RX_START_OF_MESSAGE) },
             source_id: None,
             uudt_routed: false,
             raw_prefix: 0,
@@ -1335,7 +1335,7 @@ fn indication_frame_still_discarded_by_tester_present_som_herald() {
             timestamp: 0,
             header_bytes: &[],
             footer_bytes: &[],
-            rx_status_flags: rx_flag_bits(RX_START_OF_MESSAGE),
+            rx_status_flags: const { rx_flag_bits(RX_START_OF_MESSAGE) },
             source_id: None,
             uudt_routed: false,
             raw_prefix: 0,
@@ -1378,7 +1378,7 @@ fn tester_present_som_herald_discard_unaffected_by_start_msg_ind_enable() {
             timestamp: 0,
             header_bytes: &[],
             footer_bytes: &[],
-            rx_status_flags: rx_flag_bits(RX_START_OF_MESSAGE),
+            rx_status_flags: const { rx_flag_bits(RX_START_OF_MESSAGE) },
             source_id: None,
             uudt_routed: false,
             raw_prefix: 0,
@@ -1401,7 +1401,7 @@ fn start_msg_ind_disabled_by_default_suppresses_som_indication() {
     assert!(!entry.start_msg_ind_enable, "default must be disabled");
     assert!(indication_suppressed(
         &entry,
-        rx_flag_bits(RX_START_OF_MESSAGE)
+        const { rx_flag_bits(RX_START_OF_MESSAGE) }
     ));
 }
 
@@ -1415,7 +1415,7 @@ fn start_msg_ind_enabled_allows_som_indication() {
     };
     assert!(!indication_suppressed(
         &entry,
-        rx_flag_bits(RX_START_OF_MESSAGE)
+        const { rx_flag_bits(RX_START_OF_MESSAGE) }
     ));
 }
 
@@ -1428,7 +1428,7 @@ fn transmit_ind_disabled_by_default_suppresses_txdone_indication() {
     assert!(!entry.transmit_ind_enable, "default must be disabled");
     assert!(indication_suppressed(
         &entry,
-        rx_flag_bits(RX_TX_MSG_TYPE | RX_TX_INDICATION)
+        const { rx_flag_bits(RX_TX_MSG_TYPE | RX_TX_INDICATION) }
     ));
 }
 
@@ -1442,7 +1442,7 @@ fn transmit_ind_enabled_allows_txdone_indication() {
     };
     assert!(!indication_suppressed(
         &entry,
-        rx_flag_bits(RX_TX_MSG_TYPE | RX_TX_INDICATION)
+        const { rx_flag_bits(RX_TX_MSG_TYPE | RX_TX_INDICATION) }
     ));
 }
 
@@ -1454,7 +1454,7 @@ fn tx_msg_type_only_loopback_never_gated() {
     let disabled = test_entry(1, Vec::new(), Vec::new());
     assert!(!indication_suppressed(
         &disabled,
-        rx_flag_bits(RX_TX_MSG_TYPE)
+        const { rx_flag_bits(RX_TX_MSG_TYPE) }
     ));
 
     let enabled = CllRxEntry {
@@ -1464,7 +1464,7 @@ fn tx_msg_type_only_loopback_never_gated() {
     };
     assert!(!indication_suppressed(
         &enabled,
-        rx_flag_bits(RX_TX_MSG_TYPE)
+        const { rx_flag_bits(RX_TX_MSG_TYPE) }
     ));
 }
 
@@ -1473,14 +1473,20 @@ fn tx_msg_type_only_loopback_never_gated() {
 #[test]
 fn rx_break_only_never_gated() {
     let disabled = test_entry(1, Vec::new(), Vec::new());
-    assert!(!indication_suppressed(&disabled, rx_flag_bits(RX_BREAK)));
+    assert!(!indication_suppressed(
+        &disabled,
+        const { rx_flag_bits(RX_BREAK) }
+    ));
 
     let enabled = CllRxEntry {
         start_msg_ind_enable: true,
         transmit_ind_enable: true,
         ..test_entry(1, Vec::new(), Vec::new())
     };
-    assert!(!indication_suppressed(&enabled, rx_flag_bits(RX_BREAK)));
+    assert!(!indication_suppressed(
+        &enabled,
+        const { rx_flag_bits(RX_BREAK) }
+    ));
 }
 
 /// ADR-151: the off-spec combination `RX_START_OF_MESSAGE |
@@ -1498,7 +1504,7 @@ fn off_spec_som_plus_tx_indication_governed_by_transmit_ind_only() {
     };
     assert!(!indication_suppressed(
         &entry,
-        rx_flag_bits(RX_START_OF_MESSAGE | RX_TX_INDICATION)
+        const { rx_flag_bits(RX_START_OF_MESSAGE | RX_TX_INDICATION) }
     ));
 }
 
@@ -1513,11 +1519,11 @@ fn rx_break_combined_with_indication_bit_never_suppressed_even_when_disabled() {
     let disabled = test_entry(1, Vec::new(), Vec::new());
     assert!(!indication_suppressed(
         &disabled,
-        rx_flag_bits(RX_START_OF_MESSAGE | RX_BREAK)
+        const { rx_flag_bits(RX_START_OF_MESSAGE | RX_BREAK) }
     ));
     assert!(!indication_suppressed(
         &disabled,
-        rx_flag_bits(RX_TX_INDICATION | RX_BREAK)
+        const { rx_flag_bits(RX_TX_INDICATION | RX_BREAK) }
     ));
 }
 
@@ -1532,7 +1538,7 @@ fn loopback_echo_combined_with_som_never_suppressed_even_when_disabled() {
     let disabled = test_entry(1, Vec::new(), Vec::new());
     assert!(!indication_suppressed(
         &disabled,
-        rx_flag_bits(RX_TX_MSG_TYPE | RX_START_OF_MESSAGE)
+        const { rx_flag_bits(RX_TX_MSG_TYPE | RX_START_OF_MESSAGE) }
     ));
 }
 

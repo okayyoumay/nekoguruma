@@ -215,8 +215,9 @@ const RX_STATUS_FLAGS_MASK: u32 =
     RX_TX_MSG_TYPE | RX_START_OF_MESSAGE | RX_BREAK | RX_TX_INDICATION | RX_ISO15765_PADDING_ERROR;
 
 /// A `RX_*` bit or combination of bits from [`RX_STATUS_FLAGS_MASK`] as the
-/// one-byte form `rx_status_flags` carries. Panics at compile time when the
-/// value is a constant above `u8::MAX`, and at run time otherwise.
+/// one-byte form `rx_status_flags` carries. Every caller evaluates it in a
+/// `const` block, so a bit outside the low byte fails the build at that call
+/// site instead of panicking at run time.
 const fn rx_flag_bits(bits: u32) -> u8 {
     assert!(
         bits <= 0xFF,
@@ -331,13 +332,13 @@ const RX_TP20_CONNECTION_LOST: u32 = 0x0002_0000;
 ///   falls to `start_msg_ind_enable`.
 /// - Else -> never suppressed by either ComParam.
 fn indication_suppressed(entry: &CllRxEntry, rx_status_flags: u8) -> bool {
-    if rx_status_flags & rx_flag_bits(RX_BREAK) != 0 {
+    if rx_status_flags & const { rx_flag_bits(RX_BREAK) } != 0 {
         false
-    } else if rx_status_flags & rx_flag_bits(RX_TX_INDICATION) != 0 {
+    } else if rx_status_flags & const { rx_flag_bits(RX_TX_INDICATION) } != 0 {
         !entry.transmit_ind_enable
-    } else if rx_status_flags & rx_flag_bits(RX_TX_MSG_TYPE) != 0 {
+    } else if rx_status_flags & const { rx_flag_bits(RX_TX_MSG_TYPE) } != 0 {
         false
-    } else if rx_status_flags & rx_flag_bits(RX_START_OF_MESSAGE) != 0 {
+    } else if rx_status_flags & const { rx_flag_bits(RX_START_OF_MESSAGE) } != 0 {
         !entry.start_msg_ind_enable
     } else {
         false
@@ -3985,7 +3986,7 @@ fn bind_frame(
     // ADR-419: the scan also settles the first holding entry that a content
     // frame matches (a loop instead of `any`, so the whole list is visited).
     let mut tp_matched = false;
-    if concat_meta.rx_status_flags & rx_flag_bits(RX_BREAK) == 0 {
+    if concat_meta.rx_status_flags & const { rx_flag_bits(RX_BREAK) } == 0 {
         let mut settled_hold = false;
         for discard in &entry.tester_present_discard {
             let resp_can_id_ok = discard.target_can_ids.is_none_or(|ids| {
@@ -3998,7 +3999,7 @@ fn bind_frame(
                     || (!discard.neg.is_empty() && frame_ctx.payload.starts_with(&discard.neg)))
                 && resp_can_id_ok;
             let som_herald_match = !frame_ctx.is_tx_side
-                && concat_meta.rx_status_flags & rx_flag_bits(RX_START_OF_MESSAGE) != 0
+                && concat_meta.rx_status_flags & const { rx_flag_bits(RX_START_OF_MESSAGE) } != 0
                 && (!discard.pos.is_empty() || !discard.neg.is_empty())
                 && resp_can_id_ok;
             // is_some_and, NOT is_none_or -- see `TesterPresentDiscard::tx_can_id`'s
@@ -5376,7 +5377,8 @@ async fn poll_rx_inner(
         // RX_ISO15765_PADDING_ERROR is excluded from this exclusion: it tags a
         // genuine, fully reassembled response whose final CAN frame merely
         // had fewer than 8 data bytes, not an indication (ADR-098 Correction).
-        let is_content_frame = rx_status_flags & !(rx_flag_bits(RX_ISO15765_PADDING_ERROR)) == 0;
+        let is_content_frame =
+            rx_status_flags & !(const { rx_flag_bits(RX_ISO15765_PADDING_ERROR) }) == 0;
 
         // Extract the 4-byte CAN ID from the leading bytes of the frame data for
         // UniqueRespIdTable matching (CAN and ISO15765 frames embed CAN ID at [0..4]).
@@ -5420,7 +5422,8 @@ async fn poll_rx_inner(
         // `bind_frame`'s tester-present arm (c) below and, via
         // `rx_status_flags`, by the indication-frame exclusion those same
         // bits feed into `is_content_frame` above.
-        let is_tx_side = rx_status_flags & rx_flag_bits(RX_TX_MSG_TYPE | RX_TX_INDICATION) != 0;
+        let is_tx_side =
+            rx_status_flags & const { rx_flag_bits(RX_TX_MSG_TYPE | RX_TX_INDICATION) } != 0;
 
         // SAE J2534-2 clause 19.3.2.2 (ADR-192/Phase 7 Stage 7c, Codex review
         // round 2 fix): a TP2.0 broadcast TX-side echo (`[address] ++
@@ -5683,7 +5686,7 @@ async fn poll_rx_inner(
                 // receive phase that then ends without a completed response
                 // can name its timeout (`note_start_of_message`). A
                 // tester-present herald is not a response to any COP.
-                if rx_status_flags & rx_flag_bits(RX_START_OF_MESSAGE) != 0
+                if rx_status_flags & const { rx_flag_bits(RX_START_OF_MESSAGE) } != 0
                     && !is_tx_side
                     && !matches!(binding, FrameBinding::TesterPresent)
                     && is_native_iso15765_entry(entry)
@@ -5996,7 +5999,7 @@ async fn poll_rx_inner(
                     // for the full argument.
                     let cop_tag = resolve_frame_cop_tag(entry, frame_cop_handle);
                     let padding_error_cop =
-                        (rx_status_flags & rx_flag_bits(RX_ISO15765_PADDING_ERROR) != 0
+                        (rx_status_flags & const { rx_flag_bits(RX_ISO15765_PADDING_ERROR) } != 0
                             && counted_as_match
                             && is_native_iso15765_entry(entry))
                         .then(|| frame_cop_handle.map(|h| (h, cop_tag.clone())))

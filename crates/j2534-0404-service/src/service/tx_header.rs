@@ -526,19 +526,6 @@ pub(super) fn build_tx_message(
             Ok(message)
         }
         j2534_0404::ISO9141 | j2534_0404::ISO14230 => {
-            // The KWP header's single length byte cannot encode more than 255
-            // payload bytes. ISO14230's SAE J2534-1 frame ceiling (259) makes
-            // an oversized payload unreachable there, but ISO9141's is 4128 --
-            // without this check a cast of the length to one byte below would silently wrap and
-            // a malformed frame reaches the wire.
-            if payload.len() > u8::MAX as usize {
-                return Err(format!(
-                    "cop_data length {} exceeds the {}-byte maximum encodable in the \
-                     single KWP length byte",
-                    payload.len(),
-                    u8::MAX
-                ));
-            }
             let mut message = kwp_header_bytes(addr_source, active, entries, payload.len())?;
             message.extend_from_slice(payload);
             Ok(message)

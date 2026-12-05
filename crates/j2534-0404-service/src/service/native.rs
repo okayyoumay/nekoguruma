@@ -10,10 +10,11 @@ use std::any::Any;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 
 use j2534_0404::J2534Api0404;
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex, MutexGuard, oneshot};
 
 /// One unit of work for the native thread.
 type Job = Box<dyn FnOnce(&J2534Api0404) + Send>;
@@ -137,6 +138,96 @@ impl NativeApi {
     }
 }
 
+/// The library as one channel's poll task reaches it: the service's `api`
+/// fence, refused once the service has closed that channel (ADR-524).
+///
+/// The service sets the flag when it drops the channel's [`PollStop`], which
+/// every teardown does before it takes the `api` fence for PassThruDisconnect.
+/// [`ChannelApi::lock`] reads the flag after it has the fence, so a poll task
+/// that gets the fence after the disconnect sees the flag and makes no call
+/// on the closed channel, or on a later channel the library gives the same
+/// id.
+#[derive(Clone)]
+pub(crate) struct ChannelApi {
+    api: Arc<Mutex<NativeApi>>,
+    closed: Arc<AtomicBool>,
+}
+
+/// The service has closed the channel; no native call was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChannelClosed;
+
+impl fmt::Display for ChannelClosed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the service has closed the channel")
+    }
+}
+
+impl std::error::Error for ChannelClosed {}
+
+impl From<ChannelClosed> for j2534_0404::Error {
+    /// The status the library gives for a channel that is not open, with a
+    /// description saying the service, not the library, refused the call.
+    fn from(_: ChannelClosed) -> Self {
+        Self::ApiStatus {
+            code: j2534_0404::StatusCode(j2534_0404::ERR_INVALID_CHANNEL_ID),
+            description: Some(ChannelClosed.to_string()),
+        }
+    }
+}
+
+impl ChannelApi {
+    pub(crate) fn new(api: Arc<Mutex<NativeApi>>, closed: Arc<AtomicBool>) -> Self {
+        Self { api, closed }
+    }
+
+    /// Takes the `api` fence, or refuses with [`ChannelClosed`] once the
+    /// service has closed the channel.
+    pub(crate) async fn lock(&self) -> Result<MutexGuard<'_, NativeApi>, ChannelClosed> {
+        let guard = self.api.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(ChannelClosed);
+        }
+        Ok(guard)
+    }
+
+    /// The service-wide fence itself, for a test that holds it.
+    #[cfg(test)]
+    pub(crate) fn fence(&self) -> &Arc<Mutex<NativeApi>> {
+        &self.api
+    }
+}
+
+/// Held by the service for one channel's poll task. Dropping it ends the
+/// task's `cancel` receiver and marks the channel closed for its
+/// [`ChannelApi`].
+pub(crate) struct PollStop {
+    _cancel: oneshot::Sender<()>,
+    closed: Arc<AtomicBool>,
+}
+
+impl PollStop {
+    pub(crate) fn new(cancel: oneshot::Sender<()>, closed: Arc<AtomicBool>) -> Self {
+        Self {
+            _cancel: cancel,
+            closed,
+        }
+    }
+
+    /// A stop for a channel that has no poll task, for tests that build a
+    /// `SharedChannel` by hand.
+    #[cfg(test)]
+    pub(crate) fn unattached() -> Self {
+        Self::new(oneshot::channel().0, Arc::default())
+    }
+}
+
+impl Drop for PollStop {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
 /// The text of a panic payload, for the usual `&str` and `String` payloads.
 fn panic_message(payload: &(dyn Any + Send)) -> String {
     if let Some(text) = payload.downcast_ref::<&str>() {
@@ -187,4 +278,64 @@ pub(crate) async fn mock_thread_counter(
             }
         })
         .await
+}
+
+#[cfg(test)]
+mod channel_api_tests {
+    use super::*;
+
+    fn mock_fence() -> Arc<Mutex<NativeApi>> {
+        let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
+        let api = J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
+        Arc::new(Mutex::new(NativeApi::new(api)))
+    }
+
+    /// The flag is read once the fence is held, not when the lock is asked
+    /// for: a poll task already waiting behind a teardown's disconnect is
+    /// refused when the fence reaches it (ADR-524).
+    #[tokio::test]
+    async fn a_lock_waiting_behind_the_close_is_refused_when_it_gets_the_fence() {
+        let fence = mock_fence();
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = PollStop::new(oneshot::channel().0, Arc::clone(&closed));
+        let channel = ChannelApi::new(Arc::clone(&fence), closed);
+        assert!(
+            channel.lock().await.is_ok(),
+            "an open channel's lock should be granted"
+        );
+
+        // The teardown holds the fence for its disconnect.
+        let teardown = fence.lock().await;
+        let waiter = tokio::spawn(async move { channel.lock().await.map(drop) });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !waiter.is_finished(),
+            "the poll task's lock should wait behind the teardown's fence"
+        );
+        drop(stop);
+        drop(teardown);
+
+        assert_eq!(
+            waiter.await.expect("the waiting task should not panic"),
+            Err(ChannelClosed),
+            "a lock granted after the stop was dropped should be refused"
+        );
+    }
+
+    /// A refused call reads, to the code that maps it, as the library's own
+    /// answer for a channel that is not open, and says who refused it.
+    #[test]
+    fn a_refusal_maps_to_an_invalid_channel_status_naming_the_service() {
+        let error = j2534_0404::Error::from(ChannelClosed);
+        let j2534_0404::Error::ApiStatus { code, description } = error else {
+            panic!("a refusal should map to an ApiStatus, got {error:?}");
+        };
+        assert_eq!(code.as_u32(), j2534_0404::ERR_INVALID_CHANNEL_ID);
+        assert_eq!(
+            description.as_deref(),
+            Some("the service has closed the channel")
+        );
+    }
 }

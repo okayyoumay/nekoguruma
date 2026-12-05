@@ -748,10 +748,14 @@ pub(super) async fn run_j1939_claim_loop(
         // teardown sweep's own per-address native cancel loop already uses
         // under the same hold).
         if !sc.leaked_j1939_claims.is_empty() {
-            let mut api = ctx.api.lock().await;
-            let reconciled =
-                reconcile_leaked_j1939_claims(sc, &mut api, ctx.channel_id, cll_handle).await;
-            drop(api);
+            // A closed channel cannot be reconciled; the loop stops as on a
+            // failed retry (ADR-524).
+            let reconciled = match ctx.api.lock().await {
+                Ok(mut api) => {
+                    reconcile_leaked_j1939_claims(sc, &mut api, ctx.channel_id, cll_handle).await
+                }
+                Err(_) => false,
+            };
             if !reconciled {
                 drop(chans);
                 // edge-case-hunter finding (round-23 verification pass, PR
@@ -905,12 +909,14 @@ pub(super) async fn run_j1939_claim_loop(
             continue;
         }
 
-        let issue_result = {
-            let mut api = ctx.api.lock().await;
-            let channel_id = ctx.channel_id;
-            let name = params.name;
-            api.call(move |api| api.protect_j1939_addr(channel_id, address, name))
-                .await
+        let issue_result = match ctx.api.lock().await {
+            Err(closed) => Err(j2534_0404::Error::from(closed)),
+            Ok(mut api) => {
+                let channel_id = ctx.channel_id;
+                let name = params.name;
+                api.call(move |api| api.protect_j1939_addr(channel_id, address, name))
+                    .await
+            }
         };
         if let Err(err) = issue_result {
             warn!(
@@ -1143,12 +1149,15 @@ pub(super) async fn run_j1939_claim_loop(
                     // already holds `shared_channels` throughout its own
                     // remove-and-cancel sequence -- same guarantee,
                     // different ordering).
-                    let mut api = ctx.api.lock().await;
                     let channel_id = ctx.channel_id;
-                    if let Err(err) = api
-                        .call(move |api| api.cancel_j1939_addr_protect(channel_id, address))
-                        .await
-                    {
+                    let cancelled = match ctx.api.lock().await {
+                        Err(closed) => Err(j2534_0404::Error::from(closed)),
+                        Ok(mut api) => {
+                            api.call(move |api| api.cancel_j1939_addr_protect(channel_id, address))
+                                .await
+                        }
+                    };
+                    if let Err(err) = cancelled {
                         warn!(
                             cll_handle,
                             address,
@@ -1724,11 +1733,12 @@ pub(super) async fn cancel_j1939_claim_after_failed_startcomm(
     ctx: &ChannelPollCtx,
 ) {
     let mut chans = ctx.service.shared_channels.lock().await;
+    // A closed channel holds no claims (ADR-524).
     if let Some(sc) = chans
         .values_mut()
         .find(|sc| sc.channel_id == ctx.channel_id)
+        && let Ok(mut api) = ctx.api.lock().await
     {
-        let mut api = ctx.api.lock().await;
         cancel_j1939_claims_for_cll(cll_handle, connect_generation, ctx.channel_id, &mut api, sc)
             .await;
     }
@@ -1860,7 +1870,11 @@ pub(super) async fn stop_repeat_slots_for_cll(
     if msg_ids.is_empty() {
         return Vec::new();
     }
-    let mut api = ctx.api.lock().await;
+    // A closed channel's repeat slots ended with it, so none is left over
+    // (ADR-524).
+    let Ok(mut api) = ctx.api.lock().await else {
+        return Vec::new();
+    };
     let channel_id = ctx.channel_id;
     let mut stopped = Vec::new();
     let mut failed = Vec::new();
@@ -2479,7 +2493,7 @@ mod tests {
         ChannelPollCtx {
             channel_id: ChannelId(0),
             primitives,
-            api: Arc::clone(&service.api),
+            api: crate::service::native::ChannelApi::new(Arc::clone(&service.api), Arc::default()),
             logical_links,
             drain_watermarks: Arc::clone(&service.drain_watermarks),
             subscriptions: Arc::clone(&service.subscriptions),

@@ -425,9 +425,13 @@ impl J2534Service {
         // `rpc_destroy_com_logical_link`'s single-CLL `purge` call.
         self.terminal_cops.lock().await.purge_many(&cll_handles);
 
-        // Drop all shared channels: this stops the poll tasks and disconnects
-        // the physical channels.  Then close the device.
-        let channels: HashMap<_, _> = std::mem::take(&mut *self.shared_channels.lock().await);
+        // Drop all shared channels: this stops the poll tasks and marks their
+        // channels closed before the fence below disconnects them (ADR-524).
+        // Then close the device.
+        let channel_ids: Vec<ChannelId> = std::mem::take(&mut *self.shared_channels.lock().await)
+            .into_values()
+            .map(|sc| sc.channel_id)
+            .collect();
         let close_result = if let Some(&(_, id)) = slot.as_ref() {
             // Every device CLOSE bumps the epoch, attempted or successful
             // (ADR-107 addendum (h)) -- bumped here, before the close is
@@ -478,8 +482,7 @@ impl J2534Service {
                     );
                 }
             }
-            for (_, sc) in channels {
-                let channel_id = sc.channel_id;
+            for channel_id in channel_ids {
                 let _ = api.call(move |api| api.disconnect(channel_id)).await;
             }
             let last_error = self.module_state.lock().await.last_error.clone();
@@ -516,14 +519,14 @@ impl J2534Service {
             }
         } else {
             // Pins the invariant the no-leak-track decision above rests on:
-            // `slot == None` here implies `channels` (already `mem::take`n
+            // `slot == None` here implies `channel_ids` (already `mem::take`n
             // above) was already empty -- see that comment for the full
             // reachability argument. Extended (round 18) to the same
             // invariant's direct corollary: if `shared_channels` was empty,
             // no link could have resolved a `live_channel_id` above either,
             // so both stop-pair collections must be empty too.
             debug_assert!(
-                channels.is_empty(),
+                channel_ids.is_empty(),
                 "self.device_id was None but shared_channels was non-empty -- the invariant the \
                  ModuleDisconnect no-leak-track decision above rests on has decoupled"
             );
@@ -1191,7 +1194,7 @@ mod tests {
                 ref_count: 1,
                 tx_queue: tokio::sync::mpsc::unbounded_channel().0,
                 executing_cop: Arc::new(Mutex::new(None)),
-                _poll_cancel: tokio::sync::oneshot::channel().0,
+                _poll_cancel: crate::service::native::PollStop::unattached(),
                 connect_flags: 0,
                 dead,
                 occupancy_epoch: 0,

@@ -346,7 +346,7 @@ async fn ctx_with_a_connected_link() -> (ChannelPollCtx, ChannelId, std::path::P
     let ctx = ChannelPollCtx {
         channel_id,
         primitives,
-        api: Arc::clone(&service.api),
+        api: crate::service::native::ChannelApi::new(Arc::clone(&service.api), Arc::default()),
         logical_links,
         drain_watermarks: Arc::clone(&service.drain_watermarks),
         subscriptions: Arc::clone(&service.subscriptions),
@@ -372,7 +372,7 @@ fn clone_ctx(ctx: &ChannelPollCtx) -> ChannelPollCtx {
     ChannelPollCtx {
         channel_id: ctx.channel_id,
         primitives: Arc::clone(&ctx.primitives),
-        api: Arc::clone(&ctx.api),
+        api: ctx.api.clone(),
         logical_links: Arc::clone(&ctx.logical_links),
         drain_watermarks: Arc::clone(&ctx.drain_watermarks),
         subscriptions: Arc::clone(&ctx.subscriptions),
@@ -605,7 +605,7 @@ async fn temp_bound_cycle_excludes_a_racing_sibling_from_the_apply_write_gap() {
     );
 
     // The racing sibling -- queued second, strictly behind the cycle.
-    let sibling_api = Arc::clone(&ctx.api);
+    let sibling_api = Arc::clone(ctx.api.fence());
     let sibling_task = tokio::spawn(async move {
         let mut api = sibling_api.lock().await;
         api.call(move |api| api.set_config(channel_id, &[(j2534_0404::LOOPBACK, 1)]))

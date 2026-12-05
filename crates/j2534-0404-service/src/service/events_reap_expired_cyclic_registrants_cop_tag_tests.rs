@@ -233,7 +233,10 @@ async fn cop_tag_capture_survives_a_primitives_removal_racing_the_later_emission
             let ctx = ChannelPollCtx {
                 channel_id: RC_TEST_CHANNEL_ID,
                 primitives,
-                api: Arc::clone(&service.api),
+                api: crate::service::native::ChannelApi::new(
+                    Arc::clone(&service.api),
+                    Arc::default(),
+                ),
                 logical_links,
                 drain_watermarks,
                 subscriptions,

@@ -203,6 +203,8 @@ flowchart LR
     CLL3 --> SC2
 ```
 
+Each `SharedChannel` has one poll task, which reads the channel, sends its queued transmits and runs its timed duties. When the last link on the channel goes (link disconnect or destroy, a failed connect's rollback, module disconnect, the worker's stop), the service drops the channel's entry before it calls PassThruDisconnect. Dropping the entry stops the task and marks the channel closed. The task reaches the library only through a handle that reads that mark once it holds the `api` fence, so a tick already under way makes no native call on the closed channel: it neither reads it nor counts the library's refusal as a lost VCI (ADR-524). A read that fails on a channel still open is a hard channel error, logged with the native error and the links it takes offline.
+
 ### CAN Channel Operating Modes (ADR-046, ADR-047, ADR-160)
 
 How CAN-family CLLs (raw CAN and every ISO 15765-2 based protocol) map onto

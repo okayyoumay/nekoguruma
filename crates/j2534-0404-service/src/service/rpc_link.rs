@@ -3655,6 +3655,9 @@ impl J2534Service {
         chans: &mut HashMap<ChannelKey, SharedChannel>,
     ) {
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        // Set when `SharedChannel::_poll_cancel` is dropped; the poll task
+        // reads it under the `api` fence (ADR-524).
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx_tx, tx_rx) = mpsc::unbounded_channel::<TxItem>();
         let executing_cop: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
         // Owned solely by the poll task -- CP_P3Func/P3Phys gap state has no
@@ -3677,7 +3680,7 @@ impl J2534Service {
             events::ChannelPollCtx {
                 channel_id,
                 primitives: Arc::clone(&self.primitives),
-                api: Arc::clone(&self.api),
+                api: super::native::ChannelApi::new(Arc::clone(&self.api), Arc::clone(&closed)),
                 logical_links: Arc::clone(&self.logical_links),
                 drain_watermarks: Arc::clone(&self.drain_watermarks),
                 subscriptions: Arc::clone(&self.subscriptions),
@@ -3726,7 +3729,7 @@ impl J2534Service {
                 ref_count: 1,
                 tx_queue: tx_tx,
                 executing_cop,
-                _poll_cancel: cancel_tx,
+                _poll_cancel: super::native::PollStop::new(cancel_tx, closed),
                 // No pass-all filter is installed at connect time for any
                 // protocol on this path (ISO15765: ADR-048 builds
                 // point-to-point filters instead, and the zero-mask pass-all
@@ -4201,9 +4204,12 @@ impl J2534Service {
                 // acquiring them here is still lock-order safe (ADR-080).
                 // ADR-101 Decision §E: hygiene, not correctness -- see the
                 // sibling teardown sites' identical comment for why.
-                self.drain_watermarks.lock().await.remove(&sc.channel_id);
-                let mut api = self.api.lock().await;
                 let channel_id = sc.channel_id;
+                // Dropping the entry marks the channel closed for its poll
+                // task before the fence below (ADR-524).
+                drop(sc);
+                self.drain_watermarks.lock().await.remove(&channel_id);
+                let mut api = self.api.lock().await;
                 let _ = api.call(move |api| api.disconnect(channel_id)).await;
             }
         }
@@ -10004,7 +10010,7 @@ mod tests {
             ref_count: 1,
             tx_queue: tokio::sync::mpsc::unbounded_channel().0,
             executing_cop: Arc::new(Mutex::new(None)),
-            _poll_cancel: tokio::sync::oneshot::channel().0,
+            _poll_cancel: crate::service::native::PollStop::unattached(),
             connect_flags: 0,
             dead,
             occupancy_epoch: 0,
@@ -10543,7 +10549,7 @@ mod tests {
                 ref_count: 1,
                 tx_queue: tx_tx,
                 executing_cop: Arc::new(Mutex::new(None)),
-                _poll_cancel: cancel_tx,
+                _poll_cancel: crate::service::native::PollStop::new(cancel_tx, Arc::default()),
                 connect_flags: 0,
                 dead: false,
                 occupancy_epoch: 0,

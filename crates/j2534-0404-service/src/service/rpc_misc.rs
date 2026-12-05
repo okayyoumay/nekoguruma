@@ -3083,7 +3083,7 @@ impl J2534Service {
                 // pointers handed to the native call stay valid for its entire
                 // duration.
                 unsafe { api.ioctl(handle, &mut command) }?;
-                Ok(command.into_output_bytes())
+                Ok::<_, j2534_0404::Error>(command.into_output_bytes())
             })
             .await;
         drop(api);
@@ -8883,7 +8883,7 @@ mod ioctl_reset_occupancy_epoch_tests {
             ref_count,
             tx_queue: tokio::sync::mpsc::unbounded_channel().0,
             executing_cop: Arc::new(Mutex::new(None)),
-            _poll_cancel: tokio::sync::oneshot::channel().0,
+            _poll_cancel: crate::service::native::PollStop::unattached(),
             connect_flags: 0,
             dead: false,
             occupancy_epoch,
@@ -9223,7 +9223,7 @@ mod repeat_message_leak_tests {
                 ref_count: 2,
                 tx_queue: tx_tx,
                 executing_cop: Arc::new(Mutex::new(None)),
-                _poll_cancel: cancel_tx,
+                _poll_cancel: crate::service::native::PollStop::new(cancel_tx, Arc::default()),
                 connect_flags: 0,
                 dead: false,
                 occupancy_epoch: 0,
@@ -10202,7 +10202,7 @@ mod clear_periodic_msgs_epoch_gating_tests {
             ref_count: 1,
             tx_queue: tokio::sync::mpsc::unbounded_channel().0,
             executing_cop: Arc::new(Mutex::new(None)),
-            _poll_cancel: tokio::sync::oneshot::channel().0,
+            _poll_cancel: crate::service::native::PollStop::unattached(),
             connect_flags: 0,
             dead: false,
             occupancy_epoch: 0,
@@ -11053,7 +11053,7 @@ mod terminate_tp20_broadcast_periodic_for_suspension_tests {
             ref_count,
             tx_queue: tokio::sync::mpsc::unbounded_channel().0,
             executing_cop: Arc::new(Mutex::new(None)),
-            _poll_cancel: tokio::sync::oneshot::channel().0,
+            _poll_cancel: crate::service::native::PollStop::unattached(),
             connect_flags: 0,
             dead: false,
             occupancy_epoch: 0,

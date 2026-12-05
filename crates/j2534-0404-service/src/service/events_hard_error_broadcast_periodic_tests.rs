@@ -35,6 +35,11 @@
 //! reporting_the_swept_cop_terminal` below for direct coverage of that
 //! fence.
 
+//!
+//! The last test here drives `poll_rx_inner` itself on a channel the service
+//! has closed (ADR-524): such a pass must not reach `handle_channel_hard_error`
+//! at all.
+
 use super::super::{SharedChannel, Tp20BroadcastPeriodic};
 use super::*;
 
@@ -149,7 +154,7 @@ async fn ctx_with_a_live_broadcast_periodic() -> ChannelPollCtx {
             ref_count: 1,
             tx_queue: tokio::sync::mpsc::unbounded_channel().0,
             executing_cop: Arc::new(Mutex::new(None)),
-            _poll_cancel: tokio::sync::oneshot::channel().0,
+            _poll_cancel: crate::service::native::PollStop::unattached(),
             connect_flags: 0,
             dead: false,
             occupancy_epoch: 0,
@@ -212,7 +217,7 @@ async fn ctx_with_a_live_broadcast_periodic() -> ChannelPollCtx {
     ChannelPollCtx {
         channel_id: HEBP_CHANNEL_ID,
         primitives,
-        api: Arc::clone(&service.api),
+        api: crate::service::native::ChannelApi::new(Arc::clone(&service.api), Arc::default()),
         logical_links,
         drain_watermarks: Arc::clone(&service.drain_watermarks),
         subscriptions: Arc::clone(&service.subscriptions),
@@ -268,7 +273,7 @@ fn clone_ctx(ctx: &ChannelPollCtx) -> ChannelPollCtx {
     ChannelPollCtx {
         channel_id: ctx.channel_id,
         primitives: Arc::clone(&ctx.primitives),
-        api: Arc::clone(&ctx.api),
+        api: ctx.api.clone(),
         logical_links: Arc::clone(&ctx.logical_links),
         drain_watermarks: Arc::clone(&ctx.drain_watermarks),
         subscriptions: Arc::clone(&ctx.subscriptions),
@@ -316,7 +321,7 @@ async fn hard_channel_error_waits_for_the_fence_before_reporting_the_swept_cop_t
 
     let spawned_ctx = clone_ctx(&ctx);
     let sweep = tokio::spawn(async move {
-        handle_channel_hard_error(HEBP_CHANNEL_ID, &spawned_ctx).await;
+        handle_channel_hard_error(HEBP_CHANNEL_ID, &test_cause(), &spawned_ctx).await;
     });
 
     for _ in 0..16 {
@@ -397,7 +402,7 @@ async fn hard_channel_error_waits_for_the_fence_before_reporting_the_swept_cop_t
 async fn hard_channel_error_leaks_a_live_broadcast_periodic_onto_the_dead_shared_channel() {
     let ctx = ctx_with_a_live_broadcast_periodic().await;
 
-    handle_channel_hard_error(HEBP_CHANNEL_ID, &ctx).await;
+    handle_channel_hard_error(HEBP_CHANNEL_ID, &test_cause(), &ctx).await;
 
     let chans = ctx.service.shared_channels.lock().await;
     let sc = chans
@@ -439,7 +444,7 @@ async fn hard_channel_error_records_the_loss_with_the_offline_transition() {
 
     let spawned_ctx = clone_ctx(&ctx);
     let sweep = tokio::spawn(async move {
-        handle_channel_hard_error(HEBP_CHANNEL_ID, &spawned_ctx).await;
+        handle_channel_hard_error(HEBP_CHANNEL_ID, &test_cause(), &spawned_ctx).await;
     });
     for _ in 0..16 {
         tokio::task::yield_now().await;
@@ -467,5 +472,69 @@ async fn hard_channel_error_records_the_loss_with_the_offline_transition() {
             .as_ref()
             .map(|error| error.event),
         Some(PduErrorEvent::PduErrEvtLostCommToVci)
+    );
+}
+
+/// The native error these tests hand `handle_channel_hard_error`.
+fn test_cause() -> j2534_0404::Error {
+    j2534_0404::Error::ApiStatus {
+        code: j2534_0404::StatusCode(j2534_0404::ERR_DEVICE_NOT_CONNECTED),
+        description: None,
+    }
+}
+
+/// ADR-524: a poll pass that takes the `api` fence after the service has
+/// closed its channel (the stop dropped, then PassThruDisconnect, the order
+/// every teardown follows) makes no native call and ends the task without
+/// treating the close as a lost channel: the module stays Ready and no
+/// loss event is queued. Before the fix such a pass read the closed channel,
+/// got ERR_INVALID_CHANNEL_ID and marked the module lost.
+#[tokio::test]
+async fn a_poll_pass_after_the_service_closed_the_channel_leaves_the_module_ready() {
+    let base = ctx_with_a_live_broadcast_periodic().await;
+    let fence = Arc::clone(base.api.fence());
+    let channel_id = fence
+        .lock()
+        .await
+        .call(|api| api.connect(j2534_0404::DeviceId(0), j2534_0404::CAN, 0, 500_000))
+        .await
+        .expect("mock PassThruConnect should succeed for a plain CAN channel");
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = crate::service::native::PollStop::new(
+        tokio::sync::oneshot::channel().0,
+        Arc::clone(&closed),
+    );
+    let ctx = ChannelPollCtx {
+        channel_id,
+        api: crate::service::native::ChannelApi::new(Arc::clone(&fence), closed),
+        ..clone_ctx(&base)
+    };
+    assert_eq!(
+        poll_rx_inner(&ctx, None).await,
+        PollOutcome::Drained,
+        "a pass on the open channel should read it and find nothing queued"
+    );
+
+    drop(stop);
+    fence
+        .lock()
+        .await
+        .call(move |api| api.disconnect(channel_id))
+        .await
+        .expect("mock PassThruDisconnect should succeed");
+
+    assert_eq!(
+        poll_rx_inner(&ctx, None).await,
+        PollOutcome::HardError,
+        "a pass on the closed channel should tell the task to stop"
+    );
+    assert_eq!(
+        ctx.module_state.lock().await.status,
+        vci_service_interface::PduModuleStatus::PduModstReady,
+        "closing a channel should not mark the module lost"
+    );
+    assert!(
+        ctx.module_event_buf.lock().await.is_empty(),
+        "closing a channel should queue no module event"
     );
 }

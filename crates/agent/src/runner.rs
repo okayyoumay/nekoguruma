@@ -13976,29 +13976,29 @@ def main():
     }
 
     /// A cancel that arrives during the pause between reads ends step 3b-2 in `Cancelled`, with
-    /// no further read.
+    /// no further read. The cancel is set from inside the pause, after its first check and before
+    /// it sleeps, so the test does not race a timer.
     #[test]
     fn a_cancel_during_the_pause_between_reads_cancels() {
         let mut program = flash_program();
         program.flash[0].version_read_retries = 2;
         let cancelled = Arc::new(AtomicBool::new(false));
-        let mirror = Arc::new(Mutex::new(Vec::new()));
+        let pauses = Rc::new(Cell::new(0_u32));
+        let (flag, count) = (Arc::clone(&cancelled), Rc::clone(&pauses));
+        restart::ON_QUIET_WAIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                count.set(count.get() + 1);
+                flag.store(true, Ordering::Relaxed);
+            }));
+        });
         let mut host = FlashHost::new(Rc::new(Cell::new(0)));
         host.software_version = None;
-        host.mirror = Some(Arc::clone(&mirror));
-        let canceller = Canceller::once_sent(
-            &mirror,
-            &cancelled,
-            |sent| !sent.is_empty(),
-            Duration::from_millis(20),
-        );
-        let started = std::time::Instant::now();
         let result =
-            state_check_polling(&program, &mut host, Duration::from_millis(300), &cancelled);
-        canceller.join();
+            state_check_polling(&program, &mut host, Duration::from_millis(50), &cancelled);
+        restart::ON_QUIET_WAIT.with(|hook| hook.borrow_mut().take());
         assert!(matches!(result, Err(JobError::Cancelled)), "{result:?}");
-        // The pause ends at its first step, with the second read not made.
-        assert!(started.elapsed() < Duration::from_secs(5));
+        // One read, then the pause, which the cancel ends at its next check: no second read.
+        assert_eq!(pauses.get(), 1);
         assert_eq!(host.version_reads, 1);
     }
 

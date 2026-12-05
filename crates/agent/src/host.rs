@@ -560,6 +560,10 @@ fn max_block_length(response: &[u8]) -> Option<u64> {
 
 /// The wire block sequence counter of the `index`-th block (1-based) of a transfer: 1, 2, ...,
 /// 0xFF, 0x00, 0x01, ... (clause 14.4).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "index % 256 is at most 255, which fits a u8"
+)]
 fn wire_counter(index: u64) -> u8 {
     (index % 256) as u8
 }

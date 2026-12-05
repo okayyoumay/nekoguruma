@@ -212,15 +212,16 @@ fn read_locked(path: &Path, max: u64, cancel: &AtomicBool) -> io::Result<UploadR
 /// The offset just after the last `\n` of `file`, 0 when it holds none, found by reading back
 /// from the end, or `None` when `cancel` was set before a chunk.
 fn last_line_end(file: &mut File, cancel: &AtomicBool) -> io::Result<Option<u64>> {
-    const CHUNK: u64 = 64 << 10;
+    const CHUNK: usize = 64 << 10;
     let mut end = file.seek(SeekFrom::End(0))?;
-    let mut buffer = vec![0u8; CHUNK as usize];
+    let mut buffer = vec![0u8; CHUNK];
     while end > 0 {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let start = end.saturating_sub(CHUNK);
-        let chunk = &mut buffer[..(end - start) as usize];
+        let start = end.saturating_sub(CHUNK as u64);
+        let len = usize::try_from(end - start).map_err(io::Error::other)?;
+        let chunk = &mut buffer[..len];
         file.seek(SeekFrom::Start(start))?;
         file.read_exact(chunk)?;
         if let Some(at) = chunk.iter().rposition(|byte| *byte == b'\n') {
@@ -2585,9 +2586,9 @@ impl CommLog {
                     (None, _) => i64::MAX,
                     (Some(raw), Some(clock)) => match anchors[clock as usize] {
                         Some(anchor) => clocks::nearest(anchor, raw),
-                        None => raw as i64,
+                        None => i64::try_from(raw).unwrap_or(i64::MAX),
                     },
-                    (Some(raw), None) => raw as i64,
+                    (Some(raw), None) => i64::try_from(raw).unwrap_or(i64::MAX),
                 };
                 (read_us, order, read)
             })
@@ -6824,7 +6825,10 @@ impl Inner {
             monotonic_us: self.monotonic_us(),
             wall_unix_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_millis() as u64),
+                .map_or(0, |elapsed| {
+                    // Saturates in about 585 million years.
+                    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+                }),
             incomplete: None,
         }
     }
@@ -14348,7 +14352,7 @@ pub(crate) mod tests {
     /// transmit on the device clock.
     fn read_late(item: UnattachedItem, after_us: u32, read_us: u64) -> UnattachedItem {
         UnattachedItem {
-            vci_us: BASE_US as u32 + after_us,
+            vci_us: u32::try_from(BASE_US).unwrap() + after_us,
             read: Some(AgentNow {
                 epoch: 0,
                 monotonic_us: read_us,
@@ -17901,7 +17905,7 @@ pub(crate) mod tests {
             .collect();
         // The late pending (300 ms after the transmit) comes before the end's own (400 ms).
         assert_eq!(placed.len(), 2, "{placed:?}");
-        assert_eq!(placed[0], BASE_US as i64 + 300_000, "{placed:?}");
+        assert_eq!(placed[0], BASE_US.cast_signed() + 300_000, "{placed:?}");
         assert!(placed[1] > placed[0], "{placed:?}");
         let limit = kept.limit_pendings();
         assert_eq!(
@@ -18649,7 +18653,7 @@ pub(crate) mod tests {
     fn placed_after(after_us: i64) -> Option<clocks::Placed> {
         Some(clocks::Placed {
             epoch: 0,
-            unwrapped: BASE_US as i64 + after_us,
+            unwrapped: BASE_US.cast_signed() + after_us,
         })
     }
 
@@ -19187,7 +19191,7 @@ pub(crate) mod tests {
                     exchange::Clock::Device,
                     clocks::Placed {
                         epoch: 0,
-                        unwrapped: (k as i64 + 1) * 1_000,
+                        unwrapped: (i64::try_from(k).unwrap() + 1) * 1_000,
                     },
                 ))
             })

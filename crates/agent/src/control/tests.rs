@@ -1591,10 +1591,10 @@ async fn raw(ws: &mut Ws, bytes: &[u8]) {
 fn frame(first: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = vec![first];
     match payload.len() {
-        len if len < 126 => out.push(len as u8),
+        len if len < 126 => out.push(u8::try_from(len).unwrap()),
         len if len <= 0xFFFF => {
             out.push(126);
-            out.extend_from_slice(&(len as u16).to_be_bytes());
+            out.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
         }
         len => {
             out.push(127);

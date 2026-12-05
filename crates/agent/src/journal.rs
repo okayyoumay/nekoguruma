@@ -1507,7 +1507,10 @@ pub(crate) fn take_writer_lock(lock: &Path) -> Result<WriterLock, LockFailure> {
 fn unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+        .map_or(0, |elapsed| {
+            // Saturates in about 585 million years.
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, JournalError> {
@@ -1693,9 +1696,9 @@ pub(crate) fn record_follows(
 fn crc32(bytes: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0u32; 256];
-        let mut index = 0;
+        let mut index = 0u32;
         while index < 256 {
-            let mut crc = index as u32;
+            let mut crc = index;
             let mut bit = 0;
             while bit < 8 {
                 crc = if crc & 1 != 0 {
@@ -1705,7 +1708,7 @@ fn crc32(bytes: &[u8]) -> u32 {
                 };
                 bit += 1;
             }
-            table[index] = crc;
+            table[index as usize] = crc;
             index += 1;
         }
         table
@@ -2124,9 +2127,12 @@ mod tests {
             let dir = TempDir::new();
             let mut journal = Journal::create(&dir.0, &key(), target_vin, None, None, &content())
                 .expect("create");
-            let mut boundaries = vec![(journal.store.len as usize, journal.state().clone())];
+            let mut boundaries = vec![(
+                usize::try_from(journal.store.len).unwrap(),
+                journal.state().clone(),
+            )];
             script_of(&mut journal, new_records, |j| {
-                boundaries.push((j.store.len as usize, j.state().clone()));
+                boundaries.push((usize::try_from(j.store.len).unwrap(), j.state().clone()));
             });
             let bytes = fs::read(path(&dir)).expect("read");
             assert_eq!(bytes.len(), boundaries.last().expect("some").0);
@@ -2272,7 +2278,7 @@ mod tests {
         let dir = TempDir::new();
         let mut journal =
             Journal::create(&dir.0, &key(), None, None, None, &content()).expect("create");
-        let header_end = journal.store.len as usize;
+        let header_end = usize::try_from(journal.store.len).unwrap();
         script(&mut journal, |_| {});
         drop(journal);
         let mut bytes = fs::read(path(&dir)).expect("read");
@@ -2947,15 +2953,15 @@ mod tests {
         let dir = TempDir::new();
         let mut journal =
             Journal::create(&dir.0, &key(), None, None, None, &content()).expect("create");
-        let header_end = journal.store.len as usize;
+        let header_end = usize::try_from(journal.store.len).unwrap();
         journal
             .commit_ecu_hardware_part_number(b"HW-1")
             .expect("commit");
-        let second = journal.store.len as usize;
+        let second = usize::try_from(journal.store.len).unwrap();
         journal
             .commit_transfer_start(STAGE, at(3, 11))
             .expect("commit");
-        let third = journal.store.len as usize;
+        let third = usize::try_from(journal.store.len).unwrap();
         journal.commit_block(0).expect("commit");
         journal
             .commit_transfer_exit_intent(at(5, 20))
@@ -3007,14 +3013,14 @@ mod tests {
         journal
             .commit_ecu_hardware_part_number(b"HW-1")
             .expect("commit");
-        let damaged = journal.store.len as usize;
+        let damaged = usize::try_from(journal.store.len).unwrap();
         journal
             .commit_transfer_start(STAGE, at(3, 11))
             .expect("commit");
         journal
             .commit_transfer_exit_intent(at(5, 20))
             .expect("commit");
-        let end = journal.store.len as usize;
+        let end = usize::try_from(journal.store.len).unwrap();
         journal
             .commit_step(at(5, 20), Some(&[0x33; 40]))
             .expect("commit");
@@ -3045,7 +3051,7 @@ mod tests {
         journal
             .commit_ecu_hardware_part_number(b"HW-1")
             .expect("commit");
-        let damaged = journal.store.len as usize;
+        let damaged = usize::try_from(journal.store.len).unwrap();
         journal
             .commit_ecu_hardware_part_number(b"HW-2")
             .expect("commit");
@@ -3083,7 +3089,7 @@ mod tests {
             .commit_ecu_hardware_part_number(b"HW-1")
             .expect("commit");
         let committed = journal.state().clone();
-        let before = journal.store.len as usize;
+        let before = usize::try_from(journal.store.len).unwrap();
         let mut nested = Vec::new();
         let entry = Entry {
             seq: 2,
@@ -3716,7 +3722,7 @@ mod tests {
         let dir = TempDir::new();
         let mut j = Journal::create(&dir.0, &key(), None, None, None, &content()).expect("create");
         j.commit_step(at(3, 1), Some(b"vm")).expect("step");
-        let before = (j.store.len as usize, j.state().clone());
+        let before = (usize::try_from(j.store.len).unwrap(), j.state().clone());
         j.commit_run_stopped(at(4, 2), RunStop::Vm(VmError::Overflow))
             .expect("stop");
         let whole = j.state().clone();
@@ -4044,7 +4050,11 @@ mod tests {
         assert_eq!(encoded(RunStop::StepLimit), [14, 0, 0, 0]);
         for (index, error) in errors.into_iter().enumerate() {
             let bytes = encoded(RunStop::Vm(error.clone()));
-            assert_eq!(bytes[..5], [14, 0, 0, 1, index as u8], "{error:?}");
+            assert_eq!(
+                bytes[..5],
+                [14, 0, 0, 1, u8::try_from(index).unwrap()],
+                "{error:?}"
+            );
         }
     }
 
@@ -4267,7 +4277,7 @@ mod tests {
                 let records = records_in(&dir);
                 assert_eq!(records.len() as u64, present + 1, "{mask}");
                 assert_eq!(
-                    records[present as usize],
+                    records[usize::try_from(present).unwrap()],
                     Record::JobContent(kind),
                     "{mask}"
                 );

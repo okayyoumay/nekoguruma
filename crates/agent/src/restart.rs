@@ -620,7 +620,7 @@ fn continuation_hazard(
     return_pcs: &[u32],
 ) -> Option<NotResumableCause> {
     let reachable = program.reachable_from(pc, return_pcs);
-    for ahead in (0..program.code.len() as u32).filter(|&ahead| reachable[ahead as usize]) {
+    for ahead in (0..code_end(program)).filter(|&ahead| reachable[ahead as usize]) {
         if let Some(plan) = program.flash.iter().find(|plan| {
             (plan.boundaries.entry_pc..plan.boundaries.post_transfer_end_pc).contains(&ahead)
         }) {
@@ -1906,6 +1906,13 @@ pub(crate) fn needs_request_marker(program: &Program, pc: u32) -> bool {
         && !safe_to_repeat(program, pc)
 }
 
+/// The pc just past the last instruction of `program`. A program of 2^32 instructions or more
+/// is refused by the VM, so saturating only matters to a caller that runs before that check, and
+/// there it leaves the instructions beyond the largest pc unvisited.
+fn code_end(program: &Program) -> u32 {
+    u32::try_from(program.code.len()).unwrap_or(u32::MAX)
+}
+
 /// Whether a missing journal of a job of `program` is a plain start (ADR-335 item 1, ADR-293):
 /// the program has no flash recovery plan, no section marked `RecoveryRequired` and no
 /// diagnostic primitive that is not safe to repeat. Every journaled job creates its journal
@@ -1917,7 +1924,7 @@ pub(crate) fn missing_journal_is_plain_start(program: &Program) -> bool {
             .sections
             .iter()
             .any(|section| matches!(section.interruptible, Interruptible::RecoveryRequired))
-        && (0..program.code.len() as u32).all(|pc| {
+        && (0..code_end(program)).all(|pc| {
             !program.code[pc as usize].is_diagnostic_primitive() || safe_to_repeat(program, pc)
         })
 }
@@ -1988,7 +1995,7 @@ pub(crate) fn unsafe_continuation(program: &Program, verified: &FlashRecovery) -
                 plan.boundaries.entry_pc..from.min(plan.boundaries.erase_pc),
             )
         });
-    (0..program.code.len() as u32).find(|&pc| {
+    (0..code_end(program)).find(|&pc| {
         if !program.code[pc as usize].is_diagnostic_primitive() {
             return false;
         }
@@ -2607,7 +2614,7 @@ mod tests {
             classify(&no_plan, Err(&JournalError::NotFound)),
             RestartDecision::OnSiteInterventionRequired(OnSiteReason::MissingJournal)
         );
-        let all = no_plan.code.len() as u32;
+        let all = u32::try_from(no_plan.code.len()).unwrap();
         no_plan
             .sections
             .push(section(0, all, Interruptible::Yes, Idempotency::Safe));
@@ -3939,8 +3946,9 @@ def main():
             .constants
             .iter()
             .position(|c| c.as_slice() == b"helper")
-            .unwrap() as u32;
-        let logs: Vec<bool> = (0..program.code.len() as u32)
+            .unwrap();
+        let helper = u32::try_from(helper).unwrap();
+        let logs: Vec<bool> = (0..u32::try_from(program.code.len()).unwrap())
             .filter(|&pc| matches!(program.code[pc as usize], Op::Log { message, .. } if message == helper))
             .map(|pc| in_section_outside_plans(&program, pc))
             .collect();
@@ -3949,7 +3957,7 @@ def main():
         assert_eq!(sorted, [false, true], "{program:#?}");
         // Each call reaches the copy on its own side: `main`'s the one outside the section, and
         // `write`'s the one inside it.
-        let logs_at: Vec<u32> = (0..program.code.len() as u32)
+        let logs_at: Vec<u32> = (0..u32::try_from(program.code.len()).unwrap())
             .filter(|&pc| matches!(program.code[pc as usize], Op::Log { message, .. } if message == helper))
             .collect();
         let mut calls: Vec<(bool, bool)> = program
@@ -3958,14 +3966,14 @@ def main():
             .enumerate()
             .filter_map(|(pc, op)| match op {
                 Op::Call(target) => {
-                    let end = (*target..program.code.len() as u32)
+                    let end = (*target..u32::try_from(program.code.len()).unwrap())
                         .find(|&at| matches!(program.code[at as usize], Op::Ret))?;
                     logs_at
                         .iter()
                         .any(|log| (*target..end).contains(log))
                         .then(|| {
                             (
-                                in_section_outside_plans(&program, pc as u32),
+                                in_section_outside_plans(&program, u32::try_from(pc).unwrap()),
                                 in_section_outside_plans(&program, *target),
                             )
                         })
@@ -4031,7 +4039,7 @@ def main():
 
     /// The pc of the first `ServiceRequest` of `service` after the plan.
     fn request_after_plan(program: &Program, plan: &FlashRecovery, service: u16) -> u32 {
-        (plan.boundaries.post_transfer_end_pc..program.code.len() as u32)
+        (plan.boundaries.post_transfer_end_pc..u32::try_from(program.code.len()).unwrap())
             .find(|&pc| matches!(program.code[pc as usize], Op::ServiceRequest { service: s } if s == service))
             .unwrap_or_else(|| panic!("no request {service:#x} after the plan: {program:#?}"))
     }
@@ -4724,7 +4732,7 @@ def main():
             plain_section(4, 5, Idempotency::Safe, Interruptible::RecoveryRequired),
             plain_section(5, 6, Idempotency::Safe, Interruptible::Yes),
         ];
-        let points: Vec<bool> = (0..=program.code.len() as u32)
+        let points: Vec<bool> = (0..=u32::try_from(program.code.len()).unwrap())
             .map(|pc| interruptible_point(&program, pc))
             .collect();
         assert_eq!(

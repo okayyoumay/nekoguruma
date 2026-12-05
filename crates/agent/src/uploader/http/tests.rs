@@ -267,7 +267,7 @@ async fn a_part_larger_than_a_chunk_is_streamed_whole_and_in_pieces() {
         received
             .iter()
             .enumerate()
-            .all(|(i, b)| *b == (i % 251) as u8)
+            .all(|(i, b)| *b == u8::try_from(i % 251).unwrap())
     );
     assert_eq!(produced.load(Ordering::SeqCst), length);
     // The reader was never asked for more than a chunk, and the socket saw many pieces.

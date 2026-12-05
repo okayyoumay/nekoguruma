@@ -153,7 +153,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn token_text(n: u32) -> String {
-    STANDARD.encode([n as u8; 32])
+    STANDARD.encode([n.to_le_bytes()[0]; 32])
 }
 
 fn token_number(text: &str) -> Option<u32> {
@@ -315,9 +315,9 @@ impl Sim {
         let part_bytes = st.part_bytes;
         let count = (data.len() as u64).div_ceil(part_bytes).max(1);
         let mut parts = BTreeMap::new();
-        for n in 1..=held as u64 {
-            let from = ((n - 1) * part_bytes) as usize;
-            let to = data.len().min((n * part_bytes) as usize);
+        for n in 1..=u64::try_from(held).unwrap() {
+            let from = usize::try_from((n - 1) * part_bytes).unwrap();
+            let to = data.len().min(usize::try_from(n * part_bytes).unwrap());
             parts.insert(n, data[from..to].to_vec());
         }
         let id = format!("3f2a9c1e-5b7d-4e08-9a41-{:012x}", st.next_row);

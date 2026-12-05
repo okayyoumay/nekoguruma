@@ -23,7 +23,9 @@ fn job(n: u32) -> String {
 
 /// An envelope-like byte string of `len` bytes, different for each `n`.
 fn envelope(n: u32, len: usize) -> Vec<u8> {
-    (0..len).map(|k| (k as u32 ^ n) as u8 | 1).collect()
+    (0..len)
+        .map(|k| (u32::try_from(k).unwrap() ^ n).to_le_bytes()[0] | 1)
+        .collect()
 }
 
 fn file_of(dir: &Path) -> PathBuf {
@@ -274,7 +276,10 @@ fn d3_a_torn_last_frame_is_cut_off_and_its_job_is_new_again() {
     let dir = tempfile::tempdir().unwrap();
     let lengths = lengths_after(dir.path(), 3);
     let whole = fs::read(file_of(dir.path())).unwrap();
-    let (start, end) = (lengths[1] as usize, lengths[2] as usize);
+    let (start, end) = (
+        usize::try_from(lengths[1]).unwrap(),
+        usize::try_from(lengths[2]).unwrap(),
+    );
     // The last frame cut short at several places, and damaged in its checksum and its body.
     let mut tails: Vec<Vec<u8>> = [1, 4, 7, 8, 9, 40, end - start - 1]
         .iter()
@@ -307,7 +312,7 @@ fn d3_a_torn_last_frame_is_cut_off_and_its_job_is_new_again() {
         );
         let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         assert_eq!(text.matches("WARN").count(), 1, "tail {k}: {text}");
-        let cut = bytes.len() - lengths[1] as usize;
+        let cut = bytes.len() - usize::try_from(lengths[1]).unwrap();
         assert!(text.contains(&format!("cut={cut}")), "{text}");
         assert!(!text.contains(&job(3)), "{text}");
         // The next record continues the numbers.
@@ -322,7 +327,10 @@ fn d3_a_torn_last_frame_is_cut_off_and_its_job_is_new_again() {
 // D4
 #[test]
 fn d4_a_file_that_does_not_read_back_is_corrupt_and_is_never_touched() {
-    let good = |n: u64| entry(n, &job(n as u32 + 1), 1, envelope(n as u32, 80));
+    let good = |n: u64| {
+        let n32 = u32::try_from(n).unwrap();
+        entry(n, &job(n32 + 1), 1, envelope(n32, 80))
+    };
     let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
     let valid = crafted(ID, &[good(0), good(1), good(2)]);
     cases.push(("empty file", Vec::new()));
@@ -474,7 +482,7 @@ fn e1_an_envelope_at_the_limit_is_recorded_and_one_over_is_refused_without_poiso
 fn d9_many_records_read_back_in_one_pass_and_memory_keeps_the_index() {
     let dir = tempfile::tempdir().unwrap();
     let entries: Vec<Entry> = (0..20_000u64)
-        .map(|n| entry(n, &job(n as u32 % 5_000), n, vec![3; 64]))
+        .map(|n| entry(n, &job(u32::try_from(n).unwrap() % 5_000), n, vec![3; 64]))
         .collect();
     fs::write(file_of(dir.path()), crafted(ID, &entries)).unwrap();
     let ledger = open(dir.path()).unwrap();
@@ -555,7 +563,7 @@ fn a_torn_tail_is_cut_before_the_held_jobs_are_read() {
     let dir = tempfile::tempdir().unwrap();
     let lengths = lengths_after(dir.path(), 3);
     let whole = fs::read(file_of(dir.path())).unwrap();
-    let cut = lengths[1] as usize + 9;
+    let cut = usize::try_from(lengths[1]).unwrap() + 9;
     fs::write(file_of(dir.path()), &whole[..cut]).unwrap();
     let (ledger, held) = ReceivedJobs::open_held_in(dir.path(), ID, |_, _| false).unwrap();
     let ids: Vec<_> = held.into_iter().map(|h| h.job_id).collect();

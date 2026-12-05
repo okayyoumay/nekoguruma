@@ -524,6 +524,10 @@ fn count_vehicle_files(dir: &Path) -> Result<usize, GuardError> {
 /// item 2). A file that exists already is left as it is.
 fn create_vehicle_files(dir: &Path) -> Result<(), GuardError> {
     for bucket in 0..VEHICLE_BUCKETS {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "bucket < VEHICLE_BUCKETS = 0x1000, which fits a u16"
+        )]
         create_vehicle_file(dir, bucket as u16)?;
     }
     #[cfg(unix)]
@@ -1290,7 +1294,7 @@ mod tests {
         let mut first = JobGuards::take_vci_only(&setup(&dir, "VCI-1"), POLL, &never).unwrap();
         first.take_vehicle(&vin(VIN_A), POLL, &never).unwrap();
         drop(first);
-        let hole = (0..VEHICLE_BUCKETS as u16)
+        let hole = (0..u16::try_from(VEHICLE_BUCKETS).unwrap())
             .find(|&k| k != vehicle_bucket(&vin(VIN_A)) && k != vehicle_bucket(&vin(VIN_B)))
             .unwrap();
         fs::remove_file(vehicle_path(&dir, hole)).unwrap();

@@ -760,7 +760,8 @@ fn check_artifact(job: &Job) -> Result<(), JobError> {
                 return Err(JobError::SegmentOutsideArtifact {
                     pc,
                     session,
-                    segment: segment as u32,
+                    // Only reported; an ECU does not declare 2^32 segments.
+                    segment: u32::try_from(segment).unwrap_or(u32::MAX),
                     end,
                     artifact_len: artifact.len(),
                 });
@@ -3005,7 +3006,7 @@ mod tests {
             {
                 flag.store(true, Ordering::Relaxed);
             }
-            Ok(vec![service as u8 + 0x40])
+            Ok(vec![u8::try_from(service).unwrap() + 0x40])
         }
         fn send_receive(&mut self, _: u32, _: &[u8]) -> Result<Vec<u8>, HostError> {
             Err(HostError::NoResponse)
@@ -4238,7 +4239,7 @@ def main():
                     self.transfer = None;
                     Ok(vec![0x77])
                 }
-                _ => Ok(vec![service as u8 + 0x40]),
+                _ => Ok(vec![u8::try_from(service).unwrap() + 0x40]),
             }
         }
         fn send_receive(&mut self, _: u32, _: &[u8]) -> Result<Vec<u8>, HostError> {
@@ -4332,8 +4333,8 @@ def main():
     /// entry, and `replayed` steps from the entry to the erase. The entry is at
     /// `3 + before.len()` and the erase `replayed.len() + 1` later.
     fn flash_program_around(before: Vec<Op>, replayed: Vec<Op>) -> Program {
-        let entry = 3 + before.len() as u32;
-        let erase = entry + replayed.len() as u32 + 1;
+        let entry = 3 + u32::try_from(before.len()).unwrap();
+        let erase = entry + u32::try_from(replayed.len()).unwrap() + 1;
         let mut code = vec![
             Op::PushBytes(0),
             Op::ServiceRequest { service: 0x10 },
@@ -4382,7 +4383,7 @@ def main():
                 entry_pc: entry,
                 erase_pc: erase,
                 transfer_exit_pc: EXIT + shift,
-                post_transfer_end_pc: program.code.len() as u32,
+                post_transfer_end_pc: u32::try_from(program.code.len()).unwrap(),
             },
             // Short, since the passive teardown of a restart waits them out.
             timing: diag_ir::RecoveryTiming {
@@ -4982,7 +4983,7 @@ def main():
     #[test]
     fn each_plan_writes_its_recovery_point_ahead() {
         let mut program = flash_program();
-        let len = program.code.len() as u32;
+        let len = u32::try_from(program.code.len()).unwrap();
         let plan_code: Vec<Op> = program.code[ENTRY as usize..].to_vec();
         program.code.extend(plan_code);
         let download = ERASE + 3;
@@ -5382,7 +5383,7 @@ def main():
     fn a_state_too_large_for_the_journal_ends_the_job_at_the_end_step() {
         let mut program = flash_program();
         program.constants.push(vec![0xAA; 4096]);
-        let big = (program.constants.len() - 1) as u32;
+        let big = u32::try_from(program.constants.len() - 1).unwrap();
         let end = program.flash[0].boundaries.post_transfer_end_pc;
         // More than the frame holds, once encoded: 300 values of 4 KiB.
         for _ in 0..300 {
@@ -5588,7 +5589,7 @@ def main():
     #[test]
     fn adjacent_plans_complete_one_before_starting_the_next() {
         let mut program = flash_program();
-        let len = program.code.len() as u32;
+        let len = u32::try_from(program.code.len()).unwrap();
         let plan_code: Vec<Op> = program.code[ENTRY as usize..].to_vec();
         program.code.extend(plan_code);
         let mut second = program.flash[0].clone();
@@ -6147,7 +6148,8 @@ def main():
                     }
                 )
             })
-            .unwrap() as u32;
+            .unwrap();
+        let routine = u32::try_from(routine).unwrap();
         let (result, _, _, journal) = run_counting(&program, None);
         result.unwrap();
         let state = journal.journal().state();
@@ -6756,7 +6758,7 @@ def main():
         let mut code = Vec::new();
         let mut sections = Vec::new();
         for (service, idempotency) in steps {
-            let start = code.len() as u32;
+            let start = u32::try_from(code.len()).unwrap();
             code.extend(request_step(*service));
             sections.push(plain_section(start, start + 3, *idempotency));
         }
@@ -7227,7 +7229,7 @@ def main():
                 "{count}"
             );
             assert_eq!(host.sent(), [read_of([0xF1, 0x90])]);
-            assert_eq!(plain_resumes(&dir), count as u16 + 1);
+            assert_eq!(plain_resumes(&dir), u16::try_from(count).unwrap() + 1);
             // No run start was committed.
             let after = Journal::read(&dir, &job_key()).unwrap();
             assert_eq!(after.last_vm_state, before.last_vm_state);
@@ -7525,7 +7527,7 @@ def main():
         ] {
             let held = cancel_held_at(&program);
             // One past the code too: no instruction there, no section.
-            for pc in 0..=program.code.len() as u32 {
+            for pc in 0..=u32::try_from(program.code.len()).unwrap() {
                 assert_eq!(
                     restart::interruptible_point(&program, pc),
                     !holds_cancel(&program, &held, pc),
@@ -9498,7 +9500,7 @@ def main():
         assert!(waited >= Duration::from_millis(80), "{waited:?}");
     }
 
-    const STARTUP_MS: u64 = 80;
+    const STARTUP_MS: u32 = 80;
 
     /// [`restart_after`] on `program`, also giving when the restart began (the journal's first
     /// run is over by then), as the lower bound of every time in it.
@@ -9521,18 +9523,21 @@ def main():
     /// After an accepted reset, the first read comes the startup time after the reset was sent.
     #[test]
     fn the_startup_time_passes_between_the_reset_and_the_first_read() {
-        let program = confirmation_timing(flash_program(), STARTUP_MS as u32, 0);
+        let program = confirmation_timing(flash_program(), STARTUP_MS, 0);
         let (result, host, _) =
             restart_started(&program, |host| host.lose_routine = Some(0xFF00), |_| {});
         assert_eq!(confirmed_of(&result).0, restart::Teardown::Reset);
         let waited = host.session_reads[0] - host.reset_at.expect("a reset was sent");
-        assert!(waited >= Duration::from_millis(STARTUP_MS), "{waited:?}");
+        assert!(
+            waited >= Duration::from_millis(u64::from(STARTUP_MS)),
+            "{waited:?}"
+        );
     }
 
     /// After a passive teardown, the first read comes the startup time after the passive wait.
     #[test]
     fn the_startup_time_passes_after_the_passive_wait_before_the_first_read() {
-        let program = confirmation_timing(flash_program(), STARTUP_MS as u32, 0);
+        let program = confirmation_timing(flash_program(), STARTUP_MS, 0);
         let (result, host, started) = restart_started(
             &program,
             |host| host.lose_routine = Some(0xFF00),
@@ -9541,7 +9546,7 @@ def main():
         assert!(!confirmed_of(&result).1.after_passive_retry);
         let waited = host.session_reads[0] - started;
         assert!(
-            waited >= session_wait() + Duration::from_millis(STARTUP_MS),
+            waited >= session_wait() + Duration::from_millis(u64::from(STARTUP_MS)),
             "{waited:?}"
         );
     }
@@ -9549,7 +9554,7 @@ def main():
     /// The retry after the passive teardown waits the startup time as well.
     #[test]
     fn the_retry_waits_the_passive_teardown_and_the_startup_time() {
-        let program = confirmation_timing(flash_program(), STARTUP_MS as u32, 0);
+        let program = confirmation_timing(flash_program(), STARTUP_MS, 0);
         let (result, host, started) = restart_started(
             &program,
             |host| host.lose_routine = Some(0xFF00),
@@ -9558,10 +9563,13 @@ def main():
         assert!(confirmed_of(&result).1.after_passive_retry);
         assert_eq!(host.session_reads.len(), 2);
         let first = host.session_reads[0] - started;
-        assert!(first >= Duration::from_millis(STARTUP_MS), "{first:?}");
+        assert!(
+            first >= Duration::from_millis(u64::from(STARTUP_MS)),
+            "{first:?}"
+        );
         let gap = host.session_reads[1] - host.session_reads[0];
         assert!(
-            gap >= session_wait() + Duration::from_millis(STARTUP_MS),
+            gap >= session_wait() + Duration::from_millis(u64::from(STARTUP_MS)),
             "{gap:?}"
         );
     }
@@ -9570,7 +9578,7 @@ def main():
     /// still leaves the window's reads, in both attempts.
     #[test]
     fn the_window_counts_from_the_end_of_the_startup_wait() {
-        let program = confirmation_timing(flash_program(), STARTUP_MS as u32, 30);
+        let program = confirmation_timing(flash_program(), STARTUP_MS, 30);
         let (result, host, started) = restart_started(
             &program,
             |host| host.lose_routine = Some(0xFF00),
@@ -9585,7 +9593,10 @@ def main():
             host.session_reads.len()
         );
         let first = host.session_reads[0] - started;
-        assert!(first >= Duration::from_millis(STARTUP_MS), "{first:?}");
+        assert!(
+            first >= Duration::from_millis(u64::from(STARTUP_MS)),
+            "{first:?}"
+        );
     }
 
     /// A cancel during the passive wait between the two attempts ends the job with one read made.
@@ -11893,7 +11904,7 @@ def main():
     #[test]
     fn a_restarted_job_decodes_with_its_document() {
         let mut program = flash_program();
-        let constant = program.constants.len() as u32;
+        let constant = u32::try_from(program.constants.len()).unwrap();
         program.constants.push(vin_response());
         program.code.extend([
             Op::PushBytes(constant),
@@ -12385,7 +12396,7 @@ def main():
         let erase = program.flash[0].boundaries.erase_pc;
         // The restart's run: its gates and checks send requests but run no instruction, so its
         // steps are the plan's from the entry to the program's end.
-        let run = u64::from(program.code.len() as u32 - entry);
+        let run = u64::from(u32::try_from(program.code.len()).unwrap() - entry);
         let limits = JobLimits {
             max_steps: run,
             ..JobLimits::default()
@@ -12429,7 +12440,7 @@ def main():
         let erase = program.flash[0].boundaries.erase_pc;
         assert!(erase > entry);
         let limits = JobLimits {
-            max_steps: u64::from(program.code.len() as u32 - erase),
+            max_steps: u64::from(u32::try_from(program.code.len()).unwrap() - erase),
             ..JobLimits::default()
         };
         let mut host = FlashHost::new(Rc::new(Cell::new(0)));
@@ -12872,7 +12883,10 @@ def main():
         };
         let sections = [
             section(0, boundaries.entry_pc),
-            section(boundaries.post_transfer_end_pc, program.code.len() as u32),
+            section(
+                boundaries.post_transfer_end_pc,
+                u32::try_from(program.code.len()).unwrap(),
+            ),
         ];
         program.sections.extend(sections);
         program.validate().expect("the fixture is a valid program");
@@ -12981,7 +12995,7 @@ def main():
     #[test]
     fn a_failed_step_after_the_plan_ends_the_continuation_as_on_a_first_run() {
         let mut program = completed_path_program();
-        let tail_routine = program.code.len() as u32 + 1;
+        let tail_routine = u32::try_from(program.code.len()).unwrap() + 1;
         program.code.extend([
             Op::PushBytes(0),
             Op::RoutineControl {
@@ -13194,7 +13208,7 @@ def main():
                 Op::Pop,
             ],
         );
-        let shift = program.code.len() as u32 - ENTRY;
+        let shift = u32::try_from(program.code.len()).unwrap() - ENTRY;
         program
             .code
             .extend(source.code[ENTRY as usize..].iter().cloned());
@@ -13591,7 +13605,7 @@ def main():
         );
         // A log after the plan, in no section, is a primitive like any other.
         let mut logged = program;
-        let log_pc = logged.code.len() as u32;
+        let log_pc = u32::try_from(logged.code.len()).unwrap();
         logged.code.push(Op::Log {
             level: 0,
             message: 0,
@@ -13917,7 +13931,7 @@ def main():
             journal
                 .commit_step(
                     crate::journal::StepRef {
-                        pc: program.code.len() as u32 - 1,
+                        pc: u32::try_from(program.code.len()).unwrap() - 1,
                         steps: next,
                     },
                     Some(&postcard::to_allocvec(&state).unwrap()),
@@ -15068,10 +15082,10 @@ def main():
             Op::JumpIfFalse(0),
             Op::Pop,
         ];
-        let prefix = code.len() as u32;
+        let prefix = u32::try_from(code.len()).unwrap();
         code.extend_from_slice(&program.code[ENTRY as usize..]);
         let shift = prefix - ENTRY;
-        let len = code.len() as u32;
+        let len = u32::try_from(code.len()).unwrap();
         program.code = code;
         program.constants.push(vec![0xF1, 0x90]);
         let b = &mut program.flash[0].boundaries;
@@ -15267,7 +15281,7 @@ def main():
         assert_eq!(host.sent(), []);
         plain.sections.push(diag_ir::Section {
             start_pc: 0,
-            end_pc: plain.code.len() as u32,
+            end_pc: u32::try_from(plain.code.len()).unwrap(),
             interruptible: diag_ir::Interruptible::Yes,
             idempotency: diag_ir::Idempotency::Safe,
             expected_millis: 0,
@@ -20910,7 +20924,7 @@ def main():
             ]);
         }
         code.push(Op::PushBytes(0));
-        let exit = code.len() as u32;
+        let exit = u32::try_from(code.len()).unwrap();
         code.push(Op::ServiceRequest { service: 0x37 });
         let mut program = program(code);
         let ecu = |service_id| diag_ir::Source::EcuService {

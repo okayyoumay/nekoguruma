@@ -1796,6 +1796,12 @@ pub(crate) struct LinkHistory {
     pub owners: Vec<u64>,
 }
 
+/// A count of in-memory entries as the log's `u32` field. A window never holds 2^32 entries, so
+/// saturating only keeps the conversion total.
+fn count_u32(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
 impl LinkHistory {
     /// The history of a link that has not answered anything.
     #[cfg(test)]
@@ -2304,7 +2310,7 @@ impl LinkState {
                 .get(&MatchKey::of(evidence))
                 .copied()
                 .unwrap_or(0),
-            owed_matching: owners.len() as u32,
+            owed_matching: count_u32(owners.len()),
             // A start-of-message indication is attached only when no owed request could own
             // it, so it adds no owner.
             this_exchange: head.is_some() || evidence.response_started,
@@ -2370,7 +2376,7 @@ impl LinkState {
                     answered: entry.answered,
                     answered_since_error: entry.answered_since_error,
                     answered_same_match,
-                    owed_matching: owners.len() as u32,
+                    owed_matching: count_u32(owners.len()),
                     this_exchange: fresh.this_exchange,
                     owners,
                 }
@@ -2631,7 +2637,7 @@ impl LinkState {
     pub(crate) fn history_settling(&self, evidence: &Evidence, seq: u64) -> LinkHistory {
         let mut history = self.history_for(evidence);
         history.owners.retain(|owner| *owner != seq);
-        history.owed_matching = history.owners.len() as u32;
+        history.owed_matching = count_u32(history.owners.len());
         history
     }
 
@@ -2976,7 +2982,7 @@ impl LinkState {
     ) -> ExchangeEntry {
         let mut history = self.history_settling(evidence, seq);
         history.owners.retain(|owner| *owner < seq);
-        history.owed_matching = history.owners.len() as u32;
+        history.owed_matching = count_u32(history.owners.len());
         // The entry as the owners are now, set against the evidence as it was: the rows and the
         // kept record change, the classification and the logged history do not (ADR-368).
         let mut judged = evidence.clone();
@@ -3302,7 +3308,7 @@ impl LinkState {
                 .into_iter()
                 .filter(|owner| *owner < seq)
                 .collect();
-            history.owed_matching = history.owners.len() as u32;
+            history.owed_matching = count_u32(history.owners.len());
         }
         if let Some(kept) = self.kept.get_mut(&seq) {
             kept.classification = classification;
@@ -3381,7 +3387,7 @@ impl LinkState {
                 // the others no more: the owner goes when the rows it has now no longer list it.
                 if self.frees_owner(&answer, &logged.evidence) {
                     history.owners.retain(|owner| *owner != answer.seq);
-                    history.owed_matching = history.owners.len() as u32;
+                    history.owed_matching = count_u32(history.owners.len());
                 }
                 let (freed, reclassified) = self.reclassify_one(at, history);
                 answers.extend(freed);
@@ -3511,24 +3517,27 @@ impl LinkState {
             history
                 .owners
                 .retain(|owner| (!accepting || *owner >= earliest) && !goes.contains(owner));
-            history.owed_matching = history.owners.len() as u32;
+            history.owed_matching = count_u32(history.owners.len());
             let key = MatchKey::of(&logged.evidence);
             let (later, epoch) = (logged.seq, logged.clears.matched);
-            history.answered_same_match = self
-                .window
-                .iter()
-                .filter(|earlier| {
-                    earlier.seq < later
-                        && earlier
-                            .matched_at
-                            .is_some_and(|at| at.counts_for(later, epoch))
-                        && MatchKey::of(&earlier.evidence) == key
-                })
-                .count() as u32;
-            history.answered_same_match += beyond
-                .iter()
-                .filter(|(earlier_key, at)| at.counts_for(later, epoch) && *earlier_key == key)
-                .count() as u32;
+            history.answered_same_match = count_u32(
+                self.window
+                    .iter()
+                    .filter(|earlier| {
+                        earlier.seq < later
+                            && earlier
+                                .matched_at
+                                .is_some_and(|at| at.counts_for(later, epoch))
+                            && MatchKey::of(&earlier.evidence) == key
+                    })
+                    .count(),
+            );
+            history.answered_same_match += count_u32(
+                beyond
+                    .iter()
+                    .filter(|(earlier_key, at)| at.counts_for(later, epoch) && *earlier_key == key)
+                    .count(),
+            );
             let (freed, reclassified) = self.reclassify_one(at, history);
             if let Some(freed) = freed {
                 if freed.newly_matched {
@@ -3981,7 +3990,7 @@ impl LinkState {
                 .collect();
             if !goes.is_empty() {
                 history.owners.retain(|owner| !goes.contains(owner));
-                history.owed_matching = history.owners.len() as u32;
+                history.owed_matching = count_u32(history.owners.len());
             }
             let key = MatchKey::of(&logged.evidence);
             let (later, clears) = (logged.seq, logged.clears);
@@ -3993,21 +4002,25 @@ impl LinkState {
                         && earlier.seq < later
                 })
                 .collect();
-            history.answered_same_match = since
-                .iter()
-                .filter(|earlier| {
-                    earlier
-                        .matched_at
-                        .is_some_and(|at| at.counts_for(later, clears.matched))
-                        && MatchKey::of(&earlier.evidence) == key
-                })
-                .count() as u32;
-            history.answered_since_error = since
-                .iter()
-                .filter(|earlier| {
-                    self.counts_since_error(earlier) && answered_in(earlier) == clears.errors
-                })
-                .count() as u32;
+            history.answered_same_match = count_u32(
+                since
+                    .iter()
+                    .filter(|earlier| {
+                        earlier
+                            .matched_at
+                            .is_some_and(|at| at.counts_for(later, clears.matched))
+                            && MatchKey::of(&earlier.evidence) == key
+                    })
+                    .count(),
+            );
+            history.answered_since_error = count_u32(
+                since
+                    .iter()
+                    .filter(|earlier| {
+                        self.counts_since_error(earlier) && answered_in(earlier) == clears.errors
+                    })
+                    .count(),
+            );
             let (freed, reclassified) = self.reclassify_one(at, history);
             if let Some(freed) = freed {
                 if freed.newly_matched {
@@ -4033,14 +4046,15 @@ impl LinkState {
                     .or_insert(0) += 1;
             }
         }
-        self.answered_since_error = self
-            .window
-            .iter()
-            .filter(first)
-            .filter(|logged| {
-                self.counts_since_error(logged) && answered_in(logged) == self.clears.errors
-            })
-            .count() as u32;
+        self.answered_since_error = count_u32(
+            self.window
+                .iter()
+                .filter(first)
+                .filter(|logged| {
+                    self.counts_since_error(logged) && answered_in(logged) == self.clears.errors
+                })
+                .count(),
+        );
         (changed, not_reclassified)
     }
 
@@ -5506,7 +5520,7 @@ fn several_answers_row(evidence: &Evidence, history: &LinkHistory) -> (Classific
         owners.dedup();
         let own = LinkHistory {
             this_exchange: true,
-            owed_matching: owners.len() as u32,
+            owed_matching: count_u32(owners.len()),
             owners,
             ..history.clone()
         };
@@ -12995,7 +13009,14 @@ mod tests {
         let reply = |extra| End::Positive(vec![0x62, 0xF1, 0x86, extra]);
         let mut evidence = judged(forwarding(read([0xF1, 0x86], reply(1))));
         evidence.answers = (0..count)
-            .map(|extra| answer(RX, reply(extra as u8 + 1), Window::WithinP2, 5.0))
+            .map(|extra| {
+                answer(
+                    RX,
+                    reply(u8::try_from(extra).unwrap() + 1),
+                    Window::WithinP2,
+                    5.0,
+                )
+            })
             .collect();
         let history = state.history_for(&evidence);
         assert_eq!(history.owed_matching, 1);

@@ -47,11 +47,6 @@
 //!
 //! The contract between the VM and the worker (what `ServiceRequest` sends, what comes back,
 //! deadlines, the sync/async bridge) is ADR-235.
-#![expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    reason = "staged adoption, ADR-502"
-)]
 
 mod answer_proof;
 pub mod artifact;

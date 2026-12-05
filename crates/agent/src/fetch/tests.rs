@@ -80,11 +80,13 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
 
 /// Bytes that are not text and cross several chunks.
 fn bytes(n: usize, seed: usize) -> Vec<u8> {
-    (0..n).map(|i| ((i * 31 + seed) % 251) as u8).collect()
+    (0..n)
+        .map(|i| u8::try_from((i * 31 + seed) % 251).unwrap())
+        .collect()
 }
 
 fn token_text(n: u32) -> String {
-    STANDARD.encode([n as u8; 32])
+    STANDARD.encode([n.to_le_bytes()[0]; 32])
 }
 
 /// A 200 answer with a body of any bytes.

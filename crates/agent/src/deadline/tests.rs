@@ -194,7 +194,10 @@ fn f3_a_file_that_is_not_the_writers_object_is_corrupt_and_never_read_as_zero() 
             .into_bytes(),
         ),
         ("a fraction", good.replace(":7}", ":7.5}").into_bytes()),
-        ("oversize", vec![b' '; MAX_FILE as usize + 1]),
+        (
+            "oversize",
+            vec![b' '; usize::try_from(MAX_FILE).unwrap() + 1],
+        ),
     ];
     for (name, bytes) in cases {
         fs::write(&path, &bytes).unwrap();

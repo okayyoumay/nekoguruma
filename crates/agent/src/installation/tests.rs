@@ -133,12 +133,16 @@ fn c5_a_file_over_64_kib_is_refused() {
         assert_eq!(text.len(), size);
         text
     };
-    parse(pad(MAX_SIZE as usize).as_bytes()).unwrap();
+    parse(pad(max_size()).as_bytes()).unwrap();
     assert!(matches!(
-        parse(pad(MAX_SIZE as usize + 1).as_bytes()),
+        parse(pad(max_size() + 1).as_bytes()),
         Err(InstallationError::TooLarge)
     ));
     assert_eq!(InstallationError::TooLarge.exit_code(), 1);
+}
+
+fn max_size() -> usize {
+    usize::try_from(MAX_SIZE).unwrap()
 }
 
 /// C5: the read itself stops at the limit: a file of two bytes more is `TooLarge` without being
@@ -148,12 +152,12 @@ fn c5_a_file_over_64_kib_is_refused() {
 fn c5_the_read_stops_at_the_limit() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("big.toml");
-    std::fs::write(&path, vec![b'#'; MAX_SIZE as usize + 2]).unwrap();
+    std::fs::write(&path, vec![b'#'; max_size() + 2]).unwrap();
     assert!(matches!(
         read_bytes(&path),
         Err(InstallationError::TooLarge)
     ));
-    std::fs::write(&path, vec![b'#'; MAX_SIZE as usize]).unwrap();
+    std::fs::write(&path, vec![b'#'; max_size()]).unwrap();
     assert_eq!(read_bytes(&path).unwrap().len() as u64, MAX_SIZE);
 }
 

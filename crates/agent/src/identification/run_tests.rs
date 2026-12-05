@@ -590,9 +590,12 @@ fn plan_of(endpoints: &[(u32, u32)], functional_id: Option<u32>) -> CheckedPlan 
         .iter()
         .enumerate()
         .map(|(at, &(tx, rx))| {
-            named(document(0x90 + at as u8, tx, rx, |protocol| {
-                protocol.functional_id = functional_id.unwrap_or(0)
-            }))
+            named(document(
+                0x90 + u8::try_from(at).unwrap(),
+                tx,
+                rx,
+                |protocol| protocol.functional_id = functional_id.unwrap_or(0),
+            ))
         })
         .collect();
     checked(&documents).expect("a valid plan")

@@ -92,9 +92,10 @@ pub fn parse_sha256(text: &str) -> Result<[u8; SHA256_LEN], String> {
         let digit = |c: u8| {
             char::from(c)
                 .to_digit(16)
+                .and_then(|digit| u8::try_from(digit).ok())
                 .ok_or_else(|| "a SHA-256 holds only hexadecimal digits".to_owned())
         };
-        *byte = (digit(pair[0])? * 16 + digit(pair[1])?) as u8;
+        *byte = digit(pair[0])? * 16 + digit(pair[1])?;
     }
     Ok(hash)
 }

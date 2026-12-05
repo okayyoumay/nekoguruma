@@ -520,7 +520,9 @@ fn declared_field(
             _ => return Err("the response has a field with an unusable placement".to_owned()),
         };
         let width = field.bit_length();
-        edge = byte + (u64::from(bit) + u64::from(width)).div_ceil(8) as usize;
+        let span = usize::try_from((u64::from(bit) + u64::from(width)).div_ceil(8))
+            .map_err(|error| format!("the response has a field too wide for this host: {error}"))?;
+        edge = byte + span;
         end_of_response = end_of_response.max(edge);
         if field.id() == field_id {
             // The VM decodes the first field of an id (`diag_ir`); a second one would make the

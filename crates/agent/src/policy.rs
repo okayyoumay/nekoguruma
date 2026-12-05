@@ -299,7 +299,9 @@ pub fn check_program(
             | Op::Fail { .. } => None,
         };
         if let Some(error) = refused {
-            return Err((pc as u32, error));
+            // Only reported; a program of 2^32 instructions or more cannot exist, so saturating
+            // never hides a real position.
+            return Err((u32::try_from(pc).unwrap_or(u32::MAX), error));
         }
     }
     Ok(())

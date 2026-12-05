@@ -964,7 +964,7 @@ fn a_full_ledger_refuses_without_an_object_or_a_number() {
 fn a_result_over_the_cap_or_a_comm_log_over_four_gib_is_too_large() {
     let dir = tempfile::tempdir().unwrap();
     let mut ledger = UploadLedger::open_in(dir.path(), ID).unwrap();
-    let big = vec![0u8; MAX_RESULT_BYTES as usize + 1];
+    let big = vec![0u8; usize::try_from(MAX_RESULT_BYTES).unwrap() + 1];
     assert!(matches!(
         ledger.enqueue_result(&jk(1), &big),
         Err(LedgerError::TooLarge)

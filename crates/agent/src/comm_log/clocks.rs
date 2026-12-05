@@ -476,10 +476,13 @@ mod tests {
         // 30 ms later the raw time has wrapped to 20 ms.
         let (at, opened) = read(&mut clocks, 20_000, 32_000);
         assert_eq!(opened, None);
-        assert_eq!(at, placed(0, (SPAN + 20_000) as i64));
+        assert_eq!(at, placed(0, (SPAN + 20_000).cast_signed()));
         // And the epoch goes on past it.
         let (at, opened) = read(&mut clocks, 25_000, 40_000);
-        assert_eq!((at, opened), (placed(0, (SPAN + 25_000) as i64), None));
+        assert_eq!(
+            (at, opened),
+            (placed(0, (SPAN + 25_000).cast_signed()), None)
+        );
     }
 
     #[test]
@@ -540,7 +543,7 @@ mod tests {
             (953_679, 220_310),
         ] {
             let (at, opened) = read(&mut clocks, raw, read_us);
-            assert_eq!((at, opened), (placed(0, raw as i64), None), "{raw}");
+            assert_eq!((at, opened), (placed(0, raw.cast_signed()), None), "{raw}");
         }
         // A VCI clock ahead of the agent's: kept too, as a read before it that came late.
         let (at, opened) = read(&mut clocks, 60_000_000, 230_000);
@@ -591,7 +594,10 @@ mod tests {
             );
             clocks.read(Clock::Device, raw, ReadAt::agent(50_000), 0, in_exchange)
         };
-        assert_eq!(together(3_000), (placed(0, (SPAN + 3_000) as i64), None));
+        assert_eq!(
+            together(3_000),
+            (placed(0, (SPAN + 3_000).cast_signed()), None)
+        );
         // Without the exchange's start the same pair reads as a step back.
         let mut clocks = VciClocks::default();
         read(&mut clocks, SPAN - 5_000, 50_000);
@@ -636,11 +642,14 @@ mod tests {
         let mut clocks = VciClocks::default();
         read(&mut clocks, 1_000, 1_000);
         let (at, opened) = read(&mut clocks, 1_000 + half - 1, 1_000 + half - 1);
-        assert_eq!((at, opened), (placed(0, (half - 1 + 1_000) as i64), None));
+        assert_eq!(
+            (at, opened),
+            (placed(0, (half - 1 + 1_000).cast_signed()), None)
+        );
         let mut clocks = VciClocks::default();
         read(&mut clocks, 1_000, 1_000);
         let (at, opened) = read(&mut clocks, 1_000 + half, 1_000 + half);
-        assert_eq!(at, placed(1, (1_000 + half) as i64));
+        assert_eq!(at, placed(1, (1_000 + half).cast_signed()));
         assert_eq!(
             opened.map(|opened| opened.reason),
             Some(EpochReason::GapBeyondWrap)
@@ -661,7 +670,7 @@ mod tests {
             read(&mut clocks, 1_000, 1_000);
             let raw = ran(1_000, elapsed_us, ppm);
             let (at, opened) = read(&mut clocks, raw, 1_000 + elapsed_us);
-            assert_eq!(at, placed(1, raw as i64), "{elapsed_us} {ppm}");
+            assert_eq!(at, placed(1, raw.cast_signed()), "{elapsed_us} {ppm}");
             assert_eq!(
                 opened.map(|opened| opened.reason),
                 Some(EpochReason::GapBeyondWrap),
@@ -829,23 +838,26 @@ mod tests {
         // Just after the wrap, and just before the latest time.
         assert_eq!(
             clocks.near_latest(Clock::Device, 500, ReadAt::agent(1_500)),
-            Some(placed(0, (SPAN + 500) as i64))
+            Some(placed(0, (SPAN + 500).cast_signed()))
         );
         assert_eq!(
             clocks.near_latest(Clock::Device, SPAN - 3_000, ReadAt::agent(1_500)),
-            Some(placed(0, (SPAN - 3_000) as i64))
+            Some(placed(0, (SPAN - 3_000).cast_signed()))
         );
         // It does not move the clock's state.
         let (at, _) = read(&mut clocks, SPAN - 500, 1_600);
-        assert_eq!(at, placed(0, (SPAN - 500) as i64));
+        assert_eq!(at, placed(0, (SPAN - 500).cast_signed()));
     }
 
     #[test]
     fn a_time_an_item_carries_comes_at_or_before_its_end() {
-        let end = placed(0, (SPAN + 2_000) as i64);
+        let end = placed(0, (SPAN + 2_000).cast_signed());
         // The transmit done before the wrap, the start after it.
-        assert_eq!(before(end, SPAN - 4_000), placed(0, (SPAN - 4_000) as i64));
-        assert_eq!(before(end, 1_000), placed(0, (SPAN + 1_000) as i64));
+        assert_eq!(
+            before(end, SPAN - 4_000),
+            placed(0, (SPAN - 4_000).cast_signed())
+        );
+        assert_eq!(before(end, 1_000), placed(0, (SPAN + 1_000).cast_signed()));
         assert_eq!(before(end, 2_000), end);
         // Before the epoch's first time, below it.
         assert_eq!(before(placed(2, 1_000), SPAN - 500), placed(2, -500));

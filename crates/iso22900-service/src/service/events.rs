@@ -182,14 +182,14 @@ pub(super) fn to_proto_event_item(
                 // library gives it (ADR-350), with the name the library's MDF gives it, if any
                 // (ADR-351).
                 Ok(error) => Some(EventItemData::ErrorData(ErrorData {
-                    error_event: error.error_code_id().0.cast_signed(),
+                    error_event: raw_i32!(error.error_code_id().0),
                     extra_error_info: Some(error.extra_error_info_id()),
                     extra_error_info_name: error_codes
                         .name(error.extra_error_info_id())
                         .map(str::to_owned),
                 })),
                 Err(DPduApiError::Unsupported(_)) => match borrowed.info_data() {
-                    Ok(info) => Some(EventItemData::InfoData(info.info_code().0.cast_signed())),
+                    Ok(info) => Some(EventItemData::InfoData(raw_i32!(info.info_code().0))),
                     Err(DPduApiError::Unsupported(_)) => None,
                     Err(error) => return Err(map_err(error)),
                 },

@@ -85,11 +85,6 @@ pub enum Error {
         code: StatusCode,
         description: Option<String>,
     },
-    /// A native call returned a status that does not fit the 32-bit status code.
-    StatusOutOfRange {
-        status: std::os::raw::c_long,
-        source: std::num::TryFromIntError,
-    },
     /// A caller-provided list or buffer has more elements than the C API's 32-bit count holds.
     CountTooLarge {
         name: &'static str,
@@ -125,12 +120,6 @@ impl fmt::Display for Error {
                 code,
                 description: None,
             } => write!(f, "J2534 call failed: {code}"),
-            Self::StatusOutOfRange { status, .. } => {
-                write!(
-                    f,
-                    "native status {status} does not fit a 32-bit status code"
-                )
-            }
             Self::CountTooLarge { name, len, .. } => {
                 write!(
                     f,
@@ -161,9 +150,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidVersionString(error) => Some(error),
-            Self::StatusOutOfRange { source, .. } | Self::CountTooLarge { source, .. } => {
-                Some(source)
-            }
+            Self::CountTooLarge { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -183,10 +170,16 @@ pub struct VersionInfo {
 /// `PassThruGetLastError` on its own failure); other call sites should go
 /// through `J2534Api0404::check`, which fetches the description too.
 pub(crate) fn check(status: ::std::os::raw::c_long) -> Result<(), Error> {
-    // A J2534 status is a small non-negative number carried in a `long`; anything outside the
-    // 32-bit range is not a status code.
-    let code =
-        u32::try_from(status).map_err(|source| Error::StatusOutOfRange { status, source })?;
+    // A status code is the low 32 bits of the returned `long`: a vendor code at or above
+    // 0x8000_0000 arrives negative where `long` is 32 bits, and a library built with a 32-bit
+    // return type leaves the upper half of a 64-bit return register undefined.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the status code is the low 32 bits of the long; truncation fires only where long \
+                  is 64 bits"
+    )]
+    let code = status as u32;
     if code == STATUS_NOERROR {
         Ok(())
     } else {
@@ -240,10 +233,16 @@ mod tests {
     }
 
     #[test]
-    fn check_maps_status_codes() {
+    fn check_reads_the_status_code_from_the_low_32_bits() {
         check(0).unwrap();
         let err = check(::std::os::raw::c_long::from(7_i8)).unwrap_err();
         assert!(matches!(err, Error::ApiStatus { code, .. } if code.as_u32() == 7));
+        // A vendor code with the top bit set arrives negative where `long` is 32 bits.
+        let err = check(-1).unwrap_err();
+        assert!(matches!(err, Error::ApiStatus { code, .. } if code.as_u32() == u32::MAX));
+        // Where `long` is 64 bits, undefined upper bits do not turn success into a failure.
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        check(1 << 32).unwrap();
     }
 
     #[test]

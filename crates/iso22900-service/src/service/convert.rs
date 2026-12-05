@@ -47,7 +47,9 @@ const VENDOR_TYPE_URL_PREFIX: &str = "pdu-cpst:0x";
 // environment's default target.
 #[allow(
     clippy::unnecessary_cast,
-    reason = "`E_PDU_CPST` wraps `c_int` on msvc and `u32` elsewhere, so the cast is a no-op on some targets"
+    clippy::cast_possible_wrap,
+    reason = "`E_PDU_CPST` wraps `c_int` on msvc and `u32` elsewhere, so the cast is a no-op on some \
+              targets and a reinterpretation of the same 32 bits on msvc"
 )]
 pub(super) fn cpst_from_raw(raw: u32) -> E_PDU_CPST {
     E_PDU_CPST(raw as _)
@@ -58,7 +60,9 @@ pub(super) fn cpst_from_raw(raw: u32) -> E_PDU_CPST {
 /// checked conversion.
 #[allow(
     clippy::unnecessary_cast,
-    reason = "`E_PDU_CPST` wraps `c_int` on msvc and `u32` elsewhere, so the cast is a no-op on some targets"
+    clippy::cast_sign_loss,
+    reason = "`E_PDU_CPST` wraps `c_int` on msvc and `u32` elsewhere, so the cast is a no-op on some \
+              targets and a reinterpretation of the same 32 bits on msvc"
 )]
 pub(super) fn cpst_raw(struct_type: E_PDU_CPST) -> u32 {
     struct_type.0 as u32
@@ -142,7 +146,7 @@ fn map_proto_param_class(class: PduParamClass) -> Result<ParamClass, Status> {
 }
 
 fn map_raw_param_class(class: T_PDU_PC) -> Result<ParamClass, Status> {
-    let proto = PduParamClass::try_from(class.0.cast_signed()).map_err(|e| {
+    let proto = PduParamClass::try_from(raw_i32!(class.0)).map_err(|e| {
         Status::internal(format!(
             "received unknown com parameter class from API: {e}"
         ))
@@ -442,7 +446,7 @@ pub(super) fn from_iso_param(param: ComParam) -> Result<ParamItem, Status> {
 
     Ok(ParamItem {
         id: Some(param_item::Id::ParamId(param.id.0)),
-        com_param_class: param.class.0.0.cast_signed(),
+        com_param_class: raw_i32!(param.class.0.0),
         param_data,
     })
 }

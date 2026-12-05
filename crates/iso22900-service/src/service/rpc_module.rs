@@ -45,7 +45,7 @@ impl Iso22900Service {
                     .vendor_additional_info()
                     .unwrap_or_default()
                     .to_owned(),
-                module_status: module.module_status().0.cast_signed(),
+                module_status: raw_i32!(module.module_status().0),
             })
             .collect();
 

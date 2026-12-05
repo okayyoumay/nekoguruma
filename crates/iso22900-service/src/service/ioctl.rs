@@ -220,7 +220,7 @@ pub(super) fn ioctl_output_to_data_item(output: &BorrowedDataItem) -> Result<Dat
             Ok(Ok(DataItem {
                 data: Some(DataItemData::EventQueueProperty(IoEventQueueProperty {
                     queue_size: data.queue_size(),
-                    queue_mode: data.queue_mode().0.cast_signed(),
+                    queue_mode: raw_i32!(data.queue_mode().0),
                 })),
             }))
         }

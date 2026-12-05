@@ -1,7 +1,7 @@
 # ADR-502: Lints Are Set Once for the Workspace and Added in Stages
 
 **Date:** 2026-11-22
-**Status:** Accepted
+**Status:** Accepted (the cosmetic-lint question of item 5 settled by ADR-525)
 **Affects:** `Cargo.toml` (`[workspace.lints]`), every `crates/*/Cargo.toml` (`[lints]`), `CLAUDE.md` ("Rust code"), `.claude/agents/implementer.md`, `.claude/skills/pr-review-loop/SKILL.md`, `.github/copilot-instructions.md`, `.github/instructions/rust.instructions.md`, `docs/worker-crates.md`
 
 ## Context
@@ -83,7 +83,8 @@ in one step was not possible.
      keep, which makes callers clone), and `clippy::assertions_on_result_states` (an
      `assert!(r.is_ok())` that hides the error when it fails).
    Whether to add the mostly cosmetic, auto-fixable lints of the recommended set
-   (`redundant_imports`, `clippy::clone_on_ref_ptr` and the like) is decided after stage 3.
+   (`redundant_imports`, `clippy::clone_on_ref_ptr` and the like) is decided after stage 3;
+   ADR-525 records that decision.
 6. **Not adopted.** Whole Clippy groups beyond the defaults: `pedantic` (style and
    documentation lints such as `doc_markdown`, `missing_errors_doc`, `must_use_candidate`,
    `too_many_lines`, `unreadable_literal`; the useful ones are picked individually above),

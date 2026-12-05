@@ -5849,6 +5849,12 @@ async fn handling_1_to_0_disarms_despite_simultaneously_invalid_send_type() {
     set_com_param_unum32(&mut client, cll_handle, CP_REQUEST_ADDR_MODE, 2).await;
     set_com_param_unum32(&mut client, cll_handle, CP_TESTER_PRESENT_ADDR_MODE, 1).await;
     set_com_param_unum32(&mut client, cll_handle, CP_TESTER_PRESENT_TIME, 300_000).await;
+    // No response expected: the mock never answers the keep-alive, so with
+    // the preset's request-response mode the arm-time send would raise its own
+    // PduErrEvtTesterPresentError one P2 window later. When the setup below
+    // runs slower than that window, that earlier error would land in the
+    // post-disarm check and be blamed on the disarm.
+    set_com_param_unum32(&mut client, cll_handle, CP_TESTER_PRESENT_REQ_RSP, 0).await;
 
     client
         .connect_com_logical_link(ConnectComLogicalLinkRequest {
@@ -5876,6 +5882,10 @@ async fn handling_1_to_0_disarms_despite_simultaneously_invalid_send_type() {
     set_com_param_unum32(&mut client, cll_handle, CP_TESTER_PRESENT_SEND_TYPE, 2).await;
     set_com_param_unum32(&mut client, cll_handle, CP_TESTER_PRESENT_HANDLING, 0).await;
     promote_via_update_param(&mut client, cll_handle).await;
+    // The disarm is in effect once the promotion returns. A periodic send
+    // that fired before it (a slow setup can outlast the 300ms period) is not
+    // what this test checks, so count frames from here.
+    let written_at_disarm = server.backdoor.written_count(MOCK_CHANNEL_ID);
 
     assert!(
         !wait_for_event(&mut events, 200, is_tester_present_error).await,
@@ -5884,15 +5894,15 @@ async fn handling_1_to_0_disarms_despite_simultaneously_invalid_send_type() {
          depend on other, now-irrelevant tester-present configuration being valid"
     );
 
-    // Past the original 300ms schedule, confirm no further frame appeared --
-    // the disarm actually stopped the periodic send, not merely delayed it
-    // (and definitely didn't leave it running due to a resolution error).
+    // More than one 300ms period after the disarm, confirm no further frame
+    // appeared -- the disarm actually stopped the periodic send, not merely
+    // delayed it (and definitely didn't leave it running due to a resolution
+    // error).
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     assert_eq!(
         server.backdoor.written_count(MOCK_CHANNEL_ID),
-        1,
-        "no further tester-present frame should appear after the disarm -- only the original \
-         CoptStartcomm arm-time send should be present"
+        written_at_disarm,
+        "no further tester-present frame should appear after the disarm"
     );
 
     drop(events);

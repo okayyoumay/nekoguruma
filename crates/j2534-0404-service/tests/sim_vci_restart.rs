@@ -6,7 +6,6 @@
 //! download and exits without closing anything, as a crashing worker would; the next ones read
 //! the flash state (DID FD00) and the session (DID F186) the ECU kept, before and after
 //! tS3_Server has run out. A fault armed by a control command in one process fires in the next.
-#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -130,7 +129,7 @@ fn run_step(step: &str) {
                 request(&api, channel, &[0x31, 0x01, 0xFF, 0x00]),
                 [0x71, 0x01, 0xFF, 0x00]
             );
-            let size = (3 * BLOCK_LEN) as u32;
+            let size = u32::try_from(3 * BLOCK_LEN).unwrap();
             let mut download = vec![0x34, 0x00, 0x44, 0, 0, 0, 0];
             download.extend_from_slice(&size.to_be_bytes());
             assert_eq!(request(&api, channel, &download)[0], 0x74);
@@ -147,7 +146,7 @@ fn run_step(step: &str) {
             assert_eq!(read_did(&api, channel, 0xF186), [0x02]);
             assert_eq!(
                 read_did(&api, channel, 0xFD00),
-                flash_state(0x02, 3, 2 * BLOCK_LEN as u32)
+                flash_state(0x02, 3, 2 * u32::try_from(BLOCK_LEN).unwrap())
             );
         }
         "after-s3" => {
@@ -156,7 +155,7 @@ fn run_step(step: &str) {
             assert_eq!(read_did(&api, channel, 0xF186), [0x01]);
             assert_eq!(
                 read_did(&api, channel, 0xFD00),
-                flash_state(0x05, 2, 2 * BLOCK_LEN as u32)
+                flash_state(0x05, 2, 2 * u32::try_from(BLOCK_LEN).unwrap())
             );
         }
         "arm" => {

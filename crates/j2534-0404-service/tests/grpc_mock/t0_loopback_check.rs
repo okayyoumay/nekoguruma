@@ -676,7 +676,9 @@ async fn echoes_are_skipped_by_the_monitor() {
 async fn a_transmit_error_fails_the_check_as_a_send_failure() {
     let mut opened = open_two_modules().await;
     let backdoor = MockBackdoor::open();
-    backdoor.set_write_msgs_error(Some(j2534_0404::ERR_FAILED as std::os::raw::c_long));
+    backdoor.set_write_msgs_error(Some(
+        j2534_0404::ERR_FAILED.cast_signed() as std::os::raw::c_long
+    ));
     let facts = facts();
     let error = run_check(
         &opened.profile,

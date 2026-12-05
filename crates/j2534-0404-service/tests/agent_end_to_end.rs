@@ -1,4 +1,3 @@
-#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 // Relies on the debug-only runtime VCI_CONFIG_PATH override; see ADR-073.
 #![cfg(debug_assertions)]
 //! An agent job end to end without hardware (ADR-235): `worker-host` launches the real
@@ -52,7 +51,7 @@ fn long_size() -> u8 {
     if cfg!(windows) {
         4
     } else {
-        std::mem::size_of::<std::os::raw::c_ulong>() as u8
+        u8::try_from(std::mem::size_of::<std::os::raw::c_ulong>()).unwrap()
     }
 }
 

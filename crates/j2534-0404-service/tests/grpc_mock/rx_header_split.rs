@@ -292,7 +292,7 @@ async fn iso15765_ps_qualified_link_still_splits_can_id_header_on_rx() {
     let payload = vec![0x62, 0xF1, 0x90];
     let mut frame = 0x7E8_u32.to_be_bytes().to_vec();
     frame.extend_from_slice(&payload);
-    let channel_id = server.backdoor.connect_count() as u32;
+    let channel_id = u32::try_from(server.backdoor.connect_count()).unwrap();
     server
         .backdoor
         .inject_rx(channel_id, &frame, j2534_0404::ISO15765);
@@ -328,7 +328,7 @@ async fn iso14230_protocol_parses_variable_length_kwp_header_on_rx() {
     // 4-byte header: format 0x80 (addressed, separate length byte follows)
     // + target + source + length byte.
     let payload_a = vec![0x62, 0xF1, 0x90];
-    let mut frame_a = vec![0x80, 0x10, 0xF1, payload_a.len() as u8];
+    let mut frame_a = vec![0x80, 0x10, 0xF1, u8::try_from(payload_a.len()).unwrap()];
     frame_a.extend_from_slice(&payload_a);
     server
         .backdoor
@@ -361,7 +361,7 @@ async fn iso14230_protocol_parses_variable_length_kwp_header_on_rx() {
     // 2-byte header: format 0x00 (no addressing, separate length byte
     // follows).
     let payload_d = vec![0x61, 0x62];
-    let mut frame_d = vec![0x00, payload_d.len() as u8];
+    let mut frame_d = vec![0x00, u8::try_from(payload_d.len()).unwrap()];
     frame_d.extend_from_slice(&payload_d);
     server
         .backdoor
@@ -375,7 +375,7 @@ async fn iso14230_protocol_parses_variable_length_kwp_header_on_rx() {
     // than being appended to `data_bytes`.
     let payload_e = vec![0x62, 0xF1, 0x90];
     let checksum_e = 0x37u8;
-    let mut frame_e = vec![0x80, 0x10, 0xF1, payload_e.len() as u8];
+    let mut frame_e = vec![0x80, 0x10, 0xF1, u8::try_from(payload_e.len()).unwrap()];
     frame_e.extend_from_slice(&payload_e);
     frame_e.push(checksum_e);
     server
@@ -407,7 +407,7 @@ async fn iso9141_protocol_splits_kwp_header_and_checksum_footer_on_rx() {
 
     let payload = vec![0x61, 0x00, 0x01];
     let checksum = 0x42u8;
-    let mut frame = vec![0x80, 0x10, 0xF1, payload.len() as u8];
+    let mut frame = vec![0x80, 0x10, 0xF1, u8::try_from(payload.len()).unwrap()];
     frame.extend_from_slice(&payload);
     frame.push(checksum);
     server
@@ -585,7 +585,7 @@ async fn j1850pwm_protocol_splits_genuine_ifr_footer_on_rx() {
     let mut frame = header.clone();
     frame.extend_from_slice(&payload);
     frame.extend_from_slice(&ifr);
-    let extra_data_index = (frame.len() - ifr.len()) as u32;
+    let extra_data_index = u32::try_from(frame.len() - ifr.len()).unwrap();
     server.backdoor.inject_rx_with_edi(
         MOCK_CHANNEL_ID,
         &frame,
@@ -627,7 +627,7 @@ async fn j1850pwm_protocol_clamps_out_of_range_extra_data_index_on_rx() {
     arm_receive_only_monitor(&mut client, cll_handle).await;
 
     let frame = vec![0x61, 0x6B, 0x10, 0x41, 0x00];
-    let out_of_range_edi = (frame.len() + 1) as u32;
+    let out_of_range_edi = u32::try_from(frame.len() + 1).unwrap();
     server.backdoor.inject_rx_with_edi(
         MOCK_CHANNEL_ID,
         &frame,
@@ -667,7 +667,7 @@ async fn j1850vpw_protocol_ignores_in_range_extra_data_index_on_rx() {
     // out-of-range clamp test above) and would, if honored, wrongly move the
     // last real payload byte into footer_bytes.
     let frame = vec![0x68, 0x10, 0xF1, 0x41, 0x00, 0xBE];
-    let in_range_but_wrong_edi = (frame.len() - 1) as u32;
+    let in_range_but_wrong_edi = u32::try_from(frame.len() - 1).unwrap();
     server.backdoor.inject_rx_with_edi(
         MOCK_CHANNEL_ID,
         &frame,
@@ -705,7 +705,7 @@ async fn j1850pwm_protocol_treats_entire_post_header_span_as_ifr_when_edi_equals
     let ifr = vec![0xAA, 0xBB];
     let mut frame = header.clone();
     frame.extend_from_slice(&ifr);
-    let extra_data_index = header.len() as u32;
+    let extra_data_index = u32::try_from(header.len()).unwrap();
     server.backdoor.inject_rx_with_edi(
         MOCK_CHANNEL_ID,
         &frame,

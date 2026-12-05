@@ -628,7 +628,7 @@ async fn raw_mode_survives_the_fd_promotion_of_a_can_channel() {
         // Twenty data bytes are not a legal FD length: with RawMode the service leaves them
         // as sent.
         let mut frame = 0x123_u32.to_be_bytes().to_vec();
-        frame.extend((1..=20).map(|b| b as u8));
+        frame.extend((1..=20).map(|b| u8::try_from(b).unwrap()));
         send_data(&mut client, cll_handle, frame.clone(), vec![]).await;
         assert_eq!(server.backdoor.written_data(MOCK_CHANNEL_ID, 0), frame);
         let flags = server.backdoor.written_tx_flags(MOCK_CHANNEL_ID, 0);

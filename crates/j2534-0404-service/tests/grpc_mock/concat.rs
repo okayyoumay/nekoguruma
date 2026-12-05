@@ -62,7 +62,7 @@ fn kwp_frame(payload: &[u8]) -> Vec<u8> {
 /// used to simulate two distinct ECUs answering the same functional/
 /// broadcast request under the same (table-less) `unique_resp_identifier`.
 fn kwp_frame_from(source: u8, payload: &[u8]) -> Vec<u8> {
-    let mut frame = vec![0x80, 0x10, source, payload.len() as u8];
+    let mut frame = vec![0x80, 0x10, source, u8::try_from(payload.len()).unwrap()];
     frame.extend_from_slice(payload);
     frame
 }

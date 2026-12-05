@@ -422,9 +422,9 @@ async fn auto_mode_single_channel_install_is_refused_like_explicit_single_channe
 #[serial]
 async fn a_lost_device_at_a_table_filter_is_the_lost_vci() {
     let server = TestServer::start().await;
-    server
-        .backdoor
-        .set_start_filter_error(Some(j2534_0404::ERR_DEVICE_NOT_CONNECTED as c_long));
+    server.backdoor.set_start_filter_error(Some(
+        j2534_0404::ERR_DEVICE_NOT_CONNECTED.cast_signed() as c_long,
+    ));
     let mut client = server.client().await;
 
     let cll = staged_link(&mut client, usdt_table(1)).await;
@@ -463,7 +463,7 @@ async fn another_error_at_a_table_filter_is_not_a_refusal() {
     let server = TestServer::start().await;
     server
         .backdoor
-        .set_start_filter_error(Some(j2534_0404::ERR_FAILED as c_long));
+        .set_start_filter_error(Some(j2534_0404::ERR_FAILED.cast_signed() as c_long));
     let mut client = server.client().await;
 
     let cll = staged_link(&mut client, usdt_table(1)).await;
@@ -500,7 +500,7 @@ async fn a_failed_stop_in_the_rollback_does_not_replace_the_refusal() {
     .await;
     server
         .backdoor
-        .set_stop_filter_error(Some(j2534_0404::ERR_FAILED as c_long));
+        .set_stop_filter_error(Some(j2534_0404::ERR_FAILED.cast_signed() as c_long));
 
     let cll_b = staged_link(&mut client, uudt_only_table(11)).await;
     let status = connect(&mut client, cll_b)

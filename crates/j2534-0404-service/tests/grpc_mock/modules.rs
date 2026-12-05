@@ -992,7 +992,7 @@ async fn hard_channel_error_populates_error_event_data_on_a_later_unrelated_rpc(
         .into_inner();
 
     server.backdoor.set_read_msgs_error(Some(
-        j2534_0404::ERR_DEVICE_NOT_CONNECTED as std::os::raw::c_long,
+        j2534_0404::ERR_DEVICE_NOT_CONNECTED.cast_signed() as std::os::raw::c_long
     ));
 
     assert!(
@@ -1110,9 +1110,10 @@ async fn a_failed_close_keeps_the_slot_until_a_later_disconnect_closes() {
     assert_eq!(server.backdoor.open_count(), 1);
     let _ = drain_module_list_changes(&mut client).await;
 
-    server
-        .backdoor
-        .fail_closes(j2534_0404::ERR_FAILED as std::os::raw::c_long, 1);
+    server.backdoor.fail_closes(
+        j2534_0404::ERR_FAILED.cast_signed() as std::os::raw::c_long,
+        1,
+    );
     client
         .module_disconnect(ModuleDisconnectRequest {
             module_handle: handle(),
@@ -1170,7 +1171,9 @@ async fn a_close_answered_as_already_gone_counts_as_closed(code: u32) {
         .expect("module_connect(1) should succeed");
     let _ = drain_module_list_changes(&mut client).await;
 
-    server.backdoor.fail_closes(code as std::os::raw::c_long, 1);
+    server
+        .backdoor
+        .fail_closes(code.cast_signed() as std::os::raw::c_long, 1);
     client
         .module_disconnect(ModuleDisconnectRequest {
             module_handle: handle(),
@@ -1236,7 +1239,7 @@ async fn a_not_available_module_whose_close_fails_keeps_its_slot() {
         .expect("subscribe_event should succeed")
         .into_inner();
     server.backdoor.set_read_msgs_error(Some(
-        j2534_0404::ERR_DEVICE_NOT_CONNECTED as std::os::raw::c_long,
+        j2534_0404::ERR_DEVICE_NOT_CONNECTED.cast_signed() as std::os::raw::c_long
     ));
     assert!(
         wait_for_event(&mut events, 2000, |item| matches!(
@@ -1254,9 +1257,10 @@ async fn a_not_available_module_whose_close_fails_keeps_its_slot() {
         PduModuleStatus::PduModstNotAvail
     );
 
-    server
-        .backdoor
-        .fail_closes(j2534_0404::ERR_FAILED as std::os::raw::c_long, 1);
+    server.backdoor.fail_closes(
+        j2534_0404::ERR_FAILED.cast_signed() as std::os::raw::c_long,
+        1,
+    );
     client
         .module_disconnect(ModuleDisconnectRequest {
             module_handle: handle(),

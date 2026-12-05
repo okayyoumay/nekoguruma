@@ -111,7 +111,6 @@
 //! among this workspace's locally available specs, so no clause number is
 //! cited here -- an earlier round of this file's own comments conflated the
 //! two, corrected per an `edge-case-hunter` review).
-#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 
 #[path = "common/mod.rs"]
 mod common;
@@ -438,7 +437,7 @@ async fn run(bin: &str, mut args: std::env::Args) -> common::Result<()> {
                 id: Some(param_item::Id::ParamId(cp_preferred_address)),
                 com_param_class: PduParamClass::PduPcCom as i32,
                 param_data: Some(param_item::ParamData::Bytefield(vec![
-                    preferred_address as u8,
+                    u8::try_from(preferred_address).unwrap(),
                 ])),
             }),
         })
@@ -583,9 +582,9 @@ async fn run(bin: &str, mut args: std::env::Args) -> common::Result<()> {
                 let ps_matches = if request_pf >= 240 {
                     info.header_bytes.get(2) == Some(&request_ps)
                 } else {
-                    info.header_bytes
-                        .get(2)
-                        .is_some_and(|&ps| ps == preferred_address as u8 || ps == 0xFF)
+                    info.header_bytes.get(2).is_some_and(|&ps| {
+                        ps == u8::try_from(preferred_address).unwrap() || ps == 0xFF
+                    })
                 };
                 // Data Page + Extended Data Page/Reserved bits (bits 0-1)
                 // of the response's own byte 0 (see `j1939_header_bytes`

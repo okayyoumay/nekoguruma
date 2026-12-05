@@ -335,9 +335,9 @@ async fn rc21_retransmit_write_failure_still_finishes_the_cop_sendrecv() {
     // Arm the write-failure override before the RC21 is ever injected: the
     // retransmit it triggers is then guaranteed to fail, with no timing
     // race against CP_RC21RequestTime's retry-sleep scheduling.
-    server
-        .backdoor
-        .set_write_msgs_error(Some(j2534_0404::ERR_FAILED as std::os::raw::c_long));
+    server.backdoor.set_write_msgs_error(Some(
+        j2534_0404::ERR_FAILED.cast_signed() as std::os::raw::c_long
+    ));
 
     server.backdoor.inject_rx(
         MOCK_CHANNEL_ID,

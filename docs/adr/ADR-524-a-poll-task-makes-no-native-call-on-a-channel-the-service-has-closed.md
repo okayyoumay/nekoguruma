@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-05
 **Status:** Accepted
-**Affects:** `crates/j2534-0404-service` (`src/service/native.rs`, `src/service.rs`, `src/service/events.rs`, `src/service/events_j1939_claim.rs`, `src/service/events_tp20_connection.rs`, `src/service/rpc_link.rs`, `src/service/rpc_module.rs`); ADR-080, ADR-110, ADR-131, ADR-519
+**Affects:** `crates/j2534-0404-service` (`src/service/native.rs`, `src/service.rs`, `src/service/events.rs`, `src/service/events_j1939_claim.rs`, `src/service/events_tp20_connection.rs`, `src/service/rpc_link.rs`, `src/service/rpc_misc.rs`, `src/service/rpc_module.rs`, `src/service/rpc_primitive.rs`); ADR-080, ADR-110, ADR-131, ADR-519
 
 ## Context
 

@@ -2,11 +2,6 @@
     unsafe_code,
     reason = "wraps the J2534 v04.04 API of a loaded vendor library; every call crosses the C ABI (ADR-502)"
 )]
-#![expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "staged adoption, ADR-502"
-)]
 //! Safe-ish Rust wrapper around the SAE J2534 v04.04 API.
 //!
 //! This crate loads a vendor J2534 shared library and exposes typed wrappers
@@ -911,7 +906,7 @@ impl J2534Api0404 {
         for message in messages.iter() {
             let _ = message.data_size()?;
         }
-        let mut num_messages = messages.len() as u32;
+        let mut num_messages = error::count_u32(messages.len(), "messages")?;
         // SAFETY: `messages` is an exclusively borrowed slice of `#[repr(transparent)]`
         // `PASSTHRU_MSG` values, so the cast pointer addresses `num_messages` (the slice length)
         // initialised messages; every payload length was checked above. `num_messages` is a live
@@ -939,7 +934,7 @@ impl J2534Api0404 {
             return Ok(Vec::new());
         }
         let mut raw_messages = vec![PassThruMessage::zeroed(); max_messages];
-        let mut num_messages = max_messages as u32;
+        let mut num_messages = error::count_u32(max_messages, "max_messages")?;
         // SAFETY: `raw_messages` holds `max_messages` zeroed `PASSTHRU_MSG` values
         // (`PassThruMessage` is `#[repr(transparent)]` over it), and `num_messages` starts at that
         // count, so the callee writes at most that many into the buffer; the result is truncated to
@@ -1397,7 +1392,7 @@ impl J2534Api0404 {
             })
             .collect();
         let mut config_list = bindings::SCONFIG_LIST {
-            NumOfParams: configs.len() as u32,
+            NumOfParams: error::count_u32(configs.len(), "configs")?,
             ConfigPtr: configs.as_mut_ptr(),
         };
         // SAFETY: `GET_CONFIG` reads an `SCONFIG_LIST` input and writes each entry's `Value`.
@@ -1432,7 +1427,7 @@ impl J2534Api0404 {
             })
             .collect();
         let mut config_list = bindings::SCONFIG_LIST {
-            NumOfParams: sconfigs.len() as u32,
+            NumOfParams: error::count_u32(sconfigs.len(), "configs")?,
             ConfigPtr: sconfigs.as_mut_ptr(),
         };
         // SAFETY: `SET_CONFIG` reads an `SCONFIG_LIST`. `config_list` is a live list whose
@@ -1478,7 +1473,7 @@ impl J2534Api0404 {
             })
             .collect();
         let mut config_list = bindings::SCONFIG_LIST {
-            NumOfParams: configs.len() as u32,
+            NumOfParams: error::count_u32(configs.len(), "configs")?,
             ConfigPtr: configs.as_mut_ptr(),
         };
         // SAFETY: `GET_DEVICE_CONFIG` takes an `SCONFIG_LIST` like `GET_CONFIG`;
@@ -1516,7 +1511,7 @@ impl J2534Api0404 {
             })
             .collect();
         let mut config_list = bindings::SCONFIG_LIST {
-            NumOfParams: sconfigs.len() as u32,
+            NumOfParams: error::count_u32(sconfigs.len(), "configs")?,
             ConfigPtr: sconfigs.as_mut_ptr(),
         };
         // SAFETY: `SET_DEVICE_CONFIG` takes an `SCONFIG_LIST` like `SET_CONFIG`;
@@ -1674,7 +1669,7 @@ impl J2534Api0404 {
             })
             .collect();
         let mut param_list = bindings::SPARAM_LIST {
-            NumOfParams: sparams.len() as u32,
+            NumOfParams: error::count_u32(sparams.len(), "params")?,
             ParamPtr: sparams.as_mut_ptr(),
         };
         // SAFETY: `param_list.ParamPtr` points at `sparams`, which holds exactly `NumOfParams`
@@ -1788,7 +1783,7 @@ impl J2534Api0404 {
     ) -> Result<(), Error> {
         let mut bytes = data.to_vec();
         let mut input = bindings::SBYTE_ARRAY {
-            NumOfBytes: bytes.len() as u32,
+            NumOfBytes: error::count_u32(bytes.len(), "data")?,
             BytePtr: bytes.as_mut_ptr(),
         };
         // SAFETY: `input` is a live `SBYTE_ARRAY` whose `BytePtr` points at `bytes`, which holds

@@ -163,13 +163,13 @@ impl Iso22900Service {
 
         let mapped_status = match status_kind {
             VciServiceStatusResponse::ModuleStatus(_) => {
-                VciServiceStatusResponse::ModuleStatus(status.status.0 as i32)
+                VciServiceStatusResponse::ModuleStatus(raw_i32!(status.status.0))
             }
             VciServiceStatusResponse::CllStatus(_) => {
-                VciServiceStatusResponse::CllStatus(status.status.0 as i32)
+                VciServiceStatusResponse::CllStatus(raw_i32!(status.status.0))
             }
             VciServiceStatusResponse::CopStatus(_) => {
-                VciServiceStatusResponse::CopStatus(status.status.0 as i32)
+                VciServiceStatusResponse::CopStatus(raw_i32!(status.status.0))
             }
         };
 

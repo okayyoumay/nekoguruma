@@ -7,8 +7,6 @@
 //! in-process (no dynamic library loading), so the crate's Rust-side
 //! back-door accessors (`mock_get_config_value`, `mock_get_written_messages`)
 //! observe the same state the calls mutate.
-#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
-
 use std::os::raw::{c_long, c_void};
 
 use j2534_0404::{
@@ -67,7 +65,7 @@ fn set_config(channel_id: u32, params: &[(u32, u32)]) {
         })
         .collect();
     let mut list = SCONFIG_LIST {
-        NumOfParams: configs.len() as u32,
+        NumOfParams: u32::try_from(configs.len()).expect("the test passes a few entries"),
         ConfigPtr: configs.as_mut_ptr(),
     };
     // SAFETY: `IOCTL_SET_CONFIG` reads its input as an `SCONFIG_LIST`; `list`

@@ -85,6 +85,12 @@ pub enum Error {
         code: StatusCode,
         description: Option<String>,
     },
+    /// A caller-provided list or buffer has more elements than the C API's 32-bit count holds.
+    CountTooLarge {
+        name: &'static str,
+        len: usize,
+        source: std::num::TryFromIntError,
+    },
     /// Caller-provided message data exceeded PASSTHRU_MSG capacity.
     MessageTooLarge { len: usize, max: usize },
     /// Caller supplied an invalid argument.
@@ -114,6 +120,12 @@ impl fmt::Display for Error {
                 code,
                 description: None,
             } => write!(f, "J2534 call failed: {code}"),
+            Self::CountTooLarge { name, len, .. } => {
+                write!(
+                    f,
+                    "{name} has {len} elements, more than a 32-bit count holds"
+                )
+            }
             Self::MessageTooLarge { len, max } => {
                 write!(
                     f,
@@ -138,6 +150,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidVersionString(error) => Some(error),
+            Self::CountTooLarge { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -157,14 +170,31 @@ pub struct VersionInfo {
 /// `PassThruGetLastError` on its own failure); other call sites should go
 /// through `J2534Api0404::check`, which fetches the description too.
 pub(crate) fn check(status: ::std::os::raw::c_long) -> Result<(), Error> {
-    if status as u32 == STATUS_NOERROR {
+    // A status code is the low 32 bits of the returned `long`: a vendor code at or above
+    // 0x8000_0000 arrives negative where `long` is 32 bits, and a library built with a 32-bit
+    // return type leaves the upper half of a 64-bit return register undefined.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the status code is the low 32 bits of the long; truncation fires only where long \
+                  is 64 bits"
+    )]
+    let code = status as u32;
+    if code == STATUS_NOERROR {
         Ok(())
     } else {
         Err(Error::ApiStatus {
-            code: StatusCode(status as u32),
+            code: StatusCode(code),
             description: None,
         })
     }
+}
+
+/// Converts an element count handed to the C API into its 32-bit count field.
+///
+/// `name` is the argument whose length is converted.
+pub(crate) fn count_u32(len: usize, name: &'static str) -> Result<u32, Error> {
+    u32::try_from(len).map_err(|source| Error::CountTooLarge { name, len, source })
 }
 
 /// Converts a text buffer the C API filled into a `String`.
@@ -177,13 +207,43 @@ pub(crate) fn c_buf_to_string(buffer: &[c_char]) -> Result<String, Error> {
         .iter()
         .position(|&c| c == 0)
         .ok_or(Error::UnterminatedText { len: buffer.len() })?;
-    let bytes: Vec<u8> = buffer[..end].iter().map(|&c| c as u8).collect();
+    let bytes: Vec<u8> = buffer[..end].iter().map(|&c| c.to_ne_bytes()[0]).collect();
     String::from_utf8(bytes).map_err(|e| Error::InvalidVersionString(e.utf8_error()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn count_u32_accepts_u32_max_and_rejects_more() {
+        assert_eq!(count_u32(0, "x").unwrap(), 0);
+        assert_eq!(count_u32(u32::MAX as usize, "x").unwrap(), u32::MAX);
+        if let Ok(too_big) = usize::try_from(u64::from(u32::MAX) + 1) {
+            let err = count_u32(too_big, "configs").unwrap_err();
+            assert!(matches!(
+                err,
+                Error::CountTooLarge {
+                    name: "configs",
+                    ..
+                }
+            ));
+            assert!(std::error::Error::source(&err).is_some());
+        }
+    }
+
+    #[test]
+    fn check_reads_the_status_code_from_the_low_32_bits() {
+        check(0).unwrap();
+        let err = check(::std::os::raw::c_long::from(7_i8)).unwrap_err();
+        assert!(matches!(err, Error::ApiStatus { code, .. } if code.as_u32() == 7));
+        // A vendor code with the top bit set arrives negative where `long` is 32 bits.
+        let err = check(-1).unwrap_err();
+        assert!(matches!(err, Error::ApiStatus { code, .. } if code.as_u32() == u32::MAX));
+        // Where `long` is 64 bits, undefined upper bits do not turn success into a failure.
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        check(1 << 32).unwrap();
+    }
 
     #[test]
     fn api_status_display_includes_description_when_present() {

@@ -75,12 +75,17 @@ impl PassThruMessage {
         data: &[u8],
     ) -> Result<Self, Error> {
         let size = validate_data_size(data.len())?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "size is at most MAX_MESSAGE_DATA, checked by validate_data_size"
+        )]
+        let data_size = size as u32;
         let mut raw = PASSTHRU_MSG {
             ProtocolID: protocol_id,
             RxStatus: rx_status,
             TxFlags: tx_flags,
             Timestamp: timestamp,
-            DataSize: size as u32,
+            DataSize: data_size,
             ExtraDataIndex: extra_data_index,
             Data: [0_u8; MAX_MESSAGE_DATA],
         };
@@ -129,7 +134,12 @@ impl PassThruMessage {
             });
         }
         self.0.Data[current..target].fill(fill);
-        self.0.DataSize = target as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "target is at most MAX_MESSAGE_DATA, checked by validate_data_size"
+        )]
+        let data_size = target as u32;
+        self.0.DataSize = data_size;
         Ok(())
     }
 }
@@ -236,12 +246,12 @@ impl NdisAdapterInfo {
     /// The raw 128-byte `AdapterUniqueID` field, byte-for-byte (native
     /// `c_char` cast to `u8`; no C-string interpretation).
     pub fn adapter_unique_id(&self) -> [u8; 128] {
-        self.0.AdapterUniqueID.map(|c| c as u8)
+        self.0.AdapterUniqueID.map(|c| c.to_ne_bytes()[0])
     }
 
     /// The raw 64-byte `AdapterName` field, byte-for-byte.
     pub fn adapter_name(&self) -> [u8; 64] {
-        self.0.AdapterName.map(|c| c as u8)
+        self.0.AdapterName.map(|c| c.to_ne_bytes()[0])
     }
 
     /// The adapter's native `Status` field.

@@ -47,7 +47,9 @@ const VENDOR_TYPE_URL_PREFIX: &str = "pdu-cpst:0x";
 // environment's default target.
 #[allow(
     clippy::unnecessary_cast,
-    reason = "`E_PDU_CPST` wraps `c_int` on msvc and `u32` elsewhere, so the cast is a no-op on some targets"
+    clippy::cast_possible_wrap,
+    reason = "`E_PDU_CPST` wraps `c_int` on msvc and `u32` elsewhere, so the cast is a no-op on some \
+              targets and a reinterpretation of the same 32 bits on msvc"
 )]
 pub(super) fn cpst_from_raw(raw: u32) -> E_PDU_CPST {
     E_PDU_CPST(raw as _)
@@ -58,7 +60,9 @@ pub(super) fn cpst_from_raw(raw: u32) -> E_PDU_CPST {
 /// checked conversion.
 #[allow(
     clippy::unnecessary_cast,
-    reason = "`E_PDU_CPST` wraps `c_int` on msvc and `u32` elsewhere, so the cast is a no-op on some targets"
+    clippy::cast_sign_loss,
+    reason = "`E_PDU_CPST` wraps `c_int` on msvc and `u32` elsewhere, so the cast is a no-op on some \
+              targets and a reinterpretation of the same 32 bits on msvc"
 )]
 pub(super) fn cpst_raw(struct_type: E_PDU_CPST) -> u32 {
     struct_type.0 as u32
@@ -80,6 +84,10 @@ pub(super) fn is_standard_struct_type(struct_type: E_PDU_CPST) -> bool {
 
 /// Returns the native struct's `size_of` for a standard struct type, or
 /// `None` for a vendor struct type (ADR-218 Decision item 2).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the three native parameter structs are a few bytes each"
+)]
 fn standard_struct_entry_size(struct_type: E_PDU_CPST) -> Option<u32> {
     match struct_type {
         E_PDU_CPST::PDU_CPST_SESSION_TIMING => {
@@ -138,7 +146,7 @@ fn map_proto_param_class(class: PduParamClass) -> Result<ParamClass, Status> {
 }
 
 fn map_raw_param_class(class: T_PDU_PC) -> Result<ParamClass, Status> {
-    let proto = PduParamClass::try_from(class.0 as i32).map_err(|e| {
+    let proto = PduParamClass::try_from(raw_i32!(class.0)).map_err(|e| {
         Status::internal(format!(
             "received unknown com parameter class from API: {e}"
         ))
@@ -438,7 +446,7 @@ pub(super) fn from_iso_param(param: ComParam) -> Result<ParamItem, Status> {
 
     Ok(ParamItem {
         id: Some(param_item::Id::ParamId(param.id.0)),
-        com_param_class: param.class.0.0 as i32,
+        com_param_class: raw_i32!(param.class.0.0),
         param_data,
     })
 }
@@ -655,7 +663,13 @@ fn encode_tls_version_and_cipher(
                 entry.cipher_list.len()
             )));
         }
-        bytes[base + ACT_ENTRIES_OFFSET] = entry.cipher_list.len() as u8;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the cipher list holds at most MAX_TLS_CIPHERS (5) entries, checked above"
+        )]
+        {
+            bytes[base + ACT_ENTRIES_OFFSET] = entry.cipher_list.len() as u8;
+        }
         for (j, &cipher) in entry.cipher_list.iter().enumerate() {
             let cipher = u16_field(cipher, "tls_version_and_cipher.cipher_list")?;
             let cipher_bytes = cipher.to_ne_bytes();
@@ -691,16 +705,27 @@ fn structfield_to_proto(
                 &encoding.bytes,
             ))
         }
-        other => param_structfield::Data::VendorSpecific(ParamVendorSpecificStruct {
-            type_url: format_vendor_type_url(cpst_raw(other)),
-            size_of_entry: encoding.entry_size as u32,
-            count_of_entry: encoding
-                .bytes
-                .len()
-                .checked_div(encoding.entry_size)
-                .unwrap_or(0) as u32,
-            value: encoding.bytes,
-        }),
+        other => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "entry_size came from a u32, and the entry count is the byte length \
+                          divided by it, at most the u32 entry count the native read reported"
+            )]
+            let (size_of_entry, count_of_entry) = (
+                encoding.entry_size as u32,
+                encoding
+                    .bytes
+                    .len()
+                    .checked_div(encoding.entry_size)
+                    .unwrap_or(0) as u32,
+            );
+            param_structfield::Data::VendorSpecific(ParamVendorSpecificStruct {
+                type_url: format_vendor_type_url(cpst_raw(other)),
+                size_of_entry,
+                count_of_entry,
+                value: encoding.bytes,
+            })
+        }
     };
     ParamStructfield { data: Some(data) }
 }
@@ -724,7 +749,7 @@ fn decode_session_timing(bytes: &[u8]) -> ParamSessionTimingList {
             let p2_star =
                 (u32::from(chunk[P2STAR_HIGH_OFFSET]) << 8) | u32::from(chunk[P2STAR_LOW_OFFSET]);
             ParamSessionTiming {
-                session: session as u32,
+                session: u32::from(session),
                 p2_max,
                 p2_star,
             }
@@ -797,7 +822,7 @@ fn flag_proto_bits_to_bytes(bits: &[i32]) -> Vec<u8> {
         if v <= 0 {
             continue; // 0 = UNSPECIFIED, negative values are invalid
         }
-        let pos = (v as u32) - 1;
+        let pos = v.cast_unsigned() - 1;
         let byte_idx = (pos / 8) as usize;
         let bit_in_byte = pos % 8;
         if byte_idx >= buf.len() {

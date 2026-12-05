@@ -1,9 +1,3 @@
-#![expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    reason = "staged adoption, ADR-502"
-)]
 #![allow(
     clippy::too_many_arguments,
     reason = "the exported functions mirror the C signatures of the J2534 API"
@@ -316,6 +310,25 @@ const PS_PROTOCOL_IDS: [u32; 7] = [
     PROTOCOL_ISO15765_PS,
     PROTOCOL_J2610_PS,
 ];
+
+/// A J2534 status code as the `long` the exported functions return.
+#[allow(
+    clippy::cast_possible_wrap,
+    reason = "status codes are below 0x100, so they keep their value; the lint fires only where `long` is 32 bits wide"
+)]
+fn status_long(code: u32) -> c_long {
+    code as c_long
+}
+
+/// `len` as the 32-bit count field of a J2534 structure.
+fn count_u32(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or_else(|_| panic!("count {len} does not fit a 32-bit field"))
+}
+
+/// A duration in microseconds as `i64`, saturating at `i64::MAX`.
+fn micros_i64(duration: std::time::Duration) -> i64 {
+    i64::try_from(duration.as_micros()).unwrap_or(i64::MAX)
+}
 
 fn is_ps_protocol(protocol_id: u32) -> bool {
     PS_PROTOCOL_IDS.contains(&protocol_id)
@@ -951,11 +964,11 @@ fn mock_ndis_adapter_info() -> NDIS_ADAPTER_INFORMATION {
         .iter_mut()
         .zip(MOCK_NDIS_ADAPTER_UNIQUE_ID)
     {
-        *dst = src as c_char;
+        *dst = c_char::from_ne_bytes([src]);
     }
     let mut adapter_name = [0; 64];
     for (dst, &src) in adapter_name.iter_mut().zip(MOCK_NDIS_ADAPTER_NAME) {
-        *dst = src as c_char;
+        *dst = c_char::from_ne_bytes([src]);
     }
     NDIS_ADAPTER_INFORMATION {
         AdapterUniqueID: adapter_unique_id,
@@ -1051,12 +1064,12 @@ impl StoredMessage {
         dst.Timestamp = self.timestamp;
         let len = self.data.len().min(dst.Data.len());
         dst.Data[..len].copy_from_slice(&self.data[..len]);
-        dst.DataSize = len as u32;
+        dst.DataSize = count_u32(len);
         // ADR-171: deliberately NOT clamped to `DataSize` here -- the mock
         // must be able to report an out-of-range `ExtraDataIndex` so a test
         // can exercise the service-side defensive clamp
         // (`header_footer_len`'s J1850 arm) as the actual trust boundary.
-        dst.ExtraDataIndex = self.extra_data_index.unwrap_or(len as u32);
+        dst.ExtraDataIndex = self.extra_data_index.unwrap_or(count_u32(len));
     }
 }
 
@@ -1936,7 +1949,7 @@ impl ChannelState {
         let mut params = HashMap::new();
         if is_analog_in_protocol(protocol_id) {
             params.insert(CONFIG_SAMPLE_RESOLUTION, 12);
-            params.insert(CONFIG_INPUT_RANGE_LOW, (-20_000i32) as u32);
+            params.insert(CONFIG_INPUT_RANGE_LOW, (-20_000i32).cast_unsigned());
             params.insert(CONFIG_INPUT_RANGE_HIGH, 20_000);
         }
         ChannelState {
@@ -2494,43 +2507,43 @@ fn state() -> &'static Mutex<MockState> {
 static REPEAT_WORKER_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn no_error() -> c_long {
-    STATUS_NOERROR as c_long
+    status_long(STATUS_NOERROR)
 }
 
 fn err_null() -> c_long {
-    ERR_NULL_PARAMETER as c_long
+    status_long(ERR_NULL_PARAMETER)
 }
 
 fn err_channel() -> c_long {
-    ERR_INVALID_CHANNEL_ID as c_long
+    status_long(ERR_INVALID_CHANNEL_ID)
 }
 
 fn err_not_supported() -> c_long {
-    ERR_NOT_SUPPORTED as c_long
+    status_long(ERR_NOT_SUPPORTED)
 }
 
 fn err_buffer_empty() -> c_long {
-    ERR_BUFFER_EMPTY as c_long
+    status_long(ERR_BUFFER_EMPTY)
 }
 
 fn err_pin_invalid() -> c_long {
-    ERR_PIN_INVALID as c_long
+    status_long(ERR_PIN_INVALID)
 }
 
 fn err_invalid_msg() -> c_long {
-    ERR_INVALID_MSG as c_long
+    status_long(ERR_INVALID_MSG)
 }
 
 fn err_channel_in_use() -> c_long {
-    ERR_CHANNEL_IN_USE as c_long
+    status_long(ERR_CHANNEL_IN_USE)
 }
 
 fn err_failed() -> c_long {
-    ERR_FAILED as c_long
+    status_long(ERR_FAILED)
 }
 
 fn err_invalid_ioctl_param_id() -> c_long {
-    ERR_INVALID_IOCTL_PARAM_ID as c_long
+    status_long(ERR_INVALID_IOCTL_PARAM_ID)
 }
 
 /// Maps a `CONFIG_NON_VOLATILE_STORE_1`..`_10` native parameter id to its
@@ -2667,7 +2680,7 @@ exported_fn!(PassThruConnect(
     }
     let mut guard = state().lock().expect("mock state poisoned");
     if guard.max_channels != 0 && guard.channels.len() >= guard.max_channels {
-        return ERR_EXCEEDED_LIMIT as c_long;
+        return status_long(ERR_EXCEEDED_LIMIT);
     }
     // SAE J2534-2 clause 7 (Additional Channels, ADR-156 Decision 3/4/Phase
     // 2b) connect-time simulation: distinguishes a genuinely-unsupported
@@ -2680,14 +2693,14 @@ exported_fn!(PassThruConnect(
     // `IOCTL_GET_PROTOCOL_INFO`), and Phase 2b does not change that.
     if is_chx_protocol_id(protocol_id) {
         let Some((_base, index)) = chx_base_protocol_id(protocol_id) else {
-            return ERR_NOT_SUPPORTED as c_long;
+            return status_long(ERR_NOT_SUPPORTED);
         };
         let capacity = guard.chx_capacity_override.unwrap_or(DEFAULT_CHX_CAPACITY);
         if index > capacity {
-            return ERR_NOT_SUPPORTED as c_long;
+            return status_long(ERR_NOT_SUPPORTED);
         }
         if guard.channels.values().any(|c| c.protocol_id == protocol_id) {
-            return ERR_RESOURCE_IN_USE as c_long;
+            return status_long(ERR_RESOURCE_IN_USE);
         }
     }
     // SAE J2534-2 clause 24 Ethernet_NDIS (ADR-194/Phase 16):
@@ -2839,7 +2852,7 @@ exported_fn!(PassThruReadMsgs(
 
     // SAFETY: `p_num_msgs` was checked non-null on entry and is valid for reads (see the read above),
     // so it is valid for a write of one `u32`.
-    unsafe { *p_num_msgs = filled as u32; }
+    unsafe { *p_num_msgs = count_u32(filled); }
 
     if filled == 0 {
         err_buffer_empty()
@@ -2941,7 +2954,7 @@ exported_fn!(PassThruWriteMsgs(
                 && let Some(&source_address) = data.get(3)
                 && !channel.j1939_claimed_addresses.contains(&source_address)
             {
-                return ERR_ADDRESS_NOT_CLAIMED as c_long;
+                return status_long(ERR_ADDRESS_NOT_CLAIMED);
             }
         }
     }
@@ -2978,7 +2991,7 @@ exported_fn!(PassThruWriteMsgs(
                 .values()
                 .any(|c| c.tx_id == prefix);
             if !matches_established && data.len() > TP20_SINGLE_CAN_MSG_MAX_LEN {
-                return ERR_NO_CONNECTION_ESTABLISHED as c_long;
+                return status_long(ERR_NO_CONNECTION_ESTABLISHED);
             }
         }
     }
@@ -3018,7 +3031,7 @@ exported_fn!(PassThruWriteMsgs(
             let len = (raw.DataSize as usize).min(raw.Data.len());
             match raw.Data[..len].first() {
                 Some(&addr) if (0xF0..=0xFF).contains(&addr) => {}
-                _ => return ERR_INVALID_MSG as c_long,
+                _ => return status_long(ERR_INVALID_MSG),
             }
         }
     }
@@ -3141,7 +3154,7 @@ exported_fn!(PassThruStartPeriodicMsg(
     // depth alongside `j2534-0404-service`'s own pre-native-call rejection.
     if is_tp20_broadcast && !matches!(stored.data.first(), Some(&addr) if (0xF0..=0xFF).contains(&addr))
     {
-        return ERR_INVALID_MSG as c_long;
+        return status_long(ERR_INVALID_MSG);
     }
 
     channel.next_periodic_id = channel.next_periodic_id.saturating_add(1).max(1);
@@ -3270,11 +3283,11 @@ exported_fn!(PassThruStartMsgFilter(
                 .flatten()
                 .any(|id| used.iter().flatten().any(|u| u == id))
             {
-                return ERR_NOT_UNIQUE as c_long;
+                return status_long(ERR_NOT_UNIQUE);
             }
         }
         if existing >= max {
-            return ERR_EXCEEDED_LIMIT as c_long;
+            return status_long(ERR_EXCEEDED_LIMIT);
         }
     }
     if matches!(filter_type, PASS_FILTER | BLOCK_FILTER) {
@@ -3284,7 +3297,7 @@ exported_fn!(PassThruStartMsgFilter(
             .filter(|(_, f)| f.filter_type == filter_type)
             .count();
         if existing_of_type >= MAX_FILTERS_PER_TYPE {
-            return ERR_EXCEEDED_LIMIT as c_long;
+            return status_long(ERR_EXCEEDED_LIMIT);
         }
     }
     channel.next_filter_id = channel.next_filter_id.saturating_add(1).max(1);
@@ -3605,13 +3618,13 @@ exported_fn!(PassThruIoctl(
                     && cfg.Value != 0
                     && !(0x200..=0x2EF).contains(&cfg.Value)
                 {
-                    return ERR_INVALID_IOCTL_VALUE as c_long;
+                    return status_long(ERR_INVALID_IOCTL_VALUE);
                 }
                 if cfg.Parameter == CONFIG_TP2_0_RXIDPASSIVE
                     && cfg.Value != 0
                     && !(0x300..=0x7FF).contains(&cfg.Value)
                 {
-                    return ERR_INVALID_IOCTL_VALUE as c_long;
+                    return status_long(ERR_INVALID_IOCTL_VALUE);
                 }
             }
             for cfg in configs {
@@ -3870,7 +3883,7 @@ exported_fn!(PassThruIoctl(
                             write_len,
                         );
                     }
-                    out.NumOfBytes = write_len as u32;
+                    out.NumOfBytes = count_u32(write_len);
                 }
             }
             no_error()
@@ -3949,7 +3962,7 @@ exported_fn!(PassThruIoctl(
                 } else {
                     let len = MOCK_FAST_INIT_RESPONSE.len().min(out.Data.len());
                     out.Data[..len].copy_from_slice(&MOCK_FAST_INIT_RESPONSE[..len]);
-                    out.DataSize = len as u32;
+                    out.DataSize = count_u32(len);
                     out.ExtraDataIndex = out.DataSize;
                     out.Timestamp = MOCK_TIMESTAMP;
                 }
@@ -4401,7 +4414,7 @@ exported_fn!(PassThruIoctl(
                     | PROTOCOL_HONDA_DIAGH_PS
                     | PROTOCOL_J1708_PS
             ) {
-                return ERR_INVALID_PROTOCOL_ID as c_long;
+                return status_long(ERR_INVALID_PROTOCOL_ID);
             }
             let is_can_family = matches!(base_id, PROTOCOL_CAN | PROTOCOL_ISO15765);
             // SAFETY: `p_output` was checked non-null above. For `IOCTL_GET_PROTOCOL_INFO` the API contract makes
@@ -4447,7 +4460,7 @@ exported_fn!(PassThruIoctl(
                     // UART Echo Byte) is already rejected above by the
                     // `base_id` allow-list before reaching here.
                     x if x == PROTOCOL_INFO_MAX_REPEAT_MESSAGING => {
-                        p.Value = MAX_REPEAT_SLOTS_PER_CHANNEL as u32;
+                        p.Value = count_u32(MAX_REPEAT_SLOTS_PER_CHANNEL);
                         p.Supported = 1;
                     }
                     // Codex review finding, PR #64 (values updated for
@@ -4562,7 +4575,7 @@ exported_fn!(PassThruIoctl(
             // a service-side regression that started forwarding an
             // oversized `bytearray_data` unchecked.
             if input.NumOfBytes > 100 {
-                return ERR_INVALID_IOCTL_VALUE as c_long;
+                return status_long(ERR_INVALID_IOCTL_VALUE);
             }
             let bytes = if input.NumOfBytes == 0 {
                 Vec::new()
@@ -4743,7 +4756,7 @@ exported_fn!(PassThruIoctl(
             // power-on default only -- neither is a valid explicit claim
             // (or cancel) target.
             if address == 254 || address == 255 {
-                return ERR_INVALID_IOCTL_VALUE as c_long;
+                return status_long(ERR_INVALID_IOCTL_VALUE);
             }
             let is_cancel = name.iter().all(|&b| b == 0);
             // ADR-180 Decision 21 regression coverage: see
@@ -4837,7 +4850,7 @@ exported_fn!(PassThruIoctl(
             // contract makes `pInput` point to an initialised, aligned `SBYTE_ARRAY`.
             let input = unsafe { &*(p_input as *const SBYTE_ARRAY) };
             if input.BytePtr.is_null() || input.NumOfBytes != 11 {
-                return ERR_INVALID_IOCTL_VALUE as c_long;
+                return status_long(ERR_INVALID_IOCTL_VALUE);
             }
             // SAFETY: `input.BytePtr` was checked non-null and `input.NumOfBytes == 11` just above, so the slice of
             // 11 bytes lies inside the buffer the `SBYTE_ARRAY` describes (valid for reads for the call).
@@ -4858,7 +4871,7 @@ exported_fn!(PassThruIoctl(
             // collision is a synchronous native-call failure regardless of
             // remaining capacity.
             if channel.tp20_connections.contains_key(&rx_id_proposal) {
-                return ERR_NOT_UNIQUE as c_long;
+                return status_long(ERR_NOT_UNIQUE);
             }
             if channel.tp20_connections.len() >= TP20_MAX_CONNECTIONS_PER_CHANNEL {
                 let mut data = rx_id_proposal.to_be_bytes().to_vec();
@@ -4917,7 +4930,7 @@ exported_fn!(PassThruIoctl(
             // contract makes `pInput` point to an initialised, aligned `SBYTE_ARRAY`.
             let input = unsafe { &*(p_input as *const SBYTE_ARRAY) };
             if input.BytePtr.is_null() || input.NumOfBytes != 4 {
-                return ERR_INVALID_IOCTL_VALUE as c_long;
+                return status_long(ERR_INVALID_IOCTL_VALUE);
             }
             // SAFETY: `input.BytePtr` was checked non-null and `input.NumOfBytes == 4` just above, so the slice of
             // 4 bytes lies inside the buffer the `SBYTE_ARRAY` describes (valid for reads for the call).
@@ -4929,7 +4942,7 @@ exported_fn!(PassThruIoctl(
                 return err_channel();
             };
             if channel.tp20_connections.remove(&rx_id).is_none() {
-                return ERR_INVALID_IOCTL_VALUE as c_long;
+                return status_long(ERR_INVALID_IOCTL_VALUE);
             }
             if no_indication {
                 return no_error();
@@ -4977,7 +4990,7 @@ exported_fn!(PassThruIoctl(
             // has no defined behavior for. Codex review, ADR-165 PR #42
             // round 10.
             if setup.Condition != 0 && setup.Condition != 1 {
-                return ERR_INVALID_IOCTL_VALUE as c_long;
+                return status_long(ERR_INVALID_IOCTL_VALUE);
             }
             let message = StoredMessage::from_passthru(&setup.RepeatMsgData[0]);
             let mask = StoredMessage::from_passthru(&setup.RepeatMsgData[1]);
@@ -4998,7 +5011,7 @@ exported_fn!(PassThruIoctl(
             // `PassThruWriteMsgs`/`PassThruStartPeriodicMsg`/
             // `PassThruStartMsgFilter` already do for this protocol.
             if is_analog_in_protocol(channel.protocol_id) {
-                return ERR_NOT_SUPPORTED as c_long;
+                return status_long(ERR_NOT_SUPPORTED);
             }
             // SAE J2534-2 clause 24 Ethernet_NDIS (ADR-194/Phase 16, Codex
             // review finding on PR #102): Repeat Messaging is an autonomous
@@ -5011,7 +5024,7 @@ exported_fn!(PassThruIoctl(
             // service-side protocol rejection to stay a faithful, standalone
             // stand-in for a real spec-conforming adapter.
             if is_ethernet_ndis_protocol(channel.protocol_id) {
-                return ERR_NOT_SUPPORTED as c_long;
+                return status_long(ERR_NOT_SUPPORTED);
             }
             if !channel.pins_assigned {
                 return err_pin_invalid();
@@ -5029,7 +5042,7 @@ exported_fn!(PassThruIoctl(
                 return err_invalid_msg();
             }
             if channel.repeat_slots.len() >= MAX_REPEAT_SLOTS_PER_CHANNEL {
-                return ERR_EXCEEDED_LIMIT as c_long;
+                return status_long(ERR_EXCEEDED_LIMIT);
             }
             channel.next_repeat_msg_id = channel.next_repeat_msg_id.saturating_add(1).max(1);
             let msg_id = channel.next_repeat_msg_id;
@@ -5177,7 +5190,7 @@ exported_fn!(PassThruIoctl(
                 }
                 no_error()
             } else {
-                ERR_INVALID_MSG_ID as c_long
+                status_long(ERR_INVALID_MSG_ID)
             }
         }
 
@@ -5223,7 +5236,7 @@ exported_fn!(PassThruIoctl(
             if channel.repeat_slots.remove(&msg_id).is_some() {
                 no_error()
             } else {
-                ERR_INVALID_MSG_ID as c_long
+                status_long(ERR_INVALID_MSG_ID)
             }
         }
 
@@ -5291,12 +5304,12 @@ exported_fn!(PassThruIoctl(
                 // capacity -- ADR-219 Decision item 2's wrapped-mode output
                 // convention `j2534-0404-service` reads back via
                 // `min(NumOfBytes, output_capacity)`.
-                output.NumOfBytes = echoed.len() as u32;
+                output.NumOfBytes = count_u32(echoed.len());
             }
             no_error()
         }
 
-        _ => ERR_INVALID_IOCTL_ID as c_long,
+        _ => status_long(ERR_INVALID_IOCTL_ID),
     }
 });
 
@@ -5500,7 +5513,7 @@ exported_fn!(
     /// override, and a forced failure never increments `__mock_get_fast_init_count`.
     __mock_set_fast_init_error(code: c_long) -> c_long {
     let mut guard = state().lock().expect("mock state poisoned");
-    guard.fast_init_error = if code == STATUS_NOERROR as c_long {
+    guard.fast_init_error = if code == status_long(STATUS_NOERROR) {
         None
     } else {
         Some(code)
@@ -5523,7 +5536,7 @@ exported_fn!(
     /// is unaffected.
     __mock_set_ndis_connect_error(code: c_long) -> c_long {
     let mut guard = state().lock().expect("mock state poisoned");
-    guard.ndis_connect_error = if code == STATUS_NOERROR as c_long {
+    guard.ndis_connect_error = if code == status_long(STATUS_NOERROR) {
         None
     } else {
         Some(code)
@@ -5544,7 +5557,7 @@ exported_fn!(
     /// increments `__mock_get_stop_filter_count`.
     __mock_set_stop_filter_error(code: c_long) -> c_long {
     let mut guard = state().lock().expect("mock state poisoned");
-    guard.stop_filter_error = if code == STATUS_NOERROR as c_long {
+    guard.stop_filter_error = if code == status_long(STATUS_NOERROR) {
         None
     } else {
         Some(code)
@@ -5565,7 +5578,7 @@ exported_fn!(
     /// `__mock_get_start_filter_count`.
     __mock_set_start_filter_error(code: c_long) -> c_long {
     let mut guard = state().lock().expect("mock state poisoned");
-    guard.start_filter_error = if code == STATUS_NOERROR as c_long {
+    guard.start_filter_error = if code == status_long(STATUS_NOERROR) {
         None
     } else {
         Some(code)
@@ -5597,7 +5610,7 @@ exported_fn!(
     /// clears the override (the default after `__mock_reset`).
     __mock_fail_closes(code: c_long, times: u32) -> c_long {
     let mut guard = state().lock().expect("mock state poisoned");
-    guard.close_failures = if times == 0 || code == STATUS_NOERROR as c_long {
+    guard.close_failures = if times == 0 || code == status_long(STATUS_NOERROR) {
         None
     } else {
         Some((code, times))
@@ -5619,7 +5632,7 @@ exported_fn!(
     /// already performs still take priority over this override.
     __mock_set_write_msgs_error(code: c_long) -> c_long {
     let mut guard = state().lock().expect("mock state poisoned");
-    guard.write_msgs_error = if code == STATUS_NOERROR as c_long {
+    guard.write_msgs_error = if code == status_long(STATUS_NOERROR) {
         None
     } else {
         Some(code)
@@ -5642,7 +5655,7 @@ exported_fn!(
     /// `set_stop_filter_error`'s convention.
     __mock_set_stop_repeat_message_error(code: c_long) -> c_long {
     let mut guard = state().lock().expect("mock state poisoned");
-    guard.stop_repeat_message_error = if code == STATUS_NOERROR as c_long {
+    guard.stop_repeat_message_error = if code == status_long(STATUS_NOERROR) {
         None
     } else {
         Some(code)
@@ -5663,7 +5676,7 @@ exported_fn!(
     /// convention.
     __mock_set_stop_periodic_message_error(code: c_long) -> c_long {
     let mut guard = state().lock().expect("mock state poisoned");
-    guard.stop_periodic_message_error = if code == STATUS_NOERROR as c_long {
+    guard.stop_periodic_message_error = if code == status_long(STATUS_NOERROR) {
         None
     } else {
         Some(code)
@@ -5681,7 +5694,7 @@ exported_fn!(
     /// convention.
     __mock_set_prog_voltage_error(code: c_long) -> c_long {
     let mut guard = state().lock().expect("mock state poisoned");
-    guard.prog_voltage_error = if code == STATUS_NOERROR as c_long {
+    guard.prog_voltage_error = if code == status_long(STATUS_NOERROR) {
         None
     } else {
         Some(code)
@@ -5700,7 +5713,7 @@ exported_fn!(
     /// `set_prog_voltage_error`'s convention.
     __mock_set_become_master_error(code: c_long) -> c_long {
     let mut guard = state().lock().expect("mock state poisoned");
-    guard.become_master_error = if code == STATUS_NOERROR as c_long {
+    guard.become_master_error = if code == status_long(STATUS_NOERROR) {
         None
     } else {
         Some(code)
@@ -5822,7 +5835,7 @@ exported_fn!(
     /// `__mock_reset`), mirroring `set_prog_voltage_error`'s convention.
     __mock_set_j1962_pin_voltage_error(code: c_long) -> c_long {
     let mut guard = state().lock().expect("mock state poisoned");
-    guard.j1962_pin_voltage_error = if code == STATUS_NOERROR as c_long {
+    guard.j1962_pin_voltage_error = if code == status_long(STATUS_NOERROR) {
         None
     } else {
         Some(code)
@@ -5845,7 +5858,7 @@ exported_fn!(
     /// before this override is even checked).
     __mock_set_read_msgs_error(code: c_long) -> c_long {
     let mut guard = state().lock().expect("mock state poisoned");
-    guard.read_msgs_error = if code == STATUS_NOERROR as c_long {
+    guard.read_msgs_error = if code == status_long(STATUS_NOERROR) {
         None
     } else {
         Some(code)
@@ -6112,7 +6125,7 @@ exported_fn!(
     if !out_len.is_null() {
         // SAFETY: `out_len` is non-null (tested in the enclosing `if`); `__mock_get_open_pname`'s caller passes a writable,
         // aligned `u32` there.
-        unsafe { *out_len = data.len() as u32; }
+        unsafe { *out_len = count_u32(data.len()); }
     }
     no_error()
 });
@@ -6211,7 +6224,7 @@ exported_fn!(
         return err_channel();
     };
     let Some(interval) = channel.last_start_periodic_time_interval else {
-        return ERR_INVALID_CHANNEL_ID as c_long;
+        return status_long(ERR_INVALID_CHANNEL_ID);
     };
     // SAFETY: `out_value` was checked non-null above; `__mock_get_last_periodic_time_interval`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = interval; }
@@ -6351,7 +6364,7 @@ exported_fn!(
         return err_channel();
     };
     let Some(data) = channel.fast_init_input.as_ref() else {
-        return ERR_INVALID_CHANNEL_ID as c_long;
+        return status_long(ERR_INVALID_CHANNEL_ID);
     };
     let copy_len = data.len().min(buf_len as usize);
     if !buf.is_null() && copy_len > 0 {
@@ -6363,7 +6376,7 @@ exported_fn!(
     if !out_len.is_null() {
         // SAFETY: `out_len` is non-null (tested in the enclosing `if`); `__mock_get_fast_init_input`'s caller passes a writable,
         // aligned `u32` there.
-        unsafe { *out_len = data.len() as u32; }
+        unsafe { *out_len = count_u32(data.len()); }
     }
     no_error()
 });
@@ -6384,7 +6397,7 @@ exported_fn!(
         return err_channel();
     };
     let Some(address) = channel.five_baud_init_input else {
-        return ERR_INVALID_CHANNEL_ID as c_long;
+        return status_long(ERR_INVALID_CHANNEL_ID);
     };
     if !out_address.is_null() {
         // SAFETY: `out_address` is non-null (tested in the enclosing `if`); `__mock_get_five_baud_init_input`'s
@@ -6553,7 +6566,7 @@ exported_fn!(
     if !out_len.is_null() {
         // SAFETY: `out_len` is non-null (tested in the enclosing `if`); `__mock_get_poll_response`'s caller passes a writable,
         // aligned `u32` there.
-        unsafe { *out_len = channel.poll_response.len() as u32; }
+        unsafe { *out_len = count_u32(channel.poll_response.len()); }
     }
     no_error()
 });
@@ -6583,12 +6596,12 @@ exported_fn!(
         return err_channel();
     };
     let (Some(from), Some(to)) = (channel.written_at.get(from_index), channel.written_at.get(to_index)) else {
-        return ERR_INVALID_CHANNEL_ID as c_long;
+        return status_long(ERR_INVALID_CHANNEL_ID);
     };
     let gap_us = if to >= from {
-        to.duration_since(*from).as_micros() as i64
+        micros_i64(to.duration_since(*from))
     } else {
-        -(from.duration_since(*to).as_micros() as i64)
+        -micros_i64(from.duration_since(*to))
     };
     // SAFETY: `out_us` was checked non-null above; `__mock_get_written_msg_gap_us`'s caller passes a writable, aligned `i64` there.
     unsafe { *out_us = gap_us; }
@@ -6610,7 +6623,7 @@ exported_fn!(
         return err_channel();
     };
     let Some(msg) = channel.written_msgs.get(index) else {
-        return ERR_INVALID_CHANNEL_ID as c_long;
+        return status_long(ERR_INVALID_CHANNEL_ID);
     };
     let copy_len = msg.data.len().min(buf_len as usize);
     if !buf.is_null() && copy_len > 0 {
@@ -6622,7 +6635,7 @@ exported_fn!(
     if !out_len.is_null() {
         // SAFETY: `out_len` is non-null (tested in the enclosing `if`); `__mock_get_written_msg`'s caller passes a writable,
         // aligned `u32` there.
-        unsafe { *out_len = msg.data.len() as u32; }
+        unsafe { *out_len = count_u32(msg.data.len()); }
     }
     no_error()
 });
@@ -6745,7 +6758,7 @@ exported_fn!(
         return err_channel();
     };
     let Some(msg) = channel.written_msgs.get(index) else {
-        return ERR_INVALID_CHANNEL_ID as c_long;
+        return status_long(ERR_INVALID_CHANNEL_ID);
     };
     // SAFETY: `out_value` was checked non-null above; `__mock_get_written_msg_protocol_id`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = msg.protocol_id; }
@@ -6769,7 +6782,7 @@ exported_fn!(
         return err_channel();
     };
     let Some(msg) = channel.written_msgs.get(index) else {
-        return ERR_INVALID_CHANNEL_ID as c_long;
+        return status_long(ERR_INVALID_CHANNEL_ID);
     };
     // SAFETY: `out_value` was checked non-null above; `__mock_get_written_msg_tx_flags`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = msg.tx_flags; }
@@ -6800,7 +6813,7 @@ exported_fn!(
         return err_channel();
     };
     let Some(slot) = channel.repeat_slots.get(&msg_id) else {
-        return ERR_INVALID_MSG_ID as c_long;
+        return status_long(ERR_INVALID_MSG_ID);
     };
     // SAFETY: `out_value` was checked non-null above; `__mock_get_repeat_slot_mask_pattern_tx_flags`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = slot.mask_pattern_tx_flags; }
@@ -6832,7 +6845,7 @@ exported_fn!(
         return err_channel();
     };
     let Some((_, filter)) = channel.filters.get(index) else {
-        return ERR_INVALID_CHANNEL_ID as c_long;
+        return status_long(ERR_INVALID_CHANNEL_ID);
     };
     // SAFETY: `out_value` was checked non-null above; `__mock_get_filter_type`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = filter.filter_type; }
@@ -6854,7 +6867,7 @@ exported_fn!(
         return err_channel();
     };
     let Some((_, filter)) = channel.filters.get(index) else {
-        return ERR_INVALID_CHANNEL_ID as c_long;
+        return status_long(ERR_INVALID_CHANNEL_ID);
     };
     let copy_len = filter.mask.data.len().min(buf_len as usize);
     if !buf.is_null() && copy_len > 0 {
@@ -6866,7 +6879,7 @@ exported_fn!(
     if !out_len.is_null() {
         // SAFETY: `out_len` is non-null (tested in the enclosing `if`); `__mock_get_filter_mask`'s caller passes a writable,
         // aligned `u32` there.
-        unsafe { *out_len = filter.mask.data.len() as u32; }
+        unsafe { *out_len = count_u32(filter.mask.data.len()); }
     }
     no_error()
 });
@@ -6886,7 +6899,7 @@ exported_fn!(
         return err_channel();
     };
     let Some((_, filter)) = channel.filters.get(index) else {
-        return ERR_INVALID_CHANNEL_ID as c_long;
+        return status_long(ERR_INVALID_CHANNEL_ID);
     };
     let copy_len = filter.pattern.data.len().min(buf_len as usize);
     if !buf.is_null() && copy_len > 0 {
@@ -6898,7 +6911,7 @@ exported_fn!(
     if !out_len.is_null() {
         // SAFETY: `out_len` is non-null (tested in the enclosing `if`); `__mock_get_filter_pattern`'s caller passes a writable,
         // aligned `u32` there.
-        unsafe { *out_len = filter.pattern.data.len() as u32; }
+        unsafe { *out_len = count_u32(filter.pattern.data.len()); }
     }
     no_error()
 });
@@ -6920,7 +6933,7 @@ exported_fn!(
         return err_channel();
     };
     let Some((_, filter)) = channel.filters.get(index) else {
-        return ERR_INVALID_CHANNEL_ID as c_long;
+        return status_long(ERR_INVALID_CHANNEL_ID);
     };
     // SAFETY: `out_value` was checked non-null above; `__mock_get_filter_pattern_tx_flags`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = filter.pattern.tx_flags; }
@@ -6950,7 +6963,7 @@ exported_fn!(
         return err_channel();
     };
     let Some((_, filter)) = channel.filters.get(index) else {
-        return ERR_INVALID_CHANNEL_ID as c_long;
+        return status_long(ERR_INVALID_CHANNEL_ID);
     };
     // SAFETY: `out_value` was checked non-null above; `__mock_get_filter_pattern_protocol_id`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = filter.pattern.protocol_id; }
@@ -6973,7 +6986,7 @@ exported_fn!(
         return err_channel();
     };
     let Some((_, filter)) = channel.filters.get(index) else {
-        return ERR_INVALID_CHANNEL_ID as c_long;
+        return status_long(ERR_INVALID_CHANNEL_ID);
     };
     // SAFETY: `out_value` was checked non-null above; `__mock_get_filter_has_flow_control`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = if filter.flow_control.is_some() { 1 } else { 0 }; }
@@ -6997,10 +7010,10 @@ exported_fn!(
         return err_channel();
     };
     let Some((_, filter)) = channel.filters.get(index) else {
-        return ERR_INVALID_CHANNEL_ID as c_long;
+        return status_long(ERR_INVALID_CHANNEL_ID);
     };
     let Some(fc) = &filter.flow_control else {
-        return ERR_INVALID_CHANNEL_ID as c_long;
+        return status_long(ERR_INVALID_CHANNEL_ID);
     };
     let copy_len = fc.data.len().min(buf_len as usize);
     if !buf.is_null() && copy_len > 0 {
@@ -7012,7 +7025,7 @@ exported_fn!(
     if !out_len.is_null() {
         // SAFETY: `out_len` is non-null (tested in the enclosing `if`); `__mock_get_filter_flow_control`'s caller passes a writable,
         // aligned `u32` there.
-        unsafe { *out_len = fc.data.len() as u32; }
+        unsafe { *out_len = count_u32(fc.data.len()); }
     }
     no_error()
 });
@@ -7035,10 +7048,10 @@ exported_fn!(
         return err_channel();
     };
     let Some((_, filter)) = channel.filters.get(index) else {
-        return ERR_INVALID_CHANNEL_ID as c_long;
+        return status_long(ERR_INVALID_CHANNEL_ID);
     };
     let Some(fc) = &filter.flow_control else {
-        return ERR_INVALID_CHANNEL_ID as c_long;
+        return status_long(ERR_INVALID_CHANNEL_ID);
     };
     // SAFETY: `out_value` was checked non-null above; `__mock_get_filter_flow_control_tx_flags`'s caller passes a writable, aligned `u32` there.
     unsafe { *out_value = fc.tx_flags; }
@@ -7552,7 +7565,7 @@ mod tests {
     /// `PassThruIoctl(IOCTL_SET_CONFIG)` with the entries of `entries`.
     fn set_config_entries(channel_id: u32, entries: &mut [SCONFIG]) -> c_long {
         let mut list = SCONFIG_LIST {
-            NumOfParams: entries.len() as u32,
+            NumOfParams: count_u32(entries.len()),
             ConfigPtr: entries.as_mut_ptr(),
         };
         // SAFETY: this ioctl id reads its input as an `SCONFIG_LIST` and takes
@@ -7574,7 +7587,7 @@ mod tests {
     /// entry of `entries`.
     fn get_config_entries(channel_id: u32, entries: &mut [SCONFIG]) -> c_long {
         let mut list = SCONFIG_LIST {
-            NumOfParams: entries.len() as u32,
+            NumOfParams: count_u32(entries.len()),
             ConfigPtr: entries.as_mut_ptr(),
         };
         // SAFETY: this ioctl id reads and updates its input as an
@@ -7598,7 +7611,7 @@ mod tests {
     fn get_protocol_info(protocol_id: u32, params: &mut [SPARAM]) -> c_long {
         let mut input = protocol_id;
         let mut list = SPARAM_LIST {
-            NumOfParams: params.len() as u32,
+            NumOfParams: count_u32(params.len()),
             ParamPtr: params.as_mut_ptr(),
         };
         // SAFETY: this ioctl id reads its input as one `u32` and fills in its
@@ -7621,7 +7634,7 @@ mod tests {
     /// of `params`.
     fn get_device_info(params: &mut [SPARAM]) -> c_long {
         let mut list = SPARAM_LIST {
-            NumOfParams: params.len() as u32,
+            NumOfParams: count_u32(params.len()),
             ParamPtr: params.as_mut_ptr(),
         };
         // SAFETY: this ioctl id takes no input and fills in its output as an
@@ -7668,7 +7681,7 @@ mod tests {
             "ioctl id {ioctl_id:#x} does not take an SBYTE_ARRAY as input"
         );
         let mut input = SBYTE_ARRAY {
-            NumOfBytes: payload.len() as u32,
+            NumOfBytes: count_u32(payload.len()),
             BytePtr: payload.as_mut_ptr(),
         };
         // SAFETY: the assertion above limits `ioctl_id` to ioctls that read
@@ -7903,7 +7916,7 @@ mod tests {
         fn open_returns_mock_device_id() {
             let mut device_id: u32 = 0;
             let rc = open_device(None, &mut device_id);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
             assert_eq!(device_id, MOCK_DEVICE_ID);
             assert_eq!(mock_get_open_count(), 1);
             assert_eq!(
@@ -7919,13 +7932,13 @@ mod tests {
             let pname = std::ffi::CString::new("USB:1").unwrap();
             let mut device_id: u32 = 0;
             let rc = open_device(Some(&pname), &mut device_id);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
             assert_eq!(mock_get_open_count(), 1);
             assert_eq!(mock_get_open_pname(), Some(b"USB:1".to_vec()));
 
             // A second call with a NULL pName overwrites the recorded value.
             let rc2 = open_device(None, &mut device_id);
-            assert_eq!(rc2, STATUS_NOERROR as c_long);
+            assert_eq!(rc2, status_long(STATUS_NOERROR));
             assert_eq!(mock_get_open_count(), 2);
             assert_eq!(mock_get_open_pname(), None);
         }
@@ -7957,7 +7970,7 @@ mod tests {
                 500_000,
                 &mut channel_id,
             );
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
             assert_ne!(channel_id, 0);
         }
     );
@@ -7972,7 +7985,7 @@ mod tests {
                 500_000,
                 &mut channel_id,
             );
-            assert_eq!(rc, ERR_NOT_SUPPORTED as c_long);
+            assert_eq!(rc, status_long(ERR_NOT_SUPPORTED));
         }
     );
 
@@ -7990,7 +8003,7 @@ mod tests {
                 500_000,
                 &mut channel_id,
             );
-            assert_eq!(rc, ERR_NOT_SUPPORTED as c_long);
+            assert_eq!(rc, status_long(ERR_NOT_SUPPORTED));
         }
     );
 
@@ -8012,7 +8025,7 @@ mod tests {
                 500_000,
                 &mut channel_id_b,
             );
-            assert_eq!(rc, ERR_RESOURCE_IN_USE as c_long);
+            assert_eq!(rc, status_long(ERR_RESOURCE_IN_USE));
         }
     );
 
@@ -8034,7 +8047,7 @@ mod tests {
                 500_000,
                 &mut channel_id_b,
             );
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
             assert_ne!(channel_id_a, channel_id_b);
         }
     );
@@ -8063,7 +8076,7 @@ mod tests {
                 500_000,
                 &mut channel_id,
             );
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
         }
     );
 
@@ -8094,7 +8107,8 @@ mod tests {
             let mut num_msgs: u32 = 1;
             let rc = write_msgs(channel_id, &mut msg, &mut num_msgs, 0);
             assert_eq!(
-                rc, STATUS_NOERROR as c_long,
+                rc,
+                status_long(STATUS_NOERROR),
                 "a _CHx channel must never be pin-gated like a _PS channel"
             );
         }
@@ -8141,45 +8155,45 @@ mod tests {
             };
 
             // Unchecked by default: the same pair twice is accepted.
-            assert_eq!(start(0x7E8, 0x7E0), STATUS_NOERROR as c_long);
-            assert_eq!(start(0x7E8, 0x7E0), STATUS_NOERROR as c_long);
+            assert_eq!(start(0x7E8, 0x7E0), status_long(STATUS_NOERROR));
+            assert_eq!(start(0x7E8, 0x7E0), status_long(STATUS_NOERROR));
 
             // SAFETY: `__mock_set_flow_control_filter_checks` takes only plain values and no pointers.
             unsafe { __mock_set_flow_control_filter_checks(3) };
             assert_eq!(
                 start(0x7E8, 0x7E1),
-                ERR_NOT_UNIQUE as c_long,
+                status_long(ERR_NOT_UNIQUE),
                 "pattern in use"
             );
             assert_eq!(
                 start(0x7E9, 0x7E0),
-                ERR_NOT_UNIQUE as c_long,
+                status_long(ERR_NOT_UNIQUE),
                 "request in use"
             );
             assert_eq!(
                 start(0x7E0, 0x7F0),
-                ERR_NOT_UNIQUE as c_long,
+                status_long(ERR_NOT_UNIQUE),
                 "id used in the other role"
             );
             // The two unchecked filters already count toward the cap of three.
-            assert_eq!(start(0x7EA, 0x7E2), STATUS_NOERROR as c_long);
-            assert_eq!(start(0x7EB, 0x7E3), ERR_EXCEEDED_LIMIT as c_long);
+            assert_eq!(start(0x7EA, 0x7E2), status_long(STATUS_NOERROR));
+            assert_eq!(start(0x7EB, 0x7E3), status_long(ERR_EXCEEDED_LIMIT));
 
             // SAFETY: `__mock_set_start_filter_error` takes only plain values and no pointers.
             unsafe {
-                __mock_set_start_filter_error(
-                    j2534_0404_sys::bindings::ERR_DEVICE_NOT_CONNECTED as c_long,
-                )
+                __mock_set_start_filter_error(status_long(
+                    j2534_0404_sys::bindings::ERR_DEVICE_NOT_CONNECTED,
+                ))
             };
             assert_eq!(
                 start(0x7EC, 0x7E4),
-                j2534_0404_sys::bindings::ERR_DEVICE_NOT_CONNECTED as c_long
+                status_long(j2534_0404_sys::bindings::ERR_DEVICE_NOT_CONNECTED)
             );
             // SAFETY: `__mock_set_start_filter_error` takes only plain values and no pointers.
             unsafe { __mock_set_start_filter_error(0) };
             // SAFETY: `__mock_set_flow_control_filter_checks` takes only plain values and no pointers.
             unsafe { __mock_set_flow_control_filter_checks(0) };
-            assert_eq!(start(0x7EC, 0x7E4), STATUS_NOERROR as c_long);
+            assert_eq!(start(0x7EC, 0x7E4), status_long(STATUS_NOERROR));
         }
     );
 
@@ -8201,7 +8215,8 @@ mod tests {
                     &mut filter_id,
                 );
                 assert_eq!(
-                    rc, STATUS_NOERROR as c_long,
+                    rc,
+                    status_long(STATUS_NOERROR),
                     "PASS_FILTER #{i} should succeed"
                 );
             }
@@ -8214,7 +8229,8 @@ mod tests {
                 &mut filter_id,
             );
             assert_eq!(
-                eleventh, ERR_EXCEEDED_LIMIT as c_long,
+                eleventh,
+                status_long(ERR_EXCEEDED_LIMIT),
                 "an 11th PASS_FILTER must be rejected, matching the advertised max of 10"
             );
 
@@ -8228,7 +8244,8 @@ mod tests {
                 &mut filter_id,
             );
             assert_eq!(
-                block_rc, STATUS_NOERROR as c_long,
+                block_rc,
+                status_long(STATUS_NOERROR),
                 "BLOCK_FILTER must not be blocked by PASS_FILTER's count"
             );
 
@@ -8245,7 +8262,8 @@ mod tests {
                     &mut filter_id,
                 );
                 assert_eq!(
-                    rc, STATUS_NOERROR as c_long,
+                    rc,
+                    status_long(STATUS_NOERROR),
                     "FLOW_CONTROL_FILTER #{i} should not be capped"
                 );
             }
@@ -8274,7 +8292,7 @@ mod tests {
             let mut rx = zeroed_msg();
             let mut rx_count = 1u32;
             let rc = read_msgs(channel_id, &mut rx, &mut rx_count, 0);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
             assert_eq!(rx_count, 1);
             assert_eq!(rx.DataSize, 4);
             assert_eq!(&rx.Data[..4], &[0xAA, 0xBB, 0xCC, 0xDD]);
@@ -8288,7 +8306,7 @@ mod tests {
             let mut rx = zeroed_msg();
             let mut count = 1u32;
             let rc = read_msgs(channel_id, &mut rx, &mut count, 0);
-            assert_eq!(rc, ERR_BUFFER_EMPTY as c_long);
+            assert_eq!(rc, status_long(ERR_BUFFER_EMPTY));
             assert_eq!(count, 0);
         }
     );
@@ -8306,7 +8324,7 @@ mod tests {
             let mut rx = zeroed_msg();
             let mut count = 1u32;
             let rc = read_msgs(channel_id, &mut rx, &mut count, 0);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
             assert_eq!(count, 1);
             assert_eq!(rx.DataSize, 3);
             assert_eq!(&rx.Data[..3], &[0x01, 0x02, 0x03]);
@@ -8388,8 +8406,8 @@ mod tests {
                     api.as_mut_ptr(),
                 )
             };
-            assert_eq!(rc, STATUS_NOERROR as c_long);
-            let api_bytes: Vec<u8> = api.iter().take(5).map(|&b| b as u8).collect();
+            assert_eq!(rc, status_long(STATUS_NOERROR));
+            let api_bytes: Vec<u8> = api.iter().take(5).map(|&b| b.to_ne_bytes()[0]).collect();
             assert_eq!(&api_bytes, b"04.04");
         }
     );
@@ -8400,7 +8418,7 @@ mod tests {
             // as "no name" without reading it and returns before writing through
             // a null `pDeviceID`, so nothing is dereferenced.
             let rc = unsafe { PassThruOpen(std::ptr::null_mut(), std::ptr::null_mut()) };
-            assert_eq!(rc, ERR_NULL_PARAMETER as c_long);
+            assert_eq!(rc, status_long(ERR_NULL_PARAMETER));
         }
     );
 
@@ -8425,11 +8443,11 @@ mod tests {
             connect_channel(MOCK_DEVICE_ID, 5, 0, 500_000, &mut channel_id);
 
             let rc = ioctl_null_args(channel_id, IOCTL_FIVE_BAUD_INIT);
-            assert_eq!(rc, ERR_NOT_SUPPORTED as c_long);
+            assert_eq!(rc, status_long(ERR_NOT_SUPPORTED));
             assert_eq!(mock_get_five_baud_init_count(), 0);
 
             let rc = ioctl_null_args(channel_id, IOCTL_FAST_INIT);
-            assert_eq!(rc, ERR_NOT_SUPPORTED as c_long);
+            assert_eq!(rc, status_long(ERR_NOT_SUPPORTED));
             assert_eq!(mock_get_fast_init_count(), 0);
         }
     );
@@ -8442,7 +8460,7 @@ mod tests {
                 connect_channel(MOCK_DEVICE_ID, protocol_id, 0, 10_400, &mut channel_id);
 
                 let rc = ioctl_null_args(channel_id, IOCTL_FIVE_BAUD_INIT);
-                assert_eq!(rc, STATUS_NOERROR as c_long);
+                assert_eq!(rc, status_long(STATUS_NOERROR));
                 assert_eq!(mock_get_five_baud_init_count(), 1);
             }
         }
@@ -8458,7 +8476,7 @@ mod tests {
                 connect_channel(MOCK_DEVICE_ID, protocol_id, 0, 10_400, &mut channel_id);
 
                 let rc = ioctl_null_args(channel_id, IOCTL_FAST_INIT);
-                assert_eq!(rc, STATUS_NOERROR as c_long);
+                assert_eq!(rc, status_long(STATUS_NOERROR));
                 assert_eq!(mock_get_fast_init_count(), 1);
             }
         }
@@ -8482,11 +8500,15 @@ mod tests {
                 connect_channel(MOCK_DEVICE_ID, protocol_id, 0, 10_400, &mut channel_id);
                 assert_eq!(
                     set_j1962_pins(channel_id, 0x0000_0F07),
-                    STATUS_NOERROR as c_long
+                    status_long(STATUS_NOERROR)
                 );
 
                 let rc = ioctl_null_args(channel_id, IOCTL_FIVE_BAUD_INIT);
-                assert_eq!(rc, STATUS_NOERROR as c_long, "protocol id {protocol_id:#x}");
+                assert_eq!(
+                    rc,
+                    status_long(STATUS_NOERROR),
+                    "protocol id {protocol_id:#x}"
+                );
                 assert_eq!(mock_get_five_baud_init_count(), 1);
             }
         }
@@ -8507,7 +8529,8 @@ mod tests {
 
                 let rc = ioctl_null_args(channel_id, IOCTL_FIVE_BAUD_INIT);
                 assert_eq!(
-                    rc, ERR_PIN_INVALID as c_long,
+                    rc,
+                    status_long(ERR_PIN_INVALID),
                     "protocol id {protocol_id:#x}: 5-baud init on unassigned pins must be rejected"
                 );
                 assert_eq!(mock_get_five_baud_init_count(), 0);
@@ -8523,11 +8546,15 @@ mod tests {
                 connect_channel(MOCK_DEVICE_ID, protocol_id, 0, 10_400, &mut channel_id);
                 assert_eq!(
                     set_j1962_pins(channel_id, 0x0000_0F07),
-                    STATUS_NOERROR as c_long
+                    status_long(STATUS_NOERROR)
                 );
 
                 let rc = ioctl_null_args(channel_id, IOCTL_FAST_INIT);
-                assert_eq!(rc, STATUS_NOERROR as c_long, "protocol id {protocol_id:#x}");
+                assert_eq!(
+                    rc,
+                    status_long(STATUS_NOERROR),
+                    "protocol id {protocol_id:#x}"
+                );
                 assert_eq!(mock_get_fast_init_count(), 1);
             }
         }
@@ -8545,7 +8572,8 @@ mod tests {
 
                 let rc = ioctl_null_args(channel_id, IOCTL_FAST_INIT);
                 assert_eq!(
-                    rc, ERR_PIN_INVALID as c_long,
+                    rc,
+                    status_long(ERR_PIN_INVALID),
                     "protocol id {protocol_id:#x}: fast init on unassigned pins must be rejected"
                 );
                 assert_eq!(mock_get_fast_init_count(), 0);
@@ -8566,7 +8594,11 @@ mod tests {
                     Supported: 0,
                 }];
                 let rc = get_protocol_info(protocol_id, &mut params);
-                assert_eq!(rc, STATUS_NOERROR as c_long, "protocol id {protocol_id:#x}");
+                assert_eq!(
+                    rc,
+                    status_long(STATUS_NOERROR),
+                    "protocol id {protocol_id:#x}"
+                );
                 assert_eq!(params[0].Value, 4128, "protocol id {protocol_id:#x}");
                 assert_eq!(params[0].Supported, 1, "protocol id {protocol_id:#x}");
             }
@@ -8595,12 +8627,17 @@ mod tests {
                 }];
                 let rc = get_protocol_info(protocol_id, &mut params);
                 if should_succeed {
-                    assert_eq!(rc, STATUS_NOERROR as c_long, "protocol id {protocol_id:#x}");
+                    assert_eq!(
+                        rc,
+                        status_long(STATUS_NOERROR),
+                        "protocol id {protocol_id:#x}"
+                    );
                     assert_eq!(params[0].Value, 4128, "protocol id {protocol_id:#x}");
                     assert_eq!(params[0].Supported, 1, "protocol id {protocol_id:#x}");
                 } else {
                     assert_eq!(
-                        rc, ERR_INVALID_PROTOCOL_ID as c_long,
+                        rc,
+                        status_long(ERR_INVALID_PROTOCOL_ID),
                         "protocol id {protocol_id:#x}"
                     );
                 }
@@ -8642,7 +8679,11 @@ mod tests {
                     Supported: 0,
                 }];
                 let rc = get_protocol_info(protocol_id, &mut params);
-                assert_eq!(rc, STATUS_NOERROR as c_long, "protocol id {protocol_id:#x}");
+                assert_eq!(
+                    rc,
+                    status_long(STATUS_NOERROR),
+                    "protocol id {protocol_id:#x}"
+                );
                 assert_eq!(
                     params[0].Value, expected_max_length,
                     "protocol id {protocol_id:#x}"
@@ -8687,7 +8728,8 @@ mod tests {
             let mut num = 1u32;
             let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
-                write_rc, ERR_PIN_INVALID as c_long,
+                write_rc,
+                status_long(ERR_PIN_INVALID),
                 "write on an unassigned-pins _PS channel must be rejected"
             );
 
@@ -8695,7 +8737,8 @@ mod tests {
             let mut rx_count = 1u32;
             let read_rc = read_msgs(channel_id, &mut rx, &mut rx_count, 0);
             assert_eq!(
-                read_rc, ERR_PIN_INVALID as c_long,
+                read_rc,
+                status_long(ERR_PIN_INVALID),
                 "read on an unassigned-pins _PS channel must be rejected, not ERR_BUFFER_EMPTY"
             );
 
@@ -8711,7 +8754,8 @@ mod tests {
                 &mut filter_id,
             );
             assert_eq!(
-                filter_rc, ERR_PIN_INVALID as c_long,
+                filter_rc,
+                status_long(ERR_PIN_INVALID),
                 "filter install on an unassigned-pins _PS channel must be rejected"
             );
 
@@ -8721,7 +8765,8 @@ mod tests {
             let mut periodic_id: u32 = 0;
             let periodic_rc = start_periodic(channel_id, &mut periodic_msg, &mut periodic_id, 100);
             assert_eq!(
-                periodic_rc, ERR_PIN_INVALID as c_long,
+                periodic_rc,
+                status_long(ERR_PIN_INVALID),
                 "periodic-message start on an unassigned-pins _PS channel must be rejected"
             );
         }
@@ -8733,7 +8778,7 @@ mod tests {
             connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN_PS, 0, 500_000, &mut channel_id);
 
             let set_rc = set_j1962_pins(channel_id, 0x0000_030B);
-            assert_eq!(set_rc, STATUS_NOERROR as c_long);
+            assert_eq!(set_rc, status_long(STATUS_NOERROR));
 
             let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_CAN_PS;
@@ -8742,7 +8787,8 @@ mod tests {
             let mut num = 1u32;
             let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
-                write_rc, STATUS_NOERROR as c_long,
+                write_rc,
+                status_long(STATUS_NOERROR),
                 "write must succeed once pins are assigned"
             );
 
@@ -8752,7 +8798,7 @@ mod tests {
             let mut rx = zeroed_msg();
             let mut rx_count = 1u32;
             let read_rc = read_msgs(channel_id, &mut rx, &mut rx_count, 0);
-            assert_eq!(read_rc, ERR_BUFFER_EMPTY as c_long);
+            assert_eq!(read_rc, status_long(ERR_BUFFER_EMPTY));
 
             let mut mask = zeroed_msg();
             let mut pattern = zeroed_msg();
@@ -8765,14 +8811,14 @@ mod tests {
                 None,
                 &mut filter_id,
             );
-            assert_eq!(filter_rc, STATUS_NOERROR as c_long);
+            assert_eq!(filter_rc, status_long(STATUS_NOERROR));
 
             let mut periodic_msg = zeroed_msg();
             periodic_msg.ProtocolID = PROTOCOL_CAN_PS;
             periodic_msg.DataSize = 2;
             let mut periodic_id: u32 = 0;
             let periodic_rc = start_periodic(channel_id, &mut periodic_msg, &mut periodic_id, 100);
-            assert_eq!(periodic_rc, STATUS_NOERROR as c_long);
+            assert_eq!(periodic_rc, status_long(STATUS_NOERROR));
         }
     );
 
@@ -8792,7 +8838,7 @@ mod tests {
             &mut channel_id,
         );
         let set_rc = set_j1962_pins(channel_id, 0x0000_0604);
-        assert_eq!(set_rc, STATUS_NOERROR as c_long);
+        assert_eq!(set_rc, status_long(STATUS_NOERROR));
         channel_id
     }
 
@@ -8811,7 +8857,7 @@ mod tests {
         let mut msg = zeroed_msg();
         let mut count = 1u32;
         let rc = read_msgs(channel_id, &mut msg, &mut count, 0);
-        if rc != STATUS_NOERROR as c_long || count == 0 {
+        if rc != status_long(STATUS_NOERROR) || count == 0 {
             return None;
         }
         let len = (msg.DataSize as usize).min(msg.Data.len());
@@ -8823,11 +8869,11 @@ mod tests {
             let channel_id = connect_j1939_channel_with_pins();
             assert_eq!(
                 protect_j1939_addr(channel_id, 254, [1; 8]),
-                ERR_INVALID_IOCTL_VALUE as c_long
+                status_long(ERR_INVALID_IOCTL_VALUE)
             );
             assert_eq!(
                 protect_j1939_addr(channel_id, 255, [1; 8]),
-                ERR_INVALID_IOCTL_VALUE as c_long
+                status_long(ERR_INVALID_IOCTL_VALUE)
             );
             // Neither rejected attempt should have queued an indication.
             assert!(read_one_msg(channel_id).is_none());
@@ -8838,7 +8884,7 @@ mod tests {
         fn protect_j1939_addr_default_success_pushes_claimed_indication() {
             let channel_id = connect_j1939_channel_with_pins();
             let rc = protect_j1939_addr(channel_id, 0x80, [1, 2, 3, 4, 5, 6, 7, 8]);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
 
             let (rx_status, data) =
                 read_one_msg(channel_id).expect("a CLAIMED indication should be queued");
@@ -8856,10 +8902,10 @@ mod tests {
             let channel_id = connect_j1939_channel_with_pins();
             // SAFETY: `__mock_set_j1939_claim_lost` takes only plain values and no pointers.
             let backdoor_rc = unsafe { __mock_set_j1939_claim_lost(1) };
-            assert_eq!(backdoor_rc, STATUS_NOERROR as c_long);
+            assert_eq!(backdoor_rc, status_long(STATUS_NOERROR));
 
             let rc = protect_j1939_addr(channel_id, 0x81, [1; 8]);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
 
             let (rx_status, data) =
                 read_one_msg(channel_id).expect("a LOST indication should be queued");
@@ -8879,7 +8925,7 @@ mod tests {
             msg.Data[3] = 0x81;
             let mut num = 1u32;
             let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
-            assert_eq!(write_rc, ERR_ADDRESS_NOT_CLAIMED as c_long);
+            assert_eq!(write_rc, status_long(ERR_ADDRESS_NOT_CLAIMED));
         }
     );
 
@@ -8889,12 +8935,12 @@ mod tests {
             // SAFETY: `__mock_set_j1939_claim_lost_count` takes only plain
             // values and no pointers.
             let count_rc = unsafe { __mock_set_j1939_claim_lost_count(1) };
-            assert_eq!(count_rc, STATUS_NOERROR as c_long);
+            assert_eq!(count_rc, status_long(STATUS_NOERROR));
 
             // A cancel does not use up the count.
             assert_eq!(
                 protect_j1939_addr(channel_id, 0x80, [0; 8]),
-                STATUS_NOERROR as c_long
+                status_long(STATUS_NOERROR)
             );
             // SAFETY: `__mock_get_j1939_claim_lost_remaining` takes no pointers.
             let remaining = unsafe { __mock_get_j1939_claim_lost_remaining() };
@@ -8902,7 +8948,7 @@ mod tests {
 
             assert_eq!(
                 protect_j1939_addr(channel_id, 0x80, [1; 8]),
-                STATUS_NOERROR as c_long
+                status_long(STATUS_NOERROR)
             );
             let (rx_status, data) = read_one_msg(channel_id).expect("first attempt indication");
             assert_eq!(
@@ -8916,7 +8962,7 @@ mod tests {
 
             assert_eq!(
                 protect_j1939_addr(channel_id, 0x81, [1; 8]),
-                STATUS_NOERROR as c_long
+                status_long(STATUS_NOERROR)
             );
             let (rx_status, data) = read_one_msg(channel_id).expect("second attempt indication");
             assert_eq!(
@@ -8946,7 +8992,7 @@ mod tests {
             // SAFETY: the call takes no arguments and only resets the mock's
             // state under its own mutex.
             let reset_rc = unsafe { __mock_reset() };
-            assert_eq!(reset_rc, STATUS_NOERROR as c_long);
+            assert_eq!(reset_rc, status_long(STATUS_NOERROR));
             assert_eq!(
                 stop_on_this_thread(),
                 before + 1,
@@ -8960,13 +9006,13 @@ mod tests {
             let channel_id = connect_j1939_channel_with_pins();
             assert_eq!(
                 protect_j1939_addr(channel_id, 0x82, [1; 8]),
-                STATUS_NOERROR as c_long
+                status_long(STATUS_NOERROR)
             );
             // Drain the CLAIMED indication the successful claim above queued.
             assert!(read_one_msg(channel_id).is_some());
 
             let cancel_rc = protect_j1939_addr(channel_id, 0x82, [0; 8]);
-            assert_eq!(cancel_rc, STATUS_NOERROR as c_long);
+            assert_eq!(cancel_rc, status_long(STATUS_NOERROR));
             // A cancel is not itself an indication -- nothing new queued.
             assert!(read_one_msg(channel_id).is_none());
 
@@ -8978,7 +9024,7 @@ mod tests {
             msg.Data[3] = 0x82;
             let mut num = 1u32;
             let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
-            assert_eq!(write_rc, ERR_ADDRESS_NOT_CLAIMED as c_long);
+            assert_eq!(write_rc, status_long(ERR_ADDRESS_NOT_CLAIMED));
         }
     );
 
@@ -8987,7 +9033,7 @@ mod tests {
             let channel_id = connect_j1939_channel_with_pins();
             assert_eq!(
                 protect_j1939_addr(channel_id, 0x83, [1; 8]),
-                STATUS_NOERROR as c_long
+                status_long(STATUS_NOERROR)
             );
             assert!(read_one_msg(channel_id).is_some());
 
@@ -8997,7 +9043,7 @@ mod tests {
             msg.Data[3] = 0x83; // claimed source address
             let mut num = 1u32;
             let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
-            assert_eq!(write_rc, STATUS_NOERROR as c_long);
+            assert_eq!(write_rc, status_long(STATUS_NOERROR));
         }
     );
 
@@ -9013,7 +9059,7 @@ mod tests {
             msg.Data[3] = 0x99; // never claimed
             let mut num = 1u32;
             let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
-            assert_eq!(write_rc, STATUS_NOERROR as c_long);
+            assert_eq!(write_rc, status_long(STATUS_NOERROR));
         }
     );
 
@@ -9040,7 +9086,7 @@ mod tests {
                 250_000,
                 &mut channel_id,
             );
-            assert_eq!(connect_rc, STATUS_NOERROR as c_long);
+            assert_eq!(connect_rc, status_long(STATUS_NOERROR));
 
             let mut msg = zeroed_msg();
             msg.ProtocolID = PROTOCOL_J1939_CH1;
@@ -9048,7 +9094,7 @@ mod tests {
             msg.Data[3] = 0x84; // never claimed on this channel
             let mut num = 1u32;
             let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
-            assert_eq!(write_rc, ERR_ADDRESS_NOT_CLAIMED as c_long);
+            assert_eq!(write_rc, status_long(ERR_ADDRESS_NOT_CLAIMED));
         }
     );
 
@@ -9066,7 +9112,7 @@ mod tests {
             &mut channel_id,
         );
         let set_rc = set_j1962_pins(channel_id, 0x0000_060E);
-        assert_eq!(set_rc, STATUS_NOERROR as c_long);
+        assert_eq!(set_rc, status_long(STATUS_NOERROR));
         channel_id
     }
 
@@ -9103,7 +9149,7 @@ mod tests {
         fn tp20_request_connection_success_pushes_established_indication() {
             let channel_id = connect_tp2_0_channel_with_pins();
             let rc = tp20_request_connection(channel_id, 0x0000_0700, 0x10, 0x300, 0x321, 1);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
 
             let (rx_status, data) = read_one_msg(channel_id)
                 .expect("a CONNECTION_ESTABLISHED indication should be queued");
@@ -9125,12 +9171,12 @@ mod tests {
             let channel_id = connect_tp2_0_channel_with_pins();
             for rx_id in [0x100u16, 0x101, 0x102, 0x103] {
                 let rc = tp20_request_connection(channel_id, 0x700, 0x10, 0x300, rx_id, 1);
-                assert_eq!(rc, STATUS_NOERROR as c_long);
+                assert_eq!(rc, status_long(STATUS_NOERROR));
                 assert!(read_one_msg(channel_id).is_some());
             }
 
             let rc = tp20_request_connection(channel_id, 0x700, 0x10, 0x300, 0x104, 1);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
             let (rx_status, data) =
                 read_one_msg(channel_id).expect("a CONNECTION_LOST indication should be queued");
             assert_eq!(rx_status & RX_FLAG_CONNECTION_LOST, RX_FLAG_CONNECTION_LOST);
@@ -9145,12 +9191,12 @@ mod tests {
             let channel_id = connect_tp2_0_channel_with_pins();
             assert_eq!(
                 tp20_request_connection(channel_id, 0x700, 0x10, 0x300, 0x200, 1),
-                STATUS_NOERROR as c_long
+                status_long(STATUS_NOERROR)
             );
             assert!(read_one_msg(channel_id).is_some());
 
             let rc = tp20_teardown_connection(channel_id, 0x200);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
             let (rx_status, data) =
                 read_one_msg(channel_id).expect("a CONNECTION_LOST indication should be queued");
             assert_eq!(rx_status & RX_FLAG_CONNECTION_LOST, RX_FLAG_CONNECTION_LOST);
@@ -9159,7 +9205,7 @@ mod tests {
             // A second teardown for the same RX-ID no longer matches a slot.
             assert_eq!(
                 tp20_teardown_connection(channel_id, 0x200),
-                ERR_INVALID_IOCTL_VALUE as c_long
+                status_long(ERR_INVALID_IOCTL_VALUE)
             );
         }
     );
@@ -9177,7 +9223,7 @@ mod tests {
             let channel_id = connect_tp2_0_channel_with_pins();
             assert_eq!(
                 tp20_request_connection(channel_id, 0x700, 0x10, 0x300, 0x200, 1),
-                STATUS_NOERROR as c_long
+                status_long(STATUS_NOERROR)
             );
             assert!(read_one_msg(channel_id).is_some());
 
@@ -9187,7 +9233,7 @@ mod tests {
                 .tp20_no_indication = true;
 
             let rc = tp20_teardown_connection(channel_id, 0x200);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
             assert!(
                 read_one_msg(channel_id).is_none(),
                 "no CONNECTION_LOST indication should be queued while tp20_no_indication is armed"
@@ -9198,7 +9244,7 @@ mod tests {
             // either -- only the slot-freeing half is being pinned here).
             assert_eq!(
                 tp20_request_connection(channel_id, 0x700, 0x10, 0x300, 0x200, 1),
-                STATUS_NOERROR as c_long
+                status_long(STATUS_NOERROR)
             );
             assert!(read_one_msg(channel_id).is_none());
 
@@ -9214,7 +9260,7 @@ mod tests {
             let channel_id = connect_tp2_0_channel_with_pins();
             let mut payload = [0u8; 2];
             let rc = ioctl_byte_array(channel_id, IOCTL_TEARDOWN_CONNECTION, &mut payload);
-            assert_eq!(rc, ERR_INVALID_IOCTL_VALUE as c_long);
+            assert_eq!(rc, status_long(ERR_INVALID_IOCTL_VALUE));
         }
     );
 
@@ -9223,7 +9269,7 @@ mod tests {
             let channel_id = connect_tp2_0_channel_with_pins();
             assert_eq!(
                 tp20_request_connection(channel_id, 0x700, 0x10, 0x300, 0x321, 1),
-                STATUS_NOERROR as c_long
+                status_long(STATUS_NOERROR)
             );
             assert!(read_one_msg(channel_id).is_some());
 
@@ -9234,7 +9280,7 @@ mod tests {
             // (0x1000_0321) above.
             let mut num = 1u32;
             let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
-            assert_eq!(write_rc, ERR_NO_CONNECTION_ESTABLISHED as c_long);
+            assert_eq!(write_rc, status_long(ERR_NO_CONNECTION_ESTABLISHED));
         }
     );
 
@@ -9243,7 +9289,7 @@ mod tests {
             let channel_id = connect_tp2_0_channel_with_pins();
             assert_eq!(
                 tp20_request_connection(channel_id, 0x700, 0x10, 0x300, 0x321, 1),
-                STATUS_NOERROR as c_long
+                status_long(STATUS_NOERROR)
             );
             assert!(read_one_msg(channel_id).is_some());
 
@@ -9253,7 +9299,7 @@ mod tests {
             msg.Data[0..4].copy_from_slice(&0x1000_0321u32.to_be_bytes());
             let mut num = 1u32;
             let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
-            assert_eq!(write_rc, STATUS_NOERROR as c_long);
+            assert_eq!(write_rc, status_long(STATUS_NOERROR));
         }
     );
 
@@ -9268,7 +9314,8 @@ mod tests {
             let mut num = 1u32;
             let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
-                write_rc, ERR_INVALID_MSG as c_long,
+                write_rc,
+                status_long(ERR_INVALID_MSG),
                 "Data[0] outside 0xF0-0xFF with the broadcast flag set must be rejected"
             );
         }
@@ -9284,7 +9331,7 @@ mod tests {
             msg.Data[0..4].copy_from_slice(&[0xF3, 0x01, 0x02, 0x03]);
             let mut num = 1u32;
             let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
-            assert_eq!(write_rc, STATUS_NOERROR as c_long);
+            assert_eq!(write_rc, status_long(STATUS_NOERROR));
 
             let written = state()
                 .lock()
@@ -9324,7 +9371,7 @@ mod tests {
             msg.Data[0..3].copy_from_slice(&[0x05, 0x01, 0x02]);
             let mut periodic_id = 0u32;
             let rc = start_periodic(channel_id, &mut msg, &mut periodic_id, 100);
-            assert_eq!(rc, ERR_INVALID_MSG as c_long);
+            assert_eq!(rc, status_long(ERR_INVALID_MSG));
         }
     );
 
@@ -9338,7 +9385,7 @@ mod tests {
             msg.Data[0..4].copy_from_slice(&[0xFF, 0x10, 0x20, 0x30]);
             let mut periodic_id = 0u32;
             let rc = start_periodic(channel_id, &mut msg, &mut periodic_id, 100);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
             assert_ne!(periodic_id, 0);
 
             let guard = state().lock().expect("mock state poisoned");
@@ -9363,11 +9410,12 @@ mod tests {
             connect_channel(MOCK_DEVICE_ID, PROTOCOL_CAN_PS, 0, 500_000, &mut channel_id);
 
             let first_rc = set_j1962_pins(channel_id, 0x0000_030B);
-            assert_eq!(first_rc, STATUS_NOERROR as c_long);
+            assert_eq!(first_rc, status_long(STATUS_NOERROR));
 
             let second_rc = set_j1962_pins(channel_id, 0x0000_0402);
             assert_eq!(
-                second_rc, ERR_CHANNEL_IN_USE as c_long,
+                second_rc,
+                status_long(ERR_CHANNEL_IN_USE),
                 "pins are bound exactly once per channel until teardown (clause 6.3.3.2)"
             );
             // The rejected second call must not have overwritten the
@@ -9392,7 +9440,8 @@ mod tests {
 
             let set_rc = set_j1962_pins(channel_id, 0);
             assert_eq!(
-                set_rc, STATUS_NOERROR as c_long,
+                set_rc,
+                status_long(STATUS_NOERROR),
                 "SET_CONFIG itself succeeds -- clause 6.3.3.2's sentinel is a valid value to \
                  write, it just doesn't count as a real pin assignment"
             );
@@ -9404,7 +9453,8 @@ mod tests {
             let mut num = 1u32;
             let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
-                write_rc, ERR_PIN_INVALID as c_long,
+                write_rc,
+                status_long(ERR_PIN_INVALID),
                 "the zero sentinel must not have marked pins assigned -- I/O still rejected"
             );
 
@@ -9412,12 +9462,13 @@ mod tests {
             // the sentinel call bound nothing.
             let real_rc = set_j1962_pins(channel_id, 0x0000_030B);
             assert_eq!(
-                real_rc, STATUS_NOERROR as c_long,
+                real_rc,
+                status_long(STATUS_NOERROR),
                 "a real pin assignment after the sentinel call must still succeed, not be \
                  rejected as ERR_CHANNEL_IN_USE"
             );
             let write_rc2 = write_msgs(channel_id, &mut msg, &mut num, 0);
-            assert_eq!(write_rc2, STATUS_NOERROR as c_long);
+            assert_eq!(write_rc2, status_long(STATUS_NOERROR));
         }
     );
 
@@ -9438,7 +9489,8 @@ mod tests {
             let mut num = 1u32;
             let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
-                write_rc, STATUS_NOERROR as c_long,
+                write_rc,
+                status_long(STATUS_NOERROR),
                 "a non-_PS channel must never be pin-gated"
             );
 
@@ -9446,13 +9498,15 @@ mod tests {
             let mut rx_count = 1u32;
             let read_rc = read_msgs(channel_id, &mut rx, &mut rx_count, 0);
             assert_eq!(
-                read_rc, ERR_BUFFER_EMPTY as c_long,
+                read_rc,
+                status_long(ERR_BUFFER_EMPTY),
                 "a non-_PS channel must never be pin-gated"
             );
 
             let set_rc = set_j1962_pins(channel_id, 0x0000_030B);
             assert_eq!(
-                set_rc, ERR_CHANNEL_IN_USE as c_long,
+                set_rc,
+                status_long(ERR_CHANNEL_IN_USE),
                 "CONFIG_J1962_PINS on a non-_PS channel is treated as already-assigned"
             );
         }
@@ -9478,16 +9532,18 @@ mod tests {
 
             let pins_rc = set_j1962_pins(channel_id, 0x0000_060E);
             assert_eq!(
-                pins_rc, ERR_FAILED as c_long,
+                pins_rc,
+                status_long(ERR_FAILED),
                 "CONFIG_J1962_PINS before CONFIG_FD_CAN_DATA_PHASE_RATE must fail ERR_FAILED"
             );
 
             let rate_rc = set_single_config(channel_id, CONFIG_FD_CAN_DATA_PHASE_RATE, 2_000_000);
-            assert_eq!(rate_rc, STATUS_NOERROR as c_long);
+            assert_eq!(rate_rc, status_long(STATUS_NOERROR));
 
             let pins_rc2 = set_j1962_pins(channel_id, 0x0000_060E);
             assert_eq!(
-                pins_rc2, STATUS_NOERROR as c_long,
+                pins_rc2,
+                status_long(STATUS_NOERROR),
                 "CONFIG_J1962_PINS must succeed once CONFIG_FD_CAN_DATA_PHASE_RATE is set"
             );
         }
@@ -9507,9 +9563,9 @@ mod tests {
                 &mut fd_channel_id,
             );
             let bit_sample_rc = set_single_config(fd_channel_id, CONFIG_BIT_SAMPLE_POINT, 80);
-            assert_eq!(bit_sample_rc, ERR_NOT_SUPPORTED as c_long);
+            assert_eq!(bit_sample_rc, status_long(ERR_NOT_SUPPORTED));
             let sync_jump_rc = set_single_config(fd_channel_id, CONFIG_SYNC_JUMP_WIDTH, 15);
-            assert_eq!(sync_jump_rc, ERR_NOT_SUPPORTED as c_long);
+            assert_eq!(sync_jump_rc, status_long(ERR_NOT_SUPPORTED));
 
             let mut can_channel_id: u32 = 0;
             connect_channel(
@@ -9520,9 +9576,9 @@ mod tests {
                 &mut can_channel_id,
             );
             let can_bit_sample_rc = set_single_config(can_channel_id, CONFIG_BIT_SAMPLE_POINT, 80);
-            assert_eq!(can_bit_sample_rc, STATUS_NOERROR as c_long);
+            assert_eq!(can_bit_sample_rc, status_long(STATUS_NOERROR));
             let can_sync_jump_rc = set_single_config(can_channel_id, CONFIG_SYNC_JUMP_WIDTH, 15);
-            assert_eq!(can_sync_jump_rc, STATUS_NOERROR as c_long);
+            assert_eq!(can_sync_jump_rc, status_long(STATUS_NOERROR));
         }
     );
 
@@ -9547,18 +9603,20 @@ mod tests {
             let mut num = 1u32;
             let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
-                write_rc, ERR_PIN_INVALID as c_long,
+                write_rc,
+                status_long(ERR_PIN_INVALID),
                 "write on an unassigned-pins FD_CAN_PS channel must be rejected"
             );
 
             let rate_rc = set_single_config(channel_id, CONFIG_FD_CAN_DATA_PHASE_RATE, 2_000_000);
-            assert_eq!(rate_rc, STATUS_NOERROR as c_long);
+            assert_eq!(rate_rc, status_long(STATUS_NOERROR));
             let pins_rc = set_j1962_pins(channel_id, 0x0000_060E);
-            assert_eq!(pins_rc, STATUS_NOERROR as c_long);
+            assert_eq!(pins_rc, status_long(STATUS_NOERROR));
 
             let write_rc2 = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
-                write_rc2, STATUS_NOERROR as c_long,
+                write_rc2,
+                status_long(STATUS_NOERROR),
                 "write must succeed once pins are assigned"
             );
         }
@@ -9598,7 +9656,8 @@ mod tests {
             let mut num = 1u32;
             let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
-                write_rc, ERR_PIN_INVALID as c_long,
+                write_rc,
+                status_long(ERR_PIN_INVALID),
                 "write on a _CHx FD channel with no data-phase rate set must be rejected"
             );
 
@@ -9606,7 +9665,8 @@ mod tests {
             let mut rx_count = 1u32;
             let read_rc = read_msgs(channel_id, &mut rx, &mut rx_count, 0);
             assert_eq!(
-                read_rc, ERR_PIN_INVALID as c_long,
+                read_rc,
+                status_long(ERR_PIN_INVALID),
                 "read on a _CHx FD channel with no data-phase rate set must be rejected, not \
                  ERR_BUFFER_EMPTY"
             );
@@ -9623,7 +9683,8 @@ mod tests {
                 &mut filter_id,
             );
             assert_eq!(
-                filter_rc, ERR_PIN_INVALID as c_long,
+                filter_rc,
+                status_long(ERR_PIN_INVALID),
                 "filter install on a _CHx FD channel with no data-phase rate set must be rejected"
             );
 
@@ -9633,22 +9694,25 @@ mod tests {
             let mut periodic_id: u32 = 0;
             let periodic_rc = start_periodic(channel_id, &mut periodic_msg, &mut periodic_id, 100);
             assert_eq!(
-                periodic_rc, ERR_PIN_INVALID as c_long,
+                periodic_rc,
+                status_long(ERR_PIN_INVALID),
                 "periodic-message start on a _CHx FD channel with no data-phase rate set must be \
                  rejected"
             );
 
             let rate_rc = set_single_config(channel_id, CONFIG_FD_CAN_DATA_PHASE_RATE, 2_000_000);
-            assert_eq!(rate_rc, STATUS_NOERROR as c_long);
+            assert_eq!(rate_rc, status_long(STATUS_NOERROR));
 
             let write_rc2 = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
-                write_rc2, STATUS_NOERROR as c_long,
+                write_rc2,
+                status_long(STATUS_NOERROR),
                 "write must succeed once the data-phase rate is set"
             );
             let read_rc2 = read_msgs(channel_id, &mut rx, &mut rx_count, 0);
             assert_eq!(
-                read_rc2, ERR_BUFFER_EMPTY as c_long,
+                read_rc2,
+                status_long(ERR_BUFFER_EMPTY),
                 "read must report ERR_BUFFER_EMPTY (not ERR_PIN_INVALID) once the data-phase \
                  rate is set -- proof the rate gate itself lifted, not just that some other check \
                  masks it"
@@ -9661,9 +9725,9 @@ mod tests {
                 None,
                 &mut filter_id,
             );
-            assert_eq!(filter_rc2, STATUS_NOERROR as c_long);
+            assert_eq!(filter_rc2, status_long(STATUS_NOERROR));
             let periodic_rc2 = start_periodic(channel_id, &mut periodic_msg, &mut periodic_id, 100);
-            assert_eq!(periodic_rc2, STATUS_NOERROR as c_long);
+            assert_eq!(periodic_rc2, status_long(STATUS_NOERROR));
         }
     );
 
@@ -9692,7 +9756,8 @@ mod tests {
             let mut num = 1u32;
             let write_rc = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
-                write_rc, ERR_PIN_INVALID as c_long,
+                write_rc,
+                status_long(ERR_PIN_INVALID),
                 "write on an unassigned-pins SW_CAN_PS channel must be rejected"
             );
 
@@ -9700,11 +9765,12 @@ mod tests {
             // 0x0000PPSS with SS = 0 (no secondary pin), matching
             // `names::J2534Service::resolve_pin_selection`'s own SW arm.
             let pins_rc = set_j1962_pins(channel_id, 0x0000_0100);
-            assert_eq!(pins_rc, STATUS_NOERROR as c_long);
+            assert_eq!(pins_rc, status_long(STATUS_NOERROR));
 
             let write_rc2 = write_msgs(channel_id, &mut msg, &mut num, 0);
             assert_eq!(
-                write_rc2, STATUS_NOERROR as c_long,
+                write_rc2,
+                status_long(STATUS_NOERROR),
                 "write must succeed once pins are assigned"
             );
         }
@@ -9741,7 +9807,8 @@ mod tests {
             // clause 8) -- attempted before any CONFIG_J1962_PINS call.
             let mixed_format_rc = set_single_config(channel_id, CONFIG_CAN_MIXED_FORMAT, 1);
             assert_eq!(
-                mixed_format_rc, ERR_PIN_INVALID as c_long,
+                mixed_format_rc,
+                status_long(ERR_PIN_INVALID),
                 "clause 6.3.2.7 grants CONFIG_CAN_MIXED_FORMAT no exception -- an SW_ISO15765_PS \
                  channel's pins must be assigned first"
             );
@@ -9749,11 +9816,12 @@ mod tests {
             // Pin 1, PIN_HI -- clause 9.2.1's single default pin, matching
             // `sw_can_channel_is_pin_gated_like_a_ps_channel` above.
             let pins_rc = set_j1962_pins(channel_id, 0x0000_0100);
-            assert_eq!(pins_rc, STATUS_NOERROR as c_long);
+            assert_eq!(pins_rc, status_long(STATUS_NOERROR));
 
             let mixed_format_rc2 = set_single_config(channel_id, CONFIG_CAN_MIXED_FORMAT, 1);
             assert_eq!(
-                mixed_format_rc2, STATUS_NOERROR as c_long,
+                mixed_format_rc2,
+                status_long(STATUS_NOERROR),
                 "the gate is ordering-specific, not a permanent rejection -- CONFIG_CAN_MIXED_\
                  FORMAT must succeed once pins are assigned"
             );
@@ -9777,7 +9845,8 @@ mod tests {
 
             let mixed_format_rc = set_single_config(channel_id, CONFIG_CAN_MIXED_FORMAT, 1);
             assert_eq!(
-                mixed_format_rc, ERR_PIN_INVALID as c_long,
+                mixed_format_rc,
+                status_long(ERR_PIN_INVALID),
                 "clause 6.3.2.7 grants CONFIG_CAN_MIXED_FORMAT no exception -- an FT_ISO15765_PS \
                  channel's pins must be assigned first"
             );
@@ -9785,11 +9854,12 @@ mod tests {
             // Pin 1/HI + pin 9/LOW -- clause 20.2.1's first-listed pin-pair
             // default (`names::resolve_pin_selection`'s FT arm).
             let pins_rc = set_j1962_pins(channel_id, 0x0000_0109);
-            assert_eq!(pins_rc, STATUS_NOERROR as c_long);
+            assert_eq!(pins_rc, status_long(STATUS_NOERROR));
 
             let mixed_format_rc2 = set_single_config(channel_id, CONFIG_CAN_MIXED_FORMAT, 1);
             assert_eq!(
-                mixed_format_rc2, STATUS_NOERROR as c_long,
+                mixed_format_rc2,
+                status_long(STATUS_NOERROR),
                 "the gate is ordering-specific, not a permanent rejection -- CONFIG_CAN_MIXED_\
                  FORMAT must succeed once pins are assigned"
             );
@@ -9822,23 +9892,27 @@ mod tests {
 
             let hs_rc = ioctl_null_args(sw_channel_id, IOCTL_SW_CAN_HS);
             assert_eq!(
-                hs_rc, STATUS_NOERROR as c_long,
+                hs_rc,
+                status_long(STATUS_NOERROR),
                 "SW_CAN_HS should succeed on an SW-connected channel"
             );
             let ns_rc = ioctl_null_args(sw_channel_id, IOCTL_SW_CAN_NS);
             assert_eq!(
-                ns_rc, STATUS_NOERROR as c_long,
+                ns_rc,
+                status_long(STATUS_NOERROR),
                 "SW_CAN_NS should succeed on an SW-connected channel"
             );
 
             let hs_wrong_protocol_rc = ioctl_null_args(can_channel_id, IOCTL_SW_CAN_HS);
             assert_eq!(
-                hs_wrong_protocol_rc, ERR_NOT_SUPPORTED as c_long,
+                hs_wrong_protocol_rc,
+                status_long(ERR_NOT_SUPPORTED),
                 "SW_CAN_HS on a plain CAN channel should be rejected ERR_NOT_SUPPORTED"
             );
             let ns_wrong_protocol_rc = ioctl_null_args(can_channel_id, IOCTL_SW_CAN_NS);
             assert_eq!(
-                ns_wrong_protocol_rc, ERR_NOT_SUPPORTED as c_long,
+                ns_wrong_protocol_rc,
+                status_long(ERR_NOT_SUPPORTED),
                 "SW_CAN_NS on a plain CAN channel should be rejected ERR_NOT_SUPPORTED"
             );
         }
@@ -9858,7 +9932,7 @@ mod tests {
                 0,
                 &mut channel_id,
             );
-            assert_eq!(connect_rc, STATUS_NOERROR as c_long);
+            assert_eq!(connect_rc, status_long(STATUS_NOERROR));
 
             let mut rx = PASSTHRU_MSG {
                 ProtocolID: PROTOCOL_ETHERNET_NDIS,
@@ -9872,7 +9946,8 @@ mod tests {
             let mut rx_count = 1u32;
             let read_rc = read_msgs(channel_id, &mut rx, &mut rx_count, 0);
             assert_eq!(
-                read_rc, ERR_NOT_SUPPORTED as c_long,
+                read_rc,
+                status_long(ERR_NOT_SUPPORTED),
                 "PassThruReadMsgs must always be ERR_NOT_SUPPORTED on Ethernet_NDIS"
             );
 
@@ -9888,7 +9963,8 @@ mod tests {
             let mut num = 1u32;
             let write_rc = write_msgs(channel_id, &mut tx, &mut num, 0);
             assert_eq!(
-                write_rc, ERR_NOT_SUPPORTED as c_long,
+                write_rc,
+                status_long(ERR_NOT_SUPPORTED),
                 "PassThruWriteMsgs must always be ERR_NOT_SUPPORTED on Ethernet_NDIS"
             );
 
@@ -9896,7 +9972,8 @@ mod tests {
             let mut periodic_id = 0u32;
             let periodic_rc = start_periodic(channel_id, &mut periodic_msg, &mut periodic_id, 100);
             assert_eq!(
-                periodic_rc, ERR_NOT_SUPPORTED as c_long,
+                periodic_rc,
+                status_long(ERR_NOT_SUPPORTED),
                 "PassThruStartPeriodicMsg must always be ERR_NOT_SUPPORTED on Ethernet_NDIS"
             );
 
@@ -9920,7 +9997,8 @@ mod tests {
                 &mut filter_id,
             );
             assert_eq!(
-                filter_rc, ERR_NOT_SUPPORTED as c_long,
+                filter_rc,
+                status_long(ERR_NOT_SUPPORTED),
                 "PassThruStartMsgFilter must always be ERR_NOT_SUPPORTED on Ethernet_NDIS"
             );
         }
@@ -9934,8 +10012,8 @@ mod tests {
         fn ndis_connect_error_injection_is_scoped_to_ethernet_ndis() {
             let rc =
                 // SAFETY: `__mock_set_ndis_connect_error` takes only plain values and no pointers.
-                unsafe { __mock_set_ndis_connect_error(ERR_NO_CONNECTION_ESTABLISHED as c_long) };
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+                unsafe { __mock_set_ndis_connect_error(status_long(ERR_NO_CONNECTION_ESTABLISHED)) };
+            assert_eq!(rc, status_long(STATUS_NOERROR));
 
             let mut ndis_channel_id: u32 = 0;
             let ndis_rc = connect_channel(
@@ -9945,7 +10023,7 @@ mod tests {
                 0,
                 &mut ndis_channel_id,
             );
-            assert_eq!(ndis_rc, ERR_NO_CONNECTION_ESTABLISHED as c_long);
+            assert_eq!(ndis_rc, status_long(ERR_NO_CONNECTION_ESTABLISHED));
 
             let mut can_channel_id: u32 = 0;
             let can_rc = connect_channel(
@@ -9956,14 +10034,15 @@ mod tests {
                 &mut can_channel_id,
             );
             assert_eq!(
-                can_rc, STATUS_NOERROR as c_long,
+                can_rc,
+                status_long(STATUS_NOERROR),
                 "the injected error must not affect a non-Ethernet_NDIS connect"
             );
 
             // Clearing the override (STATUS_NOERROR) restores normal success.
             // SAFETY: `__mock_set_ndis_connect_error` takes only plain values and no pointers.
-            let clear_rc = unsafe { __mock_set_ndis_connect_error(STATUS_NOERROR as c_long) };
-            assert_eq!(clear_rc, STATUS_NOERROR as c_long);
+            let clear_rc = unsafe { __mock_set_ndis_connect_error(status_long(STATUS_NOERROR)) };
+            assert_eq!(clear_rc, status_long(STATUS_NOERROR));
             let mut ndis_channel_id2: u32 = 0;
             let ndis_rc2 = connect_channel(
                 MOCK_DEVICE_ID,
@@ -9972,7 +10051,7 @@ mod tests {
                 0,
                 &mut ndis_channel_id2,
             );
-            assert_eq!(ndis_rc2, STATUS_NOERROR as c_long);
+            assert_eq!(ndis_rc2, status_long(STATUS_NOERROR));
         }
     );
 
@@ -9999,7 +10078,7 @@ mod tests {
                 EthernetPinConfig: 0,
             };
             let rc = get_ndis_adapter_info(ndis_channel_id, &mut info);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
             assert_eq!(info.Status, MOCK_NDIS_STATUS);
             assert_eq!(info.MAC_Address, MOCK_NDIS_MAC_ADDRESS);
             assert_eq!(info.IPV6_Address, MOCK_NDIS_IPV6_ADDRESS);
@@ -10008,7 +10087,7 @@ mod tests {
             assert_eq!(
                 &info.AdapterName[..MOCK_NDIS_ADAPTER_NAME.len()]
                     .iter()
-                    .map(|&b| b as u8)
+                    .map(|&b| b.to_ne_bytes()[0])
                     .collect::<Vec<u8>>(),
                 MOCK_NDIS_ADAPTER_NAME
             );
@@ -10023,7 +10102,8 @@ mod tests {
             );
             let wrong_protocol_rc = get_ndis_adapter_info(can_channel_id, &mut info);
             assert_eq!(
-                wrong_protocol_rc, ERR_NOT_SUPPORTED as c_long,
+                wrong_protocol_rc,
+                status_long(ERR_NOT_SUPPORTED),
                 "IOCTL_GET_NDIS_ADAPTER_INFO on a plain CAN channel should be rejected \
                  ERR_NOT_SUPPORTED"
             );
@@ -10053,7 +10133,7 @@ mod tests {
                 EthernetPinConfig: 0,
             };
             let rc = get_ndis_adapter_info(ndis_channel_id, &mut info);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
             assert_eq!(
                 info.EthernetPinConfig, 2,
                 "a channel connected with CONNECT_FLAG_NDIS_PINS_OPTION2 must report \
@@ -10089,7 +10169,7 @@ mod tests {
                 EthernetPinConfig: 0,
             };
             let rc = get_ndis_adapter_info(ndis_channel_id, &mut info);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
             assert_eq!(
                 info.EthernetPinConfig, 1,
                 "both NDIS pin-option flags set together must report EthernetPinConfig = 1 \
@@ -10106,7 +10186,7 @@ mod tests {
         fn ndis_supported_device_info_toggle() {
             // SAFETY: `__mock_set_ndis_supported` takes only plain values and no pointers.
             let rc = unsafe { __mock_set_ndis_supported(0) };
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
 
             let mut param = SPARAM {
                 Parameter: DEVICE_INFO_ETHERNET_NDIS_SUPPORTED,
@@ -10114,15 +10194,15 @@ mod tests {
                 Supported: 0,
             };
             let rc = get_device_info(std::slice::from_mut(&mut param));
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
             assert_eq!(param.Supported, 0);
 
             // SAFETY: `__mock_set_ndis_supported` takes only plain values and no pointers.
             let restore_rc = unsafe { __mock_set_ndis_supported(1) };
-            assert_eq!(restore_rc, STATUS_NOERROR as c_long);
+            assert_eq!(restore_rc, status_long(STATUS_NOERROR));
             param.Supported = 0;
             let rc2 = get_device_info(std::slice::from_mut(&mut param));
-            assert_eq!(rc2, STATUS_NOERROR as c_long);
+            assert_eq!(rc2, status_long(STATUS_NOERROR));
             assert_eq!(param.Supported, 1);
         }
     );
@@ -10150,19 +10230,19 @@ mod tests {
                 j2534_0404_sys::bindings::CONFIG_SW_CAN_HS_DATA_RATE,
                 83_300,
             );
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
             let rc2 = set_single_config(
                 channel_id,
                 j2534_0404_sys::bindings::CONFIG_SW_CAN_SPEEDCHANGE_ENABLE,
                 1,
             );
-            assert_eq!(rc2, STATUS_NOERROR as c_long);
+            assert_eq!(rc2, status_long(STATUS_NOERROR));
             let rc3 = set_single_config(
                 channel_id,
                 j2534_0404_sys::bindings::CONFIG_SW_CAN_RES_SWITCH,
                 1,
             );
-            assert_eq!(rc3, STATUS_NOERROR as c_long);
+            assert_eq!(rc3, status_long(STATUS_NOERROR));
 
             let mut cfg_hs = SCONFIG {
                 Parameter: j2534_0404_sys::bindings::CONFIG_SW_CAN_HS_DATA_RATE,
@@ -10178,7 +10258,7 @@ mod tests {
             };
             let mut configs = [cfg_hs, cfg_speedchange, cfg_res];
             let get_rc = get_config_entries(channel_id, &mut configs);
-            assert_eq!(get_rc, STATUS_NOERROR as c_long);
+            assert_eq!(get_rc, status_long(STATUS_NOERROR));
             cfg_hs = configs[0];
             cfg_speedchange = configs[1];
             cfg_res = configs[2];
@@ -10195,7 +10275,7 @@ mod tests {
     fn repeat_passthru_msg(data: &[u8]) -> PASSTHRU_MSG {
         let mut msg = zeroed_msg();
         msg.ProtocolID = PROTOCOL_CAN;
-        msg.DataSize = data.len() as u32;
+        msg.DataSize = count_u32(data.len());
         msg.Data[..data.len()].copy_from_slice(data);
         msg
     }
@@ -10240,7 +10320,7 @@ mod tests {
             let mut status: u32 = 0;
             let mut query_msg_id = msg_id;
             let rc = query_repeat(channel_id, &mut query_msg_id, &mut status);
-            if rc == STATUS_NOERROR as c_long && status == expected_status {
+            if rc == status_long(STATUS_NOERROR) && status == expected_status {
                 return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -10273,7 +10353,7 @@ mod tests {
             };
             let mut msg_id: u32 = 0;
             let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
             assert_ne!(msg_id, 0);
 
             wait_for_written_msg_count(channel_id, 3, 300);
@@ -10287,7 +10367,7 @@ mod tests {
             let mut status: u32 = 0;
             let mut query_msg_id = msg_id;
             let query_rc = query_repeat(channel_id, &mut query_msg_id, &mut status);
-            assert_eq!(query_rc, STATUS_NOERROR as c_long);
+            assert_eq!(query_rc, status_long(STATUS_NOERROR));
             assert_eq!(
                 status, 1,
                 "a still-live slot (never self-terminated, never stopped) reports QUERY status \
@@ -10296,18 +10376,18 @@ mod tests {
 
             let mut stop_msg_id = msg_id;
             let stop_rc = stop_repeat(channel_id, &mut stop_msg_id);
-            assert_eq!(stop_rc, STATUS_NOERROR as c_long);
+            assert_eq!(stop_rc, status_long(STATUS_NOERROR));
 
             // A stopped slot's MsgId is no longer known ...
             let mut query_msg_id2 = msg_id;
             let mut status2: u32 = 0;
             let query_rc2 = query_repeat(channel_id, &mut query_msg_id2, &mut status2);
-            assert_eq!(query_rc2, ERR_INVALID_MSG_ID as c_long);
+            assert_eq!(query_rc2, status_long(ERR_INVALID_MSG_ID));
 
             // ... and stopping it again is also ERR_INVALID_MSG_ID.
             let mut stop_msg_id2 = msg_id;
             let stop_rc2 = stop_repeat(channel_id, &mut stop_msg_id2);
-            assert_eq!(stop_rc2, ERR_INVALID_MSG_ID as c_long);
+            assert_eq!(stop_rc2, status_long(ERR_INVALID_MSG_ID));
         }
     );
 
@@ -10337,7 +10417,7 @@ mod tests {
             };
             let mut msg_id: u32 = 0;
             let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
 
             assert!(
                 wait_for_repeat_slot_status(channel_id, msg_id, 1, 100),
@@ -10366,18 +10446,19 @@ mod tests {
             let mut status: u32 = 0;
             let mut query_msg_id = msg_id;
             let query_rc = query_repeat(channel_id, &mut query_msg_id, &mut status);
-            assert_eq!(query_rc, STATUS_NOERROR as c_long);
+            assert_eq!(query_rc, status_long(STATUS_NOERROR));
             assert_eq!(status, 0);
 
             let mut stop_msg_id = msg_id;
             let stop_rc = stop_repeat(channel_id, &mut stop_msg_id);
-            assert_eq!(stop_rc, STATUS_NOERROR as c_long);
+            assert_eq!(stop_rc, status_long(STATUS_NOERROR));
 
             let mut query_msg_id2 = msg_id;
             let mut status2: u32 = 0;
             let query_rc2 = query_repeat(channel_id, &mut query_msg_id2, &mut status2);
             assert_eq!(
-                query_rc2, ERR_INVALID_MSG_ID as c_long,
+                query_rc2,
+                status_long(ERR_INVALID_MSG_ID),
                 "only the explicit STOP above removes the MsgId outright"
             );
         }
@@ -10403,7 +10484,7 @@ mod tests {
             };
             let mut msg_id: u32 = 0;
             let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
 
             // A NON-matching frame (byte 0 != 0x55).
             assert!(mock_inject_rx_message(
@@ -10422,7 +10503,7 @@ mod tests {
             let mut status: u32 = 0;
             let mut query_msg_id = msg_id;
             let query_rc = query_repeat(channel_id, &mut query_msg_id, &mut status);
-            assert_eq!(query_rc, STATUS_NOERROR as c_long);
+            assert_eq!(query_rc, status_long(STATUS_NOERROR));
             assert_eq!(
                 status, 1,
                 "a non-matching frame must not terminate the slot"
@@ -10451,19 +10532,20 @@ mod tests {
             };
             let mut msg_id: u32 = 0;
             let rc = start_repeat(channel_a, &mut setup, &mut msg_id);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
 
             let mut status: u32 = 0;
             let mut query_msg_id = msg_id;
             let cross_channel_rc = query_repeat(channel_b, &mut query_msg_id, &mut status);
             assert_eq!(
-                cross_channel_rc, ERR_INVALID_MSG_ID as c_long,
+                cross_channel_rc,
+                status_long(ERR_INVALID_MSG_ID),
                 "a MsgId started on channel_a must not resolve against channel_b"
             );
 
             let mut own_query_msg_id = msg_id;
             let own_rc = query_repeat(channel_a, &mut own_query_msg_id, &mut status);
-            assert_eq!(own_rc, STATUS_NOERROR as c_long);
+            assert_eq!(own_rc, status_long(STATUS_NOERROR));
 
             let mut stop_msg_id = msg_id;
             stop_repeat(channel_a, &mut stop_msg_id);
@@ -10488,7 +10570,7 @@ mod tests {
                 };
                 let mut msg_id: u32 = 0;
                 let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
-                assert_eq!(rc, STATUS_NOERROR as c_long);
+                assert_eq!(rc, status_long(STATUS_NOERROR));
                 msg_ids.push(msg_id);
             }
 
@@ -10503,7 +10585,7 @@ mod tests {
             };
             let mut overflow_msg_id: u32 = 0;
             let overflow_rc = start_repeat(channel_id, &mut overflow_setup, &mut overflow_msg_id);
-            assert_eq!(overflow_rc, ERR_EXCEEDED_LIMIT as c_long);
+            assert_eq!(overflow_rc, status_long(ERR_EXCEEDED_LIMIT));
 
             // ADR-173 Decision 3 (coverage item 10): a terminated-but-
             // unstopped slot still occupies its budget slot -- the limit is
@@ -10544,7 +10626,8 @@ mod tests {
                 &mut still_overflow_msg_id,
             );
             assert_eq!(
-                still_overflow_rc, ERR_EXCEEDED_LIMIT as c_long,
+                still_overflow_rc,
+                status_long(ERR_EXCEEDED_LIMIT),
                 "a terminated-but-unstopped slot must still count toward the per-channel limit \
                  -- the budget is freed only by an explicit STOP"
             );
@@ -10568,7 +10651,8 @@ mod tests {
             let mut freed_msg_id: u32 = 0;
             let freed_rc = start_repeat(channel_id, &mut freed_setup, &mut freed_msg_id);
             assert_eq!(
-                freed_rc, STATUS_NOERROR as c_long,
+                freed_rc,
+                status_long(STATUS_NOERROR),
                 "explicit STOP of every slot must free the per-channel budget"
             );
             let mut freed_stop_msg_id = freed_msg_id;
@@ -10605,7 +10689,8 @@ mod tests {
             let mut ok_msg_id: u32 = 0;
             let ok_rc = start_repeat(channel_id, &mut ok_setup, &mut ok_msg_id);
             assert_eq!(
-                ok_rc, STATUS_NOERROR as c_long,
+                ok_rc,
+                status_long(STATUS_NOERROR),
                 "a 12-byte RepeatMsgData[0] is exactly the advertised raw-CAN cap and must be \
                  accepted"
             );
@@ -10625,7 +10710,8 @@ mod tests {
             let oversized_rc =
                 start_repeat(channel_id, &mut oversized_setup, &mut oversized_msg_id);
             assert_eq!(
-                oversized_rc, ERR_INVALID_MSG as c_long,
+                oversized_rc,
+                status_long(ERR_INVALID_MSG),
                 "a 13-byte RepeatMsgData[0] exceeds the advertised raw-CAN cap (12) and must be \
                  rejected with ERR_INVALID_MSG, mirroring what a real conforming adapter would do"
             );
@@ -10652,7 +10738,7 @@ mod tests {
             };
             let mut msg_id: u32 = 0;
             let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
 
             // A NON-matching frame (byte 0 != 0x55) injected shortly after
             // START should end the slot well before the 200ms TimeInterval
@@ -10698,7 +10784,7 @@ mod tests {
             };
             let mut msg_id: u32 = 0;
             let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
 
             // Inject a MATCHING frame early in interval 1 (well before its
             // ~60ms deadline).
@@ -10766,7 +10852,7 @@ mod tests {
             };
             let mut msg_id: u32 = 0;
             let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
 
             // No externally injected traffic at all -- only the worker's
             // own loopback echoes reach `channel.rx_queue`. The slot must
@@ -10812,7 +10898,7 @@ mod tests {
             };
             let mut msg_id: u32 = 0;
             let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
 
             // A matching frame (0x55 followed by a don't-care byte) injected
             // shortly after START must NOT end the slot.
@@ -10833,7 +10919,7 @@ mod tests {
             let mut status: u32 = 0;
             let mut query_msg_id = msg_id;
             let query_rc = query_repeat(channel_id, &mut query_msg_id, &mut status);
-            assert_eq!(query_rc, STATUS_NOERROR as c_long);
+            assert_eq!(query_rc, status_long(STATUS_NOERROR));
             assert_eq!(
                 status, 1,
                 "a matching frame must NOT terminate a Condition == 1 slot (ADR-173 Decision 1 \
@@ -10868,7 +10954,7 @@ mod tests {
             };
             let mut msg_id: u32 = 0;
             let rc = start_repeat(channel_id, &mut setup, &mut msg_id);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
 
             // No frame at all is ever injected -- the slot must still
             // terminate (ADR-173 Decision 1: an interval elapsing with zero
@@ -10886,17 +10972,17 @@ mod tests {
             let mut status: u32 = 0;
             let mut query_msg_id = msg_id;
             let query_rc = query_repeat(channel_id, &mut query_msg_id, &mut status);
-            assert_eq!(query_rc, STATUS_NOERROR as c_long);
+            assert_eq!(query_rc, status_long(STATUS_NOERROR));
             assert_eq!(status, 0);
 
             let mut stop_msg_id = msg_id;
             let stop_rc = stop_repeat(channel_id, &mut stop_msg_id);
-            assert_eq!(stop_rc, STATUS_NOERROR as c_long);
+            assert_eq!(stop_rc, status_long(STATUS_NOERROR));
 
             let mut query_msg_id2 = msg_id;
             let mut status2: u32 = 0;
             let query_rc2 = query_repeat(channel_id, &mut query_msg_id2, &mut status2);
-            assert_eq!(query_rc2, ERR_INVALID_MSG_ID as c_long);
+            assert_eq!(query_rc2, status_long(ERR_INVALID_MSG_ID));
         }
     );
 
@@ -10929,7 +11015,7 @@ mod tests {
             };
             let mut old_msg_id: u32 = 0;
             let rc = start_repeat(channel_id, &mut old_setup, &mut old_msg_id);
-            assert_eq!(rc, STATUS_NOERROR as c_long);
+            assert_eq!(rc, status_long(STATUS_NOERROR));
             assert_eq!(
                 old_msg_id, 1,
                 "sanity: first MsgId on a fresh channel is always id 1"
@@ -10969,7 +11055,7 @@ mod tests {
             };
             let mut new_msg_id: u32 = 0;
             let rc2 = start_repeat(new_channel_id, &mut new_setup, &mut new_msg_id);
-            assert_eq!(rc2, STATUS_NOERROR as c_long);
+            assert_eq!(rc2, status_long(STATUS_NOERROR));
             assert_eq!(
                 new_msg_id, old_msg_id,
                 "sanity: same key as the old, lingering slot"
@@ -11281,7 +11367,7 @@ mod tests {
         let mut status: u32 = 0;
         let mut query_msg_id = MSG_ID;
         let query_rc = query_repeat(channel_id, &mut query_msg_id, &mut status);
-        assert_eq!(query_rc, STATUS_NOERROR as c_long);
+        assert_eq!(query_rc, status_long(STATUS_NOERROR));
         assert_eq!(
             status, 0,
             "QUERY must itself close the already-elapsed, silent window and report status 0 -- \
@@ -11294,7 +11380,7 @@ mod tests {
         let mut status2: u32 = 0;
         let mut query_msg_id2 = MSG_ID;
         let query_rc2 = query_repeat(channel_id, &mut query_msg_id2, &mut status2);
-        assert_eq!(query_rc2, STATUS_NOERROR as c_long);
+        assert_eq!(query_rc2, status_long(STATUS_NOERROR));
         assert_eq!(status2, 0);
     }
     }

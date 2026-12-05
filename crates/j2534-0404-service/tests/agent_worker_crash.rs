@@ -1,4 +1,3 @@
-#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 // Relies on the debug-only runtime VCI_CONFIG_PATH override; see ADR-073.
 #![cfg(debug_assertions)]
 //! A worker that crashes during a run is started again by the run (design 8.2.5, ADR-394):
@@ -57,7 +56,7 @@ fn long_size() -> u8 {
     if cfg!(windows) {
         4
     } else {
-        std::mem::size_of::<std::os::raw::c_ulong>() as u8
+        u8::try_from(std::mem::size_of::<std::os::raw::c_ulong>()).unwrap()
     }
 }
 
@@ -145,7 +144,7 @@ fn waiting_program(idempotency: Idempotency) -> Program {
         Op::ServiceRequest { service: 0x22 },
         Op::Pop,
         Op::Wait {
-            millis: WAIT.as_millis() as u32,
+            millis: u32::try_from(WAIT.as_millis()).unwrap(),
         },
         Op::PushBytes(0),
         Op::ServiceRequest { service: 0x22 },
@@ -154,7 +153,7 @@ fn waiting_program(idempotency: Idempotency) -> Program {
         schema_version: IR_SCHEMA_VERSION,
         sections: vec![Section {
             start_pc: 0,
-            end_pc: code.len() as u32,
+            end_pc: u32::try_from(code.len()).unwrap(),
             interruptible: Interruptible::Yes,
             idempotency,
             expected_millis: 0,
@@ -176,7 +175,7 @@ fn unsafe_read_program() -> Program {
         schema_version: IR_SCHEMA_VERSION,
         sections: vec![Section {
             start_pc: 0,
-            end_pc: code.len() as u32,
+            end_pc: u32::try_from(code.len()).unwrap(),
             interruptible: Interruptible::Yes,
             idempotency: Idempotency::Unsafe,
             expected_millis: 0,

@@ -5896,9 +5896,9 @@ async fn spontaneous_loss_leaked_repeat_stop_is_drained_by_a_later_sibling_ioctl
 
     // Arm the STOP failure: the spontaneous loss's own `stop_repeat_slots_for_cll`
     // sweep is about to hit this on every MsgId it tries to STOP.
-    server
-        .backdoor
-        .set_stop_repeat_message_error(Some(j2534_0404::ERR_FAILED as std::os::raw::c_long));
+    server.backdoor.set_stop_repeat_message_error(Some(
+        j2534_0404::ERR_FAILED.cast_signed() as std::os::raw::c_long
+    ));
 
     // Synthesize a spontaneous RX_FLAG_J1939_ADDRESS_LOST for 0x80 (this
     // CLL's currently claimed address) -- same injection

@@ -2075,7 +2075,7 @@ async fn hard_error_then_reconnect_on_the_same_channel_is_reported_as_module_not
     // clearing `tp20_connection`, reproducing the exact stale-state shape
     // `finalize_connected_link`'s reconnect-time reset is required to close.
     server.backdoor.set_read_msgs_error(Some(
-        j2534_0404::ERR_DEVICE_NOT_CONNECTED as std::os::raw::c_long,
+        j2534_0404::ERR_DEVICE_NOT_CONNECTED.cast_signed() as std::os::raw::c_long
     ));
     assert!(
         wait_for_event(&mut events, 2000, |item| matches!(
@@ -5568,9 +5568,9 @@ async fn cancel_com_primitive_restores_tracking_and_errors_when_the_native_stop_
     wait_for_cop_executing(&mut client, cop_handle).await;
     assert_eq!(server.backdoor.periodic_msg_count(MOCK_CHANNEL_ID), 1);
 
-    server
-        .backdoor
-        .set_stop_periodic_message_error(Some(j2534_0404::ERR_FAILED as std::os::raw::c_long));
+    server.backdoor.set_stop_periodic_message_error(Some(
+        j2534_0404::ERR_FAILED.cast_signed() as std::os::raw::c_long
+    ));
 
     let err = client
         .cancel_com_primitive(vci_service_interface::CancelComPrimitiveRequest {
@@ -6468,9 +6468,9 @@ async fn suspend_tx_queue_retains_tracking_when_the_native_stop_fails() {
     wait_for_cop_executing(&mut client, cop_handle).await;
     assert_eq!(server.backdoor.periodic_msg_count(MOCK_CHANNEL_ID), 1);
 
-    server
-        .backdoor
-        .set_stop_periodic_message_error(Some(j2534_0404::ERR_FAILED as std::os::raw::c_long));
+    server.backdoor.set_stop_periodic_message_error(Some(
+        j2534_0404::ERR_FAILED.cast_signed() as std::os::raw::c_long
+    ));
 
     let suspend_id = resolve_ioctl_id(&mut client, "PDU_IOCTL_SUSPEND_TX_QUEUE").await;
     io_ctl_cll(&mut client, cll_handle, suspend_id, None, false)
@@ -6572,9 +6572,9 @@ async fn disconnect_leaks_a_broadcast_periodic_on_a_shared_channel_when_the_nati
     // open once cll_a disconnects below.
     let cll_b = create_and_connect_tp20_cll(&mut client, 0x0322, 2).await;
 
-    server
-        .backdoor
-        .set_stop_periodic_message_error(Some(j2534_0404::ERR_FAILED as std::os::raw::c_long));
+    server.backdoor.set_stop_periodic_message_error(Some(
+        j2534_0404::ERR_FAILED.cast_signed() as std::os::raw::c_long
+    ));
 
     client
         .disconnect_com_logical_link(DisconnectComLogicalLinkRequest {

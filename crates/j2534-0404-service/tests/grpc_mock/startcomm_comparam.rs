@@ -1617,9 +1617,9 @@ async fn iso14230_wakeup_only_fast_init_failure_emits_error_and_reverts_temp_par
 
     let baseline_set_config = server.backdoor.set_config_count();
 
-    server
-        .backdoor
-        .set_fast_init_error(Some(j2534_0404::ERR_FAILED as std::os::raw::c_long));
+    server.backdoor.set_fast_init_error(Some(
+        j2534_0404::ERR_FAILED.cast_signed() as std::os::raw::c_long
+    ));
 
     let mut events = client
         .subscribe_event(vci_service_interface::SubscribeEventRequest {

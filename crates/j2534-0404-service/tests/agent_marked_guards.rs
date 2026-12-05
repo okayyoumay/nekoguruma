@@ -1,4 +1,3 @@
-#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 // Relies on the debug-only runtime VCI_CONFIG_PATH override; see ADR-073.
 #![cfg(debug_assertions)]
 //! A close that stays unconfirmed keeps the job's guards marked until the worker is reaped
@@ -43,7 +42,7 @@ fn long_size() -> u8 {
     if cfg!(windows) {
         4
     } else {
-        std::mem::size_of::<std::os::raw::c_ulong>() as u8
+        u8::try_from(std::mem::size_of::<std::os::raw::c_ulong>()).unwrap()
     }
 }
 
@@ -96,7 +95,7 @@ fn waiting_program() -> Program {
         Op::ServiceRequest { service: 0x22 },
         Op::Pop,
         Op::Wait {
-            millis: WAIT.as_millis() as u32,
+            millis: u32::try_from(WAIT.as_millis()).unwrap(),
         },
         Op::PushBytes(0),
         Op::ServiceRequest { service: 0x22 },

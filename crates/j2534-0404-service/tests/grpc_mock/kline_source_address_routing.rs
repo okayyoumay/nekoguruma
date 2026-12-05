@@ -33,7 +33,7 @@ const CP_ECU_RESP_SOURCE_ADDR: u32 = 0x8070;
 /// `concat.rs::kwp_frame_from` builds, duplicated here rather than shared
 /// (this test suite's existing per-file frame-builder convention).
 fn kwp_frame_from(source: u8, payload: &[u8]) -> Vec<u8> {
-    let mut frame = vec![0x80, 0x10, source, payload.len() as u8];
+    let mut frame = vec![0x80, 0x10, source, u8::try_from(payload.len()).unwrap()];
     frame.extend_from_slice(payload);
     frame
 }

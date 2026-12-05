@@ -1584,7 +1584,7 @@ async fn pin_selected_bus_agnostic_j1850_autodetect_preserves_vpw_ps_variant() {
     // PassThruConnect (`j1850_autodetect.rs`'s own doc comment on this
     // pattern): the VPW candidate's active probe connects (and disconnects)
     // its own channel first, so the real channel is NOT `MOCK_CHANNEL_ID`.
-    let channel_id = server.backdoor.connect_count() as u32;
+    let channel_id = u32::try_from(server.backdoor.connect_count()).unwrap();
     assert_eq!(
         server
             .backdoor
@@ -1620,7 +1620,7 @@ async fn pin_selected_bus_agnostic_j1850_autodetect_preserves_pwm_ps_variant() {
     // answers PWM) and disconnected, then the PWM candidate connects
     // conclusively and is also disconnected, before the real connect opens
     // its own channel -- the most recent successful PassThruConnect.
-    let channel_id = server.backdoor.connect_count() as u32;
+    let channel_id = u32::try_from(server.backdoor.connect_count()).unwrap();
     assert_eq!(
         server
             .backdoor
@@ -1678,7 +1678,7 @@ async fn pin_selected_j1850_autodetect_probes_with_selected_pins_applied() {
     // The most recent successful PassThruConnect is the real channel (same
     // pattern as `j1850_autodetect.rs`'s own doc comment): both probe
     // candidates connect-then-disconnect before it.
-    let channel_id = server.backdoor.connect_count() as u32;
+    let channel_id = u32::try_from(server.backdoor.connect_count()).unwrap();
     assert_eq!(
         server.backdoor.baud_rate(channel_id),
         41_600,
@@ -1801,7 +1801,7 @@ async fn pin_selected_probe_result_is_never_cached_for_a_later_plain_connect() {
          connect's PWM conclusion would instead skip both candidates and add only 1 (the real \
          connect)"
     );
-    let channel_id = connects_after_second as u32;
+    let channel_id = u32::try_from(connects_after_second).unwrap();
     assert_eq!(
         server.backdoor.baud_rate(channel_id),
         41_600,
@@ -2050,7 +2050,7 @@ const CP_ENABLE_CONCATENATION: u32 = 0x807B;
 /// A 4-byte KWP2000 header (format `0x80`, target `0x10`, source `0xF1`,
 /// then the length byte) -- same shape `concat.rs`'s own `kwp_frame` uses.
 fn kwp_frame(payload: &[u8]) -> Vec<u8> {
-    let mut frame = vec![0x80, 0x10, 0xF1, payload.len() as u8];
+    let mut frame = vec![0x80, 0x10, 0xF1, u8::try_from(payload.len()).unwrap()];
     frame.extend_from_slice(payload);
     frame
 }

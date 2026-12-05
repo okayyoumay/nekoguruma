@@ -1,8 +1,3 @@
-#![expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    reason = "staged adoption, ADR-502"
-)]
 // Relies on the debug-only runtime VCI_CONFIG_PATH override; see ADR-073.
 #![cfg(debug_assertions)]
 //! An agent job end to end without hardware (ADR-235, ADR-247): `worker-host` launches the real
@@ -82,7 +77,7 @@ fn long_size() -> u8 {
     if cfg!(windows) {
         4
     } else {
-        std::mem::size_of::<std::os::raw::c_ulong>() as u8
+        u8::try_from(std::mem::size_of::<std::os::raw::c_ulong>()).unwrap()
     }
 }
 
@@ -118,7 +113,7 @@ impl Segment {
 /// `FlashTransfer`, and RequestTransferExit. The `FlashTransfer` operand is the block number the
 /// compiler would write; the host ignores it.
 fn download_program(segments: &[Segment]) -> Program {
-    let size = segments.iter().map(|s| s.length).sum::<u64>() as u32;
+    let size = u32::try_from(segments.iter().map(|s| s.length).sum::<u64>()).unwrap();
     let constants = vec![
         vec![0x02],
         Vec::new(),
@@ -139,16 +134,16 @@ fn download_program(segments: &[Segment]) -> Program {
     ];
     for (segment, declared) in segments.iter().enumerate() {
         for index in 0..declared.blocks() {
-            code.push(Op::PushI64(index as i64));
+            code.push(Op::PushI64(i64::try_from(index).unwrap()));
             code.push(Op::FlashBlock {
                 session: FLASH_SESSION,
-                segment: segment as u32,
+                segment: u32::try_from(segment).unwrap(),
             });
             code.push(Op::FlashTransfer { block: 7 });
         }
     }
     code.push(Op::PushBytes(3));
-    let exit_pc = code.len() as u32;
+    let exit_pc = u32::try_from(code.len()).unwrap();
     code.push(Op::ServiceRequest { service: 0x37 });
     // The validator wants download instructions inside a flash session's plan. The plan never
     // allows a restart (a recovery point at the erase), so it declares nothing else.
@@ -236,7 +231,7 @@ fn accepted_segments() -> Vec<Segment> {
         Segment {
             artifact_offset: u64::from(BLOCKS),
             length: LONGEST_BLOCK as u64,
-            block_size: LONGEST_BLOCK as u32,
+            block_size: u32::try_from(LONGEST_BLOCK).unwrap(),
         },
     ]
 }
@@ -247,14 +242,14 @@ fn long_block_segments() -> Vec<Segment> {
     vec![Segment {
         artifact_offset: 0,
         length: LONGEST_BLOCK as u64 + 1,
-        block_size: LONGEST_BLOCK as u32 + 1,
+        block_size: u32::try_from(LONGEST_BLOCK).unwrap() + 1,
     }]
 }
 
 /// The artifact's bytes: a pattern that differs from block to block, so a block read from the
 /// wrong place would differ.
 fn artifact_bytes(len: usize) -> Vec<u8> {
-    (0..len).map(|i| (i % 251) as u8).collect()
+    (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect()
 }
 
 /// The job: a document whose variant declares the flash session with `segments` and whose
@@ -359,7 +354,7 @@ fn agent_job_downloads_more_blocks_than_the_counter_holds() {
     let artifact_dir = std::env::temp_dir().join(format!("agent-flash-{pid}-{nanos}-artifacts"));
     std::fs::create_dir_all(&artifact_dir).expect("artifact directory");
     let _artifacts = TempDir(artifact_dir.clone());
-    let accepted_len = (u64::from(BLOCKS) + LONGEST_BLOCK as u64) as usize;
+    let accepted_len = usize::try_from(u64::from(BLOCKS) + LONGEST_BLOCK as u64).unwrap();
     std::fs::write(
         artifact_dir.join("accepted.bin"),
         artifact_bytes(accepted_len),

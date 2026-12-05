@@ -1551,7 +1551,10 @@ async fn iso15765_padding_error_combined_with_other_indication_bits_still_exclud
             "the 0x{rx_status:04x} frame should still be delivered"
         );
         let result = result.expect("ResultData should have been captured");
-        assert_eq!(result.rx_flag, vec![0x00, 0x00, 0x00, rx_status as u8]);
+        assert_eq!(
+            result.rx_flag,
+            vec![0x00, 0x00, 0x00, u8::try_from(rx_status).unwrap()]
+        );
         assert_eq!(
             result_cop_handle, None,
             "a 0x{rx_status:04x} frame must not be attributed to the pending COP"

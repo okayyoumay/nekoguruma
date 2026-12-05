@@ -777,7 +777,10 @@ async fn an_xml_answer_over_the_bound_is_refused_and_an_error_body_over_its_boun
         "{error}"
     );
     // An error answer that promises 10 MB and holds the connection after 8 KiB: with the 4 KiB
-    // error bound it is a quick status; without it the read would wait for the control timeout.
+    // error bound it is a status as soon as those bytes arrive; without it the read would wait
+    // until the fake ends its hold and then fail as a body cut short (the control timeout, an
+    // hour here, is not what ends it). The outcome tells the two apart, so the test measures no
+    // time.
     let fake = Fake::start(|_, _| Step::Stream {
         status: 500,
         length: 10_000_000,
@@ -786,8 +789,7 @@ async fn an_xml_answer_over_the_bound_is_refused_and_an_error_body_over_its_boun
     })
     .await;
     let mut tuning = fast();
-    tuning.request_timeout = Duration::from_secs(2);
-    let began = std::time::Instant::now();
+    tuning.request_timeout = Duration::from_secs(3600);
     let error = store_with(fake.port, &fake.pin, tuning)
         .delete(&ObjectKey::generate().unwrap())
         .await
@@ -795,11 +797,6 @@ async fn an_xml_answer_over_the_bound_is_refused_and_an_error_body_over_its_boun
     assert!(
         matches!(error, StoreError::Server { status: 500, .. }),
         "{error}"
-    );
-    assert!(
-        began.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        began.elapsed()
     );
 }
 

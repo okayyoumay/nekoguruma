@@ -23,11 +23,13 @@ static CLOCK_START: std::sync::OnceLock<std::sync::RwLock<std::time::Instant>> =
 /// by calling [`reset_module_clock`].
 pub(in crate::service) fn module_timestamp_us() -> u32 {
     let start = CLOCK_START.get_or_init(|| std::sync::RwLock::new(std::time::Instant::now()));
-    start
+    let elapsed_us = start
         .read()
         .expect("module clock RwLock poisoned")
         .elapsed()
-        .as_micros() as u32
+        .as_micros();
+    // The 32-bit clock wraps on purpose (see above); the mask keeps the low 32 bits.
+    u32::try_from(elapsed_us & u128::from(u32::MAX)).expect("a value masked to 32 bits fits u32")
 }
 
 /// Eagerly captures [`module_timestamp_us`]'s epoch so it is genuinely

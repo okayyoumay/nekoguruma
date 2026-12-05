@@ -911,7 +911,8 @@ pub(super) async fn build_cll_rx_entries(
                                         .unum32
                                         .get(&PARAM_CAN_RESP_USDT_EXT_ADDR)
                                         .copied()
-                                        .unwrap_or(0) as u8,
+                                        .unwrap_or(0)
+                                        .low_byte(),
                                 );
                                 let fc_tx_addressing = Addressing::from_format(
                                     e.params.unum32.get(&PARAM_CAN_PHYS_REQ_FORMAT).copied(),
@@ -919,7 +920,8 @@ pub(super) async fn build_cll_rx_entries(
                                         .unum32
                                         .get(&PARAM_CAN_PHYS_REQ_EXT_ADDR)
                                         .copied()
-                                        .unwrap_or(0) as u8,
+                                        .unwrap_or(0)
+                                        .low_byte(),
                                 );
                                 // ADR-222 round 4: `usdt_domain` -- this
                                 // link's own USDT [`WidthDomain`], computed
@@ -1188,82 +1190,83 @@ pub(super) async fn build_cll_rx_entries(
             // colliding entry's `Addressing` bleed into the other role's
             // delivery). Each `map` below is unchanged from the old
             // `usdt`/`uudt` closures except for which `Vec` it feeds.
-            let (usdt_addressing_by_id, uudt_addressing_by_id) = if header_protocol
-                == j2534_0404::ISO15765
-            {
-                let usdt = l
-                    .active_unique_resp_id_table
-                    .iter()
-                    .filter_map(|e| {
-                        e.params
-                            .unum32
-                            .get(&PARAM_CAN_RESP_USDT_ID)
-                            .copied()
-                            .map(|id| {
-                                let format_raw =
-                                    e.params.unum32.get(&PARAM_CAN_RESP_USDT_FORMAT).copied();
-                                let addressing = Addressing::from_format(
-                                    format_raw,
-                                    e.params
-                                        .unum32
-                                        .get(&PARAM_CAN_RESP_USDT_EXT_ADDR)
-                                        .copied()
-                                        .unwrap_or(0) as u8,
-                                );
-                                // ADR-222 round 4: `usdt_domain`, this
-                                // link's own USDT `WidthDomain`, computed
-                                // once above and reused here.
-                                let gate = resolve_width_gate(
-                                    &iso_widths_seen,
-                                    &can_widths_seen,
-                                    usdt_domain,
-                                    id,
-                                    can_29bit_id(format_raw),
-                                );
-                                (id, gate, addressing)
-                            })
-                    })
-                    .collect();
-                let uudt = l
-                    .active_unique_resp_id_table
-                    .iter()
-                    .filter_map(|e| {
-                        e.params
-                            .unum32
-                            .get(&PARAM_CAN_RESP_UUDT_ID)
-                            .copied()
-                            .map(|id| {
-                                let format_raw =
-                                    e.params.unum32.get(&PARAM_CAN_RESP_UUDT_FORMAT).copied();
-                                let addressing = Addressing::from_format(
-                                    format_raw,
-                                    e.params
-                                        .unum32
-                                        .get(&PARAM_CAN_RESP_UUDT_EXT_ADDR)
-                                        .copied()
-                                        .unwrap_or(0) as u8,
-                                );
-                                // ADR-222 round 4: `uudt_domain`, this
-                                // link's own UUDT `WidthDomain`, computed
-                                // once above and reused here (can differ
-                                // from `usdt_domain` -- e.g. a native-mixed
-                                // link's `Can`-only UUDT domain vs. its
-                                // `Iso`-only USDT domain).
-                                let gate = resolve_width_gate(
-                                    &iso_widths_seen,
-                                    &can_widths_seen,
-                                    uudt_domain,
-                                    id,
-                                    can_29bit_id(format_raw),
-                                );
-                                (id, gate, addressing)
-                            })
-                    })
-                    .collect();
-                (usdt, uudt)
-            } else {
-                (Vec::new(), Vec::new())
-            };
+            let (usdt_addressing_by_id, uudt_addressing_by_id) =
+                if header_protocol == j2534_0404::ISO15765 {
+                    let usdt = l
+                        .active_unique_resp_id_table
+                        .iter()
+                        .filter_map(|e| {
+                            e.params
+                                .unum32
+                                .get(&PARAM_CAN_RESP_USDT_ID)
+                                .copied()
+                                .map(|id| {
+                                    let format_raw =
+                                        e.params.unum32.get(&PARAM_CAN_RESP_USDT_FORMAT).copied();
+                                    let addressing = Addressing::from_format(
+                                        format_raw,
+                                        e.params
+                                            .unum32
+                                            .get(&PARAM_CAN_RESP_USDT_EXT_ADDR)
+                                            .copied()
+                                            .unwrap_or(0)
+                                            .low_byte(),
+                                    );
+                                    // ADR-222 round 4: `usdt_domain`, this
+                                    // link's own USDT `WidthDomain`, computed
+                                    // once above and reused here.
+                                    let gate = resolve_width_gate(
+                                        &iso_widths_seen,
+                                        &can_widths_seen,
+                                        usdt_domain,
+                                        id,
+                                        can_29bit_id(format_raw),
+                                    );
+                                    (id, gate, addressing)
+                                })
+                        })
+                        .collect();
+                    let uudt = l
+                        .active_unique_resp_id_table
+                        .iter()
+                        .filter_map(|e| {
+                            e.params
+                                .unum32
+                                .get(&PARAM_CAN_RESP_UUDT_ID)
+                                .copied()
+                                .map(|id| {
+                                    let format_raw =
+                                        e.params.unum32.get(&PARAM_CAN_RESP_UUDT_FORMAT).copied();
+                                    let addressing = Addressing::from_format(
+                                        format_raw,
+                                        e.params
+                                            .unum32
+                                            .get(&PARAM_CAN_RESP_UUDT_EXT_ADDR)
+                                            .copied()
+                                            .unwrap_or(0)
+                                            .low_byte(),
+                                    );
+                                    // ADR-222 round 4: `uudt_domain`, this
+                                    // link's own UUDT `WidthDomain`, computed
+                                    // once above and reused here (can differ
+                                    // from `usdt_domain` -- e.g. a native-mixed
+                                    // link's `Can`-only UUDT domain vs. its
+                                    // `Iso`-only USDT domain).
+                                    let gate = resolve_width_gate(
+                                        &iso_widths_seen,
+                                        &can_widths_seen,
+                                        uudt_domain,
+                                        id,
+                                        can_29bit_id(format_raw),
+                                    );
+                                    (id, gate, addressing)
+                                })
+                        })
+                        .collect();
+                    (usdt, uudt)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
             // `open_tp_discards` (ADR-137 fourth Codex-review fix / round-4
             // restructure) lives independently of `tester_present_state`: a
             // discard window's lifetime is per-*send*, not per-*configuration*,

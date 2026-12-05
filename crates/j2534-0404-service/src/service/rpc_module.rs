@@ -47,7 +47,7 @@ impl J2534Service {
             .iter()
             .enumerate()
             .map(|(index, entry)| {
-                let module_handle = index as u32 + 1;
+                let module_handle = u32::try_from(index).map_or(u32::MAX, |i| i.saturating_add(1));
                 let module_status = if open_handle == Some(module_handle) {
                     open_status.expect("open_status is Some whenever open_handle is Some")
                 } else {
@@ -1442,7 +1442,9 @@ mod tests {
     async fn module_disconnect_succeeds_even_when_the_best_effort_periodic_stop_fails() {
         let service =
             service_with_a_broadcast_periodic_cll(Some(j2534_0404::PeriodicMessageId(777))).await;
-        set_stop_periodic_message_error(Some(j2534_0404::ERR_FAILED as std::os::raw::c_long));
+        set_stop_periodic_message_error(Some(
+            j2534_0404::ERR_FAILED.cast_signed() as std::os::raw::c_long
+        ));
 
         let result = service
             .rpc_module_disconnect(Request::new(
@@ -1525,7 +1527,9 @@ mod tests {
             true,
         )
         .await;
-        set_stop_periodic_message_error(Some(j2534_0404::ERR_FAILED as std::os::raw::c_long));
+        set_stop_periodic_message_error(Some(
+            j2534_0404::ERR_FAILED.cast_signed() as std::os::raw::c_long
+        ));
         let saw_matching_warn = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let subscriber = WarnCapture {
             saw_matching_warn: saw_matching_warn.clone(),

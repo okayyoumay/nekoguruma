@@ -1311,7 +1311,8 @@ pub(super) fn resolve_send_recv_tx(
                     .unum32
                     .get(&PARAM_CAN_FILLER_BYTE)
                     .copied()
-                    .unwrap_or(0) as u8;
+                    .unwrap_or(0)
+                    .low_byte();
                 full_message.resize(padded_len, filler);
             }
         }
@@ -2013,7 +2014,8 @@ pub(super) fn resolve_tester_present(
                     .unum32
                     .get(&PARAM_CAN_FILLER_BYTE)
                     .copied()
-                    .unwrap_or(0) as u8;
+                    .unwrap_or(0)
+                    .low_byte();
                 built.resize(padded_len, filler);
             }
         }
@@ -4464,7 +4466,7 @@ impl J2534Service {
                         )));
                     }
                     Some(FiveBaudInit {
-                        address: address_value as u8,
+                        address: address_value.low_byte(),
                         deliver_keybytes: num_receive_cycles == 1,
                     })
                 } else if is_kline
@@ -9040,7 +9042,9 @@ mod rpc_cancel_com_primitive_zero_message_id_tests {
             },
         );
 
-        set_stop_periodic_message_error(Some(j2534_0404::ERR_INVALID_MSG_ID as c_long));
+        set_stop_periodic_message_error(Some(
+            j2534_0404::ERR_INVALID_MSG_ID.cast_signed() as c_long
+        ));
 
         let result = service
             .rpc_cancel_com_primitive(Request::new(

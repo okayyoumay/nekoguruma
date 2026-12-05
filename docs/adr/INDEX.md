@@ -514,6 +514,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-522](ADR-522-a-debug-agent-cuts-and-slows-its-own-connections-for-network-fault-tests.md) | A Debug Agent Cuts and Slows Its Own Connections for Network-Fault Tests | Accepted | design 13.4, `crates/agent` |
 | [ADR-523](ADR-523-an-offline-agent-runs-read-only-procedures-from-a-signed-kit-and-the-server-records-the-runs-on-reconnection.md) | An Offline Agent Runs Read-Only Procedures From a Signed Kit, and the Server Records the Runs on Reconnection | Accepted | design 5.7, 5.7.1, 5.7.2, 6.1, 9.5 |
 | [ADR-524](ADR-524-a-poll-task-makes-no-native-call-on-a-channel-the-service-has-closed.md) | A Poll Task Makes No Native Call on a Channel the Service Has Closed | Accepted | `crates/j2534-0404-service` (`src/service/native.rs`, `src/service.rs`, `src/service/`); ADR-080, ADR-110, ADR-131, ADR-519 |
+| [ADR-525](ADR-525-three-cosmetic-lints-are-adopted-after-stage-3.md) | Three Cosmetic Lints Are Adopted After Stage 3 | Accepted | `Cargo.toml` (`[workspace.lints]`); ADR-502 |
 
 ## Status Legend
 
@@ -922,6 +923,7 @@ the predecessor repository these ADRs came from.
 - ADR-514 (item 4 refined by ADR-515)
 - ADR-515
 - ADR-522
+- ADR-525
 
 ### Timestamps / Clock
 - ADR-057 (amended by ADR-102)

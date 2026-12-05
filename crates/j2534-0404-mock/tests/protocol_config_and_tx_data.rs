@@ -76,7 +76,7 @@ fn set_config(channel_id: u32, params: &[(u32, u32)]) {
         PassThruIoctl(
             channel_id,
             IOCTL_SET_CONFIG,
-            &mut list as *mut _ as *mut c_void,
+            std::ptr::from_mut(&mut list).cast::<c_void>(),
             std::ptr::null_mut(),
         )
     };

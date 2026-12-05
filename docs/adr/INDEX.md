@@ -513,6 +513,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-521](ADR-521-the-agent-reports-its-capabilities-on-each-connection-and-the-server-delivers-only-what-they-allow.md) | The Agent Reports Its Capabilities on Each Connection, and the Server Delivers Only What They Allow | Accepted | design 9.5, 5.3, `api/asyncapi.yaml`, `api/openapi.yaml`, `crates/shared-proto`, `crates/agent`, `crates/server`, `db/migrations/`; annotates ADR-476 |
 | [ADR-522](ADR-522-a-debug-agent-cuts-and-slows-its-own-connections-for-network-fault-tests.md) | A Debug Agent Cuts and Slows Its Own Connections for Network-Fault Tests | Accepted | design 13.4, `crates/agent` |
 | [ADR-523](ADR-523-an-offline-agent-runs-read-only-procedures-from-a-signed-kit-and-the-server-records-the-runs-on-reconnection.md) | An Offline Agent Runs Read-Only Procedures From a Signed Kit, and the Server Records the Runs on Reconnection | Accepted | design 5.7, 5.7.1, 5.7.2, 6.1, 9.5 |
+| [ADR-524](ADR-524-a-poll-task-makes-no-native-call-on-a-channel-the-service-has-closed.md) | A Poll Task Makes No Native Call on a Channel the Service Has Closed | Accepted | `crates/j2534-0404-service` (`src/service/native.rs`, `src/service.rs`, `src/service/`); ADR-080, ADR-110, ADR-131, ADR-519 |
 
 ## Status Legend
 
@@ -610,6 +611,7 @@ the predecessor repository these ADRs came from.
 - ADR-147
 - ADR-161
 - ADR-193
+- ADR-524
 
 ### RawMode / ChecksumMode
 - ADR-196 (Decision item 1's protocol allowlist extended to hardware K-line, and Decision item 3b's `AccessTimingConfig::with_request` claim superseded, by ADR-198; allowlist further extended to SAE J1850/J1939 by ADR-200, and to `_PS` and `_CHx` links by ADR-414)

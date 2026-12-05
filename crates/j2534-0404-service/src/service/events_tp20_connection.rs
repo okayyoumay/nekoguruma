@@ -410,7 +410,10 @@ pub(super) async fn best_effort_teardown_on_abandon(
     rx_id: u32,
     reason: &str,
 ) {
-    let mut api = ctx.api.lock().await;
+    // A closed channel has no connection left to tear down (ADR-524).
+    let Ok(mut api) = ctx.api.lock().await else {
+        return;
+    };
     let channel_id = ctx.channel_id;
     if let Err(err) = api
         .call(move |api| api.tp20_teardown_connection(channel_id, rx_id))
@@ -578,25 +581,27 @@ pub(super) async fn run_tp20_connection_request(
             return Tp20ConnectionRequestOutcome::RxIdInUse;
         }
 
-        let issue_result = {
-            let mut api = ctx.api.lock().await;
-            let channel_id = ctx.channel_id;
-            let setup_can_id = params.setup_can_id;
-            let destination_address = params.destination_address;
-            let tx_id_proposal = params.tx_id_proposal;
-            let rx_id_proposal = params.rx_id_proposal;
-            let application_type = params.application_type;
-            api.call(move |api| {
-                api.tp20_request_connection(
-                    channel_id,
-                    setup_can_id,
-                    destination_address,
-                    tx_id_proposal,
-                    rx_id_proposal,
-                    application_type,
-                )
-            })
-            .await
+        let issue_result = match ctx.api.lock().await {
+            Err(closed) => Err(j2534_0404::Error::from(closed)),
+            Ok(mut api) => {
+                let channel_id = ctx.channel_id;
+                let setup_can_id = params.setup_can_id;
+                let destination_address = params.destination_address;
+                let tx_id_proposal = params.tx_id_proposal;
+                let rx_id_proposal = params.rx_id_proposal;
+                let application_type = params.application_type;
+                api.call(move |api| {
+                    api.tp20_request_connection(
+                        channel_id,
+                        setup_can_id,
+                        destination_address,
+                        tx_id_proposal,
+                        rx_id_proposal,
+                        application_type,
+                    )
+                })
+                .await
+            }
         };
         if let Err(err) = issue_result {
             warn!(
@@ -940,7 +945,10 @@ pub(super) async fn arm_tp20_passive_listener(
     // cleanup, never leave known-bad state uncleaned" convention (e.g.
     // `best_effort_disarm_tp20_passive_native_config`'s own unconditional
     // clear).
-    let mut api = ctx.api.lock().await;
+    // A closed channel cannot be armed (ADR-524).
+    let Ok(mut api) = ctx.api.lock().await else {
+        return Tp20PassiveArmOutcome::NativeFailed;
+    };
     let channel_id = ctx.channel_id;
     if let Err(err) = api
         .call(move |api| api.set_config_u32(channel_id, j2534_0404::CONFIG_TP2_0_IDENTIFER, 0))
@@ -2669,7 +2677,7 @@ mod tests {
             ref_count: 1,
             tx_queue: tokio::sync::mpsc::unbounded_channel().0,
             executing_cop: Arc::new(Mutex::new(None)),
-            _poll_cancel: tokio::sync::oneshot::channel().0,
+            _poll_cancel: crate::service::native::PollStop::unattached(),
             connect_flags: 0,
             dead: false,
             occupancy_epoch: 0,

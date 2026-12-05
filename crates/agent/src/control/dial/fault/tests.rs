@@ -155,15 +155,20 @@ async fn a_delay_holds_back_each_read_and_write() {
         "{:?}",
         start.elapsed()
     );
-    std::fs::write(&file, "").unwrap();
+    // A delay no test outlasts: a round trip ends only once it is lifted, so the check below
+    // bounds no wall-clock time, which a loaded runner can stretch at any point.
+    std::fs::write(&file, "* delay 3600000\n").unwrap();
     tokio::time::sleep(REREAD * 2).await;
-    let start = std::time::Instant::now();
-    round_trip(&mut stream).await.unwrap();
     assert!(
-        start.elapsed() < Duration::from_millis(100),
-        "the delay is lifted: {:?}",
-        start.elapsed()
+        tokio::time::timeout(REREAD * 5, round_trip(&mut stream))
+            .await
+            .is_err(),
+        "the hour's delay holds the round trip back"
     );
+    std::fs::write(&file, "").unwrap();
+    // The held write has sent nothing yet, so this round trip starts on a clean stream and ends
+    // only if the delay no longer applies.
+    round_trip(&mut stream).await.unwrap();
 }
 
 // The production dial's connect: a cut port is refused before any connect, and a connection it

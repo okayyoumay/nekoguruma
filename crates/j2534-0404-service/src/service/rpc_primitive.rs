@@ -6931,7 +6931,7 @@ mod tp20_broadcast_periodic_api_fence_tests {
             ref_count: 1,
             tx_queue: tokio::sync::mpsc::unbounded_channel().0,
             executing_cop: Arc::new(Mutex::new(None)),
-            _poll_cancel: tokio::sync::oneshot::channel().0,
+            _poll_cancel: crate::service::native::PollStop::unattached(),
             connect_flags: 0,
             dead: false,
             occupancy_epoch: 0,
@@ -7532,6 +7532,7 @@ mod tp20_broadcast_periodic_api_fence_tests {
                 taken_channel_id,
                 connect_generation,
                 channel_key,
+                None,
             )
             .await;
 
@@ -7608,6 +7609,7 @@ mod tp20_broadcast_periodic_api_fence_tests {
                         channel_id,
                         connect_generation,
                         channel_key,
+                        None,
                     )
                     .await;
             }
@@ -9188,7 +9190,7 @@ mod rpc_cancel_com_primitive_broadcast_periodic_session_gate_tests {
             ref_count,
             tx_queue: tokio::sync::mpsc::unbounded_channel().0,
             executing_cop: Arc::new(Mutex::new(None)),
-            _poll_cancel: tokio::sync::oneshot::channel().0,
+            _poll_cancel: crate::service::native::PollStop::unattached(),
             connect_flags: 0,
             dead: false,
             occupancy_epoch: 0,
@@ -10122,7 +10124,7 @@ mod copt_stopcomm_cancel_all_cancelled_cops_tests {
                 ref_count: 1,
                 tx_queue: tx_tx,
                 executing_cop: Arc::new(Mutex::new(None)),
-                _poll_cancel: cancel_tx,
+                _poll_cancel: crate::service::native::PollStop::new(cancel_tx, Arc::default()),
                 connect_flags: 0,
                 dead: false,
                 occupancy_epoch: 0,

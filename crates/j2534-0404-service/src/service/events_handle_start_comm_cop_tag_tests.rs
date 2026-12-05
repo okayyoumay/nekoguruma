@@ -246,7 +246,10 @@ async fn cop_tag_capture_survives_a_primitives_removal_racing_the_temp_apply_fai
             let ctx = ChannelPollCtx {
                 channel_id: HSC_TEST_CHANNEL_ID,
                 primitives,
-                api: Arc::clone(&service.api),
+                api: crate::service::native::ChannelApi::new(
+                    Arc::clone(&service.api),
+                    Arc::default(),
+                ),
                 logical_links,
                 drain_watermarks,
                 subscriptions,
@@ -453,7 +456,10 @@ async fn cop_tag_capture_survives_a_primitives_removal_racing_the_kline_fast_ini
             let ctx = ChannelPollCtx {
                 channel_id,
                 primitives,
-                api: Arc::clone(&service.api),
+                api: crate::service::native::ChannelApi::new(
+                    Arc::clone(&service.api),
+                    Arc::default(),
+                ),
                 logical_links,
                 drain_watermarks,
                 subscriptions,
@@ -644,7 +650,10 @@ async fn handle_start_comm_bails_when_primitives_entry_is_already_gone_before_th
             let ctx = ChannelPollCtx {
                 channel_id: HSC_TEST_CHANNEL_ID,
                 primitives,
-                api: Arc::clone(&service.api),
+                api: crate::service::native::ChannelApi::new(
+                    Arc::clone(&service.api),
+                    Arc::default(),
+                ),
                 logical_links,
                 drain_watermarks,
                 subscriptions,

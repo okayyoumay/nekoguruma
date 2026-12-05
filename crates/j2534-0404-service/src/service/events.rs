@@ -353,7 +353,14 @@ pub(super) use event_senders::*;
 /// function acquires `shared_channels`, which must be the OUTERMOST lock
 /// whenever held alongside `api`/`logical_links` -- see `poll_rx_inner`'s own
 /// comment at its call site).
-async fn handle_channel_hard_error(channel_id: ChannelId, ctx: &ChannelPollCtx) {
+///
+/// `cause` is the native error that ended the channel; it is logged with the
+/// links taken offline.
+async fn handle_channel_hard_error(
+    channel_id: ChannelId,
+    cause: &j2534_0404::Error,
+    ctx: &ChannelPollCtx,
+) {
     let primitives = &ctx.primitives;
     let logical_links = &ctx.logical_links;
     let subscriptions = &ctx.subscriptions;
@@ -602,6 +609,13 @@ async fn handle_channel_hard_error(channel_id: ChannelId, ctx: &ChannelPollCtx) 
             .collect();
         (cll_handles, wake_targets)
     };
+    warn!(
+        channel_id = channel_id.0,
+        cause = cause as &dyn std::error::Error,
+        links_offline = ?cll_handles,
+        "PassThruReadMsgs failed on an open channel: taking its links offline and marking the \
+         module lost"
+    );
     // ADR-193 amendment (Codex review round 16, P1, PR #101): closes the
     // one call site ADR-193 originally left as an accepted, unfenced
     // residual. A `None`-sentinel reservation taken above means a start's
@@ -1664,7 +1678,7 @@ struct FrameRouteContext {
 /// precedent above for `bind_frame`; no behavior change from passing the
 /// same four values individually.
 async fn process_frame_for_entry(
-    api: &Arc<Mutex<super::native::NativeApi>>,
+    api: &super::native::ChannelApi,
     channel_id: ChannelId,
     entry: &CllRxEntry,
     frame: FrameRouteContext,
@@ -1841,27 +1855,29 @@ async fn process_frame_for_entry(
                         } else {
                             0
                         };
-                        let write_result = {
-                            let mut api = api.lock().await;
-                            api.call(move |api| {
-                                j2534_0404::PassThruMessage::new(
-                                    j2534_0404::CAN,
-                                    0,
-                                    tx_flags,
-                                    0,
-                                    0,
-                                    &fc,
-                                )
-                                .and_then(|mut msg| {
-                                    api.write_messages(
-                                        channel_id,
-                                        std::slice::from_mut(&mut msg),
+                        let write_result = match api.lock().await {
+                            Err(closed) => Err(j2534_0404::Error::from(closed)),
+                            Ok(mut api) => {
+                                api.call(move |api| {
+                                    j2534_0404::PassThruMessage::new(
+                                        j2534_0404::CAN,
                                         0,
+                                        tx_flags,
+                                        0,
+                                        0,
+                                        &fc,
                                     )
-                                    .map(|_| ())
+                                    .and_then(|mut msg| {
+                                        api.write_messages(
+                                            channel_id,
+                                            std::slice::from_mut(&mut msg),
+                                            0,
+                                        )
+                                        .map(|_| ())
+                                    })
                                 })
-                            })
-                            .await
+                                .await
+                            }
                         };
                         if let Err(err) = write_result {
                             warn!(can_id, fc_dest, %err, "software ISO-TP: failed to send FlowControl frame");
@@ -4428,7 +4444,9 @@ pub(super) struct ChannelPollCtx {
     /// lifetime.
     pub(super) channel_id: ChannelId,
     pub(super) primitives: Arc<Mutex<HashMap<u32, CopEntry>>>,
-    pub(super) api: Arc<Mutex<super::native::NativeApi>>,
+    /// The `api` fence as this task reaches it: refused once the service has
+    /// closed the channel (ADR-524).
+    pub(super) api: super::native::ChannelApi,
     pub(super) logical_links: Arc<Mutex<HashMap<u32, LogicalLinkState>>>,
     /// Per-physical-channel drain watermark (ADR-101 Decision §E), the SAME
     /// shared instance across every physical channel's poll task on this
@@ -4893,9 +4911,9 @@ enum PollOutcome {
     /// The batch had exactly `MAX_POLL_MESSAGES` entries -- this call proves
     /// nothing about exhaustiveness; more frames could still be queued.
     MaybeMore,
-    /// A hard channel error was detected; `handle_channel_hard_error` has
-    /// already run and the caller must stop. Mirrors the old `bool = false`
-    /// return exactly.
+    /// A hard channel error was detected and `handle_channel_hard_error` has
+    /// already run, or the service has closed the channel (ADR-524); either
+    /// way the caller must stop.
     HardError,
 }
 
@@ -5058,23 +5076,30 @@ async fn poll_rx_inner(
     }
 
     let messages = {
-        let mut api = ctx.api.lock().await;
+        // The service closed the channel: stop without reading it, and
+        // without counting the close as a lost channel (ADR-524).
+        let Ok(mut api) = ctx.api.lock().await else {
+            return PollOutcome::HardError;
+        };
         let channel_id = ctx.channel_id;
         let read = api
             .call(move |api| api.read_messages(channel_id, MAX_POLL_MESSAGES, 0))
             .await;
         match read {
-            Ok(msgs) => Some(msgs),
+            Ok(msgs) => Ok(msgs),
             // An empty buffer is the empty batch below, with `api` released.
             Err(j2534_0404::Error::ApiStatus { code, .. }) if code.is_buffer_empty() => {
-                Some(Vec::new())
+                Ok(Vec::new())
             }
-            Err(_) => None,
+            Err(err) => Err(err),
         }
     };
-    let Some(messages) = messages else {
-        handle_channel_hard_error(ctx.channel_id, ctx).await;
-        return PollOutcome::HardError;
+    let messages = match messages {
+        Ok(messages) => messages,
+        Err(cause) => {
+            handle_channel_hard_error(ctx.channel_id, &cause, ctx).await;
+            return PollOutcome::HardError;
+        }
     };
 
     if messages.is_empty() {
@@ -6327,6 +6352,7 @@ async fn poll_rx_inner(
                 channel_id,
                 connect_generation,
                 channel_key,
+                (channel_id == Some(ctx.channel_id)).then_some(&ctx.api),
             )
             .await;
     }
@@ -6988,10 +7014,15 @@ pub(super) async fn cancel_held_tx_items(
 /// eliminates races that would occur if callers called into the adapter directly.
 ///
 /// The task stops when any of these occurs:
-/// - `cancel` sender is dropped (link disconnected / destroyed)
+/// - `cancel` sender is dropped (link disconnected / destroyed), seen
+///   between ticks
+/// - a pass finds, under the `api` fence, that the service has closed the
+///   channel (the same drop sets the mark, ADR-524); such a pass makes no
+///   native call
 /// - `shutdown` watch fires
 /// - `tx_rx` channel is closed (all `TxItem` senders dropped)
-/// - `PassThruReadMsgs` returns a hard error (channel closed externally)
+/// - `PassThruReadMsgs` returns a hard error on the open channel (channel
+///   lost externally)
 pub(super) fn spawn_channel_poll_task(
     tx_rx: mpsc::UnboundedReceiver<TxItem>,
     tx_requeue: mpsc::UnboundedSender<TxItem>,
@@ -7186,7 +7217,11 @@ async fn write_can_frame(
     let mut frame = can_id_bytes.to_vec();
     frame.extend_from_slice(&pci_payload);
     let result = {
-        let mut api = ctx.api.lock().await;
+        // A closed channel fails the write as the library would for a channel
+        // that is not open (ADR-524).
+        let Ok(mut api) = ctx.api.lock().await else {
+            return Err(TxFailure::Event(PduErrorEvent::PduErrEvtTxError, None));
+        };
         let channel_id = ctx.channel_id;
         // The closure keeps `tx_flags` and the frame; the error mapping stays
         // outside it so its logging runs on the calling task.
@@ -7618,7 +7653,11 @@ async fn transmit_request_inner(
             .await
         }
         None => {
-            let mut api = ctx.api.lock().await;
+            // A closed channel fails the write as the library would for a
+            // channel that is not open (ADR-524).
+            let Ok(mut api) = ctx.api.lock().await else {
+                return Err(TxFailure::Event(PduErrorEvent::PduErrEvtTxError, None));
+            };
             transmit_request_locked(&mut api, ctx.channel_id, protocol_id, tx_flags, data).await
         }
     }
@@ -9115,54 +9154,61 @@ async fn handle_send_recv(cycle: SendRecvCycle, ctx: &ChannelPollCtx) -> Option<
                     // ADR-158 (corrected): raw (Plane A, `protocol_id`)
                     // rather than `base_protocol_id` -- see
                     // `apply_params_to_hardware_locked`'s own doc comment.
-                    let mut api = ctx.api.lock().await;
-                    // Round 18 (Codex review, P2, PR #101, ADR-192 Decision
-                    // item 3 amendment): capture the channel's real
-                    // pre-bracket hardware value for CHANNEL_WIDE_UNUM32
-                    // keys BEFORE the temp apply below, still under this
-                    // same continuously-held `api` guard (round 17's own
-                    // fence) -- see `capture_channel_wide_hardware_locked`'s
-                    // doc comment for why this closes the sibling-CLL
-                    // clobber bug.
-                    let channel_wide_restore =
-                        capture_channel_wide_hardware_locked(&mut api, ctx.channel_id, protocol_id)
-                            .await;
-                    apply_ok = apply_params_to_hardware_locked(
-                        &mut api,
-                        ctx.channel_id,
-                        protocol_id,
-                        &effective,
-                    )
-                    .await;
-                    if apply_ok && proceed_to_transmit {
-                        transmit_result = Some(
-                            transmit_request_locked(
-                                &mut api,
-                                ctx.channel_id,
-                                protocol_id,
-                                tx_flags,
-                                &data,
-                            )
-                            .await,
-                        );
+                    // A closed channel takes no parameters and no write
+                    // (ADR-524).
+                    if let Ok(mut api) = ctx.api.lock().await {
+                        // Round 18 (Codex review, P2, PR #101, ADR-192 Decision
+                        // item 3 amendment): capture the channel's real
+                        // pre-bracket hardware value for CHANNEL_WIDE_UNUM32
+                        // keys BEFORE the temp apply below, still under this
+                        // same continuously-held `api` guard (round 17's own
+                        // fence) -- see `capture_channel_wide_hardware_locked`'s
+                        // doc comment for why this closes the sibling-CLL
+                        // clobber bug.
+                        let channel_wide_restore = capture_channel_wide_hardware_locked(
+                            &mut api,
+                            ctx.channel_id,
+                            protocol_id,
+                        )
+                        .await;
+                        apply_ok = apply_params_to_hardware_locked(
+                            &mut api,
+                            ctx.channel_id,
+                            protocol_id,
+                            &effective,
+                        )
+                        .await;
+                        if apply_ok && proceed_to_transmit {
+                            transmit_result = Some(
+                                transmit_request_locked(
+                                    &mut api,
+                                    ctx.channel_id,
+                                    protocol_id,
+                                    tx_flags,
+                                    &data,
+                                )
+                                .await,
+                            );
+                        }
+                        // `transmit_request_locked` never returns
+                        // `TxFailure::ChannelLost`/`Cancelled` (only
+                        // `isotp_send` -- the `isotp_tx.is_some()` arm below --
+                        // ever produces those), so the revert here is
+                        // unconditional, unlike the ADR-067 "skip revert on a
+                        // hard channel error" case the split-bracket arm below
+                        // still has to handle.
+                        revert_hardware_to_live_active_locked(
+                            &mut api,
+                            &ctx.logical_links,
+                            cll_handle,
+                            ctx.channel_id,
+                            protocol_id,
+                            &channel_wide_restore,
+                        )
+                        .await;
+                    } else {
+                        apply_ok = false;
                     }
-                    // `transmit_request_locked` never returns
-                    // `TxFailure::ChannelLost`/`Cancelled` (only
-                    // `isotp_send` -- the `isotp_tx.is_some()` arm below --
-                    // ever produces those), so the revert here is
-                    // unconditional, unlike the ADR-067 "skip revert on a
-                    // hard channel error" case the split-bracket arm below
-                    // still has to handle.
-                    revert_hardware_to_live_active_locked(
-                        &mut api,
-                        &ctx.logical_links,
-                        cll_handle,
-                        ctx.channel_id,
-                        protocol_id,
-                        &channel_wide_restore,
-                    )
-                    .await;
-                    drop(api);
                     // `transmit_request`'s own post-hoc `last_bus_activity`
                     // stamp (ADR-083), replicated here since this arm calls
                     // `transmit_request_locked` directly instead of going
@@ -10502,6 +10548,7 @@ async fn reap_expired_cyclic_registrants(ctx: &ChannelPollCtx) {
                 channel_id,
                 connect_generation,
                 channel_key,
+                (channel_id == Some(ctx.channel_id)).then_some(&ctx.api),
             )
             .await;
     }
@@ -11956,11 +12003,15 @@ async fn handle_start_comm(
                 // negotiated rate is ground truth for the now-live link, and
                 // a staged value could never reach hardware anyway (ADR-011).
                 if five_baud.is_some() {
-                    let baud_result = {
-                        let mut api = ctx.api.lock().await;
-                        let channel_id = ctx.channel_id;
-                        api.call(move |api| api.get_config_u32(channel_id, j2534_0404::DATA_RATE))
+                    let baud_result = match ctx.api.lock().await {
+                        Err(closed) => Err(j2534_0404::Error::from(closed)),
+                        Ok(mut api) => {
+                            let channel_id = ctx.channel_id;
+                            api.call(move |api| {
+                                api.get_config_u32(channel_id, j2534_0404::DATA_RATE)
+                            })
                             .await
+                        }
                     };
                     match baud_result {
                         Ok(negotiated) => {
@@ -12238,11 +12289,12 @@ async fn handle_start_comm(
             // held simultaneously, mirroring this loop's own critical
             // sections in `events_j1939_claim.rs`).
             let mut chans = ctx.service.shared_channels.lock().await;
+            // A closed channel holds no claims (ADR-524).
             if let Some(sc) = chans
                 .values_mut()
                 .find(|sc| sc.channel_id == ctx.channel_id)
+                && let Ok(mut api) = ctx.api.lock().await
             {
-                let mut api = ctx.api.lock().await;
                 cancel_j1939_claims_for_cll(
                     cll_handle,
                     connect_generation,
@@ -12722,8 +12774,8 @@ async fn handle_start_comm(
             if let Some(sc) = chans
                 .values_mut()
                 .find(|sc| sc.channel_id == ctx.channel_id)
+                && let Ok(mut api) = ctx.api.lock().await
             {
-                let mut api = ctx.api.lock().await;
                 cancel_j1939_claims_for_cll(
                     cll_handle,
                     connect_generation,
@@ -12734,7 +12786,8 @@ async fn handle_start_comm(
                 .await;
                 !reconcile_leaked_j1939_claims(sc, &mut api, ctx.channel_id, cll_handle).await
             } else {
-                // The physical channel itself is gone -- teardown/hard-error
+                // The physical channel itself is gone, or the service has
+                // closed it (ADR-524) -- teardown/hard-error
                 // already owns cleanup for this CLL, same as every other
                 // "channel vanished mid-op" site in this function.
                 false
@@ -15014,12 +15067,14 @@ async fn handle_stop_comm(
         // repeat-slot START arriving in the gap between releasing `chans`
         // and this native call could still interleave with the connection
         // tearing down.
-        let mut api = ctx.api.lock().await;
         let channel_id = ctx.channel_id;
         let requested_rx_id = conn.requested_rx_id;
-        if let Err(err) = api
-            .call(move |api| api.tp20_teardown_connection(channel_id, requested_rx_id))
-            .await
+        // A closed channel has no connection left to tear down (ADR-524).
+        // The guard drops at the end of this `if`, still before `chans`.
+        if let Ok(mut api) = ctx.api.lock().await
+            && let Err(err) = api
+                .call(move |api| api.tp20_teardown_connection(channel_id, requested_rx_id))
+                .await
         {
             warn!(
                 cll_handle,
@@ -15029,7 +15084,6 @@ async fn handle_stop_comm(
                  leaked native connection slot is an accepted residual (ADR-188 Consequences)"
             );
         }
-        drop(api);
         // Codex review fix (PR #97, round 14, corrected round 17, reverted
         // round 21): `IOCTL_TEARDOWN_CONNECTION` is non-blocking -- the
         // device's own delayed `CONNECTION_LOST` confirmation for
@@ -15117,30 +15171,40 @@ async fn handle_stop_comm(
             // the device accepts a fresh, now-orphan connection between
             // service-side teardown and the native config actually
             // clearing).
-            let mut api = ctx.api.lock().await;
             let channel_id = ctx.channel_id;
-            config_cleared = api
-                .call(move |api| {
-                    best_effort_disarm_tp20_passive_native_config(api, channel_id, cll_handle)
-                })
-                .await;
-            // Step 2: best-effort TEARDOWN_CONNECTION, only if this
-            // passive slot is currently Established (spec-available per
-            // Table 79/81, unlike active REQUEST_CONNECTION).
-            if was_established
-                && let Err(err) = api
-                    .call(move |api| api.tp20_teardown_connection(channel_id, rx_id_passive))
-                    .await
-            {
-                warn!(
-                    cll_handle,
-                    rx_id_passive,
-                    %err,
-                    "best-effort TP2.0 IOCTL_TEARDOWN_CONNECTION on passive disarm \
-                     (PDU_COPT_STOPCOMM) failed -- leaked native connection slot is an accepted \
-                     residual (ADR-190 Consequences), or the whole call is spec-ambiguous on a \
-                     real adapter and self-heals via the maintenance timeout"
-                );
+            match ctx.api.lock().await {
+                // A closed channel keeps no native config and no connection
+                // (ADR-524).
+                Err(_) => config_cleared = true,
+                Ok(mut api) => {
+                    config_cleared = api
+                        .call(move |api| {
+                            best_effort_disarm_tp20_passive_native_config(
+                                api, channel_id, cll_handle,
+                            )
+                        })
+                        .await;
+                    // Step 2: best-effort TEARDOWN_CONNECTION, only if this
+                    // passive slot is currently Established (spec-available per
+                    // Table 79/81, unlike active REQUEST_CONNECTION).
+                    if was_established
+                        && let Err(err) = api
+                            .call(move |api| {
+                                api.tp20_teardown_connection(channel_id, rx_id_passive)
+                            })
+                            .await
+                    {
+                        warn!(
+                            cll_handle,
+                            rx_id_passive,
+                            %err,
+                            "best-effort TP2.0 IOCTL_TEARDOWN_CONNECTION on passive disarm \
+                             (PDU_COPT_STOPCOMM) failed -- leaked native connection slot is an accepted \
+                             residual (ADR-190 Consequences), or the whole call is spec-ambiguous on a \
+                             real adapter and self-heals via the maintenance timeout"
+                        );
+                    }
+                }
             }
         }
         // Steps 3-4: unconditionally mark the persistent routing entry
@@ -15297,7 +15361,7 @@ pub(super) async fn capture_channel_wide_hardware_locked(
 /// `api` itself -- mirrors the `apply_params_to_hardware`/
 /// `apply_params_to_hardware_locked` pairing above exactly.
 pub(super) async fn revert_hardware_to_live_active(
-    api: &Arc<Mutex<super::native::NativeApi>>,
+    api: &super::native::ChannelApi,
     logical_links: &Arc<Mutex<HashMap<u32, LogicalLinkState>>>,
     cll_handle: u32,
     channel_id: ChannelId,
@@ -15314,7 +15378,10 @@ pub(super) async fn revert_hardware_to_live_active(
     // channel) passes `&[]`.
     channel_wide_restore: &[(u32, u32)],
 ) {
-    let mut api = api.lock().await;
+    // A closed channel has no hardware state left to revert (ADR-524).
+    let Ok(mut api) = api.lock().await else {
+        return;
+    };
     revert_hardware_to_live_active_locked(
         &mut api,
         logical_links,
@@ -15474,12 +15541,15 @@ pub(super) async fn revert_hardware_to_live_active_locked(
 /// `handle_send_recv` runs around an ordinary transmit, just for a native
 /// periodic-message start instead of a `PassThruWriteMsgs` call.
 pub(super) async fn apply_params_to_hardware(
-    api: &Arc<Mutex<super::native::NativeApi>>,
+    api: &super::native::ChannelApi,
     channel_id: ChannelId,
     hw_protocol_id: u32,
     params: &ComParamSet,
 ) -> bool {
-    let mut api = api.lock().await;
+    // A closed channel takes no parameters (ADR-524).
+    let Ok(mut api) = api.lock().await else {
+        return false;
+    };
     apply_params_to_hardware_locked(&mut api, channel_id, hw_protocol_id, params).await
 }
 
@@ -15588,12 +15658,16 @@ pub(super) async fn apply_params_to_hardware_locked(
 /// through to every later `revert_hardware_to_live_active`/
 /// `revert_hardware_to_live_active_locked` call in the same bracket.
 pub(super) async fn apply_params_to_hardware_capturing(
-    api: &Arc<Mutex<super::native::NativeApi>>,
+    api: &super::native::ChannelApi,
     channel_id: ChannelId,
     hw_protocol_id: u32,
     params: &ComParamSet,
 ) -> (bool, Vec<(u32, u32)>) {
-    let mut api = api.lock().await;
+    // A closed channel takes no parameters and has nothing to restore
+    // (ADR-524).
+    let Ok(mut api) = api.lock().await else {
+        return (false, Vec::new());
+    };
     let channel_wide_restore =
         capture_channel_wide_hardware_locked(&mut api, channel_id, hw_protocol_id).await;
     let applied =
@@ -15762,7 +15836,21 @@ async fn handle_update_param(
     // `api.lock().await` acquisition (crate-wide sweep recorded in ADR-110's
     // amendment). The `None`/`Some(None)` arms below don't need `api` at
     // all and drop it immediately.
-    let mut api = ctx.api.lock().await;
+    let Ok(mut api) = ctx.api.lock().await else {
+        // The service has closed the channel, so the link is gone: the same
+        // ending as the stale bail-out below (ADR-524).
+        emit_terminal_if_live(
+            &ctx.primitives,
+            &ctx.logical_links,
+            &ctx.subscriptions,
+            &ctx.service.terminal_cops,
+            cll_handle,
+            cop_handle,
+            PduComPrimitiveStatus::PduCopstCancelled,
+        )
+        .await;
+        return;
+    };
 
     // `hw_protocol_id`, not `protocol.j2534_protocol_id()`: the actual
     // connected hardware protocol may diverge from the CLL's service-level
@@ -16972,11 +17060,11 @@ async fn run_protocol_init(
     channel_id: ChannelId,
     protocol_id: u32,
     tx_flags: u32,
-    api: &Arc<Mutex<super::native::NativeApi>>,
+    api: &super::native::ChannelApi,
 ) -> Result<Vec<u8>, j2534_0404::Error> {
     match five_baud {
         Some(five_baud) => {
-            let mut api = api.lock().await;
+            let mut api = api.lock().await?;
             let address = five_baud.address;
             api.call(move |api| {
                 let keywords = api.five_baud_init(channel_id, address)?;
@@ -16989,7 +17077,7 @@ async fn run_protocol_init(
                 // ADR-077: no service request follows the wakeup pattern --
                 // pass a NULL input message and ignore the output buffer
                 // entirely (see the doc comment above).
-                let mut api = api.lock().await;
+                let mut api = api.lock().await?;
                 api.call(move |api| api.fast_init(channel_id, None).map(|_| ()))
                     .await?;
                 Ok(Vec::new())
@@ -16997,7 +17085,7 @@ async fn run_protocol_init(
             Some(FastInit::WithRequest(frame)) => {
                 let wakeup_msg =
                     j2534_0404::PassThruMessage::new(protocol_id, 0, tx_flags, 0, 0, &frame)?;
-                let mut api = api.lock().await;
+                let mut api = api.lock().await?;
                 api.call(move |api| {
                     let resp = api.fast_init(channel_id, Some(&wakeup_msg))?;
                     Ok(resp.data().map(|d| d.to_vec()).unwrap_or_default())
@@ -18531,6 +18619,7 @@ async fn wait_for_expected_response_inner(
                     channel_id,
                     connect_generation,
                     channel_key,
+                    (channel_id == Some(ctx.channel_id)).then_some(&ctx.api),
                 )
                 .await;
         }

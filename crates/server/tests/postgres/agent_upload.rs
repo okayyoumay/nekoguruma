@@ -903,18 +903,20 @@ async fn a_requested_log_is_stored_up_to_its_last_line_and_an_unrequested_one_is
         delivered == 2
     })
     .await;
-    sqlx::query(
-        "UPDATE jobs SET state = 'completed', progress_permille = 1000, finished_at = now() \
-         WHERE id = ANY($1::uuid[])",
-    )
-    .bind(
-        [requested.as_str(), unrequested.as_str()]
-            .map(str::to_owned)
-            .to_vec(),
-    )
-    .execute(&fx.world.pool)
-    .await
-    .unwrap();
+    // One row per statement: the server may still be storing the agent's events for both jobs,
+    // in one transaction that locks each job's row in the order of its events. A statement that
+    // locked both rows could take them in the other order and deadlock with it, which is why the
+    // server's own sweeps over several jobs (`job_expiry`) skip a locked row.
+    for job in [&requested, &unrequested] {
+        sqlx::query(
+            "UPDATE jobs SET state = 'completed', progress_permille = 1000, finished_at = now() \
+             WHERE id = $1::uuid",
+        )
+        .bind(job)
+        .execute(&fx.world.pool)
+        .await
+        .unwrap();
+    }
 
     // The logs: complete lines and a torn last line, at the path the agent reads.
     let journal = fx.env.state.path().join("journal");

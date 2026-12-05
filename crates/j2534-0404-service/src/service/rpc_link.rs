@@ -3655,6 +3655,9 @@ impl J2534Service {
         chans: &mut HashMap<ChannelKey, SharedChannel>,
     ) {
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        // Set when `SharedChannel::_poll_cancel` is dropped; the poll task
+        // reads it under the `api` fence (ADR-524).
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx_tx, tx_rx) = mpsc::unbounded_channel::<TxItem>();
         let executing_cop: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
         // Owned solely by the poll task -- CP_P3Func/P3Phys gap state has no
@@ -3677,7 +3680,7 @@ impl J2534Service {
             events::ChannelPollCtx {
                 channel_id,
                 primitives: Arc::clone(&self.primitives),
-                api: Arc::clone(&self.api),
+                api: super::native::ChannelApi::new(Arc::clone(&self.api), Arc::clone(&closed)),
                 logical_links: Arc::clone(&self.logical_links),
                 drain_watermarks: Arc::clone(&self.drain_watermarks),
                 subscriptions: Arc::clone(&self.subscriptions),
@@ -3726,7 +3729,7 @@ impl J2534Service {
                 ref_count: 1,
                 tx_queue: tx_tx,
                 executing_cop,
-                _poll_cancel: cancel_tx,
+                _poll_cancel: super::native::PollStop::new(cancel_tx, closed),
                 // No pass-all filter is installed at connect time for any
                 // protocol on this path (ISO15765: ADR-048 builds
                 // point-to-point filters instead, and the zero-mask pass-all
@@ -4201,9 +4204,12 @@ impl J2534Service {
                 // acquiring them here is still lock-order safe (ADR-080).
                 // ADR-101 Decision §E: hygiene, not correctness -- see the
                 // sibling teardown sites' identical comment for why.
-                self.drain_watermarks.lock().await.remove(&sc.channel_id);
-                let mut api = self.api.lock().await;
                 let channel_id = sc.channel_id;
+                // Dropping the entry marks the channel closed for its poll
+                // task before the fence below (ADR-524).
+                drop(sc);
+                self.drain_watermarks.lock().await.remove(&channel_id);
+                let mut api = self.api.lock().await;
                 let _ = api.call(move |api| api.disconnect(channel_id)).await;
             }
         }
@@ -10004,7 +10010,7 @@ mod tests {
             ref_count: 1,
             tx_queue: tokio::sync::mpsc::unbounded_channel().0,
             executing_cop: Arc::new(Mutex::new(None)),
-            _poll_cancel: tokio::sync::oneshot::channel().0,
+            _poll_cancel: crate::service::native::PollStop::unattached(),
             connect_flags: 0,
             dead,
             occupancy_epoch: 0,
@@ -10516,6 +10522,14 @@ mod tests {
     /// a hand-built connected CLL + `SharedChannel` pair in a unit test),
     /// trimmed to a single CLL since this fixture only needs one.
     async fn service_with_one_connected_vendor_channel() -> (J2534Service, u32) {
+        service_with_one_connected_channel(Arc::default()).await
+    }
+
+    /// [`service_with_one_connected_vendor_channel`], with the channel's
+    /// closed flag (ADR-524) shared with the caller.
+    async fn service_with_one_connected_channel(
+        closed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (J2534Service, u32) {
         const CLL_HANDLE: u32 = 1;
 
         let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
@@ -10543,7 +10557,7 @@ mod tests {
                 ref_count: 1,
                 tx_queue: tx_tx,
                 executing_cop: Arc::new(Mutex::new(None)),
-                _poll_cancel: cancel_tx,
+                _poll_cancel: crate::service::native::PollStop::new(cancel_tx, closed),
                 connect_flags: 0,
                 dead: false,
                 occupancy_epoch: 0,
@@ -10602,6 +10616,88 @@ mod tests {
             discovery_protocol_info: Arc::new(Mutex::new(HashMap::new())),
         };
         (service, CLL_HANDLE)
+    }
+
+    /// Holds the `api` fence while `teardown` runs, handing it over only to
+    /// let an earlier fenced step of the teardown pass (tokio's mutex is
+    /// fair, so the re-lock queues behind it), until the channel's closed
+    /// flag is set. Then checks that the teardown is still waiting for the
+    /// fence, that is, has not yet run its PassThruDisconnect. Releases the
+    /// fence and awaits the teardown.
+    async fn assert_closed_before_the_disconnect<T: std::fmt::Debug>(
+        fence: &Arc<Mutex<crate::service::native::NativeApi>>,
+        closed: &std::sync::atomic::AtomicBool,
+        teardown: tokio::task::JoinHandle<T>,
+    ) -> T {
+        let mut guard = fence.lock().await;
+        for _ in 0..64 {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            if closed.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            // Hand the fence to the teardown if it waits for it (an earlier
+            // step of its own), and queue behind it.
+            drop(guard);
+            guard = fence.lock().await;
+        }
+        assert!(
+            closed.load(std::sync::atomic::Ordering::Acquire),
+            "the teardown should mark the channel closed"
+        );
+        assert!(
+            !teardown.is_finished(),
+            "the channel should be marked closed while the teardown still waits for the fence \
+             its PassThruDisconnect needs"
+        );
+        drop(guard);
+        teardown.await.expect("the teardown should not panic")
+    }
+
+    /// ADR-524: a failed connect's rollback drops the channel's entry, and
+    /// with it the poll task's stop, before it takes the fence for
+    /// PassThruDisconnect.
+    #[tokio::test]
+    async fn the_rollback_of_a_channel_join_marks_the_channel_closed_before_disconnecting_it() {
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (service, _) = service_with_one_connected_channel(Arc::clone(&closed)).await;
+        let fence = Arc::clone(&service.api);
+        let teardown = tokio::spawn(async move {
+            let mut chans = service.shared_channels.lock().await;
+            service
+                .rollback_channel_join(&mut chans, (j2534_0404::CAN, 500_000, 0, 0), None)
+                .await;
+            chans.is_empty()
+        });
+        assert!(
+            assert_closed_before_the_disconnect(&fence, &closed, teardown).await,
+            "the rollback of the only reference should remove the channel's entry"
+        );
+    }
+
+    /// ADR-524: ModuleDisconnect takes every channel's entry, so every poll
+    /// task's stop, before it takes the fence for the disconnects.
+    #[tokio::test]
+    async fn module_disconnect_marks_its_channels_closed_before_disconnecting_them() {
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (service, _) = service_with_one_connected_channel(Arc::clone(&closed)).await;
+        let fence = Arc::clone(&service.api);
+        let teardown = tokio::spawn(async move {
+            service
+                .rpc_module_disconnect(Request::new(
+                    vci_service_interface::ModuleDisconnectRequest {
+                        module_handle: Some(vci_service_interface::ModuleHandle {
+                            module_handle: DEFAULT_MODULE_HANDLE,
+                        }),
+                    },
+                ))
+                .await
+                .map(drop)
+        });
+        assert_closed_before_the_disconnect(&fence, &closed, teardown)
+            .await
+            .expect("ModuleDisconnect should succeed");
     }
 
     /// Regression (Codex review, PR #133, Finding 2): `unstaged_vendor_

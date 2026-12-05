@@ -8,7 +8,7 @@ use std::{
 use portable_atomic::{AtomicBool, AtomicU64, Ordering};
 
 use j2534_0404::{ChannelId, DeviceId, J2534Api0404, MessageFilterId};
-use tokio::sync::{Mutex, mpsc, oneshot, watch::Receiver};
+use tokio::sync::{Mutex, mpsc, watch::Receiver};
 use tokio_stream::Stream;
 use tonic::{Code, Request, Response, Status};
 use vci_service_interface::{self, EventNotification, PduError, vci_service_server::VciService};
@@ -2861,10 +2861,12 @@ struct SharedChannel {
     /// task is idle.  Shared with `GetStatus(cop)` to distinguish
     /// `PduCopstExecuting` (actively running) from `PduCopstWaiting` (queued).
     executing_cop: Arc<Mutex<Option<u32>>>,
-    /// Signals the poll task to stop.  Held only for its Drop side effect:
-    /// dropping this sender (when `ref_count` hits zero) cancels the poll
-    /// task's `cancel` receiver, which is otherwise never read.
-    _poll_cancel: oneshot::Sender<()>,
+    /// Stops the poll task. Held only for its Drop side effect: dropping it
+    /// (when `ref_count` hits zero, or when the module closes) ends the poll
+    /// task's `cancel` receiver and marks the channel closed, so the task makes
+    /// no further native call on it (ADR-524). Every teardown drops it before
+    /// it takes the `api` fence for PassThruDisconnect.
+    _poll_cancel: native::PollStop,
     /// The `PassThruConnect` flags this channel was connected with (ADR-065).
     /// Persisted so `CLEAR_MSG_FILTERS` can rebuild the same per-ID-type
     /// `PASS_FILTER`s via `install_pass_all_filter` instead of guessing.
@@ -5644,17 +5646,22 @@ fn spawn_shutdown_task(
         // Drop logical links (releases no senders now — they live in shared_channels).
         let _ = std::mem::take(&mut *logical_links.lock().await);
 
-        // Dropping shared_channels drops all _poll_cancel senders (stops poll tasks)
-        // and all tx_queue senders.  Then disconnect each channel and close the device.
-        let channels: HashMap<_, _> = std::mem::take(&mut *shared_channels.lock().await);
+        // Dropping shared_channels drops every `_poll_cancel` (stopping the
+        // poll tasks and marking their channels closed, ADR-524) and every
+        // tx_queue sender, before the fence below. Then disconnect each
+        // channel and close the device.
+        let channel_ids: Vec<ChannelId> = std::mem::take(&mut *shared_channels.lock().await)
+            .into_values()
+            .map(|sc| sc.channel_id)
+            .collect();
         let device = device_id.lock().await.take();
         if let Some((_, id)) = device {
             let mut api = api.lock().await;
             // One job, best effort; the native thread is not joined (ADR-519
             // item 6).
             api.call(move |api| {
-                for (_, sc) in channels {
-                    let _ = api.disconnect(sc.channel_id);
+                for channel_id in channel_ids {
+                    let _ = api.disconnect(channel_id);
                 }
                 let _ = api.close(id);
             })

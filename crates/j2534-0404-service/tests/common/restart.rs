@@ -158,7 +158,7 @@ use artifacts::sim_vci_path;
 
 /// Width of J2534 `unsigned long` in `sim-vci` on this platform.
 fn long_size() -> u8 {
-    std::mem::size_of::<std::os::raw::c_ulong>() as u8
+    u8::try_from(std::mem::size_of::<std::os::raw::c_ulong>()).unwrap()
 }
 
 fn launch_options() -> LaunchOptions {
@@ -455,8 +455,8 @@ impl Env {
                 .unwrap_or_else(|| panic!("no {name} in {line:?}"))
         };
         EcuProbe {
-            session: field("session") as u8,
-            flash_phase: field("phase") as u8,
+            session: u8::try_from(field("session")).unwrap(),
+            flash_phase: u8::try_from(field("phase")).unwrap(),
             flash_block: field("block"),
             received: field("received"),
             power_cycles: field("cycles"),
@@ -800,7 +800,7 @@ impl Job {
                 job.0,
                 JobObjectExtendedLimitInformation,
                 (&raw const limits).cast(),
-                std::mem::size_of_val(&limits) as u32,
+                u32::try_from(std::mem::size_of_val(&limits)).unwrap(),
             )
         };
         if limited == 0 {
@@ -835,7 +835,7 @@ impl Job {
                     self.0,
                     JobObjectBasicAccountingInformation,
                     (&raw mut info).cast(),
-                    std::mem::size_of_val(&info) as u32,
+                    u32::try_from(std::mem::size_of_val(&info)).unwrap(),
                     std::ptr::null_mut(),
                 )
             };
@@ -889,7 +889,7 @@ fn resume(child: &Child) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     let mut entry = THREADENTRY32 {
-        dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+        dwSize: u32::try_from(std::mem::size_of::<THREADENTRY32>()).unwrap(),
         ..Default::default()
     };
     let mut thread_id = None;

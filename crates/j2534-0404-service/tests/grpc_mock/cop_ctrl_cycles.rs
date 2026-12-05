@@ -4447,13 +4447,13 @@ async fn tier1_wait_recheck_survives_many_deadline_vs_companion_watermark_races_
         for _ in 0..filler_this_round {
             server.backdoor.inject_rx(
                 COMPANION_CHANNEL_ID,
-                &can_frame(0x5E8, &[0x00, round as u8]), // does not match the [0x62] pattern
+                &can_frame(0x5E8, &[0x00, u8::try_from(round).unwrap()]), // does not match the [0x62] pattern
                 j2534_0404::CAN,
             );
         }
         server.backdoor.inject_rx(
             COMPANION_CHANNEL_ID,
-            &can_frame(0x5E8, &[0x62, 0xF1, 0x90, round as u8]),
+            &can_frame(0x5E8, &[0x62, 0xF1, 0x90, u8::try_from(round).unwrap()]),
             j2534_0404::CAN,
         );
     }
@@ -4464,7 +4464,7 @@ async fn tier1_wait_recheck_survives_many_deadline_vs_companion_watermark_races_
         vec![0x22, 0xF1, 0x90],
         0,
         1,
-        ROUNDS as i32,
+        i32::try_from(ROUNDS).unwrap(),
         vec![expect_positive_response(9)],
     )
     .await
@@ -4499,7 +4499,8 @@ async fn tier1_wait_recheck_survives_many_deadline_vs_companion_watermark_races_
          get stuck mid-way"
     );
     assert_eq!(
-        match_count, ROUNDS as u32,
+        match_count,
+        u32::try_from(ROUNDS).unwrap(),
         "every round's companion-delivered match should have been counted toward this COP's \
          NumReceiveCycles -- a lost round would mean a bad break ended the wait early"
     );

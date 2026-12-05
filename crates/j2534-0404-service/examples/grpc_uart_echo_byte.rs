@@ -57,7 +57,6 @@
 //! `protocol.rs::tx_message_size_range`; `build_tx_message` (`tx_header.rs`)
 //! prepends no header for this protocol, so `request-data` IS the complete
 //! wire frame).
-#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 
 #[path = "common/mod.rs"]
 mod common;
@@ -199,7 +198,7 @@ async fn run(bin: &str, mut args: std::env::Args) -> common::Result<()> {
             cop_tag: Some(b"startcomm".to_vec()),
             cll_handle: Some(cll_handle),
             cop_type: ComOperationType::CoptStartcomm as i32,
-            cop_data: vec![init_address as u8],
+            cop_data: vec![u8::try_from(init_address).unwrap()],
             cop_ctrl_data: Some(ComPrimitiveCtrlData {
                 time: 0,
                 num_send_cycles: 0, // the init address is not an ordinary "send"

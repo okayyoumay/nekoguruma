@@ -23,7 +23,7 @@ async fn vpw_bus_responds_connects_as_j1850vpw() {
         .set_j1850_bus_flavor(Some(j2534_0404::J1850VPW));
 
     let cll_handle = create_and_connect_cll(&mut client, 0x021C, &[]).await;
-    let channel_id = server.backdoor.connect_count() as u32;
+    let channel_id = u32::try_from(server.backdoor.connect_count()).unwrap();
 
     assert_eq!(server.backdoor.baud_rate(channel_id), 10_400);
     assert_eq!(
@@ -63,7 +63,7 @@ async fn pwm_detected_link_rejects_message_exceeding_pwm_tx_size_limit() {
     // 8-byte payload produces an 11-byte message -- within VPW's 1..=4128
     // range, but outside PWM's 3..=10.
     let cll_handle = create_and_connect_cll(&mut client, 0x021C, &[]).await;
-    let channel_id = server.backdoor.connect_count() as u32;
+    let channel_id = u32::try_from(server.backdoor.connect_count()).unwrap();
     assert_eq!(
         server.backdoor.baud_rate(channel_id),
         41_600,
@@ -94,7 +94,7 @@ async fn vpw_detected_link_accepts_message_that_would_exceed_pwm_limit() {
     // No `set_j1850_bus_flavor` call: silent bus, defaults to VPW.
 
     let cll_handle = create_and_connect_cll(&mut client, 0x021C, &[]).await;
-    let channel_id = server.backdoor.connect_count() as u32;
+    let channel_id = u32::try_from(server.backdoor.connect_count()).unwrap();
     assert_eq!(
         server.backdoor.baud_rate(channel_id),
         10_400,
@@ -185,7 +185,7 @@ async fn pwm_bus_responds_lands_pwm_and_swaps_working_params() {
         .set_j1850_bus_flavor(Some(j2534_0404::J1850PWM));
 
     let cll_handle = create_and_connect_cll(&mut client, 0x021C, &[]).await;
-    let channel_id = server.backdoor.connect_count() as u32;
+    let channel_id = u32::try_from(server.backdoor.connect_count()).unwrap();
 
     assert_eq!(
         server.backdoor.baud_rate(channel_id),
@@ -236,7 +236,7 @@ async fn vpw_bus_responds_connects_with_vpw_header_byte() {
         .set_j1850_bus_flavor(Some(j2534_0404::J1850VPW));
 
     let cll_handle = create_and_connect_cll(&mut client, 0x021C, &[]).await;
-    let channel_id = server.backdoor.connect_count() as u32;
+    let channel_id = u32::try_from(server.backdoor.connect_count()).unwrap();
 
     send_data(&mut client, cll_handle, vec![0x01, 0x00], vec![]).await;
     assert_eq!(
@@ -264,7 +264,7 @@ async fn fixed_pwm_resources_send_the_pwm_header_byte_directly() {
     let mut client = server.client().await;
 
     let iso_obd_pwm_cll = create_and_connect_cll(&mut client, 0x0215, &[]).await;
-    let iso_obd_channel_id = server.backdoor.connect_count() as u32;
+    let iso_obd_channel_id = u32::try_from(server.backdoor.connect_count()).unwrap();
     send_data(&mut client, iso_obd_pwm_cll, vec![0x01, 0x00], vec![]).await;
     assert_eq!(
         server.backdoor.written_data(iso_obd_channel_id, 0)[0],
@@ -273,7 +273,7 @@ async fn fixed_pwm_resources_send_the_pwm_header_byte_directly() {
     );
 
     let j2190_pwm_cll = create_and_connect_cll(&mut client, 0x0217, &[]).await;
-    let j2190_channel_id = server.backdoor.connect_count() as u32;
+    let j2190_channel_id = u32::try_from(server.backdoor.connect_count()).unwrap();
     send_data(&mut client, j2190_pwm_cll, vec![0x01, 0x00], vec![]).await;
     assert_eq!(
         server.backdoor.written_data(j2190_channel_id, 0)[0],
@@ -450,7 +450,7 @@ async fn silent_bus_defaults_to_vpw_and_still_connects() {
     // `reset()`), so neither probe candidate sees a response.
 
     let cll_handle = create_and_connect_cll(&mut client, 0x021C, &[]).await;
-    let channel_id = server.backdoor.connect_count() as u32;
+    let channel_id = u32::try_from(server.backdoor.connect_count()).unwrap();
 
     assert_eq!(
         server.backdoor.baud_rate(channel_id),
@@ -518,7 +518,7 @@ async fn j2190_resource_uses_passive_detection_and_still_connects() {
     // probe only listens -- it must never transmit anything, on the probe
     // channel or the real one.
     let _cll_handle = create_and_connect_cll(&mut client, 0x021A, &[]).await;
-    let channel_id = server.backdoor.connect_count() as u32;
+    let channel_id = u32::try_from(server.backdoor.connect_count()).unwrap();
 
     assert_eq!(server.backdoor.baud_rate(channel_id), 10_400);
     for probed_channel_id in 1..=channel_id {
@@ -576,7 +576,7 @@ async fn inconclusive_fallback_is_not_cached_and_a_later_active_probe_still_runs
     // probe sees no response either way and falls back to VPW.
 
     let _cll1 = create_and_connect_cll(&mut client, 0x021A, &[]).await;
-    let channel_id_1 = server.backdoor.connect_count() as u32;
+    let channel_id_1 = u32::try_from(server.backdoor.connect_count()).unwrap();
     assert_eq!(
         server.backdoor.baud_rate(channel_id_1),
         10_400,
@@ -598,7 +598,7 @@ async fn inconclusive_fallback_is_not_cached_and_a_later_active_probe_still_runs
         "the second CLL must run its own probe (more PassThruConnect calls), not skip it \
          via a wrongly-cached VPW fallback"
     );
-    let channel_id_2 = connects_after_second as u32;
+    let channel_id_2 = u32::try_from(connects_after_second).unwrap();
     assert_eq!(
         server.backdoor.baud_rate(channel_id_2),
         41_600,
@@ -682,7 +682,7 @@ async fn pwm_detected_bus_agnostic_link_splits_genuine_ifr_footer_on_rx() {
         .set_j1850_bus_flavor(Some(j2534_0404::J1850PWM));
 
     let cll_handle = create_and_connect_cll(&mut client, 0x021C, &[]).await;
-    let channel_id = server.backdoor.connect_count() as u32;
+    let channel_id = u32::try_from(server.backdoor.connect_count()).unwrap();
     assert_eq!(
         server.backdoor.baud_rate(channel_id),
         41_600,
@@ -696,7 +696,7 @@ async fn pwm_detected_bus_agnostic_link_splits_genuine_ifr_footer_on_rx() {
     let mut frame = header.clone();
     frame.extend_from_slice(&payload);
     frame.extend_from_slice(&ifr);
-    let extra_data_index = (frame.len() - ifr.len()) as u32;
+    let extra_data_index = u32::try_from(frame.len() - ifr.len()).unwrap();
     server.backdoor.inject_rx_with_edi(
         channel_id,
         &frame,
@@ -729,7 +729,7 @@ async fn vpw_detected_bus_agnostic_link_ignores_in_range_extra_data_index_on_rx(
         .set_j1850_bus_flavor(Some(j2534_0404::J1850VPW));
 
     let cll_handle = create_and_connect_cll(&mut client, 0x021C, &[]).await;
-    let channel_id = server.backdoor.connect_count() as u32;
+    let channel_id = u32::try_from(server.backdoor.connect_count()).unwrap();
     assert_eq!(
         server.backdoor.baud_rate(channel_id),
         10_400,
@@ -738,7 +738,7 @@ async fn vpw_detected_bus_agnostic_link_ignores_in_range_extra_data_index_on_rx(
     arm_receive_only_monitor(&mut client, cll_handle).await;
 
     let frame = vec![0x68, 0x10, 0xF1, 0x41, 0x00, 0xBE];
-    let in_range_but_wrong_edi = (frame.len() - 1) as u32;
+    let in_range_but_wrong_edi = u32::try_from(frame.len() - 1).unwrap();
     server.backdoor.inject_rx_with_edi(
         channel_id,
         &frame,

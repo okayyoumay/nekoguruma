@@ -1876,7 +1876,7 @@ async fn reconnect_does_not_inherit_prior_sessions_error_suspension() {
         })
         .await
         .expect("reconnecting the same cll_handle should succeed");
-    let reconnected_channel_id = server.backdoor.connect_count() as u32;
+    let reconnected_channel_id = u32::try_from(server.backdoor.connect_count()).unwrap();
 
     // A fresh transmitting COP on the reconnected session must dispatch
     // immediately: the old session's error-suspension must not have

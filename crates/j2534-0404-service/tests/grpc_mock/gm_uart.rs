@@ -660,9 +660,9 @@ async fn become_master_succeeds_surfaces_injected_failure_and_is_rejected_on_a_n
          11.3.3.2) on a connected GM UART link",
     );
 
-    server
-        .backdoor
-        .set_become_master_error(Some(j2534_0404::ERR_FAILED as std::os::raw::c_long));
+    server.backdoor.set_become_master_error(Some(
+        j2534_0404::ERR_FAILED.cast_signed() as std::os::raw::c_long
+    ));
     let failed = io_ctl_cll(
         &mut client,
         gm_uart_cll,

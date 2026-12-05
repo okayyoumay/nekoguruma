@@ -831,7 +831,7 @@ async fn software_isotp_mode_extended_addressing_segments_and_reassembles() {
 
     wait_for_written_count(&server, MOCK_CHANNEL_ID, 1).await;
     let mut expected_ff = 0x7E0_u32.to_be_bytes().to_vec();
-    expected_ff.push(REQ_EXT_ADDR as u8); // AE
+    expected_ff.push(u8::try_from(REQ_EXT_ADDR).unwrap()); // AE
     expected_ff.extend_from_slice(&[0x10, 0x14]); // FF PCI, total_len=20
     expected_ff.extend_from_slice(&payload[..5]); // 5-byte FF payload (extended)
     assert_eq!(
@@ -841,7 +841,7 @@ async fn software_isotp_mode_extended_addressing_segments_and_reassembles() {
 
     // ECU's FlowControl carries its own AE (CP_CanRespUSDTExtAddr).
     let mut fc = 0x7E8_u32.to_be_bytes().to_vec();
-    fc.push(RESP_EXT_ADDR as u8);
+    fc.push(u8::try_from(RESP_EXT_ADDR).unwrap());
     fc.extend_from_slice(&[0x30, 0x00, 0x00]);
     server
         .backdoor
@@ -850,15 +850,15 @@ async fn software_isotp_mode_extended_addressing_segments_and_reassembles() {
     // 15 remaining bytes / 6-byte extended-addressing CF capacity = 3 CFs (6, 6, 3).
     wait_for_written_count(&server, MOCK_CHANNEL_ID, 4).await;
     let mut expected_cf1 = 0x7E0_u32.to_be_bytes().to_vec();
-    expected_cf1.push(REQ_EXT_ADDR as u8);
+    expected_cf1.push(u8::try_from(REQ_EXT_ADDR).unwrap());
     expected_cf1.push(0x21);
     expected_cf1.extend_from_slice(&payload[5..11]); // 6-byte CF payload (extended)
     let mut expected_cf2 = 0x7E0_u32.to_be_bytes().to_vec();
-    expected_cf2.push(REQ_EXT_ADDR as u8);
+    expected_cf2.push(u8::try_from(REQ_EXT_ADDR).unwrap());
     expected_cf2.push(0x22);
     expected_cf2.extend_from_slice(&payload[11..17]);
     let mut expected_cf3 = 0x7E0_u32.to_be_bytes().to_vec();
-    expected_cf3.push(REQ_EXT_ADDR as u8);
+    expected_cf3.push(u8::try_from(REQ_EXT_ADDR).unwrap());
     expected_cf3.push(0x23);
     expected_cf3.extend_from_slice(&payload[17..20]);
     assert_eq!(
@@ -891,7 +891,7 @@ async fn software_isotp_mode_extended_addressing_segments_and_reassembles() {
     let response_payload: Vec<u8> = (0x60..0x60 + 10).collect();
 
     let mut ff = 0x7E8_u32.to_be_bytes().to_vec();
-    ff.push(RESP_EXT_ADDR as u8);
+    ff.push(u8::try_from(RESP_EXT_ADDR).unwrap());
     ff.extend_from_slice(&[0x10, 0x0A]);
     ff.extend_from_slice(&response_payload[..5]);
     server
@@ -901,7 +901,7 @@ async fn software_isotp_mode_extended_addressing_segments_and_reassembles() {
     // The service's FlowControl reply carries the request's AE (CP_CanPhysReqExtAddr).
     wait_for_written_count(&server, MOCK_CHANNEL_ID, 5).await;
     let mut expected_fc = 0x7E0_u32.to_be_bytes().to_vec();
-    expected_fc.push(REQ_EXT_ADDR as u8);
+    expected_fc.push(u8::try_from(REQ_EXT_ADDR).unwrap());
     expected_fc.extend_from_slice(&[0x30, 0x00, 0x00]);
     assert_eq!(
         server.backdoor.written_data(MOCK_CHANNEL_ID, 4),
@@ -909,7 +909,7 @@ async fn software_isotp_mode_extended_addressing_segments_and_reassembles() {
     );
 
     let mut cf = 0x7E8_u32.to_be_bytes().to_vec();
-    cf.push(RESP_EXT_ADDR as u8);
+    cf.push(u8::try_from(RESP_EXT_ADDR).unwrap());
     cf.push(0x21);
     cf.extend_from_slice(&response_payload[5..10]);
     server

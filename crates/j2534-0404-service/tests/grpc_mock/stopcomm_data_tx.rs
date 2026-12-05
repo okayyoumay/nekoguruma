@@ -3792,9 +3792,9 @@ async fn stopcomm_rc21_retransmit_write_failure_still_reaches_terminal() {
     // Arm the write-failure override before the RC21 is ever injected: the
     // retransmit it triggers is then guaranteed to fail, with no timing
     // race against CP_RC21RequestTime's retry-sleep scheduling.
-    server
-        .backdoor
-        .set_write_msgs_error(Some(j2534_0404::ERR_FAILED as std::os::raw::c_long));
+    server.backdoor.set_write_msgs_error(Some(
+        j2534_0404::ERR_FAILED.cast_signed() as std::os::raw::c_long
+    ));
 
     // NRC 0x21 (BusyRepeatRequest) at RC-byte-offset 2. SID 0x82 echoes
     // `final_payload`'s own first byte (ADR-100 Decision §3, resolved (b)'s

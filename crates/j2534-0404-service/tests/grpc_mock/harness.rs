@@ -136,7 +136,7 @@ pub(crate) const MOCK_MODULE_HANDLE: u32 = 1;
 /// deterministic.
 pub(crate) const MOCK_CHANNEL_ID: u32 = 1;
 
-pub(crate) const NC: c_long = STATUS_NOERROR as c_long;
+pub(crate) const NC: c_long = STATUS_NOERROR.cast_signed() as c_long;
 
 /// The fixed `PASSTHRU_MSG.Timestamp` value `j2534-0404-mock` stamps on
 /// every RX frame it produces (its own `MOCK_TIMESTAMP` constant), whether
@@ -348,7 +348,7 @@ impl MockBackdoor {
                 gap_us >= 0,
                 "written message {to_index} should have been written after {from_index}"
             );
-            std::time::Duration::from_micros(gap_us as u64)
+            std::time::Duration::from_micros(gap_us.cast_unsigned())
         }
     }
 
@@ -373,7 +373,7 @@ impl MockBackdoor {
                 channel_id,
                 index,
                 buf.as_mut_ptr(),
-                buf.len() as u32,
+                u32::try_from(buf.len()).unwrap(),
                 &mut out_len,
             );
             assert_eq!(
@@ -476,7 +476,12 @@ impl MockBackdoor {
                 .expect("__mock_get_fast_init_input should be exported");
             let mut buf = [0u8; j2534_0404::MAX_MESSAGE_DATA];
             let mut out_len = 0u32;
-            let rc = f(channel_id, buf.as_mut_ptr(), buf.len() as u32, &mut out_len);
+            let rc = f(
+                channel_id,
+                buf.as_mut_ptr(),
+                u32::try_from(buf.len()).unwrap(),
+                &mut out_len,
+            );
             if rc != NC {
                 return None;
             }
@@ -566,7 +571,7 @@ impl MockBackdoor {
                 channel_id,
                 index,
                 buf.as_mut_ptr(),
-                buf.len() as u32,
+                u32::try_from(buf.len()).unwrap(),
                 &mut out_len,
             );
             assert_eq!(
@@ -598,7 +603,7 @@ impl MockBackdoor {
                 channel_id,
                 index,
                 buf.as_mut_ptr(),
-                buf.len() as u32,
+                u32::try_from(buf.len()).unwrap(),
                 &mut out_len,
             );
             assert_eq!(
@@ -673,7 +678,7 @@ impl MockBackdoor {
                 channel_id,
                 index,
                 buf.as_mut_ptr(),
-                buf.len() as u32,
+                u32::try_from(buf.len()).unwrap(),
                 &mut out_len,
             );
             assert_eq!(rc, NC, "filter {index} should have a flow-control message");
@@ -766,7 +771,11 @@ impl MockBackdoor {
                 .expect("__mock_get_open_pname should be exported");
             let mut buf = [0u8; 256];
             let mut out_len = 0u32;
-            let rc = f(buf.as_mut_ptr(), buf.len() as u32, &mut out_len);
+            let rc = f(
+                buf.as_mut_ptr(),
+                u32::try_from(buf.len()).unwrap(),
+                &mut out_len,
+            );
             assert_eq!(rc, NC, "__mock_get_open_pname should succeed when set");
             Some(buf[..out_len as usize].to_vec())
         }
@@ -1360,7 +1369,7 @@ impl MockBackdoor {
                     .expect("PassThruIoctl should be exported");
             let mut bytes = rx_id.to_be_bytes().to_vec();
             let mut input = SBYTE_ARRAY {
-                NumOfBytes: bytes.len() as u32,
+                NumOfBytes: u32::try_from(bytes.len()).unwrap(),
                 BytePtr: bytes.as_mut_ptr(),
             };
             let rc = f(
@@ -1411,7 +1420,7 @@ impl MockBackdoor {
             let rc = f(
                 channel_id,
                 data.as_ptr(),
-                data.len() as u32,
+                u32::try_from(data.len()).unwrap(),
                 protocol_id,
                 rx_status,
             );
@@ -1451,7 +1460,7 @@ impl MockBackdoor {
             let rc = f(
                 channel_id,
                 data.as_ptr(),
-                data.len() as u32,
+                u32::try_from(data.len()).unwrap(),
                 protocol_id,
                 rx_status,
                 extra_data_index,
@@ -1492,7 +1501,7 @@ impl MockBackdoor {
             let rc = f(
                 channel_id,
                 data.as_ptr(),
-                data.len() as u32,
+                u32::try_from(data.len()).unwrap(),
                 protocol_id,
                 hold_ms,
             );
@@ -1962,7 +1971,12 @@ impl MockBackdoor {
                 .expect("__mock_get_poll_response should be exported");
             let mut buf = [0u8; j2534_0404::MAX_MESSAGE_DATA];
             let mut out_len = 0u32;
-            let rc = f(channel_id, buf.as_mut_ptr(), buf.len() as u32, &mut out_len);
+            let rc = f(
+                channel_id,
+                buf.as_mut_ptr(),
+                u32::try_from(buf.len()).unwrap(),
+                &mut out_len,
+            );
             assert_eq!(rc, NC, "__mock_get_poll_response should succeed");
             buf[..out_len as usize].to_vec()
         }
@@ -3680,15 +3694,15 @@ pub(crate) fn pack_repeat_message_setup_with_response_tx_flag_bits(
     bytes.extend_from_slice(&time_interval.to_le_bytes());
     bytes.extend_from_slice(&condition.to_le_bytes());
     for span in [repeat_msg_data, mask_data, pattern_data] {
-        bytes.extend_from_slice(&(span.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(u32::try_from(span.len()).unwrap()).to_le_bytes());
         bytes.extend_from_slice(span);
     }
-    bytes.extend_from_slice(&(tx_flag_bits.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&(u32::try_from(tx_flag_bits.len()).unwrap()).to_le_bytes());
     for bit in tx_flag_bits {
         bytes.extend_from_slice(&bit.to_le_bytes());
     }
     if let Some(bits) = response_tx_flag_bits {
-        bytes.extend_from_slice(&(bits.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(u32::try_from(bits.len()).unwrap()).to_le_bytes());
         for bit in bits {
             bytes.extend_from_slice(&bit.to_le_bytes());
         }

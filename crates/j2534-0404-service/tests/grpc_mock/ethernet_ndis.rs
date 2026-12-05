@@ -171,7 +171,7 @@ async fn connect_with_pin_option_2_sets_option2_flag() {
 async fn connect_failure_maps_no_connection_established_to_no_cable_detected() {
     let server = start_j2534_2_server().await;
     server.backdoor.set_ndis_connect_error(Some(
-        j2534_0404::ERR_NO_CONNECTION_ESTABLISHED as std::os::raw::c_long,
+        j2534_0404::ERR_NO_CONNECTION_ESTABLISHED.cast_signed() as std::os::raw::c_long,
     ));
     let mut client = server.client().await;
 

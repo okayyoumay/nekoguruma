@@ -4668,7 +4668,7 @@ async fn set_prog_voltage_pin_invalid_native_failure_maps_to_mux_rsc_not_support
 
     server
         .backdoor
-        .set_prog_voltage_error(Some(j2534_0404::ERR_PIN_INVALID as _));
+        .set_prog_voltage_error(Some(j2534_0404::ERR_PIN_INVALID.cast_signed() as _));
 
     let status = client
         .io_ctl(IoCtlRequest {
@@ -4725,7 +4725,7 @@ async fn set_prog_voltage_pin_in_use_native_failure_maps_to_resource_busy() {
 
     server
         .backdoor
-        .set_prog_voltage_error(Some(j2534_0404::ERR_PIN_IN_USE as _));
+        .set_prog_voltage_error(Some(j2534_0404::ERR_PIN_IN_USE.cast_signed() as _));
 
     let status = client
         .io_ctl(IoCtlRequest {
@@ -4781,7 +4781,7 @@ async fn set_prog_voltage_voltage_in_use_native_failure_maps_to_resource_busy() 
 
     server
         .backdoor
-        .set_prog_voltage_error(Some(j2534_0404::ERR_VOLTAGE_IN_USE as _));
+        .set_prog_voltage_error(Some(j2534_0404::ERR_VOLTAGE_IN_USE.cast_signed() as _));
 
     let status = client
         .io_ctl(IoCtlRequest {
@@ -5244,7 +5244,7 @@ async fn read_j1962_pin_voltage_rejects_module_not_opted_into_j2534_2() {
 /// `IODeviceConfigList` proto message.
 fn device_config_list_input(entries: &[(u32, u32)]) -> DataItem {
     let mut bytes = Vec::with_capacity(4 + entries.len() * 8);
-    bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&(u32::try_from(entries.len()).unwrap()).to_le_bytes());
     for &(parameter_id, value) in entries {
         bytes.extend_from_slice(&parameter_id.to_le_bytes());
         bytes.extend_from_slice(&value.to_le_bytes());

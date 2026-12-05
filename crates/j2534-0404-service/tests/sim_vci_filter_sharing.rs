@@ -1,4 +1,3 @@
-#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 // Relies on the debug-only NGR_J2534_DEFINITION_DIR override; see ADR-282.
 #![cfg(debug_assertions)]
 //! Links that share an ISO 15765 channel share the point-to-point filters their receive
@@ -51,7 +50,7 @@ fn long_size() -> u8 {
     if cfg!(windows) {
         4
     } else {
-        std::mem::size_of::<std::os::raw::c_ulong>() as u8
+        u8::try_from(std::mem::size_of::<std::os::raw::c_ulong>()).unwrap()
     }
 }
 

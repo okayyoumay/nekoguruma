@@ -1,4 +1,3 @@
-#![expect(clippy::cast_possible_truncation, reason = "staged adoption, ADR-502")]
 // Relies on the debug-only runtime VCI_CONFIG_PATH override; see ADR-073.
 #![cfg(debug_assertions)]
 //! Restart end to end, an agent killed, its worker crashed, the ECU powered off or the VCI
@@ -213,14 +212,14 @@ fn program_parking_after_kill_block(park_ms: u32) -> Program {
         // 2: dataFormatIdentifier, address and size lengths (4 and 4), address 0, size.
         [
             &[0x00, 0x44, 0, 0, 0, 0][..],
-            &(image_len as u32).to_be_bytes(),
+            &u32::try_from(image_len).unwrap().to_be_bytes(),
         ]
         .concat(),
         Vec::new(),
         Vec::new(),
     ];
-    let first_block = constants.len() as u32;
-    constants.extend((0..BLOCKS).map(|i| vec![i as u8 + 1; BLOCK_LEN]));
+    let first_block = u32::try_from(constants.len()).unwrap();
+    constants.extend((0..BLOCKS).map(|i| vec![u8::try_from(i).unwrap() + 1; BLOCK_LEN]));
     let mut code = vec![
         Op::PushBytes(0),
         Op::ServiceRequest { service: 0x10 },
@@ -245,7 +244,7 @@ fn program_parking_after_kill_block(park_ms: u32) -> Program {
         }
     }
     code.push(Op::PushBytes(3));
-    let exit_pc = code.len() as u32;
+    let exit_pc = u32::try_from(code.len()).unwrap();
     code.extend([
         Op::ServiceRequest { service: 0x37 },
         Op::Wait { millis: PARK_MS },
@@ -296,7 +295,7 @@ fn program_parking_after_kill_block(park_ms: u32) -> Program {
             entry_pc: 0,
             erase_pc: ERASE_PC,
             transfer_exit_pc: exit_pc,
-            post_transfer_end_pc: program.code.len() as u32,
+            post_transfer_end_pc: u32::try_from(program.code.len()).unwrap(),
         },
         timing: RecoveryTiming {
             session_timeout_millis: S3_MS,
@@ -360,16 +359,16 @@ const INSTALLED_SW_VERSION: &str = "2.0.0";
 /// so the continuation after the plan sends a request the trace shows and the result holds.
 fn read_back_program() -> Program {
     let mut program = program();
-    let reset = program.constants.len() as u32;
+    let reset = u32::try_from(program.constants.len()).unwrap();
     program.constants.push(vec![0x01]);
-    let power_cycles = program.constants.len() as u32;
+    let power_cycles = u32::try_from(program.constants.len()).unwrap();
     program.constants.push(0xFD01_u16.to_be_bytes().to_vec());
     program.code.extend([
         Op::PushBytes(reset),
         Op::ServiceRequest { service: 0x11 },
         Op::Pop,
     ]);
-    let plan_end = program.code.len() as u32;
+    let plan_end = u32::try_from(program.code.len()).unwrap();
     program.flash[0].boundaries.post_transfer_end_pc = plan_end;
     program.code.extend([
         Op::Wait { millis: PARK_MS },
@@ -378,7 +377,7 @@ fn read_back_program() -> Program {
     ]);
     program.sections.push(Section {
         start_pc: plan_end,
-        end_pc: program.code.len() as u32,
+        end_pc: u32::try_from(program.code.len()).unwrap(),
         interruptible: Interruptible::Yes,
         idempotency: Idempotency::Safe,
         expected_millis: PARK_MS + 1_000,
@@ -510,7 +509,11 @@ fn converted_spec() -> JobSpec {
     JobSpec {
         program,
         document: Some(document),
-        artifact: Some((0..CONVERTED_IMAGE_LEN).map(|i| (i % 251) as u8).collect()),
+        artifact: Some(
+            (0..CONVERTED_IMAGE_LEN)
+                .map(|i| u8::try_from(i % 251).unwrap())
+                .collect(),
+        ),
         sources,
         ..spec()
     }
@@ -750,7 +753,7 @@ fn an_agent_killed_mid_transfer_redoes_it_within_the_session_timer() {
             session: 2,
             flash_phase: 2,
             flash_block: KILL_AFTER_BLOCK + 1,
-            received: KILL_AFTER_BLOCK * BLOCK_LEN as u32,
+            received: KILL_AFTER_BLOCK * u32::try_from(BLOCK_LEN).unwrap(),
             power_cycles: before.power_cycles,
         },
         "the ECU should still be in its programming session, transferring"
@@ -795,7 +798,7 @@ fn an_agent_killed_mid_transfer_redoes_it_after_the_session_timer_expired() {
             session: 1,
             flash_phase: 5,
             flash_block: KILL_AFTER_BLOCK,
-            received: KILL_AFTER_BLOCK * BLOCK_LEN as u32,
+            received: KILL_AFTER_BLOCK * u32::try_from(BLOCK_LEN).unwrap(),
             power_cycles: before.power_cycles,
         },
         "the ECU should be in its default session with the transfer interrupted"
@@ -852,7 +855,7 @@ fn a_worker_crashed_mid_transfer_is_restarted_like_a_killed_agent() {
             session: 2,
             flash_phase: 2,
             flash_block: KILL_AFTER_BLOCK + 1,
-            received: KILL_AFTER_BLOCK * BLOCK_LEN as u32,
+            received: KILL_AFTER_BLOCK * u32::try_from(BLOCK_LEN).unwrap(),
             power_cycles: before.power_cycles,
         },
         "the ECU should still be in its programming session, transferring"
@@ -876,15 +879,18 @@ fn a_worker_crashed_mid_transfer_is_restarted_like_a_killed_agent() {
 
 /// The instruction of the transfer of the block after [`KILL_AFTER_BLOCK`].
 fn next_block_pc(spec: &JobSpec) -> u32 {
-    spec.program
-        .code
-        .iter()
-        .position(|op| {
-            *op == Op::FlashTransfer {
-                block: KILL_AFTER_BLOCK + 1,
-            }
-        })
-        .expect("the next block's transfer") as u32
+    u32::try_from(
+        spec.program
+            .code
+            .iter()
+            .position(|op| {
+                *op == Op::FlashTransfer {
+                    block: KILL_AFTER_BLOCK + 1,
+                }
+            })
+            .expect("the next block's transfer"),
+    )
+    .unwrap()
 }
 
 /// Checks how an interrupted first run ended: on the next block's transfer, with a failed
@@ -1093,7 +1099,7 @@ fn a_vci_disconnect_mid_transfer_is_restarted_once_the_vci_is_back() {
             session: 2,
             flash_phase: 2,
             flash_block: KILL_AFTER_BLOCK + 1,
-            received: KILL_AFTER_BLOCK * BLOCK_LEN as u32,
+            received: KILL_AFTER_BLOCK * u32::try_from(BLOCK_LEN).unwrap(),
             power_cycles: before.power_cycles,
         },
         "the ECU should still be in its programming session, transferring"
@@ -1152,7 +1158,7 @@ fn a_write_failure_mid_transfer_is_restarted() {
             session: 2,
             flash_phase: 2,
             flash_block: KILL_AFTER_BLOCK + 1,
-            received: KILL_AFTER_BLOCK * BLOCK_LEN as u32,
+            received: KILL_AFTER_BLOCK * u32::try_from(BLOCK_LEN).unwrap(),
             power_cycles: before.power_cycles,
         },
         "the ECU should still be in its programming session, transferring"
@@ -1211,7 +1217,7 @@ fn a_vci_crash_mid_transfer_is_restarted_once_the_vci_answers_again() {
             session: 2,
             flash_phase: 2,
             flash_block: KILL_AFTER_BLOCK + 1,
-            received: KILL_AFTER_BLOCK * BLOCK_LEN as u32,
+            received: KILL_AFTER_BLOCK * u32::try_from(BLOCK_LEN).unwrap(),
             power_cycles: before.power_cycles,
         },
         "the ECU should still be in its programming session, transferring"
@@ -1234,11 +1240,14 @@ fn a_vci_crash_mid_transfer_is_restarted_once_the_vci_answers_again() {
 
 /// The RequestTransferExit's instruction.
 fn exit_pc(spec: &JobSpec) -> u32 {
-    spec.program
-        .code
-        .iter()
-        .position(|op| *op == Op::ServiceRequest { service: 0x37 })
-        .expect("a RequestTransferExit") as u32
+    u32::try_from(
+        spec.program
+            .code
+            .iter()
+            .position(|op| *op == Op::ServiceRequest { service: 0x37 })
+            .expect("a RequestTransferExit"),
+    )
+    .unwrap()
 }
 
 /// The response-pending sequence the ECU answers the unanswered request with: long enough to

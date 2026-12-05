@@ -1174,7 +1174,7 @@ async fn iso9141_protocol_forwards_kline_timing_params_and_request() {
     let payload = vec![0x01, 0x00];
     send_data(&mut client, cll_handle, payload.clone(), vec![]).await;
 
-    let mut expected = vec![0x80, 0x10, 0xF1, payload.len() as u8];
+    let mut expected = vec![0x80, 0x10, 0xF1, u8::try_from(payload.len()).unwrap()];
     expected.extend_from_slice(&payload);
     assert_eq!(server.backdoor.written_count(MOCK_CHANNEL_ID), 1);
     assert_eq!(
@@ -1297,7 +1297,7 @@ async fn iso14230_protocol_forwards_kwp_timing_params_and_request() {
     let payload = vec![0x22, 0x33];
     send_data(&mut client, cll_handle, payload.clone(), vec![]).await;
 
-    let mut expected = vec![0x80, 0x10, 0xF1, payload.len() as u8];
+    let mut expected = vec![0x80, 0x10, 0xF1, u8::try_from(payload.len()).unwrap()];
     expected.extend_from_slice(&payload);
     assert_eq!(server.backdoor.written_count(MOCK_CHANNEL_ID), 1);
     assert_eq!(

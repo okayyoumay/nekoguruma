@@ -2263,7 +2263,7 @@ async fn start_repeat_message_rejects_an_oversized_raw_can_fd_payload_instead_of
 
     // 100 bytes -- over both the 64-byte CAN FD wire ceiling and this
     // link's staged CP_CANFDTxMaxDataLength (also 64 here).
-    let oversized_payload: Vec<u8> = (0..100u32).map(|i| i as u8).collect();
+    let oversized_payload: Vec<u8> = (0..100u32).map(|i| u8::try_from(i).unwrap()).collect();
     let status = start_repeat_message(
         &mut client,
         cll_handle,

@@ -202,7 +202,8 @@ pub(super) fn single_frame(payload: &[u8], addressing: Addressing) -> Vec<u8> {
     debug_assert!(!payload.is_empty() && payload.len() <= addressing.max_sf_payload());
     let mut data = Vec::with_capacity(CAN_FRAME_DATA_LEN);
     data.extend(addressing.ae());
-    data.push(payload.len() as u8);
+    // The debug assertion above bounds the length by the frame size (at most 7).
+    data.push(payload.len().to_le_bytes()[0]);
     data.extend_from_slice(payload);
     data
 }
@@ -214,8 +215,10 @@ pub(super) fn first_frame(total_len: usize, payload: &[u8], addressing: Addressi
     debug_assert!(total_len > addressing.max_sf_payload() && total_len <= MAX_FF_TOTAL_LEN);
     let mut data = Vec::with_capacity(CAN_FRAME_DATA_LEN);
     data.extend(addressing.ae());
-    data.push(0x10 | ((total_len >> 8) as u8 & 0x0F));
-    data.push((total_len & 0xFF) as u8);
+    // The 12-bit length: the high nibble goes in the PCI byte, the low byte follows.
+    let [len_low, len_high, ..] = total_len.to_le_bytes();
+    data.push(0x10 | (len_high & 0x0F));
+    data.push(len_low);
     let ff_len = addressing.ff_payload_len();
     data.extend_from_slice(&payload[..ff_len.min(payload.len())]);
     data
@@ -277,7 +280,7 @@ pub(super) fn consecutive_chunks(
     payload[ff_len.min(payload.len())..]
         .chunks(cf_len)
         .enumerate()
-        .map(|(i, chunk)| (((i + 1) % 16) as u8, chunk))
+        .map(|(i, chunk)| ((i + 1).to_le_bytes()[0] & 0x0F, chunk))
 }
 
 /// Outcome of feeding one consecutive frame into a [`Reassembly`].

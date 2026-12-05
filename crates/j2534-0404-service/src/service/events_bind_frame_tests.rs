@@ -1296,7 +1296,7 @@ fn indication_frame_never_binds_to_a_registrant() {
             timestamp: 0,
             header_bytes: &[],
             footer_bytes: &[],
-            rx_status_flags: RX_START_OF_MESSAGE as u8,
+            rx_status_flags: rx_flag_bits(RX_START_OF_MESSAGE),
             source_id: None,
             uudt_routed: false,
             raw_prefix: 0,
@@ -1335,7 +1335,7 @@ fn indication_frame_still_discarded_by_tester_present_som_herald() {
             timestamp: 0,
             header_bytes: &[],
             footer_bytes: &[],
-            rx_status_flags: RX_START_OF_MESSAGE as u8,
+            rx_status_flags: rx_flag_bits(RX_START_OF_MESSAGE),
             source_id: None,
             uudt_routed: false,
             raw_prefix: 0,
@@ -1378,7 +1378,7 @@ fn tester_present_som_herald_discard_unaffected_by_start_msg_ind_enable() {
             timestamp: 0,
             header_bytes: &[],
             footer_bytes: &[],
-            rx_status_flags: RX_START_OF_MESSAGE as u8,
+            rx_status_flags: rx_flag_bits(RX_START_OF_MESSAGE),
             source_id: None,
             uudt_routed: false,
             raw_prefix: 0,
@@ -1399,7 +1399,10 @@ fn tester_present_som_herald_discard_unaffected_by_start_msg_ind_enable() {
 fn start_msg_ind_disabled_by_default_suppresses_som_indication() {
     let entry = test_entry(1, Vec::new(), Vec::new());
     assert!(!entry.start_msg_ind_enable, "default must be disabled");
-    assert!(indication_suppressed(&entry, RX_START_OF_MESSAGE as u8));
+    assert!(indication_suppressed(
+        &entry,
+        rx_flag_bits(RX_START_OF_MESSAGE)
+    ));
 }
 
 /// ADR-151: `CP_StartMsgIndEnable = 1` allows the same SOM indication
@@ -1410,7 +1413,10 @@ fn start_msg_ind_enabled_allows_som_indication() {
         start_msg_ind_enable: true,
         ..test_entry(1, Vec::new(), Vec::new())
     };
-    assert!(!indication_suppressed(&entry, RX_START_OF_MESSAGE as u8));
+    assert!(!indication_suppressed(
+        &entry,
+        rx_flag_bits(RX_START_OF_MESSAGE)
+    ));
 }
 
 /// ADR-151: `CP_TransmitIndEnable = 0` (default) withholds a pure TxDone
@@ -1422,7 +1428,7 @@ fn transmit_ind_disabled_by_default_suppresses_txdone_indication() {
     assert!(!entry.transmit_ind_enable, "default must be disabled");
     assert!(indication_suppressed(
         &entry,
-        (RX_TX_MSG_TYPE | RX_TX_INDICATION) as u8
+        rx_flag_bits(RX_TX_MSG_TYPE | RX_TX_INDICATION)
     ));
 }
 
@@ -1436,7 +1442,7 @@ fn transmit_ind_enabled_allows_txdone_indication() {
     };
     assert!(!indication_suppressed(
         &entry,
-        (RX_TX_MSG_TYPE | RX_TX_INDICATION) as u8
+        rx_flag_bits(RX_TX_MSG_TYPE | RX_TX_INDICATION)
     ));
 }
 
@@ -1446,14 +1452,20 @@ fn transmit_ind_enabled_allows_txdone_indication() {
 #[test]
 fn tx_msg_type_only_loopback_never_gated() {
     let disabled = test_entry(1, Vec::new(), Vec::new());
-    assert!(!indication_suppressed(&disabled, RX_TX_MSG_TYPE as u8));
+    assert!(!indication_suppressed(
+        &disabled,
+        rx_flag_bits(RX_TX_MSG_TYPE)
+    ));
 
     let enabled = CllRxEntry {
         start_msg_ind_enable: true,
         transmit_ind_enable: true,
         ..test_entry(1, Vec::new(), Vec::new())
     };
-    assert!(!indication_suppressed(&enabled, RX_TX_MSG_TYPE as u8));
+    assert!(!indication_suppressed(
+        &enabled,
+        rx_flag_bits(RX_TX_MSG_TYPE)
+    ));
 }
 
 /// ADR-151: a pure `RX_BREAK`-only frame is never gated by either
@@ -1461,14 +1473,14 @@ fn tx_msg_type_only_loopback_never_gated() {
 #[test]
 fn rx_break_only_never_gated() {
     let disabled = test_entry(1, Vec::new(), Vec::new());
-    assert!(!indication_suppressed(&disabled, RX_BREAK as u8));
+    assert!(!indication_suppressed(&disabled, rx_flag_bits(RX_BREAK)));
 
     let enabled = CllRxEntry {
         start_msg_ind_enable: true,
         transmit_ind_enable: true,
         ..test_entry(1, Vec::new(), Vec::new())
     };
-    assert!(!indication_suppressed(&enabled, RX_BREAK as u8));
+    assert!(!indication_suppressed(&enabled, rx_flag_bits(RX_BREAK)));
 }
 
 /// ADR-151: the off-spec combination `RX_START_OF_MESSAGE |
@@ -1486,7 +1498,7 @@ fn off_spec_som_plus_tx_indication_governed_by_transmit_ind_only() {
     };
     assert!(!indication_suppressed(
         &entry,
-        (RX_START_OF_MESSAGE | RX_TX_INDICATION) as u8
+        rx_flag_bits(RX_START_OF_MESSAGE | RX_TX_INDICATION)
     ));
 }
 
@@ -1501,11 +1513,11 @@ fn rx_break_combined_with_indication_bit_never_suppressed_even_when_disabled() {
     let disabled = test_entry(1, Vec::new(), Vec::new());
     assert!(!indication_suppressed(
         &disabled,
-        (RX_START_OF_MESSAGE | RX_BREAK) as u8
+        rx_flag_bits(RX_START_OF_MESSAGE | RX_BREAK)
     ));
     assert!(!indication_suppressed(
         &disabled,
-        (RX_TX_INDICATION | RX_BREAK) as u8
+        rx_flag_bits(RX_TX_INDICATION | RX_BREAK)
     ));
 }
 
@@ -1520,7 +1532,7 @@ fn loopback_echo_combined_with_som_never_suppressed_even_when_disabled() {
     let disabled = test_entry(1, Vec::new(), Vec::new());
     assert!(!indication_suppressed(
         &disabled,
-        (RX_TX_MSG_TYPE | RX_START_OF_MESSAGE) as u8
+        rx_flag_bits(RX_TX_MSG_TYPE | RX_START_OF_MESSAGE)
     ));
 }
 
@@ -2186,9 +2198,9 @@ fn tester_present_discard_list_does_not_match_an_unrelated_frame() {
 fn discard_at(until_offset_ms: i64, pos: u8) -> ResidualTesterPresentDiscard {
     let base = tokio::time::Instant::now();
     let until = if until_offset_ms >= 0 {
-        base + Duration::from_millis(until_offset_ms as u64)
+        base + Duration::from_millis(until_offset_ms.unsigned_abs())
     } else {
-        base - Duration::from_millis((-until_offset_ms) as u64)
+        base - Duration::from_millis(until_offset_ms.unsigned_abs())
     };
     ResidualTesterPresentDiscard {
         window: DiscardWindow {
@@ -4228,7 +4240,7 @@ fn concat_three_concurrently_open_buffers_all_finalize_together() {
         let result = bind_registrant(
             &mut registrants,
             1,
-            &[0x62, 0xA0 + urid as u8],
+            &[0x62, 0xA0 + urid.to_le_bytes()[0]],
             urid,
             AttributionScan::Tier1NonVacuous,
             0,
@@ -4254,7 +4266,7 @@ fn concat_three_concurrently_open_buffers_all_finalize_together() {
         let result = bind_registrant(
             &mut registrants,
             1,
-            &[0x62, 0xB0 + urid as u8],
+            &[0x62, 0xB0 + urid.to_le_bytes()[0]],
             urid,
             AttributionScan::Tier1NonVacuous,
             0,
@@ -4280,8 +4292,8 @@ fn concat_three_concurrently_open_buffers_all_finalize_together() {
     );
     assert_eq!(registrants[0].concat_segments_got, 6);
     for urid in [1u32, 2, 3] {
-        let expected_first = 0xA0 + urid as u8;
-        let expected_second = 0xB0 + urid as u8;
+        let expected_first = 0xA0 + urid.to_le_bytes()[0];
+        let expected_second = 0xB0 + urid.to_le_bytes()[0];
         assert_eq!(
             registrants[0]
                 .concat

@@ -253,7 +253,7 @@ pub(super) async fn finalize_and_deliver_concat_buffers_if_live(
     drop(prims);
     let finalized = finalize_concat_buffers(r);
     let live_concat_segments_got = r.concat_segments_got;
-    let delivered_count = finalized.len() as u32;
+    let delivered_count = u32::try_from(finalized.len()).unwrap_or(u32::MAX);
     for delivery in finalized {
         deliver_or_enqueue(
             &rx_buf,

@@ -113,9 +113,12 @@ pub(in crate::service) fn cll_queue_item_to_event_item(
                     ),
                     unique_resp_identifier: frame.unique_resp_identifier,
                     acceptance_id: frame.acceptance_id,
-                    tx_msg_done_timestamp: (frame.rx_status_flags & RX_TX_INDICATION as u8 != 0)
+                    tx_msg_done_timestamp: (frame.rx_status_flags & rx_flag_bits(RX_TX_INDICATION)
+                        != 0)
                         .then_some(frame.timestamp),
-                    start_msg_timestamp: (frame.rx_status_flags & RX_START_OF_MESSAGE as u8 != 0)
+                    start_msg_timestamp: (frame.rx_status_flags
+                        & rx_flag_bits(RX_START_OF_MESSAGE)
+                        != 0)
                         .then_some(frame.timestamp),
                     extra_info,
                     data_bytes: data,

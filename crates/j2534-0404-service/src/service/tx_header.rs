@@ -143,7 +143,8 @@ pub(super) fn resolve_can_addressing(
                 .unum32
                 .get(&PARAM_CAN_FUNC_REQ_EXT_ADDR)
                 .copied()
-                .unwrap_or(0) as u8,
+                .unwrap_or(0)
+                .low_byte(),
         );
         return Some(CanAddressing {
             req_id,
@@ -164,7 +165,8 @@ pub(super) fn resolve_can_addressing(
             .unum32
             .get(&PARAM_CAN_PHYS_REQ_EXT_ADDR)
             .copied()
-            .unwrap_or(0) as u8,
+            .unwrap_or(0)
+            .low_byte(),
     );
     // Backlog fix (edge-case-hunter, PR #42-adjacent UUDT/USDT sentinel
     // follow-up): a raw, unfiltered lookup here let a client-staged
@@ -189,7 +191,8 @@ pub(super) fn resolve_can_addressing(
             .unum32
             .get(&PARAM_CAN_RESP_USDT_EXT_ADDR)
             .copied()
-            .unwrap_or(0) as u8,
+            .unwrap_or(0)
+            .low_byte(),
     );
     Some(CanAddressing {
         req_id,
@@ -263,41 +266,49 @@ fn kwp_header_bytes(
     entries: &[EcuUniqueRespEntry],
     payload_len: usize,
 ) -> Result<Vec<u8>, String> {
+    let len_byte = u8::try_from(payload_len).map_err(|e| {
+        format!("cop_data length {payload_len} does not fit the single KWP length byte: {e}")
+    })?;
     let functional = use_functional_addressing(addr_source, active);
     let format = if functional {
         active
             .unum32
             .get(&PARAM_FUNC_REQ_FORMAT_PRIORITY)
             .copied()
-            .unwrap_or(0xC0) as u8
+            .unwrap_or(0xC0)
+            .low_byte()
     } else {
         active
             .unum32
             .get(&PARAM_PHYS_REQ_FORMAT_PRIORITY)
             .copied()
-            .unwrap_or(0x80) as u8
+            .unwrap_or(0x80)
+            .low_byte()
     };
     let target = if functional {
         active
             .unum32
             .get(&PARAM_FUNC_REQ_TARGET_ADDR)
             .copied()
-            .unwrap_or(0x33) as u8
+            .unwrap_or(0x33)
+            .low_byte()
     } else {
         entries
             .first()
             .and_then(|e| e.params.unum32.get(&PARAM_ECU_RESP_SOURCE_ADDR).copied())
             .or_else(|| active.unum32.get(&PARAM_PHYS_REQ_TARGET_ADDR).copied())
-            .unwrap_or(0x10) as u8
+            .unwrap_or(0x10)
+            .low_byte()
     };
     let source = active
         .unum32
         .get(&ComParamId(j2534_0404::NODE_ADDRESS))
         .copied()
-        .unwrap_or(0xF1) as u8;
+        .unwrap_or(0xF1)
+        .low_byte();
     match format & 0xC0 {
         0x40 => Ok(vec![format, target, source]),
-        0x00 => Ok(vec![format, payload_len as u8]),
+        0x00 => Ok(vec![format, len_byte]),
         _ => {
             if format & 0x3F == 0 || payload_len == 0 {
                 // A zero-length payload can never be recomposed into the
@@ -310,7 +321,7 @@ fn kwp_header_bytes(
                 // explicit-length-byte shape instead (low 6 bits forced to
                 // `0`, an explicit `0` length byte appended) rather than the
                 // configured embedded-length encoding.
-                Ok(vec![format & 0xC0, target, source, payload_len as u8])
+                Ok(vec![format & 0xC0, target, source, len_byte])
             } else if payload_len > 0x3F {
                 Err(format!(
                     "cop_data length {payload_len} exceeds the 63-byte maximum encodable in this \
@@ -318,7 +329,7 @@ fn kwp_header_bytes(
                      (CP_PhysReqFormatPriorityType/CP_FuncReqFormatPriorityType = {format:#04x})"
                 ))
             } else {
-                let recomposed_format = (format & 0xC0) | (payload_len as u8);
+                let recomposed_format = (format & 0xC0) | len_byte;
                 Ok(vec![recomposed_format, target, source])
             }
         }
@@ -359,32 +370,37 @@ fn j1850_header_bytes(
             .unum32
             .get(&PARAM_FUNC_REQ_FORMAT_PRIORITY)
             .copied()
-            .unwrap_or(default_format) as u8
+            .unwrap_or(default_format)
+            .low_byte()
     } else {
         active
             .unum32
             .get(&PARAM_PHYS_REQ_FORMAT_PRIORITY)
             .copied()
-            .unwrap_or(default_format) as u8
+            .unwrap_or(default_format)
+            .low_byte()
     };
     let target = if functional {
         active
             .unum32
             .get(&PARAM_FUNC_REQ_TARGET_ADDR)
             .copied()
-            .unwrap_or(0x10) as u8
+            .unwrap_or(0x10)
+            .low_byte()
     } else {
         entries
             .first()
             .and_then(|e| e.params.unum32.get(&PARAM_ECU_RESP_SOURCE_ADDR).copied())
             .or_else(|| active.unum32.get(&PARAM_PHYS_REQ_TARGET_ADDR).copied())
-            .unwrap_or(0x10) as u8
+            .unwrap_or(0x10)
+            .low_byte()
     };
     let source = active
         .unum32
         .get(&ComParamId(j2534_0404::NODE_ADDRESS))
         .copied()
-        .unwrap_or(0xF1) as u8;
+        .unwrap_or(0xF1)
+        .low_byte();
     vec![format, target, source]
 }
 
@@ -513,7 +529,7 @@ pub(super) fn build_tx_message(
             // The KWP header's single length byte cannot encode more than 255
             // payload bytes. ISO14230's SAE J2534-1 frame ceiling (259) makes
             // an oversized payload unreachable there, but ISO9141's is 4128 --
-            // without this check `payload_len as u8` below silently wraps and
+            // without this check a cast of the length to one byte below would silently wrap and
             // a malformed frame reaches the wire.
             if payload.len() > u8::MAX as usize {
                 return Err(format!(
@@ -784,7 +800,8 @@ pub(super) fn response_header_bytes(
             let format_raw = entry.and_then(|e| e.params.unum32.get(&format_param).copied());
             let ext_addr = entry
                 .and_then(|e| e.params.unum32.get(&ext_addr_param).copied())
-                .unwrap_or(0) as u8;
+                .unwrap_or(0)
+                .low_byte();
             let rx_addressing = isotp::Addressing::from_format(format_raw, ext_addr);
             let mut header = resp_id.to_be_bytes().to_vec();
             if let isotp::Addressing::Extended(ae) = rx_addressing {
@@ -838,7 +855,8 @@ pub(super) fn response_header_bytes(
                         .copied()
                 })
                 .or_else(|| active.unum32.get(&PARAM_PHYS_RESP_FORMAT_PRIORITY).copied())
-                .unwrap_or(0x80) as u8;
+                .unwrap_or(0x80)
+                .low_byte();
             // ADR-166: the top two bits of the format byte jointly select
             // the wire shape (ISO 22900-2 Table 76) -- see this function's
             // own doc comment above.
@@ -931,7 +949,8 @@ pub(super) fn response_header_bytes(
                         .copied()
                 })
                 .or_else(|| active.unum32.get(&PARAM_PHYS_RESP_FORMAT_PRIORITY).copied())
-                .unwrap_or(default_format) as u8;
+                .unwrap_or(default_format)
+                .low_byte();
             // J1850 has no separate-length-byte concept -- always the fixed
             // 3-byte format/target/source header, mirroring
             // `j1850_header_bytes`'s own request-side shape (confirmed
@@ -1040,7 +1059,7 @@ pub(super) fn response_header_bytes(
                          14 Repeat Messaging stop-condition mask/pattern can be composed"
                     ));
                 }
-                Some(addr) => addr as u8,
+                Some(addr) => addr.low_byte(), // `addr <= 0xFF` by the arm above
             };
             let header = vec![0, 0, 0, responder, 0];
             let mask = vec![0x00, 0x00, 0x00, 0xFF, 0x00];
@@ -1110,7 +1129,8 @@ pub(super) fn tester_addr(active: &ComParamSet) -> u8 {
         .unum32
         .get(&ComParamId(j2534_0404::NODE_ADDRESS))
         .copied()
-        .unwrap_or(0xF1) as u8
+        .unwrap_or(0xF1)
+        .low_byte()
 }
 
 /// The physically-addressed ECU's own address -- the first UniqueRespIdTable
@@ -1124,7 +1144,8 @@ fn ecu_addr(entries: &[EcuUniqueRespEntry], active: &ComParamSet) -> u8 {
         .first()
         .and_then(|e| e.params.unum32.get(&PARAM_ECU_RESP_SOURCE_ADDR).copied())
         .or_else(|| active.unum32.get(&PARAM_PHYS_REQ_TARGET_ADDR).copied())
-        .unwrap_or(0x10) as u8
+        .unwrap_or(0x10)
+        .low_byte()
 }
 
 /// Builds the SAE J2534-2 clause 16.4.3/16.4.4 SAE J1939 5-byte message
@@ -1168,27 +1189,32 @@ pub(super) fn j1939_header_bytes(source_address: u8, active: &ComParamSet) -> Ve
         .unum32
         .get(&PARAM_MESSAGE_PRIORITY)
         .copied()
-        .unwrap_or(6) as u8;
+        .unwrap_or(6)
+        .low_byte();
     let data_page = active
         .unum32
         .get(&PARAM_J1939_DATA_PAGE)
         .copied()
-        .unwrap_or(0) as u8;
+        .unwrap_or(0)
+        .low_byte();
     let pdu_format = active
         .unum32
         .get(&PARAM_J1939_PDU_FORMAT)
         .copied()
-        .unwrap_or(0) as u8;
+        .unwrap_or(0)
+        .low_byte();
     let pdu_specific = active
         .unum32
         .get(&PARAM_J1939_PDU_SPECIFIC)
         .copied()
-        .unwrap_or(0) as u8;
+        .unwrap_or(0)
+        .low_byte();
     let target_address = active
         .unum32
         .get(&PARAM_J1939_TARGET_ADDRESS)
         .copied()
-        .unwrap_or(0xFFFF) as u8;
+        .unwrap_or(0xFFFF)
+        .low_byte();
 
     let byte0 = ((priority & 0x07) << 2) | (data_page & 0x01);
     let ps_byte = if pdu_format >= 240 {
@@ -2262,6 +2288,25 @@ mod tests {
             j2534_0404::TX_EXTENDED_ID | j2534_0404::ISO15765_ADDR_TYPE,
             "an FD_ISO15765_PS-qualified link (ADR-159) must count as ISO15765-family too"
         );
+    }
+
+    #[test]
+    fn kwp_header_rejects_a_payload_too_long_for_the_length_byte() {
+        let active = ComParamSet::default();
+        let err = kwp_header_bytes(AddrModeSource::Request, &active, &[], 256)
+            .expect_err("a 256-byte payload cannot be described by one length byte");
+        assert!(err.contains("256"), "the message names the length: {err}");
+        kwp_header_bytes(AddrModeSource::Request, &active, &[], 255)
+            .expect("255 is the longest single-byte length");
+    }
+
+    #[test]
+    fn a_wide_comparam_value_keeps_its_low_byte_in_the_header() {
+        let mut active = ComParamSet::default();
+        active
+            .unum32
+            .insert(ComParamId(j2534_0404::NODE_ADDRESS), 0x1234_56F1);
+        assert_eq!(tester_addr(&active), 0xF1);
     }
 
     #[test]

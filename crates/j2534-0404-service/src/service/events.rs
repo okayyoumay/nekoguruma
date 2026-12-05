@@ -32,6 +32,7 @@ use vci_service_interface::{
     reason = "only the `cfg(test)` fixtures that glob-import this module use the name, so it is unused in a non-test build"
 )]
 use super::CanChannelMode;
+use super::LowByte;
 use super::native::NativeApi;
 use super::rpc_link::{
     PointToPointFilterEligibility, point_to_point_filter_eligibility, usdt_resp_id, uudt_resp_id,
@@ -213,6 +214,17 @@ const RX_ISO15765_PADDING_ERROR: u32 = 0x0000_0010;
 const RX_STATUS_FLAGS_MASK: u32 =
     RX_TX_MSG_TYPE | RX_START_OF_MESSAGE | RX_BREAK | RX_TX_INDICATION | RX_ISO15765_PADDING_ERROR;
 
+/// A `RX_*` bit or combination of bits from [`RX_STATUS_FLAGS_MASK`] as the
+/// one-byte form `rx_status_flags` carries. Panics at compile time when the
+/// value is a constant above `u8::MAX`, and at run time otherwise.
+const fn rx_flag_bits(bits: u32) -> u8 {
+    assert!(
+        bits <= 0xFF,
+        "RxStatus bits outside the low byte cannot be a one-byte rx_status_flags value"
+    );
+    bits.to_le_bytes()[0]
+}
+
 /// `RX_FLAG_SW_CAN_HS_RX` (SAE J2534-2 clause 9.4.1.1 Table 12 `RxStatus`
 /// bit `0x00020000`, bit 17) -- a Single Wire CAN (SWCAN/GMLAN) high-speed
 /// mode speed-transition confirmation, per clause 9.3.2.3 sent for both
@@ -319,13 +331,13 @@ const RX_TP20_CONNECTION_LOST: u32 = 0x0002_0000;
 ///   falls to `start_msg_ind_enable`.
 /// - Else -> never suppressed by either ComParam.
 fn indication_suppressed(entry: &CllRxEntry, rx_status_flags: u8) -> bool {
-    if rx_status_flags & RX_BREAK as u8 != 0 {
+    if rx_status_flags & rx_flag_bits(RX_BREAK) != 0 {
         false
-    } else if rx_status_flags & RX_TX_INDICATION as u8 != 0 {
+    } else if rx_status_flags & rx_flag_bits(RX_TX_INDICATION) != 0 {
         !entry.transmit_ind_enable
-    } else if rx_status_flags & RX_TX_MSG_TYPE as u8 != 0 {
+    } else if rx_status_flags & rx_flag_bits(RX_TX_MSG_TYPE) != 0 {
         false
-    } else if rx_status_flags & RX_START_OF_MESSAGE as u8 != 0 {
+    } else if rx_status_flags & rx_flag_bits(RX_START_OF_MESSAGE) != 0 {
         !entry.start_msg_ind_enable
     } else {
         false
@@ -3008,9 +3020,10 @@ fn bind_registrant(
                     // `matches_needed`) must not be able to accumulate
                     // unbounded open buffers just because the quota gate
                     // alone always passes for `None`.
+                    let open_buffers = u32::try_from(r.concat.len()).unwrap_or(u32::MAX);
                     if r.matches_needed
-                        .is_none_or(|needed| r.matches_got + (r.concat.len() as u32) < needed)
-                        && (r.concat.len() as u32) < CONCAT_MAX_OPEN_BUFFERS
+                        .is_none_or(|needed| r.matches_got + open_buffers < needed)
+                        && open_buffers < CONCAT_MAX_OPEN_BUFFERS
                     {
                         r.concat.push(ConcatBuf {
                             key: frame_key,
@@ -3585,7 +3598,7 @@ fn store_session_timing_ecu_entry(
     if let Some(existing) = list
         .entries
         .iter_mut()
-        .find(|e| e.session as u16 == session)
+        .find(|e| e.session.low_u16() == session)
     {
         *existing = entry;
     } else {
@@ -3972,7 +3985,7 @@ fn bind_frame(
     // ADR-419: the scan also settles the first holding entry that a content
     // frame matches (a loop instead of `any`, so the whole list is visited).
     let mut tp_matched = false;
-    if concat_meta.rx_status_flags & RX_BREAK as u8 == 0 {
+    if concat_meta.rx_status_flags & rx_flag_bits(RX_BREAK) == 0 {
         let mut settled_hold = false;
         for discard in &entry.tester_present_discard {
             let resp_can_id_ok = discard.target_can_ids.is_none_or(|ids| {
@@ -3985,7 +3998,7 @@ fn bind_frame(
                     || (!discard.neg.is_empty() && frame_ctx.payload.starts_with(&discard.neg)))
                 && resp_can_id_ok;
             let som_herald_match = !frame_ctx.is_tx_side
-                && concat_meta.rx_status_flags & RX_START_OF_MESSAGE as u8 != 0
+                && concat_meta.rx_status_flags & rx_flag_bits(RX_START_OF_MESSAGE) != 0
                 && (!discard.pos.is_empty() || !discard.neg.is_empty())
                 && resp_can_id_ok;
             // is_some_and, NOT is_none_or -- see `TesterPresentDiscard::tx_can_id`'s
@@ -5363,7 +5376,7 @@ async fn poll_rx_inner(
         // RX_ISO15765_PADDING_ERROR is excluded from this exclusion: it tags a
         // genuine, fully reassembled response whose final CAN frame merely
         // had fewer than 8 data bytes, not an indication (ADR-098 Correction).
-        let is_content_frame = rx_status_flags & !(RX_ISO15765_PADDING_ERROR as u8) == 0;
+        let is_content_frame = rx_status_flags & !(rx_flag_bits(RX_ISO15765_PADDING_ERROR)) == 0;
 
         // Extract the 4-byte CAN ID from the leading bytes of the frame data for
         // UniqueRespIdTable matching (CAN and ISO15765 frames embed CAN ID at [0..4]).
@@ -5407,7 +5420,7 @@ async fn poll_rx_inner(
         // `bind_frame`'s tester-present arm (c) below and, via
         // `rx_status_flags`, by the indication-frame exclusion those same
         // bits feed into `is_content_frame` above.
-        let is_tx_side = rx_status_flags & (RX_TX_MSG_TYPE | RX_TX_INDICATION) as u8 != 0;
+        let is_tx_side = rx_status_flags & rx_flag_bits(RX_TX_MSG_TYPE | RX_TX_INDICATION) != 0;
 
         // SAE J2534-2 clause 19.3.2.2 (ADR-192/Phase 7 Stage 7c, Codex review
         // round 2 fix): a TP2.0 broadcast TX-side echo (`[address] ++
@@ -5670,7 +5683,7 @@ async fn poll_rx_inner(
                 // receive phase that then ends without a completed response
                 // can name its timeout (`note_start_of_message`). A
                 // tester-present herald is not a response to any COP.
-                if rx_status_flags & RX_START_OF_MESSAGE as u8 != 0
+                if rx_status_flags & rx_flag_bits(RX_START_OF_MESSAGE) != 0
                     && !is_tx_side
                     && !matches!(binding, FrameBinding::TesterPresent)
                     && is_native_iso15765_entry(entry)
@@ -5982,12 +5995,12 @@ async fn poll_rx_inner(
                     // delivered. See `CllRxEntry::cop_tags`'s own doc comment
                     // for the full argument.
                     let cop_tag = resolve_frame_cop_tag(entry, frame_cop_handle);
-                    let padding_error_cop = (rx_status_flags & RX_ISO15765_PADDING_ERROR as u8
-                        != 0
-                        && counted_as_match
-                        && is_native_iso15765_entry(entry))
-                    .then(|| frame_cop_handle.map(|h| (h, cop_tag.clone())))
-                    .flatten();
+                    let padding_error_cop =
+                        (rx_status_flags & rx_flag_bits(RX_ISO15765_PADDING_ERROR) != 0
+                            && counted_as_match
+                            && is_native_iso15765_entry(entry))
+                        .then(|| frame_cop_handle.map(|h| (h, cop_tag.clone())))
+                        .flatten();
                     let frame = ReceivedFrame {
                         timestamp,
                         // `PASSTHRU_MSG.Timestamp`, read above (ADR-353).
@@ -17280,7 +17293,7 @@ async fn wait_for_expected_response(
     // comment for the full `NumReceiveCycles` semantics.
     let matches_needed: Option<u32> = match wait.num_receive_cycles {
         -2 | -1 => None,
-        n => Some(n as u32),
+        n => Some(n.cast_unsigned()),
     };
     let has_receive_phase = matches_needed != Some(0);
 
@@ -17652,8 +17665,8 @@ async fn wait_for_expected_response_inner(
     let outstanding = inline_wait_for(created_receive_only, can_functional, num_receive_cycles);
 
     let matches_needed: Option<u32> = match num_receive_cycles {
-        -2 | -1 => None,     // IS-MULTIPLE / IS-CYCLIC: unbounded match count
-        n => Some(n as u32), // 0 => no response required at all
+        -2 | -1 => None,              // IS-MULTIPLE / IS-CYCLIC: unbounded match count
+        n => Some(n.cast_unsigned()), // 0 => no response required at all
     };
     // NumReceiveCycles == 0 means the preceding send requires no response --
     // the cycle completes right after the write, with no receive phase at

@@ -306,6 +306,26 @@ pub(super) const J1850_AUTODETECT_DEFAULT_WINDOW_MS: u32 = 500;
 mod service_params;
 use service_params::*;
 
+/// The low byte (or low 16 bits) of a `u32` ComParam or timing value, taken on
+/// purpose: a field that is one byte (or two) wide in the protocol, such as an
+/// address, a format byte or a filler, keeps its low bits when the staged
+/// value is wider.
+trait LowByte {
+    fn low_byte(self) -> u8;
+    fn low_u16(self) -> u16;
+}
+
+impl LowByte for u32 {
+    fn low_byte(self) -> u8 {
+        self.to_le_bytes()[0]
+    }
+
+    fn low_u16(self) -> u16 {
+        let [b0, b1, ..] = self.to_le_bytes();
+        u16::from_le_bytes([b0, b1])
+    }
+}
+
 /// True if `id` collides with one of this service's own ~28
 /// `PDU_IOCTL_BASE`-derived (`0x2900_0001..=0x2900_001C`) private IOCTL
 /// ids -- each already matched by its own dedicated arm in
@@ -1082,11 +1102,11 @@ fn access_timing_structfield_entry(
     };
     let entry = list.entries.iter().find(|e| e.timing_set == timing_set)?;
     Some([
-        entry.p2_min as u8,
-        entry.p2_max as u8,
-        entry.p3_min as u8,
-        entry.p3_max as u8,
-        entry.p4_min as u8,
+        entry.p2_min.low_byte(),
+        entry.p2_max.low_byte(),
+        entry.p3_min.low_byte(),
+        entry.p3_max.low_byte(),
+        entry.p4_min.low_byte(),
     ])
 }
 
@@ -1110,7 +1130,7 @@ fn session_timing_structfield_entries(
     };
     list.entries
         .iter()
-        .map(|e| (e.session as u16, e.p2_max as u16, e.p2_star as u16))
+        .map(|e| (e.session.low_u16(), e.p2_max.low_u16(), e.p2_star.low_u16()))
         .collect()
 }
 
@@ -1339,7 +1359,8 @@ impl ComParamSet {
             .unum32
             .get(&PARAM_CAN_FILLER_BYTE)
             .copied()
-            .unwrap_or(0) as u8;
+            .unwrap_or(0)
+            .low_byte();
         IsoTpFraming { pad, filler }
     }
 
@@ -1575,7 +1596,7 @@ impl ComParamSet {
             .unwrap_or(0)
         {
             0 => None,
-            v @ 0xF0..=0xFF => Some(v as u8),
+            v @ 0xF0..=0xFF => Some(v.low_byte()),
             _ => None, // out-of-range value: treated as "no broadcast" here;
                        // the RPC layer (rpc_primitive.rs) is responsible for
                        // rejecting an out-of-range nonzero value outright with
@@ -7664,7 +7685,7 @@ mod tests {
             params.unum32.insert(PARAM_TP20_BROADCAST_ADDRESS, addr);
             assert_eq!(
                 params.tp20_broadcast_address(),
-                Some(addr as u8),
+                Some(u8::try_from(addr).unwrap()),
                 "address {addr:#x} should resolve Some"
             );
         }

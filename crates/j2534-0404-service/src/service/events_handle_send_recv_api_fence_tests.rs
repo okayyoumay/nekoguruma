@@ -116,7 +116,7 @@ fn config_value(lib_path: &std::path::Path, channel_id: u32, param_id: u32) -> u
         let rc = f(channel_id, param_id, &mut value);
         assert_eq!(
             rc,
-            j2534_0404_sys::bindings::STATUS_NOERROR as std::os::raw::c_long,
+            j2534_0404_sys::bindings::STATUS_NOERROR.cast_signed() as std::os::raw::c_long,
             "__mock_get_config_value should succeed for a connected channel"
         );
         value
@@ -152,7 +152,7 @@ fn set_config_param_log(lib_path: &std::path::Path, channel_id: u32) -> Vec<u32>
                 let rc = entry_fn(channel_id, index, &mut value);
                 assert_eq!(
                     rc,
-                    j2534_0404_sys::bindings::STATUS_NOERROR as std::os::raw::c_long,
+                    j2534_0404_sys::bindings::STATUS_NOERROR.cast_signed() as std::os::raw::c_long,
                     "__mock_get_set_config_param_log_entry should succeed within count"
                 );
                 value

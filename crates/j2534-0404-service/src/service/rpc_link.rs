@@ -981,7 +981,8 @@ fn find_native_mixed_uudt_usdt_collision(tables: &[&[EcuUniqueRespEntry]]) -> Op
                             .unum32
                             .get(&PARAM_CAN_RESP_USDT_EXT_ADDR)
                             .copied()
-                            .unwrap_or(0) as u8,
+                            .unwrap_or(0)
+                            .low_byte(),
                     });
                 }
             }
@@ -1000,7 +1001,8 @@ fn find_native_mixed_uudt_usdt_collision(tables: &[&[EcuUniqueRespEntry]]) -> Op
                         .unum32
                         .get(&PARAM_CAN_RESP_UUDT_EXT_ADDR)
                         .copied()
-                        .unwrap_or(0) as u8,
+                        .unwrap_or(0)
+                        .low_byte(),
                 });
             }
         }
@@ -1990,7 +1992,7 @@ impl J2534Service {
             .ok_or_else(|| Status::invalid_argument("module_handle is required"))?;
 
         let requested_handle = module_handle.module_handle;
-        let module_count = self.modules.len() as u32;
+        let module_count = u32::try_from(self.modules.len()).unwrap_or(u32::MAX);
         let in_range = requested_handle != 0 && requested_handle <= module_count;
         if !in_range && requested_handle != PDU_HANDLE_UNDEF {
             return Err(Status::invalid_argument(format!(
@@ -5551,7 +5553,8 @@ impl J2534Service {
                             .unum32
                             .get(&PARAM_CAN_PHYS_REQ_EXT_ADDR)
                             .copied()
-                            .unwrap_or(0) as u8,
+                            .unwrap_or(0)
+                            .low_byte(),
                     }
                 });
 
@@ -5590,7 +5593,8 @@ impl J2534Service {
                                 .unum32
                                 .get(&PARAM_CAN_RESP_USDT_EXT_ADDR)
                                 .copied()
-                                .unwrap_or(0) as u8,
+                                .unwrap_or(0)
+                                .low_byte(),
                         };
                         match acquire_p2p_filter(
                             &mut api,
@@ -5657,7 +5661,8 @@ impl J2534Service {
                         .unum32
                         .get(&PARAM_CAN_RESP_UUDT_EXT_ADDR)
                         .copied()
-                        .unwrap_or(0) as u8,
+                        .unwrap_or(0)
+                        .low_byte(),
                 };
                 // ADR-160/Phase 3c: under native-mixed mode, a genuine
                 // PASS_FILTER narrowed to `resp`'s address replaces the
@@ -8424,7 +8429,7 @@ impl J2534Service {
             // need parsing from that variant).
             if param_id == PARAM_ANALOG_INPUT_RANGE_LOW || param_id == PARAM_ANALOG_INPUT_RANGE_HIGH
             {
-                vci_service_interface::param_item::ParamData::Snum32(v as i32)
+                vci_service_interface::param_item::ParamData::Snum32(v.cast_signed())
             } else {
                 vci_service_interface::param_item::ParamData::Unum32(v)
             }

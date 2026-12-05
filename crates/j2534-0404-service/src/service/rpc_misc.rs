@@ -81,14 +81,20 @@ pub(super) struct TakenBroadcastPeriodic {
 /// parameter_id, u32 value}`. One shape serves both `PDU_IOCTL_SET_DEVICE_
 /// CONFIG`'s input and `PDU_IOCTL_GET_DEVICE_CONFIG`'s input/output, exactly
 /// as the removed `IODeviceConfigList` proto message did.
-fn pack_device_config_entries(entries: &[(u32, u32)]) -> Vec<u8> {
+fn pack_device_config_entries(entries: &[(u32, u32)]) -> Result<Vec<u8>, Status> {
+    let entry_count = u32::try_from(entries.len()).map_err(|e| {
+        Status::internal(format!(
+            "device config entry count {} does not fit the u32 count field: {e}",
+            entries.len()
+        ))
+    })?;
     let mut bytes = Vec::with_capacity(4 + entries.len() * 8);
-    bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&entry_count.to_le_bytes());
     for (parameter_id, value) in entries {
         bytes.extend_from_slice(&parameter_id.to_le_bytes());
         bytes.extend_from_slice(&value.to_le_bytes());
     }
-    bytes
+    Ok(bytes)
 }
 
 /// Inverse of [`pack_device_config_entries`]. Rejects a payload shorter than
@@ -190,13 +196,13 @@ mod unpack_device_config_entries_tests {
     #[test]
     fn round_trips_a_small_batch() {
         let entries = vec![(0x0000_C001, 7), (0x0000_C005, 42)];
-        let packed = pack_device_config_entries(&entries);
+        let packed = pack_device_config_entries(&entries).unwrap();
         assert_eq!(unpack_device_config_entries(&packed).unwrap(), entries);
     }
 
     #[test]
     fn round_trips_an_empty_list_as_a_four_byte_zero_count_not_a_zero_length_array() {
-        let packed = pack_device_config_entries(&[]);
+        let packed = pack_device_config_entries(&[]).unwrap();
         assert_eq!(packed, 0u32.to_le_bytes().to_vec());
         assert_eq!(unpack_device_config_entries(&packed).unwrap(), Vec::new());
         // A genuinely zero-length payload is a different, malformed case --
@@ -279,8 +285,8 @@ mod pack_ndis_adapter_info_tests {
         let mut name = [0u8; 64];
         name[..4].copy_from_slice(b"eth0");
         let raw = j2534_0404_sys::bindings::NDIS_ADAPTER_INFORMATION {
-            AdapterUniqueID: unique_id.map(|b| b as std::os::raw::c_char),
-            AdapterName: name.map(|b| b as std::os::raw::c_char),
+            AdapterUniqueID: unique_id.map(|b| std::os::raw::c_char::from_ne_bytes([b])),
+            AdapterName: name.map(|b| std::os::raw::c_char::from_ne_bytes([b])),
             Status: 1,
             MAC_Address: [0x00, 0x1A, 0x2B, 0x3C, 0x4D, 0x5E],
             IPV6_Address: [0xAB; 16],
@@ -357,6 +363,17 @@ struct RepeatMessageSetup {
     response_tx_flag_bits: Option<Vec<i32>>,
 }
 
+/// A cursor or end offset into a Repeat Messaging payload as a slice index.
+/// The callers have already checked the offset against the payload length, so
+/// the conversion fails only where `usize` is narrower than the offset.
+fn repeat_message_offset(offset: u64) -> Result<usize, Status> {
+    usize::try_from(offset).map_err(|e| {
+        Status::invalid_argument(format!(
+            "malformed Repeat Messaging payload: offset {offset} does not fit a slice index: {e}"
+        ))
+    })
+}
+
 /// Reads a little-endian `u32` at `*cursor` (a byte offset into `bytes`).
 /// `*cursor` is `u64`, not `usize`, so it can never overflow while
 /// advancing through an attacker-controlled length-prefixed payload -- see
@@ -370,7 +387,7 @@ fn read_repeat_message_u32(bytes: &[u8], cursor: &mut u64, what: &str) -> Result
             "malformed Repeat Messaging payload: truncated before {what}"
         )));
     }
-    let start = *cursor as usize;
+    let start = repeat_message_offset(*cursor)?;
     let value = u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap());
     *cursor += 4;
     Ok(value)
@@ -399,10 +416,9 @@ fn read_repeat_message_span<'a>(
             total_len - *cursor
         )));
     }
-    let start = *cursor as usize;
-    // Safe to cast to usize: `end <= total_len == bytes.len() as u64`,
-    // and `bytes.len()` already fits usize by construction.
-    let end_usize = end as usize;
+    let start = repeat_message_offset(*cursor)?;
+    // `end <= total_len == bytes.len() as u64`, so it fits `usize`.
+    let end_usize = repeat_message_offset(end)?;
     *cursor = end;
     Ok(&bytes[start..end_usize])
 }
@@ -436,7 +452,7 @@ fn read_repeat_message_flag_bits(
     // and total_len already fits usize by construction.
     let mut bits = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        let start = *cursor as usize;
+        let start = repeat_message_offset(*cursor)?;
         let bit = i32::from_le_bytes(bytes[start..start + 4].try_into().unwrap());
         bits.push(bit);
         *cursor += 4;
@@ -558,17 +574,21 @@ fn pack_repeat_message_setup(setup: &RepeatMessageSetup) -> Vec<u8> {
         &setup.mask_data,
         &setup.pattern_data,
     ] {
-        bytes.extend_from_slice(&(span.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&u32::try_from(span.len()).unwrap().to_le_bytes());
         bytes.extend_from_slice(span);
     }
-    bytes.extend_from_slice(&(setup.tx_flag_bits.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(
+        &u32::try_from(setup.tx_flag_bits.len())
+            .unwrap()
+            .to_le_bytes(),
+    );
     for bit in &setup.tx_flag_bits {
         bytes.extend_from_slice(&bit.to_le_bytes());
     }
     // ADR-214's optional v2 trailing section: only written when `Some`, so
     // a `None` setup round-trips to the byte-for-byte v1 shape.
     if let Some(bits) = &setup.response_tx_flag_bits {
-        bytes.extend_from_slice(&(bits.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&u32::try_from(bits.len()).unwrap().to_le_bytes());
         for bit in bits {
             bytes.extend_from_slice(&bit.to_le_bytes());
         }
@@ -1179,7 +1199,7 @@ fn validate_vendor_ioctl_buffers(
                 )));
             }
             if let Some(input) = &request.input
-                && input.len() as u32 > input_bytes
+                && u32::try_from(input.len()).map_or(true, |len| len > input_bytes)
             {
                 return Err(Status::invalid_argument(format!(
                     "vendor IOCTL cmd_id {cmd_id:#010x} input is {} byte(s), exceeding the \
@@ -1228,6 +1248,16 @@ fn validate_vendor_ioctl_buffers(
                     "vendor IOCTL output_capacity {} exceeds the \
                      {VENDOR_IOCTL_MAX_WRAPPED_CAPACITY}-byte wrapped-mode cap (ADR-219)",
                     request.output_capacity
+                )));
+            }
+            // `SBYTE_ARRAY.NumOfBytes` is a `u32`; `VendorIoCtl::input_ptr` relies on this.
+            if let Some(input) = &request.input
+                && let Err(e) = u32::try_from(input.len())
+            {
+                return Err(Status::invalid_argument(format!(
+                    "vendor IOCTL cmd_id {cmd_id:#010x} input is {} byte(s), more than a \
+                     SBYTE_ARRAY length can hold: {e}",
+                    input.len()
                 )));
             }
             Ok(contract)
@@ -1911,7 +1941,9 @@ unsafe impl j2534_0404::IoCtlCommand for VendorIoCtl {
             } => match input {
                 Some(buf) => {
                     *input_array = j2534_0404::SBYTE_ARRAY {
-                        NumOfBytes: buf.len() as u32,
+                        NumOfBytes: u32::try_from(buf.len()).expect(
+                            "validate_vendor_ioctl_buffers rejects a wrapped input longer than u32::MAX",
+                        ),
                         BytePtr: buf.as_mut_ptr(),
                     };
                     std::ptr::addr_of_mut!(*input_array).cast()
@@ -1934,7 +1966,10 @@ unsafe impl j2534_0404::IoCtlCommand for VendorIoCtl {
             } => match output {
                 Some(buf) => {
                     *output_array = j2534_0404::SBYTE_ARRAY {
-                        NumOfBytes: buf.len() as u32,
+                        NumOfBytes: u32::try_from(buf.len()).expect(
+                            "validate_vendor_ioctl_buffers caps a wrapped output at \
+VENDOR_IOCTL_MAX_WRAPPED_CAPACITY",
+                        ),
                         BytePtr: buf.as_mut_ptr(),
                     };
                     std::ptr::addr_of_mut!(*output_array).cast()
@@ -2070,7 +2105,7 @@ impl J2534Service {
                 Some(vci_service_interface::DataItem {
                     data: Some(vci_service_interface::data_item::Data::BytearrayData(
                         vci_service_interface::IoBytearray {
-                            data: pack_device_config_entries(&entries),
+                            data: pack_device_config_entries(&entries)?,
                         },
                     )),
                 })
@@ -4032,7 +4067,9 @@ impl J2534Service {
         input: Option<vci_service_interface::DataItem>,
     ) -> Result<(), Status> {
         let poll_id = match input.and_then(|d| d.data) {
-            Some(vci_service_interface::data_item::Data::Unum32Value(v)) if v <= 0xFF => v as u8,
+            Some(vci_service_interface::data_item::Data::Unum32Value(v)) if v <= 0xFF => {
+                v.low_byte()
+            }
             Some(vci_service_interface::data_item::Data::Unum32Value(_)) => {
                 return Err(Status::invalid_argument(
                     "PDU_IOCTL_BECOME_MASTER's Poll_ID input_data must fit in a single byte \
@@ -4832,7 +4869,7 @@ impl J2534Service {
                 links
                     .values()
                     .filter(|l| l.channel_id == Some(channel_id))
-                    .map(|l| l.repeat_message_ids.len() as u32)
+                    .map(|l| u32::try_from(l.repeat_message_ids.len()).unwrap_or(u32::MAX))
                     .sum()
             };
             self.enforce_discovery_capability(
@@ -8543,7 +8580,7 @@ mod ioctl_set_event_queue_properties_atomic_trim_tests {
                 event: StatusEvent::Cll(
                     vci_service_interface::PduComLogicalLinkStatus::PduCllstOnline,
                 ),
-                timestamp: ts as u32,
+                timestamp: u32::try_from(ts).unwrap(),
             }));
         }
 
@@ -8658,7 +8695,7 @@ mod ioctl_set_event_queue_properties_atomic_trim_tests {
                 Some(vci_service_interface::DataItem {
                     data: Some(vci_service_interface::data_item::Data::EventQueueProperty(
                         vci_service_interface::IoEventQueueProperty {
-                            queue_size: new_cap as u32,
+                            queue_size: u32::try_from(new_cap).unwrap(),
                             queue_mode: vci_service_interface::PduQueueMode::PduQueCircular as i32,
                         },
                     )),
@@ -8789,7 +8826,7 @@ mod ioctl_set_event_queue_properties_atomic_trim_tests {
                     Some(vci_service_interface::DataItem {
                         data: Some(vci_service_interface::data_item::Data::EventQueueProperty(
                             vci_service_interface::IoEventQueueProperty {
-                                queue_size: new_cap as u32,
+                                queue_size: u32::try_from(new_cap).unwrap(),
                                 queue_mode: vci_service_interface::PduQueueMode::PduQueCircular
                                     as i32,
                             },
@@ -11174,7 +11211,7 @@ mod terminate_tp20_broadcast_periodic_for_suspension_tests {
         // loader unloading (and resetting) the mock's static state between
         // the two independent `Library::new` calls.
         let service = service_with_live_link(Some(shared_channel(2))).await;
-        set_stop_periodic_message_error(Some(j2534_0404::ERR_FAILED as c_long));
+        set_stop_periodic_message_error(Some(j2534_0404::ERR_FAILED.cast_signed() as c_long));
         let periodic = test_periodic();
 
         service
@@ -11221,7 +11258,7 @@ mod terminate_tp20_broadcast_periodic_for_suspension_tests {
         // See the sibling test above for why `service_with_live_link` must
         // run before the fault is injected.
         let service = service_with_live_link(None).await;
-        set_stop_periodic_message_error(Some(j2534_0404::ERR_FAILED as c_long));
+        set_stop_periodic_message_error(Some(j2534_0404::ERR_FAILED.cast_signed() as c_long));
         let periodic = test_periodic();
 
         service
@@ -11271,7 +11308,7 @@ mod terminate_tp20_broadcast_periodic_for_suspension_tests {
         let mut sc = shared_channel(1);
         sc.channel_id = UNRELATED_CHANNEL_ID;
         let service = service_with_live_link(Some(sc)).await;
-        set_stop_periodic_message_error(Some(j2534_0404::ERR_FAILED as c_long));
+        set_stop_periodic_message_error(Some(j2534_0404::ERR_FAILED.cast_signed() as c_long));
         let periodic = test_periodic();
 
         service
@@ -11330,7 +11367,7 @@ mod terminate_tp20_broadcast_periodic_for_suspension_tests {
             .get_mut(&TEST_CLL)
             .unwrap()
             .connected = false;
-        set_stop_periodic_message_error(Some(j2534_0404::ERR_FAILED as c_long));
+        set_stop_periodic_message_error(Some(j2534_0404::ERR_FAILED.cast_signed() as c_long));
         let periodic = test_periodic();
 
         service
@@ -11450,7 +11487,9 @@ mod terminate_tp20_broadcast_periodic_for_suspension_tests {
     #[serial(tp20_stop_periodic_call_counter)]
     async fn err_invalid_msg_id_finalizes_cop_instead_of_restoring_or_leak_tracking() {
         let service = service_with_live_link(Some(shared_channel(2))).await;
-        set_stop_periodic_message_error(Some(j2534_0404::ERR_INVALID_MSG_ID as c_long));
+        set_stop_periodic_message_error(Some(
+            j2534_0404::ERR_INVALID_MSG_ID.cast_signed() as c_long
+        ));
         let periodic = test_periodic();
 
         service

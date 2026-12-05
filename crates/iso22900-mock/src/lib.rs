@@ -1,8 +1,3 @@
-#![expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    reason = "staged adoption, ADR-502"
-)]
 #![allow(
     clippy::too_many_arguments,
     reason = "the exported functions mirror the C signatures of the D-PDU API"
@@ -99,7 +94,22 @@ fn clock_now() -> UNUM32 {
 
 /// The module clock at `instant`; an instant before the epoch reads 0.
 fn clock_at(instant: Instant) -> UNUM32 {
-    clock_us(instant) as UNUM32
+    wrap_us(clock_us(instant))
+}
+
+/// The `UNUM32` timestamp for `micros`: the microsecond count modulo 2^32, so it wraps about
+/// every 71 minutes as the D-PDU API's 32-bit timestamps do.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "keeping only the low 32 bits is the wrap-around the timestamps are meant to have"
+)]
+fn wrap_us(micros: u64) -> UNUM32 {
+    micros as UNUM32
+}
+
+/// `len` as the `UNUM32` count field of a D-PDU API structure.
+fn len_u32(len: usize) -> UNUM32 {
+    UNUM32::try_from(len).unwrap_or_else(|_| panic!("length {len} does not fit a UNUM32 count"))
 }
 
 /// The module clock at `instant` in microseconds since the mock's epoch, not truncated to
@@ -107,7 +117,8 @@ fn clock_at(instant: Instant) -> UNUM32 {
 fn clock_us(instant: Instant) -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     let epoch = *EPOCH.get_or_init(Instant::now);
-    instant.saturating_duration_since(epoch).as_micros() as u64
+    u64::try_from(instant.saturating_duration_since(epoch).as_micros())
+        .expect("the mock has not run for 584,000 years")
 }
 
 /// ComParam id of `CP_CanRespUSDTId` (the table above).
@@ -200,7 +211,7 @@ fn stamp(event: &mut PendingEvent) {
 /// Like [`stamp`], for the clock reading `now`.
 fn stamp_at(event: &mut PendingEvent, now: UNUM32) {
     event.timestamp = match event.tx_done {
-        Some(tx_done) if (now.wrapping_sub(tx_done) as i32) <= 0 => tx_done.wrapping_add(1),
+        Some(tx_done) if now.wrapping_sub(tx_done).cast_signed() <= 0 => tx_done.wrapping_add(1),
         _ => now,
     };
 }
@@ -209,7 +220,7 @@ fn stamp_at(event: &mut PendingEvent, now: UNUM32) {
 /// reading `reference_us` (microseconds since the mock's epoch, [`clock_us`]), to microseconds
 /// since the epoch.
 fn unwrap_stamp(timestamp: UNUM32, reference_us: u64) -> u64 {
-    let ahead = i64::from(timestamp.wrapping_sub(reference_us as UNUM32) as i32);
+    let ahead = i64::from(timestamp.wrapping_sub(wrap_us(reference_us)).cast_signed());
     reference_us.saturating_add_signed(ahead)
 }
 
@@ -227,7 +238,7 @@ fn bump_stamp(state: &mut MockState, event: &mut PendingEvent, reference_us: u64
     {
         stamp = last + 1;
     }
-    event.timestamp = stamp as UNUM32;
+    event.timestamp = wrap_us(stamp);
     state.last_stamp = Some(stamp);
 }
 
@@ -768,7 +779,7 @@ fn fill_fixed_string(dst: &mut [CHAR8], value: &str) {
     let bytes = value.as_bytes();
     let copy_len = bytes.len().min(dst.len().saturating_sub(1));
     for index in 0..copy_len {
-        dst[index] = bytes[index] as CHAR8;
+        dst[index] = CHAR8::from_ne_bytes([bytes[index]]);
     }
 }
 
@@ -953,7 +964,7 @@ fn extra_info(id: u32) -> *mut PDU_EXTRA_INFO {
 unsafe fn make_event_item(event: PendingEvent) -> *mut PDU_EVENT_ITEM {
     let (item_type, data_ptr) = match event.kind {
         EventKind::Result(bytes) => {
-            let num_data_bytes = bytes.len() as UNUM32;
+            let num_data_bytes = len_u32(bytes.len());
             let data_bytes = if bytes.is_empty() {
                 ptr::null_mut()
             } else {
@@ -1121,8 +1132,8 @@ fn begin_next(state: &mut MockState, now: Instant) {
         Some(last) if clock <= last => last + 1,
         _ => clock,
     };
-    let sent = sent_us as UNUM32;
-    let offset = sent.wrapping_sub(clock as UNUM32);
+    let sent = wrap_us(sent_us);
+    let offset = sent.wrapping_sub(wrap_us(clock));
     let mut events = match (state.ecu.as_mut(), cop.request) {
         (Some(ecu), Some((request, cycles))) => {
             let mut events = ecu_events(
@@ -1163,7 +1174,7 @@ fn begin_next(state: &mut MockState, now: Instant) {
         let due = now + Duration::from_millis(delay_ms.into());
         stamp_at(&mut event, clock_at(due).wrapping_add(offset));
         if let Some(previous) = previous
-            && (event.timestamp.wrapping_sub(previous) as i32) < 0
+            && event.timestamp.wrapping_sub(previous).cast_signed() < 0
         {
             event.timestamp = previous;
         }
@@ -3314,15 +3325,15 @@ mod sim_ecu_tests {
         assert!(
             stamps
                 .windows(2)
-                .all(|w| w[1].wrapping_sub(w[0]) as i32 > 0),
+                .all(|w| w[1].wrapping_sub(w[0]).cast_signed() > 0),
             "{stamps:?}"
         );
         // A later clock reading is kept as it is.
         let reference = clock_us(now) + 100;
         let mut later = item(EventKind::Result(vec![0x62]));
-        later.timestamp = reference as UNUM32;
+        later.timestamp = wrap_us(reference);
         bump_stamp(&mut state, &mut later, reference);
-        assert_eq!(later.timestamp, reference as UNUM32);
+        assert_eq!(later.timestamp, wrap_us(reference));
         assert_eq!(state.last_stamp, Some(reference));
     }
 
@@ -3338,7 +3349,7 @@ mod sim_ecu_tests {
             h_cll: MOCK_LOGICAL_LINK_HANDLE,
             h_cop: PDU_HANDLE_UNDEF,
             tag: 0,
-            timestamp: reference as UNUM32,
+            timestamp: wrap_us(reference),
             tx_done: None,
             times_valid: false,
             identifier: None,
@@ -3346,7 +3357,7 @@ mod sim_ecu_tests {
             on_finish: None,
         };
         bump_stamp(&mut state, &mut event, reference);
-        assert_eq!(event.timestamp, reference as UNUM32);
+        assert_eq!(event.timestamp, wrap_us(reference));
         assert_eq!(state.last_stamp, Some(reference));
         // Across the wrap, a stamp at the last one's value plus one is still ahead of it.
         state.last_stamp = Some(u64::from(UNUM32::MAX));
@@ -3386,7 +3397,7 @@ mod sim_ecu_tests {
         });
         begin_next(&mut state, now);
         let (_, event) = &state.scheduled[0];
-        assert!(event.timestamp.wrapping_sub(clock_at(now)) as i32 > 0);
+        assert!(event.timestamp.wrapping_sub(clock_at(now)).cast_signed() > 0);
         assert_eq!(state.last_stamp, Some(u64::from(event.timestamp)));
     }
 
@@ -3412,7 +3423,7 @@ mod sim_ecu_tests {
         assert_eq!(state.last_stamp, Some(reference - 10));
         // A real item still raises it.
         let item = PendingEvent {
-            timestamp: (reference - 5) as UNUM32,
+            timestamp: wrap_us(reference - 5),
             kind: EventKind::Result(Vec::new()),
             ..marker
         };
@@ -3470,7 +3481,7 @@ mod sim_ecu_tests {
         }
         let finished = delivered.iter().copied().max().unwrap();
         assert!(
-            finished.wrapping_sub(clock_at(begun)) as i32 >= 1,
+            finished.wrapping_sub(clock_at(begun)).cast_signed() >= 1,
             "the response is stamped after the begin stamp"
         );
         // The finished item makes the tester present due; the clock has not passed it.
@@ -3478,7 +3489,7 @@ mod sim_ecu_tests {
         assert_eq!(state.scheduled.len(), 1);
         let stamp = state.scheduled[0].1.timestamp;
         assert!(
-            stamp.wrapping_sub(finished) as i32 > 0,
+            stamp.wrapping_sub(finished).cast_signed() > 0,
             "{stamp} after {delivered:?}"
         );
     }
@@ -3639,7 +3650,7 @@ mod delivery_tests {
                 MOCK_MODULE_HANDLE,
                 MOCK_LOGICAL_LINK_HANDLE,
                 E_PDU_COPT::PDU_COPT_SENDRECV,
-                request.len() as UNUM32,
+                len_u32(request.len()),
                 request.as_mut_ptr(),
                 ptr::null_mut(),
                 ptr::null_mut(),
@@ -3972,7 +3983,7 @@ mod tester_present_tests {
             let mut data = bytes.to_vec();
             let mut field = PDU_PARAM_BYTEFIELD_DATA {
                 ParamMaxLen: 12,
-                ParamActLen: data.len() as UNUM32,
+                ParamActLen: len_u32(data.len()),
                 pDataArray: data.as_mut_ptr(),
             };
             let mut item = PDU_PARAM_ITEM {
@@ -4002,7 +4013,7 @@ mod tester_present_tests {
                     MOCK_MODULE_HANDLE,
                     MOCK_LOGICAL_LINK_HANDLE,
                     cop_type,
-                    data.len() as UNUM32,
+                    len_u32(data.len()),
                     data.as_mut_ptr(),
                     ptr::null_mut(),
                     ptr::null_mut(),
@@ -4157,11 +4168,11 @@ mod tester_present_tests {
         assert!(state.ecu.is_none());
         // The first command alone, with the second arming a fault, succeeds.
         let good = r#"[{"attach":{}},{"inject_fault":{"fault":"drop_response","service":62}}]"#;
-        assert!(attach_from_environment(&mut state, None, Some(good.into())).is_ok());
+        attach_from_environment(&mut state, None, Some(good.into())).unwrap();
         assert!(state.ecu.is_some());
         // Blank commands attach nothing and are no error.
         let mut state = MockState::default();
-        assert!(attach_from_environment(&mut state, None, Some("  ".into())).is_ok());
+        attach_from_environment(&mut state, None, Some("  ".into())).unwrap();
         assert!(state.ecu.is_none());
     }
 
@@ -4940,7 +4951,7 @@ mod tester_present_tests {
             ];
             let mut table = PDU_UNIQUE_RESP_ID_TABLE_ITEM {
                 ItemType: E_PDU_IT::PDU_IT_UNIQUE_RESP_ID_TABLE,
-                NumEntries: entries.len() as UNUM32,
+                NumEntries: len_u32(entries.len()),
                 pUniqueData: entries.as_mut_ptr(),
             };
             // SAFETY: `table` is a live local whose `pUniqueData` points to `entries`, `NumEntries`
@@ -4964,7 +4975,7 @@ mod tester_present_tests {
                 NumReceiveCycles: 1,
                 TempParamUpdate: 0,
                 TxFlag: PDU_FLAG_DATA {
-                    NumFlagBytes: bytes.len() as UNUM32,
+                    NumFlagBytes: len_u32(bytes.len()),
                     pFlagData: if bytes.is_empty() {
                         ptr::null_mut()
                     } else {
@@ -4984,7 +4995,7 @@ mod tester_present_tests {
                     MOCK_MODULE_HANDLE,
                     MOCK_LOGICAL_LINK_HANDLE,
                     E_PDU_COPT::PDU_COPT_SENDRECV,
-                    data.len() as UNUM32,
+                    len_u32(data.len()),
                     data.as_mut_ptr(),
                     &mut control,
                     ptr::null_mut(),
@@ -5051,7 +5062,7 @@ mod tester_present_tests {
                     MOCK_MODULE_HANDLE,
                     MOCK_LOGICAL_LINK_HANDLE,
                     E_PDU_COPT::PDU_COPT_SENDRECV,
-                    data.len() as UNUM32,
+                    len_u32(data.len()),
                     data.as_mut_ptr(),
                     control,
                     ptr::null_mut(),
@@ -5449,7 +5460,7 @@ mod tester_present_tests {
                         MOCK_MODULE_HANDLE,
                         MOCK_LOGICAL_LINK_HANDLE,
                         E_PDU_COPT::PDU_COPT_SENDRECV,
-                        bytes.len() as UNUM32,
+                        len_u32(bytes.len()),
                         bytes.as_mut_ptr(),
                         control.as_mut().map_or(ptr::null_mut(), |c| c as *mut _),
                         ptr::null_mut(),
@@ -5524,7 +5535,13 @@ mod tester_present_tests {
             let (indication, response) = (&events[1], &events[2]);
             // The transmit done the response itself carries, on the module clock.
             assert_eq!(Some(indication.timestamp), response.tx_done);
-            assert!(response.timestamp.wrapping_sub(indication.timestamp) as i32 > 0);
+            assert!(
+                response
+                    .timestamp
+                    .wrapping_sub(indication.timestamp)
+                    .cast_signed()
+                    > 0
+            );
             assert_eq!(indication.h_cop, response.h_cop);
         }
 
@@ -5538,7 +5555,13 @@ mod tester_present_tests {
                 [Item::Executing, Item::Start, Item::Response, Item::Finished]
             );
             assert_eq!(events[1].timestamp, events[2].timestamp);
-            assert!(events[1].timestamp.wrapping_sub(events[2].tx_done.unwrap()) as i32 > 0);
+            assert!(
+                events[1]
+                    .timestamp
+                    .wrapping_sub(events[2].tx_done.unwrap())
+                    .cast_signed()
+                    > 0
+            );
         }
 
         #[test]
@@ -5560,9 +5583,9 @@ mod tester_present_tests {
             assert!(
                 times
                     .windows(2)
-                    .all(|w| w[1].wrapping_sub(w[0]) as i32 >= 0)
+                    .all(|w| w[1].wrapping_sub(w[0]).cast_signed() >= 0)
             );
-            assert!(times[2].wrapping_sub(times[1]) as i32 > 0);
+            assert!(times[2].wrapping_sub(times[1]).cast_signed() > 0);
         }
 
         #[test]

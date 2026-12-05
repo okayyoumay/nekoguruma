@@ -85,6 +85,17 @@ pub enum Error {
         code: StatusCode,
         description: Option<String>,
     },
+    /// A native call returned a status that does not fit the 32-bit status code.
+    StatusOutOfRange {
+        status: std::os::raw::c_long,
+        source: std::num::TryFromIntError,
+    },
+    /// A caller-provided list or buffer has more elements than the C API's 32-bit count holds.
+    CountTooLarge {
+        name: &'static str,
+        len: usize,
+        source: std::num::TryFromIntError,
+    },
     /// Caller-provided message data exceeded PASSTHRU_MSG capacity.
     MessageTooLarge { len: usize, max: usize },
     /// Caller supplied an invalid argument.
@@ -114,6 +125,18 @@ impl fmt::Display for Error {
                 code,
                 description: None,
             } => write!(f, "J2534 call failed: {code}"),
+            Self::StatusOutOfRange { status, .. } => {
+                write!(
+                    f,
+                    "native status {status} does not fit a 32-bit status code"
+                )
+            }
+            Self::CountTooLarge { name, len, .. } => {
+                write!(
+                    f,
+                    "{name} has {len} elements, more than a 32-bit count holds"
+                )
+            }
             Self::MessageTooLarge { len, max } => {
                 write!(
                     f,
@@ -138,6 +161,9 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidVersionString(error) => Some(error),
+            Self::StatusOutOfRange { source, .. } | Self::CountTooLarge { source, .. } => {
+                Some(source)
+            }
             _ => None,
         }
     }
@@ -157,14 +183,25 @@ pub struct VersionInfo {
 /// `PassThruGetLastError` on its own failure); other call sites should go
 /// through `J2534Api0404::check`, which fetches the description too.
 pub(crate) fn check(status: ::std::os::raw::c_long) -> Result<(), Error> {
-    if status as u32 == STATUS_NOERROR {
+    // A J2534 status is a small non-negative number carried in a `long`; anything outside the
+    // 32-bit range is not a status code.
+    let code =
+        u32::try_from(status).map_err(|source| Error::StatusOutOfRange { status, source })?;
+    if code == STATUS_NOERROR {
         Ok(())
     } else {
         Err(Error::ApiStatus {
-            code: StatusCode(status as u32),
+            code: StatusCode(code),
             description: None,
         })
     }
+}
+
+/// Converts an element count handed to the C API into its 32-bit count field.
+///
+/// `name` is the argument whose length is converted.
+pub(crate) fn count_u32(len: usize, name: &'static str) -> Result<u32, Error> {
+    u32::try_from(len).map_err(|source| Error::CountTooLarge { name, len, source })
 }
 
 /// Converts a text buffer the C API filled into a `String`.
@@ -177,13 +214,37 @@ pub(crate) fn c_buf_to_string(buffer: &[c_char]) -> Result<String, Error> {
         .iter()
         .position(|&c| c == 0)
         .ok_or(Error::UnterminatedText { len: buffer.len() })?;
-    let bytes: Vec<u8> = buffer[..end].iter().map(|&c| c as u8).collect();
+    let bytes: Vec<u8> = buffer[..end].iter().map(|&c| c.to_ne_bytes()[0]).collect();
     String::from_utf8(bytes).map_err(|e| Error::InvalidVersionString(e.utf8_error()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn count_u32_accepts_u32_max_and_rejects_more() {
+        assert_eq!(count_u32(0, "x").unwrap(), 0);
+        assert_eq!(count_u32(u32::MAX as usize, "x").unwrap(), u32::MAX);
+        if let Ok(too_big) = usize::try_from(u64::from(u32::MAX) + 1) {
+            let err = count_u32(too_big, "configs").unwrap_err();
+            assert!(matches!(
+                err,
+                Error::CountTooLarge {
+                    name: "configs",
+                    ..
+                }
+            ));
+            assert!(std::error::Error::source(&err).is_some());
+        }
+    }
+
+    #[test]
+    fn check_maps_status_codes() {
+        check(0).unwrap();
+        let err = check(::std::os::raw::c_long::from(7_i8)).unwrap_err();
+        assert!(matches!(err, Error::ApiStatus { code, .. } if code.as_u32() == 7));
+    }
 
     #[test]
     fn api_status_display_includes_description_when_present() {

@@ -203,7 +203,7 @@ pub(super) fn ioctl_output_to_data_item(output: &BorrowedDataItem) -> Result<Dat
                         .entries()?
                         .iter()
                         .map(|filter| IoFilter {
-                            filter_type: filter.filter_type() as i32,
+                            filter_type: filter.filter_type().cast_signed(),
                             filter_number: filter.filter_number(),
                             filter_mask_message: filter.filter_mask_message().to_vec(),
                             filter_pattern_message: filter.filter_pattern_message().to_vec(),
@@ -220,7 +220,7 @@ pub(super) fn ioctl_output_to_data_item(output: &BorrowedDataItem) -> Result<Dat
             Ok(Ok(DataItem {
                 data: Some(DataItemData::EventQueueProperty(IoEventQueueProperty {
                     queue_size: data.queue_size(),
-                    queue_mode: data.queue_mode().0 as i32,
+                    queue_mode: data.queue_mode().0.cast_signed(),
                 })),
             }))
         }

@@ -246,7 +246,7 @@ impl Iso22900Service {
             let current = api
                 .get_com_param(h_mod, h_cll, param_id)
                 .map_err(|e| map_runtime_error_for_link(api, h_mod, h_cll, &e))?;
-            param_item.com_param_class = current.borrowed().class().0 as i32;
+            param_item.com_param_class = current.borrowed().class().0.cast_signed();
         }
 
         // ADR-218 Decision item 4 (as amended): a non-empty vendor

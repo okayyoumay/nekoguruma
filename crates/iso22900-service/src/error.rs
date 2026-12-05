@@ -91,7 +91,7 @@ fn runtime_error_parts(error: &DPduApiError) -> (Code, String, ErrorDetail) {
             Code::Internal,
             format!("ISO22900 call failed: {error}"),
             ErrorDetail {
-                pdu_error: *code as i32,
+                pdu_error: (*code).cast_signed(),
                 error_event_data: None,
                 detail_text: None,
                 refusal: None,
@@ -131,11 +131,11 @@ fn error_event_data_for(
     module: ModuleHandle,
     cll: ComLogicalLinkHandle,
 ) -> Option<ErrorEventData> {
-    if last_error.error_code.0 == PduErrorEvent::PduErrEvtNoerror as i32 as u32 {
+    if last_error.error_code.0 == (PduErrorEvent::PduErrEvtNoerror as i32).cast_unsigned() {
         return None;
     }
     Some(ErrorEventData {
-        error_event: last_error.error_code.0 as i32,
+        error_event: last_error.error_code.0.cast_signed(),
         cop_handle: Some(vci_service_interface::ComPrimitiveHandle {
             module_handle: module.0,
             cll_handle: cll.0,
@@ -201,7 +201,7 @@ mod tests {
     #[test]
     fn error_event_data_for_omits_noerror() {
         let last_error = LastErrorInfo {
-            error_code: ErrorEventCode(PduErrorEvent::PduErrEvtNoerror as i32 as u32),
+            error_code: ErrorEventCode((PduErrorEvent::PduErrEvtNoerror as i32).cast_unsigned()),
             com_primitive_handle: ComPrimitiveHandle(0),
             timestamp: 0,
             extra_error_info: 0,
@@ -216,7 +216,9 @@ mod tests {
     #[test]
     fn error_event_data_for_surfaces_a_real_tracked_error() {
         let last_error = LastErrorInfo {
-            error_code: ErrorEventCode(PduErrorEvent::PduErrEvtLostCommToVci as i32 as u32),
+            error_code: ErrorEventCode(
+                (PduErrorEvent::PduErrEvtLostCommToVci as i32).cast_unsigned(),
+            ),
             com_primitive_handle: ComPrimitiveHandle(9),
             timestamp: 42,
             extra_error_info: 7,

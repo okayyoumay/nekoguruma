@@ -1,8 +1,4 @@
-use std::{
-    borrow::{Borrow, ToOwned},
-    mem::MaybeUninit,
-    ops::Deref,
-};
+use std::{borrow::Borrow, mem::MaybeUninit, ops::Deref};
 
 use j2534_0404_sys::bindings::{NDIS_ADAPTER_INFORMATION, PASSTHRU_MSG, REPEAT_MSG_SETUP};
 

@@ -1,6 +1,5 @@
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::time::SystemTime;
 
 use super::*;
 use crate::{DidConfig, DidWrite, Fault, Session, SimResponse};

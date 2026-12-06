@@ -120,7 +120,7 @@ pub fn protocol_cannot_carry(message: impl Into<String>) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PduError, PduErrorEvent};
+    use crate::PduErrorEvent;
 
     #[test]
     fn round_trips_error_detail_through_status() {

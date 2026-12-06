@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
 
-use sim_ecu::persist::load_ecu_state;
 use sim_ecu::{EcuConfig, Session};
 
 use super::*;

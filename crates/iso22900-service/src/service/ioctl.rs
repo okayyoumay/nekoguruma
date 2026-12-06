@@ -323,7 +323,6 @@ pub(super) fn ioctl_output_to_data_item(output: &BorrowedDataItem) -> Result<Dat
 mod tests {
     use super::*;
     use tonic::Code;
-    use vci_service_interface::{IoVehicleIdRequest, IpAddrInfo};
 
     #[test]
     fn ioctl_input_requires_data_variant() {

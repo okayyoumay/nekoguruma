@@ -639,7 +639,6 @@ fn module_error_codes(resolved: &ngr_library_resolver::iso22900::Resolved) -> Er
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
-    use crate::config::StartupConfig;
     use serial_test::serial;
     use vci_service_interface::ModuleHandle as VciServiceModuleHandle;
 

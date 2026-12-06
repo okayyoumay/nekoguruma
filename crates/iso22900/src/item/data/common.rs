@@ -1,6 +1,5 @@
 use super::*;
 use std::borrow::Cow;
-use std::ffi::c_void;
 
 /// Resource status entry.
 #[repr(transparent)]

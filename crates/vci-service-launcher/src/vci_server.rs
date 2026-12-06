@@ -1,7 +1,4 @@
-use std::{
-    future::Future,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use tracing::{debug, info, warn};
 

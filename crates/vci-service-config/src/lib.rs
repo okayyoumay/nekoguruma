@@ -1292,7 +1292,6 @@ mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     /// Scope `config_root()` to `dir` and write `contents` as the config
     /// file at the path `config_file_path()` resolves to within it.

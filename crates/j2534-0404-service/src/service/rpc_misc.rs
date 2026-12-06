@@ -7303,7 +7303,7 @@ impl J2534Service {
             let link = links
                 .get(&cll_handle)
                 .ok_or_else(|| unknown_handle_status(format!("unknown cll_handle {cll_handle}")))?;
-            link.rx_buf.clone()
+            Arc::clone(&link.rx_buf)
         };
         rx_buf.lock().await.result_buffer_limit = Some(limit);
         Ok(())
@@ -8706,7 +8706,7 @@ mod ioctl_set_event_queue_properties_atomic_trim_tests {
 
         let rx_buf = {
             let links = service.logical_links.lock().await;
-            links.get(&TEST_HANDLE).unwrap().rx_buf.clone()
+            Arc::clone(&links.get(&TEST_HANDLE).unwrap().rx_buf)
         };
         assert_eq!(
             rx_buf.lock().await.items.len(),
@@ -8802,7 +8802,7 @@ mod ioctl_set_event_queue_properties_atomic_trim_tests {
 
         let rx_buf = {
             let links = service.logical_links.lock().await;
-            links.get(&TEST_HANDLE).unwrap().rx_buf.clone()
+            Arc::clone(&links.get(&TEST_HANDLE).unwrap().rx_buf)
         };
 
         // A live subscriber, attached directly to the queue -- mirrors

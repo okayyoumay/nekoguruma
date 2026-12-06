@@ -25,7 +25,7 @@ impl PinVerifier {
     /// The provider the client configuration is built with, which is also the one whose
     /// algorithms check the signature.
     pub(crate) fn provider(&self) -> Arc<CryptoProvider> {
-        self.provider.clone()
+        Arc::clone(&self.provider)
     }
 }
 

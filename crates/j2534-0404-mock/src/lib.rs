@@ -2665,7 +2665,7 @@ exported_fn!(PassThruConnect(
         match guard.connect_hold.as_mut() {
             Some(hold) if !hold.taken && connected >= hold.after => {
                 hold.taken = true;
-                Some(hold.rendezvous.clone())
+                Some(Arc::clone(&hold.rendezvous))
             }
             _ => None,
         }

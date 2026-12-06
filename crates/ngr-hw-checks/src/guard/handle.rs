@@ -2489,11 +2489,7 @@ impl GuardedHandle {
     /// Turns the trace of the guard's decisions on and returns it: every decision from now on is
     /// appended, whoever asked (a check, the handle's own set-up, a teardown step).
     pub fn enable_trace(&self) -> Trace {
-        self.shared
-            .lock()
-            .trace
-            .get_or_insert_with(Trace::default)
-            .clone()
+        Arc::clone(self.shared.lock().trace.get_or_insert_with(Trace::default))
     }
 
     /// `SubscribeEvent` for a caller that reads the events itself (the agent's job). The stream
@@ -2596,7 +2592,7 @@ impl GuardedHandle {
                     .insert(cll.cll_handle, BoundLink::new(endpoint, raw_mode));
                 state.closing.insert(cll.cll_handle);
             }
-            let shared = self.shared.clone();
+            let shared = Arc::clone(&self.shared);
             if let Err(closed) = self.teardown.register_async_with_timeout_fn(
                 format!("close link {}", cll.cll_handle),
                 move || {
@@ -2605,10 +2601,10 @@ impl GuardedHandle {
                         shared.outstanding_requests(cll),
                     )
                 },
-                close_link(self.shared.clone(), self.client.clone(), cll),
+                close_link(Arc::clone(&self.shared), self.client.clone(), cll),
             ) {
                 // No step will release the link, so it is released now.
-                let _ = close_link(self.shared.clone(), self.client.clone(), cll).await;
+                let _ = close_link(Arc::clone(&self.shared), self.client.clone(), cll).await;
                 return Err(closed.into());
             }
             // Whatever creates a link through the handle gets what a send-receive needs: its
@@ -2669,7 +2665,7 @@ impl GuardedHandle {
                 !std::mem::replace(&mut state.resume_registered, true)
             };
             if register {
-                let shared = self.shared.clone();
+                let shared = Arc::clone(&self.shared);
                 let mut client = self.client.clone();
                 if let Err(closed) =
                     self.teardown
@@ -2747,7 +2743,7 @@ impl GuardedHandle {
         if !self.shared.lock().session_back.contains(&cll.cll_handle) {
             return Ok(());
         }
-        return_to_default_session(self.shared.clone(), self.client.clone(), cll)
+        return_to_default_session(Arc::clone(&self.shared), self.client.clone(), cll)
             .await
             .map_err(|reason| {
                 HandleError::Setup(format!(
@@ -2893,7 +2889,7 @@ impl GuardedHandle {
             // The step waits no longer than the link's response wait is when it runs, and has
             // the time for that (read at the same moment), so it ends by itself and cancels
             // instead of being dropped.
-            let shared = self.shared.clone();
+            let shared = Arc::clone(&self.shared);
             if let Err(closed) = self.teardown.register_async_with_timeout_fn(
                 format!("return link {} to the default session", cll.cll_handle),
                 move || {
@@ -2903,7 +2899,7 @@ impl GuardedHandle {
                         shared.outstanding_requests(cll),
                     )
                 },
-                return_to_default_session(self.shared.clone(), self.client.clone(), cll),
+                return_to_default_session(Arc::clone(&self.shared), self.client.clone(), cll),
             ) {
                 // Nothing was sent, so nothing needs returning.
                 self.shared

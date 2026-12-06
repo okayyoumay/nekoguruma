@@ -1532,7 +1532,7 @@ mod tests {
         ));
         let saw_matching_warn = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let subscriber = WarnCapture {
-            saw_matching_warn: saw_matching_warn.clone(),
+            saw_matching_warn: Arc::clone(&saw_matching_warn),
             module_path_needle: "rpc_module",
         };
 
@@ -1601,7 +1601,7 @@ mod tests {
             service_with_a_broadcast_periodic_cll_ext(None, vec![RMD_REPEAT_MSG_ID], false).await;
         let saw_matching_warn = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let subscriber = WarnCapture {
-            saw_matching_warn: saw_matching_warn.clone(),
+            saw_matching_warn: Arc::clone(&saw_matching_warn),
             module_path_needle: "rpc_module",
         };
 

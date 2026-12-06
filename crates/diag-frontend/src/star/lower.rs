@@ -1937,14 +1937,11 @@ impl<'a> Lowerer<'a> {
     /// The names `body` assigns, nested statements included, taken once per body.
     fn assigned_in(&mut self, body: &AstStmt) -> Rc<HashSet<String>> {
         let key: *const AstStmt = body;
-        self.assigned
-            .entry(key)
-            .or_insert_with(|| {
-                let mut assigned = HashSet::new();
-                collect_locals(body, &mut assigned, &mut HashSet::new());
-                Rc::new(assigned)
-            })
-            .clone()
+        Rc::clone(self.assigned.entry(key).or_insert_with(|| {
+            let mut assigned = HashSet::new();
+            collect_locals(body, &mut assigned, &mut HashSet::new());
+            Rc::new(assigned)
+        }))
     }
 
     /// A loop over `range(start, stop, step)`: the step must be a constant other than 0. When
@@ -2331,7 +2328,7 @@ impl<'a> Lowerer<'a> {
                             continue;
                         }
                     };
-                    if !keys.insert(key.clone()) {
+                    if !keys.insert(Rc::clone(&key)) {
                         self.not_lowerable(
                             span,
                             format!("the dict repeats the key {key:?}, which Starlark rejects"),
@@ -5145,7 +5142,7 @@ impl<'a> Lowerer<'a> {
             );
             return None;
         }
-        if !seen.insert(text.clone()) {
+        if !seen.insert(Rc::clone(&text)) {
             self.error(
                 StarCode::ArgumentOutOfRange,
                 key.span,
@@ -5731,7 +5728,7 @@ impl<'a> Lowerer<'a> {
         params_span: Span,
         span: Span,
     ) -> Option<Code> {
-        let keys: Vec<Rc<str>> = run.iter().map(|param| param.key.clone()).collect();
+        let keys: Vec<Rc<str>> = run.iter().map(|param| Rc::clone(&param.key)).collect();
         let mut values = values;
         let mut fields = Vec::new();
         for param in &run {
@@ -5936,7 +5933,7 @@ impl<'a> Lowerer<'a> {
                     continue;
                 }
             };
-            if !keys.insert(key.clone()) {
+            if !keys.insert(Rc::clone(&key)) {
                 self.not_lowerable(
                     arg.span,
                     format!("the dict repeats the key {key:?}, which Starlark rejects"),
@@ -5969,7 +5966,7 @@ impl<'a> Lowerer<'a> {
                     } else {
                         // A field's value: 0 stands in for it while the service is selected
                         // and the rest of the request encoded.
-                        entries.push((key.clone(), Const::Int(0)));
+                        entries.push((Rc::clone(&key), Const::Int(0)));
                         run.push(RunParam {
                             key,
                             value: known_at_run_time,
@@ -7455,7 +7452,7 @@ impl Items {
     fn get(&self, at: usize) -> Const {
         match self {
             Items::List(items) => items[at].clone(),
-            Items::Keys(entries) => Const::Str(entries[at].0.clone()),
+            Items::Keys(entries) => Const::Str(Rc::clone(&entries[at].0)),
         }
     }
 }

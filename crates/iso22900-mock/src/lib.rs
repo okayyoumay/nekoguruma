@@ -3665,7 +3665,7 @@ mod delivery_tests {
         }
         let destructed = std::sync::Arc::new(AtomicBool::new(false));
         let destruct = {
-            let destructed = destructed.clone();
+            let destructed = std::sync::Arc::clone(&destructed);
             std::thread::spawn(move || {
                 // SAFETY: `PDUDestruct` takes no arguments, so it has no memory precondition; the
                 // test thread holds the mock's serial lock until it joins this thread.

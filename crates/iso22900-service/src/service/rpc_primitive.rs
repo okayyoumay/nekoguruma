@@ -220,7 +220,7 @@ impl Iso22900Service {
         let (stream_tx, stream_rx) = mpsc::unbounded_channel::<Result<EventNotification, Status>>();
         let api_for_finalizer = Arc::clone(&self.api);
 
-        let subscriptions_for_finalizer = self.subscriptions.clone();
+        let subscriptions_for_finalizer = Arc::clone(&self.subscriptions);
 
         let stream_tx_in_finalizer = stream_tx.clone();
         let event_notifications = self.event_notifications.clone();

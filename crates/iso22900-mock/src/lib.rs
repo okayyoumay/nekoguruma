@@ -5462,7 +5462,7 @@ mod tester_present_tests {
                         E_PDU_COPT::PDU_COPT_SENDRECV,
                         len_u32(bytes.len()),
                         bytes.as_mut_ptr(),
-                        control.as_mut().map_or(ptr::null_mut(), |c| c as *mut _),
+                        control.as_mut().map_or(ptr::null_mut(), ptr::from_mut),
                         ptr::null_mut(),
                         &mut handle,
                     );

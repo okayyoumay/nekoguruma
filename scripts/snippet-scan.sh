@@ -6,8 +6,8 @@
 #
 # The scan sends fingerprints of the files (not the files themselves) to the free SCANOSS
 # knowledge base at api.osskb.org; the repository is public, so nothing private leaves it. A
-# service that cannot be reached fails the scan after scanoss-py's retries: a run that did not
-# scan is never a pass.
+# service that cannot be reached fails the scan after scanoss-py's retries and a few repeats of
+# the whole scan minutes apart: a run that did not scan is never a pass.
 #
 # Usage:
 #   scripts/snippet-scan.sh BASE          scan the source files changed since BASE (a commit);
@@ -110,18 +110,33 @@ evaluate() {
   return "$status"
 }
 
+# Attempts of a whole scan, and the wait before each repeat. The free service answers "at
+# capacity" at busy times; scanoss-py's own retries come seconds apart, so a scan that still fails
+# is repeated after a longer wait before the scan is given up as failed.
+attempts="${NGR_SNIPPET_SCAN_ATTEMPTS:-4}"
+wait_seconds="${NGR_SNIPPET_SCAN_WAIT:-120}"
+
 scan() {
-  local list="$1" out
+  local list="$1" out attempt=1
   if [ ! -s "$list" ]; then
     echo "No source files to scan."
     return 0
   fi
   echo "Scanning $(wc -l <"$list") source files."
   out="$(mktemp)"
-  # A failed request is retried; when the service stays unreachable scanoss-py exits non-zero
-  # and the scan fails.
-  scanoss-py scan --files-from "$list" --skip-settings-file --no-wfp-output \
-    --retry 5 --timeout 180 --output "$out"
+  # One request at a time, to spare the shared service; a failed request is retried by
+  # scanoss-py, and a failed scan is repeated here. When the service stays unreachable the scan
+  # fails: a run that did not scan is never a pass.
+  until scanoss-py scan --files-from "$list" --skip-settings-file --threads 1 \
+      --retry 5 --timeout 180 --output "$out"; do
+    if [ "$attempt" -ge "$attempts" ]; then
+      echo "The SCANOSS service could not be reached after $attempts attempts; re-run the job later." >&2
+      return 1
+    fi
+    echo "Scan attempt $attempt failed; repeating in $wait_seconds seconds." >&2
+    sleep "$wait_seconds"
+    attempt=$((attempt + 1))
+  done
   evaluate "$out"
 }
 

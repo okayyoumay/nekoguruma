@@ -119,6 +119,31 @@ check 'a mention row does not pass a match' "$(evaluate "$tmp/match.json")" 1
 write_record '| `src/a.rs` | pkg:npm/thing | MIT | false-match | x |'
 check 'any of the matched package URLs counts, and ./ is stripped' "$(evaluate "$tmp/file.json")" 0
 
+# A scan that fails is repeated; one that keeps failing fails. A stand-in scanoss-py fails until
+# its counter reaches FAIL_TIMES, then writes a result with no match.
+mkdir -p "$tmp/bin"
+cat >"$tmp/bin/scanoss-py" <<'FAKE'
+#!/usr/bin/env bash
+n=$(( $(cat "$COUNTER" 2>/dev/null || echo 0) + 1 ))
+echo "$n" >"$COUNTER"
+[ "$n" -gt "$FAIL_TIMES" ] || exit 1
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --output ]; then echo '{"src/a.rs": [{"id": "none"}]}' >"$2"; fi
+  shift
+done
+FAKE
+chmod +x "$tmp/bin/scanoss-py"
+fake_scan() {
+  local rc=0
+  rm -f "$tmp/counter"
+  PATH="$tmp/bin:$PATH" COUNTER="$tmp/counter" FAIL_TIMES="$1" NGR_SNIPPET_SCAN_ATTEMPTS=3 \
+    NGR_SNIPPET_SCAN_WAIT=0 scripts/snippet-scan.sh --all >/dev/null 2>&1 || rc=$?
+  echo "$rc $(cat "$tmp/counter")"
+}
+write_record
+check 'a failed scan is repeated and then passes' "$(fake_scan 2)" "0 3"
+check 'a scan that keeps failing fails after the last attempt' "$(fake_scan 5)" "1 3"
+
 if [ "$failures" -ne 0 ]; then
   echo "$failures case(s) failed" >&2
   exit 1

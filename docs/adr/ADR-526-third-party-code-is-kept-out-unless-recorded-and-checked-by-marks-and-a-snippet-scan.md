@@ -53,9 +53,11 @@ be published under MIT; permissively licensed code can, but only with its notice
 5. **The `changes` job** gains a `snippets` output, true when `snippet-scan.sh --list` names any
    file for the pull request. Like the other jobs, `snippet-scan` runs whenever `changes` did not
    succeed, so a failed filter never turns it into a skipped, passing check.
-6. **Outage.** `scanoss-py` retries a failed request; if the service stays unreachable, the scan
-   fails and the job is re-run once the service is back. A run that did not scan never passes,
-   so an outage cannot let a match through.
+6. **Outage.** The free service answers "at capacity" at busy times. The scan sends one request
+   at a time, `scanoss-py` retries a failed request, and the script repeats a failed scan up to
+   four times in all, two minutes apart. If the service is still unreachable, the scan fails and
+   the job is re-run once the service is back. A run that did not scan never passes, so an outage
+   cannot let a match through.
 7. **Pinning and permissions.** The job installs `scanoss` from PyPI at an exact version, chosen
    at least two weeks after its release as for cargo-deny (ADR-509 item 3); its dependencies
    resolve when the job runs. The job runs `scanoss-py` directly rather than SCANOSS's GitHub

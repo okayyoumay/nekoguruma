@@ -8,7 +8,6 @@
 //! stopped (ADR-471; `crates/agent/docs/ngr-agent.md`).
 
 use std::ffi::OsString;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;

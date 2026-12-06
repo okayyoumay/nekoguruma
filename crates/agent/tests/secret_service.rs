@@ -498,7 +498,6 @@ mod binary {
     use std::path::Path;
     use std::process::{Command, Output};
 
-    use super::installation_file;
     use super::*;
 
     /// `ngr-agent identity --mode user` on the Secret Service store, with the account's state

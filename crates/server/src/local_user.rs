@@ -304,8 +304,7 @@ impl Hasher {
     /// a login between its row read and its hash.
     #[doc(hidden)]
     pub async fn hold(&self) -> OwnedSemaphorePermit {
-        self.permit
-            .clone()
+        Arc::clone(&self.permit)
             .acquire_owned()
             .await
             .expect("the semaphore is never closed")
@@ -325,7 +324,7 @@ impl Hasher {
     ) -> Result<T, HashError> {
         let permit = {
             let _counted = Waiting::enter(&self.waiting);
-            self.permit.clone().acquire_owned().await
+            Arc::clone(&self.permit).acquire_owned().await
         }
         .map_err(|error| HashError::Task(Box::new(error)))?;
         tokio::task::spawn_blocking(move || {

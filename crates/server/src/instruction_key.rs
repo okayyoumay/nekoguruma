@@ -731,7 +731,7 @@ mod tests {
         let start = Arc::new(std::sync::Barrier::new(16));
         let handles: Vec<_> = (0..16)
             .map(|_| {
-                let (path, start) = (path.clone(), start.clone());
+                let (path, start) = (path.clone(), Arc::clone(&start));
                 std::thread::spawn(move || {
                     start.wait();
                     let (key, created) = create_or_load(&path).unwrap();

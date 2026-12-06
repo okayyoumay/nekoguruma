@@ -35,8 +35,8 @@ const ENDED: &str = "expired|0|false|false|||true";
 fn expiry(passes: &Arc<AtomicU64>, failures: &Arc<AtomicU64>) -> Settings {
     Settings {
         period: PERIOD,
-        passes: Some(passes.clone()),
-        failures: Some(failures.clone()),
+        passes: Some(Arc::clone(passes)),
+        failures: Some(Arc::clone(failures)),
     }
 }
 

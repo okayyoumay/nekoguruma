@@ -407,7 +407,7 @@ impl Fixture {
         let server = Server::bind_with_store(
             &http,
             world.pg.pool_connected().await,
-            world.key.clone(),
+            Arc::clone(&world.key),
             backend,
         )
         .await

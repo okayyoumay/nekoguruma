@@ -512,7 +512,7 @@ mod tests {
         let start = std::sync::Arc::new(std::sync::Barrier::new(16));
         let handles: Vec<_> = (0..16)
             .map(|_| {
-                let (path, start) = (dir.path().to_owned(), start.clone());
+                let (path, start) = (dir.path().to_owned(), std::sync::Arc::clone(&start));
                 std::thread::spawn(move || {
                     start.wait();
                     let c = Credentials::load_or_create(&path).unwrap();

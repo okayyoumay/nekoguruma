@@ -46,8 +46,8 @@ impl Rig {
         let comm_log = Settings {
             period: PERIOD,
             lease,
-            passes: Some(passes.clone()),
-            failures: Some(failures.clone()),
+            passes: Some(Arc::clone(&passes)),
+            failures: Some(Arc::clone(&failures)),
         };
         Rig {
             u: Up::with_comm_log(grace_secs, settings(LONG), comm_log).await,

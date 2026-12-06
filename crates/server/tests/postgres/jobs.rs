@@ -216,7 +216,7 @@ impl Lab {
         let server = Server::bind_with_store(
             &http(),
             w.pg.pool_connected().await,
-            w.key.clone(),
+            Arc::clone(&w.key),
             fake_store(),
         )
         .await
@@ -242,7 +242,7 @@ impl Lab {
         let server = Server::bind_with_store(
             &http(),
             self.w.pg.pool_connected().await,
-            self.w.key.clone(),
+            Arc::clone(&self.w.key),
             fake_store(),
         )
         .await
@@ -1368,7 +1368,7 @@ async fn a_signer_that_fails_is_a_500_and_leaves_no_row() {
     let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let key = Arc::new(InstructionKey::from_signer(Arc::new(Flaky {
         key: SigningKey::generate().unwrap(),
-        fail: fail.clone(),
+        fail: Arc::clone(&fail),
     })));
     let lab = Lab::build(key, None).await;
     let cookie = lab.login("alice").await;

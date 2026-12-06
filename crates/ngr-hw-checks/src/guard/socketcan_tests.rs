@@ -228,6 +228,40 @@ fn a_drain_empties_a_quiet_bus_and_gives_up_on_a_busy_one() {
     assert!(matches!(can.drain(), Err(SocketCanError::NotQuiet)));
 }
 
+/// A clock on which this thread is held off the processor for longer than the quiet window
+/// between any two readings of the time.
+fn stalling_clock() -> impl FnMut() -> Instant {
+    let mut at = Instant::now();
+    move || {
+        at += Duration::from_millis(60);
+        at
+    }
+}
+
+#[test]
+fn a_drain_held_off_past_its_window_still_reads_before_it_calls_the_bus_quiet() {
+    let busy = FakeBus {
+        busy: true,
+        ..FakeBus::default()
+    };
+    let mut can = end(&profile(), &busy);
+    assert!(matches!(
+        can.drain_by(stalling_clock()),
+        Err(SocketCanError::NotQuiet)
+    ));
+    let bus = FakeBus::default();
+    for at in 0..3u32 {
+        bus.inbound.lock().unwrap().push_back(CanFrame {
+            id: at,
+            extended: false,
+            data: vec![1],
+        });
+    }
+    let mut can = end(&profile(), &bus);
+    can.drain_by(stalling_clock()).unwrap();
+    assert!(bus.inbound.lock().unwrap().is_empty());
+}
+
 /// Only a T0 profile's SocketCAN endpoint gets a guard.
 #[test]
 fn only_a_t0_socketcan_endpoint_gets_a_guard() {

@@ -184,26 +184,37 @@ impl GuardedSocketCan {
     /// Discards what arrived so far, until a 50 ms window passes with no frame;
     /// [`SocketCanError::NotQuiet`] when the bus has not gone quiet within 2 s.
     pub fn drain(&mut self) -> Result<(), SocketCanError> {
+        self.drain_by(Instant::now)
+    }
+
+    /// [`Self::drain`] with the clock it reads. The bus is quiet only once a read found no frame
+    /// and ended at least a window after the last frame: a frame that came while this thread was
+    /// not reading waits in the socket's buffer, so only a read can show the window was quiet.
+    fn drain_by(&mut self, mut now: impl FnMut() -> Instant) -> Result<(), SocketCanError> {
         const QUIET: Duration = Duration::from_millis(50);
         const LIMIT: Duration = Duration::from_secs(2);
-        let give_up = Instant::now() + LIMIT;
-        let mut quiet_from = Instant::now();
+        // The shortest read, for a window that already passed while this thread was not reading.
+        const LEAST: Duration = Duration::from_millis(1);
+        let start = now();
+        let give_up = start + LIMIT;
+        let mut quiet_from = start;
         loop {
-            let now = Instant::now();
-            let quiet_until = quiet_from + QUIET;
-            if now >= quiet_until {
-                return Ok(());
-            }
-            if now >= give_up {
+            let at = now();
+            if at >= give_up {
                 return Err(SocketCanError::NotQuiet);
             }
+            let quiet_until = quiet_from + QUIET;
             // The quiet window must end within the limit, as a VCI end's last window does.
-            let wait_until = quiet_until.min(give_up);
-            match self.bus.recv(wait_until - now) {
-                Ok(None) if wait_until == quiet_until => return Ok(()),
-                Ok(None) => return Err(SocketCanError::NotQuiet),
+            let wait = quiet_until
+                .min(give_up)
+                .saturating_duration_since(at)
+                .max(LEAST);
+            match self.bus.recv(wait) {
+                Ok(None) if now() >= quiet_until => return Ok(()),
+                // The read ended early, or at the limit: the next turn reads again or gives up.
+                Ok(None) => {}
                 // A frame starts the quiet window again.
-                Ok(Some(_)) => quiet_from = Instant::now(),
+                Ok(Some(_)) => quiet_from = now(),
                 Err(source) => return Err(self.io(source)),
             }
         }

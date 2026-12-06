@@ -656,7 +656,6 @@ async fn each_malformed_text_closes_with_1002() {
 
 /// Writes one masked text frame whose payload is not UTF-8, which the stack refuses on read.
 async fn send_invalid_utf8(client: &mut Client) {
-    use tokio::io::AsyncWriteExt;
     // FIN and text, masked with a zero key so the payload goes as written.
     let frame = [0x81, 0x82, 0, 0, 0, 0, 0xff, 0xfe];
     client.get_mut().write_all(&frame).await.unwrap();

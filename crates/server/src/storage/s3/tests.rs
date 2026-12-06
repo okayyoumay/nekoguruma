@@ -5,11 +5,9 @@
 //! `tests/postgres/storage_s3.rs`.
 
 use std::io::ErrorKind;
-use std::time::Duration;
 
 use ngr_pinned_tls::test_server::{Acceptor, Identity, Key};
-use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;

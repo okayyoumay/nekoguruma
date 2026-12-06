@@ -689,7 +689,6 @@ impl Inner {
 mod tests {
     use super::*;
     use crate::local_guard::pinned_origin;
-    use axum::http::HeaderValue;
     use shared_crypto::proof::sign_proof;
     use shared_crypto::{Signer, SigningKey};
 

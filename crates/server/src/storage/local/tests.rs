@@ -2,7 +2,6 @@
 //! Races run on the multi-thread runtime. A refusal by directory mode is provoked by mode bits
 //! (Unix only), never by an unreadable mode, because the tests may run as root.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 

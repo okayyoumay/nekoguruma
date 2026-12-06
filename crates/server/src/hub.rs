@@ -26,7 +26,6 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -650,8 +649,6 @@ mod tests {
     }
 
     // ----- the queues (ADR-468 item 12)
-
-    use shared_proto::MAX_CONTROL_MESSAGE_LEN;
 
     /// The text of the frame for `signed_job` with the command ID `c-1`.
     fn frame_len(signed_job: &str) -> usize {

@@ -1,10 +1,9 @@
 use super::*;
+use crate::IR_SCHEMA_VERSION;
 use crate::declaration::{
     EcuDocumentT, EcuVariantT, FieldT, GroupT, LayoutT, PositiveResponseT, RepeatT, RequestT,
     ServiceT, ShapeT, encode_ecu_document, load_ecu_document,
 };
-use crate::decode::PhysicalValue;
-use crate::{IR_SCHEMA_VERSION, Op};
 
 /// A variant with `services` and `layouts`, encoded and loaded through the checking loader.
 fn document(services: Vec<ServiceT>, layouts: Vec<LayoutT>) -> Vec<u8> {

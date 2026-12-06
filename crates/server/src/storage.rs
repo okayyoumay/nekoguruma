@@ -28,7 +28,6 @@
 //! Errors are fixed text, an HTTP status and, for a failed operation, the [`std::io::ErrorKind`]:
 //! never a path, a URL, a key, an upload ID or text the object server sent.
 
-use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::time::SystemTime;

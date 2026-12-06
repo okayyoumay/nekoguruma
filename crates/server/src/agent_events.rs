@@ -555,7 +555,7 @@ async fn reopen(
 
 #[cfg(test)]
 mod tests {
-    use shared_proto::{AgentEventKind, AgentEventMessage, HmiRequestBody, JobId};
+    use shared_proto::{AgentEventMessage, HmiRequestBody, JobId};
 
     use super::*;
     use crate::hub::Hub;

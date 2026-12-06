@@ -1014,7 +1014,7 @@ impl Scope {
                 (inner, id)
             })
             .collect();
-        let mut kinds = outer.kinds.clone();
+        let mut kinds = Rc::clone(&outer.kinds);
         for local in &own {
             unbind(&mut kinds, local);
         }
@@ -1023,7 +1023,7 @@ impl Scope {
             frame: Rc::new(Frame {
                 locals: own,
                 closures,
-                parent: Some(outer.frame.clone()),
+                parent: Some(Rc::clone(&outer.frame)),
             }),
             kinds,
             dead: false,
@@ -1283,7 +1283,7 @@ impl Checker<'_> {
                 if !scope.dead
                     && let Some(jumps) = self.loops.last_mut()
                 {
-                    let kinds = scope.kinds.clone();
+                    let kinds = Rc::clone(&scope.kinds);
                     if matches!(stmt.node, StmtP::Break) {
                         join_jump(&mut jumps.breaks, kinds);
                     } else {
@@ -1333,13 +1333,13 @@ impl Checker<'_> {
             // bindings of every path, the skipped one included.
             StmtP::If(condition, then) => {
                 self.expr(condition, scope, false);
-                let (entry, dead) = (scope.kinds.clone(), scope.dead);
+                let (entry, dead) = (Rc::clone(&scope.kinds), scope.dead);
                 self.stmt(then, scope);
                 scope.join(entry, dead);
             }
             StmtP::IfElse(condition, branches) => {
                 self.expr(condition, scope, false);
-                let (entry, dead) = (scope.kinds.clone(), scope.dead);
+                let (entry, dead) = (Rc::clone(&scope.kinds), scope.dead);
                 self.stmt(&branches.0, scope);
                 let then = std::mem::replace(&mut scope.kinds, entry);
                 let then_dead = std::mem::replace(&mut scope.dead, dead);
@@ -1357,7 +1357,7 @@ impl Checker<'_> {
                 if scope.dead {
                     // A loop that is never reached is checked for its syntax only.
                     if self.quiet == 0 {
-                        let entry = scope.kinds.clone();
+                        let entry = Rc::clone(&scope.kinds);
                         self.loops.push(Jumps::default());
                         self.loop_body(&for_.var, &for_.body, scope);
                         self.loops.pop();
@@ -1427,19 +1427,19 @@ impl Checker<'_> {
         if self.loop_states.contains_key(&at) && covers(&state.entry, &scope.kinds) {
             return state;
         }
-        merge(&mut state.entry, scope.kinds.clone());
+        merge(&mut state.entry, Rc::clone(&scope.kinds));
         let mut head = state.head;
-        merge(&mut head, scope.kinds.clone());
+        merge(&mut head, Rc::clone(&scope.kinds));
         let mut breaks = state.breaks;
         loop {
-            scope.kinds = head.clone();
+            scope.kinds = Rc::clone(&head);
             scope.dead = false;
             self.quiet += 1;
             self.loops.push(Jumps::default());
             self.loop_body(var, body, scope);
             let jumps = self.loops.pop().unwrap_or_default();
             self.quiet -= 1;
-            let mut next = head.clone();
+            let mut next = Rc::clone(&head);
             if !scope.dead {
                 merge(&mut next, std::mem::take(&mut scope.kinds));
             }
@@ -1455,9 +1455,9 @@ impl Checker<'_> {
             head = next;
         }
         // The loop ends when its iterable runs out, at the head, or at a `break`.
-        let mut exit = head.clone();
+        let mut exit = Rc::clone(&head);
         if let Some(breaks) = &breaks {
-            merge(&mut exit, breaks.clone());
+            merge(&mut exit, Rc::clone(breaks));
         }
         let state = LoopState {
             entry: state.entry,
@@ -1599,7 +1599,7 @@ impl Checker<'_> {
         self.expr(&first.over, scope, false);
         let mut inner = Scope {
             frame: Rc::new(Frame {
-                parent: Some(scope.frame.clone()),
+                parent: Some(Rc::clone(&scope.frame)),
                 ..Frame::default()
             }),
             ..scope.clone()

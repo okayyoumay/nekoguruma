@@ -449,7 +449,7 @@ async fn finalize_and_deliver_concat_buffers_if_live_delivers_and_advances_when_
         "both buffers must be drained from the registrant"
     );
 
-    let rx_buf = link.rx_buf.clone();
+    let rx_buf = Arc::clone(&link.rx_buf);
     drop(links);
     let queue = rx_buf.lock().await;
     assert_eq!(
@@ -548,7 +548,7 @@ async fn finalize_and_deliver_concat_buffers_if_live_bails_when_primitives_entry
         "the open concat buffer must be left exactly as-is, not drained and discarded"
     );
 
-    let rx_buf = link.rx_buf.clone();
+    let rx_buf = Arc::clone(&link.rx_buf);
     drop(links);
     let queue = rx_buf.lock().await;
     assert!(
@@ -619,7 +619,7 @@ async fn finalize_and_deliver_concat_buffers_if_live_guard_holds_no_open_buffers
         link.registrants[0].matches_got, 0,
         "matches_got must not advance when nothing was open to deliver"
     );
-    let rx_buf = link.rx_buf.clone();
+    let rx_buf = Arc::clone(&link.rx_buf);
     drop(links);
     let queue = rx_buf.lock().await;
     assert!(
@@ -855,7 +855,7 @@ async fn deliver_concat_batch_if_live_stale_generation_drops_whole_batch() {
 
     let links = logical_links.lock().await;
     let link = links.get(&TEST_CLL).unwrap();
-    let rx_buf = link.rx_buf.clone();
+    let rx_buf = Arc::clone(&link.rx_buf);
     drop(links);
     let queue = rx_buf.lock().await;
     assert!(
@@ -898,7 +898,7 @@ async fn deliver_concat_batch_if_live_delivers_all_entries_in_order_when_guard_h
 
     let links = logical_links.lock().await;
     let link = links.get(&TEST_CLL).unwrap();
-    let rx_buf = link.rx_buf.clone();
+    let rx_buf = Arc::clone(&link.rx_buf);
     drop(links);
     let queue = rx_buf.lock().await;
     assert_eq!(

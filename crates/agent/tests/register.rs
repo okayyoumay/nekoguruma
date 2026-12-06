@@ -6,6 +6,8 @@
 //! A release build has no plain-file store, so the tests that need a key run in debug builds
 //! only; the command-line cases and the no-store case run in both.
 
+#![expect(clippy::clone_on_ref_ptr, reason = "staged adoption, ADR-502")]
+
 use std::io::Read;
 #[cfg(debug_assertions)]
 use std::io::Write;

@@ -6,6 +6,8 @@
 //! Each case runs in a child process: the test executable starts itself again with [`CASE_ENV`]
 //! set to the case's name.
 
+#![expect(clippy::clone_on_ref_ptr, reason = "staged adoption, ADR-502")]
+
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;

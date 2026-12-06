@@ -9883,14 +9883,15 @@ mod rpc_subscribe_event_live_sender_tests {
             .await
             .expect("subscribe should succeed");
 
-        let queue = service
-            .logical_links
-            .lock()
-            .await
-            .get(&TEST_HANDLE)
-            .expect("link should exist")
-            .rx_buf
-            .clone();
+        let queue = Arc::clone(
+            &service
+                .logical_links
+                .lock()
+                .await
+                .get(&TEST_HANDLE)
+                .expect("link should exist")
+                .rx_buf,
+        );
         assert!(
             queue.lock().await.live_sender.is_some(),
             "sanity check: live_sender should be populated immediately after subscribing"
@@ -9956,14 +9957,15 @@ mod rpc_subscribe_event_live_sender_tests {
         // `logical_links` -- the Arc keeps the queue alive so its
         // `live_sender` can still be inspected afterward, exactly as a
         // straggling poll-task's own pre-teardown clone would.
-        let queue = service
-            .logical_links
-            .lock()
-            .await
-            .get(&TEST_HANDLE)
-            .expect("link should exist")
-            .rx_buf
-            .clone();
+        let queue = Arc::clone(
+            &service
+                .logical_links
+                .lock()
+                .await
+                .get(&TEST_HANDLE)
+                .expect("link should exist")
+                .rx_buf,
+        );
         assert!(
             queue.lock().await.live_sender.is_some(),
             "sanity check: live_sender should be populated immediately after subscribing"

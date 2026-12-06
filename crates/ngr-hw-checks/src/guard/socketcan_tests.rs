@@ -262,6 +262,100 @@ fn a_drain_held_off_past_its_window_still_reads_before_it_calls_the_bus_quiet() 
     assert!(bus.inbound.lock().unwrap().is_empty());
 }
 
+/// A bus on a test clock: it answers from `script` first, then with a frame on every read while
+/// the clock is before `frames_until`, then with nothing.
+struct TimedBus {
+    now: Arc<Mutex<Instant>>,
+    script: Arc<Mutex<VecDeque<Option<CanFrame>>>>,
+    frames_until: Option<Instant>,
+}
+
+impl CanBus for TimedBus {
+    fn send(&mut self, _: &CanFrame) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn recv(&mut self, _: Duration) -> std::io::Result<Option<CanFrame>> {
+        if let Some(answer) = self.script.lock().unwrap().pop_front() {
+            return Ok(answer);
+        }
+        let now = *self.now.lock().unwrap();
+        Ok(self
+            .frames_until
+            .filter(|until| now < *until)
+            .map(|_| CanFrame {
+                id: 0x555,
+                extended: false,
+                data: vec![1],
+            }))
+    }
+}
+
+/// A test clock that moves on by `step` at each reading, and the time it shows.
+fn stepping_clock(step: Duration) -> (impl FnMut() -> Instant, Arc<Mutex<Instant>>) {
+    let now = Arc::new(Mutex::new(Instant::now()));
+    let clock = Arc::clone(&now);
+    let read = move || {
+        let mut at = clock.lock().unwrap();
+        *at += step;
+        *at
+    };
+    (read, now)
+}
+
+fn frame(id: u32) -> CanFrame {
+    CanFrame {
+        id,
+        extended: false,
+        data: vec![1],
+    }
+}
+
+#[test]
+fn an_empty_read_that_ends_before_the_window_does_not_make_the_bus_quiet() {
+    let (clock, now) = stepping_clock(Duration::from_millis(10));
+    let script = Arc::new(Mutex::new(VecDeque::from([None, Some(frame(0x124))])));
+    let bus = TimedBus {
+        now,
+        script: Arc::clone(&script),
+        frames_until: None,
+    };
+    let mut can = GuardedSocketCan::with_bus(&profile(), 0, Box::new(bus)).unwrap();
+    can.drain_by(clock).unwrap();
+    assert!(
+        script.lock().unwrap().is_empty(),
+        "the drain ended quiet before it read the frame that came inside the window"
+    );
+}
+
+#[test]
+fn a_quiet_window_that_would_end_after_the_limit_is_not_quiet() {
+    let (clock, now) = stepping_clock(Duration::from_millis(10));
+    let start = *now.lock().unwrap();
+    let bus = TimedBus {
+        now,
+        script: Arc::default(),
+        // The last frame comes 30 ms before the 2 s limit, so its window would end after it.
+        frames_until: Some(start + Duration::from_millis(1970)),
+    };
+    let mut can = GuardedSocketCan::with_bus(&profile(), 0, Box::new(bus)).unwrap();
+    assert!(matches!(can.drain_by(clock), Err(SocketCanError::NotQuiet)));
+}
+
+#[test]
+fn a_drain_held_off_past_the_limit_after_its_window_ended_reads_once_and_ends_quiet() {
+    let bus = FakeBus::default();
+    let mut can = end(&profile(), &bus);
+    let start = Instant::now();
+    let mut readings = [start, start + Duration::from_millis(2010)].into_iter();
+    let mut last = start;
+    let clock = move || {
+        last = readings.next().unwrap_or(last + Duration::from_millis(10));
+        last
+    };
+    can.drain_by(clock).unwrap();
+}
+
 /// Only a T0 profile's SocketCAN endpoint gets a guard.
 #[test]
 fn only_a_t0_socketcan_endpoint_gets_a_guard() {

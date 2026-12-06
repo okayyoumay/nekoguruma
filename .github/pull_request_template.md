@@ -32,6 +32,7 @@ After:
 <!-- Tick each line, or say why it does not hold. The full rules are in `.github/copilot-instructions.md` and `.github/instructions/`. -->
 
 - [ ] No standard text is copied anywhere in this PR, including commit messages and this description; standards are cited by clause or section number and paraphrased, and ISO 22900-2 citations name the 2009 or 2022 edition.
+- [ ] No third-party code is copied (from the web, Q&A sites such as Stack Overflow, other repositories, or reproduced from memory by an AI assistant); code taken in on purpose is under a licence on `deny.toml`'s allow-list and recorded in `docs/third-party-code.md` (ADR-526).
 - [ ] No secrets or private infrastructure details (credentials, keys, tokens, internal hostnames or addresses).
 - [ ] Generated code: proto bindings regenerated with `service.proto`; FFI bindings not hand-edited, and a deferred FFI regeneration is recorded in the backlog; a newly listed worker target has its `src/bindings/{target}.rs` in every `*-sys` crate. (N/A if none of these changed.)
 - [ ] Write, flash and routine-control jobs keep the preconditions and safety guards of `docs/system-architecture.md` 5.5, 5.6 and 8.9, and the authorization and approval levels of section 6. (N/A if none of these changed.)

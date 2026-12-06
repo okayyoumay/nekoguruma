@@ -33,4 +33,5 @@ Cargo workspace corresponding to the design document `docs/system-architecture.m
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). Third-party code held in this repository, if any, is listed with its
+licence in [docs/third-party-code.md](docs/third-party-code.md).

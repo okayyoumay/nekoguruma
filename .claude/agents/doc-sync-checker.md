@@ -4,7 +4,8 @@ description: >
   Checks a pending change (working-tree diff, branch diff, or a described
   change) against the Nekoguruma documentation rules in CLAUDE.md and reports
   exactly which documents must be updated in the same PR, whether an ADR is
-  needed, and any violation of the work/ rule or the spec copyright rule. Use
+  needed, and any violation of the work/ rule, the spec copyright rule or
+  the third-party code rule. Use
   before committing any non-trivial change.
 tools: Bash, Read, Grep, Glob
 model: sonnet
@@ -61,7 +62,14 @@ Procedure:
    describe. Report a match as a violation; report a passage you could not
    check as "spot-check manually". Quotation marks are not required for a
    match.
-6. Stale references: for each identifier the diff renames or removes
+6. Third-party code (ADR-526): run `scripts/check-licence-markers.sh` on the
+   files the diff adds or changes. Also read added code for signs that it was
+   copied or reproduced from a known project without a mark (a style or
+   naming foreign to the file, a self-contained algorithm that reads like a
+   well-known implementation) and report those as "spot-check manually". A
+   row the diff adds to `docs/third-party-code.md` needs an `adopted`
+   licence on `deny.toml`'s allow-list, or a `false-match` reason that holds.
+7. Stale references: for each identifier the diff renames or removes
    (crate, file, function, config key, ADR number), grep the repository
    (excluding `target/` and `Cargo.lock`) for leftover mentions in docs and
    comments.
@@ -71,5 +79,5 @@ Report (about 40 lines at most):
 - **Must update**: document, and what in it is now wrong or missing.
 - **ADR**: needed / not needed / uncertain, one line of reasoning.
 - **Violations**: `work/` references, open-item notes in permanent documents, spec
-  text matches, stale references, each with `path:line`.
+  text matches, third-party code, stale references, each with `path:line`.
 - **OK**: rows checked that need nothing, as one line.

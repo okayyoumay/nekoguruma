@@ -40,6 +40,13 @@ Flag as P1:
   lockfile, `.cargo/` or `deny.toml`, building the workspace in it, adding a licence to
   `deny.toml` or an `ignore` entry without a reason (and, for an advisory, a backlog item), or
   allowing a git or other registry source is a finding.
+- **Snippet scan**: `snippet-scan` (ADR-526) runs `scripts/snippet-scan.sh` on pull requests
+  that change a source file, the record (`docs/third-party-code.md`) or the script, with a pinned
+  `scanoss` and the read-only token. Running it on pushes to main, granting it write permissions,
+  switching it to the SCANOSS GitHub Action, letting it pass when the service cannot be reached,
+  or narrowing what counts as a match is a finding. The marker check
+  (`scripts/check-licence-markers.sh`) and its test run in `repo-checks.yml`; dropping them is a
+  finding.
 - **Out-of-scope targets**: Windows workers target `*-pc-windows-gnullvm` only (ADR-227). An MSVC
   worker target or MSVC-only build path is P1.
 - **Tests weakened**: excluding tests, adding `--skip` filters or loosening a nextest profile to

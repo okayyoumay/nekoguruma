@@ -133,6 +133,22 @@ the like) are terms, not text: code and docs use them as this repository already
 one word in camel case per name, as `sim-ecu`'s `Nrc` variants are. Reproducing a standard's
 table, or a column of one, with its punctuation and spelling is still copying.
 
+### Third-party code
+
+Code written elsewhere (a web page, a question-and-answer site, another repository, a crate's
+source, or code an AI assistant reproduces from memory) keeps its author's licence. Do not copy
+it: understand what it does and write it yourself. When an assistant notices it is reproducing a
+known project's code, it rewrites it. Code may be taken in on purpose only under a licence on
+`deny.toml`'s allow-list, with the notice that licence requires and a row in
+[docs/third-party-code.md](docs/third-party-code.md); copyleft licences (GPL, LGPL, AGPL, MPL and
+the like), share-alike Creative Commons licences (CC BY-SA, which covers Stack Overflow answers)
+and code with no known licence are never taken in (ADR-526). Two checks enforce it:
+`scripts/check-licence-markers.sh` finds licence notices, copyright lines, snippet-site links and
+"copied from" notes (in `repo-checks.yml` and as a hook after every file edit), and the
+`snippet-scan` CI job matches changed source files against public code ("Building and
+testing"). A match on code written here is recorded as `false-match` with the reason; a file that
+only names a licence in prose is recorded as `mention`.
+
 ### Generated code
 
 Proto bindings (`crates/vci-service-interface`), FFI bindings (`crates/*-sys/src/bindings/`) and
@@ -198,6 +214,7 @@ cargo clippy --workspace --all-targets --locked
 scripts/check-work-refs.sh
 scripts/check-adr-index.sh
 scripts/check-backlog.sh
+scripts/check-licence-markers.sh
 ```
 
 The workspace tests need PostgreSQL's server binaries (`initdb`, `pg_ctl`): the server's database
@@ -322,6 +339,16 @@ an advisory published later. Run it locally with `cargo deny --locked check`, wi
 the workflow pins (`cargo install cargo-deny --version <version> --locked`, or the release
 binary); it needs network access for the advisory database. A new advisory or licence fails the
 job and the maintainer decides; an `ignore` in `deny.toml` carries a reason and a backlog item.
+
+The `snippet-scan` job of `ci.yml` runs `scripts/snippet-scan.sh` (ADR-526): it fingerprints the
+source files a pull request changes and matches them against public open-source code in the free
+SCANOSS knowledge base (`api.osskb.org`), and fails on any match that `docs/third-party-code.md`
+does not record for that file and component. A pull request that changes the record or the
+script scans every source file, and so does a manual run of the workflow; pushes to main skip it.
+When the service cannot be reached the job fails, and is re-run once it is back. Run it locally
+with `scanoss-py` installed at the version the job pins (`pip install scanoss==<version>`):
+`scripts/snippet-scan.sh origin/main`, or `--all`. A cloud environment needs `api.osskb.org` among
+its allowed hosts; where it is not, the CI run is the check.
 
 `dependabot-auto-merge.yml` turns on GitHub auto-merge (squash) for Dependabot's grouped Cargo
 minor/patch pull request only, so it merges once the required checks pass (ADR-248). Dependabot's

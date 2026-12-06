@@ -22,6 +22,9 @@
       "Bash(scripts/check-work-refs.sh *)",
       "Bash(scripts/check-adr-index.sh)",
       "Bash(scripts/check-backlog.sh)",
+      "Bash(scripts/check-licence-markers.sh)",
+      "Bash(scripts/check-licence-markers.sh *)",
+      "Bash(scripts/snippet-scan.sh *)",
       "Bash(scripts/classify-pr-risk.sh)",
       "Bash(scripts/classify-pr-risk.sh *)",
       "Bash(scripts/test-classify-pr-risk.sh)"
@@ -57,6 +60,10 @@
           {
             "type": "command",
             "command": "bash \"$CLAUDE_PROJECT_DIR/scripts/check-work-refs.sh\" --hook"
+          },
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/scripts/check-licence-markers.sh\" --hook"
           }
         ]
       }

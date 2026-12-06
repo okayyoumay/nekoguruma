@@ -21,6 +21,16 @@ how a writing session works, and a diff cannot show whether they were followed.
   terms, not text: do not flag one written as this repository already writes them (one word
   in camel case, as `sim-ecu`'s `Nrc` variants are). A table, or a column of one, reproduced with the
   standard's punctuation and spelling is still copied text.
+- **Copied third-party code.** Code that reads as copied from elsewhere (a web page, a
+  question-and-answer site, another repository, a crate's source) or as a known project's code
+  reproduced from memory, in any file: a licence notice or copyright line that is not the
+  project's, a link to Stack Overflow or a gist as the origin of code, a "copied from" or
+  "adapted from" note, or code whose style and naming are foreign to the file around it. It may
+  stay only under a licence on `deny.toml`'s allow-list, with the notice its licence requires and
+  a row in `docs/third-party-code.md`; copyleft (GPL, LGPL, AGPL, MPL), share-alike Creative
+  Commons (CC BY-SA) and unknown licences are never allowed (ADR-526). A new `false-match` row
+  in that file needs a reason that holds: code written here, or code too generic to belong to
+  anyone.
 - **Secrets or private infrastructure**: credentials, keys, tokens, internal hostnames.
 - **Vehicle safety**: a write, flash or routine-control job that can run without the
   preconditions and guards of design 5.5, 5.6 and 8.9, or that bypasses the authorization and

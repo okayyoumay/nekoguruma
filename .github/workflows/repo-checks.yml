@@ -19,6 +19,9 @@ jobs:
       - run: scripts/check-work-refs.sh
       - run: scripts/check-adr-index.sh
       - run: scripts/check-backlog.sh
+      - run: scripts/check-licence-markers.sh
+      - run: scripts/test-check-licence-markers.sh
+      - run: scripts/test-snippet-scan.sh
       - run: scripts/test-classify-pr-risk.sh
       - run: scripts/test-fetch-rustfs.sh
       - run: scripts/test-fetch-llvm-mingw.sh

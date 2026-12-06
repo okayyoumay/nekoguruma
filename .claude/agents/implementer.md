@@ -78,6 +78,13 @@ Working rules:
   table).
 - Never copy standard text (ISO 22900, SAE J2534, ISO 14229 or any other)
   verbatim into code comments or docs; cite the clause number and paraphrase.
+- Never copy third-party code (a web page, a Q&A answer, another
+  repository, a crate's source) and never reproduce a known project's code
+  from memory: write it yourself from what it must do (CLAUDE.md
+  "Third-party code", ADR-526). If you notice that you are reproducing
+  someone else's code, rewrite it. If the brief asks you to take code in
+  on purpose, report its source and licence so the orchestrator can record
+  it in `docs/third-party-code.md`.
 - Open items you discover go in your report as follow-ups, not as notes in
   permanent documents. Write each as a ready-to-add backlog item: priority
   (P0-P3, scale in `work/README.md`), what is missing, where, and "Done

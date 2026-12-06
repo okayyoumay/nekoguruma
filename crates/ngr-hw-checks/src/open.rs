@@ -22,7 +22,6 @@
 //! and `pname` (ADR-281 Decision item 3), so [`select_module`]'s rule that the profile's entry is
 //! the only configured one applies in full, and the worker must report one module.
 
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

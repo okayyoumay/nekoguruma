@@ -13,7 +13,6 @@
 //! that blocks inside `poll` cannot hold the teardown up: it is left behind and the rest runs.
 
 use std::any::Any;
-use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

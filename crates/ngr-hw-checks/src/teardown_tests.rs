@@ -1,7 +1,3 @@
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
 use super::*;
 use crate::profile::parse;
 use crate::report::{Outcome, RunGuard};

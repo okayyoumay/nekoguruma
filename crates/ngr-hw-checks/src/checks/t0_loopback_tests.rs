@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use super::*;
 
 /// The test executable is a library file of the host's ABI, as far as the check can tell.

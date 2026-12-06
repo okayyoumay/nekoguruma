@@ -301,7 +301,7 @@ impl Fetcher {
             downloads: Downloads::new(
                 seams.client.clone(),
                 origin.clone(),
-                verifier.clone(),
+                Arc::clone(&verifier),
                 seams.random,
             ),
             client: seams.client,
@@ -506,7 +506,7 @@ impl Fetcher {
         }
         let max = self.limits.of(kind);
         // A cached object is used with no request and no exchange.
-        let store = self.store.clone();
+        let store = Arc::clone(&self.store);
         let wanted = *digest;
         let (loaded, bytes) = tokio::task::spawn_blocking(move || {
             if keep {
@@ -542,7 +542,7 @@ impl Fetcher {
             sha256: &sha,
         };
         let target = self.target(state, &want).await?;
-        let store = self.store.clone();
+        let store = Arc::clone(&self.store);
         let (tmp, file) = tokio::task::spawn_blocking(move || store.begin())
             .await
             .map_err(FetchError::Task)??;
@@ -587,7 +587,7 @@ impl Fetcher {
                 });
             }
         };
-        let store = self.store.clone();
+        let store = Arc::clone(&self.store);
         let wanted = *digest;
         let stored = tokio::task::spawn_blocking(move || store.commit(tmp, writer, kind, &wanted))
             .await
@@ -607,7 +607,7 @@ impl Fetcher {
         state.mismatches.remove(&(kind, *digest));
         let bytes = if keep {
             // The bytes come from a load that hashes them, not from what was streamed.
-            let store = self.store.clone();
+            let store = Arc::clone(&self.store);
             match tokio::task::spawn_blocking(move || store.read(kind, &wanted, max))
                 .await
                 .map_err(FetchError::Task)??

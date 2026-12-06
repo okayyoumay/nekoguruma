@@ -375,7 +375,7 @@ fn two_creators_held_at_absent_create_one_key() {
     }
     let racers: Vec<_> = (0..2)
         .map(|_| {
-            let store = store.clone();
+            let store = Arc::clone(&store);
             let dir = temp.path().to_owned();
             std::thread::spawn(move || {
                 load_or_create(&*store, &name(), &dir_of(&dir), Duration::from_secs(5)).unwrap()

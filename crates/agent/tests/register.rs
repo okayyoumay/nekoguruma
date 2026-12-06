@@ -6,8 +6,6 @@
 //! A release build has no plain-file store, so the tests that need a key run in debug builds
 //! only; the command-line cases and the no-store case run in both.
 
-#![expect(clippy::clone_on_ref_ptr, reason = "staged adoption, ADR-502")]
-
 use std::io::Read;
 #[cfg(debug_assertions)]
 use std::io::Write;
@@ -225,7 +223,7 @@ impl Stub {
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
+        let flag = Arc::clone(&stop);
         let thread = std::thread::spawn(move || {
             let mut stream = loop {
                 match listener.accept() {
@@ -337,7 +335,7 @@ fn honest(
     server: &Arc<SigningKey>,
     change: impl FnOnce(&mut serde_json::Value) + Send + 'static,
 ) -> Stub {
-    let server = server.clone();
+    let server = Arc::clone(server);
     Stub::start(move |seen, stream| {
         let mut value = answer(seen, &server);
         change(&mut value);
@@ -1061,7 +1059,7 @@ mod with_store {
         let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let held = {
-            let server = server.clone();
+            let server = Arc::clone(&server);
             Stub::start(move |seen, stream| {
                 reached_tx.send(()).unwrap();
                 go_rx.recv_timeout(LIMIT).unwrap();
@@ -1361,7 +1359,7 @@ mod with_store {
         let server = new_server();
         let json = ["Content-Type: application/json"];
         let wrong_type = {
-            let server = server.clone();
+            let server = Arc::clone(&server);
             Stub::start(move |seen, stream| {
                 let body = answer(seen, &server).to_string();
                 let _ =
@@ -1498,7 +1496,7 @@ mod with_store {
         let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let stub = {
-            let server = server.clone();
+            let server = Arc::clone(&server);
             Stub::start(move |seen, stream| {
                 reached_tx.send(()).unwrap();
                 go_rx.recv_timeout(LIMIT).unwrap();
@@ -1549,7 +1547,7 @@ mod with_store {
         let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let stub = {
-            let server = server.clone();
+            let server = Arc::clone(&server);
             Stub::start(move |seen, stream| {
                 reached_tx.send(()).unwrap();
                 go_rx.recv_timeout(LIMIT).unwrap();

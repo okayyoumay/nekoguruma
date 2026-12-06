@@ -679,7 +679,7 @@ impl Opened {
             done: done_tx,
         };
         let ended = Arc::new(OnceLock::new());
-        let task_ended = ended.clone();
+        let task_ended = Arc::clone(&ended);
         tokio::spawn(async move {
             let _guard = guard;
             run(wiring, Stop(stop_rx), StatusTx(status_tx), task_ended).await;

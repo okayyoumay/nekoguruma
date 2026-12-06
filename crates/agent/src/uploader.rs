@@ -114,7 +114,7 @@ impl SharedLedger {
         call: impl FnOnce(&mut UploadLedger) -> Result<T, LedgerError> + Send + 'static,
         wake: bool,
     ) -> Result<T, LedgerError> {
-        let inner = self.inner.clone();
+        let inner = Arc::clone(&self.inner);
         let done = tokio::task::spawn_blocking(move || {
             let result = call(&mut inner.ledger.blocking_lock());
             if wake {
@@ -314,7 +314,7 @@ fn start_with(
     let (done_tx, done_rx) = watch::channel(false);
     let worker = Worker::new(record, key, ledger, seams, Stop(stop_rx), status_tx)?;
     let ended = Arc::new(OnceLock::new());
-    let task_ended = ended.clone();
+    let task_ended = Arc::clone(&ended);
     tokio::spawn(async move {
         let _done = Done(done_tx);
         worker.run(task_ended).await;
@@ -394,7 +394,12 @@ impl Worker {
         let origin = record.origin()?;
         let verifier = Arc::new(Verifier::from_record(record)?);
         Ok(Worker {
-            routes: Routes::new(seams.client, origin.clone(), verifier.clone(), seams.random),
+            routes: Routes::new(
+                seams.client,
+                origin.clone(),
+                Arc::clone(&verifier),
+                seams.random,
+            ),
             dial: seams.dial,
             signer: seams.signer,
             random: seams.random,

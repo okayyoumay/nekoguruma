@@ -324,7 +324,7 @@ impl Timer {
     fn start() -> Self {
         let state = std::sync::Arc::new(std::sync::Mutex::new(TimerState::default()));
         let (cancel, cancelled) = std::sync::mpsc::channel::<()>();
-        let shared = state.clone();
+        let shared = std::sync::Arc::clone(&state);
         std::thread::spawn(move || {
             if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
                 cancelled.recv_timeout(CALL_TIMEOUT)

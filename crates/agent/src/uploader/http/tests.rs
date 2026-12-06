@@ -42,7 +42,7 @@ fn any_pin() -> CertPin {
 #[tokio::test(start_paused = true)]
 async fn the_bearer_goes_to_the_json_routes_and_never_to_a_put() {
     let (dial, seen) = scripted(json(200, "{}"));
-    let client = Client::with_dial(dial.clone());
+    let client = Client::with_dial(Arc::<FakeDial>::clone(&dial));
     let got = client
         .json(9000, &request(Method::GET, "/api/v1/agent/uploads/x", None))
         .await
@@ -91,7 +91,7 @@ async fn a_redirect_is_returned_and_not_followed() {
         "Location: http://127.0.0.1:9999/elsewhere\r\n",
         "moved",
     ));
-    let client = Client::with_dial(dial.clone());
+    let client = Client::with_dial(Arc::<FakeDial>::clone(&dial));
     let got = post(&client).await.unwrap();
     assert_eq!(got.status, 302);
     assert_eq!(got.body, AnswerBody::Unread);
@@ -179,7 +179,7 @@ fn sizing_server(
     received: Arc<Mutex<Vec<u8>>>,
 ) -> (Arc<FakeDial>, CertPin) {
     FakeDial::tls(1024, move |_, mut server| {
-        let (sizes, received) = (sizes.clone(), received.clone());
+        let (sizes, received) = (Arc::clone(&sizes), Arc::clone(&received));
         tokio::spawn(async move {
             let mut head = Vec::new();
             let mut byte = [0u8; 1];
@@ -240,8 +240,8 @@ fn pattern(length: u64) -> (Box<Pattern>, Arc<AtomicU64>, Arc<AtomicU64>) {
     (
         Box::new(Pattern {
             left: length,
-            produced: produced.clone(),
-            biggest_read: biggest_read.clone(),
+            produced: Arc::clone(&produced),
+            biggest_read: Arc::clone(&biggest_read),
         }),
         produced,
         biggest_read,
@@ -253,7 +253,7 @@ async fn a_part_larger_than_a_chunk_is_streamed_whole_and_in_pieces() {
     let length = (3 * CHUNK + 12345) as u64;
     let sizes = Arc::new(Mutex::new(Vec::new()));
     let received = Arc::new(Mutex::new(Vec::new()));
-    let (dial, pin) = sizing_server(sizes.clone(), received.clone());
+    let (dial, pin) = sizing_server(Arc::clone(&sizes), Arc::clone(&received));
     let client = Client::with_dial(dial);
     let (source, produced, biggest) = pattern(length);
     let got = client
@@ -341,7 +341,7 @@ async fn an_empty_part_is_sent_with_a_zero_length() {
 #[tokio::test(start_paused = true)]
 async fn the_connect_is_bounded_at_five_seconds_and_a_refusal_is_not_sent() {
     let (dial, _) = scripted(json(200, "{}"));
-    let client = Client::with_dial(dial.clone());
+    let client = Client::with_dial(Arc::<FakeDial>::clone(&dial));
     dial.set(Mode::Hang);
     let started = Instant::now();
     assert!(matches!(
@@ -605,7 +605,7 @@ async fn the_reader_starts_after_the_connect_and_stops_with_the_put() {
     let (source, produced, _) = pattern(1024 * 1024 * 1024);
     let (dial, _) = scripted(json(200, "{}"));
     dial.set(Mode::Refuse);
-    let client = Client::with_dial(dial.clone());
+    let client = Client::with_dial(Arc::<FakeDial>::clone(&dial));
     assert!(matches!(
         client
             .put(9000, &any_pin(), "/p", HOST, 1024 * 1024 * 1024, source)
@@ -718,9 +718,9 @@ async fn a_get_streams_the_body_and_sends_no_authorization_and_no_range() {
     reply.extend_from_slice(&body);
     let (dial, seen, pin) = {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = seen.clone();
+        let log = Arc::clone(&seen);
         let (dial, pin) = FakeDial::tls(64 * 1024, move |_, mut server| {
-            let (reply, log) = (reply.clone(), log.clone());
+            let (reply, log) = (reply.clone(), Arc::clone(&log));
             tokio::spawn(async move {
                 if let Some(request) = read_request(&mut server).await {
                     log.lock().unwrap().push(request);
@@ -815,10 +815,10 @@ mod tls {
     fn serving(acceptor: Acceptor, reply: Vec<u8>) -> Server {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let accepted = Arc::new(AtomicUsize::new(0));
-        let (seen, count) = (requests.clone(), accepted.clone());
+        let (seen, count) = (Arc::clone(&requests), Arc::clone(&accepted));
         let dial = FakeDial::new(64 * 1024, move |_, server| {
             let (acceptor, reply) = (acceptor.clone(), reply.clone());
-            let (seen, count) = (seen.clone(), count.clone());
+            let (seen, count) = (Arc::clone(&seen), Arc::clone(&count));
             tokio::spawn(async move {
                 let Ok(mut stream) = acceptor.accept(server).await else {
                     return;
@@ -879,7 +879,7 @@ mod tls {
         let identity = Identity::generate(Key::P256);
         let pin = pin_of(&identity);
         let server = serving(Acceptor::new(&identity), answer(200, "", "hello"));
-        let client = Client::with_dial(server.dial.clone());
+        let client = Client::with_dial(Arc::<FakeDial>::clone(&server.dial));
         let put = put(&client, &pin).await.unwrap();
         assert_eq!(put.status, 200);
         let got = get(&client, &pin).await.unwrap();
@@ -899,7 +899,7 @@ mod tls {
         let served = Identity::generate(Key::P256);
         let other = pin_of(&Identity::generate(Key::P256));
         let server = serving(Acceptor::new(&served), answer(200, "", ""));
-        let client = Client::with_dial(server.dial.clone());
+        let client = Client::with_dial(Arc::<FakeDial>::clone(&server.dial));
         assert!(matches!(
             put(&client, &other).await.unwrap_err(),
             Error::Tls(Refused::Certificate)
@@ -918,7 +918,7 @@ mod tls {
         let other_key = Identity::generate(Key::P256);
         let impostor = Acceptor::presenting(&[real.certificate()], &other_key);
         let server = serving(impostor, answer(200, "", ""));
-        let client = Client::with_dial(server.dial.clone());
+        let client = Client::with_dial(Arc::<FakeDial>::clone(&server.dial));
         // The pin is right, so the signature is what refuses.
         assert!(matches!(
             put(&client, &pin_of(&real)).await.unwrap_err(),
@@ -931,9 +931,9 @@ mod tls {
     #[tokio::test(start_paused = true)]
     async fn a_plain_http_server_is_refused_and_never_sees_the_request() {
         let received = Arc::new(Mutex::new(Vec::new()));
-        let seen = received.clone();
+        let seen = Arc::clone(&received);
         let dial = FakeDial::new(64 * 1024, move |_, mut server| {
-            let seen = seen.clone();
+            let seen = Arc::clone(&seen);
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 4096];
                 while let Ok(n) = server.read(&mut buf).await {

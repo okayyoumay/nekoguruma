@@ -59,10 +59,10 @@ fn server(
     reply: impl Fn(&str, usize, &Seen) -> Vec<u8> + Send + Sync + 'static,
 ) -> (Arc<FakeDial>, Arc<Mutex<Served>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let log = seen.clone();
+    let log = Arc::clone(&seen);
     let reply = Arc::new(reply);
     let dial = FakeDial::new(64 * 1024, move |port, mut stream| {
-        let (log, reply) = (log.clone(), reply.clone());
+        let (log, reply) = (Arc::clone(&log), Arc::clone(&reply));
         tokio::spawn(async move {
             let Some(request) = read_request(&mut stream).await else {
                 return;
@@ -119,7 +119,7 @@ fn session_server(
     prover: &Arc<TestProver>,
     session: impl Fn(&TestProver, &Seen) -> Vec<u8> + Send + Sync + 'static,
 ) -> (Arc<FakeDial>, Arc<Mutex<Served>>) {
-    let prover = prover.clone();
+    let prover = Arc::clone(prover);
     server(move |path, _, request| match path {
         CHALLENGE_PATH => json(200, &format!(r#"{{"challenge":"{}"}}"#, value())),
         SESSION_PATH => session(&prover, request),

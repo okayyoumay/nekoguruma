@@ -151,8 +151,8 @@ impl LogUploader {
         if self.uploads.has_comm_log(&key).await {
             return Ok(LogUploadOutcome::Queued);
         }
-        let (dir, read_key) = (self.dir.clone(), key.clone());
-        let (max, trace) = (self.max_bytes, self.trace.clone());
+        let (dir, read_key) = (Arc::clone(&self.dir), key.clone());
+        let (max, trace) = (self.max_bytes, Arc::clone(&self.trace));
         let found = tokio::task::spawn_blocking(move || {
             let dir = dir()?;
             digest_for_upload_traced(&dir, &read_key, max, &cancel, &*trace).map(|read| (read, dir))

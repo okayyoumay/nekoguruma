@@ -67,7 +67,7 @@ fn fake_digest(length: u64, tag: u8) -> Digest {
 
 /// A probe that fails at `step` once `armed` is set.
 fn failing_at(step: Step, armed: &Arc<AtomicBool>) -> Probe {
-    let armed = armed.clone();
+    let armed = Arc::clone(armed);
     Box::new(move |at| {
         if at == step && armed.load(Ordering::SeqCst) {
             Err(io::Error::other("injected"))
@@ -80,7 +80,7 @@ fn failing_at(step: Step, armed: &Arc<AtomicBool>) -> Probe {
 /// A probe that records every step.
 fn recording() -> (Probe, Arc<Mutex<Vec<Step>>>) {
     let steps = Arc::new(Mutex::new(Vec::new()));
-    let seen = steps.clone();
+    let seen = Arc::clone(&steps);
     let probe: Probe = Box::new(move |step| {
         seen.lock().unwrap().push(step);
         Ok(())
@@ -1262,9 +1262,9 @@ fn finished_rewrites_the_file_then_memory_then_deletes_the_object() {
     let dir = tempfile::tempdir().unwrap();
     let path = file_of(dir.path());
     let on_disk = Arc::new(Mutex::new(Vec::new()));
-    let (seen, disk) = (on_disk.clone(), path.clone());
+    let (seen, disk) = (Arc::clone(&on_disk), path.clone());
     let steps = Arc::new(Mutex::new(Vec::new()));
-    let log = steps.clone();
+    let log = Arc::clone(&steps);
     let probe: Probe = Box::new(move |step| {
         log.lock().unwrap().push(step);
         if step == Step::BeforeObjectDelete {
@@ -1454,7 +1454,7 @@ fn a_failed_rename_poisons_only_when_the_old_file_cannot_be_reopened() {
     for (remove_old, poisoned) in [(false, false), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let armed = Arc::new(AtomicBool::new(false));
-        let (flag, tmp, path) = (armed.clone(), tmp_of(dir.path()), file_of(dir.path()));
+        let (flag, tmp, path) = (Arc::clone(&armed), tmp_of(dir.path()), file_of(dir.path()));
         let probe: Probe = Box::new(move |step| {
             if step == Step::BeforeRename && flag.load(Ordering::SeqCst) {
                 fs::remove_file(&tmp)?;

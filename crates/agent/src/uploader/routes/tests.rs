@@ -579,7 +579,7 @@ async fn a_request_with_no_answer_is_a_retry() {
     let (dial, _) = scripted(Vec::new());
     dial.set(crate::uploader::fake::Mode::Refuse);
     let (_, verifier) = proving(ORIGIN, AGENT);
-    let routes = routes_over(dial.clone(), verifier);
+    let routes = routes_over(Arc::clone(&dial), verifier);
     assert!(is_failure(
         &routes.complete("t", &id()).await.unwrap_err(),
         Class::Retry,
@@ -651,7 +651,7 @@ async fn a_put_to_a_peer_that_is_not_the_object_server_is_a_retry_and_sends_no_b
     let origin = ServerOrigin::parse("http://127.0.0.1:8080").unwrap();
     let (_, verifier) = proving(ORIGIN, AGENT);
     let (dial, seen, served_pin) = scripted_tls_with(|_| b"HTTP/1.1 200 X\r\n\r\n".to_vec());
-    let routes = routes_over(dial.clone(), verifier);
+    let routes = routes_over(Arc::clone(&dial), verifier);
     // The answer named a pin that is not the certificate the peer presents.
     let wrong = CertPin::of_certificate(b"another certificate");
     assert_ne!(wrong, served_pin);

@@ -33,7 +33,7 @@ pub(super) enum Verdict {
 /// Hashes the first `length` bytes of `path` on a blocking task, giving up at a stop.
 pub(super) async fn verify(path: PathBuf, length: u64, sha256: [u8; 32], stop: &Stop) -> Verdict {
     let cancel = Arc::new(AtomicBool::new(false));
-    let flag = cancel.clone();
+    let flag = Arc::clone(&cancel);
     let task = tokio::task::spawn_blocking(move || check(&path, length, &sha256, &flag));
     tokio::select! {
         biased;

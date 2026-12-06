@@ -207,7 +207,7 @@ impl Dial for FakeDial {
             let _ = self.conns.send((at, Some(server)));
             Ok(Box::new(Flaky {
                 inner: client,
-                flags: self.flags.clone(),
+                flags: Arc::clone(&self.flags),
             }) as Stream)
         })
     }
@@ -273,7 +273,7 @@ impl Fixture {
     /// The server's side of the answer proof: signs with the key the record names as the
     /// instruction key.
     fn prover(&self) -> TestProver {
-        TestProver::new(self.instruction.clone(), &self.origin, AGENT_ID)
+        TestProver::new(Arc::clone(&self.instruction), &self.origin, AGENT_ID)
     }
 
     fn control_dir(&self) -> PathBuf {
@@ -475,7 +475,7 @@ fn job_intake(
             crate::upload_ledger::UploadLedger::open_in(&uploads, AGENT_ID).unwrap(),
         ),
         marks: marks.clone(),
-        clock: clock.clone(),
+        clock: Arc::<TestClock>::clone(clock),
         outcomes: outcomes.clone(),
         resume: crate::intake::Resume::for_test(
             ledger.clone(),
@@ -744,13 +744,15 @@ impl Env {
             flags: Arc::new(Flags::default()),
         });
         let signer: Arc<dyn Signer + Send + Sync> = if opts.broken_signer {
-            Arc::new(BrokenSigner(fx.key.clone()))
+            Arc::new(BrokenSigner(Arc::clone(&fx.key)))
         } else {
-            fx.key.clone()
+            Arc::<SigningKey>::clone(&fx.key)
         };
         let intake = Arc::new(RecordingIntake::default());
         let log_uploads = Arc::new(ScriptedLogUploads::default());
-        let log_seam: Arc<dyn LogUploads> = opts.log_uploads.unwrap_or_else(|| log_uploads.clone());
+        let log_seam: Arc<dyn LogUploads> = opts
+            .log_uploads
+            .unwrap_or_else(|| Arc::<ScriptedLogUploads>::clone(&log_uploads));
         let outbox = open_outbox(&fx, opts.probe);
         let marks = open_marks(&fx, opts.mark_probe);
         let ledger = open_ledger(&fx, opts.ledger_probe);
@@ -761,20 +763,20 @@ impl Env {
             let (job_intake, handle) = job_intake(&fx, &outbox, &marks, &ledger, &outcomes, &clock);
             (job_intake, Some(handle))
         } else {
-            (intake.clone(), None)
+            (Arc::<RecordingIntake>::clone(&intake), None)
         };
         let seams = Seams {
-            dial: dial.clone(),
+            dial: Arc::<FakeDial>::clone(&dial),
             signer,
             random: opts.random,
             jitter: opts.jitter,
             intake: session_intake,
             outbox: outbox.clone(),
             marks: marks.clone(),
-            clock: clock.clone(),
+            clock: Arc::<TestClock>::clone(&clock),
             ledger: ledger.clone(),
             outcomes: outcomes.clone(),
-            log_uploads: log_seam.clone(),
+            log_uploads: Arc::clone(&log_seam),
             capabilities: capabilities.clone(),
         };
         let started = Instant::now();
@@ -840,17 +842,17 @@ impl Env {
         let ledger = open_ledger(&self.fx, ledger_probe);
         let outcomes = open_outcomes(&self.fx);
         let seams = Seams {
-            dial: self.dial.clone(),
-            signer: self.fx.key.clone(),
+            dial: Arc::<FakeDial>::clone(&self.dial),
+            signer: Arc::<SigningKey>::clone(&self.fx.key),
             random: shared_crypto::random_32,
             jitter: || u32::MAX,
-            intake: self.intake.clone(),
+            intake: Arc::<RecordingIntake>::clone(&self.intake),
             outbox: outbox.clone(),
             marks: marks.clone(),
-            clock: self.clock.clone(),
+            clock: Arc::<TestClock>::clone(&self.clock),
             ledger: ledger.clone(),
             outcomes: outcomes.clone(),
-            log_uploads: self.log_seam.clone(),
+            log_uploads: Arc::clone(&self.log_seam),
             capabilities: self.capabilities.clone(),
         };
         self.handle = self
@@ -1039,7 +1041,7 @@ impl Env {
     ) -> (Instant, Ws, Seen) {
         let (at, stream) = self.conn().await;
         let seen = Arc::new(Mutex::new(Seen::default()));
-        let ws = accept_ws_with(stream, seen.clone(), proofs).await;
+        let ws = accept_ws_with(stream, Arc::clone(&seen), proofs).await;
         let seen = seen.lock().unwrap().clone();
         (at, ws, seen)
     }
@@ -1885,7 +1887,7 @@ async fn a7_a_key_with_another_fingerprint_is_a_key_mismatch() {
             hang: AtomicBool::new(false),
             flags: Arc::new(Flags::default()),
         }),
-        signer: fx.key.clone(),
+        signer: Arc::<SigningKey>::clone(&fx.key),
         random: shared_crypto::random_32,
         jitter: || u32::MAX,
         intake: Arc::new(LogIntake),
@@ -1960,7 +1962,7 @@ async fn a11_a_second_open_in_the_same_process_is_already_running() {
             hang: AtomicBool::new(false),
             flags: Arc::new(Flags::default()),
         }),
-        signer: fx.key.clone(),
+        signer: Arc::<SigningKey>::clone(&fx.key),
         random: shared_crypto::random_32,
         jitter: || u32::MAX,
         intake: Arc::new(LogIntake),
@@ -2028,7 +2030,7 @@ fn a12_runtime_shutdown_and_an_unstarted_opened_release_both_locks() {
                 hang: AtomicBool::new(false),
                 flags: Arc::new(Flags::default()),
             }),
-            signer: fx.key.clone(),
+            signer: Arc::<SigningKey>::clone(&fx.key),
             random: shared_crypto::random_32,
             jitter: || u32::MAX,
             intake: Arc::new(LogIntake),
@@ -2535,7 +2537,7 @@ async fn c8_any_other_status_or_a_transport_failure_is_an_ordinary_failure() {
     times.push(at);
     drop(stream);
     // The session call is refused at the dial.
-    let dial = env.dial.clone();
+    let dial = Arc::clone(&env.dial);
     times.push(env.challenge_then(&dial.refuse).await);
     let (_, none) = env.dialed().await;
     assert!(none.is_none());
@@ -2755,7 +2757,7 @@ async fn d8_a_transport_failure_is_an_ordinary_failure() {
     times.push(at);
     drop(stream);
     // The dial is refused.
-    let dial = env.dial.clone();
+    let dial = Arc::clone(&env.dial);
     times.push(env.exchange_then(&dial.refuse).await);
     let (_, none) = env.dialed().await;
     assert!(none.is_none());
@@ -4575,7 +4577,7 @@ async fn outbox_c12_the_received_event_is_a_job_state_event_of_the_job() {
 #[tokio::test(start_paused = true)]
 async fn outbox_c13_a_failed_append_withholds_the_ack_and_closes_with_1011() {
     let fail = Arc::new(AtomicBool::new(false));
-    let probe_flag = fail.clone();
+    let probe_flag = Arc::clone(&fail);
     let mut env = Env::with(Opts {
         probe: Some(Box::new(move |step| {
             if step == crate::outbox::Step::BeforeWrite && probe_flag.load(Ordering::SeqCst) {
@@ -4609,7 +4611,7 @@ async fn outbox_c13_a_failed_append_withholds_the_ack_and_closes_with_1011() {
 #[tokio::test(start_paused = true)]
 async fn outbox_reopen_a_write_failure_closes_with_1011_and_the_next_connection_reopens() {
     let fail = Arc::new(AtomicBool::new(false));
-    let probe_flag = fail.clone();
+    let probe_flag = Arc::clone(&fail);
     let mut env = Env::with(Opts {
         probe: Some(Box::new(move |step| {
             if step == crate::outbox::Step::BeforeWrite && probe_flag.load(Ordering::SeqCst) {
@@ -4651,7 +4653,7 @@ async fn outbox_reopen_a_write_failure_closes_with_1011_and_the_next_connection_
 #[tokio::test(start_paused = true)]
 async fn outbox_reopen_an_acknowledgement_that_poisons_closes_with_1011() {
     let fail = Arc::new(AtomicBool::new(false));
-    let probe_flag = fail.clone();
+    let probe_flag = Arc::clone(&fail);
     let mut env = Env::with(Opts {
         probe: Some(Box::new(move |step| {
             if step == crate::outbox::Step::AfterRename && probe_flag.load(Ordering::SeqCst) {
@@ -4688,7 +4690,7 @@ async fn outbox_reopen_an_acknowledgement_that_poisons_closes_with_1011() {
 async fn outbox_reopen_an_io_failure_keeps_the_session_reconnecting_until_it_clears() {
     let write_fails = Arc::new(AtomicBool::new(false));
     let open_fails = Arc::new(AtomicBool::new(false));
-    let (write_flag, open_flag) = (write_fails.clone(), open_fails.clone());
+    let (write_flag, open_flag) = (Arc::clone(&write_fails), Arc::clone(&open_fails));
     let mut env = Env::with(Opts {
         probe: Some(Box::new(move |step| {
             let failing = match step {
@@ -4734,7 +4736,7 @@ async fn outbox_reopen_an_io_failure_keeps_the_session_reconnecting_until_it_cle
 #[tokio::test(start_paused = true)]
 async fn outbox_reopen_a_corrupt_file_ends_the_session() {
     let fail = Arc::new(AtomicBool::new(false));
-    let probe_flag = fail.clone();
+    let probe_flag = Arc::clone(&fail);
     let mut env = Env::with(Opts {
         probe: Some(Box::new(move |step| {
             if step == crate::outbox::Step::BeforeWrite && probe_flag.load(Ordering::SeqCst) {
@@ -4986,7 +4988,7 @@ async fn operator_o7_a_forged_command_is_rejected_for_its_signature_not_its_oper
 #[tokio::test(start_paused = true)]
 async fn operator_o8_a_failed_refusal_append_withholds_the_ack_and_closes_with_1011() {
     let fail = Arc::new(AtomicBool::new(false));
-    let probe_flag = fail.clone();
+    let probe_flag = Arc::clone(&fail);
     let mut env = Env::with(Opts {
         probe: Some(Box::new(move |step| {
             if step == crate::outbox::Step::BeforeWrite && probe_flag.load(Ordering::SeqCst) {
@@ -5039,7 +5041,7 @@ async fn operator_o8_a_full_outbox_withholds_the_ack_of_a_refusal() {
 async fn operator_o8_a_stop_during_the_refusal_append_ends_as_a_stop_and_writes_no_ack() {
     let hold = Arc::new(AtomicBool::new(false));
     let entered = Arc::new(AtomicBool::new(false));
-    let (probe_hold, probe_entered) = (hold.clone(), entered.clone());
+    let (probe_hold, probe_entered) = (Arc::clone(&hold), Arc::clone(&entered));
     let mut env = Env::with(Opts {
         probe: Some(Box::new(move |step| {
             if step == crate::outbox::Step::BeforeWrite && probe_hold.load(Ordering::SeqCst) {
@@ -5084,7 +5086,7 @@ async fn operator_o8_a_stop_during_the_refusal_append_ends_as_a_stop_and_writes_
 async fn operator_o8_a_poisoned_outbox_withholds_the_ack_of_a_refusal_with_1011() {
     let write_fails = Arc::new(AtomicBool::new(false));
     let open_fails = Arc::new(AtomicBool::new(false));
-    let (write_flag, open_flag) = (write_fails.clone(), open_fails.clone());
+    let (write_flag, open_flag) = (Arc::clone(&write_fails), Arc::clone(&open_fails));
     let mut env = Env::with(Opts {
         probe: Some(Box::new(move |step| {
             let failing = match step {
@@ -5181,7 +5183,7 @@ async fn operator_o10_the_log_is_bounded_and_names_the_job_and_the_code_only() {
 async fn outbox_c16_a_stop_during_the_append_ends_as_a_stop_and_the_file_stays_valid() {
     let hold = Arc::new(AtomicBool::new(false));
     let entered = Arc::new(AtomicBool::new(false));
-    let (probe_hold, probe_entered) = (hold.clone(), entered.clone());
+    let (probe_hold, probe_entered) = (Arc::clone(&hold), Arc::clone(&entered));
     let mut env = Env::with(Opts {
         probe: Some(Box::new(move |step| {
             if step == crate::outbox::Step::BeforeWrite && probe_hold.load(Ordering::SeqCst) {
@@ -5269,9 +5271,9 @@ async fn outbox_c18_a_server_that_never_acks_events_gets_them_again_and_commands
 #[tokio::test(start_paused = true)]
 async fn an_owed_rewrite_is_tried_once_per_pause() {
     let fail = Arc::new(AtomicBool::new(false));
-    let probe_flag = fail.clone();
+    let probe_flag = Arc::clone(&fail);
     let attempts = Arc::new(AtomicUsize::new(0));
-    let probe_attempts = attempts.clone();
+    let probe_attempts = Arc::clone(&attempts);
     let mut env = Env::with(Opts {
         probe: Some(Box::new(move |step| {
             if step == crate::outbox::Step::BeforeRename && probe_flag.load(Ordering::SeqCst) {
@@ -5324,7 +5326,7 @@ async fn an_owed_rewrite_is_tried_once_per_pause() {
 #[tokio::test(start_paused = true)]
 async fn an_acknowledgement_during_the_pause_moves_the_window() {
     let fail = Arc::new(AtomicBool::new(false));
-    let probe_flag = fail.clone();
+    let probe_flag = Arc::clone(&fail);
     let mut env = Env::with(Opts {
         probe: Some(Box::new(move |step| {
             if step == crate::outbox::Step::BeforeRename && probe_flag.load(Ordering::SeqCst) {
@@ -5455,7 +5457,7 @@ async fn r1_over_real_loopback_an_exchange_an_upgrade_a_heartbeat_and_a_stop() {
         let token = real_session(&mut stream, &fx.prover()).await;
         let (stream, _) = listener.accept().await.unwrap();
         let seen = Arc::new(Mutex::new(Seen::default()));
-        let mut ws = accept_ws(stream, seen.clone(), &fx.prover()).await;
+        let mut ws = accept_ws(stream, Arc::clone(&seen), &fx.prover()).await;
         let bearer = format!("Bearer {token}");
         assert!(seen.lock().unwrap().header("authorization") == Some(bearer.as_str()));
         // A 5 s interval gives a 15 s idle deadline in real time: a stalled CI thread does not
@@ -5613,7 +5615,7 @@ fn mark_probe(
     failing: &Arc<AtomicBool>,
     fail_at: crate::outbox::Step,
 ) -> Probe {
-    let (writes, failing) = (writes.clone(), failing.clone());
+    let (writes, failing) = (Arc::clone(writes), Arc::clone(failing));
     Box::new(move |step| {
         if step == crate::outbox::Step::BeforeWrite {
             writes.fetch_add(1, Ordering::SeqCst);
@@ -6088,7 +6090,7 @@ async fn deadline_x1_x4_a_full_outbox_withholds_the_ack_of_an_expired_job_and_th
 async fn deadline_x2_f11_a_failed_expiry_append_closes_with_1011_and_the_redelivery_is_expired_without_a_write()
  {
     let fail = Arc::new(AtomicBool::new(false));
-    let probe_flag = fail.clone();
+    let probe_flag = Arc::clone(&fail);
     let writes = Arc::new(AtomicUsize::new(0));
     let mut env = Env::with(Opts {
         probe: Some(Box::new(move |step| {
@@ -6281,7 +6283,7 @@ async fn deadline_f10_f16_a_stop_during_the_mark_write_ends_as_a_stop_and_the_st
  {
     let hold = Arc::new(AtomicBool::new(false));
     let entered = Arc::new(AtomicBool::new(false));
-    let (probe_hold, probe_entered) = (hold.clone(), entered.clone());
+    let (probe_hold, probe_entered) = (Arc::clone(&hold), Arc::clone(&entered));
     let mut env = Env::with(Opts {
         mark_probe: Some(Box::new(move |step| {
             if step == crate::outbox::Step::BeforeWrite && probe_hold.load(Ordering::SeqCst) {
@@ -6762,7 +6764,7 @@ async fn ledger_e3_e5_c8_a_poisoned_ledger_refuses_new_jobs_and_acknowledges_dup
  {
     let write_fails = Arc::new(AtomicBool::new(false));
     let open_fails = Arc::new(AtomicBool::new(false));
-    let (write_flag, open_flag) = (write_fails.clone(), open_fails.clone());
+    let (write_flag, open_flag) = (Arc::clone(&write_fails), Arc::clone(&open_fails));
     let mut env = Env::with(Opts {
         ledger_probe: Some(Box::new(move |step| {
             let failing = match step {
@@ -7000,7 +7002,7 @@ async fn ledger_e6_a_stop_during_the_ledger_write_ends_as_a_stop_and_the_write_f
  {
     let hold = Arc::new(AtomicBool::new(false));
     let entered = Arc::new(AtomicBool::new(false));
-    let (probe_hold, probe_entered) = (hold.clone(), entered.clone());
+    let (probe_hold, probe_entered) = (Arc::clone(&hold), Arc::clone(&entered));
     let mut env = Env::with(Opts {
         ledger_probe: Some(Box::new(move |step| {
             if step == crate::outbox::Step::BeforeWrite && probe_hold.load(Ordering::SeqCst) {
@@ -7100,7 +7102,7 @@ fn unproved_101s() -> Vec<Unproved> {
 fn watch_phases(env: &Env) -> Arc<Mutex<Vec<Phase>>> {
     let seen = Arc::new(Mutex::new(vec![env.status().phase]));
     let mut status = env.handle.status();
-    let log = seen.clone();
+    let log = Arc::clone(&seen);
     tokio::spawn(async move {
         while status.changed().await.is_ok() {
             let phase = status.borrow_and_update().phase;

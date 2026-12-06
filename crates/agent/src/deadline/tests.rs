@@ -31,7 +31,7 @@ fn mark_in(dir: &Path) -> IssueMark {
 
 /// A probe that counts the writes that begin and fails at `at` while `armed` is set.
 fn failing_at(at: Step, armed: &Arc<AtomicBool>, writes: &Arc<AtomicUsize>) -> Probe {
-    let (armed, writes) = (armed.clone(), writes.clone());
+    let (armed, writes) = (Arc::clone(armed), Arc::clone(writes));
     Box::new(move |step| {
         if step == Step::BeforeWrite {
             writes.fetch_add(1, Ordering::SeqCst);
@@ -418,7 +418,7 @@ fn an_open_makes_a_present_file_durable_and_fails_when_that_sync_fails() {
     fs::write(file_in(dir.path()), json(1_500)).unwrap();
     let seen = Arc::new(AtomicUsize::new(0));
     let probe = |armed: bool, seen: &Arc<AtomicUsize>| -> Probe {
-        let seen = seen.clone();
+        let seen = Arc::clone(seen);
         Box::new(move |step| {
             if step == Step::AfterRename {
                 seen.fetch_add(1, Ordering::SeqCst);

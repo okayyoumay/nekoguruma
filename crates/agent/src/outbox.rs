@@ -652,7 +652,7 @@ mod tests {
 
     /// A probe that fails at `step` once `armed` is set.
     fn failing_at(step: Step, armed: &Arc<AtomicBool>) -> Probe {
-        let armed = armed.clone();
+        let armed = Arc::clone(armed);
         Box::new(move |at| {
             if at == step && armed.load(Ordering::SeqCst) {
                 Err(io::Error::other("injected"))
@@ -679,7 +679,7 @@ mod tests {
     fn an_event_is_pending_only_after_its_frame_is_synced_and_holds_its_number() {
         let dir = tempfile::tempdir().unwrap();
         let steps = Arc::new(Mutex::new(Vec::new()));
-        let seen = steps.clone();
+        let seen = Arc::clone(&steps);
         let probe: Probe = Box::new(move |step| {
             seen.lock().unwrap().push(step);
             Ok(())
@@ -1056,7 +1056,7 @@ mod tests {
 
     /// A probe that fails the sync after a rename (`Step::AfterRename`) while `armed` is set.
     fn failing_sync(armed: &Arc<AtomicBool>, seen: &Arc<Mutex<u32>>) -> Probe {
-        let (armed, seen) = (armed.clone(), seen.clone());
+        let (armed, seen) = (Arc::clone(armed), Arc::clone(seen));
         Box::new(move |at| {
             if at == Step::AfterRename {
                 *seen.lock().unwrap() += 1;
@@ -1171,7 +1171,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let outbox = Arc::new(Mutex::new(Outbox::open_in(dir.path(), ID).unwrap()));
         let writer = {
-            let outbox = outbox.clone();
+            let outbox = Arc::clone(&outbox);
             std::thread::spawn(move || {
                 for _ in 0..150 {
                     outbox
@@ -1183,7 +1183,7 @@ mod tests {
             })
         };
         let acker = {
-            let outbox = outbox.clone();
+            let outbox = Arc::clone(&outbox);
             std::thread::spawn(move || {
                 for _ in 0..150 {
                     let mut outbox = outbox.lock().unwrap();

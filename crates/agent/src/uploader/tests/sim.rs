@@ -579,9 +579,9 @@ fn api(state: &mut State, route: Route, path: &str, seen: &Seen) -> Reply {
 /// The in-memory dial the server answers on: the object port is TLS (or whatever [`Peer`] is
 /// there), the API port is plain.
 pub(super) fn dial(sim: &Arc<Sim>) -> Arc<FakeDial> {
-    let sim = sim.clone();
+    let sim = Arc::clone(sim);
     FakeDial::new(64 * 1024, move |port, stream| {
-        let sim = sim.clone();
+        let sim = Arc::clone(&sim);
         tokio::spawn(async move {
             let mut stream = stream;
             if port == sim.state.lock().unwrap().object_port {
@@ -638,7 +638,7 @@ async fn play<S: AsyncRead + AsyncWrite + Unpin>(reply: Reply, stream: &mut S) {
 /// Serves `sim` on a real listener: one request per connection, read whole, answered, closed.
 pub(super) async fn serve_tcp(listener: tokio::net::TcpListener, port: u16, sim: Arc<Sim>) {
     let tls = {
-        let sim = sim.clone();
+        let sim = Arc::clone(&sim);
         let object_port = sim.state.lock().unwrap().object_port;
         move || {
             (port == object_port)

@@ -281,7 +281,7 @@ impl Script {
 
 fn serve(script: Arc<Mutex<Script>>) -> impl Fn(u16, ServerEnd) + Send + Sync + 'static {
     move |port, mut server| {
-        let script = script.clone();
+        let script = Arc::clone(&script);
         tokio::spawn(async move {
             if port == OBJ {
                 let acceptor = script.lock().unwrap().object_acceptor();
@@ -391,12 +391,12 @@ impl Rig {
         let instruction = Arc::new(SigningKey::generate().unwrap());
         let origin = format!("http://127.0.0.1:{}", real_port.unwrap_or(API));
         let script = Arc::new(Mutex::new(Script::new(TestProver::new(
-            instruction.clone(),
+            Arc::clone(&instruction),
             &origin,
             AGENT_ID,
         ))));
         let dials = Arc::new(Dials {
-            inner: FakeDial::new(64 * 1024, serve(script.clone())),
+            inner: FakeDial::new(64 * 1024, serve(Arc::clone(&script))),
             object_down: AtomicBool::new(false),
         });
         let agent_key = Arc::new(SigningKey::generate().unwrap());
@@ -414,14 +414,14 @@ impl Rig {
             Seams {
                 client: Client::loopback(),
                 dial: Arc::new(LoopbackPorts),
-                signer: agent_key.clone(),
+                signer: Arc::<SigningKey>::clone(&agent_key),
                 random: shared_crypto::random_32,
             }
         } else {
             Seams {
-                client: Client::with_dial(dials.clone()),
-                dial: dials.clone(),
-                signer: agent_key.clone(),
+                client: Client::with_dial(Arc::<Dials>::clone(&dials)),
+                dial: Arc::<Dials>::clone(&dials),
+                signer: Arc::<SigningKey>::clone(&agent_key),
                 random: shared_crypto::random_32,
             }
         };
@@ -1702,7 +1702,7 @@ async fn an_unproved_404_over_a_real_socket_is_retried_and_not_refused() {
         .unwrap()
         .downloads
         .push_back(Served::new(404, r#"{"title":"x"}"#).unproved());
-    let script = rig.script.clone();
+    let script = Arc::clone(&rig.script);
     let server = tokio::spawn(accept_with(
         listener,
         || None,

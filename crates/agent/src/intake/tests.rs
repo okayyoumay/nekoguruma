@@ -414,7 +414,7 @@ impl Rig {
         // The outbox looks at the record each time it is about to write an event.
         let owed_at_append = Arc::new(StdMutex::new(Vec::new()));
         let probe: crate::outbox::Probe = {
-            let (outcomes, seen) = (outcomes.clone(), owed_at_append.clone());
+            let (outcomes, seen) = (outcomes.clone(), Arc::clone(&owed_at_append));
             Box::new(move |step| {
                 if step == crate::outbox::Step::BeforeWrite {
                     seen.lock().unwrap().push(outcomes.owed().len());
@@ -455,16 +455,16 @@ impl Rig {
         let journal_dir = journal.clone();
         let (intake, handle) = start(Parts {
             resume,
-            objects: objects.clone(),
+            objects: Arc::<FakeObjects>::clone(&objects),
             plans,
-            vcis: vcis.clone(),
+            vcis: Arc::<FakeVcis>::clone(&vcis),
             workers: Arc::new(crate::vci_shell::LaunchedWorkers),
             mode: OperatingMode::User,
             journal_dir: Arc::new(move || Ok(journal_dir.clone())),
             outbox: outbox.clone(),
             uploads: uploads.clone(),
             marks: marks.clone(),
-            clock: clock.clone(),
+            clock: Arc::clone(&clock),
             outcomes: outcomes.clone(),
         });
         Rig {
@@ -496,9 +496,9 @@ impl Rig {
         let (stop_tx, stop_rx) = watch::channel(false);
         let worker = Worker {
             parts: Parts {
-                objects: self.objects.clone(),
+                objects: Arc::<FakeObjects>::clone(&self.objects),
                 plans: Arc::new(NoPlans),
-                vcis: self.vcis.clone(),
+                vcis: Arc::<FakeVcis>::clone(&self.vcis),
                 workers: Arc::new(crate::vci_shell::LaunchedWorkers),
                 mode: OperatingMode::User,
                 journal_dir: {
@@ -508,7 +508,7 @@ impl Rig {
                 outbox: self.outbox.clone(),
                 uploads: self.uploads.clone(),
                 marks: self.marks.clone(),
-                clock: self.clock.clone(),
+                clock: Arc::clone(&self.clock),
                 outcomes: self.outcomes.clone(),
                 resume: Resume {
                     held: Vec::new(),
@@ -1245,8 +1245,8 @@ fn watch_of(rig: &Rig, in_secs: u64) -> (Watched, Arc<AtomicBool>, Arc<AtomicBoo
     (
         Watched {
             gate,
-            lock_cancel: lock_cancel.clone(),
-            job_cancel: job_cancel.clone(),
+            lock_cancel: Arc::clone(&lock_cancel),
+            job_cancel: Arc::clone(&job_cancel),
             started,
             locked: Arc::new(AtomicBool::new(false)),
             deadline: Some(deadline),
@@ -1320,7 +1320,7 @@ async fn a_run_that_ends_ok_after_a_stop_is_completed_recorded_and_its_result_en
         generation: 1,
     };
     let (watched, _lock, job_cancel, first_step) = watch_of(&rig, 600);
-    let seen = job_cancel.clone();
+    let seen = Arc::clone(&job_cancel);
     let run = async move {
         assert_eq!(first_step(), Begin::Go);
         while !seen.load(Ordering::SeqCst) {
@@ -1405,7 +1405,7 @@ async fn the_deadline_ends_only_a_job_that_has_not_begun() {
     };
     // Not begun: the lock wait is cancelled at the deadline and the job is expired.
     let (watched, lock_cancel, job_cancel, _first_step) = watch_of(&rig, 5);
-    let seen = lock_cancel.clone();
+    let seen = Arc::clone(&lock_cancel);
     let run = async move {
         while !seen.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1427,7 +1427,7 @@ async fn the_deadline_ends_only_a_job_that_has_not_begun() {
 
     // Begun: the job goes on past the deadline and ends as the run ends.
     let (watched, lock_cancel, job_cancel, first_step) = watch_of(&rig, 3);
-    let (lock_seen, job_seen) = (lock_cancel.clone(), job_cancel.clone());
+    let (lock_seen, job_seen) = (Arc::clone(&lock_cancel), Arc::clone(&job_cancel));
     let run = async move {
         assert_eq!(first_step(), Begin::Go);
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -1596,7 +1596,7 @@ async fn an_end_kept_in_memory_is_appended_while_the_intake_is_idle() {
     std::fs::create_dir_all(&uploads_dir).unwrap();
     let failing = Arc::new(AtomicBool::new(true));
     let probe = |failing: &Arc<AtomicBool>| -> crate::outbox::Probe {
-        let failing = failing.clone();
+        let failing = Arc::clone(failing);
         Box::new(move |step| {
             if step == crate::outbox::Step::BeforeWrite && failing.load(Ordering::SeqCst) {
                 return Err(std::io::Error::other("scripted"));
@@ -1610,7 +1610,7 @@ async fn an_end_kept_in_memory_is_appended_while_the_intake_is_idle() {
     let objects = Arc::new(FakeObjects::new());
     objects.then(Answer::Refused);
     let (intake, handle) = start(Parts {
-        objects: objects.clone(),
+        objects: Arc::<FakeObjects>::clone(&objects),
         plans: Arc::new(NoPlans),
         workers: Arc::new(crate::vci_shell::LaunchedWorkers),
         vcis: Arc::new(FakeVcis {

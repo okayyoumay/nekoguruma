@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use sim_ecu::{EcuConfig, SimEcu, SimResponse};
 use vci_service_interface::TimestampClock;
 

@@ -3,8 +3,7 @@
 //! the worker.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Mutex;
 
 use agent::guards::{GuardSetup, JobGuards};
 #[cfg(debug_assertions)]

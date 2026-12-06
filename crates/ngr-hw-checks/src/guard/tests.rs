@@ -1,15 +1,12 @@
 use vci_service_interface::{
-    CancelComPrimitiveRequest, CllCreateFlagBit, ComLogicalLinkHandle, ComOperationType,
-    ComPrimitiveCtrlData, ComPrimitiveHandle, ConnectComLogicalLinkRequest, DataItem,
-    EcuUniqueRespData, GetStatusRequest, IoCtlRequest, ModuleAndResourceId, ModuleHandle,
-    ObjectType, ParamItem, PduParamClass, PinData, ResourceData, SetComParamRequest,
-    SetUniqueRespIdTableRequest, StartComPrimitiveRequest, TxFlag, TxFlagBit,
+    CllCreateFlagBit, ComOperationType, ComPrimitiveCtrlData, DataItem, EcuUniqueRespData,
+    ModuleAndResourceId, ParamItem, PduParamClass, PinData, TxFlag, TxFlagBit,
     UniqueRespIdTableItem, com_primitive_ctrl_data, create_com_logical_link_request as create,
-    get_status_request, io_ctl_request, param_item, pin_data, resource_data,
+    param_item, pin_data, resource_data,
 };
 
 use super::*;
-use crate::profile::{Setup, parse};
+use crate::profile::parse;
 
 const MODULE: u32 = 1;
 const CLL: u32 = 10;

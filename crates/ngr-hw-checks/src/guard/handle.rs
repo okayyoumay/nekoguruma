@@ -45,7 +45,6 @@
 //! a check that uses the handle runs on a multi-thread tokio runtime.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -3050,7 +3049,6 @@ impl GuardedHandle {
 #[cfg(test)]
 mod tests {
     use vci_service_interface::ModuleHandle as ModuleHandle_;
-    use vci_service_interface::ResultData;
 
     use super::*;
     use crate::profile::{Setup, parse};

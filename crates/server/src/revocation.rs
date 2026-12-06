@@ -119,7 +119,7 @@ mod tests {
         calls: &Calls,
     ) -> impl FnMut(Vec<String>) -> std::future::Ready<Result<Vec<String>, sqlx::Error>> + use<>
     {
-        let (answer, calls) = (answer.clone(), calls.clone());
+        let (answer, calls) = (Arc::clone(answer), Arc::clone(calls));
         move |ids| {
             calls.lock().unwrap().push(ids);
             std::future::ready(

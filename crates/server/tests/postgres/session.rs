@@ -394,7 +394,7 @@ impl Up {
         let fail = Arc::new(AtomicBool::new(false));
         let key = Arc::new(server::InstructionKey::from_signer(Arc::new(Flaky {
             key: SigningKey::generate().unwrap(),
-            fail: fail.clone(),
+            fail: Arc::clone(&fail),
         })));
         let w = World::with_key(key).await;
         let up = Up::with_world(w, 2, (None, None, None), backend).await;
@@ -419,10 +419,14 @@ impl Up {
             port: 0,
             shutdown_grace_secs: grace_secs,
         };
-        let server =
-            Server::bind_with_store(&http, w.pg.pool_connected().await, w.key.clone(), backend)
-                .await
-                .unwrap();
+        let server = Server::bind_with_store(
+            &http,
+            w.pg.pool_connected().await,
+            Arc::clone(&w.key),
+            backend,
+        )
+        .await
+        .unwrap();
         let server = match queue {
             Some(settings) => server.with_job_queue(settings),
             None => server,

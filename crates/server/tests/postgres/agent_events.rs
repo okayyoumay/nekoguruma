@@ -69,7 +69,7 @@ impl Rig {
     async fn with_lease(lease: Duration) -> Rig {
         let counts = Arc::new(EventCounts::default());
         let queue = Settings {
-            events: Some(counts.clone()),
+            events: Some(Arc::clone(&counts)),
             ..settings(lease)
         };
         Rig {
@@ -686,7 +686,7 @@ async fn two_servers_serve_one_agent_in_turn_on_the_held_cursor_and_store_each_e
     let u = Up::with_queue(
         2,
         Some(Settings {
-            events: Some(first.clone()),
+            events: Some(Arc::clone(&first)),
             ..settings(Duration::from_secs(600))
         }),
     )
@@ -696,11 +696,11 @@ async fn two_servers_serve_one_agent_in_turn_on_the_held_cursor_and_store_each_e
         shutdown_grace_secs: 2,
     };
     let s2 = Running::spawn(
-        Server::bind(&http, u.w.pg.pool_connected().await, u.w.key.clone())
+        Server::bind(&http, u.w.pg.pool_connected().await, Arc::clone(&u.w.key))
             .await
             .unwrap()
             .with_job_queue(Settings {
-                events: Some(second.clone()),
+                events: Some(Arc::clone(&second)),
                 ..settings(Duration::from_secs(600))
             }),
     );

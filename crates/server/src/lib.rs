@@ -9,8 +9,6 @@
 //! (ADR-491), and opens the object store, a bucket on that server (ADR-492), creating the bucket
 //! if it is absent. Local users sign in with a password and keep a cookie session (ADR-469).
 
-#![expect(clippy::clone_on_ref_ptr, reason = "staged adoption, ADR-502")]
-
 pub(crate) mod agent_caller;
 pub(crate) mod agent_events;
 pub(crate) mod answer_proof;

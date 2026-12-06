@@ -88,9 +88,13 @@ impl Fixture {
             port: 0,
             shutdown_grace_secs: 2,
         };
-        let server = Server::bind(&http, world.pg.pool_connected().await, world.key.clone())
-            .await
-            .unwrap();
+        let server = Server::bind(
+            &http,
+            world.pg.pool_connected().await,
+            Arc::clone(&world.key),
+        )
+        .await
+        .unwrap();
         let hub = server.hub();
         let counts = Arc::new(EventCounts::default());
         let (server, inbox) = if queue {
@@ -98,7 +102,7 @@ impl Fixture {
                 period: Duration::from_millis(50),
                 lease: LIMIT,
                 passes: None,
-                events: Some(counts.clone()),
+                events: Some(Arc::clone(&counts)),
             };
             (server.with_job_queue(settings), None)
         } else {

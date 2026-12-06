@@ -776,7 +776,7 @@ mod tests {
         store.issue(value, t0);
         let threads: Vec<_> = (0..50)
             .map(|_| {
-                let store = store.clone();
+                let store = Arc::clone(&store);
                 std::thread::spawn(move || store.take(&value, t0))
             })
             .collect();

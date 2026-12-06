@@ -238,7 +238,7 @@ impl World {
         let pool = pg.pool();
         db::migrate_with(&pool, &db::MIGRATOR, LIMIT).await.unwrap();
         let world = World {
-            server: bind(pool.clone(), key.clone()).await,
+            server: bind(pool.clone(), Arc::clone(&key)).await,
             pg,
             pool,
             key,
@@ -321,7 +321,7 @@ fn code_where(code: &RegistrationCode) -> String {
 #[tokio::test]
 async fn each_shape_rule_is_a_400_even_with_the_database_down() {
     let key = instruction_key();
-    let s = dead(key.clone()).await;
+    let s = dead(Arc::clone(&key)).await;
     let agent = Agent::new();
     let code = RegistrationCode::generate().unwrap();
     let proof = agent.proof(&code, Mode::User, &key.public_key());
@@ -425,7 +425,7 @@ async fn a_body_that_does_not_arrive_within_five_seconds_is_408() {
 #[tokio::test]
 async fn eleven_bad_proofs_give_ten_identical_403s_then_429_and_only_refusals_count() {
     let key = instruction_key();
-    let s = dead(key.clone()).await;
+    let s = dead(Arc::clone(&key)).await;
     let agent = Agent::new();
     let other_server = SigningKey::generate().unwrap().public_key();
     let bad = |code: &RegistrationCode| {
@@ -469,7 +469,7 @@ async fn eleven_bad_proofs_give_ten_identical_403s_then_429_and_only_refusals_co
 #[tokio::test]
 async fn a_valid_proof_against_a_dead_database_is_503_and_never_counted() {
     let key = instruction_key();
-    let s = dead(key.clone()).await;
+    let s = dead(Arc::clone(&key)).await;
     let agent = Agent::new();
     for _ in 0..12 {
         let code = RegistrationCode::generate().unwrap();
@@ -770,7 +770,7 @@ async fn every_refusal_is_the_same_403_and_its_reason_is_logged() {
     .unwrap();
     // The first server's gate for this reason stays shut for a minute, so a second server (its own
     // gates) answers this one and logs it.
-    let second = bind(w.pool.clone(), w.key.clone()).await;
+    let second = bind(w.pool.clone(), Arc::clone(&w.key)).await;
     replies.push(
         send(
             &second,
@@ -822,7 +822,7 @@ async fn every_refusal_is_the_same_403_and_its_reason_is_logged() {
 async fn a_code_issued_under_a_key_that_was_since_replaced_is_refused() {
     let (logs, _guard) = capture();
     let a = instruction_key();
-    let w = World::with_key(a.clone()).await;
+    let w = World::with_key(Arc::clone(&a)).await;
     w.add_operator("alice").await;
     let agent = Agent::new();
     let code = w.issue("alice", &agent).await;
@@ -834,7 +834,7 @@ async fn a_code_issued_under_a_key_that_was_since_replaced_is_refused() {
         .await
         .unwrap();
     w.add_key(&b).await;
-    let s = bind(w.pool.clone(), b.clone()).await;
+    let s = bind(w.pool.clone(), Arc::clone(&b)).await;
     let r = send(
         &s,
         &agent.body(plain(&code), &code, Mode::User, &b.public_key()),
@@ -1126,7 +1126,7 @@ async fn a_signer_failure_is_500_before_the_commit_and_the_code_still_redeems() 
     let fail = Arc::new(AtomicBool::new(true));
     let key = Arc::new(InstructionKey::from_signer(Arc::new(Flaky {
         key: SigningKey::generate().unwrap(),
-        fail: fail.clone(),
+        fail: Arc::clone(&fail),
     })));
     let w = World::with_key(key).await;
     w.add_operator("alice").await;
@@ -1222,7 +1222,7 @@ pub(crate) fn high_s(signature: &[u8]) -> Vec<u8> {
 #[tokio::test]
 async fn a_high_s_proof_is_refused_and_a_non_canonical_base64_proof_is_400() {
     let key = instruction_key();
-    let s = dead(key.clone()).await;
+    let s = dead(Arc::clone(&key)).await;
     let agent = Agent::new();
     let code = RegistrationCode::generate().unwrap();
     let proof = agent.proof(&code, Mode::User, &key.public_key());
@@ -1417,7 +1417,7 @@ async fn the_transaction_is_read_committed_whatever_the_database_default() {
             .await,
         "repeatable read"
     );
-    let server = bind(w.pg.pool_connected().await, w.key.clone()).await;
+    let server = bind(w.pg.pool_connected().await, Arc::clone(&w.key)).await;
     for round in 0..5 {
         let agent = Agent::new();
         let first = w.issue("alice", &agent).await;

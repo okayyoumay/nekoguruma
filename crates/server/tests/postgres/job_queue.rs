@@ -156,7 +156,7 @@ async fn second_server(u: &Up, lease: Duration) -> Running {
         port: 0,
         shutdown_grace_secs: 2,
     };
-    let server = Server::bind(&http, u.w.pg.pool_connected().await, u.w.key.clone())
+    let server = Server::bind(&http, u.w.pg.pool_connected().await, Arc::clone(&u.w.key))
         .await
         .unwrap()
         .with_job_queue(settings(lease));
@@ -525,7 +525,7 @@ async fn a_job_of_a_retired_key_is_ended_connected_or_not_and_an_active_one_is_d
 async fn with_no_active_key_nothing_is_ended_or_taken_until_one_is_active_again() {
     let passes = Arc::new(AtomicU64::new(0));
     let counted = Settings {
-        passes: Some(passes.clone()),
+        passes: Some(Arc::clone(&passes)),
         ..settings(LONG)
     };
     let u = Up::with_queue(2, Some(counted)).await;
@@ -785,7 +785,7 @@ async fn every_agents_oldest_job_is_sent_in_the_first_pass_however_many_agents_a
     let passes = Arc::new(AtomicU64::new(0));
     let counted = Settings {
         period: Duration::from_millis(500),
-        passes: Some(passes.clone()),
+        passes: Some(Arc::clone(&passes)),
         ..settings(LONG)
     };
     let u = Up::with_queue(2, Some(counted)).await;
@@ -1177,7 +1177,7 @@ async fn an_answer_that_could_not_be_written_is_retried_and_its_job_is_not_sent_
     let lease = Duration::from_secs(1);
     let passes = Arc::new(AtomicU64::new(0));
     let counted = Settings {
-        passes: Some(passes.clone()),
+        passes: Some(Arc::clone(&passes)),
         ..settings(lease)
     };
     let u = Up::with_queue(2, Some(counted)).await;

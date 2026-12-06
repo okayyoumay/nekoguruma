@@ -2205,7 +2205,7 @@ mod tests {
             period: Duration::from_secs(3600),
             lease: Duration::from_secs(60),
             passes: None,
-            events: Some(counts.clone()),
+            events: Some(Arc::clone(&counts)),
         };
         let task = tokio::spawn(run(Hub::new(), pool, inbox, stopping, settings, None));
         let limit = HELD_LIMIT as u64;

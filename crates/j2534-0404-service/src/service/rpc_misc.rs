@@ -1,20 +1,13 @@
 use super::{
-    EcuUniqueRespEntry, comparam_support, discovery, events,
     native::NativeApi,
     rpc_link::{InstallFilterFailure, install_client_message_filters, install_pass_all_filter},
-    rpc_primitive,
     rpc_primitive::tx_flag_bit_to_j2534,
-    tx_header, *,
+    *,
 };
 use tokio::sync::MutexGuard;
-use tonic::Code;
 use tracing::{debug, warn};
-use vci_service_interface::PduError;
 
-use crate::error::{
-    gm_uart_shared_channel_locked_status, map_native_error_as, map_native_error_for_link,
-    state_guard_status, unknown_handle_status,
-};
+use crate::error::{gm_uart_shared_channel_locked_status, map_native_error_as};
 
 /// Hard ceiling for `PDU_IOCTL_SET_EVENT_QUEUE_PROPERTIES`'s client-supplied
 /// `QueueSize`, applied in `ioctl_set_event_queue_properties`. A client can
@@ -8556,10 +8549,6 @@ impl J2534Service {
 /// under a forced race.
 #[cfg(test)]
 mod ioctl_set_event_queue_properties_atomic_trim_tests {
-    use std::collections::{HashMap, HashSet, VecDeque};
-    use std::sync::Arc;
-
-    use tokio::sync::{Mutex, mpsc};
 
     use super::*;
 
@@ -8911,9 +8900,6 @@ mod ioctl_set_event_queue_properties_atomic_trim_tests {
 /// `edge-case-hunter` pass.
 #[cfg(test)]
 mod ioctl_reset_occupancy_epoch_tests {
-    use std::sync::Arc;
-
-    use tokio::sync::Mutex;
 
     use super::*;
 
@@ -9158,11 +9144,6 @@ mod ioctl_reset_occupancy_epoch_tests {
 /// live RPC surface alone.
 #[cfg(test)]
 mod repeat_message_leak_tests {
-    use std::collections::{HashMap, HashSet, VecDeque};
-    use std::sync::Arc;
-
-    use tokio::sync::{Mutex, mpsc};
-    use tonic::Request;
 
     use super::*;
 
@@ -9878,11 +9859,6 @@ mod repeat_message_leak_tests {
 /// hook.
 #[cfg(test)]
 mod ioctl_clear_tx_queue_cancelled_cops_tests {
-    use std::collections::{HashMap, HashSet, VecDeque};
-    use std::sync::Arc;
-
-    use tokio::sync::Mutex;
-    use tonic::Request;
 
     use super::*;
 
@@ -10151,11 +10127,6 @@ mod ioctl_clear_tx_queue_cancelled_cops_tests {
 /// shape).
 #[cfg(test)]
 mod clear_periodic_msgs_epoch_gating_tests {
-    use std::collections::{HashMap, HashSet, VecDeque};
-    use std::sync::Arc;
-
-    use tokio::sync::Mutex;
-    use tonic::Request;
 
     use super::*;
 
@@ -10991,13 +10962,10 @@ mod clear_periodic_msgs_epoch_gating_tests {
 /// native `PassThruStopPeriodicMsg` call to fail deterministically.
 #[cfg(test)]
 mod terminate_tp20_broadcast_periodic_for_suspension_tests {
-    use std::collections::{HashMap, HashSet, VecDeque};
     use std::os::raw::c_long;
-    use std::sync::Arc;
 
     use j2534_0404_sys::libloading::{Library, Symbol};
     use serial_test::serial;
-    use tokio::sync::Mutex;
 
     use super::*;
 

@@ -53,7 +53,6 @@
 //! concurrent removal). Restoring the fix, it PASSES.
 
 use super::*;
-use crate::service::ChannelProtocol;
 
 const HSC_TEST_CHANNEL_ID: ChannelId = ChannelId(4343);
 const HSC_TEST_CLL: u32 = 1;

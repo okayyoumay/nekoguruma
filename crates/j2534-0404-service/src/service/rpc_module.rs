@@ -1,8 +1,7 @@
 use tracing::{info, warn};
 use vci_service_interface::PduComLogicalLinkStatus;
 
-use super::{events, *};
-use crate::error::map_native_error_for_link;
+use super::*;
 
 impl J2534Service {
     /// Returns one `ModuleData` row per configured `modules` entry, in
@@ -645,11 +644,8 @@ impl J2534Service {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, VecDeque};
-    use std::sync::Arc;
 
     use serial_test::serial;
-    use tokio::sync::Mutex;
 
     use super::*;
 

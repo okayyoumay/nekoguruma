@@ -1,7 +1,4 @@
-use std::collections::HashSet;
-
 use super::*;
-use crate::service::ChannelProtocol;
 
 const TEST_CLL: u32 = 1;
 const LIVE_GENERATION: u64 = 3;

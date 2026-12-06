@@ -40,7 +40,7 @@
 //! has closed (ADR-524): such a pass must not reach `handle_channel_hard_error`
 //! at all.
 
-use super::super::{SharedChannel, Tp20BroadcastPeriodic};
+use super::super::SharedChannel;
 use super::*;
 
 const HEBP_TEST_CLL: u32 = 1;

@@ -1,18 +1,14 @@
 use std::ops::RangeInclusive;
 
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tonic::Code;
 use tracing::{debug, warn};
-use vci_service_interface::PduError;
 
 use super::{
-    ExpectedResponse, comparam_support,
     native::NativeApi,
     rpc_link::{effective_fd_tx_dl, fd_can_tx_message_size_range, fd_mode_staged},
     rpc_misc::TakenBroadcastPeriodic,
     *,
 };
-use crate::error::{map_native_error_for_link, state_guard_status, unknown_handle_status};
 
 /// Maximum size, in bytes, of a `StartComPrimitiveRequest.cop_tag` (ADR-204).
 /// Generous enough for a UUID (16 bytes) or a compact string key; enforced in
@@ -6164,8 +6160,6 @@ impl J2534Service {
         &self,
         request: Request<vci_service_interface::GetEventItemRequest>,
     ) -> Result<Response<vci_service_interface::EventItemResponse>, Status> {
-        use std::sync::Arc;
-
         let request = request.into_inner();
 
         let event_item = match request.handle {
@@ -6418,10 +6412,6 @@ mod rollback_stop_comm_pending_tests {
     //! race). Instead, this test calls the extracted helper directly with a
     //! deliberately mismatched generation, exercising the same guard logic
     //! that would fire if the race above ever actually happened.
-    use std::collections::{HashMap, HashSet, VecDeque};
-    use std::sync::Arc;
-
-    use tokio::sync::Mutex;
 
     use super::*;
 
@@ -9112,10 +9102,6 @@ mod rpc_cancel_com_primitive_zero_message_id_tests {
 /// identical guard logic `CoptCancel` now delegates to.
 #[cfg(test)]
 mod rpc_cancel_com_primitive_broadcast_periodic_session_gate_tests {
-    use std::collections::{HashMap, HashSet, VecDeque};
-    use std::sync::Arc;
-
-    use tokio::sync::Mutex;
 
     use super::*;
 
@@ -9422,9 +9408,6 @@ mod rpc_cancel_com_primitive_broadcast_periodic_session_gate_tests {
 /// `rpc_subscribe_event_generation_tests` accordingly.
 #[cfg(test)]
 mod rpc_subscribe_event_live_sender_tests {
-    use std::sync::Arc;
-
-    use tokio::sync::Mutex;
 
     use super::rollback_stop_comm_pending_tests::{TEST_HANDLE, service_with_one_link};
     use super::*;
@@ -10020,10 +10003,6 @@ mod rpc_subscribe_event_live_sender_tests {
 /// documents for a different narrow race).
 #[cfg(test)]
 mod copt_stopcomm_cancel_all_cancelled_cops_tests {
-    use std::collections::{HashMap, HashSet, VecDeque};
-    use std::sync::Arc;
-
-    use tokio::sync::{Mutex, mpsc};
 
     use super::*;
 

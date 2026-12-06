@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use diag_ir::declaration::{EcuDocumentT, load_ecu_document};
+use diag_ir::declaration::load_ecu_document;
 
 use super::*;
 

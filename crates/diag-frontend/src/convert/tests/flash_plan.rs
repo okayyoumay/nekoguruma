@@ -3,7 +3,7 @@
 //! and a run against a host that serves a fake artifact.
 
 use diag_ir::{
-    FlashRecovery, Interruptible, NoApplication, Op, Program, RecoveryBoundaries, RecoveryRequired,
+    FlashRecovery, Interruptible, NoApplication, Op, RecoveryBoundaries, RecoveryRequired,
     RecoveryTiming,
 };
 

@@ -1,7 +1,7 @@
 //! The restart declaration of the tables in every program of a variant (ADR-336 items 1 and 6,
 //! `csv-tables.md` 4.13, 4.14).
 
-use diag_ir::{IdentityKind, Program, RuntimeInput, Source};
+use diag_ir::{IdentityKind, RuntimeInput, Source};
 
 use super::*;
 

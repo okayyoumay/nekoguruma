@@ -797,7 +797,6 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
     use shared_crypto::registration::sign_registration;
     use shared_crypto::{Signer, SigningKey, random_32};
 

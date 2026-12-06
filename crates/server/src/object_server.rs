@@ -43,7 +43,6 @@ mod job;
 mod private_files;
 pub mod tls;
 
-use std::future::Future;
 use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};

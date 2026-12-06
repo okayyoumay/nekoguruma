@@ -41,7 +41,6 @@ pub mod session;
 pub mod storage;
 pub mod uploads;
 
-use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;

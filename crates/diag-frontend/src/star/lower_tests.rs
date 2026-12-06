@@ -1,9 +1,9 @@
 use diag_ir::declaration::{EcuDocumentT, EcuVariantT, encode_ecu_document, load_ecu_document};
-use diag_ir::hmi::{self, HmiForm, HmiValue, decode_form};
+use diag_ir::hmi::{self, HmiForm, decode_form};
 use diag_ir::{DiagHost, RuntimeInput, StepError, StepOutcome, Value, Vm, VmError, WaitingOn};
 
 use super::*;
-use crate::profile::{Intent, Profile};
+use crate::profile::Profile;
 use crate::star::check;
 
 /// A host for procedures that call no primitive: every call is a test failure.

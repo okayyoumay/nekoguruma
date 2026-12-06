@@ -6,7 +6,6 @@
 //! `Server::run` waits for the hub's task set to empty. It reads only, so a failed or dropped read
 //! decides nothing: nobody is closed on a read that failed.
 
-use std::future::Future;
 use std::sync::Mutex;
 use std::time::Duration;
 

@@ -45,7 +45,6 @@
 //! [`Queue::step`] and [`draining`]) are plain functions, so they are tested without one.
 
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1349,7 +1348,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::hub::{OUTBOUND_CAPACITY, Registration};
+    use crate::hub::Registration;
 
     fn agent(name: &str) -> AgentId {
         AgentId(name.to_owned())

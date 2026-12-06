@@ -1061,7 +1061,6 @@ fn decide(stored: Stored, caller: &str, hash: &[u8; 32]) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
     use shared_crypto::SigningKey;
 
     const AGENT: &str = "0a1b2c3d-4e5f-4a6b-8c7d-0123456789ab";

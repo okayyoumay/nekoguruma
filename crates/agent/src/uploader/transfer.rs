@@ -233,7 +233,7 @@ async fn steps(w: &mut Worker, job: &Pending) -> Result<Outcome, Stray> {
         let offset = (part - 1) * status.part_bytes;
         let length = status.part_bytes.min(entry.length - offset);
         let unsound = Arc::new(AtomicBool::new(false));
-        let reader = PartReader::new(job.path.clone(), offset, length, unsound.clone());
+        let reader = PartReader::new(job.path.clone(), offset, length, Arc::clone(&unsound));
         let put = until_stop(&w.stop, w.routes.put_part(&url, length, Box::new(reader))).await?;
         if unsound.load(Ordering::Relaxed) {
             // The file did not give the bytes the check saw: look at it again next time.

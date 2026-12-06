@@ -459,7 +459,7 @@ pub(crate) async fn accept_with<Fut>(
         let Ok((stream, _)) = listener.accept().await else {
             return;
         };
-        let serve = serve.clone();
+        let serve = Arc::clone(&serve);
         let acceptor = tls();
         tokio::spawn(async move {
             let mut stream: ServerEnd = match acceptor {
@@ -485,8 +485,8 @@ fn scripted_handler(
 ) -> impl Fn(u16, ServerEnd) + Send + Sync + 'static {
     let reply = Arc::new(reply);
     move |_, mut server| {
-        let reply = reply.clone();
-        let log = log.clone();
+        let reply = Arc::clone(&reply);
+        let log = Arc::clone(&log);
         tokio::spawn(async move {
             let bytes = match read_request(&mut server).await {
                 Some(request) => {
@@ -508,7 +508,7 @@ pub(crate) fn scripted_with(
     reply: impl Fn(&Seen) -> Vec<u8> + Send + Sync + 'static,
 ) -> (Arc<FakeDial>, Arc<Mutex<Vec<Seen>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let dial = FakeDial::new(64 * 1024, scripted_handler(reply, seen.clone()));
+    let dial = FakeDial::new(64 * 1024, scripted_handler(reply, Arc::clone(&seen)));
     (dial, seen)
 }
 
@@ -517,7 +517,7 @@ pub(crate) fn scripted_tls_with(
     reply: impl Fn(&Seen) -> Vec<u8> + Send + Sync + 'static,
 ) -> (Arc<FakeDial>, Arc<Mutex<Vec<Seen>>>, CertPin) {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let (dial, pin) = FakeDial::tls(64 * 1024, scripted_handler(reply, seen.clone()));
+    let (dial, pin) = FakeDial::tls(64 * 1024, scripted_handler(reply, Arc::clone(&seen)));
     (dial, seen, pin)
 }
 
@@ -543,7 +543,7 @@ pub(crate) fn scripted_served(
 /// an agent that registered with that key holds.
 pub(crate) fn proving(origin: &str, agent_id: &str) -> (TestProver, Arc<Verifier>) {
     let key = Arc::new(shared_crypto::SigningKey::generate().unwrap());
-    let prover = TestProver::new(key.clone(), origin, agent_id);
+    let prover = TestProver::new(Arc::clone(&key), origin, agent_id);
     let verifier = Verifier {
         key: key.public_key(),
         audience: prover.audience.clone(),

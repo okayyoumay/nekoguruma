@@ -190,7 +190,7 @@ pub struct AgentKey {
 impl AgentKey {
     /// The signer for connection proofs.
     pub fn signer(&self) -> Arc<dyn Signer + Send + Sync> {
-        self.key.clone()
+        Arc::<SigningKey>::clone(&self.key)
     }
 
     pub fn public_key(&self) -> PublicKey {

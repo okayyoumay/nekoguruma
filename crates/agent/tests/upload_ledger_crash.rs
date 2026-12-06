@@ -6,8 +6,6 @@
 //! Each case runs in a child process: the test executable starts itself again with [`CASE_ENV`]
 //! set to the case's name.
 
-#![expect(clippy::clone_on_ref_ptr, reason = "staged adoption, ADR-502")]
-
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -43,7 +41,7 @@ fn bytes_of(n: u8) -> Vec<u8> {
 
 /// A probe that aborts at `step` once `armed` is set.
 fn aborting_at(step: Step, armed: &Arc<AtomicBool>) -> Probe {
-    let armed = armed.clone();
+    let armed = Arc::clone(armed);
     Box::new(move |at| {
         if at == step && armed.load(Ordering::SeqCst) {
             println!("{CRASHING}");

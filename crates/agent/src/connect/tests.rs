@@ -201,7 +201,7 @@ async fn retrying(
 async fn an_unavailable_store_is_tried_again_with_doubling_delays_until_the_stop() {
     let started = Instant::now();
     let times = Arc::new(Mutex::new(Vec::new()));
-    let seen = times.clone();
+    let seen = Arc::clone(&times);
     let result = retrying(
         move || {
             seen.lock().unwrap().push(started.elapsed());
@@ -220,7 +220,7 @@ async fn an_unavailable_store_is_tried_again_with_doubling_delays_until_the_stop
 async fn the_delay_stops_doubling_at_the_cap() {
     let started = Instant::now();
     let times = Arc::new(Mutex::new(Vec::new()));
-    let seen = times.clone();
+    let seen = Arc::clone(&times);
     let result = retrying(
         move || {
             seen.lock().unwrap().push(started.elapsed());
@@ -237,7 +237,7 @@ async fn the_delay_stops_doubling_at_the_cap() {
 #[tokio::test(start_paused = true)]
 async fn a_store_that_comes_back_gives_its_key() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let counted = calls.clone();
+    let counted = Arc::clone(&calls);
     let key = some_key();
     let fingerprint = key.public_key().fingerprint_hex();
     let slot = Arc::new(Mutex::new(Some(key)));
@@ -269,7 +269,7 @@ async fn the_other_store_errors_end_the_load_without_a_retry() {
         ),
     ] {
         let calls = Arc::new(AtomicUsize::new(0));
-        let counted = calls.clone();
+        let counted = Arc::clone(&calls);
         let error = Arc::new(Mutex::new(Some(error)));
         let result = retrying(
             move || {
@@ -305,7 +305,7 @@ async fn a_busy_creation_lock_is_tried_again_and_the_class_is_named() {
     let log = Log::default();
     let _guard = log.capture();
     let calls = Arc::new(AtomicUsize::new(0));
-    let counted = calls.clone();
+    let counted = Arc::clone(&calls);
     let key = some_key();
     let slot = Arc::new(Mutex::new(Some(key)));
     let result = retrying(
@@ -428,7 +428,7 @@ async fn an_uploader_that_ends_on_its_own_does_not_end_the_session() {
     let uploads_dir = dirs.dir.path().join("uploads");
     std::fs::create_dir_all(&uploads_dir).unwrap();
     let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let probe_armed = armed.clone();
+    let probe_armed = Arc::clone(&armed);
     let probe: crate::upload_ledger::Probe = Box::new(move |step| {
         if step == Step::AfterSync && probe_armed.load(Ordering::SeqCst) {
             Err(io::Error::other("scripted"))

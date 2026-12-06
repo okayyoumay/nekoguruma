@@ -63,7 +63,7 @@ async fn ask(reply: Served) -> Result<PartTarget, Failure> {
 async fn the_request_is_a_post_with_the_bearer_and_the_four_members() {
     let (prover, verifier) = proving(&format!("http://127.0.0.1:{API}"), AGENT);
     let (dial, seen) = scripted_served(prover, Served::new(200, &good_url()));
-    let route = downloads(dial.clone(), verifier);
+    let route = downloads(Arc::clone(&dial), verifier);
     let target = route.url("tok-1", &want()).await.unwrap();
     assert_eq!((target.port(), target.host()), (9000, "127.0.0.1:9000"));
     assert_eq!(target.target(), "/bucket/key?X-Amz-Signature=s");
@@ -183,13 +183,13 @@ async fn a_dead_server_is_retried() {
     let (_, verifier) = proving(&format!("http://127.0.0.1:{API}"), AGENT);
     let (dial, _) = scripted_with(|_| Vec::new());
     dial.set(Mode::Refuse);
-    let failure = downloads(dial.clone(), verifier.clone())
+    let failure = downloads(Arc::clone(&dial), Arc::clone(&verifier))
         .url("t", &want())
         .await
         .unwrap_err();
     assert_eq!((failure.class, failure.why), (Class::Retry, "not-sent"));
     dial.set(Mode::Hang);
-    let failure = downloads(dial, verifier.clone())
+    let failure = downloads(dial, Arc::clone(&verifier))
         .url("t", &want())
         .await
         .unwrap_err();
@@ -249,7 +249,7 @@ async fn a_malformed_pin_is_judged_before_the_host_rule() {
     .to_string();
     let (prover, verifier) = proving(&format!("http://127.0.0.1:{API}"), AGENT);
     let (dial, _) = scripted_served(prover, Served::new(200, &body));
-    let failure = downloads(dial.clone(), verifier)
+    let failure = downloads(Arc::clone(&dial), verifier)
         .url("tok", &want())
         .await
         .unwrap_err();
@@ -353,7 +353,7 @@ async fn each_request_carries_its_own_nonce() {
 async fn an_answer_replayed_from_an_earlier_request_is_unproven() {
     let (prover, verifier) = proving(&format!("http://127.0.0.1:{API}"), AGENT);
     let recorded = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let first = recorded.clone();
+    let first = Arc::clone(&recorded);
     let (dial, _) = scripted_with(move |request| {
         let mut held = first.lock().unwrap();
         held.get_or_insert_with(|| Served::new(200, &good_url()).bytes(&prover, request))

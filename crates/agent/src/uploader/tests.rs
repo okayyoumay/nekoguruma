@@ -94,9 +94,9 @@ impl Rig {
 
     fn seams(&self) -> Seams {
         Seams {
-            client: Client::with_dial(self.dial.clone()),
-            dial: self.dial.clone(),
-            signer: self.key.clone(),
+            client: Client::with_dial(Arc::<FakeDial>::clone(&self.dial)),
+            dial: Arc::<FakeDial>::clone(&self.dial),
+            signer: Arc::<SigningKey>::clone(&self.key),
             random: shared_crypto::random_32,
         }
     }
@@ -212,7 +212,7 @@ fn gap(a: &Logged, b: &Logged) -> Duration {
 /// A probe that fails the steps whose flag is set.
 fn failing(steps: &[(Step, &Arc<AtomicBool>)]) -> Probe {
     let steps: Vec<(Step, Arc<AtomicBool>)> =
-        steps.iter().map(|(s, f)| (*s, (*f).clone())).collect();
+        steps.iter().map(|(s, f)| (*s, Arc::clone(*f))).collect();
     Box::new(move |at| {
         if steps
             .iter()
@@ -443,7 +443,7 @@ async fn a_stop_during_a_ledger_write_waits_for_the_write() {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let tx = Mutex::new(tx);
     let armed = flag(false);
-    let on = armed.clone();
+    let on = Arc::clone(&armed);
     let mut rig = Rig::with_probe(Box::new(move |step| {
         if step == Step::BeforeRename && on.load(Ordering::SeqCst) {
             let _ = tx.lock().unwrap().send(());
@@ -527,7 +527,11 @@ async fn an_idle_loop_keeps_reopening_a_poisoned_ledger_and_finds_the_entry_that
     let append = flag(false);
     let reopen = flag(false);
     let reopens = Arc::new(AtomicUsize::new(0));
-    let (fail_append, fail_reopen, counted) = (append.clone(), reopen.clone(), reopens.clone());
+    let (fail_append, fail_reopen, counted) = (
+        Arc::clone(&append),
+        Arc::clone(&reopen),
+        Arc::clone(&reopens),
+    );
     let mut rig = Rig::with_probe(Box::new(move |step| {
         if step == Step::AfterSync && fail_append.load(Ordering::SeqCst) {
             return Err(io::Error::other("injected"));
@@ -630,11 +634,11 @@ async fn the_same_key_enqueued_during_its_transfer_gets_the_ledgers_answer_and_c
     let seq = rig.result(1, DATA).await;
     let ledger = rig.ledger().clone();
     let answers = Arc::new(Mutex::new(Vec::new()));
-    let seen = answers.clone();
+    let seen = Arc::clone(&answers);
     let once = Arc::new(AtomicBool::new(false));
     rig.sim.tap(move |logged| {
         if logged.route == Route::Put && !once.swap(true, Ordering::SeqCst) {
-            let (ledger, seen) = (ledger.clone(), seen.clone());
+            let (ledger, seen) = (ledger.clone(), Arc::clone(&seen));
             tokio::spawn(async move {
                 let same = ledger.enqueue_result(jk(1), DATA.to_vec()).await;
                 let other = ledger.enqueue_result(jk(1), b"other".to_vec()).await;
@@ -1124,7 +1128,7 @@ async fn a_port_taken_after_the_stack_ended_gets_no_part_and_the_entry_stays() {
     let seq = rig.result(1, DATA).await;
     // The first part is stored; then the stack is gone and another process answers on the object
     // port, while the agent still holds the pin of the object server's certificate.
-    let sim = rig.sim.clone();
+    let sim = Arc::clone(&rig.sim);
     let taken = flag(false);
     rig.sim.tap(move |logged| {
         if logged.route == Route::Put && !taken.swap(true, Ordering::SeqCst) {
@@ -1443,7 +1447,7 @@ impl Real {
         let seams = Seams {
             client: Client::loopback(),
             dial: Arc::new(LoopbackPorts),
-            signer: self.key.clone(),
+            signer: Arc::<SigningKey>::clone(&self.key),
             random: shared_crypto::random_32,
         };
         start_with(
@@ -1483,8 +1487,8 @@ async fn a_transfer_over_loopback_sockets_is_cut_in_the_middle_and_resumed_after
         &format!("http://127.0.0.1:{api_port}"),
         AGENT_ID,
     );
-    tokio::spawn(serve_tcp(api, api_port, sim.clone()));
-    tokio::spawn(serve_tcp(objects, object_port, sim.clone()));
+    tokio::spawn(serve_tcp(api, api_port, Arc::clone(&sim)));
+    tokio::spawn(serve_tcp(objects, object_port, Arc::clone(&sim)));
     // The third PUT is cut: the server closes with no answer.
     sim.queue_after(Route::Put, 2, Reply::Cut);
 
@@ -1901,7 +1905,7 @@ fn impostor(
     let asked = Arc::new(Mutex::new(Vec::new()));
     let task = tokio::spawn(serve_with(
         listener,
-        impostor_answers(asked.clone(), own_put_port, part_answer),
+        impostor_answers(Arc::clone(&asked), own_put_port, part_answer),
     ));
     (asked, task)
 }
@@ -1979,11 +1983,11 @@ async fn takeover(part_answer: fn(u16) -> Reply) -> Takeover {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let taken = Arc::new(AtomicBool::new(false));
     let impostor = impostor_answers(
-        asked.clone(),
+        Arc::clone(&asked),
         own_put.local_addr().unwrap().port(),
         part_answer,
     );
-    let (server, switch) = (sim.clone(), taken.clone());
+    let (server, switch) = (Arc::clone(&sim), Arc::clone(&taken));
     tokio::spawn(serve_with(api, move |request| {
         if switch.load(Ordering::SeqCst) {
             impostor(request)
@@ -1991,9 +1995,9 @@ async fn takeover(part_answer: fn(u16) -> Reply) -> Takeover {
             server.handle(api_port, request)
         }
     }));
-    tokio::spawn(serve_tcp(objects, object_port, sim.clone()));
+    tokio::spawn(serve_tcp(objects, object_port, Arc::clone(&sim)));
     let gate = Arc::new(tokio::sync::Notify::new());
-    sim.queue(Route::Put, Reply::Held(gate.clone()));
+    sim.queue(Route::Put, Reply::Held(Arc::clone(&gate)));
 
     let real = Real::new(&sim.instruction_key(), api_port);
     let data: Vec<u8> = (0..3500u32).map(|n| (n % 251) as u8).collect();

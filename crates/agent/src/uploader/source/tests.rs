@@ -115,7 +115,7 @@ fn the_reader_gives_its_part_only_and_flags_a_shortfall() {
     fs::write(&path, b"0123456789 grown").unwrap();
     let unsound = Arc::new(AtomicBool::new(false));
     let mut part = Vec::new();
-    PartReader::new(path.clone(), 4, 4, unsound.clone())
+    PartReader::new(path.clone(), 4, 4, Arc::clone(&unsound))
         .read_to_end(&mut part)
         .unwrap();
     assert_eq!(part, b"4567");
@@ -124,7 +124,7 @@ fn the_reader_gives_its_part_only_and_flags_a_shortfall() {
     // The file is shorter than the part wants: the reader ends early and says so.
     fs::write(&path, b"0123456").unwrap();
     let mut part = Vec::new();
-    PartReader::new(path.clone(), 4, 6, unsound.clone())
+    PartReader::new(path.clone(), 4, 6, Arc::clone(&unsound))
         .read_to_end(&mut part)
         .unwrap();
     assert_eq!(part, b"456");
@@ -133,7 +133,7 @@ fn the_reader_gives_its_part_only_and_flags_a_shortfall() {
     // A file that is gone is an error, and flagged too.
     unsound.store(false, Ordering::Relaxed);
     fs::remove_file(&path).unwrap();
-    PartReader::new(path, 0, 3, unsound.clone())
+    PartReader::new(path, 0, 3, Arc::clone(&unsound))
         .read(&mut [0u8; 3])
         .unwrap_err();
     assert!(unsound.load(Ordering::Relaxed));
@@ -143,7 +143,7 @@ fn the_reader_gives_its_part_only_and_flags_a_shortfall() {
 #[test]
 fn an_empty_part_reads_nothing_and_opens_nothing() {
     let unsound = Arc::new(AtomicBool::new(false));
-    let mut reader = PartReader::new(PathBuf::from("/does/not/exist"), 0, 0, unsound.clone());
+    let mut reader = PartReader::new(PathBuf::from("/does/not/exist"), 0, 0, Arc::clone(&unsound));
     assert_eq!(reader.read(&mut [0u8; 8]).unwrap(), 0);
     assert!(!unsound.load(Ordering::Relaxed));
 }

@@ -63,7 +63,7 @@ impl SharedOutbox {
         kind: Kind,
         text: impl FnOnce(u64) -> String + Send + 'static,
     ) -> Result<u64, OutboxError> {
-        let inner = self.inner.clone();
+        let inner = Arc::clone(&self.inner);
         let appended = tokio::task::spawn_blocking(move || {
             let result = inner.outbox.blocking_lock().append(kind, text);
             if result.is_ok() {
@@ -98,7 +98,7 @@ impl SharedOutbox {
     /// `Ok(true)` when it did, `Ok(false)` when it was not poisoned. The session calls it before
     /// each connection attempt, so the reconnect delay paces the retries.
     pub(crate) async fn reopen_if_poisoned(&self) -> Result<bool, OutboxError> {
-        let inner = self.inner.clone();
+        let inner = Arc::clone(&self.inner);
         let reopened = tokio::task::spawn_blocking(move || {
             let mut outbox = inner.outbox.blocking_lock();
             if !outbox.is_poisoned() {
@@ -237,7 +237,7 @@ impl Sender {
         let paused = self
             .paused_until
             .is_some_and(|until| Instant::now() < until);
-        let inner = self.outbox.inner.clone();
+        let inner = Arc::clone(&self.outbox.inner);
         let result = tokio::task::spawn_blocking(move || {
             let mut outbox = inner.outbox.blocking_lock();
             if paused {

@@ -103,7 +103,7 @@ fn a_failed_write_counts_nothing_and_poisons_until_the_file_is_opened_again() {
     let dir = tempfile::tempdir().unwrap();
     let failing = Arc::new(AtomicBool::new(false));
     let probe: Probe = {
-        let failing = failing.clone();
+        let failing = Arc::clone(&failing);
         Box::new(move |step| {
             if step == Step::BeforeWrite && failing.load(Ordering::SeqCst) {
                 return Err(io::Error::other("scripted"));

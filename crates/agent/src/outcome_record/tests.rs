@@ -34,7 +34,7 @@ fn file_of(dir: &Path) -> std::path::PathBuf {
 
 /// A probe that fails at `step` while `armed` is set.
 fn failing_at(step: Step, armed: &Arc<AtomicBool>) -> Probe {
-    let armed = armed.clone();
+    let armed = Arc::clone(armed);
     Box::new(move |at| {
         if at == step && armed.load(Ordering::SeqCst) {
             return Err(io::Error::other("a scripted failure"));

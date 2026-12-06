@@ -48,7 +48,7 @@ fn record(ledger: &ReceivedJobs, n: u32, generation: u64) {
 
 /// A probe that fails at `step` while `armed` is set.
 fn failing_at(step: Step, armed: &Arc<AtomicBool>) -> Probe {
-    let armed = armed.clone();
+    let armed = Arc::clone(armed);
     Box::new(move |at| {
         if at == step && armed.load(Ordering::SeqCst) {
             return Err(io::Error::other("a scripted failure"));
@@ -216,7 +216,7 @@ fn e5_a_reopen_that_fails_keeps_the_ledger_poisoned_and_its_index_and_a_later_on
     let dir = tempfile::tempdir().unwrap();
     let write_fails = Arc::new(AtomicBool::new(false));
     let open_fails = Arc::new(AtomicBool::new(false));
-    let (write_flag, open_flag) = (write_fails.clone(), open_fails.clone());
+    let (write_flag, open_flag) = (Arc::clone(&write_fails), Arc::clone(&open_fails));
     let ledger = ReceivedJobs::open_with(
         dir.path(),
         ID,

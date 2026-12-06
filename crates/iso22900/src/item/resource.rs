@@ -1,5 +1,3 @@
-use std::borrow::{Borrow, ToOwned};
-
 use super::*;
 
 impl BorrowedResourceStatusItem {

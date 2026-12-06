@@ -1,5 +1,3 @@
-use std::fs;
-
 use super::*;
 
 /// An absolute path valid on the running platform.

@@ -7533,7 +7533,6 @@ mod definition_tests {
 mod tests {
     use super::*;
     use j2534_0404_sys::bindings::SPARAM;
-    use std::sync::Mutex;
 
     // All tests share the global mock state; serialize them to avoid races.
     static SERIAL: Mutex<()> = Mutex::new(());

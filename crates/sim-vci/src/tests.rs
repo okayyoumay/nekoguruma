@@ -2,7 +2,7 @@
 //! bus is process-global, so the tests take a lock and start from a fresh ECU.
 
 use super::*;
-use sim_ecu::{Fault, Session};
+use sim_ecu::Session;
 use std::ptr;
 use std::time::{SystemTime, UNIX_EPOCH};
 

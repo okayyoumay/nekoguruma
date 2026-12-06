@@ -1,5 +1,3 @@
-use std::fs;
-
 use super::*;
 
 /// A `file:` URI and the path it must convert to, valid on the running platform.

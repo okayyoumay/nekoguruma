@@ -1,19 +1,13 @@
 use std::ops::RangeInclusive;
-use std::sync::{Arc, atomic::Ordering};
 
-use tonic::Code;
 use tracing::{debug, info, warn};
-use vci_service_interface::PduError;
 
 use super::{
-    PARAM_5BAUD_ADDR_FUNC, PARAM_5BAUD_ADDR_PHYS, PARAM_FUNC_REQ_FORMAT_PRIORITY,
-    PARAM_FUNC_REQ_TARGET_ADDR, PARAM_INIT_SETTINGS, PARAM_PHYS_REQ_FORMAT_PRIORITY,
-    PARAM_PHYS_REQ_TARGET_ADDR, comparam_defaults, comparam_support, discovery, events,
-    native::NativeApi, *,
+    PARAM_FUNC_REQ_FORMAT_PRIORITY, PARAM_FUNC_REQ_TARGET_ADDR, PARAM_PHYS_REQ_FORMAT_PRIORITY,
+    PARAM_PHYS_REQ_TARGET_ADDR, native::NativeApi, *,
 };
 use crate::error::{
     gm_uart_shared_channel_locked_status, map_connect_filter_failure, map_native_error_as,
-    map_native_error_for_link, state_guard_status, unknown_handle_status,
 };
 
 /// SAE J1850 OBD-II functional-request frame used by the VPW/PWM auto-detect
@@ -9045,10 +9039,6 @@ impl J2534Service {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, VecDeque};
-    use std::sync::Arc;
-
-    use tokio::sync::Mutex;
 
     use super::*;
 

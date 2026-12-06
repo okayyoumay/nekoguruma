@@ -47,7 +47,6 @@
 //! comment below for the exact revert used and the observed outcome).
 
 use super::*;
-use crate::service::ChannelProtocol;
 
 const RC_TEST_CHANNEL_ID: ChannelId = ChannelId(4242);
 const RC_TEST_CLL: u32 = 1;

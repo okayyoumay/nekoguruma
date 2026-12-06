@@ -114,8 +114,7 @@
 use super::super::{
     PARAM_TP20_APPLICATION_TYPE, PARAM_TP20_CHANNEL_SETUP_CAN_ID, PARAM_TP20_DESTINATION_ADDRESS,
     PARAM_TP20_PASSIVE_IDENTIFIER, PARAM_TP20_PASSIVE_RX_ID, PARAM_TP20_RX_ID_PROPOSAL,
-    PARAM_TP20_TX_ID_PROPOSAL, SharedChannel, Tp20ConnEntry, Tp20Connection, Tp20ConnectionOutcome,
-    Tp20ConnectionPhase, Tp20PassiveSlot,
+    PARAM_TP20_TX_ID_PROPOSAL, SharedChannel, Tp20ConnEntry, Tp20PassiveSlot,
 };
 use super::*;
 

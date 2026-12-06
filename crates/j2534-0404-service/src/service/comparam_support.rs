@@ -1,89 +1,86 @@
-use super::*;
-/// Per-protocol ComParam allowlist.
-///
-/// `check_param_allowed` enforces that `SetComParam` / `GetComParam` only
-/// accept param IDs that are relevant to the channel's J2534 protocol.
-/// Params that are not in the allowlist are rejected with an emulated
-/// `PDU_ERR_COMPARAM_NOT_SUPPORTED` [`state_guard_status`].
-///
-/// Protocol groupings (J2534 protocol ID → D-PDU protocol family):
-///   CAN family    : CAN (0x05), ISO15765 (0x06)
-///   KWP family    : ISO9141 (0x03), ISO14230 (0x04)
-///   J1850PWM      : J1850PWM (0x02)
-///   J1850VPW      : J1850VPW (0x01)
-///   SCI family    : SCI_A_ENGINE (0x07), SCI_A_TRANS (0x08),
-///                   SCI_B_ENGINE (0x09), SCI_B_TRANS (0x0A),
-///                   SCI_MODE (TX-flag value, used for SAE J2610)
-///   UART_ECHO_BYTE: PROTOCOL_UART_ECHO_BYTE_PS (0x0000800A, ADR-170/Phase 9)
-///                   -- universal params (DATA_RATE/LOOPBACK) plus the ten
-///                   minted PARAM_UEB_* timing ComParams (ADR-216), clause
-///                   12.3.4.1's closed parameter list
-///   HONDA_DIAGH   : PROTOCOL_HONDA_DIAGH_PS (0x0000800B, ADR-174/Phase 10)
-///                   -- LOOPBACK/P1_MAX/P3_MIN/P4_MIN only, clause 13.3.3.1's
-///                   closed parameter list; narrower than the universal
-///                   DATA_RATE/LOOPBACK pair -- clause 13's baud rate is a
-///                   fixed 9600bps, not SetComParam-configurable, so this
-///                   protocol is checked *before* `is_universal_param` below
-///                   rather than after it (contrast UART_ECHO_BYTE, which
-///                   relies on the universal check)
-///   J1708         : PROTOCOL_J1708_PS (0x0000800D, ADR-175/Phase 11) --
-///                   DATA_RATE/LOOPBACK/PARAM_MESSAGE_PRIORITY only, clause
-///                   17.3.2.2.1's closed parameter list; a superset of the
-///                   universal DATA_RATE/LOOPBACK pair (unlike HONDA_DIAGH),
-///                   so this protocol is checked after `is_universal_param`
-///                   below, mirroring UART_ECHO_BYTE's own position
-///   J1939         : PROTOCOL_J1939_PS/_CH1..128 (0x0000800C/0x9700-0x977F,
-///                   ADR-179/Phase 5) -- clause 16.3.3.1.1's general CAN
-///                   config surface (DATA_RATE/LOOPBACK/BIT_SAMPLE_POINT/
-///                   SYNC_JUMP_WIDTH) plus every PARAM_J1939_* ComParam plus
-///                   PARAM_MESSAGE_PRIORITY plus the ISO15765-TP-timer
-///                   ComParams this protocol reuses with J1939-specific
-///                   defaults (CP_Cr/CP_Cs/CP_Bs/CP_Br, already registered as
-///                   PARAM_N_CR/_N_CS/_N_BS/_N_BR, plus CP_T3Max/_T4Max/
-///                   _T5Max, the retired-and-reunified native T3_MAX/T4_MAX/
-///                   T5_MAX ComParamIds -- ADR-179 Decision 5); a superset of
-///                   the universal DATA_RATE/LOOPBACK pair, so this protocol
-///                   is checked after `is_universal_param` below, mirroring
-///                   J1708's own position
-///   ANALOG_IN     : the 32 native PROTOCOL_ANALOG_IN_x ids (ADR-177/Phase
-///                   15; revised by ADR-178, then ADR-216) -- allowlist of
-///                   the seven project-minted Analog Inputs ComParams
-///                   (`PARAM_ANALOG_SAMPLE_RATE`, the four writable
-///                   ACTIVE_CHANNELS/SAMPLES_PER_READING/READINGS_PER_MSG/
-///                   AVERAGING_METHOD, and the three read-only
-///                   SAMPLE_RESOLUTION/INPUT_RANGE_LOW/INPUT_RANGE_HIGH,
-///                   ADR-216), not even DATA_RATE/LOOPBACK; checked before
-///                   `is_universal_param` below like HONDA_DIAGH, since its
-///                   closed list is narrower than the universal pair too.
-///                   This still closes off CP_TesterPresentSendType by
-///                   construction, the same mechanism ADR-170 Decision 3
-///                   established for UART Echo Byte's own closed list --
-///                   every clause 10 native SET_CONFIG/GET_CONFIG
-///                   acquisition parameter now has a ComParam counterpart
-///                   (ADR-216 closes the remaining seven)
-///   ETHERNET_NDIS : PROTOCOL_ETHERNET_NDIS (0x00008013, ADR-194/Phase 16) --
-///                   allowlist of exactly ONE param, `PARAM_NDIS_PIN_OPTION`
-///                   (the project-minted `CP_NdisPinOption`), not even
-///                   DATA_RATE/LOOPBACK; checked before `is_universal_param`
-///                   below like HONDA_DIAGH/ANALOG_IN, since clause 24
-///                   defines no native ComParam-shaped concept at all
-///   Unknown       : allow everything (forward-compat / custom protocols) except
-///                   PARAM_ANALOG_SAMPLE_RATE, which is rejected here too
-///                   (ADR-178, Codex review PR #70 round 3) -- it is only ever
-///                   read/applied for a resolved ANALOG_IN protocol id, so
-///                   letting it through for an unrecognized protocol would
-///                   let a client stage it there with no effect, while
-///                   GetComParam kept reporting it as set
-///   Vendor (`>= 0x10000`): allowed on every protocol, unconditionally, ahead
-///                   of every check above (`ComParamId::is_vendor()`,
-///                   ADR-219 amendment) -- SAE J2534-1's tool-manufacturer
-///                   reservation has no per-protocol qualification, so no
-///                   SAE-derived allowlist can answer for it; the vendor
-///                   DLL's own SET_CONFIG/GET_CONFIG result is the authority
-use tonic::{Code, Status};
-use vci_service_interface::PduError;
+//! Per-protocol ComParam allowlist.
+//!
+//! `check_param_allowed` enforces that `SetComParam` / `GetComParam` only
+//! accept param IDs that are relevant to the channel's J2534 protocol.
+//! Params that are not in the allowlist are rejected with an emulated
+//! `PDU_ERR_COMPARAM_NOT_SUPPORTED` [`state_guard_status`].
+//!
+//! Protocol groupings (J2534 protocol ID → D-PDU protocol family):
+//!   CAN family    : CAN (0x05), ISO15765 (0x06)
+//!   KWP family    : ISO9141 (0x03), ISO14230 (0x04)
+//!   J1850PWM      : J1850PWM (0x02)
+//!   J1850VPW      : J1850VPW (0x01)
+//!   SCI family    : SCI_A_ENGINE (0x07), SCI_A_TRANS (0x08),
+//!                   SCI_B_ENGINE (0x09), SCI_B_TRANS (0x0A),
+//!                   SCI_MODE (TX-flag value, used for SAE J2610)
+//!   UART_ECHO_BYTE: PROTOCOL_UART_ECHO_BYTE_PS (0x0000800A, ADR-170/Phase 9)
+//!                   -- universal params (DATA_RATE/LOOPBACK) plus the ten
+//!                   minted PARAM_UEB_* timing ComParams (ADR-216), clause
+//!                   12.3.4.1's closed parameter list
+//!   HONDA_DIAGH   : PROTOCOL_HONDA_DIAGH_PS (0x0000800B, ADR-174/Phase 10)
+//!                   -- LOOPBACK/P1_MAX/P3_MIN/P4_MIN only, clause 13.3.3.1's
+//!                   closed parameter list; narrower than the universal
+//!                   DATA_RATE/LOOPBACK pair -- clause 13's baud rate is a
+//!                   fixed 9600bps, not SetComParam-configurable, so this
+//!                   protocol is checked *before* `is_universal_param` below
+//!                   rather than after it (contrast UART_ECHO_BYTE, which
+//!                   relies on the universal check)
+//!   J1708         : PROTOCOL_J1708_PS (0x0000800D, ADR-175/Phase 11) --
+//!                   DATA_RATE/LOOPBACK/PARAM_MESSAGE_PRIORITY only, clause
+//!                   17.3.2.2.1's closed parameter list; a superset of the
+//!                   universal DATA_RATE/LOOPBACK pair (unlike HONDA_DIAGH),
+//!                   so this protocol is checked after `is_universal_param`
+//!                   below, mirroring UART_ECHO_BYTE's own position
+//!   J1939         : PROTOCOL_J1939_PS/_CH1..128 (0x0000800C/0x9700-0x977F,
+//!                   ADR-179/Phase 5) -- clause 16.3.3.1.1's general CAN
+//!                   config surface (DATA_RATE/LOOPBACK/BIT_SAMPLE_POINT/
+//!                   SYNC_JUMP_WIDTH) plus every PARAM_J1939_* ComParam plus
+//!                   PARAM_MESSAGE_PRIORITY plus the ISO15765-TP-timer
+//!                   ComParams this protocol reuses with J1939-specific
+//!                   defaults (CP_Cr/CP_Cs/CP_Bs/CP_Br, already registered as
+//!                   PARAM_N_CR/_N_CS/_N_BS/_N_BR, plus CP_T3Max/_T4Max/
+//!                   _T5Max, the retired-and-reunified native T3_MAX/T4_MAX/
+//!                   T5_MAX ComParamIds -- ADR-179 Decision 5); a superset of
+//!                   the universal DATA_RATE/LOOPBACK pair, so this protocol
+//!                   is checked after `is_universal_param` below, mirroring
+//!                   J1708's own position
+//!   ANALOG_IN     : the 32 native PROTOCOL_ANALOG_IN_x ids (ADR-177/Phase
+//!                   15; revised by ADR-178, then ADR-216) -- allowlist of
+//!                   the seven project-minted Analog Inputs ComParams
+//!                   (`PARAM_ANALOG_SAMPLE_RATE`, the four writable
+//!                   ACTIVE_CHANNELS/SAMPLES_PER_READING/READINGS_PER_MSG/
+//!                   AVERAGING_METHOD, and the three read-only
+//!                   SAMPLE_RESOLUTION/INPUT_RANGE_LOW/INPUT_RANGE_HIGH,
+//!                   ADR-216), not even DATA_RATE/LOOPBACK; checked before
+//!                   `is_universal_param` below like HONDA_DIAGH, since its
+//!                   closed list is narrower than the universal pair too.
+//!                   This still closes off CP_TesterPresentSendType by
+//!                   construction, the same mechanism ADR-170 Decision 3
+//!                   established for UART Echo Byte's own closed list --
+//!                   every clause 10 native SET_CONFIG/GET_CONFIG
+//!                   acquisition parameter now has a ComParam counterpart
+//!                   (ADR-216 closes the remaining seven)
+//!   ETHERNET_NDIS : PROTOCOL_ETHERNET_NDIS (0x00008013, ADR-194/Phase 16) --
+//!                   allowlist of exactly ONE param, `PARAM_NDIS_PIN_OPTION`
+//!                   (the project-minted `CP_NdisPinOption`), not even
+//!                   DATA_RATE/LOOPBACK; checked before `is_universal_param`
+//!                   below like HONDA_DIAGH/ANALOG_IN, since clause 24
+//!                   defines no native ComParam-shaped concept at all
+//!   Unknown       : allow everything (forward-compat / custom protocols) except
+//!                   PARAM_ANALOG_SAMPLE_RATE, which is rejected here too
+//!                   (ADR-178, Codex review PR #70 round 3) -- it is only ever
+//!                   read/applied for a resolved ANALOG_IN protocol id, so
+//!                   letting it through for an unrecognized protocol would
+//!                   let a client stage it there with no effect, while
+//!                   GetComParam kept reporting it as set
+//!   Vendor (`>= 0x10000`): allowed on every protocol, unconditionally, ahead
+//!                   of every check above (`ComParamId::is_vendor()`,
+//!                   ADR-219 amendment) -- SAE J2534-1's tool-manufacturer
+//!                   reservation has no per-protocol qualification, so no
+//!                   SAE-derived allowlist can answer for it; the vendor
+//!                   DLL's own SET_CONFIG/GET_CONFIG result is the authority
 
-use crate::error::state_guard_status;
+use super::*;
 
 /// Returns `Ok(())` if `param_id` may be get/set on a channel with
 /// `protocol`, or an emulated `PDU_ERR_COMPARAM_NOT_SUPPORTED`

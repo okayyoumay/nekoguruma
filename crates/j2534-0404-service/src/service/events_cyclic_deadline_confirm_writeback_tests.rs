@@ -1,5 +1,4 @@
 use super::*;
-use crate::service::ChannelProtocol;
 
 const TEST_CLL: u32 = 1;
 

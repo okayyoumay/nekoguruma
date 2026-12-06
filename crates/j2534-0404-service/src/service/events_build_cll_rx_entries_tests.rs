@@ -1,5 +1,4 @@
 use super::*;
-use crate::service::ChannelProtocol;
 
 const CHANNEL: ChannelId = ChannelId(1);
 const PRESENT_CLL: u32 = 1;

@@ -19,7 +19,7 @@
 //!   shared physical channel survives ([`cancel_j1939_claims_for_cll`]).
 use super::super::{
     J1939ClaimEntry, J1939ClaimOutcome, J1939ReclaimPending, PARAM_J1939_ADDR_CLAIM_TIMEOUT,
-    PARAM_J1939_NAME, PARAM_J1939_PREFERRED_ADDRESS, SharedChannel,
+    PARAM_J1939_PREFERRED_ADDRESS, SharedChannel,
 };
 use super::*;
 

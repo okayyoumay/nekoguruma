@@ -841,11 +841,7 @@ impl J2534Service {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::ffi::CString;
-    use std::sync::Arc;
-
-    use tokio::sync::Mutex;
 
     /// Reads the mock's count of `IOCTL_GET_DEVICE_INFO` calls made on the
     /// current thread, through a fresh `libloading::Library` handle rather

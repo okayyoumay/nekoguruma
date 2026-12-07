@@ -101,7 +101,7 @@ One row per upload of a job's `result` or `commLog` object, kept after it finish
 object (`storage_key`, unique, the key the store issued) and the multipart upload (`upload_id`,
 the store's, a bearer: never answered or logged), the declared length (0 to 4 GiB) and SHA-256,
 the part size the upload was begun with, and a state: `open`, `completing`, `finished` or `failed`.
-The begin route writes `open`; the others are the completion task's, each a conditional
+The begin route writes `open` for a new row, and `failed` for an `open` row of the same agent that it replaces when the declaration changes (a conditional `UPDATE` by the row's ID, ADR-526); the others are the completion task's, each a conditional
 `UPDATE` on the state it expects: `open` to `completing` before the store's completion is called,
 then from `completing` to `finished` (with `finished_at`) after the read-back verified the object,
 back to `open` after a part problem, or to `failed` after a mismatch or when the upload and the

@@ -19,10 +19,11 @@
 //! made is an unproved 503. A request without a nonce is served as before.
 //!
 //! Every database call is a short transaction of its own, and none is open while the object store
-//! is called. The writers of `job_objects` are this module's INSERT (state `open`) and the
-//! completion task's updates (`open` to `completing`, then one conditional write of the state the
-//! store's answer decides, ADR-493 items 6 and 19 to 21), whether a request or the completion
-//! pass started the task; the request handlers of the other routes only read.
+//! is called. The writers of `job_objects` are this module's INSERT (state `open`), begin's
+//! replacement of an `open` row of the same agent and another declaration (`open` to `failed`,
+//! ADR-526) and the completion task's updates (`open` to `completing`, then one conditional write
+//! of the state the store's answer decides, ADR-493 items 6 and 19 to 21), whether a request or
+//! the completion pass started the task; the request handlers of the other routes only read.
 //!
 //! The completion of an upload is one task per upload in this process (`Uploads::completion`),
 //! adopted by the hub so that the stop ends it, which outlives the request that started it: the
@@ -48,7 +49,7 @@ use axum::response::{IntoResponse, Response};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::{Value, json};
 use shared_crypto::answer::body_digest;
-use shared_proto::{AgentId, JobInstruction, is_canonical_uuid};
+use shared_proto::{JobInstruction, is_canonical_uuid};
 use sqlx::PgPool;
 use tokio::sync::watch;
 
@@ -916,6 +917,21 @@ impl Row {
         part_count(self.size_bytes, self.part_bytes)
     }
 
+    /// What a begin of `declared` by `agent` makes of this row (ADR-526).
+    fn verdict(&self, agent: &str, declared: &Declared) -> Verdict {
+        if self.agent_id != agent {
+            return Verdict::Conflict;
+        }
+        if self.size_bytes == declared.size && self.digest == declared.digest {
+            return Verdict::Same;
+        }
+        match self.state.as_str() {
+            "finished" => Verdict::Conflict,
+            "open" => Verdict::Replace,
+            _ => Verdict::Repeat,
+        }
+    }
+
     fn answer(&self, status: StatusCode) -> Response {
         json_answer(
             status,
@@ -945,6 +961,19 @@ impl Row {
             id: UploadId::parse(&self.upload_id).ok()?,
         })
     }
+}
+
+/// What a begin makes of the live row that holds its job, generation and kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// The row is the declaration: answered from the row (200).
+    Same,
+    /// Another agent's row, or a stored log of another declaration, which is never replaced (409).
+    Conflict,
+    /// Another declaration that is being completed: the caller repeats later (503).
+    Repeat,
+    /// An `open` row of the same agent and another declaration: the begin gives it up.
+    Replace,
 }
 
 enum JobLookup {
@@ -1024,8 +1053,13 @@ async fn lookup_job(
     let row = live_row(&mut tx, tenant, declared).await?;
     // A live row is answered whatever the request's state is now: a repeated begin of an upload
     // in flight must not meet a refusal or an expiry that came after it started (a row begun
-    // before migration 0016 has no request and is answered the same way).
-    if row.is_none()
+    // before migration 0016 has no request and is answered the same way). A row that this begin
+    // would replace is not answered but given up, and the request admits that as it admits a new
+    // upload (ADR-526).
+    let needs_request = row
+        .as_ref()
+        .is_none_or(|row| row.verdict(agent, declared) == Verdict::Replace);
+    if needs_request
         && declared.kind == "commLog"
         && !is_requested(&mut tx, tenant, agent, declared).await?
     {
@@ -1441,16 +1475,24 @@ async fn abort(store: &dyn MultipartStore, upload: &Upload) {
     }
 }
 
-/// The answer for a row that holds the declaration: the same declaration is the row (200),
-/// another one is a conflict (409).
-fn existing(row: &Row, agent: &AgentId, declared: &Declared) -> Response {
-    if row.agent_id == agent.0 && row.size_bytes == declared.size && row.digest == declared.digest {
-        row.answer(StatusCode::OK)
-    } else {
-        problem(
+/// The answer for a row that holds the declaration, judged by its [`Verdict`]. A row that the
+/// begin could replace is answered as a race lost (503): only the first read replaces, so one
+/// request makes at most one compare-and-set (ADR-526).
+fn existing(row: &Row, agent: &str, declared: &Declared) -> Response {
+    answer_for(row, row.verdict(agent, declared))
+}
+
+fn answer_for(row: &Row, verdict: Verdict) -> Response {
+    match verdict {
+        Verdict::Same => row.answer(StatusCode::OK),
+        Verdict::Conflict => problem(
             StatusCode::CONFLICT,
             "The job already has an upload with another declaration",
-        )
+        ),
+        Verdict::Repeat | Verdict::Replace => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The job's upload is changing; repeat the request",
+        ),
     }
 }
 
@@ -1484,9 +1526,13 @@ pub async fn begin(State(u): State<Uploads>, request: Request) -> Response {
         .await
 }
 
-/// What begin answers for an authenticated caller and a declaration that passed its shape.
+/// What begin answers for an authenticated caller and a declaration that passed its shape. The
+/// order of a replacement (ADR-526): a store is configured, a new store upload begins, the old row
+/// goes `open` to `failed` in a committed transaction, the new row is inserted, and the old store
+/// upload is aborted last.
 async fn begin_answer(u: &Uploads, caller: &Caller, declared: &Declared) -> Response {
-    match lookup_job(&u.pool, &caller.tenant, &caller.agent.0, declared).await {
+    let agent = caller.agent.0.as_str();
+    let replaced = match lookup_job(&u.pool, &caller.tenant, agent, declared).await {
         Err(error) => return db_failure(u, &error),
         Ok(JobLookup::NoJob | JobLookup::OtherGeneration | JobLookup::NotRequested) => {
             return problem(StatusCode::NOT_FOUND, "No such job");
@@ -1495,9 +1541,12 @@ async fn begin_answer(u: &Uploads, caller: &Caller, declared: &Declared) -> Resp
             u.warn("a stored job instruction does not decode", "");
             return problem(StatusCode::INTERNAL_SERVER_ERROR, "The request failed");
         }
-        Ok(JobLookup::Found(Some(row))) => return existing(&row, &caller.agent, declared),
-        Ok(JobLookup::Found(None)) => {}
-    }
+        Ok(JobLookup::Found(Some(row))) => match row.verdict(agent, declared) {
+            Verdict::Replace => Some(row),
+            verdict => return answer_for(&row, verdict),
+        },
+        Ok(JobLookup::Found(None)) => None,
+    };
     let Some(store) = u.backend.store.as_deref() else {
         return no_store();
     };
@@ -1505,13 +1554,74 @@ async fn begin_answer(u: &Uploads, caller: &Caller, declared: &Declared) -> Resp
         Ok(upload) => upload,
         Err(error) => return store_failure(u, &error),
     };
+    let Some(old) = replaced else {
+        return insert_answer(u, caller, declared, store, &upload).await;
+    };
+    match transition(&u.pool, &caller.tenant, &old.id, "open", "failed").await {
+        Ok(true) => {}
+        Ok(false) => {
+            // Another request or the completion moved the row on first: the new upload is not
+            // used, and the row's state is the answer.
+            abort(store, &upload).await;
+            return match reread(&u.pool, &caller.tenant, declared).await {
+                Ok(Some(row)) => existing(&row, agent, declared),
+                Ok(None) => problem(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The upload changed while it was begun; repeat the request",
+                ),
+                Err(error) => db_failure(u, &error),
+            };
+        }
+        Err(error) => {
+            // The commit's answer may be lost, so the old row may be `failed` already; neither
+            // that row's upload nor the new row's is judged here. Only the new upload, which no row
+            // names, is aborted.
+            abort(store, &upload).await;
+            tracing::warn!(
+                "a replaced upload was left in the object server after a failed state change"
+            );
+            return db_failure(u, &error);
+        }
+    }
+    let answer = insert_answer(u, caller, declared, store, &upload).await;
+    abort_replaced(store, &old).await;
+    answer
+}
+
+/// Starts the removal of the upload of a row that a begin has made `failed`. A failure, or a
+/// stored key that does not parse, is logged in fixed words and does not change the answer: the
+/// upload is then left for the cleanup of unfinished uploads.
+async fn abort_replaced(store: &dyn MultipartStore, old: &Row) {
+    let Some(upload) = old.upload() else {
+        tracing::warn!(
+            "a replaced upload has a stored key that does not parse and was not aborted"
+        );
+        return;
+    };
+    if let Err(error) = store.delete(&upload.key).await {
+        tracing::warn!(
+            %error,
+            "a replaced upload could not be aborted and is left to the cleanup"
+        );
+    }
+}
+
+/// Inserts the row of the upload this request began and answers it: 201 with the new row, or what
+/// the row that won the slot says. The old row of a replacement is already `failed` when this runs.
+async fn insert_answer(
+    u: &Uploads,
+    caller: &Caller,
+    declared: &Declared,
+    store: &dyn MultipartStore,
+    upload: &Upload,
+) -> Response {
     let part_bytes = u.backend.part_bytes;
     match insert_row(
         &u.pool,
         &caller.tenant,
         &caller.agent.0,
         declared,
-        &upload,
+        upload,
         part_bytes,
     )
     .await
@@ -1527,9 +1637,9 @@ async fn begin_answer(u: &Uploads, caller: &Caller, declared: &Declared) -> Resp
         ),
         Ok(None) => {
             // Another request inserted the declaration first: this upload is not used.
-            abort(store, &upload).await;
+            abort(store, upload).await;
             match reread(&u.pool, &caller.tenant, declared).await {
-                Ok(Some(row)) => existing(&row, &caller.agent, declared),
+                Ok(Some(row)) => existing(&row, &caller.agent.0, declared),
                 Ok(None) => problem(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "The upload changed while it was begun; repeat the request",
@@ -1539,7 +1649,7 @@ async fn begin_answer(u: &Uploads, caller: &Caller, declared: &Declared) -> Resp
         }
         Err(InsertFailure::Statement(error)) => {
             // The statement did not insert: nothing names the upload.
-            abort(store, &upload).await;
+            abort(store, upload).await;
             db_failure(u, &error)
         }
         Err(InsertFailure::Commit(error)) => {

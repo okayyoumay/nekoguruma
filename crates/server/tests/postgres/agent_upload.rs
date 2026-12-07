@@ -1089,12 +1089,28 @@ async fn a_log_that_changed_while_its_upload_was_open_replaces_the_open_row_and_
     let (state, ..) = fx.row("commLog").await.unwrap();
     assert_eq!(state, "open");
 
-    // The ledger of the killed agent is dropped, so that the changed log is a new entry for the
-    // same job and generation (the ledger answers a pending entry's number for a key it holds).
-    std::fs::remove_file(fx.ledger_file()).unwrap();
+    // The first log's file goes while the agent is down: the next run's source check abandons the
+    // entry, and its row stays open on the server.
+    let len_with_entry = fx.ledger_len();
+    std::fs::remove_file(&first_file).unwrap();
     fx.gate.refuse_from.store(0, Ordering::SeqCst);
-    assert_eq!(fx.enqueue("commLog", &second_file).await, 1);
     let mut agent = fx.start_agent("connect-2.log");
+    fx.until(
+        "the abandoned entry to leave the ledger",
+        &mut agent,
+        || async { fx.ledger_len() < len_with_entry },
+    )
+    .await;
+    let status = agent.stop().await;
+    if cfg!(unix) {
+        assert_eq!(status, Some(0), "{}", agent.log_text());
+    }
+    let (state, ..) = fx.row("commLog").await.unwrap();
+    assert_eq!(state, "open");
+
+    // The changed log is a new entry for the same job and generation, with a number of its own.
+    assert_eq!(fx.enqueue("commLog", &second_file).await, 2);
+    let mut agent = fx.start_agent("connect-3.log");
     fx.until("the changed log to be finished", &mut agent, || async {
         let finished: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM job_objects \

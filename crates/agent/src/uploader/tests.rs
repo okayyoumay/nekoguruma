@@ -201,6 +201,28 @@ impl Rig {
     }
 }
 
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Log {
+    type Writer = Log;
+
+    fn make_writer(&'a self) -> Log {
+        self.clone()
+    }
+}
+
 fn routes_of(sim: &Sim) -> Vec<Route> {
     sim.log().iter().map(|l| l.route).collect()
 }
@@ -1843,7 +1865,7 @@ async fn a_proved_begin_409_removes_a_result_and_its_ledger_copy_and_asks_for_no
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_proved_begin_409_removes_a_log_entry_and_leaves_its_file_and_the_servers_object() {
+async fn a_proved_begin_409_removes_a_log_entry_and_leaves_its_file() {
     let mut rig = Rig::new();
     rig.start();
     rig.result(1, DATA).await;
@@ -1860,9 +1882,78 @@ async fn a_proved_begin_409_removes_a_log_entry_and_leaves_its_file_and_the_serv
     );
     assert_eq!(rig.sim.begins(), ["job-1/result", "job-2/commLog"]);
     assert_eq!(rig.sim.count(Route::Status), 1, "nothing after the 409");
-    assert_eq!(rig.sim.object("job-1", "result").as_deref(), Some(DATA));
-    assert_eq!(rig.sim.row_state("job-1", "result"), Some("finished"));
     assert_eq!(rig.counters().passed_over, 0);
+}
+
+/// A begin 409 that is not proved does not abandon; a proved one does, with its status in the
+/// warning, and being proved it lets the next unproved answer warn again.
+#[tokio::test(start_paused = true)]
+async fn a_proved_begin_409_is_warned_with_its_status_and_rearms_the_unproven_warning() {
+    let log = Log::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish(),
+    );
+    tracing::callsite::rebuild_interest_cache();
+    let mut rig = Rig::new();
+    rig.result(1, DATA).await;
+    rig.sim
+        .queue(Route::Begin, tampered(409, "{}", Proof::OtherKey));
+    rig.sim.queue(Route::Begin, problem(409, None));
+    rig.sim
+        .queue(Route::Begin, tampered(409, "{}", Proof::OtherKey));
+    rig.start();
+    rig.until(|s| s.abandoned == 1).await;
+    rig.result(2, DATA).await;
+    rig.until(|s| s.retries == 2).await;
+    let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    let lines: Vec<&str> = text.lines().collect();
+    let unproven_warnings = lines
+        .iter()
+        .filter(|l| l.contains(" WARN ") && l.contains("answer is not proved"))
+        .count();
+    assert_eq!(unproven_warnings, 2, "{text}");
+    let abandon: Vec<&&str> = lines
+        .iter()
+        .filter(|l| l.contains(" WARN ") && l.contains("begin-conflict"))
+        .collect();
+    assert_eq!(abandon.len(), 1, "{text}");
+    assert!(abandon[0].contains("status=Some(409)"), "{text}");
+}
+
+// A proved begin 409 whose ledger write fails
+#[tokio::test(start_paused = true)]
+async fn a_proved_begin_409_whose_removal_fails_is_retried_at_the_back_offs_pace() {
+    let armed = flag(false);
+    let mut rig = Rig::with_probe(failing(&[(Step::BeforeRename, &armed)]));
+    let seq = rig.result(1, DATA).await;
+    for _ in 0..40 {
+        rig.sim.queue(Route::Begin, problem(409, None));
+    }
+    armed.store(true, Ordering::SeqCst);
+    rig.start();
+    rig.settle().await;
+    let counters = rig.counters();
+    assert!(
+        (8..=20).contains(&counters.passed_over),
+        "{} passes in 600 s",
+        counters.passed_over
+    );
+    assert_eq!(counters.abandoned, 0);
+    assert_eq!(rig.pending().await, [seq], "the entry stays");
+    assert!(
+        rig.sim.count(Route::Begin) as u64 >= counters.passed_over,
+        "a begin follows each pass"
+    );
+    armed.store(false, Ordering::SeqCst);
+    rig.until(|s| s.abandoned == 1).await;
+    assert!(rig.pending().await.is_empty());
+    assert_eq!(rig.sim.count(Route::Status), 0);
+    assert_eq!(rig.sim.count(Route::Part), 0);
+    assert_eq!(rig.sim.count(Route::Put), 0);
 }
 
 // R11

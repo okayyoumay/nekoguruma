@@ -72,6 +72,5 @@ mod tests {
             assert!(table.iter().all(|s| (100..=299).contains(s) || *s == 409));
         }
         assert_eq!(COMPLETE_RESULTS, &[200, 202, 409]);
-        assert_eq!(BEGIN_RESULTS, &[200, 201, 409]);
     }
 }

@@ -527,9 +527,9 @@ impl Worker {
                     self.count(|s| s.delivered += 1);
                 }
             }
-            Outcome::Abandon(class) => {
+            Outcome::Abandon(class, status) => {
                 if self.remove(job, Removal::Abandon).await {
-                    self.warn(job, class, None);
+                    self.warn(job, class, status);
                     self.count(|s| s.abandoned += 1);
                 }
             }
@@ -561,7 +561,7 @@ impl Worker {
 
     /// Takes the entry out of the ledger. When that fails and the entry is still pending, it is
     /// passed over and the next wait is owed: the next pass's begin answers `finished` again (or
-    /// the source check abandons again) and the removal is retried at the back-off's pace with
+    /// its proved 409 comes again, or the source check abandons again) and the removal is retried at the back-off's pace with
     /// no byte sent; `false` then. An entry the
     /// failed write already removed from memory needs nothing more: the reopen at the loop's top
     /// settles the file.

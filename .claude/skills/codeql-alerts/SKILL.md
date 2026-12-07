@@ -9,8 +9,8 @@ argument-hint: "[alert=<number to work first>] | pr=<number of the PR to resume>
 
 CodeQL runs through GitHub's default code scanning setup: it analyses `main` on every push and
 weekly, and every pull request. This skill turns the open alerts on `main` into fixes, one alert
-and one pull request at a time. Claude never merges, and never dismisses an alert: dismissing is
-the maintainer's call.
+and one pull request at a time. Claude never merges, and dismisses an alert only after the
+maintainer approves it (see "Dismiss"): dismissing is the maintainer's call.
 
 Claude sessions cannot read code scanning alerts: the session proxy sends the Claude GitHub
 App's credential on every `api.github.com` request, and that app has no code scanning
@@ -143,10 +143,38 @@ report:
 
 - the PR opened, with its alert number and rule;
 - each newly skipped alert with its reason. For an alert you recommend dismissing, write it as
-  a question answerable in a word, with the recommended dismissal reason; the maintainer
-  dismisses it in the repository's Security tab and can start the next run with "CodeQL alert
-  hand-off" in the Actions tab (otherwise the weekly run picks it up);
+  a question answerable in a word, with the recommended dismissal reason; an approved alert is
+  dismissed as "Dismiss" describes. An alert recommended as won't fix is the maintainer's to
+  dismiss in the repository's Security tab;
 - the `private` alerts this session has not reported before, with the verdict for each, and
   `private_total` with how many high or critical alerts the payload left out (ADR-246);
 - the number of open alerts (`total`);
 - why the run stopped, if it did not open a PR.
+
+## Dismiss
+
+Claude sessions cannot write code scanning alerts, so `.github/workflows/codeql-alert-dismiss.yml`
+dismisses them with its own token (ADR-527). Start it only for alerts the maintainer approved:
+an answer the maintainer wrote in the project to the report that recommended them, naming or
+clearly covering each alert, with the reason the report gave or one the answer gives instead.
+Any session that holds such an approval may start it, not only the routine's.
+
+The workflow's input is public, since the run shows it on this public repository. So:
+
+- **false positive** and **used in tests** carry a non-blank comment of at most 280 characters that says
+  in a sentence why the alert is not a problem (e.g. "Test module; the pointer comes from a
+  live Vec in the same test."). It must not describe a weakness;
+- **won't fix** never goes through the workflow, which refuses it: it would say publicly that a
+  real weakness stays. The maintainer dismisses it in the Security tab (Report).
+
+Start it on `main` with the approved alerts as one JSON array:
+
+```sh
+gh api -X POST repos/okayyoumay/nekoguruma/actions/workflows/codeql-alert-dismiss.yml/dispatches \
+  -f ref=main -f 'inputs[alerts]=[{"number":92,"reason":"used in tests","comment":"..."}]'
+```
+
+The workflow checks every entry before it dismisses any (an open CodeQL alert on `main`, a
+reason of the two above with its comment), then starts "CodeQL alert hand-off", whose payload
+starts the next run. Read the run's result (`actions/workflows/codeql-alert-dismiss.yml/runs`
+and its jobs) and tell the maintainer which alerts it dismissed, or why it dismissed none.

@@ -1,0 +1,97 @@
+name: CodeQL alert dismiss
+
+# Dismisses CodeQL alerts on main that the maintainer approved for dismissal (ADR-527). Claude
+# sessions cannot write code scanning alerts, but they can start this workflow; the
+# codeql-alerts skill starts it only with alerts the maintainer approved in the project. The
+# input is public (it shows in the run on this public repository), so it carries only alert
+# numbers, reasons and short comments. "Won't fix" is not accepted: it would say publicly that a
+# real weakness stays, so the maintainer dismisses those in the Security tab.
+#
+# Input `alerts`: a JSON array of {"number": <n>, "reason": "false positive" | "used in tests",
+# "comment": "<1 to 280 characters>"}, at most 50 entries. Every entry is checked before any
+# alert is dismissed; one bad entry dismisses nothing.
+on:
+  workflow_dispatch:
+    inputs:
+      alerts:
+        description: 'JSON array of {"number", "reason", "comment"} (see the workflow file)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  security-events: write
+  actions: write
+
+concurrency:
+  group: codeql-alert-dismiss
+  cancel-in-progress: false
+
+jobs:
+  dismiss:
+    # Only the reviewed workflow on main may dismiss.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      ALERTS: ${{ inputs.alerts }}
+    steps:
+      - name: Check the entries
+        run: |
+          set -euo pipefail
+          printf '%s' "$ALERTS" > entries.json
+          # A malformed entry stops the run before anything is dismissed.
+          if ! jq -e '
+              type == "array" and length >= 1 and length <= 50
+              and (map(.number) | unique | length) == length
+              and all(.[];
+                type == "object"
+                and ((keys - ["number", "reason", "comment"]) | length) == 0
+                and (.number | type == "number" and . >= 1 and . == floor)
+                and (.reason == "false positive" or .reason == "used in tests")
+                and (.comment | type == "string"
+                     and (gsub("\\s"; "") | length) > 0
+                     and length <= 280))' entries.json > /dev/null; then
+            echo "::error::The alerts input is not a valid list of entries (see the workflow file)."
+            exit 1
+          fi
+
+          # Each alert must be an open CodeQL alert on main. Only the number and the outcome are
+          # logged, never the alert's details.
+          bad=0
+          for n in $(jq -r '.[].number' entries.json); do
+            if ! gh api "repos/$REPO/code-scanning/alerts/$n" > alert.json 2> /dev/null; then
+              echo "::error::Alert $n: not found."
+              bad=1
+              continue
+            fi
+            problem=$(jq -r '
+              if .state != "open" then "not open"
+              elif .tool.name != "CodeQL" then "not a CodeQL alert"
+              elif .most_recent_instance.ref != "refs/heads/main" then "not an alert on main"
+              else "" end' alert.json)
+            if [ -n "$problem" ]; then
+              echo "::error::Alert $n: $problem."
+              bad=1
+            fi
+          done
+          rm -f alert.json
+          [ "$bad" -eq 0 ]
+
+      - name: Dismiss
+        run: |
+          set -euo pipefail
+          jq -c '.[]' entries.json | while read -r entry; do
+            n=$(jq -r .number <<< "$entry")
+            jq -c '{state: "dismissed", dismissed_reason: .reason, dismissed_comment: .comment}' \
+              <<< "$entry" > body.json
+            gh api -X PATCH "repos/$REPO/code-scanning/alerts/$n" --input body.json > /dev/null
+            echo "Alert $n dismissed."
+          done
+          rm -f body.json entries.json
+
+      - name: Start the next hand-off
+        # The open-alert list changed; the hand-off sends the routine the next alerts.
+        run: gh workflow run codeql-alert-handoff.yml --repo "$REPO" --ref main

@@ -161,7 +161,7 @@ Project skills live in `.claude/skills/`:
 | `milestone-exit` | The current milestone's open P1 items per exit criterion, the sweep of P2/P3 items it should still take and of blocked P1 items it cannot unblock (ADR-407), the coverage check that the exit criteria of this and later milestones cover the planned work and the open P2 items (ADR-464), and closing it (a sweep of what changed since the last one, ADR-413, then exit evidence, plan and Status update, P1/P2 re-check for the next milestone) |
 | `pr-review-loop` | Driving the Codex review cycle (Copilot when Codex cannot review) on a PR Claude opened, up to handing it to the maintainer |
 | `backlog-loop` | Working through the backlog one item and one PR at a time, failing Dependabot PRs first, waiting for the maintainer's merge between items, ending with a retrospective that proposes improvements to the loop; manual only |
-| `codeql-alerts` | Fixing open CodeQL code scanning alerts one alert and one PR at a time, from the alert list the CodeQL alert hand-off workflow sends to its routine |
+| `codeql-alerts` | Fixing open CodeQL code scanning alerts one alert and one PR at a time, from the alert list the CodeQL alert hand-off workflow sends to its routine, and dismissing the alerts the maintainer approved for dismissal through the CodeQL alert dismiss workflow |
 
 Skills run in the main conversation at the session model. Where an agent covers the same ground
 (build/test sweeps, doc-sync audits, verification), prefer the agent.

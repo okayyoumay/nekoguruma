@@ -65,6 +65,7 @@ M5 and M6 do not depend on each other; M6 comes first (maintainer's decision, 20
 4. Maintenance records carry a retention derived from an operator setting per tenant and record kind (4.3, 16.2), and deleting an expired maintenance record leaves the write-job audit records of the same vehicle in place (added at the maintainer's request, 2026-11-12).
 5. When several variants match an ECU, the operator chooses one in the browser by the attributes its definition gives each variant (ADR-327 item 7) (added at the maintainer's request, 2026-11-12).
 6. With the server unreachable and no job pre-fetched, the cached UI switches to offline mode by itself, the owner of a personal-preset agent runs identification and a DTC read from the agent's offline kit against the simulators, a write or SecurityAccess procedure is refused, and once the server is back it records the run as an offline acquisition job with its audit row (5.7.2, ADR-523; added at the maintainer's request, 2026-12-04).
+7. From the browser, an operator cancels a running job created through the Web API: the server sends the cancel to the agent that holds the job, the agent stops at the job's next interruptible point (holding the request through an uninterruptible section) and reports it cancelled, shown against the simulators (`POST /v1/jobs/{jobId}/cancel`, design 5.1) (added at the maintainer's request, 2026-12-07).
 
 **Hardware checks to implement (design 13.5; running them on hardware is optional).**
 

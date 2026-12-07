@@ -878,10 +878,19 @@ paths:
         (`18446744073709551616`, `1e30`) is over the limit (**413**), any other (`1.5`, `5e9`, a
         negative number) and a number beyond a double (`1e400`) is **400**.
         Begin is idempotent per job, generation and kind: a row that is not
-        `failed` and declares the same length and digest is answered **200**, one that declares
-        another length or digest is **409**. Otherwise the server starts the multipart upload,
-        inserts the row and answers **201**. Begin is allowed before the job's terminal event
-        has reached the server.
+        `failed` and declares the same length and digest is answered **200**. A row of this
+        agent that is `open` and declares another length or digest is replaced: the server
+        starts a new multipart upload, moves the old row to `failed`, inserts the new row,
+        deletes the old multipart upload and answers **201** with the new upload (for a
+        `commLog`, only under a request as above, else **404** and nothing changes); the old
+        upload's other routes then answer with state `failed`. A `completing` row of another
+        declaration is **503** (repeat later). **409** is only for a `finished` row of another
+        declaration and for another agent's row. The loser of two concurrent begins with
+        different declarations is **503**, or **409** when the winner's row has
+        finished meanwhile. An outage of the object server makes a replacement
+        change nothing. Otherwise (no live row) the server starts the
+        multipart upload, inserts the row and answers **201**. Begin is allowed
+        before the job's terminal event has reached the server.
 
         The shape step ends with the proof's request: when the request carries `Ngr-Nonce`
         (ADR-504), the nonce and the request target are judged after the route's own shape
@@ -908,7 +917,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Upload' }
         '201':
-          description: A new upload
+          description: A new upload, or the replacement of an open upload of another declaration
           headers:
             Ngr-Server-Proof: { $ref: '#/components/headers/NgrServerProof' }
           content:
@@ -929,7 +938,7 @@ paths:
             Allow: { schema: { type: string }, description: '`POST`' }
         '408': { $ref: '#/components/responses/Problem' }
         '409':
-          description: A problem document; proved when sent after the token and the agent's row are judged
+          description: A `finished` row of another declaration, or another agent's row (a problem document); proved when sent after the token and the agent's row are judged
           headers:
             Ngr-Server-Proof: { $ref: '#/components/headers/NgrServerProof' }
           content:
@@ -944,7 +953,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '503':
-          description: A problem document; proved when sent after the token and the agent's row are judged
+          description: The object store or the database is unavailable, the row is `completing` with another declaration, or a concurrent begin changed the row (repeat the request); a problem document, proved when sent after the token and the agent's row are judged
           headers:
             Ngr-Server-Proof: { $ref: '#/components/headers/NgrServerProof' }
           content:

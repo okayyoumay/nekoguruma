@@ -1,7 +1,7 @@
 # ADR-508: An Operator's Request Row Is What Lets a Communication Log Be Stored, and the Agent Is Told by an Unsigned Control Message
 
 **Date:** 2026-11-25
-**Status:** Accepted
+**Status:** Accepted (item 3's judgement of begin amended by ADR-526: a replacement of an open upload needs the request like a new upload)
 **Affects:** design 4.3, 8.11, 13.4, 14.3; `crates/server` (`uploads.rs` begin, a migration for `comm_log_requests`, the hub's delivery, the Web API), `crates/agent` (the handling of the command and the log's path), `db/README.md`, `api/openapi.yaml`, `docs/glossary.md`; details ADR-455; amends ADR-493's judgement of begin and two of its Consequences
 
 ## Context

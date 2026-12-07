@@ -7184,6 +7184,43 @@ async fn should_skip_cancelled_item(
     true
 }
 
+/// Takes `cop_handle`'s `CancelComPrimitive` mark off `cll_handle`'s link:
+/// `true` when the mark was set (and is now cleared), `false` when it was not
+/// or the link is gone. The one step every cancellable wait uses to notice a
+/// cancel (ADR-053); the caller holds the `logical_links` lock.
+fn take_cancel_mark(
+    links: &mut HashMap<u32, LogicalLinkState>,
+    cll_handle: u32,
+    cop_handle: u32,
+) -> bool {
+    links
+        .get_mut(&cll_handle)
+        .is_some_and(|l| l.cancelled_cops.remove(&cop_handle))
+}
+
+/// Whether an executing, cancellable primitive must write nothing more
+/// (ADR-527): its `CancelComPrimitive` mark is set (taken here), or the
+/// primitive is no longer in `primitives` because a teardown of its link
+/// (`cancel_link_cops`) already ended it and reported `PduCopstCancelled`.
+/// Locks `logical_links`, then `primitives` (ADR-118).
+async fn cop_must_stop(ctx: &ChannelPollCtx, cll_handle: u32, cop_handle: u32) -> bool {
+    let mut links = ctx.logical_links.lock().await;
+    take_cancel_mark(&mut links, cll_handle, cop_handle)
+        || !ctx.primitives.lock().await.contains_key(&cop_handle)
+}
+
+/// `true` when `cancellable` and `cop_handle`'s mark is set, without taking it
+/// (the receive-phase loop bottom stays the one place that takes it and emits
+/// the status), or the primitive is no longer in `primitives` (see
+/// [`cop_must_stop`]). Locks `logical_links`, then `primitives` (ADR-118).
+async fn cop_stop_requested(ctx: &ChannelPollCtx, cll_handle: u32, cop_handle: u32) -> bool {
+    let links = ctx.logical_links.lock().await;
+    links
+        .get(&cll_handle)
+        .is_some_and(|l| l.cancelled_cops.contains(&cop_handle))
+        || !ctx.primitives.lock().await.contains_key(&cop_handle)
+}
+
 /// Why a request transmission did not complete.
 enum TxFailure {
     /// A frame failed to build or write; report `PduErrorEvent` and finish
@@ -7379,10 +7416,7 @@ async fn isotp_send(
                 if cancellable {
                     let was_cancelled = {
                         let mut links = ctx.logical_links.lock().await;
-                        links
-                            .get_mut(&cll_handle)
-                            .map(|l| l.cancelled_cops.remove(&cop_handle))
-                            .unwrap_or(false)
+                        take_cancel_mark(&mut links, cll_handle, cop_handle)
                     };
                     if was_cancelled {
                         return Err(TxFailure::Cancelled);
@@ -7558,6 +7592,12 @@ async fn isotp_send(
             .await;
             if !st_delay.is_zero() {
                 tokio::time::sleep(st_delay).await;
+            }
+            // ADR-527: a cancel (or a teardown of this link) seen during the
+            // STmin wait, or while the dispatch above ran, stops the block
+            // before the next ConsecutiveFrame reaches the wire.
+            if cancellable && cop_must_stop(ctx, cll_handle, cop_handle).await {
+                return Err(TxFailure::Cancelled);
             }
             write_can_frame(
                 ctx,
@@ -7901,10 +7941,7 @@ async fn wait_for_p3_gap(
         }
         let was_cancelled = {
             let mut links = ctx.logical_links.lock().await;
-            links
-                .get_mut(&cll_handle)
-                .map(|l| l.cancelled_cops.remove(&cop_handle))
-                .unwrap_or(false)
+            take_cancel_mark(&mut links, cll_handle, cop_handle)
         };
         if was_cancelled {
             return P3GapOutcome::Cancelled;
@@ -7971,10 +8008,7 @@ async fn wait_for_bus_clear(
         }
         let was_cancelled = {
             let mut links = ctx.logical_links.lock().await;
-            links
-                .get_mut(&cll_handle)
-                .map(|l| l.cancelled_cops.remove(&cop_handle))
-                .unwrap_or(false)
+            take_cancel_mark(&mut links, cll_handle, cop_handle)
         };
         if was_cancelled {
             return P3GapOutcome::Cancelled;
@@ -9655,10 +9689,7 @@ async fn handle_send_recv(cycle: SendRecvCycle, ctx: &ChannelPollCtx) -> Option<
     // it from a still-live COP and emits a spurious `PduCopstWaiting`.
     let (was_cancelled, still_on_this_channel) = {
         let mut links = ctx.logical_links.lock().await;
-        let cancelled = links
-            .get_mut(&cll_handle)
-            .map(|l| l.cancelled_cops.remove(&cop_handle))
-            .unwrap_or(false);
+        let cancelled = take_cancel_mark(&mut links, cll_handle, cop_handle);
         let on_channel = links.get(&cll_handle).is_some_and(|l| {
             l.channel_id == Some(ctx.channel_id) && l.connect_generation == connect_generation
         });
@@ -9876,10 +9907,7 @@ async fn handle_delay(
         // must be checked every tick.
         let (was_cancelled, is_stale) = {
             let mut links = ctx.logical_links.lock().await;
-            let cancelled = links
-                .get_mut(&cll_handle)
-                .map(|l| l.cancelled_cops.remove(&cop_handle))
-                .unwrap_or(false);
+            let cancelled = take_cancel_mark(&mut links, cll_handle, cop_handle);
             let stale = !links.get(&cll_handle).is_some_and(|l| {
                 l.channel_id == Some(ctx.channel_id) && l.connect_generation == connect_generation
             });
@@ -17929,6 +17957,16 @@ async fn wait_for_expected_response_inner(
                                 let step = chunk.min(remaining);
                                 tokio::time::sleep(step).await;
                                 remaining -= step;
+                                // ADR-527: a cancel, or a teardown of this
+                                // link, ends the wait and skips the
+                                // retransmit; the loop-bottom check below
+                                // takes the mark and emits the one status.
+                                if cancellable
+                                    && cop_stop_requested(ctx, cll_handle, cop_handle).await
+                                {
+                                    skip_retransmit = true;
+                                    break;
+                                }
                                 if !cancellable {
                                     let mut links = ctx.logical_links.lock().await;
                                     if let Some(l) = links.get_mut(&cll_handle) {
@@ -18209,10 +18247,7 @@ async fn wait_for_expected_response_inner(
         // half always runs, regardless of `cancellable`.
         let (was_cancelled, is_stale, uudt_channel_id) = {
             let mut links = ctx.logical_links.lock().await;
-            let drained = links
-                .get_mut(&cll_handle)
-                .map(|l| l.cancelled_cops.remove(&cop_handle))
-                .unwrap_or(false);
+            let drained = take_cancel_mark(&mut links, cll_handle, cop_handle);
             let cancelled = cancellable && drained;
             let stale = !links.get(&cll_handle).is_some_and(|l| {
                 l.channel_id == Some(ctx.channel_id) && l.connect_generation == connect_generation

@@ -5856,7 +5856,7 @@ async fn sendrecv_two_cycle_cop_walks_idle_executing_waiting_executing_finished(
     // delivered and the poll task clearing `executing_cop` after
     // `handle_send_recv` returns (ADR-021's own accepted race window) --
     // poll rather than assert on the very first read.
-    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstWaiting).await;
+    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstExecuting).await;
 
     // Second cycle dispatches once the 1000ms cycle time elapses.
     wait_for_written_count(&server, MOCK_CHANNEL_ID, 2).await;
@@ -6103,7 +6103,7 @@ async fn sendrecv_three_cycle_cop_pins_full_waiting_executing_sequence() {
         .await,
         "cop_a should accept its first cycle's response"
     );
-    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstWaiting).await;
+    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstExecuting).await;
 
     // Cycle 2: send, match, park again.
     wait_for_written_count(&server, MOCK_CHANNEL_ID, 2).await;
@@ -6134,7 +6134,7 @@ async fn sendrecv_three_cycle_cop_pins_full_waiting_executing_sequence() {
         .await,
         "cop_a should accept its second cycle's response"
     );
-    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstWaiting).await;
+    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstExecuting).await;
 
     // Cycle 3 (last): send, match, finish -- no third WAITING.
     wait_for_written_count(&server, MOCK_CHANNEL_ID, 3).await;
@@ -6274,7 +6274,7 @@ async fn sendrecv_cyclic_cop_cancelled_by_disconnect_then_reconnect_starts_fresh
         "cop_a should accept its first cycle's response"
     );
     // cop_a is now resting between cycles -- its CopEntry::dispatched is true.
-    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstWaiting).await;
+    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstExecuting).await;
 
     client
         .disconnect_com_logical_link(DisconnectComLogicalLinkRequest {
@@ -6406,7 +6406,7 @@ async fn sendrecv_cyclic_cop_explicitly_cancelled_while_waiting_then_fresh_cop_r
         "cop_a should accept its first cycle's response"
     );
     // cop_a is now resting between cycles -- its CopEntry::dispatched is true.
-    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstWaiting).await;
+    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstExecuting).await;
 
     // Explicitly cancel cop_a while it is parked, waiting for its second
     // cycle's 1000ms timer -- the poll task's next dequeue of this
@@ -6822,5 +6822,575 @@ async fn sendrecv_cancel_on_finished_cop_fails_again_after_owning_cll_destroyed(
         );
     assert_eq!(status.code(), tonic::Code::NotFound);
 
+    server.shutdown().await;
+}
+
+// ── Cancel of an executing send-receive (ADR-527) ────────────────────────────
+
+/// `true` when `item` is a status event of `cop`.
+fn is_status_of(item: &vci_service_interface::EventItem, cop: ComPrimitiveHandle) -> bool {
+    matches!(item.data, Some(event_item::Data::CopStatus(_)))
+        && item
+            .cop_handle
+            .as_ref()
+            .is_some_and(|h| h.cop_handle == cop.cop_handle)
+}
+
+/// The terminal statuses (finished or cancelled) of `cop` that `events`
+/// yields within `window_ms`.
+async fn collect_terminal_statuses(
+    events: &mut tonic::Streaming<EventNotification>,
+    cop: ComPrimitiveHandle,
+    window_ms: u64,
+) -> Vec<i32> {
+    let mut seen = Vec::new();
+    wait_for_event(events, window_ms, |item| {
+        if let Some(event_item::Data::CopStatus(status)) = item.data
+            && is_status_of(item, cop)
+            && (status == PduComPrimitiveStatus::PduCopstCancelled as i32
+                || status == PduComPrimitiveStatus::PduCopstFinished as i32)
+        {
+            seen.push(status);
+        }
+        false
+    })
+    .await;
+    seen
+}
+
+/// Waits up to `within_ms` for `cop`'s first terminal status, requires it to
+/// be `expected`, then requires that no further terminal status of `cop`
+/// follows within `quiet_ms`: exactly one terminal status, and the right one.
+async fn expect_single_terminal(
+    events: &mut tonic::Streaming<EventNotification>,
+    cop: ComPrimitiveHandle,
+    expected: PduComPrimitiveStatus,
+    within_ms: u64,
+    quiet_ms: u64,
+) {
+    let mut first = None;
+    wait_for_event(events, within_ms, |item| {
+        if let Some(event_item::Data::CopStatus(status)) = item.data
+            && is_status_of(item, cop)
+            && (status == PduComPrimitiveStatus::PduCopstCancelled as i32
+                || status == PduComPrimitiveStatus::PduCopstFinished as i32)
+        {
+            first = Some(status);
+            return true;
+        }
+        false
+    })
+    .await;
+    assert_eq!(
+        first,
+        Some(expected as i32),
+        "cop {cop:?} should reach {expected:?} within {within_ms} ms"
+    );
+    let later = collect_terminal_statuses(events, cop, quiet_ms).await;
+    assert!(
+        later.is_empty(),
+        "cop {cop:?} must have exactly one terminal status, then also got {later:?}"
+    );
+}
+
+async fn cancel_cop(
+    client: &mut VciServiceClient<tonic::transport::Channel>,
+    cop_handle: ComPrimitiveHandle,
+) {
+    client
+        .cancel_com_primitive(CancelComPrimitiveRequest {
+            cop_handle: Some(cop_handle),
+        })
+        .await
+        .expect("cancel_com_primitive should succeed");
+}
+
+/// Connects a software ISO-TP link physically addressed to `phys_req_id`
+/// (the ECU's FlowControl frames carry `phys_req_id + 8`), with `n_bs_us` as
+/// CP_Bs when given.
+async fn connect_soft_isotp_link(
+    client: &mut VciServiceClient<tonic::transport::Channel>,
+    phys_req_id: u32,
+    n_bs_us: Option<u32>,
+) -> ComLogicalLinkHandle {
+    let cll = create_cll(client, j2534_0404::ISO15765, 2).await;
+    set_com_param_unum32(client, cll, j2534_0404::DATA_RATE, 500_000).await;
+    if let Some(n_bs_us) = n_bs_us {
+        set_com_param_unum32(client, cll, CP_N_BS, n_bs_us).await;
+    }
+    client
+        .connect_com_logical_link(ConnectComLogicalLinkRequest {
+            cll_handle: Some(cll),
+        })
+        .await
+        .expect("connect_com_logical_link should succeed");
+    set_can_phys_req_id_and_promote(client, cll, phys_req_id).await;
+    cll
+}
+
+/// Starts a send-receive of 111 bytes (a FirstFrame and 15 ConsecutiveFrames)
+/// that needs no response, so it ends once it is sent.
+async fn start_segmented_send(
+    client: &mut VciServiceClient<tonic::transport::Channel>,
+    cll: ComLogicalLinkHandle,
+) -> ComPrimitiveHandle {
+    let payload: Vec<u8> = (1..=111).collect();
+    client
+        .start_com_primitive(StartComPrimitiveRequest {
+            cop_tag: None,
+            cll_handle: Some(cll),
+            cop_type: vci_service_interface::ComOperationType::CoptSendrecv as i32,
+            cop_data: payload,
+            cop_ctrl_data: Some(ComPrimitiveCtrlData {
+                num_send_cycles: 1,
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("start_com_primitive should succeed")
+        .into_inner()
+        .cop_handle
+        .expect("cop_handle should be present")
+}
+
+/// The ECU's FlowControl frame to `fc_can_id`: continue to send, no block
+/// limit, a separation time of 127 ms.
+fn inject_fc_stmin_127(server: &TestServer, fc_can_id: u32) {
+    let mut fc = fc_can_id.to_be_bytes().to_vec();
+    fc.extend_from_slice(&[0x30, 0x00, 0x7F]);
+    server
+        .backdoor
+        .inject_rx(MOCK_CHANNEL_ID, &fc, j2534_0404::CAN);
+}
+
+/// Polls until the mock has `count` written messages or `within_ms` have
+/// passed from `since`; the result says which.
+async fn written_count_within(
+    server: &TestServer,
+    count: usize,
+    since: std::time::Instant,
+    within_ms: u64,
+) -> bool {
+    while since.elapsed() < std::time::Duration::from_millis(within_ms) {
+        if server.backdoor.written_count(MOCK_CHANNEL_ID) >= count {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    server.backdoor.written_count(MOCK_CHANNEL_ID) >= count
+}
+
+/// ADR-527, the mark seen by a primitive waiting for responses: a send-receive
+/// that is waiting out a 3 s `CP_P2Max` ends at once on `CancelComPrimitive`,
+/// the primitive queued behind it writes its request well before that window
+/// would have ended, and the cancelled one reports exactly one terminal status.
+async fn cancel_of_a_waiting_send_recv_frees_the_queue(raw_can: bool) {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+
+    let (cll_handle, request_a, request_b) = if raw_can {
+        let cll = create_and_connect_cll_raw_mode(
+            &mut client,
+            j2534_0404::CAN,
+            &[
+                (j2534_0404::DATA_RATE, 500_000),
+                (j2534_0404::P2_MAX, 3_000_000),
+            ],
+        )
+        .await;
+        let mut a = 0x7E0_u32.to_be_bytes().to_vec();
+        a.extend_from_slice(&[0x22, 0xF1, 0x90]);
+        let mut b = 0x7E0_u32.to_be_bytes().to_vec();
+        b.extend_from_slice(&[0x22, 0xF1, 0x91]);
+        (cll, a, b)
+    } else {
+        let cll = create_and_connect_cll(
+            &mut client,
+            j2534_0404::ISO15765,
+            &[
+                (j2534_0404::DATA_RATE, 500_000),
+                (j2534_0404::P2_MAX, 3_000_000),
+            ],
+        )
+        .await;
+        set_unique_resp_table_and_promote(
+            &mut client,
+            cll,
+            vec![ecu_entry(
+                1,
+                vec![
+                    unum32_param(CP_CAN_RESP_USDT_ID, 0x7E8),
+                    unum32_param(CP_CAN_PHYS_REQ_ID, 0x7E0),
+                ],
+            )],
+        )
+        .await;
+        (cll, vec![0x22, 0xF1, 0x90], vec![0x22, 0xF1, 0x91])
+    };
+    let mut events = subscribe(&mut client, cll_handle).await;
+
+    let cop_a = start_send_recv(
+        &mut client,
+        cll_handle,
+        request_a,
+        0,
+        1,
+        1,
+        vec![expect_positive_response(3)],
+    )
+    .await
+    .expect("start_com_primitive should succeed");
+    wait_for_written_count(&server, MOCK_CHANNEL_ID, 1).await;
+    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstExecuting).await;
+
+    cancel_cop(&mut client, cop_a).await;
+    let cancel_issued_at = std::time::Instant::now();
+    let cop_b = start_send_recv(
+        &mut client,
+        cll_handle,
+        request_b,
+        0,
+        1,
+        1,
+        vec![expect_positive_response(5)],
+    )
+    .await
+    .expect("start_com_primitive should succeed");
+
+    assert!(
+        written_count_within(&server, 2, cancel_issued_at, 1000).await,
+        "the primitive queued behind the cancelled one should write its request well before the \
+         cancelled one's 3 s response window would have ended"
+    );
+    expect_single_terminal(
+        &mut events,
+        cop_a,
+        PduComPrimitiveStatus::PduCopstCancelled,
+        500,
+        300,
+    )
+    .await;
+
+    cancel_cop(&mut client, cop_b).await;
+    expect_single_terminal(
+        &mut events,
+        cop_b,
+        PduComPrimitiveStatus::PduCopstCancelled,
+        500,
+        100,
+    )
+    .await;
+
+    drop(events);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn cancel_of_a_waiting_send_recv_frees_the_queue_at_once() {
+    cancel_of_a_waiting_send_recv_frees_the_queue(false).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn cancel_of_a_waiting_send_recv_frees_the_queue_at_once_on_a_raw_can_link() {
+    cancel_of_a_waiting_send_recv_frees_the_queue(true).await;
+}
+
+/// ADR-527, software ISO-TP, before the FlowControl frame arrives: a cancel
+/// ends the send at once, long before the N_Bs window, and no ConsecutiveFrame
+/// goes out.
+#[tokio::test]
+#[serial]
+async fn cancel_before_the_flow_control_frame_ends_a_segmented_send_at_once() {
+    let server = TestServer::start_with_can_mode(Some("software-isotp")).await;
+    let mut client = server.client().await;
+    let cll = connect_soft_isotp_link(&mut client, 0x7A0, Some(3_000_000)).await;
+    let mut events = subscribe(&mut client, cll).await;
+
+    let cop = start_segmented_send(&mut client, cll).await;
+    wait_for_written_count(&server, MOCK_CHANNEL_ID, 1).await;
+
+    cancel_cop(&mut client, cop).await;
+    expect_single_terminal(
+        &mut events,
+        cop,
+        PduComPrimitiveStatus::PduCopstCancelled,
+        500,
+        300,
+    )
+    .await;
+    assert_eq!(
+        server.backdoor.written_count(MOCK_CHANNEL_ID),
+        1,
+        "only the FirstFrame is written; the send stops at the cancel, well before the 3 s N_Bs"
+    );
+
+    drop(events);
+    server.shutdown().await;
+}
+
+/// ADR-527: a cancel during the ConsecutiveFrame block of a segmented send
+/// (STmin 127 ms) stops the block before the next frame: nothing more is
+/// written for the cancelled primitive, it reports exactly one terminal
+/// status, and the next primitive's frame follows long before the ~1.8 s the
+/// remaining frames would have taken.
+#[tokio::test]
+#[serial]
+async fn cancel_during_the_consecutive_frame_block_stops_the_send() {
+    let server = TestServer::start_with_can_mode(Some("software-isotp")).await;
+    let mut client = server.client().await;
+    let cll = connect_soft_isotp_link(&mut client, 0x7A0, None).await;
+    let mut events = subscribe(&mut client, cll).await;
+
+    let cop_a = start_segmented_send(&mut client, cll).await;
+    wait_for_written_count(&server, MOCK_CHANNEL_ID, 1).await;
+    inject_fc_stmin_127(&server, 0x7A8);
+    // The first ConsecutiveFrame is out; 14 more (about 1.8 s) are still to go.
+    wait_for_written_count(&server, MOCK_CHANNEL_ID, 2).await;
+
+    cancel_cop(&mut client, cop_a).await;
+    let cancel_issued_at = std::time::Instant::now();
+    let cop_b = client
+        .start_com_primitive(StartComPrimitiveRequest {
+            cop_tag: None,
+            cll_handle: Some(cll),
+            cop_type: vci_service_interface::ComOperationType::CoptSendrecv as i32,
+            cop_data: vec![0x22, 0xF1, 0x90],
+            cop_ctrl_data: Some(ComPrimitiveCtrlData {
+                num_send_cycles: 1,
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("start_com_primitive should succeed")
+        .into_inner()
+        .cop_handle
+        .expect("cop_handle should be present");
+
+    // One STmin until the block looks at the cancel, two round trips for the
+    // cancel and the next start.
+    expect_single_terminal(
+        &mut events,
+        cop_a,
+        PduComPrimitiveStatus::PduCopstCancelled,
+        127 + 2 * GRPC_ROUND_TRIP_OVERHEAD_CEILING_MS,
+        300,
+    )
+    .await;
+    assert!(
+        written_count_within(&server, 3, cancel_issued_at, 1000).await,
+        "the next primitive's frame should follow the cancel, not wait for the remaining frames"
+    );
+    wait_for_cop_status(&mut client, cop_b, PduComPrimitiveStatus::PduCopstFinished).await;
+
+    // The FirstFrame and one ConsecutiveFrame of the cancelled send, then the
+    // next primitive's single frame: no further ConsecutiveFrame.
+    assert_eq!(server.backdoor.written_count(MOCK_CHANNEL_ID), 3);
+    assert_eq!(
+        server.backdoor.written_data(MOCK_CHANNEL_ID, 2),
+        can_frame(0x7A0, &[0x03, 0x22, 0xF1, 0x90])
+    );
+
+    drop(events);
+    server.shutdown().await;
+}
+
+/// ADR-527: a cancel during the CP_RC21RequestTime wait ends the wait and no
+/// request is written again; the primitive reports `PduCopstCancelled` within
+/// a few poll intervals instead of after the 2 s wait.
+#[tokio::test]
+#[serial]
+async fn cancel_during_the_rc21_request_time_wait_skips_the_retransmit() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+
+    const CP_RC21_COMPLETION_TIMEOUT: u32 = 0x8020;
+    const CP_RC21_HANDLING: u32 = 0x8021;
+    const CP_RC21_REQUEST_TIME: u32 = 0x8022;
+    const CP_RC_BYTE_OFFSET: u32 = 0x8028;
+
+    // The RC21 timing ComParams are in microseconds: a 2 s request time and a
+    // 5 s completion timeout.
+    let cll_handle = create_and_connect_cll(
+        &mut client,
+        j2534_0404::ISO15765,
+        &[
+            (j2534_0404::DATA_RATE, 500_000),
+            (CP_RC21_HANDLING, 1),
+            (CP_RC_BYTE_OFFSET, 2),
+            (CP_RC21_REQUEST_TIME, 2_000_000),
+            (CP_RC21_COMPLETION_TIMEOUT, 5_000_000),
+        ],
+    )
+    .await;
+    set_unique_resp_table_and_promote(
+        &mut client,
+        cll_handle,
+        vec![ecu_entry(
+            1,
+            vec![
+                unum32_param(CP_CAN_RESP_USDT_ID, 0x7E8),
+                unum32_param(CP_CAN_PHYS_REQ_ID, 0x7E0),
+            ],
+        )],
+    )
+    .await;
+    let mut events = subscribe(&mut client, cll_handle).await;
+
+    let cop = start_send_recv(
+        &mut client,
+        cll_handle,
+        vec![0x22, 0xF1, 0x91],
+        0,
+        1,
+        1,
+        vec![expect_positive_response(5)],
+    )
+    .await
+    .expect("start_com_primitive should succeed");
+    wait_for_written_count(&server, MOCK_CHANNEL_ID, 1).await;
+    server.backdoor.inject_rx(
+        MOCK_CHANNEL_ID,
+        &can_frame(0x7E8, &[0x7F, 0x22, 0x21]),
+        j2534_0404::ISO15765,
+    );
+    // The busy answer is taken by a poll pass and the request-time wait begins.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    cancel_cop(&mut client, cop).await;
+    expect_single_terminal(
+        &mut events,
+        cop,
+        PduComPrimitiveStatus::PduCopstCancelled,
+        500,
+        300,
+    )
+    .await;
+    assert_eq!(
+        server.backdoor.written_count(MOCK_CHANNEL_ID),
+        1,
+        "the request must not be written again after the cancel"
+    );
+
+    drop(events);
+    server.shutdown().await;
+}
+
+/// ADR-527: a cancel followed at once by a disconnect of the same link ends
+/// the waiting primitive with exactly one `PduCopstCancelled`.
+#[tokio::test]
+#[serial]
+async fn cancel_then_disconnect_at_once_reports_one_cancelled() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+
+    let cll_handle = create_and_connect_cll(
+        &mut client,
+        j2534_0404::ISO15765,
+        &[
+            (j2534_0404::DATA_RATE, 500_000),
+            (j2534_0404::P2_MAX, 3_000_000),
+        ],
+    )
+    .await;
+    set_unique_resp_table_and_promote(
+        &mut client,
+        cll_handle,
+        vec![ecu_entry(
+            1,
+            vec![
+                unum32_param(CP_CAN_RESP_USDT_ID, 0x7E8),
+                unum32_param(CP_CAN_PHYS_REQ_ID, 0x7E0),
+            ],
+        )],
+    )
+    .await;
+    let mut events = subscribe(&mut client, cll_handle).await;
+
+    let cop = start_send_recv(
+        &mut client,
+        cll_handle,
+        vec![0x22, 0xF1, 0x90],
+        0,
+        1,
+        1,
+        vec![expect_positive_response(3)],
+    )
+    .await
+    .expect("start_com_primitive should succeed");
+    wait_for_written_count(&server, MOCK_CHANNEL_ID, 1).await;
+    wait_for_cop_status(&mut client, cop, PduComPrimitiveStatus::PduCopstExecuting).await;
+
+    cancel_cop(&mut client, cop).await;
+    client
+        .disconnect_com_logical_link(DisconnectComLogicalLinkRequest {
+            cll_handle: Some(cll_handle),
+        })
+        .await
+        .expect("disconnect_com_logical_link should succeed");
+
+    let seen = collect_terminal_statuses(&mut events, cop, 800).await;
+    assert_eq!(
+        seen,
+        vec![PduComPrimitiveStatus::PduCopstCancelled as i32],
+        "exactly one terminal status, and it is Cancelled"
+    );
+
+    drop(events);
+    server.shutdown().await;
+}
+
+/// ADR-527: a disconnect of the sending link during the ConsecutiveFrame
+/// block, with a sibling link keeping the channel open, stops the block (the
+/// disconnect clears the cancel marks, so the block sees the primitive gone
+/// instead) and leaves exactly one terminal status.
+#[tokio::test]
+#[serial]
+async fn disconnect_during_the_consecutive_frame_block_stops_the_send() {
+    let server = TestServer::start_with_can_mode(Some("software-isotp")).await;
+    let mut client = server.client().await;
+    let _sibling = connect_soft_isotp_link(&mut client, 0x7B0, None).await;
+    let cll = connect_soft_isotp_link(&mut client, 0x7A0, None).await;
+    assert_eq!(
+        server.backdoor.connect_count(),
+        1,
+        "both links should share one physical channel"
+    );
+    let mut events = subscribe(&mut client, cll).await;
+
+    let cop = start_segmented_send(&mut client, cll).await;
+    wait_for_written_count(&server, MOCK_CHANNEL_ID, 1).await;
+    inject_fc_stmin_127(&server, 0x7A8);
+    wait_for_written_count(&server, MOCK_CHANNEL_ID, 2).await;
+
+    client
+        .disconnect_com_logical_link(DisconnectComLogicalLinkRequest {
+            cll_handle: Some(cll),
+        })
+        .await
+        .expect("disconnect_com_logical_link should succeed");
+    expect_single_terminal(
+        &mut events,
+        cop,
+        PduComPrimitiveStatus::PduCopstCancelled,
+        500,
+        600,
+    )
+    .await;
+
+    let after_stop = server.backdoor.written_count(MOCK_CHANNEL_ID);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(
+        server.backdoor.written_count(MOCK_CHANNEL_ID),
+        after_stop,
+        "no ConsecutiveFrame is written for a disconnected link"
+    );
+    assert!(
+        after_stop < 16,
+        "the block must stop short of all 15 ConsecutiveFrames, got {after_stop} frames"
+    );
+
+    drop(events);
     server.shutdown().await;
 }

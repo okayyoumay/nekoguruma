@@ -887,9 +887,10 @@ paths:
         declaration is **503** (repeat later). **409** is only for a `finished` row of another
         declaration and for another agent's row. The loser of two concurrent begins with
         different declarations is **503**, or **409** when the winner's row has
-        finished meanwhile. Otherwise (no live row) the server starts the
-        multipart upload, inserts the row and answers **201**. ADR-526 has the order. Begin is allowed before the job's terminal event
-        has reached the server.
+        finished meanwhile. An outage of the object server makes a replacement
+        change nothing. Otherwise (no live row) the server starts the
+        multipart upload, inserts the row and answers **201**. Begin is allowed
+        before the job's terminal event has reached the server.
 
         The shape step ends with the proof's request: when the request carries `Ngr-Nonce`
         (ADR-504), the nonce and the request target are judged after the route's own shape

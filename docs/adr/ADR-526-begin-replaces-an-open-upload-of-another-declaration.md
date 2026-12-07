@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-07
 **Status:** Accepted
-**Affects:** design 5.2, 14.3; `crates/server` (`uploads.rs` begin), `api/openapi.yaml`, `db/README.md`; amends ADR-493 items 3 and 30 and ADR-508 item 3; the agent's side follows in a later change (ADR-495, ADR-504)
+**Affects:** design 5.2, 14.3; `crates/server` (`uploads.rs` begin), `api/openapi.yaml`, `db/README.md`; amends ADR-493 items 3, 15, 17 and 30 and ADR-508 item 3; the agent's side follows in a later change (ADR-495, ADR-504)
 
 ## Context
 
@@ -20,7 +20,7 @@ ADR-493 item 3 makes begin idempotent per job, generation and kind: a live row (
 
 ## Consequences
 
-- Begin now writes `failed` to a row. Completion is no longer the only writer of a row's state after `open`; ADR-493 item 30's statement and `db/README.md` say so.
+- Begin now writes `failed` to a row. Completion is no longer the only writer of a row's state after `open`; ADR-493 items 17 and 30 (the begin writes only `open`, completion is the only writer) no longer hold for a replacement, and `db/README.md` says so. ADR-493 items 15 and 17's 409 for another declaration now holds only for a `finished` row or another agent's row.
 - A replaced upload stays in the object server until the cleanup of unfinished uploads takes it, if its abort failed or the request ended before the abort.
 - A `completing` row makes a begin of another declaration answer 503 until the task settles it.
 - A communication log whose ledger entry the agent abandoned after a 409 is not asked for again: the server does not resend an `accepted` request, which ADR-508 leaves open.

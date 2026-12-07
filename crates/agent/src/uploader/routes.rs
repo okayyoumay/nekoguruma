@@ -27,10 +27,12 @@
 //!   any failure of the part's PUT (a refused TLS handshake with the object server included, which
 //!   sends nothing of the part), a part URL answered 409 (the next begin reads the row), and a part URL that breaks the host rule. The server (or the
 //!   network) may be better soon.
-//! - [`Class::PassOver`]: a refusal the same request will meet again: 400, 404, 409 of begin,
-//!   413, 500, any other 4xx, and an answer the route does not promise (a status it never
-//!   gives, a body that is not the shape, over 64 KiB or not JSON). The entry is left for this
-//!   pass.
+//! - [`Class::Abandon`]: a 409 of begin that the server proved. The server answers it only for a
+//!   `finished` row of another declaration or another agent's row (ADR-526), so the declaration
+//!   will never be stored: the entry is removed. The status decides; the problem body is not read.
+//! - [`Class::PassOver`]: a refusal the same request will meet again: 400, 404, 413, 500, any
+//!   other 4xx, and an answer the route does not promise (a status it never gives, a body that
+//!   is not the shape, over 64 KiB or not JSON). The entry is left for this pass.
 
 use std::sync::Arc;
 
@@ -63,6 +65,8 @@ pub enum Class {
     Unproven,
     /// Try again after the back-off.
     Retry,
+    /// The server proved it will never store this declaration: remove the entry.
+    Abandon,
     /// Leave the entry for this pass.
     PassOver,
 }
@@ -425,7 +429,7 @@ impl Routes {
     }
 
     /// Begin: declares the object. `201` is a new `open` row; `200` is the row of the same
-    /// declaration, in any state but `failed`.
+    /// declaration, in any state but `failed`; a proved `409` is [`Class::Abandon`].
     pub async fn begin(&self, token: &str, declared: &Declaration<'_>) -> Result<Begun, Failure> {
         let body = serde_json::json!({
             "jobId": declared.job_id,
@@ -440,6 +444,10 @@ impl Routes {
             .call(token, Method::POST, BEGIN_PATH, Some(body))
             .await?;
         let (status, body) = self.judge(called, BEGIN_RESULTS)?;
+        if status == 409 {
+            // Proved by `judge`: the row is final, whatever the problem document says.
+            return Err(Failure::new(Class::Abandon, "begin-conflict", Some(409)));
+        }
         let parsed: UploadAnswer = parse(status, &body)?;
         let state = State::parse(&parsed.state).filter(|s| {
             // A new row is `open`; the same declaration's row is never `failed`.

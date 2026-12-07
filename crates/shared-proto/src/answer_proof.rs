@@ -22,8 +22,10 @@ pub const SESSION_RESULTS: &[u16] = &[200];
 /// The control upgrade's result: 101, with the proof as a header of the 101.
 pub const UPGRADE_RESULTS: &[u16] = &[101];
 
-/// The upload begin route's results: 200 (an upload that exists) and 201 (a new one).
-pub const BEGIN_RESULTS: &[u16] = &[200, 201];
+/// The upload begin route's results: 200 (an upload that exists), 201 (a new one) and 409 (a
+/// `finished` row of another declaration, or another agent's row: the server will never store this
+/// declaration, ADR-526).
+pub const BEGIN_RESULTS: &[u16] = &[200, 201, 409];
 
 /// The part URL route's result: 200.
 pub const PART_URL_RESULTS: &[u16] = &[200];
@@ -66,10 +68,10 @@ mod tests {
             let mut sorted = table.to_vec();
             sorted.dedup();
             assert_eq!(sorted, table);
-            // A 4xx is listed only where the route promises it (completion's 409).
+            // A 4xx is listed only where the route promises it (begin's and completion's 409).
             assert!(table.iter().all(|s| (100..=299).contains(s) || *s == 409));
         }
         assert_eq!(COMPLETE_RESULTS, &[200, 202, 409]);
-        assert_eq!(BEGIN_RESULTS, &[200, 201]);
+        assert_eq!(BEGIN_RESULTS, &[200, 201, 409]);
     }
 }

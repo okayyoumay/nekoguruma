@@ -1,7 +1,7 @@
 # ADR-495: The Uploader Classes Every Answer, Passes Over What the Server Refuses and Abandons Only a Source It Proved Broken
 
 **Date:** 2026-11-20
-**Status:** Accepted (their routes' answers are proved, ADR-504; item 10 and the Context's account of a lost upload amended by ADR-493 item 30: the status completes it)
+**Status:** Accepted (their routes' answers are proved, ADR-504; item 10 and the Context's account of a lost upload amended by ADR-493 item 30: the status completes it; items 1 and 7 amended by ADR-526: begin's proved 409 abandons the entry)
 **Affects:** design 5.2, 5.4; `crates/agent` (`uploader::{http, part_url, routes}`, the uploader's loop, `upload_ledger`, the seams of `control::{exchange, dial, backoff}`), `crates/agent/docs/ngr-agent.md`; amends ADR-493 items 6, 11 and 17, details its items 10, 12 and 13
 
 ## Context

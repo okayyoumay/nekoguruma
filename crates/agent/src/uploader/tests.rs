@@ -1799,21 +1799,70 @@ async fn an_impostors_401_buys_one_exchange_and_no_result() {
     }
 }
 
-// R10
+// R10: a begin 409 is a result the server proves (ADR-526 item 7)
 #[tokio::test(start_paused = true)]
-async fn a_begin_409_is_classed_by_its_status_whatever_proof_it_carries() {
-    for proof in [Proof::Valid, Proof::Missing, Proof::NotCanonical] {
+async fn an_unproved_begin_409_leaves_the_entry_and_is_retried_at_the_cap() {
+    for proof in Proof::UNPROVED {
         let mut rig = Rig::new();
-        rig.result(1, DATA).await;
-        rig.sim.queue(
-            Route::Begin,
-            Reply::Json(crate::uploader::fake::Served::new(409, "{}").with(proof)),
-        );
+        let seq = rig.result(1, DATA).await;
+        rig.sim.queue(Route::Begin, tampered(409, "{}", proof));
         rig.start();
+        rig.until(|s| s.retries == 1).await;
+        let counters = rig.counters();
+        assert_eq!(
+            (counters.abandoned, counters.passed_over, counters.delivered),
+            (0, 0, 0),
+            "{proof:?}"
+        );
+        assert_eq!(rig.pending().await, [seq], "{proof:?}");
+        assert!(rig.object_file(seq).exists(), "{proof:?}");
+        // The next attempt exchanges a new token after the cap and is believed again.
         rig.until(|s| s.delivered == 1).await;
-        assert_eq!(rig.counters().passed_over, 1, "{proof:?}");
-        assert_eq!(rig.counters().retries, 0, "{proof:?}");
+        let challenges = rig.sim.of(Route::Challenge);
+        assert_eq!(gap(&challenges[0], &challenges[1]), secs(60), "{proof:?}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_proved_begin_409_removes_a_result_and_its_ledger_copy_and_asks_for_nothing_more() {
+    let mut rig = Rig::new();
+    let seq = rig.result(1, DATA).await;
+    rig.sim.queue(Route::Begin, problem(409, None));
+    rig.start();
+    rig.until(|s| s.abandoned == 1).await;
+    rig.settle().await;
+    let counters = rig.counters();
+    assert_eq!(
+        (counters.passed_over, counters.retries, counters.delivered),
+        (0, 0, 0)
+    );
+    assert!(rig.pending().await.is_empty());
+    assert!(!rig.object_file(seq).exists(), "the ledger's copy went");
+    use Route::*;
+    assert_eq!(routes_of(&rig.sim), [Challenge, Session, Begin]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_proved_begin_409_removes_a_log_entry_and_leaves_its_file_and_the_servers_object() {
+    let mut rig = Rig::new();
+    rig.start();
+    rig.result(1, DATA).await;
+    rig.until(|s| s.delivered == 1).await;
+    rig.sim.queue(Route::Begin, problem(409, None));
+    rig.comm(2, b"log bytes").await;
+    rig.until(|s| s.abandoned == 1).await;
+    rig.settle().await;
+    assert!(rig.pending().await.is_empty());
+    assert_eq!(
+        rig.comm_path(2).metadata().unwrap().len(),
+        9,
+        "the file stays"
+    );
+    assert_eq!(rig.sim.begins(), ["job-1/result", "job-2/commLog"]);
+    assert_eq!(rig.sim.count(Route::Status), 1, "nothing after the 409");
+    assert_eq!(rig.sim.object("job-1", "result").as_deref(), Some(DATA));
+    assert_eq!(rig.sim.row_state("job-1", "result"), Some("finished"));
+    assert_eq!(rig.counters().passed_over, 0);
 }
 
 // R11

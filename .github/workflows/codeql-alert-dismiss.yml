@@ -4,13 +4,12 @@ name: CodeQL alert dismiss
 # sessions cannot write code scanning alerts, but they can start this workflow; the
 # codeql-alerts skill starts it only with alerts the maintainer approved in the project. The
 # input is public (it shows in the run on this public repository), so it carries only alert
-# numbers, reasons and short comments; a "won't fix" dismissal takes the fixed comment below and
-# is refused for high or critical alerts, which the maintainer dismisses in the Security tab.
+# numbers, reasons and short comments. "Won't fix" is not accepted: it would say publicly that a
+# real weakness stays, so the maintainer dismisses those in the Security tab.
 #
-# Input `alerts`: a JSON array of {"number": <n>, "reason": "false positive" | "used in tests" |
-# "won't fix", "comment": "<at most 280 characters>"}; "comment" is required for the first two
-# reasons and must be left out for "won't fix". At most 50 entries. Every entry is checked before
-# any alert is dismissed; one bad entry dismisses nothing.
+# Input `alerts`: a JSON array of {"number": <n>, "reason": "false positive" | "used in tests",
+# "comment": "<1 to 280 characters>"}, at most 50 entries. Every entry is checked before any
+# alert is dismissed; one bad entry dismisses nothing.
 on:
   workflow_dispatch:
     inputs:
@@ -51,18 +50,16 @@ jobs:
                 type == "object"
                 and ((keys - ["number", "reason", "comment"]) | length) == 0
                 and (.number | type == "number" and . >= 1 and . == floor)
-                and (.reason == "false positive" or .reason == "used in tests"
-                     or .reason == "won'"'"'t fix")
-                and (if .reason == "won'"'"'t fix" then has("comment") | not
-                     else (.comment | type == "string"
-                           and (gsub("\\s"; "") | length) > 0
-                           and length <= 280) end))' entries.json > /dev/null; then
+                and (.reason == "false positive" or .reason == "used in tests")
+                and (.comment | type == "string"
+                     and (gsub("\\s"; "") | length) > 0
+                     and length <= 280))' entries.json > /dev/null; then
             echo "::error::The alerts input is not a valid list of entries (see the workflow file)."
             exit 1
           fi
 
-          # Each alert must be an open CodeQL alert on main. A "won't fix" alert must not be high
-          # or critical. Only the number and the outcome are logged, never the alert's details.
+          # Each alert must be an open CodeQL alert on main. Only the number and the outcome are
+          # logged, never the alert's details.
           bad=0
           for n in $(jq -r '.[].number' entries.json); do
             if ! gh api "repos/$REPO/code-scanning/alerts/$n" > alert.json 2> /dev/null; then
@@ -70,15 +67,10 @@ jobs:
               bad=1
               continue
             fi
-            reason=$(jq -r --argjson n "$n" '.[] | select(.number == $n) | .reason' entries.json)
-            problem=$(jq -r --arg reason "$reason" '
+            problem=$(jq -r '
               if .state != "open" then "not open"
               elif .tool.name != "CodeQL" then "not a CodeQL alert"
               elif .most_recent_instance.ref != "refs/heads/main" then "not an alert on main"
-              elif $reason == "won'"'"'t fix"
-                   and (.rule.security_severity_level == "high"
-                        or .rule.security_severity_level == "critical")
-                then "high or critical; dismiss it as won'"'"'t fix in the Security tab"
               else "" end' alert.json)
             if [ -n "$problem" ]; then
               echo "::error::Alert $n: $problem."
@@ -93,9 +85,7 @@ jobs:
           set -euo pipefail
           jq -c '.[]' entries.json | while read -r entry; do
             n=$(jq -r .number <<< "$entry")
-            jq -c '{state: "dismissed", dismissed_reason: .reason,
-                    dismissed_comment: (.comment
-                      // "Dismissed with the maintainer'"'"'s approval (ADR-527).")}' \
+            jq -c '{state: "dismissed", dismissed_reason: .reason, dismissed_comment: .comment}' \
               <<< "$entry" > body.json
             gh api -X PATCH "repos/$REPO/code-scanning/alerts/$n" --input body.json > /dev/null
             echo "Alert $n dismissed."

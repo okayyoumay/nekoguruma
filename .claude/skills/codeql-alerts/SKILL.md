@@ -144,8 +144,8 @@ report:
 - the PR opened, with its alert number and rule;
 - each newly skipped alert with its reason. For an alert you recommend dismissing, write it as
   a question answerable in a word, with the recommended dismissal reason; an approved alert is
-  dismissed as "Dismiss" describes. A high or critical alert recommended as won't fix is the
-  maintainer's to dismiss in the repository's Security tab;
+  dismissed as "Dismiss" describes. An alert recommended as won't fix is the maintainer's to
+  dismiss in the repository's Security tab;
 - the `private` alerts this session has not reported before, with the verdict for each, and
   `private_total` with how many high or critical alerts the payload left out (ADR-246);
 - the number of open alerts (`total`);
@@ -164,9 +164,8 @@ The workflow's input is public, since the run shows it on this public repository
 - **false positive** and **used in tests** carry a comment of at most 280 characters that says
   in a sentence why the alert is not a problem (e.g. "Test module; the pointer comes from a
   live Vec in the same test."). It must not describe a weakness;
-- **won't fix** carries no comment: the workflow writes a fixed one, and the reasoning stays in
-  the project. The workflow refuses won't fix for a high or critical alert; those stay with the
-  maintainer (Report).
+- **won't fix** never goes through the workflow, which refuses it: it would say publicly that a
+  real weakness stays. The maintainer dismisses it in the Security tab (Report).
 
 Start it on `main` with the approved alerts as one JSON array:
 
@@ -176,6 +175,6 @@ gh api -X POST repos/okayyoumay/nekoguruma/actions/workflows/codeql-alert-dismis
 ```
 
 The workflow checks every entry before it dismisses any (an open CodeQL alert on `main`, a
-known reason, the comment rule above), then starts "CodeQL alert hand-off", whose payload
+reason of the two above with its comment), then starts "CodeQL alert hand-off", whose payload
 starts the next run. Read the run's result (`actions/workflows/codeql-alert-dismiss.yml/runs`
 and its jobs) and tell the maintainer which alerts it dismissed, or why it dismissed none.

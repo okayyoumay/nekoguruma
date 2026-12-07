@@ -1,4 +1,4 @@
-# ADR-527: Approved CodeQL Dismissals Go Through a Workflow, With Comments That Disclose No Weakness
+# ADR-527: Approved CodeQL Dismissals Go Through a Workflow, and Won't Fix Stays Manual
 
 **Date:** 2026-12-07
 **Status:** Accepted
@@ -27,11 +27,12 @@ judgement is wrong), and much for "won't fix", which admits a real weakness that
    answer to the report that recommended them; the approval is asked for each report, never
    assumed for a category.
 2. **Comments by reason.** "False positive" and "used in tests" carry a short comment (at most
-   280 characters, GitHub's limit) saying why the alert is not a problem. "Won't fix" carries
-   only a fixed comment naming this ADR; its reasoning stays in the project.
-3. **High and critical won't fix stays manual.** The workflow refuses "won't fix" for a high or
-   critical alert; the maintainer dismisses those in the Security tab. ADR-246 item 3 still
-   holds: nothing public describes a real weakness that outside input may reach.
+   280 characters, GitHub's limit) saying why the alert is not a problem, and nothing that
+   describes a weakness.
+3. **Won't fix stays manual.** The workflow refuses "won't fix" at any severity: even with a
+   fixed comment, a dismissal by a public run says that a real weakness stays. The maintainer
+   dismisses those in the Security tab, and the reasoning stays in the project. ADR-246 item 3
+   still holds: nothing public describes a real weakness that outside input may reach.
 4. **All or nothing on input.** The workflow checks every entry (a well-formed list, a known
    reason, the comment rule, an open CodeQL alert on `main`) before it dismisses any, logs only
    alert numbers and outcomes, and then starts "CodeQL alert hand-off" so the next run sees the
@@ -43,13 +44,16 @@ judgement is wrong), and much for "won't fix", which admits a real weakness that
   credential, so the token never reaches GitHub.
 - **Dismiss "used in tests" without asking.** Rejected for now: the verdict is the session's,
   and a wrong one would hide a real alert with no one having looked at it.
+- **"Won't fix" through the workflow with a fixed comment** (or only for alerts below high).
+  Rejected by the maintainer: a public run that dismisses an alert as "won't fix" admits a
+  known, unfixed weakness at that place, whatever the comment says.
 - **A per-alert comment for every reason.** Rejected for "won't fix", which would publish the
   reasoning behind a known, unfixed weakness.
 
 ## Consequences
 
 - The maintainer's part shrinks to answering the report; the dismissal and the next hand-off
-  follow without a visit to the Security tab, except for high or critical "won't fix".
+  follow without a visit to the Security tab, except for "won't fix".
 - Anyone with write access can start the workflow, as they could dismiss alerts in the Security
   tab; the workflow adds no access that write access did not already give.
 - A dismissal reason chosen wrongly is undone by reopening the alert in the Security tab.

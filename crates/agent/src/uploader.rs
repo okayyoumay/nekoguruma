@@ -7,7 +7,7 @@
 //! - [`part_url`]: the host rule a part URL must meet before the agent sends a byte to it
 //!   (ADR-493 item 13)
 //! - [`routes`]: the four routes' requests and strict answers, and how each answer is classified
-//!   for the loop: deliver, retry, pass over, or exchange a new token
+//!   for the loop: deliver, retry, pass over, abandon, or exchange a new token
 //!
 //! - [`source`]: the check that an entry's bytes are what it recorded, and the reader of a part
 //! - [`transfer`]: one attempt on one entry (ADR-495 item 5)
@@ -17,7 +17,8 @@
 //! the only writer of the back-off, the session token and the ledger's removals. It exchanges a
 //! token only while an entry is pending, repeats a request once after a 401, passes over an entry
 //! the server refuses (it is tried again on every pass), sets one aside when its completion fails
-//! twice in a row, and abandons only one whose source it proved broken (ADR-495 items 5 to 10).
+//! twice in a row, and abandons only one whose source it proved broken or whose begin the server
+//! refused with a proved 409 (ADR-495 items 5 to 10, ADR-526 item 7).
 //! A refusal, an abandon and a set-aside are warned once per entry and class and counted in the
 //! [`Status`] (item 11); the routes, the client and the source never log. A token, a URL and a
 //! body are never put in an error or a log line.
@@ -191,7 +192,8 @@ pub struct Status {
     pub delivered: u64,
     /// Times an entry was passed over for the server's refusal or a ledger write.
     pub passed_over: u64,
-    /// Entries removed because their source was proved broken.
+    /// Entries removed because their source was proved broken or the server's proved 409 of begin
+    /// ended them.
     pub abandoned: u64,
     /// Entries set aside until a restart (a completion that failed twice in a row).
     pub set_aside: u64,
@@ -525,9 +527,9 @@ impl Worker {
                     self.count(|s| s.delivered += 1);
                 }
             }
-            Outcome::Abandon(class) => {
+            Outcome::Abandon(class, status) => {
                 if self.remove(job, Removal::Abandon).await {
-                    self.warn(job, class, None);
+                    self.warn(job, class, status);
                     self.count(|s| s.abandoned += 1);
                 }
             }
@@ -559,10 +561,9 @@ impl Worker {
 
     /// Takes the entry out of the ledger. When that fails and the entry is still pending, it is
     /// passed over and the next wait is owed: the next pass's begin answers `finished` again (or
-    /// the source check abandons again) and the removal is retried at the back-off's pace with
-    /// no byte sent; `false` then. An entry the
-    /// failed write already removed from memory needs nothing more: the reopen at the loop's top
-    /// settles the file.
+    /// its proved 409 comes again, or the source check abandons again) and the removal is retried
+    /// at the back-off's pace with no byte sent; `false` then. An entry the failed write already
+    /// removed from memory needs nothing more: the reopen at the loop's top settles the file.
     async fn remove(&mut self, job: &Pending, how: Removal) -> bool {
         let seq = job.entry.seq;
         let removed = match how {

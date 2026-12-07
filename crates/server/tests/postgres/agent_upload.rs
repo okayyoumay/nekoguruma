@@ -1007,6 +1007,164 @@ async fn a_requested_log_is_stored_up_to_its_last_line_and_an_unrequested_one_is
     fx.finish().await;
 }
 
+/// ADR-526 item 7: a log whose job and generation already have a `finished` row of another
+/// declaration is answered 409 by begin, which the agent takes as the end of the entry: its ledger
+/// entry is removed, its file is left, and the stored object is the first one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_that_changed_after_its_first_one_was_stored_is_abandoned_not_passed_over() {
+    let fx = Fixture::new().await;
+    let first = content(5, 3_000);
+    let second = content(6, 4_000);
+    let first_file = fx.env.home.path().join("first.log");
+    let second_file = fx.env.home.path().join("second.log");
+    std::fs::write(&first_file, &first).unwrap();
+    std::fs::write(&second_file, &second).unwrap();
+
+    assert_eq!(fx.enqueue("commLog", &first_file).await, 1);
+    let len_with_first = fx.ledger_len();
+    let mut agent = fx.start_agent("connect-1.log");
+    // The row is finished before the agent's ledger drops the entry, and a stop that ends the
+    // agent in between (as it does on Windows) would leave the entry, whose bytes the next
+    // enqueue then refuses: wait for both.
+    fx.until(
+        "the first log to be finished and delivered",
+        &mut agent,
+        || async {
+            matches!(fx.row("commLog").await, Some((state, ..)) if state == "finished")
+                && fx.ledger_len() < len_with_first
+        },
+    )
+    .await;
+    let status = agent.stop().await;
+    if cfg!(unix) {
+        assert_eq!(status, Some(0), "{}", agent.log_text());
+    }
+
+    // The same job and generation again, with other bytes: begin answers 409.
+    assert_eq!(fx.enqueue("commLog", &second_file).await, 2);
+    let len_with_entry = fx.ledger_len();
+    let mut agent = fx.start_agent("connect-2.log");
+    fx.until("the entry to leave the ledger", &mut agent, || async {
+        fx.ledger_len() < len_with_entry
+    })
+    .await;
+    let status = agent.stop().await;
+    if cfg!(unix) {
+        assert_eq!(status, Some(0), "{}", agent.log_text());
+    }
+
+    // The entry is gone for good, the file is where it was, and the server still has the first.
+    assert_eq!(std::fs::read(&second_file).unwrap(), second);
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT state, digest FROM job_objects WHERE job_id = $1::uuid AND kind = 'commLog'",
+    )
+    .bind(&fx.job)
+    .fetch_all(&fx.world.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, [("finished".to_owned(), hex(&sha256(&first)))]);
+    let (_, key) = fx.upload_of("commLog").await;
+    assert!(read_all(&fx.store, &key).await.unwrap() == first);
+    // A number is never reused: the next entry is the third, so no entry of the ledger was
+    // left behind to be answered with its own number.
+    assert_eq!(fx.enqueue("commLog", &second_file).await, 3);
+    fx.finish().await;
+}
+
+/// ADR-526 item 1: an `open` row of the same job and generation with another declaration is
+/// replaced by the agent's begin, and the new object is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_that_changed_while_its_upload_was_open_replaces_the_open_row_and_is_stored() {
+    let fx = Fixture::new().await;
+    let first = content(7, 3_000);
+    let second = content(8, 4_000);
+    let first_file = fx.env.home.path().join("first.log");
+    let second_file = fx.env.home.path().join("second.log");
+    std::fs::write(&first_file, &first).unwrap();
+    std::fs::write(&second_file, &second).unwrap();
+
+    // The store gives no part URL: the row is begun and stays open.
+    fx.gate.refuse_from.store(1, Ordering::SeqCst);
+    assert_eq!(fx.enqueue("commLog", &first_file).await, 1);
+    let mut agent = fx.start_agent("connect-1.log");
+    fx.until("the first part to be asked for", &mut agent, || async {
+        match fx.row("commLog").await {
+            Some((_, key, _)) => fx.gate.refused_for(&key) >= 1,
+            None => false,
+        }
+    })
+    .await;
+    agent.kill();
+    let (state, ..) = fx.row("commLog").await.unwrap();
+    assert_eq!(state, "open");
+
+    // The first log's file goes while the agent is down: the next run's source check abandons the
+    // entry, and its row stays open on the server.
+    let len_with_entry = fx.ledger_len();
+    std::fs::remove_file(&first_file).unwrap();
+    fx.gate.refuse_from.store(0, Ordering::SeqCst);
+    let mut agent = fx.start_agent("connect-2.log");
+    fx.until(
+        "the abandoned entry to leave the ledger",
+        &mut agent,
+        || async { fx.ledger_len() < len_with_entry },
+    )
+    .await;
+    let status = agent.stop().await;
+    if cfg!(unix) {
+        assert_eq!(status, Some(0), "{}", agent.log_text());
+    }
+    let (state, ..) = fx.row("commLog").await.unwrap();
+    assert_eq!(state, "open");
+
+    // The changed log is a new entry for the same job and generation, with a number of its own.
+    assert_eq!(fx.enqueue("commLog", &second_file).await, 2);
+    let mut agent = fx.start_agent("connect-3.log");
+    fx.until("the changed log to be finished", &mut agent, || async {
+        let finished: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM job_objects \
+             WHERE job_id = $1::uuid AND kind = 'commLog' AND state = 'finished'",
+        )
+        .bind(&fx.job)
+        .fetch_one(&fx.world.pool)
+        .await
+        .unwrap();
+        finished == 1
+    })
+    .await;
+    let status = agent.stop().await;
+    if cfg!(unix) {
+        assert_eq!(status, Some(0), "{}", agent.log_text());
+    }
+
+    let mut rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT state, digest FROM job_objects WHERE job_id = $1::uuid AND kind = 'commLog'",
+    )
+    .bind(&fx.job)
+    .fetch_all(&fx.world.pool)
+    .await
+    .unwrap();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            ("failed".to_owned(), hex(&sha256(&first))),
+            ("finished".to_owned(), hex(&sha256(&second)))
+        ]
+    );
+    let finished_key: String = sqlx::query_scalar(
+        "SELECT storage_key FROM job_objects \
+         WHERE job_id = $1::uuid AND kind = 'commLog' AND state = 'finished'",
+    )
+    .bind(&fx.job)
+    .fetch_one(&fx.world.pool)
+    .await
+    .unwrap();
+    let key = ObjectKey::parse(&finished_key).unwrap();
+    assert!(read_all(&fx.store, &key).await.unwrap() == second);
+    fx.finish().await;
+}
+
 /// What the first run may have asked for before the cut: parts 1 and 2 (a failed attempt may
 /// have asked again), never part 3, which comes after the cut part.
 fn first_run_asked_only_up_to_the_cut_part(asked: &[u16]) -> bool {

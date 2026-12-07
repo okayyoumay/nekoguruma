@@ -25,8 +25,9 @@ pub(super) enum Outcome {
     Stopped,
     /// The server has the object: the entry is removed.
     Delivered,
-    /// The agent proved the source broken (the word names how): the entry is removed.
-    Abandon(&'static str),
+    /// The entry can never be delivered: the agent proved its source broken, or the server
+    /// refused its begin for good (the word names which): the entry is removed.
+    Abandon(&'static str, Option<u16>),
     /// Try again after the back-off.
     Retry(&'static str, Option<u16>),
     /// Leave the entry for this pass.
@@ -112,6 +113,10 @@ impl Worker {
                 }
                 Err(failure) => failure,
             };
+            if failure.class == Class::Abandon {
+                // A proved answer, though not a result the caller gets.
+                self.holder.proved();
+            }
             if failure.class == Class::Reauthenticate
                 && self.holder.unauthorized(&mut repeated, &mut failure)
             {
@@ -142,6 +147,7 @@ impl Worker {
             Stray::Exchange => Outcome::Retry("exchange", None),
             Stray::Failure(failure) => match failure.class {
                 Class::PassOver => Outcome::PassOver(failure.why, failure.status),
+                Class::Abandon => Outcome::Abandon(failure.why, failure.status),
                 Class::Retry | Class::Reauthenticate | Class::Unproven => {
                     Outcome::Retry(failure.why, failure.status)
                 }
@@ -177,7 +183,7 @@ async fn steps(w: &mut Worker, job: &Pending) -> Result<Outcome, Stray> {
             Verdict::Verified => {
                 w.verified.insert(seq);
             }
-            Verdict::Broken(why) => return Ok(Outcome::Abandon(why)),
+            Verdict::Broken(why) => return Ok(Outcome::Abandon(why, None)),
             Verdict::Transient => return Ok(Outcome::Retry("source-read", None)),
             Verdict::Stopped => return Err(Stray::Stopped),
         }

@@ -255,13 +255,37 @@ async fn begin_refuses_bodies_the_route_does_not_promise() {
 
 #[tokio::test(start_paused = true)]
 async fn begin_classifies_every_other_status() {
-    let mut table = unpromised_statuses();
-    table.push((409, Class::PassOver));
-    for (status, class) in table {
+    for (status, class) in unpromised_statuses() {
         let (routes, _) = with_reply(Served::new(status, r#"{"title":"x"}"#));
         let got = routes.begin("t", &declared(1)).await.unwrap_err();
         assert_eq!(got.class, class, "{status}");
         assert_eq!(got.status, Some(status));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_proved_begin_409_is_abandon_whatever_its_body_says() {
+    for body in [r#"{"title":"x","status":409}"#, "{}", "not json", ""] {
+        let (routes, _) = with_reply(Served::new(409, body));
+        let got = routes.begin("t", &declared(1)).await.unwrap_err();
+        assert!(is_failure(
+            &got,
+            Class::Abandon,
+            "begin-conflict",
+            Some(409)
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unproved_begin_409_is_unproven() {
+    for proof in crate::uploader::fake::Proof::UNPROVED {
+        let (routes, _) = with_reply(Served::new(409, r#"{"title":"x"}"#).with(proof));
+        let got = routes.begin("t", &declared(1)).await.unwrap_err();
+        assert!(
+            is_failure(&got, Class::Unproven, "unproven", Some(409)),
+            "{proof:?}"
+        );
     }
 }
 
@@ -818,11 +842,11 @@ async fn the_proof_is_checked_before_the_shape_of_the_body() {
 }
 
 /// R9, R10: the statuses that are not results are classed by status whatever proof they carry,
-/// valid, missing, doubled or garbled, and a begin 409 and a part URL 409 are among them.
+/// valid, missing, doubled or garbled, and a part URL 409 is among them (begin's 409 is a result,
+/// ADR-526).
 #[tokio::test(start_paused = true)]
 async fn statuses_that_are_not_results_are_classed_by_status_not_checked() {
-    let mut table = unpromised_statuses();
-    table.push((409, Class::PassOver));
+    let table = unpromised_statuses();
     for proof in [
         Proof::Valid,
         Proof::Missing,

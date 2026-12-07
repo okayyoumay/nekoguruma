@@ -186,7 +186,8 @@ impl FetchError {
 
     fn of(failure: &Failure) -> Self {
         match failure.class {
-            Class::PassOver => FetchError::Refused {
+            // `Abandon` is begin's alone; the download route never gives it.
+            Class::PassOver | Class::Abandon => FetchError::Refused {
                 why: failure.why,
                 status: failure.status,
             },

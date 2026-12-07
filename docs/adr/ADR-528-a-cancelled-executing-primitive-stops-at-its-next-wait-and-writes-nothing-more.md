@@ -1,4 +1,4 @@
-# ADR-527: A Cancelled Executing Primitive Stops at Its Next Wait and Writes Nothing More
+# ADR-528: A Cancelled Executing Primitive Stops at Its Next Wait and Writes Nothing More
 
 **Date:** 2026-12-07
 **Status:** Accepted

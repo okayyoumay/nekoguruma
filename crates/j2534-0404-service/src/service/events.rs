@@ -7199,7 +7199,7 @@ fn take_cancel_mark(
 }
 
 /// Whether an executing, cancellable primitive must write nothing more
-/// (ADR-527): its `CancelComPrimitive` mark is set (taken here), or the
+/// (ADR-528): its `CancelComPrimitive` mark is set (taken here), or the
 /// primitive is no longer in `primitives` because a teardown of its link
 /// (`cancel_link_cops`) already ended it and reported `PduCopstCancelled`.
 /// Locks `logical_links`, then `primitives` (ADR-118).
@@ -7417,7 +7417,7 @@ async fn isotp_send(
                 }
                 // Honour in-flight cancellation, mirroring
                 // wait_for_expected_response; a teardown of the link ends the
-                // wait too (ADR-527).
+                // wait too (ADR-528).
                 if cancellable && cop_must_stop(ctx, cll_handle, cop_handle).await {
                     return Err(TxFailure::Cancelled);
                 }
@@ -7592,7 +7592,7 @@ async fn isotp_send(
             if !st_delay.is_zero() {
                 tokio::time::sleep(st_delay).await;
             }
-            // ADR-527: a cancel (or a teardown of this link) seen during the
+            // ADR-528: a cancel (or a teardown of this link) seen during the
             // STmin wait, or while the dispatch above ran, stops the block
             // before the next ConsecutiveFrame reaches the wire.
             if cancellable && cop_must_stop(ctx, cll_handle, cop_handle).await {
@@ -17942,7 +17942,7 @@ async fn wait_for_expected_response_inner(
                             // mark here: after each chunk it checks for a
                             // cancel or a link teardown and, if one is seen,
                             // ends the sleep early and skips the retransmit
-                            // (ADR-527); the receive loop's bottom check
+                            // (ADR-528); the receive loop's bottom check
                             // then takes the mark. The ceiling check below
                             // also breaks early, but only applies when
                             // `match_reset_ceiling` is `Some`, i.e. for
@@ -17958,7 +17958,7 @@ async fn wait_for_expected_response_inner(
                                 let step = chunk.min(remaining);
                                 tokio::time::sleep(step).await;
                                 remaining -= step;
-                                // ADR-527: a cancel, or a teardown of this
+                                // ADR-528: a cancel, or a teardown of this
                                 // link, ends the wait and skips the
                                 // retransmit; the loop-bottom check below
                                 // takes the mark and emits the one status.
@@ -18042,7 +18042,7 @@ async fn wait_for_expected_response_inner(
                         if ceiling_already_elapsed() {
                             skip_retransmit = true;
                         }
-                        // ADR-527: a cancel that landed during the last
+                        // ADR-528: a cancel that landed during the last
                         // chunk's tester-present dispatch, or with
                         // `request_time_ms == 0`, is not yet seen by the
                         // in-loop check; the loop bottom stays the one place

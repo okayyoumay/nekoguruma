@@ -54,7 +54,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-050](ADR-050-tx-message-id-header-construction-from-comparams.md) | Construct TX Message ID/Header from ComParams and UniqueRespIdTable | Accepted (KWP/ISO14230 header-composition shape superseded by ADR-166) | `j2534-0404-service` tx_header, rpc_primitive |
 | [ADR-051](ADR-051-iso15765-resultdata-header-in-extra-info.md) | Split Protocol Header/Footer Bytes into ResultData.extra_info, not data_bytes | Accepted (RX-direction K-line parsing extended for CARB address mode by ADR-167; J1850 RX footer row narrowly superseded by ADR-171) | `j2534-0404-service` service, events, rpc_primitive |
 | [ADR-052](ADR-052-loopback-bind-family-fallback.md) | Loopback gRPC Binding Tolerates a Missing IPv4/IPv6 Address Family | Accepted | `vci-service-launcher` vci_server |
-| [ADR-053](ADR-053-pdu-cop-ctrl-data-cycles.md) | PDU_COP_CTRL_DATA Cycle Semantics for CoptSendrecv (Time / NumSendCycles / NumReceiveCycles) | Accepted (NumReceiveCycles = -1 receive-phase decision superseded by ADR-100; an executing send-receive stops at its next wait on a cancel, ADR-527) | `j2534-0404-service` rpc_primitive, events, service |
+| [ADR-053](ADR-053-pdu-cop-ctrl-data-cycles.md) | PDU_COP_CTRL_DATA Cycle Semantics for CoptSendrecv (Time / NumSendCycles / NumReceiveCycles) | Accepted (NumReceiveCycles = -1 receive-phase decision superseded by ADR-100; an executing send-receive stops at its next wait on a cancel, ADR-528) | `j2534-0404-service` rpc_primitive, events, service |
 | [ADR-054](ADR-054-cp-request-addr-mode-functional-addressing.md) | Build Functional (Broadcast) Addressing from CP_RequestAddrMode | Accepted | `j2534-0404-service` tx_header, rpc_primitive |
 | [ADR-055](ADR-055-iso15765-functional-addressing-single-frame-only.md) | Reject Functionally Addressed ISO15765 Requests That Don't Fit a Single Frame | Accepted | `j2534-0404-service` tx_header, rpc_primitive |
 | [ADR-056](ADR-056-p2star-rc78-and-p3-can-context-wiring.md) | CP_P2Star Drives RC78 Handling; CP_P3Phys/CP_P3Func Reachable for CAN | Accepted | `j2534-0404-service` service, comparam_defaults, comparam_support, names, rpc_link |
@@ -88,7 +88,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-084](ADR-084-tester-present-immediate-first-send.md) | CP_TesterPresentSendType=1 Sends Its First Frame Immediately on Arm/Re-arm | Accepted | `j2534-0404-service` service, events, rpc_primitive |
 | [ADR-085](ADR-085-copstopcomm-transmits-non-empty-cop-data.md) | CoptStopcomm Non-Empty cop_data Transmits a Final Fire-and-Forget Message | Accepted | `j2534-0404-service` service, rpc_primitive, events |
 | [ADR-086](ADR-086-connection-generation-distinguishes-reconnect-from-continuous-connection.md) | `connect_generation` Distinguishes a Same-Channel Reconnect from a Continuous Connection | Accepted (amended by ADR-100) | `j2534-0404-service` service, rpc_link, rpc_primitive, events |
-| [ADR-087](ADR-087-copstopcomm-final-message-receive-phase.md) | CoptStopcomm's Final Message Gains a Bounded, Non-Cancellable Receive Phase | Accepted (amends ADR-085; amended by ADR-100; the note that the chunked request-time sleep leaves send-receive timing unchanged is corrected by ADR-527) | `j2534-0404-service` service, rpc_primitive, events |
+| [ADR-087](ADR-087-copstopcomm-final-message-receive-phase.md) | CoptStopcomm's Final Message Gains a Bounded, Non-Cancellable Receive Phase | Accepted (amends ADR-085; amended by ADR-100; the note that the chunked request-time sleep leaves send-receive timing unchanged is corrected by ADR-528) | `j2534-0404-service` service, rpc_primitive, events |
 | [ADR-088](ADR-088-tester-present-reqrsp-response-discard.md) | CP_TesterPresentReqRsp Discards the ECU's Tester-Present Response | Accepted (amended twice; mode-0 scoping superseded by ADR-093; extended by ADR-099; precedence rule superseded by ADR-100; the end of the discard window of a send that expects an answer superseded by ADR-419) | `j2534-0404-service` service, events |
 | [ADR-089](ADR-089-sanitize-library-load-error-messages.md) | Sanitize Library-Construction/Registry Error Messages (No Raw Filesystem Path / OS Error Text) | Accepted | `iso22900-service` error.rs, `j2534-0404-service` error.rs |
 | [ADR-093](ADR-093-tester-present-unified-software-dispatch.md) | Tester-Present Unified Software Dispatch (Mode 0 Drops PassThruStartPeriodicMsg), and CP_TesterPresentReqRsp-Aware P3 Gap Classification | Accepted (extended by ADR-099; send stamp made correct by ADR-419) | `j2534-0404-service` service, rpc_primitive, events, rpc_link, rpc_misc |
@@ -517,7 +517,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-525](ADR-525-three-cosmetic-lints-are-adopted-after-stage-3.md) | Three Cosmetic Lints Are Adopted After Stage 3 | Accepted | `Cargo.toml` (`[workspace.lints]`); ADR-502 |
 | [ADR-526](ADR-526-begin-replaces-an-open-upload-of-another-declaration.md) | Begin Replaces an Open Upload of Another Declaration | Accepted | design 5.2, 14.3, `crates/server` (`uploads.rs`), `api/openapi.yaml`, `db/README.md`; amends ADR-493 items 3, 15, 17 and 30, ADR-508 item 3 |
 | [ADR-527](ADR-527-approved-codeql-dismissals-go-through-a-workflow.md) | Approved CodeQL Dismissals Go Through a Workflow, and Won't Fix Stays Manual | Accepted | `.github/workflows/codeql-alert-dismiss.yml`, `.claude/skills/codeql-alerts` |
-| [ADR-527](ADR-527-a-cancelled-executing-primitive-stops-at-its-next-wait-and-writes-nothing-more.md) | A Cancelled Executing Primitive Stops at Its Next Wait and Writes Nothing More | Accepted | `j2534-0404-service` events, rpc_primitive; extends ADR-053; corrects a note of ADR-087 |
+| [ADR-528](ADR-528-a-cancelled-executing-primitive-stops-at-its-next-wait-and-writes-nothing-more.md) | A Cancelled Executing Primitive Stops at Its Next Wait and Writes Nothing More | Accepted | `j2534-0404-service` events, rpc_primitive; extends ADR-053; corrects a note of ADR-087 |
 
 ## Status Legend
 
@@ -548,12 +548,12 @@ the predecessor repository these ADRs came from.
 ### COP Lifecycle & Status
 - ADR-002
 - ADR-021 (superseded by ADR-117)
-- ADR-053 (an executing send-receive stops at its next wait on a cancel, ADR-527)
+- ADR-053 (an executing send-receive stops at its next wait on a cancel, ADR-528)
 - ADR-058
 - ADR-059
 - ADR-085
 - ADR-086
-- ADR-087 (the note that the chunked request-time sleep leaves send-receive timing unchanged is corrected by ADR-527)
+- ADR-087 (the note that the chunked request-time sleep leaves send-receive timing unchanged is corrected by ADR-528)
 - ADR-111
 - ADR-112 (the module handle in events is the selected one on a worker started with a label, ADR-281)
 - ADR-117 (A2-24 SubscribeEvent gap closed by ADR-118)
@@ -565,7 +565,7 @@ the predecessor repository these ADRs came from.
 - ADR-182
 - ADR-204 (`cop_tag` added to `StartComPrimitiveRequest`/`EventItem`)
 - ADR-205 (hardens ADR-204's `cop_tag` correctness invariant: capture at liveness, never look up at emission; Decision item 1's operational definition sharpened, round 5, to also cover the entry-absence-flattened-into-tag-absence idiom and checking liveness after an irreversible side effect)
-- ADR-527
+- ADR-528
 
 ### Response Matching & Binding
 - ADR-003

@@ -4996,7 +4996,7 @@ impl J2534Service {
                 // execute after StopComm is processed.  Every primitive of the
                 // link is marked except the StopComm itself and the TP2.0
                 // broadcast-periodic one, an executing primitive included: it
-                // sees the mark at its next wait and ends Cancelled (ADR-527).
+                // sees the mark at its next wait and ends Cancelled (ADR-528).
                 // The poll task emits PduCopstCancelled for each queued item it
                 // dequeues, before reaching the StopComm item.
                 //
@@ -5886,7 +5886,7 @@ impl J2534Service {
         // gap, a delay primitive, the tester-present dispatch before each
         // STmin check, an STmin step or the RC21/RC23 request-time wait, never
         // inside a native call), writes
-        // nothing more for it and emits the one PduCopstCancelled (ADR-527).
+        // nothing more for it and emits the one PduCopstCancelled (ADR-528).
         // A CoptStopcomm is the exception and runs on (ADR-087).
         //
         // StopComm-only exception (ADR-085 round 5): a CoptStopcomm already

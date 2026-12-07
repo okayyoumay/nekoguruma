@@ -6825,7 +6825,7 @@ async fn sendrecv_cancel_on_finished_cop_fails_again_after_owning_cll_destroyed(
     server.shutdown().await;
 }
 
-// ── Cancel of an executing send-receive (ADR-527) ────────────────────────────
+// ── Cancel of an executing send-receive (ADR-528) ────────────────────────────
 
 /// `true` when `item` is a status event of `cop`.
 fn is_status_of(item: &vci_service_interface::EventItem, cop: ComPrimitiveHandle) -> bool {
@@ -6980,7 +6980,7 @@ async fn written_count_within(
     server.backdoor.written_count(MOCK_CHANNEL_ID) >= count
 }
 
-/// ADR-527, the mark seen by a primitive waiting for responses: a send-receive
+/// ADR-528, the mark seen by a primitive waiting for responses: a send-receive
 /// that is waiting out a 3 s `CP_P2Max` ends at once on `CancelComPrimitive`,
 /// the primitive queued behind it writes its request well before that window
 /// would have ended, and the cancelled one reports exactly one terminal status.
@@ -7097,7 +7097,7 @@ async fn cancel_of_a_waiting_send_recv_frees_the_queue_at_once_on_a_raw_can_link
     cancel_of_a_waiting_send_recv_frees_the_queue(true).await;
 }
 
-/// ADR-527, software ISO-TP, before the FlowControl frame arrives: a cancel
+/// ADR-528, software ISO-TP, before the FlowControl frame arrives: a cancel
 /// ends the send at once, long before the N_Bs window, and no ConsecutiveFrame
 /// goes out.
 #[tokio::test]
@@ -7130,7 +7130,7 @@ async fn cancel_before_the_flow_control_frame_ends_a_segmented_send_at_once() {
     server.shutdown().await;
 }
 
-/// ADR-527: a cancel during the ConsecutiveFrame block of a segmented send
+/// ADR-528: a cancel during the ConsecutiveFrame block of a segmented send
 /// (STmin 127 ms) stops the block before the next frame: nothing more is
 /// written for the cancelled primitive, it reports exactly one terminal
 /// status, and the next primitive's frame follows long before the ~1.8 s the
@@ -7204,7 +7204,7 @@ async fn cancel_during_the_consecutive_frame_block_stops_the_send() {
     server.shutdown().await;
 }
 
-/// ADR-527: a `CoptStopcomm` started on the link marks the executing
+/// ADR-528: a `CoptStopcomm` started on the link marks the executing
 /// primitive too, so the ConsecutiveFrame block (STmin 127 ms) stops and the
 /// primitive ends `PduCopstCancelled` exactly once.
 #[tokio::test]
@@ -7275,7 +7275,7 @@ async fn stopcomm_start_stops_the_consecutive_frame_block_of_an_executing_send()
     server.shutdown().await;
 }
 
-/// ADR-527: a cancel during the CP_RC21RequestTime wait ends the wait and no
+/// ADR-528: a cancel during the CP_RC21RequestTime wait ends the wait and no
 /// request is written again; the primitive reports `PduCopstCancelled` within
 /// a few poll intervals instead of after the 2 s wait.
 #[tokio::test]
@@ -7365,7 +7365,7 @@ async fn cancel_during_the_rc21_request_time_wait_skips_the_retransmit() {
     server.shutdown().await;
 }
 
-/// ADR-527: a cancel followed at once by a disconnect of the same link ends
+/// ADR-528: a cancel followed at once by a disconnect of the same link ends
 /// the waiting primitive with exactly one `PduCopstCancelled`.
 #[tokio::test]
 #[serial]
@@ -7429,7 +7429,7 @@ async fn cancel_then_disconnect_at_once_reports_one_cancelled() {
     server.shutdown().await;
 }
 
-/// ADR-527: a disconnect of the sending link during the ConsecutiveFrame
+/// ADR-528: a disconnect of the sending link during the ConsecutiveFrame
 /// block, with a sibling link keeping the channel open, stops the block (the
 /// disconnect clears the cancel marks, so the block sees the primitive gone
 /// instead) and leaves exactly one terminal status.

@@ -4993,11 +4993,12 @@ impl J2534Service {
                 };
 
                 // Cancel all queued primitives for this link so they do not
-                // execute after StopComm is processed.  Primitives that are
-                // already executing are not marked here and run on (only a
-                // CancelComPrimitive on one ends it, ADR-527); the poll
-                // task emits PduCopstCancelled for each cancelled item when it
-                // dequeues it, before reaching the StopComm item.
+                // execute after StopComm is processed.  Every primitive of the
+                // link is marked except the StopComm itself and the TP2.0
+                // broadcast-periodic one, an executing primitive included: it
+                // sees the mark at its next wait and ends Cancelled (ADR-527).
+                // The poll task emits PduCopstCancelled for each queued item it
+                // dequeues, before reaching the StopComm item.
                 //
                 // Do NOT remove from primitives here: keeping the entry allows
                 // GetStatus to return PduCopstCancelled until the poll task
@@ -5881,8 +5882,10 @@ impl J2534Service {
         // the corresponding TxItem.  The poll task sends PduCopstCancelled and
         // then removes the COP from primitives.
         // If the COP is already executing, the poll task sees the mark at its
-        // next wait (a response wait, the FlowControl wait, an STmin step or
-        // the RC21/RC23 request-time wait, never inside a native call), writes
+        // next wait (a response wait, the FlowControl wait, the pre-write bus
+        // gap, a delay primitive, the tester-present dispatch before each
+        // STmin check, an STmin step or the RC21/RC23 request-time wait, never
+        // inside a native call), writes
         // nothing more for it and emits the one PduCopstCancelled (ADR-527).
         // A CoptStopcomm is the exception and runs on (ADR-087).
         //

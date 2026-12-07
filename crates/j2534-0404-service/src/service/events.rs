@@ -7234,7 +7234,10 @@ enum TxFailure {
     /// COP) — the caller must not emit any further status.
     ChannelLost,
     /// `CancelComPrimitive` arrived while the software ISO-TP driver was
-    /// waiting for a FlowControl frame; the caller emits `PduCopstCancelled`.
+    /// waiting for a FlowControl frame or pacing the ConsecutiveFrame block,
+    /// or the link was torn down there (no mark, the COP already gone from
+    /// `primitives`); the caller emits `PduCopstCancelled` through the
+    /// first-wins removal.
     /// Only ever produced when `isotp_send`'s (and, transitively,
     /// `transmit_request`'s/`transmit_request_inner`'s) `cancellable`
     /// parameter is `true` -- `false` (`handle_stop_comm`'s call site)
@@ -7412,15 +7415,11 @@ async fn isotp_send(
                 if let Some(fc) = capture.got.pop_front() {
                     break Some(fc);
                 }
-                // Honour in-flight cancellation, mirroring wait_for_expected_response.
-                if cancellable {
-                    let was_cancelled = {
-                        let mut links = ctx.logical_links.lock().await;
-                        take_cancel_mark(&mut links, cll_handle, cop_handle)
-                    };
-                    if was_cancelled {
-                        return Err(TxFailure::Cancelled);
-                    }
+                // Honour in-flight cancellation, mirroring
+                // wait_for_expected_response; a teardown of the link ends the
+                // wait too (ADR-527).
+                if cancellable && cop_must_stop(ctx, cll_handle, cop_handle).await {
+                    return Err(TxFailure::Cancelled);
                 }
                 // CP_TesterPresentSendType (either value, ADR-095 audit
                 // round): this FlowControl (N_Bs) wait can hold this poll
@@ -9470,8 +9469,8 @@ async fn handle_send_recv(cycle: SendRecvCycle, ctx: &ChannelPollCtx) -> Option<
         // First-wins through `primitives` (same gate as S2/S3 above and S4
         // below): a concurrent teardown (`cancel_link_cops` /
         // `cancel_held_tx_items`) may have already removed this COP and
-        // emitted its own CANCELLED while the ISO-TP FC-wait was still in
-        // flight -- skip in that case rather than emitting a duplicate.
+        // emitted its own CANCELLED while the ISO-TP FC-wait or the
+        // ConsecutiveFrame block was still in flight -- skip in that case rather than emitting a duplicate.
         let queue_target = resolve_queue_target(&ctx.logical_links, cll_handle).await;
         let mut prims = ctx.primitives.lock().await;
         if let Some(entry) = prims.remove(&cop_handle) {
@@ -14099,7 +14098,10 @@ async fn handle_start_comm(
                     Err(TxFailure::Cancelled) => {
                         // ADR-180 Decision 9: this arm runs no staleness
                         // check at all (the channel is fully live -- the
-                        // cancellation is client-driven, not a race), so if
+                        // cancellation is client-driven during the FC wait or
+                        // the ConsecutiveFrame block, not a race; a link
+                        // teardown that also yields `Cancelled` finds this
+                        // COP already gone from `primitives`), so if
                         // this COP's own claim already succeeded, this is
                         // unconditionally the terminating early return that
                         // must cancel it.
@@ -17935,18 +17937,17 @@ async fn wait_for_expected_response_inner(
                             // would still lie for up to the full,
                             // client-configured `request_time_ms` (Codex
                             // review, PR #92, second round of this same
-                            // finding). `cancellable: true` (`CoptSendrecv`)
-                            // is deliberately unaffected: this only drains
-                            // the marker on each chunk boundary, it never
-                            // breaks the sleep early or otherwise changes
-                            // `CoptSendrecv`'s existing timing -- the total
-                            // slept duration is identical either way (unlike
-                            // the new ceiling check below, which DOES break
-                            // early -- but only ever applies when
-                            // `match_reset_ceiling` is `Some`, i.e. only for
-                            // `cancellable: false`'s CoptStopcomm IS-MULTIPLE
-                            // caller, so `CoptSendrecv`'s timing is still
-                            // unaffected in practice).
+                            // finding). A `cancellable: true`
+                            // (`CoptSendrecv`) primitive does not drain the
+                            // mark here: after each chunk it checks for a
+                            // cancel or a link teardown and, if one is seen,
+                            // ends the sleep early and skips the retransmit
+                            // (ADR-527); the receive loop's bottom check
+                            // then takes the mark. The ceiling check below
+                            // also breaks early, but only applies when
+                            // `match_reset_ceiling` is `Some`, i.e. for
+                            // `cancellable: false`'s CoptStopcomm
+                            // IS-MULTIPLE caller.
                             let mut remaining = Duration::from_millis(request_time_ms as u64);
                             let chunk = Duration::from_millis(POLL_INTERVAL_MS);
                             while remaining > Duration::ZERO {
@@ -18039,6 +18040,17 @@ async fn wait_for_expected_response_inner(
                         // where this is simply a no-op re-confirmation of the
                         // pre-sleep check already done above.
                         if ceiling_already_elapsed() {
+                            skip_retransmit = true;
+                        }
+                        // ADR-527: a cancel that landed during the last
+                        // chunk's tester-present dispatch, or with
+                        // `request_time_ms == 0`, is not yet seen by the
+                        // in-loop check; the loop bottom stays the one place
+                        // that takes the mark and emits the status.
+                        if !skip_retransmit
+                            && cancellable
+                            && cop_stop_requested(ctx, cll_handle, cop_handle).await
+                        {
                             skip_retransmit = true;
                         }
 

@@ -7150,6 +7150,9 @@ async fn cancel_during_the_consecutive_frame_block_stops_the_send() {
     wait_for_written_count(&server, MOCK_CHANNEL_ID, 2).await;
 
     cancel_cop(&mut client, cop_a).await;
+    // The cancel has been accepted; cop_a may still write the one frame it is
+    // in the middle of, never more.
+    let written_at_cancel = server.backdoor.written_count(MOCK_CHANNEL_ID);
     let cancel_issued_at = std::time::Instant::now();
     let cop_b = client
         .start_com_primitive(StartComPrimitiveRequest {
@@ -7184,12 +7187,88 @@ async fn cancel_during_the_consecutive_frame_block_stops_the_send() {
     );
     wait_for_cop_status(&mut client, cop_b, PduComPrimitiveStatus::PduCopstFinished).await;
 
-    // The FirstFrame and one ConsecutiveFrame of the cancelled send, then the
-    // next primitive's single frame: no further ConsecutiveFrame.
-    assert_eq!(server.backdoor.written_count(MOCK_CHANNEL_ID), 3);
+    // After the cancel, at most one more ConsecutiveFrame of the cancelled send
+    // and then the next primitive's single frame, which is the last write.
+    let written = server.backdoor.written_count(MOCK_CHANNEL_ID);
+    assert!(
+        written <= written_at_cancel + 2,
+        "{written} frames written, {written_at_cancel} when the cancel returned: \
+         the cancelled send kept writing ConsecutiveFrames"
+    );
     assert_eq!(
-        server.backdoor.written_data(MOCK_CHANNEL_ID, 2),
+        server.backdoor.written_data(MOCK_CHANNEL_ID, written - 1),
         can_frame(0x7A0, &[0x03, 0x22, 0xF1, 0x90])
+    );
+
+    drop(events);
+    server.shutdown().await;
+}
+
+/// ADR-527: a `CoptStopcomm` started on the link marks the executing
+/// primitive too, so the ConsecutiveFrame block (STmin 127 ms) stops and the
+/// primitive ends `PduCopstCancelled` exactly once.
+#[tokio::test]
+#[serial]
+async fn stopcomm_start_stops_the_consecutive_frame_block_of_an_executing_send() {
+    let server = TestServer::start_with_can_mode(Some("software-isotp")).await;
+    let mut client = server.client().await;
+    let cll = connect_soft_isotp_link(&mut client, 0x7A0, None).await;
+    let mut events = subscribe(&mut client, cll).await;
+
+    // CoptStopcomm needs a started communication.
+    let start_comm = client
+        .start_com_primitive(StartComPrimitiveRequest {
+            cop_tag: None,
+            cll_handle: Some(cll),
+            cop_type: vci_service_interface::ComOperationType::CoptStartcomm as i32,
+            cop_data: vec![],
+            cop_ctrl_data: None,
+        })
+        .await
+        .expect("start_com_primitive for the StartComm should succeed")
+        .into_inner()
+        .cop_handle
+        .expect("cop_handle should be present");
+    wait_for_cop_status(
+        &mut client,
+        start_comm,
+        PduComPrimitiveStatus::PduCopstFinished,
+    )
+    .await;
+
+    let cop_a = start_segmented_send(&mut client, cll).await;
+    wait_for_written_count(&server, MOCK_CHANNEL_ID, 1).await;
+    inject_fc_stmin_127(&server, 0x7A8);
+    wait_for_written_count(&server, MOCK_CHANNEL_ID, 2).await;
+
+    client
+        .start_com_primitive(StartComPrimitiveRequest {
+            cop_tag: None,
+            cll_handle: Some(cll),
+            cop_type: vci_service_interface::ComOperationType::CoptStopcomm as i32,
+            cop_data: vec![],
+            cop_ctrl_data: Some(ComPrimitiveCtrlData {
+                num_send_cycles: 1,
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("start_com_primitive for the StopComm should succeed");
+    let written_at_start = server.backdoor.written_count(MOCK_CHANNEL_ID);
+
+    expect_single_terminal(
+        &mut events,
+        cop_a,
+        PduComPrimitiveStatus::PduCopstCancelled,
+        127 + 2 * GRPC_ROUND_TRIP_OVERHEAD_CEILING_MS,
+        300,
+    )
+    .await;
+    let written = server.backdoor.written_count(MOCK_CHANNEL_ID);
+    assert!(
+        written <= written_at_start + 1,
+        "{written} frames written, {written_at_start} when the StopComm started: \
+         the send kept writing ConsecutiveFrames"
     );
 
     drop(events);
@@ -7255,8 +7334,17 @@ async fn cancel_during_the_rc21_request_time_wait_skips_the_retransmit() {
         &can_frame(0x7E8, &[0x7F, 0x22, 0x21]),
         j2534_0404::ISO15765,
     );
-    // The busy answer is taken by a poll pass and the request-time wait begins.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // The busy answer is taken by a poll pass and the request-time wait begins:
+    // its result event shows the pass has taken the frame.
+    assert!(
+        wait_for_event(&mut events, 1000, |item| matches!(
+            &item.data,
+            Some(event_item::Data::ResultData(result))
+                if result.data_bytes.ends_with(&[0x7F, 0x22, 0x21])
+        ))
+        .await,
+        "the 7F 22 21 answer should be taken as a result"
+    );
 
     cancel_cop(&mut client, cop).await;
     expect_single_terminal(

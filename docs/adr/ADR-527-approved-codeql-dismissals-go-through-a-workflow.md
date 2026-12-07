@@ -26,7 +26,7 @@ judgement is wrong), and much for "won't fix", which admits a real weakness that
    its own token. Claude starts it only with alerts the maintainer approved in the project in
    answer to the report that recommended them; the approval is asked for each report, never
    assumed for a category.
-2. **Comments by reason.** "False positive" and "used in tests" carry a short comment (at most
+2. **Comments by reason.** "False positive" and "used in tests" carry a short, non-blank comment (at most
    280 characters, GitHub's limit) saying why the alert is not a problem, and nothing that
    describes a weakness.
 3. **Won't fix stays manual.** The workflow refuses "won't fix" at any severity: even with a

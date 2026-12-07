@@ -161,7 +161,7 @@ Any session that holds such an approval may start it, not only the routine's.
 
 The workflow's input is public, since the run shows it on this public repository. So:
 
-- **false positive** and **used in tests** carry a comment of at most 280 characters that says
+- **false positive** and **used in tests** carry a non-blank comment of at most 280 characters that says
   in a sentence why the alert is not a problem (e.g. "Test module; the pointer comes from a
   live Vec in the same test."). It must not describe a weakness;
 - **won't fix** never goes through the workflow, which refuses it: it would say publicly that a

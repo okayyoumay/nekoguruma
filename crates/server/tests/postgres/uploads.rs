@@ -1792,6 +1792,24 @@ async fn a_comm_log_begin_with_another_declaration_replaces_under_a_request() {
         assert_eq!(fx.state(&upload_id(&first)).await, "failed", "{state}");
         assert_eq!(fx.state(&upload_id(&second)).await, "open", "{state}");
     }
+    // An open row with no request at all: the replacement answers 404, calls no store and the
+    // open row stays.
+    let job = fx.job().await;
+    fx.row(&job, 1, "commLog", 10, "open", PART_BYTES).await;
+    let begins = fx.wrap.calls()[0];
+    problem(
+        &fx.begin(&decl(&job, 1, "commLog", 11, &digest())).await,
+        404,
+        "no request",
+    );
+    assert_eq!(fx.wrap.calls()[0], begins, "no store call");
+    assert_eq!(
+        fx.sql(&format!(
+            "SELECT string_agg(state, ',') FROM job_objects WHERE job_id = '{job}'"
+        ))
+        .await,
+        "open"
+    );
     fx.finish().await;
 }
 
@@ -1922,6 +1940,7 @@ async fn two_begins_with_one_new_declaration_replace_the_open_upload_once() {
     let fx = Fx::new(With::Fake).await;
     let job = fx.job().await;
     let old = upload_id(&fx.begin(&result_of(&job, 10)).await);
+    let old_key = key_of(&fx, &old).await;
     fx.wrap.hold_begins(2);
     let body = result_of(&job, 11);
     let (a, b) = tokio::join!(fx.begin(&body), fx.begin(&body));
@@ -1952,6 +1971,20 @@ async fn two_begins_with_one_new_declaration_replace_the_open_upload_once() {
         fx.sql("SELECT count(*) FROM job_objects WHERE state <> 'failed'")
             .await,
         "1"
+    );
+    // The old upload is aborted once, the live row's upload never, and the loser's upload is.
+    let live = fx
+        .sql("SELECT storage_key FROM job_objects WHERE state <> 'failed'")
+        .await;
+    let deleted = fx.wrap.deleted();
+    assert_eq!(deleted.len(), 2, "{deleted:?}");
+    assert_eq!(deleted.iter().filter(|k| **k == old_key).count(), 1);
+    assert!(!deleted.contains(&live));
+    assert!(
+        fx.wrap
+            .issued()
+            .iter()
+            .any(|k| deleted.contains(k) && *k != live && *k != old_key)
     );
     fx.finish().await;
 }
@@ -2116,7 +2149,10 @@ async fn a_replacement_whose_state_change_cannot_commit_aborts_only_its_own_uplo
     assert_ne!(deleted[0], old_key);
     assert_eq!(fx.state(&old).await, "open");
     let text = log.text();
-    assert!(text.contains("failed state change"), "{text}");
+    assert!(
+        text.contains("state change of a replacement failed"),
+        "{text}"
+    );
     assert!(!text.contains(&old_key) && !text.contains(&deleted[0]));
     fx.finish().await;
 }
@@ -2195,15 +2231,26 @@ async fn a_replacement_whose_insert_fails_leaves_the_slot_empty() {
         .execute("DROP TRIGGER test_insert_refused ON job_objects")
         .await;
 
-    // A lost commit of the insert: no row names the upload, which the begin does not abort.
+    // A lost commit of the insert after a won compare-and-set on a new open row: the old row is
+    // `failed` and its upload aborted once, and the begin does not abort the upload it made, since
+    // it cannot tell whether a row names it.
+    let open = upload_id(&fx.begin(&result_of(&job, 10)).await);
+    let open_key = key_of(&fx, &open).await;
     refuse_commit(
         &fx,
         "CREATE CONSTRAINT TRIGGER test_insert_commit_refused AFTER INSERT ON job_objects \
          DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_commit_refused()",
     )
     .await;
+    let before = fx.wrap.deleted().len();
     let r = fx.begin(&result_of(&job, 12)).await;
     assert!(r.status == 503 || r.status == 500, "{}", r.head);
+    assert_eq!(fx.state(&open).await, "failed");
+    let new_key = fx.wrap.issued().last().cloned().unwrap();
+    assert_ne!(new_key, open_key);
+    let deleted = fx.wrap.deleted();
+    assert_eq!(deleted[before..], [open_key], "{deleted:?}");
+    assert!(!deleted.contains(&new_key));
     assert_eq!(
         fx.sql("SELECT count(*) FROM job_objects WHERE state <> 'failed'")
             .await,

@@ -807,13 +807,14 @@ an existing row is answered from the row whatever the request's state has become
 `result` needs no request. One function judges a row against the declaration for every read
 (`Row::verdict`): the same declaration is 200; another declaration of the calling agent's `open`
 row is replaced (ADR-526); a `finished` row of another declaration and another agent's row are
-409; everything else, `completing` and any row found on a re-read, is 503. The replacement, on the
+409; everything else is 503: a `completing` row, and an `open` row of another declaration found on a re-read. The replacement, on the
 first read only, begins the new store upload, moves the old row `open` to `failed` by its ID
 (`transition`, committed), inserts the new row, and then deletes the old store upload; a failed
 delete is a warning and the answer stays 201. The request rows are written by the communication-log Web API and by the communication-log task (below). Every
 database call is a short transaction of its own, and none is held while the store is called; the row is
 inserted with `ON CONFLICT ... DO NOTHING` on the partial unique index, and the loser of a race
-deletes the upload it began and answers the winner's row (200 for the same declaration, else 503).
+deletes the upload it began and answers the winner's row (200 for the same declaration, 409 when the winner's row of another
+declaration has finished meanwhile, else 503).
 
 The status counts the leading parts the store lists with the expected size. The part size of a row
 is the 5 MiB the server had when the row was begun (`uploads::PART_BYTES`; the test override is

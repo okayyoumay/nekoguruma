@@ -1577,8 +1577,10 @@ async fn begin_answer(u: &Uploads, caller: &Caller, declared: &Declared) -> Resp
             // that row's upload nor the new row's is judged here. Only the new upload, which no row
             // names, is aborted.
             abort(store, &upload).await;
+            let (_, what, why) = classify_db_failure(&error);
             tracing::warn!(
-                "a replaced upload was left in the object server after a failed state change"
+                "the state change of a replacement failed ({what}: {why}); the old upload may be \
+                 left in the object server"
             );
             return db_failure(u, &error);
         }

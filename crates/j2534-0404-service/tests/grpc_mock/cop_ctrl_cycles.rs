@@ -5856,7 +5856,7 @@ async fn sendrecv_two_cycle_cop_walks_idle_executing_waiting_executing_finished(
     // delivered and the poll task clearing `executing_cop` after
     // `handle_send_recv` returns (ADR-021's own accepted race window) --
     // poll rather than assert on the very first read.
-    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstExecuting).await;
+    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstWaiting).await;
 
     // Second cycle dispatches once the 1000ms cycle time elapses.
     wait_for_written_count(&server, MOCK_CHANNEL_ID, 2).await;
@@ -6103,7 +6103,7 @@ async fn sendrecv_three_cycle_cop_pins_full_waiting_executing_sequence() {
         .await,
         "cop_a should accept its first cycle's response"
     );
-    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstExecuting).await;
+    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstWaiting).await;
 
     // Cycle 2: send, match, park again.
     wait_for_written_count(&server, MOCK_CHANNEL_ID, 2).await;
@@ -6134,7 +6134,7 @@ async fn sendrecv_three_cycle_cop_pins_full_waiting_executing_sequence() {
         .await,
         "cop_a should accept its second cycle's response"
     );
-    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstExecuting).await;
+    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstWaiting).await;
 
     // Cycle 3 (last): send, match, finish -- no third WAITING.
     wait_for_written_count(&server, MOCK_CHANNEL_ID, 3).await;
@@ -6274,7 +6274,7 @@ async fn sendrecv_cyclic_cop_cancelled_by_disconnect_then_reconnect_starts_fresh
         "cop_a should accept its first cycle's response"
     );
     // cop_a is now resting between cycles -- its CopEntry::dispatched is true.
-    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstExecuting).await;
+    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstWaiting).await;
 
     client
         .disconnect_com_logical_link(DisconnectComLogicalLinkRequest {
@@ -6406,7 +6406,7 @@ async fn sendrecv_cyclic_cop_explicitly_cancelled_while_waiting_then_fresh_cop_r
         "cop_a should accept its first cycle's response"
     );
     // cop_a is now resting between cycles -- its CopEntry::dispatched is true.
-    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstExecuting).await;
+    wait_for_cop_status(&mut client, cop_a, PduComPrimitiveStatus::PduCopstWaiting).await;
 
     // Explicitly cancel cop_a while it is parked, waiting for its second
     // cycle's 1000ms timer -- the poll task's next dequeue of this

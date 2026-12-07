@@ -706,8 +706,9 @@ impl UploadLedger {
     }
 
     /// Takes the entry `seq` out of the ledger because the uploader proved its source broken
-    /// (ADR-495 item 7) or the server proved its refusal of the entry's begin (ADR-526): the same rewrite, with the same failure modes, as
-    /// [`UploadLedger::finished`], and idempotent in the same way. A stored result's object is
+    /// (ADR-495 item 7) or the server proved its refusal of the entry's begin (ADR-526): the same
+    /// rewrite, with the same failure modes, as [`UploadLedger::finished`], and idempotent in the
+    /// same way. A stored result's object is
     /// deleted with the entry; a communication log's file is never touched, whatever state it is
     /// in.
     pub fn abandon(&mut self, seq: u64) -> Result<(), LedgerError> {

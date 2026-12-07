@@ -561,10 +561,9 @@ impl Worker {
 
     /// Takes the entry out of the ledger. When that fails and the entry is still pending, it is
     /// passed over and the next wait is owed: the next pass's begin answers `finished` again (or
-    /// its proved 409 comes again, or the source check abandons again) and the removal is retried at the back-off's pace with
-    /// no byte sent; `false` then. An entry the
-    /// failed write already removed from memory needs nothing more: the reopen at the loop's top
-    /// settles the file.
+    /// its proved 409 comes again, or the source check abandons again) and the removal is retried
+    /// at the back-off's pace with no byte sent; `false` then. An entry the failed write already
+    /// removed from memory needs nothing more: the reopen at the loop's top settles the file.
     async fn remove(&mut self, job: &Pending, how: Removal) -> bool {
         let seq = job.entry.seq;
         let removed = match how {

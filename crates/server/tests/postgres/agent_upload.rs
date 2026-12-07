@@ -1021,10 +1021,19 @@ async fn a_log_that_changed_after_its_first_one_was_stored_is_abandoned_not_pass
     std::fs::write(&second_file, &second).unwrap();
 
     assert_eq!(fx.enqueue("commLog", &first_file).await, 1);
+    let len_with_first = fx.ledger_len();
     let mut agent = fx.start_agent("connect-1.log");
-    fx.until("the first log to be finished", &mut agent, || async {
-        matches!(fx.row("commLog").await, Some((state, ..)) if state == "finished")
-    })
+    // The row is finished before the agent's ledger drops the entry, and a stop that ends the
+    // agent in between (as it does on Windows) would leave the entry, whose bytes the next
+    // enqueue then refuses: wait for both.
+    fx.until(
+        "the first log to be finished and delivered",
+        &mut agent,
+        || async {
+            matches!(fx.row("commLog").await, Some((state, ..)) if state == "finished")
+                && fx.ledger_len() < len_with_first
+        },
+    )
     .await;
     let status = agent.stop().await;
     if cfg!(unix) {

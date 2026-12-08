@@ -1,7 +1,7 @@
 # ADR-053: PDU_COP_CTRL_DATA Cycle Semantics for CoptSendrecv (Time / NumSendCycles / NumReceiveCycles)
 
 **Date:** 2026-07-04
-**Status:** Accepted (NumReceiveCycles = -1 receive-phase decision superseded by ADR-100)
+**Status:** Accepted (NumReceiveCycles = -1 receive-phase decision superseded by ADR-100; an executing send-receive stops at its next wait on a cancel, ADR-528)
 **Affects:** `j2534-0404-service/src/service/rpc_primitive.rs` (`StartComPrimitive` validation), `j2534-0404-service/src/service/events.rs` (`handle_send_recv`, `wait_for_expected_response`, `MatchProbe`, `dispatch_tx_item`, `schedule_continuation`, `poll_channel_events`), `j2534-0404-service/src/service.rs` (`TxItem::SendRecv`, `ComParamSet::p2_max_timeout_ms`)
 
 ## Context

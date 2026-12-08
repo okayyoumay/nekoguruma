@@ -7184,6 +7184,43 @@ async fn should_skip_cancelled_item(
     true
 }
 
+/// Takes `cop_handle`'s `CancelComPrimitive` mark off `cll_handle`'s link:
+/// `true` when the mark was set (and is now cleared), `false` when it was not
+/// or the link is gone. The one step every cancellable wait uses to notice a
+/// cancel (ADR-053); the caller holds the `logical_links` lock.
+fn take_cancel_mark(
+    links: &mut HashMap<u32, LogicalLinkState>,
+    cll_handle: u32,
+    cop_handle: u32,
+) -> bool {
+    links
+        .get_mut(&cll_handle)
+        .is_some_and(|l| l.cancelled_cops.remove(&cop_handle))
+}
+
+/// Whether an executing, cancellable primitive must write nothing more
+/// (ADR-528): its `CancelComPrimitive` mark is set (taken here), or the
+/// primitive is no longer in `primitives` because a teardown of its link
+/// (`cancel_link_cops`) already ended it and reported `PduCopstCancelled`.
+/// Locks `logical_links`, then `primitives` (ADR-118).
+async fn cop_must_stop(ctx: &ChannelPollCtx, cll_handle: u32, cop_handle: u32) -> bool {
+    let mut links = ctx.logical_links.lock().await;
+    take_cancel_mark(&mut links, cll_handle, cop_handle)
+        || !ctx.primitives.lock().await.contains_key(&cop_handle)
+}
+
+/// `true` when `cancellable` and `cop_handle`'s mark is set, without taking it
+/// (the receive-phase loop bottom stays the one place that takes it and emits
+/// the status), or the primitive is no longer in `primitives` (see
+/// [`cop_must_stop`]). Locks `logical_links`, then `primitives` (ADR-118).
+async fn cop_stop_requested(ctx: &ChannelPollCtx, cll_handle: u32, cop_handle: u32) -> bool {
+    let links = ctx.logical_links.lock().await;
+    links
+        .get(&cll_handle)
+        .is_some_and(|l| l.cancelled_cops.contains(&cop_handle))
+        || !ctx.primitives.lock().await.contains_key(&cop_handle)
+}
+
 /// Why a request transmission did not complete.
 enum TxFailure {
     /// A frame failed to build or write; report `PduErrorEvent` and finish
@@ -7197,7 +7234,10 @@ enum TxFailure {
     /// COP) — the caller must not emit any further status.
     ChannelLost,
     /// `CancelComPrimitive` arrived while the software ISO-TP driver was
-    /// waiting for a FlowControl frame; the caller emits `PduCopstCancelled`.
+    /// waiting for a FlowControl frame or pacing the ConsecutiveFrame block,
+    /// or the link was torn down there (no mark, the COP already gone from
+    /// `primitives`); the caller emits `PduCopstCancelled` through the
+    /// first-wins removal.
     /// Only ever produced when `isotp_send`'s (and, transitively,
     /// `transmit_request`'s/`transmit_request_inner`'s) `cancellable`
     /// parameter is `true` -- `false` (`handle_stop_comm`'s call site)
@@ -7375,18 +7415,11 @@ async fn isotp_send(
                 if let Some(fc) = capture.got.pop_front() {
                     break Some(fc);
                 }
-                // Honour in-flight cancellation, mirroring wait_for_expected_response.
-                if cancellable {
-                    let was_cancelled = {
-                        let mut links = ctx.logical_links.lock().await;
-                        links
-                            .get_mut(&cll_handle)
-                            .map(|l| l.cancelled_cops.remove(&cop_handle))
-                            .unwrap_or(false)
-                    };
-                    if was_cancelled {
-                        return Err(TxFailure::Cancelled);
-                    }
+                // Honour in-flight cancellation, mirroring
+                // wait_for_expected_response; a teardown of the link ends the
+                // wait too (ADR-528).
+                if cancellable && cop_must_stop(ctx, cll_handle, cop_handle).await {
+                    return Err(TxFailure::Cancelled);
                 }
                 // CP_TesterPresentSendType (either value, ADR-095 audit
                 // round): this FlowControl (N_Bs) wait can hold this poll
@@ -7558,6 +7591,12 @@ async fn isotp_send(
             .await;
             if !st_delay.is_zero() {
                 tokio::time::sleep(st_delay).await;
+            }
+            // ADR-528: a cancel (or a teardown of this link) seen during the
+            // STmin wait, or while the dispatch above ran, stops the block
+            // before the next ConsecutiveFrame reaches the wire.
+            if cancellable && cop_must_stop(ctx, cll_handle, cop_handle).await {
+                return Err(TxFailure::Cancelled);
             }
             write_can_frame(
                 ctx,
@@ -7901,10 +7940,7 @@ async fn wait_for_p3_gap(
         }
         let was_cancelled = {
             let mut links = ctx.logical_links.lock().await;
-            links
-                .get_mut(&cll_handle)
-                .map(|l| l.cancelled_cops.remove(&cop_handle))
-                .unwrap_or(false)
+            take_cancel_mark(&mut links, cll_handle, cop_handle)
         };
         if was_cancelled {
             return P3GapOutcome::Cancelled;
@@ -7971,10 +8007,7 @@ async fn wait_for_bus_clear(
         }
         let was_cancelled = {
             let mut links = ctx.logical_links.lock().await;
-            links
-                .get_mut(&cll_handle)
-                .map(|l| l.cancelled_cops.remove(&cop_handle))
-                .unwrap_or(false)
+            take_cancel_mark(&mut links, cll_handle, cop_handle)
         };
         if was_cancelled {
             return P3GapOutcome::Cancelled;
@@ -9436,8 +9469,8 @@ async fn handle_send_recv(cycle: SendRecvCycle, ctx: &ChannelPollCtx) -> Option<
         // First-wins through `primitives` (same gate as S2/S3 above and S4
         // below): a concurrent teardown (`cancel_link_cops` /
         // `cancel_held_tx_items`) may have already removed this COP and
-        // emitted its own CANCELLED while the ISO-TP FC-wait was still in
-        // flight -- skip in that case rather than emitting a duplicate.
+        // emitted its own CANCELLED while the ISO-TP FC-wait or the
+        // ConsecutiveFrame block was still in flight -- skip in that case rather than emitting a duplicate.
         let queue_target = resolve_queue_target(&ctx.logical_links, cll_handle).await;
         let mut prims = ctx.primitives.lock().await;
         if let Some(entry) = prims.remove(&cop_handle) {
@@ -9655,10 +9688,7 @@ async fn handle_send_recv(cycle: SendRecvCycle, ctx: &ChannelPollCtx) -> Option<
     // it from a still-live COP and emits a spurious `PduCopstWaiting`.
     let (was_cancelled, still_on_this_channel) = {
         let mut links = ctx.logical_links.lock().await;
-        let cancelled = links
-            .get_mut(&cll_handle)
-            .map(|l| l.cancelled_cops.remove(&cop_handle))
-            .unwrap_or(false);
+        let cancelled = take_cancel_mark(&mut links, cll_handle, cop_handle);
         let on_channel = links.get(&cll_handle).is_some_and(|l| {
             l.channel_id == Some(ctx.channel_id) && l.connect_generation == connect_generation
         });
@@ -9876,10 +9906,7 @@ async fn handle_delay(
         // must be checked every tick.
         let (was_cancelled, is_stale) = {
             let mut links = ctx.logical_links.lock().await;
-            let cancelled = links
-                .get_mut(&cll_handle)
-                .map(|l| l.cancelled_cops.remove(&cop_handle))
-                .unwrap_or(false);
+            let cancelled = take_cancel_mark(&mut links, cll_handle, cop_handle);
             let stale = !links.get(&cll_handle).is_some_and(|l| {
                 l.channel_id == Some(ctx.channel_id) && l.connect_generation == connect_generation
             });
@@ -14071,7 +14098,10 @@ async fn handle_start_comm(
                     Err(TxFailure::Cancelled) => {
                         // ADR-180 Decision 9: this arm runs no staleness
                         // check at all (the channel is fully live -- the
-                        // cancellation is client-driven, not a race), so if
+                        // cancellation is client-driven during the FC wait or
+                        // the ConsecutiveFrame block, not a race; a link
+                        // teardown that also yields `Cancelled` finds this
+                        // COP already gone from `primitives`), so if
                         // this COP's own claim already succeeded, this is
                         // unconditionally the terminating early return that
                         // must cancel it.
@@ -17907,18 +17937,17 @@ async fn wait_for_expected_response_inner(
                             // would still lie for up to the full,
                             // client-configured `request_time_ms` (Codex
                             // review, PR #92, second round of this same
-                            // finding). `cancellable: true` (`CoptSendrecv`)
-                            // is deliberately unaffected: this only drains
-                            // the marker on each chunk boundary, it never
-                            // breaks the sleep early or otherwise changes
-                            // `CoptSendrecv`'s existing timing -- the total
-                            // slept duration is identical either way (unlike
-                            // the new ceiling check below, which DOES break
-                            // early -- but only ever applies when
-                            // `match_reset_ceiling` is `Some`, i.e. only for
-                            // `cancellable: false`'s CoptStopcomm IS-MULTIPLE
-                            // caller, so `CoptSendrecv`'s timing is still
-                            // unaffected in practice).
+                            // finding). A `cancellable: true`
+                            // (`CoptSendrecv`) primitive does not drain the
+                            // mark here: after each chunk it checks for a
+                            // cancel or a link teardown and, if one is seen,
+                            // ends the sleep early and skips the retransmit
+                            // (ADR-528); the receive loop's bottom check
+                            // then takes the mark. The ceiling check below
+                            // also breaks early, but only applies when
+                            // `match_reset_ceiling` is `Some`, i.e. for
+                            // `cancellable: false`'s CoptStopcomm
+                            // IS-MULTIPLE caller.
                             let mut remaining = Duration::from_millis(request_time_ms as u64);
                             let chunk = Duration::from_millis(POLL_INTERVAL_MS);
                             while remaining > Duration::ZERO {
@@ -17929,6 +17958,16 @@ async fn wait_for_expected_response_inner(
                                 let step = chunk.min(remaining);
                                 tokio::time::sleep(step).await;
                                 remaining -= step;
+                                // ADR-528: a cancel, or a teardown of this
+                                // link, ends the wait and skips the
+                                // retransmit; the loop-bottom check below
+                                // takes the mark and emits the one status.
+                                if cancellable
+                                    && cop_stop_requested(ctx, cll_handle, cop_handle).await
+                                {
+                                    skip_retransmit = true;
+                                    break;
+                                }
                                 if !cancellable {
                                     let mut links = ctx.logical_links.lock().await;
                                     if let Some(l) = links.get_mut(&cll_handle) {
@@ -18001,6 +18040,17 @@ async fn wait_for_expected_response_inner(
                         // where this is simply a no-op re-confirmation of the
                         // pre-sleep check already done above.
                         if ceiling_already_elapsed() {
+                            skip_retransmit = true;
+                        }
+                        // ADR-528: a cancel that landed during the last
+                        // chunk's tester-present dispatch, or with
+                        // `request_time_ms == 0`, is not yet seen by the
+                        // in-loop check; the loop bottom stays the one place
+                        // that takes the mark and emits the status.
+                        if !skip_retransmit
+                            && cancellable
+                            && cop_stop_requested(ctx, cll_handle, cop_handle).await
+                        {
                             skip_retransmit = true;
                         }
 
@@ -18209,10 +18259,7 @@ async fn wait_for_expected_response_inner(
         // half always runs, regardless of `cancellable`.
         let (was_cancelled, is_stale, uudt_channel_id) = {
             let mut links = ctx.logical_links.lock().await;
-            let drained = links
-                .get_mut(&cll_handle)
-                .map(|l| l.cancelled_cops.remove(&cop_handle))
-                .unwrap_or(false);
+            let drained = take_cancel_mark(&mut links, cll_handle, cop_handle);
             let cancelled = cancellable && drained;
             let stale = !links.get(&cll_handle).is_some_and(|l| {
                 l.channel_id == Some(ctx.channel_id) && l.connect_generation == connect_generation

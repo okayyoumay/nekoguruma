@@ -1,7 +1,7 @@
 # ADR-087: CoptStopcomm's Final Message Gains a Bounded, Non-Cancellable Receive Phase
 
 **Date:** 2026-07-15
-**Status:** Accepted (amends ADR-085; amended by ADR-100)
+**Status:** Accepted (amends ADR-085; amended by ADR-100; the note that the chunked request-time sleep leaves send-receive timing unchanged is corrected by ADR-528)
 **Affects:** `j2534-0404-service/src/service.rs`, `src/service/rpc_primitive.rs`,
 `src/service/events.rs`
 

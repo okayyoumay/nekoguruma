@@ -15,7 +15,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::{SinkExt, StreamExt};
 use ngr_server_harness::http::{Reply, exchange};
-use server::hub::{INBOX_CAPACITY, Inbound};
+use server::hub::{ConnectionId, INBOX_CAPACITY, Inbound};
 use server::{Delivery, SendError};
 use shared_crypto::random_32;
 use shared_proto::{AgentId, AgentMessage, ServerMessage};
@@ -1551,9 +1551,9 @@ async fn fill_inbox(u: &Up, client: &mut Client) -> tokio::sync::mpsc::Receiver<
     inbox
 }
 
-// E6, E3
+// E6
 #[tokio::test]
-async fn a_full_inbox_holds_the_task_without_idle_time_and_a_slot_or_a_dropped_receiver_frees_it() {
+async fn a_full_inbox_holds_the_task_without_idle_time_and_a_slot_frees_it() {
     let u = Up::new().await;
     let t = token(&u).await;
     let mut client = open(u.s.addr, &t).await;
@@ -1575,14 +1575,37 @@ async fn a_full_inbox_holds_the_task_without_idle_time_and_a_slot_or_a_dropped_r
         }
     }
     assert_eq!(last, u64::try_from(INBOX_CAPACITY + 1).unwrap());
+    u.finish().await;
+}
 
-    // E3: a task that waits wakes when the receiver is dropped, and drops what it holds.
-    let mut client2 = open(u.s.addr, &token(&u).await).await;
-    drop(inbox);
-    for seq in 0..5 {
-        client2.send(numbered_event(seq)).await.unwrap();
+// E3 (the dropped receiver wakes a task that waits)
+#[tokio::test]
+async fn a_task_that_waits_on_a_full_inbox_goes_on_when_the_receiver_is_dropped() {
+    let u = Up::new().await;
+    let t = token(&u).await;
+    let mut client = open(u.s.addr, &t).await;
+    // The task holds the 257th event and reads nothing more.
+    let inbox = fill_inbox_only(&u, &mut client).await;
+    // The hub holds one sender; the task holds a second only while it is suspended in `deliver`
+    // on the 257th event. Dropping the receiver earlier would not exercise the wake.
+    let mut waiting = false;
+    for _ in 0..200 {
+        if inbox.sender_strong_count() == 2 {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    heartbeat(&mut client2).await;
+    assert!(
+        waiting,
+        "the task never suspended on the full inbox: {} senders",
+        inbox.sender_strong_count()
+    );
+    drop(inbox);
+    // The wait ended: a heartbeat is echoed, and so is one after a message that nobody takes.
+    heartbeat(&mut client).await;
+    client.send(numbered_event(1000)).await.unwrap();
+    heartbeat(&mut client).await;
     u.finish().await;
 }
 
@@ -1710,6 +1733,128 @@ async fn a_frame_queued_before_the_stop_is_never_written() {
     for client in &mut clients {
         assert_eq!(first_frame_close_code(client).await, 1001);
     }
+    u.finish().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// A replaced connection and the inbox (ADR-468 items 8 and 10)
+
+/// The number of the agent's current connection.
+fn current_connection(u: &Up) -> ConnectionId {
+    let agent = agent_id(u);
+    u.hub
+        .connected()
+        .into_iter()
+        .find_map(|(id, connection)| (id == agent).then_some(connection))
+        .expect("the agent is connected")
+}
+
+// A message read before the connection was replaced. The window between the 4001 being issued
+// and the task acting on it cannot be hit deterministically without a hook in the hub, so the
+// message here is already in the inbox when the replacement connects.
+#[tokio::test]
+async fn a_message_read_before_the_replacement_reaches_the_inbox_with_its_own_connection_number() {
+    let u = Up::new().await;
+    let t = token(&u).await;
+    let mut inbox = u.hub.inbox().expect("the first call");
+    let mut old = open(u.s.addr, &t).await;
+    let old_number = current_connection(&u);
+    old.send(numbered_event(1)).await.unwrap();
+    // The echo comes after the event was read and handed to the inbox.
+    heartbeat(&mut old).await;
+    let mut new = open(u.s.addr, &t).await;
+    let new_number = current_connection(&u);
+    assert_ne!(old_number, new_number);
+    assert_eq!(close_code(&mut old).await, 4001);
+    new.send(numbered_event(2)).await.unwrap();
+    heartbeat(&mut new).await;
+    let first = next_inbound(&mut inbox).await;
+    assert_eq!(first.connection, old_number);
+    assert!(matches!(first.message, AgentMessage::AgentEvent(event) if event.seq == Some(1)));
+    let second = next_inbound(&mut inbox).await;
+    assert_eq!(second.connection, new_number);
+    assert!(matches!(second.message, AgentMessage::AgentEvent(event) if event.seq == Some(2)));
+    u.finish().await;
+}
+
+// A message read while the replaced connection drains
+#[tokio::test]
+async fn a_message_read_while_a_replaced_connection_drains_is_discarded() {
+    let u = Up::new().await;
+    let t = token(&u).await;
+    let mut inbox = u.hub.inbox().expect("the first call");
+    let mut old = open(u.s.addr, &t).await;
+    let mut new = open(u.s.addr, &t).await;
+    let new_number = current_connection(&u);
+    // The client has not read yet, so it can still write: peeking returns once the server's Close
+    // has arrived, which means the old task has left its loop and reads only to drain.
+    tokio::time::timeout(Duration::from_secs(10), old.get_ref().peek(&mut [0u8; 1]))
+        .await
+        .expect("the Close within 10 seconds")
+        .unwrap();
+    old.send(numbered_event(1)).await.unwrap();
+    // The end of the stream is the end of the drain, after the event was read.
+    assert_eq!(close_code(&mut old).await, 4001);
+    new.send(numbered_event(2)).await.unwrap();
+    heartbeat(&mut new).await;
+    let got = next_inbound(&mut inbox).await;
+    assert_eq!(
+        got.connection, new_number,
+        "the first message is the new one's"
+    );
+    assert!(matches!(got.message, AgentMessage::AgentEvent(event) if event.seq == Some(2)));
+    assert!(
+        inbox.try_recv().is_err(),
+        "the drained message was not kept"
+    );
+    u.finish().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// A write that does not finish (ADR-468 items 6 and 7, ADR-467 item 4)
+
+// D14
+#[tokio::test]
+async fn a_command_the_agent_does_not_take_ends_the_connection_with_no_close_and_stamps_the_row() {
+    let u = Up::new().await;
+    let t = token(&u).await;
+    let agent = agent_id(&u);
+    let mut client = open(u.s.addr, &t).await;
+    let connected = last_seen(&u, &u.id).await;
+    // The client reads nothing. Commands are queued until the outbound queue stays full: the
+    // task takes a frame off it only to write it, so a full queue that does not move means the
+    // task is held in a write, whatever the size of the socket buffers.
+    let mut held = false;
+    for _ in 0..2000 {
+        match u.hub.send_job_command(&agent, "x".repeat(120 * 1024)) {
+            Ok(_) => tokio::time::sleep(Duration::from_millis(2)).await,
+            Err(SendError::Busy) => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if matches!(
+                    u.hub.send_job_command(&agent, "x".to_owned()),
+                    Err(SendError::Busy)
+                ) {
+                    held = true;
+                    break;
+                }
+            }
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    assert!(held, "the queue never stayed full");
+    // Nothing is in flight but the write (ADR-467 item 4).
+    jump(10).await;
+    // What the server wrote before it gave up is read, then the stream ends with no Close.
+    let mut frames = 0;
+    loop {
+        match frame(&mut client).await {
+            Some(Ok(Message::Close(close))) => panic!("a Close frame: {close:?}"),
+            Some(Ok(_)) => frames += 1,
+            Some(Err(_)) | None => break,
+        }
+    }
+    assert!(frames > 0, "some commands were written before the stall");
+    later_than(&u, &u.id, &connected).await;
     u.finish().await;
 }
 

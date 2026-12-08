@@ -953,7 +953,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '503':
-          description: The object store or the database is unavailable, the row is `completing` with another declaration, or a concurrent begin changed the row (repeat the request); a problem document, proved when sent after the token and the agent's row are judged
+          description: The object store or the database is unavailable, the row is `completing` with another declaration, a concurrent begin changed the row, or the server is stopping (repeat the request); a problem document, proved when sent after the token and the agent's row are judged
           headers:
             Ngr-Server-Proof: { $ref: '#/components/headers/NgrServerProof' }
           content:

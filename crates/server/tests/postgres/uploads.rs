@@ -173,6 +173,8 @@ pub(crate) struct Wrap {
     begin_barrier: Mutex<Option<Arc<Barrier>>>,
     /// Holds every `begin` after the upload exists, until the test releases it.
     begin_hold: Mutex<Option<Arc<Hold>>>,
+    /// Holds every `delete` before it is recorded, until the test releases it.
+    delete_hold: Mutex<Option<Arc<Hold>>>,
     issued: Mutex<Vec<String>>,
     deleted: Mutex<Vec<String>>,
 }
@@ -366,6 +368,10 @@ impl MultipartStore for Wrap {
 
     fn delete<'a>(&'a self, key: &'a ObjectKey) -> StoreFuture<'a, ()> {
         Box::pin(async move {
+            let hold = self.delete_hold.lock().unwrap().clone();
+            if let Some(hold) = hold {
+                hold.wait().await;
+            }
             self.deletes.fetch_add(1, Ordering::SeqCst);
             self.deleted.lock().unwrap().push(key.to_string());
             if let Some(error) = Wrap::fail(&self.delete_fail) {
@@ -2052,6 +2058,113 @@ async fn a_completion_that_takes_the_row_first_decides_the_begin_that_loses_the_
         );
         *fx.wrap.begin_hold.lock().unwrap() = None;
     }
+    fx.finish().await;
+}
+
+/// Runs `request` until `hold` is entered and then drops it, as a client that closes the
+/// connection does; the call stays held. The pause that follows lets the server see the closed
+/// connection and drop the handler before the call goes on; the tests' own waits do not depend on
+/// it.
+async fn drop_at(hold: &Hold, request: impl Future<Output = Reply>) {
+    tokio::select! {
+        r = request => panic!("the request was answered while the store held it: {}", r.head),
+        () = hold.entered() => {}
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// Waits (bounded) until `done` holds.
+async fn eventually<F: Future<Output = bool>>(what: &str, mut done: impl FnMut() -> F) {
+    for _ in 0..500 {
+        if done().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{what} did not happen");
+}
+
+/// A request dropped while the store begins the upload leaves no upload that nothing names: the
+/// rest of the begin runs on, and the upload is named by an inserted row (design 14.3).
+#[tokio::test]
+async fn a_begin_dropped_at_the_store_still_inserts_its_row() {
+    let fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    let hold = Hold::new();
+    *fx.wrap.begin_hold.lock().unwrap() = Some(Arc::clone(&hold));
+    drop_at(&hold, fx.begin(&result_of(&job, 10))).await;
+    hold.release();
+    let issued = fx.wrap.issued();
+    assert_eq!(issued.len(), 1, "{issued:?}");
+    eventually("the upload's row or its deletion", || async {
+        let named = fx
+            .sql(&format!(
+                "SELECT count(*) FROM job_objects WHERE storage_key = '{}'",
+                issued[0]
+            ))
+            .await;
+        named != "0" || fx.wrap.deleted().contains(&issued[0])
+    })
+    .await;
+    assert_eq!(
+        fx.sql("SELECT count(*) FROM job_objects WHERE state = 'open'")
+            .await,
+        "1"
+    );
+    fx.finish().await;
+}
+
+/// A replacement dropped after its compare-and-set (the old row is `failed` and the new row is
+/// inserted) still aborts the old upload (ADR-526).
+#[tokio::test]
+async fn a_replacement_dropped_after_its_compare_and_set_aborts_the_old_upload() {
+    let fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    let old = upload_id(&fx.begin(&result_of(&job, 10)).await);
+    let old_key = key_of(&fx, &old).await;
+    let hold = Hold::new();
+    *fx.wrap.delete_hold.lock().unwrap() = Some(Arc::clone(&hold));
+    drop_at(&hold, fx.begin(&result_of(&job, 11))).await;
+    hold.release();
+    eventually("the old upload's deletion", || async {
+        fx.wrap.deleted().contains(&old_key)
+    })
+    .await;
+    assert_eq!(fx.state(&old).await, "failed");
+    assert_eq!(
+        fx.sql(&format!(
+            "SELECT count(*) FROM job_objects WHERE job_id = '{job}' AND state = 'open'"
+        ))
+        .await,
+        "1"
+    );
+    fx.finish().await;
+}
+
+/// A replacement dropped while the store begins its new upload, before the compare-and-set, still
+/// makes the old row `failed`, inserts the new row and aborts the old upload (ADR-526).
+#[tokio::test]
+async fn a_replacement_dropped_before_its_compare_and_set_still_replaces() {
+    let fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    let old = upload_id(&fx.begin(&result_of(&job, 10)).await);
+    let old_key = key_of(&fx, &old).await;
+    let hold = Hold::new();
+    *fx.wrap.begin_hold.lock().unwrap() = Some(Arc::clone(&hold));
+    drop_at(&hold, fx.begin(&result_of(&job, 11))).await;
+    hold.release();
+    eventually("the old upload's deletion", || async {
+        fx.wrap.deleted().contains(&old_key)
+    })
+    .await;
+    assert_eq!(fx.state(&old).await, "failed");
+    assert_eq!(
+        fx.sql(&format!(
+            "SELECT count(*) FROM job_objects WHERE job_id = '{job}' AND state = 'open'"
+        ))
+        .await,
+        "1"
+    );
     fx.finish().await;
 }
 

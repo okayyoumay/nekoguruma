@@ -51,7 +51,7 @@ use serde_json::{Value, json};
 use shared_crypto::answer::body_digest;
 use shared_proto::{JobInstruction, is_canonical_uuid};
 use sqlx::PgPool;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::agent_caller::{self, Caller, Refusal};
 use crate::answer_proof::{Asked, Prover};
@@ -1517,10 +1517,10 @@ pub async fn begin(State(u): State<Uploads>, request: Request) -> Response {
         Err(error) => return error.into_response(),
     };
     let caller = match authenticate(&u, &parts.headers).await {
-        Ok(caller) => caller,
+        Ok(caller) => Arc::new(caller),
         Err(response) => return *response,
     };
-    let answer = begin_answer(&u, &caller, &declared).await;
+    let answer = begin_answer(&u, &caller, Arc::new(declared)).await;
     u.prover
         .prove(asked.as_ref(), &caller.agent, body_digest(&bytes), answer)
         .await
@@ -1529,10 +1529,12 @@ pub async fn begin(State(u): State<Uploads>, request: Request) -> Response {
 /// What begin answers for an authenticated caller and a declaration that passed its shape. The
 /// order of a replacement (ADR-526): a store is configured, a new store upload begins, the old row
 /// goes `open` to `failed` in a committed transaction, the new row is inserted, and the old store
-/// upload is aborted last.
-async fn begin_answer(u: &Uploads, caller: &Caller, declared: &Declared) -> Response {
+/// upload is aborted last. From the store's `begin` on this runs as a task of the hub, so that a
+/// request dropped meanwhile (a closed connection) does not leave an upload no row names, or a
+/// replacement half done (design 14.3); the stop waits for the task within its grace period.
+async fn begin_answer(u: &Uploads, caller: &Arc<Caller>, declared: Arc<Declared>) -> Response {
     let agent = caller.agent.0.as_str();
-    let replaced = match lookup_job(&u.pool, &caller.tenant, agent, declared).await {
+    let replaced = match lookup_job(&u.pool, &caller.tenant, agent, &declared).await {
         Err(error) => return db_failure(u, &error),
         Ok(JobLookup::NoJob | JobLookup::OtherGeneration | JobLookup::NotRequested) => {
             return problem(StatusCode::NOT_FOUND, "No such job");
@@ -1541,12 +1543,45 @@ async fn begin_answer(u: &Uploads, caller: &Caller, declared: &Declared) -> Resp
             u.warn("a stored job instruction does not decode", "");
             return problem(StatusCode::INTERNAL_SERVER_ERROR, "The request failed");
         }
-        Ok(JobLookup::Found(Some(row))) => match row.verdict(agent, declared) {
+        Ok(JobLookup::Found(Some(row))) => match row.verdict(agent, &declared) {
             Verdict::Replace => Some(row),
             verdict => return answer_for(&row, verdict),
         },
         Ok(JobLookup::Found(None)) => None,
     };
+    // The store's `begin` is inside the task too: a request dropped while the store creates the
+    // upload would otherwise leave one that nothing ever sees. The hub owns the task, so a stop
+    // waits for it within the grace period and cuts it after (it does not end at the stop as a
+    // completion does).
+    let (sender, receiver) = oneshot::channel();
+    let (task_u, caller) = (u.clone(), Arc::clone(caller));
+    u.completer.hub.adopt(async move {
+        // A send fails only when the request was dropped; the work is done all the same.
+        let _ = sender.send(begin_stored(&task_u, &caller, &declared, replaced).await);
+    });
+    match receiver.await {
+        Ok(response) => response,
+        // The hub dropped the task unrun (the stop had begun) or cut it at the end of the grace
+        // period: nothing more is known, and the agent repeats. A task that panicked is logged by
+        // the hub and is a 500.
+        Err(_) if *u.completer.hub.stopping().borrow() => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The server is stopping; repeat the request",
+        ),
+        Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "The request failed"),
+    }
+}
+
+/// The part of begin that has a store upload to account for: begins the upload, makes the
+/// replacement's state change, inserts the row and aborts what no row names. `replaced` is the
+/// `open` row of another declaration that this begin replaces.
+async fn begin_stored(
+    u: &Uploads,
+    caller: &Caller,
+    declared: &Declared,
+    replaced: Option<Row>,
+) -> Response {
+    let agent = caller.agent.0.as_str();
     let Some(store) = u.backend.store.as_deref() else {
         return no_store();
     };

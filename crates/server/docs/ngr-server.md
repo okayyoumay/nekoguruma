@@ -810,7 +810,10 @@ row is replaced (ADR-526); a `finished` row of another declaration and another a
 409; everything else is 503: a `completing` row, and an `open` row of another declaration found on a re-read. The replacement, on the
 first read only, begins the new store upload, moves the old row `open` to `failed` by its ID
 (`transition`, committed), inserts the new row, and then deletes the old store upload; a failed
-delete is a warning and the answer stays 201. The request rows are written by the communication-log Web API and by the communication-log task (below). Every
+delete is a warning and the answer stays 201. Everything from the store's `begin` on
+(`uploads::begin_stored`) runs as a task of its own that the request awaits, so a request dropped
+meanwhile (a closed connection, a stopping server) does not leave an upload that no row names or
+a replacement half done; a task that panics answers 500. The request rows are written by the communication-log Web API and by the communication-log task (below). Every
 database call is a short transaction of its own, and none is held while the store is called; the row is
 inserted with `ON CONFLICT ... DO NOTHING` on the partial unique index, and the loser of a race
 deletes the upload it began and answers the winner's row (200 for the same declaration, 409 when the winner's row of another

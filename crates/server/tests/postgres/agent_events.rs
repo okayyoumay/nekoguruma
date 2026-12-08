@@ -158,10 +158,40 @@ async fn until_count(counter: &AtomicU64, expected: u64, what: &str) {
     }
 }
 
-async fn until_at_least(counter: &AtomicU64, expected: u64, what: &str) {
+/// Waits until `counts` hold `expected` events stored or answered as repeats: the stores behind
+/// them committed.
+async fn until_handled(counts: &EventCounts, expected: u64, what: &str) {
+    let handled =
+        || counts.stored.load(Ordering::Relaxed) + counts.duplicates.load(Ordering::Relaxed);
     let deadline = Instant::now() + LIMIT;
-    while counter.load(Ordering::Relaxed) < expected {
-        assert!(Instant::now() < deadline, "{what} did not reach {expected}");
+    while handled() < expected {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: {} handled, not {expected}",
+            handled()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Waits until `waiters` stores wait for the lock of an agent's cursor row, as the database
+/// reports it.
+async fn until_cursor_waiters(u: &Up, waiters: u32) {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let waiting: String =
+            u.w.sql(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+                 AND query LIKE 'SELECT last_seq FROM agent_event_cursor%'",
+            )
+            .await;
+        if waiting == waiters.to_string() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{waiting} stores wait for the cursor's lock, not {waiters}"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -712,11 +742,10 @@ async fn two_servers_serve_one_agent_in_turn_on_the_held_cursor_and_store_each_e
         send(client, &frame(1)).await;
         send(client, &frame(2)).await;
     }
-    // Each server has read the first event and waits on the lock in turn (the second one is read
-    // after that store ends); the lock is released well before the 5 s lock timeout, so the wait
-    // itself is what is tested, not the failure and the retry.
-    until_at_least(&first.seen, 1, "the first server's events seen").await;
-    until_at_least(&second.seen, 1, "the second server's events seen").await;
+    // Each server's store waits on the lock (the events it read after that are stored in its
+    // next round); the lock is released well before the 5 s lock timeout, so the wait itself is
+    // what is tested, not the failure and the retry.
+    until_cursor_waiters(&u, 2).await;
     let released = Instant::now();
     held.commit().await.unwrap();
     acked_up_to(&mut c1, 2).await;
@@ -725,6 +754,11 @@ async fn two_servers_serve_one_agent_in_turn_on_the_held_cursor_and_store_each_e
         released.elapsed() < Duration::from_secs(4),
         "the stores waited in turn, they did not fail on the lock timeout"
     );
+    // A repeat is acknowledged up to the cursor, so a server whose first store found both events
+    // stored by the other acknowledges 2 before it has looked at its own copy of event 2: wait
+    // until each server has handled both of its events.
+    until_handled(&first, 2, "the first server's events").await;
+    until_handled(&second, 2, "the second server's events").await;
     assert_eq!(rows(&u, &u.id).await.len(), 2);
     assert_eq!(cursor(&u, &u.id).await, 2);
     let stored = first.stored.load(Ordering::Relaxed) + second.stored.load(Ordering::Relaxed);

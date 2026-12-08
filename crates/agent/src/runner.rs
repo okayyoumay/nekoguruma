@@ -17528,7 +17528,7 @@ def main():
             unary: Duration::from_secs(5),
             send_recv: PAST_DEADLINE,
         };
-        let released = Arc::clone(&fake.released);
+        let (released, sent) = (Arc::clone(&fake.released), Arc::clone(&fake.sent));
         let read_dir = dir.clone();
         tokio::task::spawn_blocking(move || {
             let mut host = WorkerHost::new(handle, client, link, timings);
@@ -17544,8 +17544,12 @@ def main():
                 "{:?}",
                 first.end
             );
-            // The first primitive's items come now; the resend's wait reads them.
+            // The first primitive's items come now; the resend's wait reads them. They are on
+            // the stream before the resend starts: otherwise the second primitive's items could
+            // come first and end the wait without them. The second start has not been made, so
+            // the one permit is the first's.
             released.add_permits(1);
+            wait_sent(&sent);
             let second = host.presence(&request);
             assert!(second.end.is_ok(), "{:?}", second.end);
             // The late final answer to the first request comes now. It crosses the loopback

@@ -28,7 +28,7 @@ ISO 22900-2:2022 8.2.6.6 describes cancelling an executing primitive as ending i
 
 ## Consequences
 
-- The ECU sees an aborted segmented request when a cancel lands in the middle of a software ISO-TP send; its own receive timeout ends the partial reception (ISO 15765-2).
+- The ECU sees an aborted segmented request when a cancel lands in the middle of a software ISO-TP send; its own receive timeout ends the partial reception (ISO 15765-2:2024 9.8.2, the receiver's Cr timer).
 - In native mode the cancel cannot stop a transmit the adapter already took (item 7); whether to clear the transmit buffer on a cancel is open.
 - A cancel now cuts the RC21/RC23 request-time wait instead of waiting it out and writing the request again.
 - The next primitive in the queue starts as soon as the cancelled one ends, not after the rest of the paced send.

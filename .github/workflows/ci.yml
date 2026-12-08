@@ -196,7 +196,7 @@ jobs:
   core-windows:
     needs: changes
     # A backstop if a step hangs outside the tests' own time limit (ADR-404); the job takes
-    # about 20 minutes on main.
+    # about 40 minutes on main.
     timeout-minutes: 90
     if: ${{ always() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
     runs-on: windows-latest
@@ -205,6 +205,7 @@ jobs:
       # On pull requests the agent's runner tests, most of this job's time and with no
       # Windows-specific code, run on Linux only (core-linux); main runs them here too.
       AGENT_TESTS: ${{ github.event_name == 'pull_request' && 'package(agent) & not test(/^runner::/)' || 'package(agent)' }}
+      SERVER_DB_TESTS: package(server) & binary(postgres)
       RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v7
@@ -229,8 +230,12 @@ jobs:
           echo "NGR_TEST_RUSTFS_BIN=$(cygpath -w "$bin")" >> "$GITHUB_ENV"
       - shell: bash
         run: cargo nextest run --workspace --locked $EXCLUDE --profile ci-windows-parallel -E "$AGENT_TESTS"
+      # The server's database tests run eight at a time, more than the rest, since much of their
+      # time goes to waiting on the processes they start (`ci-windows-server` in .config/nextest.toml).
       - shell: bash
-        run: cargo nextest run --workspace --locked $EXCLUDE --profile ci-windows -E 'not package(agent)'
+        run: cargo nextest run --workspace --locked $EXCLUDE --profile ci-windows-server -E "$SERVER_DB_TESTS"
+      - shell: bash
+        run: cargo nextest run --workspace --locked $EXCLUDE --profile ci-windows -E "not package(agent) & not ($SERVER_DB_TESTS)"
       # On pull requests the run above leaves j2534-0404-service out, but its restart end to end is
       # what Windows can break: the agent and its worker are killed through a job object there
       # (TerminateJobObject). main runs it with the rest of the package. `--test` builds only that test binary;
@@ -243,9 +248,12 @@ jobs:
       # runner's). It creates a service under `NT SERVICE\<name>`, runs the agent through it twice
       # and prints what it found; `--success-output immediate` keeps that output when it passes.
       # It runs on pull requests too. `--no-tests=fail` makes a filter that matches nothing an error.
+      # `--workspace $EXCLUDE`, as in the runs above, builds with the same features (`ngr-hw-checks`
+      # turns on one of the agent's), so the test binary is already built; `-p agent` would rebuild
+      # the workspace's crates without it.
       - name: Windows service account test
         shell: bash
-        run: NGR_TEST_WINDOWS_SERVICE_ACCOUNT=1 cargo nextest run -p agent --locked --profile ci-windows-parallel --no-tests=fail --success-output immediate -E 'binary(windows_service_account)'
+        run: NGR_TEST_WINDOWS_SERVICE_ACCOUNT=1 cargo nextest run --workspace --locked $EXCLUDE --profile ci-windows-parallel --no-tests=fail --success-output immediate -E 'package(agent) & binary(windows_service_account)'
       # sim-vci is a cdylib only, which cargo runs no doc tests for.
       - shell: bash
         run: cargo test --workspace --locked --exclude sim-vci $EXCLUDE --doc

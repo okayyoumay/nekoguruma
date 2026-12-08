@@ -2141,6 +2141,33 @@ async fn a_replacement_dropped_after_its_compare_and_set_aborts_the_old_upload()
     fx.finish().await;
 }
 
+/// A replacement dropped while the store begins its new upload, before the compare-and-set, still
+/// makes the old row `failed`, inserts the new row and aborts the old upload (ADR-526).
+#[tokio::test]
+async fn a_replacement_dropped_before_its_compare_and_set_still_replaces() {
+    let fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    let old = upload_id(&fx.begin(&result_of(&job, 10)).await);
+    let old_key = key_of(&fx, &old).await;
+    let hold = Hold::new();
+    *fx.wrap.begin_hold.lock().unwrap() = Some(Arc::clone(&hold));
+    drop_at(&hold, fx.begin(&result_of(&job, 11))).await;
+    hold.release();
+    eventually("the old upload's deletion", || async {
+        fx.wrap.deleted().contains(&old_key)
+    })
+    .await;
+    assert_eq!(fx.state(&old).await, "failed");
+    assert_eq!(
+        fx.sql(&format!(
+            "SELECT count(*) FROM job_objects WHERE job_id = '{job}' AND state = 'open'"
+        ))
+        .await,
+        "1"
+    );
+    fx.finish().await;
+}
+
 /// A completion request that read the `open` row before a begin replaced it finds `failed`: its
 /// compare-and-set changes nothing, it answers 409 `failed`, and the store's `complete` is never
 /// called (C6).

@@ -51,7 +51,7 @@ use serde_json::{Value, json};
 use shared_crypto::answer::body_digest;
 use shared_proto::{JobInstruction, is_canonical_uuid};
 use sqlx::PgPool;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::agent_caller::{self, Caller, Refusal};
 use crate::answer_proof::{Asked, Prover};
@@ -1529,9 +1529,9 @@ pub async fn begin(State(u): State<Uploads>, request: Request) -> Response {
 /// What begin answers for an authenticated caller and a declaration that passed its shape. The
 /// order of a replacement (ADR-526): a store is configured, a new store upload begins, the old row
 /// goes `open` to `failed` in a committed transaction, the new row is inserted, and the old store
-/// upload is aborted last. From the store's `begin` on this runs as a task of its own, so that a
-/// request dropped meanwhile (a closed connection, a stopping server) does not leave an upload no
-/// row names, or a replacement half done (design 14.3); a task that panics answers 500.
+/// upload is aborted last. From the store's `begin` on this runs as a task of the hub, so that a
+/// request dropped meanwhile (a closed connection) does not leave an upload no row names, or a
+/// replacement half done (design 14.3); the stop waits for the task within its grace period.
 async fn begin_answer(u: &Uploads, caller: &Arc<Caller>, declared: Arc<Declared>) -> Response {
     let agent = caller.agent.0.as_str();
     let replaced = match lookup_job(&u.pool, &caller.tenant, agent, &declared).await {
@@ -1550,20 +1550,25 @@ async fn begin_answer(u: &Uploads, caller: &Arc<Caller>, declared: Arc<Declared>
         Ok(JobLookup::Found(None)) => None,
     };
     // The store's `begin` is inside the task too: a request dropped while the store creates the
-    // upload would otherwise leave one that nothing ever sees.
-    let task = {
-        let (u, caller) = (u.clone(), Arc::clone(caller));
-        tokio::spawn(async move { begin_stored(&u, &caller, &declared, replaced).await })
-    };
-    match task.await {
+    // upload would otherwise leave one that nothing ever sees. The hub owns the task, so a stop
+    // waits for it within the grace period and cuts it after (it does not end at the stop as a
+    // completion does).
+    let (sender, receiver) = oneshot::channel();
+    let (task_u, caller) = (u.clone(), Arc::clone(caller));
+    u.completer.hub.adopt(async move {
+        // A send fails only when the request was dropped; the work is done all the same.
+        let _ = sender.send(begin_stored(&task_u, &caller, &declared, replaced).await);
+    });
+    match receiver.await {
         Ok(response) => response,
-        Err(error) => {
-            u.warn(
-                "the task of a begin ended without an answer",
-                &error.to_string(),
-            );
-            problem(StatusCode::INTERNAL_SERVER_ERROR, "The request failed")
-        }
+        // The hub dropped the task unrun (the stop had begun) or cut it at the end of the grace
+        // period: nothing more is known, and the agent repeats. A task that panicked is logged by
+        // the hub and is a 500.
+        Err(_) if *u.completer.hub.stopping().borrow() => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The server is stopping; repeat the request",
+        ),
+        Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "The request failed"),
     }
 }
 

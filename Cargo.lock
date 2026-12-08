@@ -1678,6 +1678,7 @@ dependencies = [
  "iso22900-sys",
  "ngr-hw-checks",
  "ngr-library-resolver",
+ "ngr-server-harness",
  "postcard",
  "serde_json",
  "serial_test",

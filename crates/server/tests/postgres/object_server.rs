@@ -748,14 +748,25 @@ async fn dropping_the_handle_or_the_start_future_kills_the_child() {
     drop(server);
     wait_ended(pid, Duration::from_secs(5)).await;
 
+    // The start future is dropped only once the child has written its pid, so the drop happens
+    // while it waits for readiness, however long the setup and the spawn take.
     let fx = Fixture::new("ready_after_ms 20000\n");
-    let early = tokio::time::timeout(
-        Duration::from_millis(600),
-        start_at(&fx.config, &tuning(30_000, 1000)),
-    )
-    .await;
-    assert!(early.is_err(), "the start must still be waiting");
-    wait_ended(fx.pid().unwrap(), Duration::from_secs(5)).await;
+    let slow = tuning(30_000, 1000);
+    let mut start = Box::pin(start_at(&fx.config, &slow));
+    let pid = loop {
+        tokio::select! {
+            result = &mut start => panic!(
+                "the start must still be waiting, but it ended: {}",
+                result.map_or_else(|error| error.to_string(), |_| "ready".to_owned())
+            ),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        if let Some(pid) = fx.pid() {
+            break pid;
+        }
+    };
+    drop(start);
+    wait_ended(pid, Duration::from_secs(5)).await;
 }
 
 /// R6: the child must not die when the thread that started it ends: the spawn is on a thread

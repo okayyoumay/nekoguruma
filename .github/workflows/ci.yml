@@ -230,8 +230,8 @@ jobs:
           echo "NGR_TEST_RUSTFS_BIN=$(cygpath -w "$bin")" >> "$GITHUB_ENV"
       - shell: bash
         run: cargo nextest run --workspace --locked $EXCLUDE --profile ci-windows-parallel -E "$AGENT_TESTS"
-      # The server's database tests wait more than they compute, so they run more at a time than
-      # the rest (the `ci-windows-server` profile in .config/nextest.toml).
+      # The server's database tests run eight at a time, more than the rest, since much of their
+      # time goes to waiting on the processes they start (`ci-windows-server` in .config/nextest.toml).
       - shell: bash
         run: cargo nextest run --workspace --locked $EXCLUDE --profile ci-windows-server -E "$SERVER_DB_TESTS"
       - shell: bash

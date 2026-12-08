@@ -240,7 +240,9 @@ timing-sensitive to run beside other tests on the Windows runner, so the `core-w
 the `ci-windows` profile, which runs them alone, the restart end-to-end scenarios two at a
 time and the rest four at a time, for every test
 except the agent's, which run first in a separate nextest run with the `ci-windows-parallel`
-profile. On pull requests `core-windows` leaves out
+profile, and the server's database tests (`server`'s `postgres` binary), which spend much of
+their time waiting on the processes they start and run next, eight at a time, with the
+`ci-windows-server` profile. On pull requests `core-windows` leaves out
 `j2534-0404-service`, which has no Windows-specific code, except for its restart end to end
 (`agent_restart_end_to_end`), which a step of its own runs, since its harness ends the agent and
 its worker through a Windows job object there. Pull requests also leave out the agent's `runner::` tests on

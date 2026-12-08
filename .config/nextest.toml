@@ -87,11 +87,11 @@ retries = 0
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 # Windows CI, for the server's database tests (`server`'s `postgres` test binary). Each starts a
-# throwaway PostgreSQL (ADR-458) and spends most of its time waiting on it, on the server and on
-# timers rather than on the CPU: a test takes about 4.5 s on the Windows runner and about the same
-# on Linux, with well under a second of CPU. At four at a time they were most of the job's time, so
-# CI runs them in a nextest run of their own, between the agent's and the rest, with more tests at
-# once than the runner has cores.
+# throwaway PostgreSQL (ADR-458), and most also the server binary, an object server or an agent, so
+# much of a test's time goes to other processes and to waiting on them. CI runs them in a nextest
+# run of their own, between the agent's and the rest, eight at a time: on the four-core runner
+# that took the 620 tests about 9 minutes, against about 13 minutes four at a time beside the
+# other tests and about 10.5 minutes twelve at a time, when each test ran more than twice as long.
 [profile.ci-windows-server]
 test-threads = 8
 fail-fast = false

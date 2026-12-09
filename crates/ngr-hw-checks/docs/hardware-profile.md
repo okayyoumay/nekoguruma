@@ -542,7 +542,7 @@ check sends reads only, as on the other classes: it refuses a writing procedure 
 `checks::t2_t3_read::run` over the guarded client (`guard::GuardedClient`, ADR-334), so CI runs
 it on the example ECU's definition, for a T1 and a T3 profile, through each worker (`tests/t2_t3_read_check.rs` in both
 crates): against `sim-vci` behind `j2534-0404-service`, and against the simulated ECU
-`iso22900-mock` answers from (ADR-299) behind `iso22900-service`. Each test refuses a profile
+`iso22900-mock` answers from (ADR-299) behind `iso22900-service`. Each `hw_` test refuses a profile
 whose VCI belongs to the other worker, and a set debug-only override of the library lookup
 (`NGR_J2534_DEFINITION_DIR` or `NGR_PDU_API_ROOT_FILE`, ADR-282).
 
@@ -650,9 +650,15 @@ T0 and T3, and the test fails without `NGR_HW_PROFILE`. On T1 the operator start
   agent's state, key store and installation file are in the check's temporary directory
   (`checks::web_api_acquisition::agent_environment`, the debug-only overrides of ADR-460), so the
   test is built in debug builds only, and the hardware run uses the debug profile.
-- **Where it runs.** `crates/j2534-0404-service/tests/hw_web_api_acquisition.rs`, for a J2534 VCI.
-  CI runs the body on the example ECU's definition, for a T1 and a T2 profile, against `sim-vci`
-  behind `j2534-0404-service` (`tests/web_api_acquisition_check.rs`).
+- **Where it runs.** It has a test beside each worker, under the same name:
+  `crates/j2534-0404-service/tests/hw_web_api_acquisition.rs` for a J2534 VCI and
+  `crates/iso22900-service/tests/hw_web_api_acquisition.rs` for a D-PDU API VCI. Both run the body
+  `checks::web_api_acquisition::run`. CI runs it on the example ECU's definition, for a T1 and a
+  T2 profile, through each worker (`tests/web_api_acquisition_check.rs` in both crates): against
+  `sim-vci` behind `j2534-0404-service`, and against the simulated ECU `iso22900-mock` answers
+  from (ADR-299) behind `iso22900-service`. Each `hw_` test refuses a profile whose VCI belongs to the
+  other worker, and a set debug-only override of the library lookup (`NGR_J2534_DEFINITION_DIR`
+  or `NGR_PDU_API_ROOT_FILE`, ADR-282).
 
 ## Teardown
 

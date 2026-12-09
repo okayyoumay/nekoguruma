@@ -1740,7 +1740,7 @@ pub(crate) fn without_job_content(bytes: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::AtomicU32;
 
     struct TempDir(PathBuf);
 

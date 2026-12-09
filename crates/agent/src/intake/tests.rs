@@ -7,12 +7,10 @@
 //! looks at the events the intake appended to the outbox, the files it left and what it asked of
 //! its seams.
 
-use std::collections::{HashMap, VecDeque};
-use std::future::Future;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::AtomicUsize;
 
 use diag_ir::Op;
 use shared_crypto::{Signer, SigningKey, instruction as envelope};
@@ -20,7 +18,6 @@ use shared_proto::{AgentId, INSTRUCTION_VERSION, JobInstruction, VciId};
 use tokio::time::Instant;
 
 use super::*;
-use crate::comm_log::CommLogStatus;
 use crate::document::tests::{empty_program, vin_document};
 use crate::identification::{NoPlans, PlanSourceError};
 use crate::instruction;
@@ -29,9 +26,8 @@ use crate::launch::Api;
 use crate::outbox::Outbox;
 use crate::received_jobs::ReceivedJobs;
 use crate::resume_attempts::ResumeAttempts;
-use crate::runner::{Begin, JobError};
 use crate::upload_ledger::UploadLedger;
-use crate::vci_shell::{VciRoute, WorkerEnd};
+use crate::vci_shell::VciRoute;
 
 const AGENT_ID: &str = "0194f0a2-7c3e-7d11-8a52-3f6f9b1c2d4e";
 /// The device clock at the start of a test.

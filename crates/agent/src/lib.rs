@@ -48,8 +48,6 @@
 //! The contract between the VM and the worker (what `ServiceRequest` sends, what comes back,
 //! deadlines, the sync/async bridge) is ADR-235.
 
-#![expect(redundant_imports, reason = "staged adoption, ADR-502")]
-
 mod answer_proof;
 pub mod artifact;
 pub mod capabilities;

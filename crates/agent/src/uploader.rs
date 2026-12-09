@@ -34,7 +34,6 @@ mod transfer;
 pub(crate) mod fake;
 
 use std::collections::HashSet;
-use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 

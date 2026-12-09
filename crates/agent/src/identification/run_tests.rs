@@ -2,12 +2,8 @@
 //! the link's RPCs, refuses what a test tells it to, and gives each started primitive the
 //! events its script lists (ADR-396).
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use diag_ir::plan::Sha256;
 use vci_service_interface::event_item::Data;
 use vci_service_interface::event_notification::EventData;
 use vci_service_interface::{
@@ -22,10 +18,8 @@ use super::tests::{
     ecu_plan_with_rules, edited, identified_by, named, two_field_service, with_service,
 };
 use super::*;
-use crate::comm_log::{CommLogSetup, VciFacts};
 use crate::document::tests::read_service;
 use crate::guards::GuardSetup;
-use diag_ir::declaration::DataKind;
 
 /// One event a started primitive gives, in order.
 #[derive(Clone, Debug)]

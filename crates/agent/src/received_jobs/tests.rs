@@ -2,10 +2,8 @@
 //! each test's name where there is one).
 
 use std::fs;
-use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use tracing_subscriber::fmt::MakeWriter;
 

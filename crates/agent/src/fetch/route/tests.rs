@@ -6,7 +6,6 @@ use ngr_pinned_tls::CertPin;
 use tokio::io::AsyncWriteExt;
 
 use super::*;
-use crate::answer_proof::Verifier;
 use crate::uploader::fake::{
     FakeDial, Mode, Proof, Served, ServerEnd, proving, read_request, scripted_served, scripted_with,
 };

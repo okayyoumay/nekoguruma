@@ -1416,7 +1416,7 @@ mod tests {
     mod from_document {
         use super::*;
         use crate::document::tests::{document_of, empty_program, read_service};
-        use diag_ir::declaration::{ByteOrder, DataKind, LengthKind, ServiceT};
+        use diag_ir::declaration::ServiceT;
         use diag_ir::{IdentitySources, Precondition, Satisfied};
 
         fn ecu(service_id: u32) -> Source {

@@ -1,5 +1,4 @@
 use std::fs;
-use std::io::Read;
 
 use tokio::sync::watch;
 

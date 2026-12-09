@@ -3802,12 +3802,11 @@ mod run_tests;
 mod tests {
     use diag_ir::IR_SCHEMA_VERSION;
     use diag_ir::declaration::{
-        ComParamT, CompuLinearT, CompuT, DataKind, EcuDocumentT, EcuVariantT, FieldT, Placement,
-        ProtocolT, ServiceT, VariantPatternT, encode_ecu_document,
+        ComParamT, CompuLinearT, CompuT, EcuDocumentT, EcuVariantT, FieldT, Placement, ProtocolT,
+        ServiceT, VariantPatternT, encode_ecu_document,
     };
     use diag_ir::plan::{
-        Candidate, Component, Entry, FieldRule, PLAN_SCHEMA_VERSION, PlanDefinition,
-        Selection as Chosen, Source, VinRule,
+        Candidate, Entry, PLAN_SCHEMA_VERSION, PlanDefinition, Selection as Chosen,
     };
 
     use super::*;

@@ -11,26 +11,22 @@
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::{SinkExt, StreamExt};
 use shared_crypto::proof::{Audience, ProofTranscript, verify_proof};
 use shared_crypto::registration::RegistrationCode;
-use shared_crypto::{
-    PublicKey, RandomError, SignError, SignErrorKind, Signature, Signer, SigningKey,
-};
+use shared_crypto::{SignError, SignErrorKind, Signature, SigningKey};
 use shared_proto::{
     AgentId, AgentMessage, CLOSE_CODE_TOO_BIG, CONTROL_SUBPROTOCOL, INSTRUCTION_VERSION, JobId,
     JobInstruction, JobKind, LogUploadOutcome, MAX_CONTROL_MESSAGE_LEN, ServerMessage, VciId, Vin,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
-use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -39,21 +35,17 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tracing_subscriber::fmt::MakeWriter;
 
-use super::backoff::{self, Backoff};
+use super::backoff::{self};
 use super::channel::{self, CONTROL_PATH, HEARTBEAT};
-use super::dial::{Dial, Dialled, Stream};
+use super::dial::{Dialled, Stream};
 use super::exchange::{CHALLENGE_PATH, SESSION_PATH};
 use super::*;
 use crate::answer_proof::TestProver;
-use crate::capabilities::Reporter;
-use crate::deadline::{Clock, IssueMark};
 use crate::identity::load_or_create;
 use crate::identity::store::{MemoryStore, SecretName};
 use crate::instruction::VerifiedInstruction;
 use crate::log_upload::{Handled as LogHandled, NoLogUploads};
 use crate::outbox::{Kind, Outbox, Probe};
-use crate::outcome_record::OutcomeRecord;
-use crate::received_jobs::ReceivedJobs;
 use crate::registration::{Request as RegisterRequest, register_in};
 use crate::server_http::Timeouts;
 

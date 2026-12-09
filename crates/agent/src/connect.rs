@@ -57,7 +57,6 @@
 //! The command prints and logs nothing the server sent and no token; its messages are fixed
 //! wording.
 
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 

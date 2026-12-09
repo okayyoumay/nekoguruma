@@ -5,14 +5,10 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-use shared_crypto::registration::{
-    Preset, RegistrationTranscript, ResponseTranscript, sign_response, verify_registration,
-};
+use shared_crypto::registration::{Preset, ResponseTranscript, sign_response, verify_registration};
 use shared_crypto::{PublicKey, Signature, Signer, SigningKey};
 
-use super::record::{RECORD_FILE, TEMP_FILE};
+use super::record::TEMP_FILE;
 use super::*;
 use crate::identity::load_or_create;
 use crate::identity::store::{MemoryStore, SecretName};

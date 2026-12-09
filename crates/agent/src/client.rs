@@ -12,8 +12,6 @@
 //! the worker's module itself says so with [`WorkerApi::held_module`]: the link set-up then
 //! neither connects nor disconnects it.
 
-use std::future::Future;
-
 use tonic::Streaming;
 use vci_service_interface::vci_service_client::VciServiceClient;
 use vci_service_interface::{

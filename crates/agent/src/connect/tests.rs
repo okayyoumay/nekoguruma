@@ -6,7 +6,6 @@ use crate::control::LogIntake;
 use std::io;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use shared_crypto::{Signer, SigningKey};
 use tokio::time::Instant;
@@ -16,8 +15,7 @@ use super::*;
 use crate::identity::load_or_create;
 use crate::identity::store::{MemoryStore, SecretName};
 use crate::log_upload::NoLogUploads;
-use crate::outbox::{Outbox, OutboxError};
-use crate::registration::record::{self, Record, RecordError};
+use crate::registration::record::{self};
 
 const AGENT_ID: &str = "0194f0a2-7c3e-7d11-8a52-3f6f9b1c2d4e";
 

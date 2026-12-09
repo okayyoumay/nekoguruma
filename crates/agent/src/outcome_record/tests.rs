@@ -1,8 +1,6 @@
 //! The outcome record's cases (ADR-511 item 7).
 
 use std::fs;
-use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use shared_proto::FailureCode;

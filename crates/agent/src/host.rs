@@ -5,7 +5,6 @@
 //! [`Handle`] (item 1).
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::time::{Duration, Instant};
 
 use crate::client::{WorkerApi, WorkerStatus};

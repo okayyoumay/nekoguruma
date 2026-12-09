@@ -29,7 +29,6 @@
 //! What a verified instruction goes to is an [`Intake`]. The gate opens no link and keeps no job
 //! state; the answer to the server is the caller's.
 
-use std::future::Future;
 use std::pin::Pin;
 
 use base64::Engine;

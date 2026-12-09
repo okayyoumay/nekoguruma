@@ -1,9 +1,9 @@
 //! The create-once rule's cases (ADR-460): S for the store's states, L for the lock, E for the
 //! build's selection and the proof. Names follow the case table of the change that wrote them.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
 
 use shared_crypto::proof::{ProofTranscript, sign_proof, verify_proof};
 

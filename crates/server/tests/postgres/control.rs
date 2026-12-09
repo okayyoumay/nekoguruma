@@ -1578,7 +1578,7 @@ async fn a_full_inbox_holds_the_task_without_idle_time_and_a_slot_frees_it() {
     u.finish().await;
 }
 
-// E3 (the dropped receiver wakes a task that waits)
+// E3 (the dropped receiver wakes a task that waits; ADR-468 items 9 and 12, ADR-472 items 4 and 6)
 #[tokio::test]
 async fn a_task_that_waits_on_a_full_inbox_goes_on_when_the_receiver_is_dropped() {
     let u = Up::new().await;
@@ -1811,7 +1811,7 @@ async fn a_message_read_while_a_replaced_connection_drains_is_discarded() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// A write that does not finish (ADR-468 items 6 and 7, ADR-467 item 4)
+// A write that does not finish (ADR-472 item 2, ADR-468 items 11 and 12; the clock, ADR-467 item 4)
 
 // D14
 #[tokio::test]

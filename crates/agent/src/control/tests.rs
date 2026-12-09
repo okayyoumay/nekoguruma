@@ -35,7 +35,6 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tracing_subscriber::fmt::MakeWriter;
 
-use super::backoff;
 use super::channel::{self, CONTROL_PATH, HEARTBEAT};
 use super::dial::{Dialled, Stream};
 use super::exchange::{CHALLENGE_PATH, SESSION_PATH};

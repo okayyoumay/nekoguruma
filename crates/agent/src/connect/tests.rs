@@ -15,7 +15,7 @@ use super::*;
 use crate::identity::load_or_create;
 use crate::identity::store::{MemoryStore, SecretName};
 use crate::log_upload::NoLogUploads;
-use crate::registration::record::{self};
+use crate::registration::record;
 
 const AGENT_ID: &str = "0194f0a2-7c3e-7d11-8a52-3f6f9b1c2d4e";
 

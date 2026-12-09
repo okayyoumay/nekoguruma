@@ -5,7 +5,14 @@
 //! on `PATH`, the highest `/usr/lib/postgresql/<version>/bin`, then the directory `PGBIN` (set on
 //! the Windows runner image). The cluster lives in a temporary directory, accepts password
 //! authentication only, listens on 127.0.0.1 on a free port and no Unix socket, and is stopped
-//! when the value is dropped. When the tests run as root, PostgreSQL refuses to start, so the
+//! when the value is dropped.
+//!
+//! `initdb` runs once per PostgreSQL installation, not once per test: its output, a template
+//! cluster that was never started, is kept in a directory of the running account's own inside the
+//! temporary directory, under a name derived from the binaries' directory, their version and the
+//! account the cluster runs as, and each test starts a copy of it (ADR-529). Processes that find no template make one each in a directory of their
+//! own and rename it into place; the first rename wins and the others drop theirs, so the template
+//! that is found is always complete. Every copy has the template's superuser password. When the tests run as root, PostgreSQL refuses to start, so the
 //! helper runs it as the `postgres` operating-system account (Unix only), with the temporary
 //! directory handed to that account; the directory's parents must be searchable by it.
 
@@ -58,17 +65,27 @@ impl TestPostgres {
             std::fs::set_permissions(key_dir.path(), std::fs::Permissions::from_mode(0o700))
                 .expect("make the key directory owner-only");
         }
+        let template = Template::find_or_make(
+            &bin,
+            #[cfg(unix)]
+            run_as,
+        );
+        copy_tree(
+            &template.data(),
+            &dir.path().join("data"),
+            #[cfg(unix)]
+            run_as,
+        );
         let mut pg = TestPostgres {
             dir,
             key_dir,
             bin,
             port: 0,
-            password: random_password(),
+            password: template.password,
             #[cfg(unix)]
             run_as,
             running: false,
         };
-        pg.init();
         // A free port is only known to be free for a moment; try again when another process
         // takes it before the server binds.
         let mut last = String::new();
@@ -111,43 +128,13 @@ impl TestPostgres {
     /// the tests run as root, in the cluster's directory, with its standard streams closed (a
     /// postmaster that inherited the test's pipes would hold them open).
     fn command(&self, tool: &str) -> Command {
-        let mut c = Command::new(self.bin.join(format!("{tool}{EXE}")));
-        c.current_dir(self.dir.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        if let Some((uid, gid)) = self.run_as {
-            use std::os::unix::process::CommandExt;
-            c.uid(uid).gid(gid);
-        }
-        c
-    }
-
-    fn init(&self) {
-        let pwfile = self.dir.path().join("pwfile");
-        std::fs::write(&pwfile, &self.password).expect("write the password file");
-        #[cfg(unix)]
-        if let Some((uid, gid)) = self.run_as {
-            std::os::unix::fs::chown(&pwfile, Some(uid), Some(gid)).expect("chown the pwfile");
-        }
-        let out = self
-            .command("initdb")
-            .arg("-D")
-            .arg(self.data())
-            .args(["-N", "-U", "postgres", "-A", "scram-sha-256", "-E", "UTF8"])
-            .arg("--locale=C")
-            .arg(format!("--pwfile={}", pwfile.display()))
-            .output()
-            .unwrap_or_else(|e| panic!("cannot run initdb: {e}"));
-        assert!(
-            out.status.success(),
-            "initdb failed ({}); when the tests run as root, the `postgres` account must be able \
-             to enter every parent of {} (TMPDIR)\n{}",
-            out.status,
-            self.dir.path().display(),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        tool_command(
+            &self.bin,
+            tool,
+            self.dir.path(),
+            #[cfg(unix)]
+            self.run_as,
+        )
     }
 
     /// Settings go into the file and not into `pg_ctl -o`, which is quoted differently on
@@ -292,6 +279,254 @@ impl Drop for TestPostgres {
             let _ = self.pg_ctl(&["stop", "-w", "-m", "immediate"], None);
         }
     }
+}
+
+/// `tool` from the PostgreSQL directory `bin`, run in `dir`, as the `postgres` account when the
+/// tests run as root, with its standard streams closed (a postmaster that inherited the test's
+/// pipes would hold them open).
+fn tool_command(
+    bin: &Path,
+    tool: &str,
+    dir: &Path,
+    #[cfg(unix)] run_as: Option<(u32, u32)>,
+) -> Command {
+    let mut c = Command::new(bin.join(format!("{tool}{EXE}")));
+    c.current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    if let Some((uid, gid)) = run_as {
+        use std::os::unix::process::CommandExt;
+        c.uid(uid).gid(gid);
+    }
+    c
+}
+
+/// Bumped when what `initdb` is given changes, so that an older template is not used.
+const TEMPLATE_FORMAT: &str = "1";
+
+/// A cluster `initdb` made and nobody started, which each test copies (module documentation).
+struct Template {
+    dir: PathBuf,
+    password: String,
+}
+
+impl Template {
+    fn data(&self) -> PathBuf {
+        self.dir.join("data")
+    }
+
+    /// The template for the binaries in `bin`, made first if there is none yet.
+    fn find_or_make(bin: &Path, #[cfg(unix)] run_as: Option<(u32, u32)>) -> Template {
+        let version = Command::new(bin.join(format!("initdb{EXE}")))
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run initdb: {e}"));
+        #[cfg(unix)]
+        let account = format!("{run_as:?}");
+        #[cfg(not(unix))]
+        let account = String::new();
+        let key = {
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            for part in [
+                TEMPLATE_FORMAT.as_bytes(),
+                bin.as_os_str().as_encoded_bytes(),
+                &version.stdout,
+                account.as_bytes(),
+            ] {
+                hash.update((part.len() as u64).to_le_bytes());
+                hash.update(part);
+            }
+            hash.finalize()
+                .iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let dir = templates_dir().join(key);
+        if let Some(found) = Template::read(&dir) {
+            return found;
+        }
+        let staging = tempfile::Builder::new()
+            .prefix("ngr-test-pg-template-new-")
+            .tempdir()
+            .expect("a temporary directory for the template");
+        #[cfg(unix)]
+        if let Some((uid, gid)) = run_as {
+            std::os::unix::fs::chown(staging.path(), Some(uid), Some(gid))
+                .expect("hand the template directory to the postgres account");
+        }
+        let password = random_password();
+        let pwfile = staging.path().join("pwfile");
+        std::fs::write(&pwfile, &password).expect("write the password file");
+        #[cfg(unix)]
+        if let Some((uid, gid)) = run_as {
+            std::os::unix::fs::chown(&pwfile, Some(uid), Some(gid)).expect("chown the pwfile");
+        }
+        let out = tool_command(
+            bin,
+            "initdb",
+            staging.path(),
+            #[cfg(unix)]
+            run_as,
+        )
+        .arg("-D")
+        .arg(staging.path().join("data"))
+        .args(["-N", "-U", "postgres", "-A", "scram-sha-256", "-E", "UTF8"])
+        .arg("--locale=C")
+        .arg(format!("--pwfile={}", pwfile.display()))
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run initdb: {e}"));
+        assert!(
+            out.status.success(),
+            "initdb failed ({}); when the tests run as root, the `postgres` account must be able \
+             to enter every parent of {} (TMPDIR)\n{}",
+            out.status,
+            staging.path().display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Written last: a directory with this file holds a whole template.
+        std::fs::write(staging.path().join("password"), &password)
+            .expect("write the template's password");
+        let staged = staging.keep();
+        // A rename fails when another process put its template in place first, and then that one
+        // is used. On Windows it can also fail for a moment while another program holds a file
+        // just written (a scanner), so a failure with no template in place is tried again.
+        let mut last = None;
+        for _attempt in 0..10 {
+            match std::fs::rename(&staged, &dir) {
+                Ok(()) => return Template { dir, password },
+                Err(error) => {
+                    if let Some(found) = Template::read(&dir) {
+                        let _ = std::fs::remove_dir_all(&staged);
+                        return found;
+                    }
+                    last = Some(error);
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&staged);
+        panic!(
+            "cannot put the template cluster at {}: {}; a damaged template there can be removed",
+            dir.display(),
+            last.map_or_else(String::new, |error| error.to_string())
+        )
+    }
+
+    /// The template in `dir`, if a whole one is there: its password file, written last, and the
+    /// files that say `initdb` finished.
+    fn read(dir: &Path) -> Option<Template> {
+        let password = std::fs::read_to_string(dir.join("password")).ok()?;
+        let data = dir.join("data");
+        if !data.join("PG_VERSION").is_file() || !data.join("global").join("pg_control").is_file() {
+            return None;
+        }
+        Some(Template {
+            dir: dir.to_owned(),
+            password,
+        })
+    }
+}
+
+/// Copies the directory `from` to `to` (which must not exist) with each entry's permissions, and
+/// hands every entry to the `postgres` account when the tests run as root.
+fn copy_tree(from: &Path, to: &Path, #[cfg(unix)] run_as: Option<(u32, u32)>) {
+    let fail = |what: &str, path: &Path, e: std::io::Error| -> ! {
+        panic!("cannot {what} {} for the test cluster: {e}", path.display())
+    };
+    std::fs::create_dir(to).unwrap_or_else(|e| fail("create", to, e));
+    let permissions = std::fs::metadata(from)
+        .unwrap_or_else(|e| fail("read", from, e))
+        .permissions();
+    std::fs::set_permissions(to, permissions).unwrap_or_else(|e| fail("set the mode of", to, e));
+    #[cfg(unix)]
+    if let Some((uid, gid)) = run_as {
+        std::os::unix::fs::chown(to, Some(uid), Some(gid)).unwrap_or_else(|e| fail("chown", to, e));
+    }
+    for entry in std::fs::read_dir(from).unwrap_or_else(|e| fail("list", from, e)) {
+        let entry = entry.unwrap_or_else(|e| fail("list", from, e));
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        let kind = entry
+            .file_type()
+            .unwrap_or_else(|e| fail("read", &source, e));
+        if kind.is_dir() {
+            copy_tree(
+                &source,
+                &target,
+                #[cfg(unix)]
+                run_as,
+            );
+        } else {
+            // `initdb` writes only directories and plain files; a link or a special file would
+            // be followed or block the copy, so it is refused.
+            assert!(
+                kind.is_file(),
+                "the template cluster holds {}, which is neither a directory nor a plain file",
+                source.display()
+            );
+            std::fs::copy(&source, &target).unwrap_or_else(|e| fail("copy", &source, e));
+            #[cfg(unix)]
+            if let Some((uid, gid)) = run_as {
+                std::os::unix::fs::chown(&target, Some(uid), Some(gid))
+                    .unwrap_or_else(|e| fail("chown", &target, e));
+            }
+        }
+    }
+}
+
+/// The directory that holds this account's templates: `ngr-test-pg-templates` in the temporary
+/// directory, which is the account's own on Windows. On Unix the temporary directory is usually
+/// shared, so the name carries the user id, and a directory that another account owns or can
+/// write to is refused: a template planted there would run as this account (or as `postgres`).
+fn templates_dir() -> PathBuf {
+    #[cfg(not(unix))]
+    {
+        let dir = std::env::temp_dir().join("ngr-test-pg-templates");
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("cannot create {}: {e}", dir.display()),
+        }
+        dir
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let uid = current_uid();
+        let dir = std::env::temp_dir().join(format!("ngr-test-pg-templates-{uid}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("cannot create {}: {e}", dir.display()),
+        }
+        let meta = std::fs::symlink_metadata(&dir)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
+        assert!(
+            meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
+            "{} must be a directory that only this account (uid {uid}) owns and can enter; \
+             remove it",
+            dir.display()
+        );
+        dir
+    }
+}
+
+/// The user id the tests run as, from the `id` command (no `unsafe` call).
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    let out = Command::new("id")
+        .arg("-u")
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run id: {e}"));
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("id -u printed no user id: {e}"))
 }
 
 /// 32 random hex digits.

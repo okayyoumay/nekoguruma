@@ -1035,7 +1035,9 @@ async fn a_child_that_is_gone_already_is_only_reaped() {
     let mut fx = Fixture::new("die_after_ms 300\n");
     fx.log = Some(log.clone());
     let server = fx.start(5000, 8000).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // The child ends by itself 300 ms after its first 200; the stop must find it gone, so the
+    // test waits for that end rather than for a fixed time, which a loaded runner can outlast.
+    wait_ended(server.pid().unwrap(), Duration::from_secs(10)).await;
     let began = Instant::now();
     server.stop(std::future::pending()).await;
     assert!(

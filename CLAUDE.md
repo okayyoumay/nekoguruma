@@ -200,11 +200,12 @@ scripts/check-adr-index.sh
 scripts/check-backlog.sh
 ```
 
-The workspace tests need PostgreSQL's server binaries (`initdb`, `pg_ctl`): the server's database
-tests start a throwaway cluster per test, and a missing PostgreSQL fails them. The helper looks
-in `NGR_TEST_PG_BIN`, then on `PATH`, then in the highest `/usr/lib/postgresql/<version>/bin`,
-then in `PGBIN` (ADR-458); CI sets `NGR_TEST_PG_BIN` from the runner image. As root the helper
-runs PostgreSQL as the `postgres` account, so `TMPDIR` must be a directory that account can enter.
+The workspace tests need PostgreSQL's server binaries (`initdb`, `pg_ctl`, `psql`): the server's
+database tests start a throwaway cluster per test, and a missing PostgreSQL fails them. The
+helper looks in `NGR_TEST_PG_BIN`, then on `PATH`, then in the highest
+`/usr/lib/postgresql/<version>/bin`, then in `PGBIN` (ADR-458); CI sets `NGR_TEST_PG_BIN` from
+the runner image. As root the helper runs PostgreSQL as the `postgres` account, so `TMPDIR` must
+be a directory that account can enter.
 The server's tests also start the pinned RustFS, its bundled object server (ADR-491): run
 `scripts/fetch-rustfs.sh` (it downloads the release, checks its recorded SHA-256 and prints the
 binary's path) and set `NGR_TEST_RUSTFS_BIN` to that path; CI does so in `core-linux` and

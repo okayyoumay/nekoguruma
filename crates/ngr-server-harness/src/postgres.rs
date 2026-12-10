@@ -1,5 +1,5 @@
-//! A throwaway PostgreSQL per test, started from the machine's own `initdb` and `pg_ctl`
-//! (ADR-458). A missing PostgreSQL fails the test; it never skips it.
+//! A throwaway PostgreSQL per test, started from the machine's own `initdb`, `pg_ctl` and `psql`
+//! (ADR-458, ADR-530). A missing PostgreSQL fails the test; it never skips it.
 //!
 //! The binaries are looked up in this order: the directory `NGR_TEST_PG_BIN`, the first `initdb`
 //! on `PATH`, the highest `/usr/lib/postgresql/<version>/bin`, then the directory `PGBIN` (set on
@@ -7,13 +7,15 @@
 //! authentication only, listens on 127.0.0.1 on a free port and no Unix socket, and is stopped
 //! when the value is dropped.
 //!
-//! `initdb` runs once per PostgreSQL installation, not once per test: its output, a template
-//! cluster that was never started, is kept in a directory of the running account's own inside the
+//! `initdb` runs once per PostgreSQL installation, not once per test: its output, with 1 MB WAL
+//! segments and with the `template0` and `template1` databases dropped (ADR-530), is kept as a
+//! template cluster, shut down cleanly, in a directory of the running account's own inside the
 //! temporary directory, under a name derived from the binaries' directory, their version and the
-//! account the cluster runs as, and each test starts a copy of it (ADR-529). Processes that find no template make one each in a directory of their
-//! own and rename it into place; the first rename wins and the others drop theirs, so the template
-//! that is found is always complete. Every copy has the template's superuser password. When the tests run as root, PostgreSQL refuses to start, so the
-//! helper runs it as the `postgres` operating-system account (Unix only), with the temporary
+//! account the cluster runs as, and each test starts a copy of it (ADR-529). Processes that find no
+//! template make one each in a directory of their own and rename it into place; the first rename
+//! wins and the others drop theirs, so the template that is found is always complete. Every copy
+//! has the template's superuser password. When the tests run as root, PostgreSQL refuses to start,
+//! so the helper runs it as the `postgres` operating-system account (Unix only), with the temporary
 //! directory handed to that account; the directory's parents must be searchable by it.
 
 use std::path::{Path, PathBuf};
@@ -25,22 +27,6 @@ use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions, PgSslMode};
 use crate::ports::free_port;
 
 const EXE: &str = std::env::consts::EXE_SUFFIX;
-
-/// TEMPORARY (measurement only, removed before review): appends `name` and `elapsed` in
-/// milliseconds to the file named by `NGR_TEST_PHASE_LOG`, when it is set.
-pub fn phase_time(name: &str, elapsed: std::time::Duration) {
-    use std::io::Write as _;
-    if let Some(path) = std::env::var_os("NGR_TEST_PHASE_LOG") {
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            let _ = file
-                .write_all(format!("{name} {:.1}\n", elapsed.as_secs_f64() * 1000.0).as_bytes());
-        }
-    }
-}
 
 /// A running PostgreSQL cluster that belongs to one test.
 pub struct TestPostgres {
@@ -61,7 +47,6 @@ impl TestPostgres {
     /// Creates and starts a cluster. Panics, naming what it looked for, when PostgreSQL is
     /// missing or does not start.
     pub fn start() -> TestPostgres {
-        let t0 = std::time::Instant::now();
         let bin = find_bin();
         #[cfg(unix)]
         let run_as = root_identity();
@@ -87,8 +72,6 @@ impl TestPostgres {
             #[cfg(unix)]
             run_as,
         );
-        phase_time("template", t0.elapsed());
-        let t1 = std::time::Instant::now();
         copy_tree(
             &template.data(),
             &dir.path().join("data"),
@@ -107,8 +90,6 @@ impl TestPostgres {
         };
         // A free port is only known to be free for a moment; try again when another process
         // takes it before the server binds.
-        phase_time("copy", t1.elapsed());
-        let t2 = std::time::Instant::now();
         let mut last = String::new();
         for _attempt in 0..5 {
             pg.port = free_port();
@@ -116,7 +97,6 @@ impl TestPostgres {
             match pg.pg_ctl(&["start", "-w", "-t", "60", "-l"], Some(&pg.log_path())) {
                 Ok(()) => {
                     pg.running = true;
-                    phase_time("pg_ctl_start", t2.elapsed());
                     return pg;
                 }
                 Err(message) => last = message,
@@ -281,14 +261,9 @@ impl Drop for TestPostgres {
         if std::thread::panicking() {
             eprintln!("{}", self.log_tail());
         }
-        let t = std::time::Instant::now();
         if self.running {
             let _ = self.pg_ctl(&["stop", "-w", "-m", "immediate"], None);
-            phase_time("pg_ctl_stop", t.elapsed());
         }
-        let t = std::time::Instant::now();
-        let _ = std::fs::remove_dir_all(self.dir.path());
-        phase_time("dir_remove", t.elapsed());
     }
 }
 
@@ -304,10 +279,9 @@ fn write_settings(data: &Path, port: u16) {
         .unwrap_or(&base)
         .to_owned();
     let settings = format!(
-        "{base}\n# ngr-test\nlisten_addresses = '127.0.0.1'\nport = {}\n\
+        "{base}\n# ngr-test\nlisten_addresses = '127.0.0.1'\nport = {port}\n\
          unix_socket_directories = ''\nfsync = off\nshared_buffers = 16MB\n\
-         max_connections = 30\n",
-        port
+         max_connections = 30\n"
     );
     std::fs::write(&conf, settings).expect("write postgresql.conf");
 }
@@ -454,7 +428,8 @@ fn tool_command(
     c
 }
 
-/// Bumped when what `initdb` is given changes, so that an older template is not used.
+/// Bumped when what `initdb` is given, or what is done to its output, changes, so that an older
+/// template is not used.
 const TEMPLATE_FORMAT: &str = "3";
 
 /// A cluster `initdb` made and nobody started, which each test copies (module documentation).

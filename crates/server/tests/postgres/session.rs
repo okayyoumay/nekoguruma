@@ -412,7 +412,6 @@ impl Up {
         backend: server::uploads::Backend,
     ) -> Up {
         let (queue, expiry, comm_log) = tasks;
-        let t = std::time::Instant::now();
         w.add_operator("alice").await;
         let agent = Agent::new();
         let id = w.register(&agent).await;
@@ -443,7 +442,6 @@ impl Up {
         let sessions = server.sessions();
         let hub = server.hub();
         let operator_sessions = server.operator_sessions();
-        ngr_server_harness::postgres::phase_time("up_register_bind", t.elapsed());
         Up {
             w,
             agent,

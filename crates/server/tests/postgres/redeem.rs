@@ -236,10 +236,7 @@ impl World {
     pub(crate) async fn with_key(key: Arc<InstructionKey>) -> World {
         let pg = TestPostgres::start();
         let pool = pg.pool();
-        let t = std::time::Instant::now();
         db::migrate_with(&pool, &db::MIGRATOR, LIMIT).await.unwrap();
-        ngr_server_harness::postgres::phase_time("world_migrate", t.elapsed());
-        let t = std::time::Instant::now();
         let world = World {
             server: bind(pool.clone(), Arc::clone(&key)).await,
             pg,
@@ -247,7 +244,6 @@ impl World {
             key,
         };
         world.add_key(&world.key).await;
-        ngr_server_harness::postgres::phase_time("world_bind_key", t.elapsed());
         world
     }
 

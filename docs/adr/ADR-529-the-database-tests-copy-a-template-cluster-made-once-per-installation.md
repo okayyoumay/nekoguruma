@@ -22,7 +22,9 @@ would have to create and drop a database of its own and agree on names.
 
 ## Decision
 
-1. `initdb` runs once per PostgreSQL installation and account, not once per test. Its output, a
+1. `initdb` runs once per PostgreSQL installation and account, not once per test (apart from
+   processes that start together on a fresh temporary directory, which may each run it once;
+   item 4 keeps one result). Its output, a
    cluster that has never been started, is kept as a template, named after a hash of a format
    number, the binaries' directory, `initdb --version` and the account the cluster runs as, so
    that another installation, a new version or a change to the options gets a template of its
@@ -33,11 +35,11 @@ would have to create and drop a database of its own and agree on names.
    refused with a message that says to remove it: the template's name is predictable, and a
    cluster planted there would run its configuration as the test's account (or as `postgres`
    when the tests run as root). On Windows the temporary directory is the account's own.
-3. Each test copies the template's data directory into its own temporary directory, keeping
-   each entry's permissions and refusing anything but directories and plain files (and handing the entries to the `postgres` account when the tests run
-   as root), writes its settings and starts it as before. ADR-458 item 9 holds otherwise: one
-   cluster per test, password authentication on 127.0.0.1, no Unix socket, `pg_ctl` and `initdb`
-   only.
+3. Each test copies the template's data directory into its own temporary directory, keeping each
+   entry's permissions and refusing anything but directories and plain files (and handing the
+   entries to the `postgres` account when the tests run as root), writes its settings and starts
+   it as before. ADR-458 item 9 holds otherwise: one cluster per test, password authentication on
+   127.0.0.1, no Unix socket, `pg_ctl` and `initdb` only.
 4. A process that finds no template makes one in a directory of its own, writes the template's
    password file last, and renames the directory into place. A rename that fails because another
    process got there first drops its own directory and uses the one in place; one that fails with
@@ -51,10 +53,11 @@ would have to create and drop a database of its own and agree on names.
 
 ## Consequences
 
-- A database test no longer pays for `initdb`, except the first one after a PostgreSQL upgrade or
+- A database test no longer pays for `initdb`, except the first ones after a PostgreSQL upgrade or
   on a fresh temporary directory. The start and the test's own work remain.
 - Templates stay in the temporary directory between runs, one per installation and account
-  (about 40 MB each), and so does the staging directory of a test killed while it made one. CI discards the runner; a developer's machine keeps them until the
-  temporary directory is cleaned, which is safe at any time.
+  (about 40 MB each), and so does the staging directory of a test killed while it made one. CI
+  discards the runner; a developer's machine keeps them until the temporary directory is cleaned,
+  which is safe at any time.
 - A change to what `initdb` is given (options, locale, authentication) must bump the format
   number in the helper, or tests keep copying the older template.

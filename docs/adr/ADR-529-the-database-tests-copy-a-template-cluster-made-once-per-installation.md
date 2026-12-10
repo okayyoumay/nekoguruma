@@ -13,7 +13,7 @@ the time is spent in the work each test starts rather than in waiting for a thre
 writes the whole catalogue of a new cluster every time, although every test asks for the same
 one: the same binaries, the same options, the same account. On a Linux development machine it
 took 0.5 to 0.9 s per test, against 0.05 s for copying the directory it produces and 0.12 s for
-`pg_ctl start`; on Windows `initdb` is slower again.
+`pg_ctl start`.
 
 ADR-458's Consequences named a cluster shared by all tests as the way up. A shared cluster would
 also save the start, but tests that stop the database, take it down while a server runs or
@@ -55,6 +55,9 @@ would have to create and drop a database of its own and agree on names.
 
 - A database test no longer pays for `initdb`, except the first ones after a PostgreSQL upgrade or
   on a fresh temporary directory. The start and the test's own work remain.
+- On the Windows runner the change did not shorten the database tests' step by more than its
+  spread between runs (756 s for 627 tests, against 627 to 861 s on the pull requests before it),
+  so most of a test's time there lies elsewhere than `initdb`.
 - Templates stay in the temporary directory between runs, one per installation and account
   (about 40 MB each), and so does the staging directory of a test killed while it made one. CI
   discards the runner; a developer's machine keeps them until the temporary directory is cleaned,

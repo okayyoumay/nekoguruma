@@ -233,7 +233,18 @@ jobs:
       # The server's database tests run eight at a time, more than the rest, since much of their
       # time goes to waiting on the processes they start (`ci-windows-server` in .config/nextest.toml).
       - shell: bash
-        run: cargo nextest run --workspace --locked $EXCLUDE --profile ci-windows-server -E "$SERVER_DB_TESTS"
+        run: |
+          # TEMPORARY (measurement only, removed before review): phase times per database test.
+          export NGR_TEST_PHASE_LOG="$(cygpath -w "$RUNNER_TEMP/phases.txt")"
+          cargo nextest run --workspace --locked $EXCLUDE --profile ci-windows-server -E "$SERVER_DB_TESTS"
+      - name: TEMPORARY phase summary
+        if: always()
+        shell: bash
+        run: |
+          awk '{s[$1]+=$2;n[$1]++} END{for(k in s) printf "%-18s n=%4d avg=%8.1fms total=%8.1fs\n",k,n[k],s[k]/n[k],s[k]/1000}' "$RUNNER_TEMP/phases.txt" | sort
+          for k in copy pg_ctl_start pg_ctl_stop dir_remove world_migrate; do
+            echo "$k quartiles (ms):"; awk -v k=$k '$1==k{print $2}' "$RUNNER_TEMP/phases.txt" | sort -n | awk '{a[NR]=$1} END{print a[1], a[int(NR/4)], a[int(NR/2)], a[int(NR*3/4)], a[int(NR*0.95)], a[NR]}'
+          done
       - shell: bash
         run: cargo nextest run --workspace --locked $EXCLUDE --profile ci-windows -E "not package(agent) & not ($SERVER_DB_TESTS)"
       # On pull requests the run above leaves j2534-0404-service out, but its restart end to end is

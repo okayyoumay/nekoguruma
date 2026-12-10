@@ -86,7 +86,9 @@ impl Running {
             },
             object_server: None,
         };
+        let t = std::time::Instant::now();
         let server = Server::start(&config).await.unwrap();
+        ngr_server_harness::postgres::phase_time("server_start", t.elapsed());
         Running::spawn(server)
     }
 

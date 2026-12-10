@@ -26,6 +26,22 @@ use crate::ports::free_port;
 
 const EXE: &str = std::env::consts::EXE_SUFFIX;
 
+/// TEMPORARY (measurement only, removed before review): appends `name` and `elapsed` in
+/// milliseconds to the file named by `NGR_TEST_PHASE_LOG`, when it is set.
+pub fn phase_time(name: &str, elapsed: std::time::Duration) {
+    use std::io::Write as _;
+    if let Some(path) = std::env::var_os("NGR_TEST_PHASE_LOG") {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = file
+                .write_all(format!("{name} {:.1}\n", elapsed.as_secs_f64() * 1000.0).as_bytes());
+        }
+    }
+}
+
 /// A running PostgreSQL cluster that belongs to one test.
 pub struct TestPostgres {
     dir: tempfile::TempDir,
@@ -45,6 +61,7 @@ impl TestPostgres {
     /// Creates and starts a cluster. Panics, naming what it looked for, when PostgreSQL is
     /// missing or does not start.
     pub fn start() -> TestPostgres {
+        let t0 = std::time::Instant::now();
         let bin = find_bin();
         #[cfg(unix)]
         let run_as = root_identity();
@@ -70,6 +87,8 @@ impl TestPostgres {
             #[cfg(unix)]
             run_as,
         );
+        phase_time("template", t0.elapsed());
+        let t1 = std::time::Instant::now();
         copy_tree(
             &template.data(),
             &dir.path().join("data"),
@@ -88,6 +107,8 @@ impl TestPostgres {
         };
         // A free port is only known to be free for a moment; try again when another process
         // takes it before the server binds.
+        phase_time("copy", t1.elapsed());
+        let t2 = std::time::Instant::now();
         let mut last = String::new();
         for _attempt in 0..5 {
             pg.port = free_port();
@@ -95,6 +116,7 @@ impl TestPostgres {
             match pg.pg_ctl(&["start", "-w", "-t", "60", "-l"], Some(&pg.log_path())) {
                 Ok(()) => {
                     pg.running = true;
+                    phase_time("pg_ctl_start", t2.elapsed());
                     return pg;
                 }
                 Err(message) => last = message,
@@ -275,9 +297,14 @@ impl Drop for TestPostgres {
         if std::thread::panicking() {
             eprintln!("{}", self.log_tail());
         }
+        let t = std::time::Instant::now();
         if self.running {
             let _ = self.pg_ctl(&["stop", "-w", "-m", "immediate"], None);
+            phase_time("pg_ctl_stop", t.elapsed());
         }
+        let t = std::time::Instant::now();
+        let _ = std::fs::remove_dir_all(self.dir.path());
+        phase_time("dir_remove", t.elapsed());
     }
 }
 

@@ -159,24 +159,8 @@ impl TestPostgres {
         )
     }
 
-    /// Settings go into the file and not into `pg_ctl -o`, which is quoted differently on
-    /// Windows. The listener is TCP on 127.0.0.1 only: an empty `unix_socket_directories` (the
-    /// default directory is not writable by an ordinary user).
     fn write_settings(&self) {
-        let conf = self.data().join("postgresql.conf");
-        let base = std::fs::read_to_string(&conf).expect("read postgresql.conf");
-        let base = base
-            .split("\n# ngr-test\n")
-            .next()
-            .unwrap_or(&base)
-            .to_owned();
-        let settings = format!(
-            "{base}\n# ngr-test\nlisten_addresses = '127.0.0.1'\nport = {}\n\
-             unix_socket_directories = ''\nfsync = off\nshared_buffers = 16MB\n\
-             max_connections = 30\n",
-            self.port
-        );
-        std::fs::write(&conf, settings).expect("write postgresql.conf");
+        write_settings(&self.data(), self.port);
     }
 
     /// Runs `pg_ctl` with `args` (and the data directory); `log` is passed after a trailing
@@ -308,6 +292,146 @@ impl Drop for TestPostgres {
     }
 }
 
+/// Settings go into the file and not into `pg_ctl -o`, which is quoted differently on
+/// Windows. The listener is TCP on 127.0.0.1 only: an empty `unix_socket_directories` (the
+/// default directory is not writable by an ordinary user).
+fn write_settings(data: &Path, port: u16) {
+    let conf = data.join("postgresql.conf");
+    let base = std::fs::read_to_string(&conf).expect("read postgresql.conf");
+    let base = base
+        .split("\n# ngr-test\n")
+        .next()
+        .unwrap_or(&base)
+        .to_owned();
+    let settings = format!(
+        "{base}\n# ngr-test\nlisten_addresses = '127.0.0.1'\nport = {}\n\
+         unix_socket_directories = ''\nfsync = off\nshared_buffers = 16MB\n\
+         max_connections = 30\n",
+        port
+    );
+    std::fs::write(&conf, settings).expect("write postgresql.conf");
+}
+
+/// Drops the `template0` and `template1` databases from the cluster `initdb` made in `dir`, so
+/// that a copy holds only the `postgres` database (about a third of the files): nothing the tests
+/// run creates a database. The cluster is started once for this, on a free port, and stopped
+/// cleanly, so the copies start from a shut-down cluster as before. Panics with the tool's error
+/// output, and the server's log, when a step fails.
+fn drop_template_databases(
+    bin: &Path,
+    dir: &Path,
+    password: &str,
+    #[cfg(unix)] run_as: Option<(u32, u32)>,
+) {
+    let data = dir.join("data");
+    let log = dir.join("trim.log");
+    let run = |tool: &str, args: &[&std::ffi::OsStr]| -> Result<(), String> {
+        let mut c = tool_command(
+            bin,
+            tool,
+            dir,
+            #[cfg(unix)]
+            run_as,
+        );
+        // Never a pipe for `pg_ctl` (see `TestPostgres::pg_ctl`); `psql` ends, so its errors are
+        // read.
+        if tool == "pg_ctl" {
+            c.stderr(Stdio::null());
+        }
+        let out = c
+            .args(args)
+            .env("PGPASSWORD", password)
+            .output()
+            .map_err(|e| format!("cannot run {tool}: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{tool} failed ({}): {}\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr),
+                std::fs::read_to_string(&log).unwrap_or_default()
+            ))
+        }
+    };
+    let os = |s: &'static str| std::ffi::OsStr::new(s);
+    // A free port is only known to be free for a moment; try again when another process takes it.
+    let mut port = 0;
+    let mut last = String::new();
+    for _attempt in 0..5 {
+        port = free_port();
+        write_settings(&data, port);
+        match run(
+            "pg_ctl",
+            &[
+                os("start"),
+                os("-w"),
+                os("-t"),
+                os("60"),
+                os("-l"),
+                log.as_os_str(),
+                os("-D"),
+                data.as_os_str(),
+            ],
+        ) {
+            Ok(()) => {
+                last.clear();
+                break;
+            }
+            Err(message) => last = message,
+        }
+    }
+    assert!(
+        last.is_empty(),
+        "the template cluster did not start: {last}"
+    );
+    let port = port.to_string();
+    // Each `-c` runs on its own outside a transaction block, which DROP DATABASE needs; a
+    // template database must stop being one before it can be dropped.
+    let psql = run(
+        "psql",
+        &[
+            os("-X"),
+            os("-q"),
+            os("-v"),
+            os("ON_ERROR_STOP=1"),
+            os("-h"),
+            os("127.0.0.1"),
+            os("-p"),
+            std::ffi::OsStr::new(&port),
+            os("-U"),
+            os("postgres"),
+            os("-d"),
+            os("postgres"),
+            os("-c"),
+            os("ALTER DATABASE template0 IS_TEMPLATE false"),
+            os("-c"),
+            os("DROP DATABASE template0"),
+            os("-c"),
+            os("ALTER DATABASE template1 IS_TEMPLATE false"),
+            os("-c"),
+            os("DROP DATABASE template1"),
+        ],
+    );
+    let stop = run(
+        "pg_ctl",
+        &[
+            os("stop"),
+            os("-w"),
+            os("-m"),
+            os("fast"),
+            os("-D"),
+            data.as_os_str(),
+        ],
+    );
+    if let Err(message) = psql {
+        panic!("cannot drop the template databases: {message}");
+    }
+    if let Err(message) = stop {
+        panic!("the template cluster did not stop: {message}");
+    }
+}
+
 /// `tool` from the PostgreSQL directory `bin`, run in `dir`, as the `postgres` account when the
 /// tests run as root, with its standard streams closed (a postmaster that inherited the test's
 /// pipes would hold them open).
@@ -331,7 +455,7 @@ fn tool_command(
 }
 
 /// Bumped when what `initdb` is given changes, so that an older template is not used.
-const TEMPLATE_FORMAT: &str = "2";
+const TEMPLATE_FORMAT: &str = "3";
 
 /// A cluster `initdb` made and nobody started, which each test copies (module documentation).
 struct Template {
@@ -415,6 +539,13 @@ impl Template {
             out.status,
             staging.path().display(),
             String::from_utf8_lossy(&out.stderr)
+        );
+        drop_template_databases(
+            bin,
+            staging.path(),
+            &password,
+            #[cfg(unix)]
+            run_as,
         );
         // Written last: a directory with this file holds a whole template.
         std::fs::write(staging.path().join("password"), &password)

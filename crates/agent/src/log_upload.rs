@@ -24,7 +24,6 @@
 //! ended) is a [`LogUploadError`]: the control channel sends no answer and the server asks again
 //! until the request expires.
 
-use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;

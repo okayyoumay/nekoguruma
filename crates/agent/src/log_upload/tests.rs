@@ -2,7 +2,6 @@ use sha2::{Digest as _, Sha256};
 use shared_proto::JobId;
 
 use std::io::Write;
-use std::sync::atomic::AtomicBool;
 
 use super::*;
 use crate::comm_log::{CommLog, CommLogSetup};

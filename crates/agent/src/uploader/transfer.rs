@@ -7,7 +7,6 @@
 //! back-off owes ([`Worker::pace`]), the token ([`Worker::ensure_token`], exchanged only when a
 //! request is about to need it) and the repeat after a 401 ([`Worker::authed`]).
 
-use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 

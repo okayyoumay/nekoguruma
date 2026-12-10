@@ -47,7 +47,6 @@
 //! not enqueue it. At its start the intake appends the ends the record holds unreported.
 
 use std::collections::{HashSet, VecDeque};
-use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};

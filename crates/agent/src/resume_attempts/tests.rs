@@ -1,7 +1,6 @@
 //! The resume-attempts file's cases (ADR-513 item 14).
 
 use std::fs;
-use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;

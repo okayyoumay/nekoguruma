@@ -9,7 +9,6 @@
 //! the registration definitions the workers resolve names with, and tests give a lookup of
 //! their own.
 
-use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -2883,7 +2883,6 @@ mod tests {
     use worker_host::client::WorkerClient;
 
     use super::*;
-    use crate::comm_log::CommLogIncomplete;
 
     /// [`resume_on`] that stops a redone transfer before its erase (step 4c), ending in
     /// `StoppedBeforeErase` with the restart's outcomes so far; any other job ends as in
@@ -17112,7 +17111,6 @@ def main():
         comm_log: Option<crate::comm_log::CommLog>,
         send_recv: Duration,
     ) -> Vec<Result<Vec<u8>, HostError>> {
-        use diag_ir::DiagHost;
         let config = LinkConfig::iso15765(0x7E0, 0x7E8);
         let link = link::open(&mut client, &config, Duration::from_secs(5))
             .await
@@ -17286,7 +17284,6 @@ def main():
         send_recv: Duration,
         wait: Duration,
     ) -> (Vec<Result<Vec<u8>, HostError>>, Duration) {
-        use diag_ir::DiagHost;
         let config = LinkConfig::iso15765(0x7E0, 0x7E8);
         let link = link::open(&mut client, &config, Duration::from_secs(5))
             .await
@@ -17471,7 +17468,6 @@ def main():
         let released = Arc::clone(&fake.released);
         let read_dir = dir.clone();
         tokio::task::spawn_blocking(move || {
-            use diag_ir::DiagHost;
             let mut host = WorkerHost::new(handle, client, link, timings);
             host.set_comm_log(Some(log.clone()));
             host.set_link_ids(0x7E0, 0x7E8);
@@ -17815,7 +17811,6 @@ def main():
         let released = Arc::clone(&fake.released);
         let read_dir = dir.clone();
         tokio::task::spawn_blocking(move || {
-            use diag_ir::DiagHost;
             let mut host = WorkerHost::new(handle, client, link, timings);
             host.set_comm_log(Some(log));
             host.set_link_ids(0x7E0, 0x7E8);
@@ -17876,7 +17871,6 @@ def main():
             send_recv: Duration::from_secs(5),
         };
         tokio::task::spawn_blocking(move || {
-            use diag_ir::DiagHost;
             let mut host = WorkerHost::new(handle, client, link, timings);
             host.set_comm_log(Some(log));
             host.set_link_ids(0x7E0, 0x7E8);
@@ -18800,7 +18794,6 @@ def main():
             send_recv,
         };
         tokio::task::spawn_blocking(move || {
-            use diag_ir::DiagHost;
             let mut host = WorkerHost::new(handle, client, link, timings);
             host.set_comm_log(Some(log));
             host.set_link_ids(0x7E0, 0x7E8);
@@ -24797,7 +24790,6 @@ def main():
     )]
     mod keep_alive_host {
         use super::*;
-        use diag_ir::DiagHost;
         use vci_service_interface::ComOperationType::{
             CoptSendrecv as Sendrecv, CoptStartcomm as Startcomm, CoptUpdateparam as Updateparam,
         };

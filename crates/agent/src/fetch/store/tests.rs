@@ -1,10 +1,5 @@
 //! The cache's rows: A1, A2, A15, A17, A19 and the layout (ADR-497 item 7).
 
-use std::fs;
-use std::io::Write;
-
-use sha2::{Digest, Sha256};
-
 use super::*;
 
 fn digest(bytes: &[u8]) -> [u8; 32] {

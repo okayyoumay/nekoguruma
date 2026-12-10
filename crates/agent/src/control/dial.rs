@@ -6,7 +6,6 @@
 //! a paused clock. A debug agent can be made to cut or slow its connections for a test
 //! ([`fault`], ADR-522).
 
-use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;

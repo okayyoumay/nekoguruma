@@ -2120,15 +2120,12 @@ pub(crate) fn plan_end_state(
 
 #[cfg(test)]
 mod tests {
-    use diag_ir::{
-        FlashRecovery, IR_SCHEMA_VERSION, Idempotency, Op, RecoveryBoundaries, RecoveryTiming,
-        Section,
-    };
+    use diag_ir::{IR_SCHEMA_VERSION, RecoveryBoundaries, Section};
 
     use std::sync::Arc;
 
     use super::*;
-    use crate::journal::{JobKey, Journal, StageId, Store};
+    use crate::journal::JobKey;
 
     struct Memory;
 

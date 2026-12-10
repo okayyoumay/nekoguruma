@@ -7265,7 +7265,7 @@ pub(crate) mod tests {
         }
     }
 
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 

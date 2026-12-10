@@ -508,8 +508,7 @@ fn templates_dir() -> PathBuf {
             .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
         assert!(
             meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
-            "{} must be a directory that only this account (uid {uid}) owns and can enter; \
-             remove it",
+            "{} must be a directory that only this account owns and can enter; remove it",
             dir.display()
         );
         dir

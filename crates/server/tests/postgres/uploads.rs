@@ -1995,9 +1995,9 @@ async fn two_begins_with_one_new_declaration_replace_the_open_upload_once() {
     fx.finish().await;
 }
 
-/// A completion that wins the old row before the begin's compare-and-set leaves the begin a 503
-/// (`completing`), a 409 (`finished`) or a 503 (`failed`, no live row); the begin aborts only the
-/// upload it began and writes nothing (C5, C7).
+/// A completion that wins the old row before the begin's compare-and-set and is still in the store
+/// leaves the begin a 503 (`completing`); the begin aborts only the upload it began and writes
+/// nothing (C5, C7). The short wait lets the held completion answer 202.
 #[tokio::test]
 async fn a_completion_that_takes_the_row_first_decides_the_begin_that_loses_the_race() {
     let fx = Fx::waiting(With::Fake, Duration::from_millis(300)).await;
@@ -2025,9 +2025,16 @@ async fn a_completion_that_takes_the_row_first_decides_the_begin_that_loses_the_
     assert_ne!(deleted[0], old_key);
     complete_hold.release();
     fx.until(&old, "finished").await;
-    *fx.wrap.complete_hold.lock().unwrap() = None;
-    *fx.wrap.begin_hold.lock().unwrap() = None;
+    fx.finish().await;
+}
 
+/// A completion that settles the old row before the begin's compare-and-set leaves the begin a 409
+/// (`finished`) or a 503 (`failed`, no live row), and the begin writes nothing (C5, C7). The
+/// completion's own answer is the settled one, so the fixture waits for its task as the server
+/// does, however slowly the store's fake and the database answer.
+#[tokio::test]
+async fn a_completion_that_settles_the_row_first_decides_the_begin_that_loses_the_race() {
+    let fx = Fx::new(With::Fake).await;
     // Finished, then failed: the task ended before the compare-and-set.
     for (fail, status) in [(None, 409), (Some(Fail::HashMismatch), 503)] {
         Wrap::set(&fx.wrap.complete_fail, fail);

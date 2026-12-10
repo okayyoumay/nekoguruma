@@ -447,7 +447,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-455](ADR-455-the-communication-log-goes-to-the-server-only-by-explicit-user-action.md) | The Agent's Communication Log Goes to the Server Only by Explicit User Action | Accepted (item 2's acknowledgement is the object's `finished` state, ADR-493; items 1 to 3 detailed by ADR-508: the request is a row, and begin refuses a log without one) | design 8.11 / 16.2, `agent` communication log; ADR-237, ADR-346 |
 | [ADR-456](ADR-456-the-local-profile-server-serves-one-pinned-origin-behind-a-request-guard.md) | The Local-Profile Server Serves One Pinned Origin Behind a Request Guard | Accepted (items 7 and 8 extended by ADR-458: the database, the migrations and the health check; item 7 extended by ADR-462: the instruction key's path; item 9's graceful stop extended by ADR-466 to upgraded connections; the CSRF and passkey Consequences answered by ADR-469; the Consequence that loopback has no server authentication answered for the agent's side by ADR-504: the server proves its answers) | design 13.3, `crates/server`, `api/openapi.yaml` health path |
 | [ADR-457](ADR-457-the-workspace-s-minimum-rust-version-is-1-94.md) | The Workspace's Minimum Rust Version Is 1.94 | Accepted | `Cargo.toml` (`rust-version`), ADR-255 (item 7's MSRV bullet); `.cargo/config.toml`, `msrv` job |
-| [ADR-458](ADR-458-the-server-migrates-before-it-binds-and-its-tests-start-a-throwaway-postgresql.md) | The Server Applies Embedded Migrations Before It Binds, and Its Tests Start a Throwaway PostgreSQL | Accepted (the start order extended by ADR-462: the instruction key is made ready after the migrations and before the bind; and by ADR-474: the object store opens after the instruction key and before the bind; and by ADR-491: the object server starts after the instruction key and before the object store; and by ADR-492: the object store is a bucket on that object server, opened once it is ready and before the bind) | design 12, 13.3, `crates/server`, `db/migrations`, `db/README.md`, `.github/workflows/ci.yml`; extends ADR-456 items 7 and 8 |
+| [ADR-458](ADR-458-the-server-migrates-before-it-binds-and-its-tests-start-a-throwaway-postgresql.md) | The Server Applies Embedded Migrations Before It Binds, and Its Tests Start a Throwaway PostgreSQL | Accepted (the start order extended by ADR-462: the instruction key is made ready after the migrations and before the bind; and by ADR-474: the object store opens after the instruction key and before the bind; and by ADR-491: the object server starts after the instruction key and before the object store; and by ADR-492: the object store is a bucket on that object server, opened once it is ready and before the bind; item 9 refined by ADR-529: each test copies a template cluster that `initdb` made once) | design 12, 13.3, `crates/server`, `db/migrations`, `db/README.md`, `.github/workflows/ci.yml`; extends ADR-456 items 7 and 8 |
 | [ADR-459](ADR-459-the-agent-key-is-ecdsa-p-256-and-its-connection-proof-is-clock-free.md) | The Agent Key Is ECDSA P-256 and Its Connection Proof Is Clock-Free | Accepted (Decision item 4's create-once rule and state directory given their form by ADR-460; item 5's rename done by ADR-463; item 3's transport given its form by ADR-466; item 4's Linux user-mode store detailed by ADR-496; item 4's Linux device-mode store detailed by ADR-498; item 4's Windows store built by ADR-507; item 3's local profile: the server proves its answers, ADR-504) | design 6.2, 6.4, 6.7, 12, 14.4, 16.3, `crates/shared-crypto`, `.github/dependabot.yml`; annotates ADR-248 |
 | [ADR-460](ADR-460-the-agent-key-is-created-once-under-a-bounded-lock-in-a-per-mode-state-directory.md) | The Agent Key Is Created Once Under a Bounded Lock in a Per-Mode State Directory | Accepted (the mode the state directory is chosen for is the installation file's, ADR-494; items 4, 5 and 7 refined by ADR-498; the Windows store's profile hazard answered by ADR-507) | design 6.2, 6.4, `crates/agent` (`state`, `identity`, `ngr-agent identity`); annotates ADR-459 |
 | [ADR-461](ADR-461-the-job-instruction-is-signed-bytes-with-a-versioned-body-and-an-agent-side-gate.md) | The Job Instruction Is Signed Bytes With a Versioned Body and an Agent-Side Gate | Accepted (item 11's PEM is a field of the registration record, ADR-463; items 9 and 10 extended by ADR-466: the rejection settles the delivery; item 10 detailed by ADR-483; item 6 detailed by ADR-486; a fifth signed purpose, the server's answer proof, ADR-504) | design 5.3, 5.6, 5.7, 11.1, 12, `crates/shared-crypto`, `crates/shared-proto`, `api/`; annotates ADR-454, ADR-395 |
@@ -518,6 +518,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-526](ADR-526-begin-replaces-an-open-upload-of-another-declaration.md) | Begin Replaces an Open Upload of Another Declaration | Accepted | design 5.2, 14.3, `crates/server` (`uploads.rs`), `api/openapi.yaml`, `db/README.md`; amends ADR-493 items 3, 15, 17 and 30, ADR-508 item 3 |
 | [ADR-527](ADR-527-approved-codeql-dismissals-go-through-a-workflow.md) | Approved CodeQL Dismissals Go Through a Workflow, and Won't Fix Stays Manual | Accepted | `.github/workflows/codeql-alert-dismiss.yml`, `.claude/skills/codeql-alerts` |
 | [ADR-528](ADR-528-a-cancelled-executing-primitive-stops-at-its-next-wait-and-writes-nothing-more.md) | A Cancelled Executing Primitive Stops at Its Next Wait and Writes Nothing More | Accepted | `j2534-0404-service` events, rpc_primitive; extends ADR-053; corrects a note of ADR-087 |
+| [ADR-529](ADR-529-the-database-tests-copy-a-template-cluster-made-once-per-installation.md) | The Database Tests Copy a Template Cluster Made Once per Installation | Accepted | `crates/ngr-server-harness`, `crates/server/tests/postgres/`; refines ADR-458 item 9 |
 
 ## Status Legend
 
@@ -833,7 +834,7 @@ the predecessor repository these ADRs came from.
 - ADR-284
 - ADR-415
 - ADR-456 (items 7 and 8 extended by ADR-458: the database, the migrations and the health check; item 7 extended by ADR-462: the instruction key's path; item 9's graceful stop extended by ADR-466 to upgraded connections; the CSRF and passkey Consequences answered by ADR-469; the Consequence that loopback has no server authentication answered for the agent's side by ADR-504: the server proves its answers)
-- ADR-458 (the start order extended by ADR-462, ADR-474, ADR-491 and ADR-492)
+- ADR-458 (the start order extended by ADR-462, ADR-474, ADR-491 and ADR-492; item 9 refined by ADR-529)
 - ADR-462 (item 8's Web API change specified by ADR-463, and the first-use consequence answered by it; the file rule extended by ADR-491 to the object server's credential files)
 - ADR-469
 - ADR-474 (items 1, 4 and 5 describe the test store only; superseded in part by ADR-492)
@@ -918,7 +919,7 @@ the predecessor repository these ADRs came from.
 - ADR-428
 - ADR-430
 - ADR-457
-- ADR-458
+- ADR-458 (item 9 refined by ADR-529)
 - ADR-464
 - ADR-482
 - ADR-490
@@ -930,6 +931,7 @@ the predecessor repository these ADRs came from.
 - ADR-522
 - ADR-525
 - ADR-527
+- ADR-529
 
 ### Timestamps / Clock
 - ADR-057 (amended by ADR-102)

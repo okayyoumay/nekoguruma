@@ -1323,9 +1323,14 @@ a new migration file rebuilds the crate. How migrations are written and applied 
 - `cargo test -p server` needs the machine's PostgreSQL server binaries (`initdb`, `pg_ctl`):
   the database tests start a throwaway cluster per test through `ngr-server-harness`'s
   `postgres::TestPostgres` (ADR-514), with password authentication on 127.0.0.1 and no Unix
-  socket, stopped when the test ends. The binaries are looked up in the directory `NGR_TEST_PG_BIN`,
-  then on `PATH`, then in the highest `/usr/lib/postgresql/<version>/bin`, then in `PGBIN`; a
-  missing PostgreSQL fails the test and never skips it. When the tests run as root, the helper
+  socket, stopped when the test ends. Each cluster is a copy of a template that `initdb` makes
+  once per installation and account (ADR-529). The templates stay in the temporary directory
+  between runs, about 40 MB each, in `ngr-test-pg-templates` (on Unix
+  `ngr-test-pg-templates-<uid>`, which must be a directory only that account owns and can enter;
+  the tests refuse any other and say to remove it). Removing the directory is safe at any time.
+  The binaries are looked up in the directory `NGR_TEST_PG_BIN`, then on `PATH`, then in the
+  highest `/usr/lib/postgresql/<version>/bin`, then in `PGBIN`; a missing PostgreSQL fails the
+  test and never skips it. When the tests run as root, the helper
   runs PostgreSQL as the `postgres` account, which then needs access to the temporary directory
   (`TMPDIR` and its parents). A test killed by a timeout can leave its postmaster behind.
 - The object server's tests need the pinned RustFS binary: run `scripts/fetch-rustfs.sh` and set

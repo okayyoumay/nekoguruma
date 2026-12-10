@@ -2130,7 +2130,7 @@ mod command {
         assert!(stderr(&output).contains("disabled"));
         // Again: exit 0, the time unchanged, and the line says so.
         let output = s.other("disable", "alice", None);
-        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
         let second: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(second["already_disabled"], true);
         assert_eq!(second["disabled_at"], first["disabled_at"]);

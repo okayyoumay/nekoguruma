@@ -3681,9 +3681,12 @@ async fn a_client_that_leaves_does_not_stop_the_completion() {
     let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
     let hold = Hold::new();
     *fx.wrap.complete_hold.lock().unwrap() = Some(Arc::clone(&hold));
-    let waiting = tokio::time::timeout(Duration::from_millis(500), fx.complete(&id)).await;
-    assert!(waiting.is_err(), "the request is still waiting");
-    hold.entered().await;
+    // The client leaves once its request has started the store call, however long the request
+    // took to arrive, and while the call is still held: the request is dropped unanswered.
+    tokio::select! {
+        reply = fx.complete(&id) => panic!("answered while the store call is held: {}", reply.head),
+        () = hold.entered() => {}
+    }
     hold.release();
     fx.until(&id, "finished").await;
     fx.finish().await;

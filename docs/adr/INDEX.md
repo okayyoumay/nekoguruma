@@ -518,7 +518,8 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-526](ADR-526-begin-replaces-an-open-upload-of-another-declaration.md) | Begin Replaces an Open Upload of Another Declaration | Accepted | design 5.2, 14.3, `crates/server` (`uploads.rs`), `api/openapi.yaml`, `db/README.md`; amends ADR-493 items 3, 15, 17 and 30, ADR-508 item 3 |
 | [ADR-527](ADR-527-approved-codeql-dismissals-go-through-a-workflow.md) | Approved CodeQL Dismissals Go Through a Workflow, and Won't Fix Stays Manual | Accepted | `.github/workflows/codeql-alert-dismiss.yml`, `.claude/skills/codeql-alerts` |
 | [ADR-528](ADR-528-a-cancelled-executing-primitive-stops-at-its-next-wait-and-writes-nothing-more.md) | A Cancelled Executing Primitive Stops at Its Next Wait and Writes Nothing More | Accepted | `j2534-0404-service` events, rpc_primitive; extends ADR-053; corrects a note of ADR-087 |
-| [ADR-529](ADR-529-the-database-tests-copy-a-template-cluster-made-once-per-installation.md) | The Database Tests Copy a Template Cluster Made Once per Installation | Accepted | `crates/ngr-server-harness`, `crates/server/tests/postgres/`; refines ADR-458 item 9 |
+| [ADR-529](ADR-529-the-database-tests-copy-a-template-cluster-made-once-per-installation.md) | The Database Tests Copy a Template Cluster Made Once per Installation | Accepted (items 1 and 3 refined by ADR-530: the template has 1 MB WAL segments and only the `postgres` database) | `crates/ngr-server-harness`, `crates/server/tests/postgres/`; refines ADR-458 item 9 |
+| [ADR-530](ADR-530-the-template-cluster-holds-only-the-postgres-database-with-1-mb-wal-segments.md) | The Template Cluster Holds Only the `postgres` Database, with 1 MB WAL Segments | Accepted | `crates/ngr-server-harness`, `crates/server/tests/postgres/`; refines ADR-529 items 1 and 3 |
 
 ## Status Legend
 
@@ -931,7 +932,8 @@ the predecessor repository these ADRs came from.
 - ADR-522
 - ADR-525
 - ADR-527
-- ADR-529
+- ADR-529 (items 1 and 3 refined by ADR-530)
+- ADR-530
 
 ### Timestamps / Clock
 - ADR-057 (amended by ADR-102)

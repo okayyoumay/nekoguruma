@@ -237,6 +237,10 @@ jobs:
           # TEMPORARY (measurement only, removed before review): phase times per database test.
           export NGR_TEST_PHASE_LOG="$(cygpath -w "$RUNNER_TEMP/phases.txt")"
           cargo nextest run --workspace --locked $EXCLUDE --profile ci-windows-server -E "$SERVER_DB_TESTS"
+      - name: TEMPORARY Defender status
+        if: always()
+        shell: pwsh
+        run: Get-MpComputerStatus | Select-Object AMRunningMode, RealTimeProtectionEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled | Format-List
       - name: TEMPORARY phase summary
         if: always()
         shell: bash

@@ -331,7 +331,7 @@ fn tool_command(
 }
 
 /// Bumped when what `initdb` is given changes, so that an older template is not used.
-const TEMPLATE_FORMAT: &str = "1";
+const TEMPLATE_FORMAT: &str = "2";
 
 /// A cluster `initdb` made and nobody started, which each test copies (module documentation).
 struct Template {
@@ -404,6 +404,7 @@ impl Template {
         .arg(staging.path().join("data"))
         .args(["-N", "-U", "postgres", "-A", "scram-sha-256", "-E", "UTF8"])
         .arg("--locale=C")
+        .arg("--wal-segsize=1")
         .arg(format!("--pwfile={}", pwfile.display()))
         .output()
         .unwrap_or_else(|e| panic!("cannot run initdb: {e}"));

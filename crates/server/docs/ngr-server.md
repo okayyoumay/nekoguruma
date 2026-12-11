@@ -810,8 +810,10 @@ row is replaced (ADR-526); a `finished` row of another declaration and another a
 409; everything else is 503: a `completing` row, and an `open` row of another declaration found on a re-read.
 A begin that would start an upload (no live row, or a replacement) is refused with 409 and starts
 nothing once the job, generation and kind have started `MAX_UPLOADS` (8) uploads, counting their
-rows in every state over the `job_objects_slot` index; the count is read in the lookup's
-transaction, after a `commLog`'s request is judged (ADR-531). The replacement, on the
+rows in every state over the `job_objects_slot` index. The count is read in the lookup's
+transaction, after a `commLog`'s request is judged, so a begin already over the cap calls no
+store, and again in the insert's transaction under an advisory lock named by the slot, which
+orders a slot's inserts; a begin refused there aborts the upload it began (ADR-531). The replacement, on the
 first read only, begins the new store upload, moves the old row `open` to `failed` by its ID
 (`transition`, committed), inserts the new row, and then deletes the old store upload; a failed
 delete is a warning and the answer stays 201. Everything from the store's `begin` on

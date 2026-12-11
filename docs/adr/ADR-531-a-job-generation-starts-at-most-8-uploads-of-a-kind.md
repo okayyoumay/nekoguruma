@@ -26,11 +26,17 @@ communication log the agent appended to), which happens a few times at most for 
    before, also at the cap.
 3. **The begin over the cap is a 409** with a problem document of its own words, and starts
    nothing: no store call, no row written, and an `open` row it would have replaced stays
-   `open`. It is judged in the same transaction as the live row, before the store is called.
+   `open`. It is judged in the same transaction as the live row, before the store is called,
+   and again when the row is inserted (item 4).
    The answer is proved like begin's other 409s (ADR-504), and the agent takes it as the end of
    its ledger entry (ADR-495, ADR-526 item 7): the slot will never take another upload.
-4. **Concurrency.** The count may miss a racing begin's insert, but only one begin wins the slot
-   (the live index, or the first read of a replacement), so the slot's rows never pass the cap.
+4. **Concurrency.** The first count may miss a racing begin's insert, and the live index does not
+   stop a second insert once the first row has become `failed`. So the insert's transaction takes
+   a transaction-scoped advisory lock named by the slot, counts the slot's rows again and inserts
+   only below the cap: inserts into one slot are ordered, and each sees the rows the earlier ones
+   committed. A begin refused there has started a store upload, which it aborts; if it was a
+   replacement, its old row is `failed` already and its upload is aborted as before, so the slot
+   is left with no live row.
 5. **An index over the slot** (`job_objects_slot`, migration 0019) serves the count; the partial
    index of migration 0013 covers only live rows.
 

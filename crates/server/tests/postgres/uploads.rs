@@ -1404,6 +1404,48 @@ async fn a_begin_over_the_upload_cap_is_refused_and_starts_nothing() {
     fx.finish().await;
 }
 
+/// The cap holds against a begin that passed its lookup before a racing begin started the slot's
+/// last upload (ADR-531): the insert judges it again under the slot's lock, refuses with 409 and
+/// aborts the upload it began.
+#[tokio::test]
+async fn a_begin_that_meets_the_cap_after_its_lookup_is_refused_at_the_insert() {
+    let fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    let cap = u64::from(MAX_UPLOADS);
+    for size in 1..i64::from(MAX_UPLOADS) {
+        fx.row(&job, 1, "result", size, "failed", PART_BYTES).await;
+    }
+    let hold = Hold::new();
+    *fx.wrap.begin_hold.lock().unwrap() = Some(Arc::clone(&hold));
+    let body = result_of(&job, cap + 1);
+    let begin = fx.begin(&body);
+    let race = async {
+        // The begin has counted one slot left and holds its new store upload; a racing begin
+        // takes that slot and its upload fails before this one inserts.
+        hold.entered().await;
+        fx.row(
+            &job,
+            1,
+            "result",
+            i64::from(MAX_UPLOADS),
+            "failed",
+            PART_BYTES,
+        )
+        .await;
+        hold.release();
+    };
+    let (r, ()) = tokio::join!(begin, race);
+    problem(&r, 409, "cap met after the lookup");
+    assert_eq!(
+        fx.sql("SELECT count(*) FROM job_objects").await,
+        cap.to_string()
+    );
+    let issued = fx.wrap.issued();
+    assert_eq!(issued.len(), 1);
+    assert_eq!(fx.wrap.deleted(), issued);
+    fx.finish().await;
+}
+
 #[tokio::test]
 async fn a_failed_row_is_ignored_and_a_new_begin_makes_a_new_one() {
     let fx = Fx::new(With::Fake).await;

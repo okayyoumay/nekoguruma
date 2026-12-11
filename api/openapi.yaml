@@ -885,7 +885,10 @@ paths:
         `commLog`, only under a request as above, else **404** and nothing changes); the old
         upload's other routes then answer with state `failed`. A `completing` row of another
         declaration is **503** (repeat later). **409** is only for a `finished` row of another
-        declaration and for another agent's row. The loser of two concurrent begins with
+        declaration, for another agent's row, and for a begin that would start an upload (a new
+        row or a replacement) when the job, generation and kind have already started 8 uploads,
+        counted in every state (ADR-531); that refusal starts nothing and leaves an `open` row
+        as it is. The loser of two concurrent begins with
         different declarations is **503**, or **409** when the winner's row has
         finished meanwhile. An outage of the object server makes a replacement
         change nothing. Otherwise (no live row) the server starts the
@@ -938,7 +941,7 @@ paths:
             Allow: { schema: { type: string }, description: '`POST`' }
         '408': { $ref: '#/components/responses/Problem' }
         '409':
-          description: A `finished` row of another declaration, or another agent's row (a problem document); proved when sent after the token and the agent's row are judged
+          description: A `finished` row of another declaration, another agent's row, or a begin over the cap of 8 uploads per job, generation and kind (a problem document); proved when sent after the token and the agent's row are judged
           headers:
             Ngr-Server-Proof: { $ref: '#/components/headers/NgrServerProof' }
           content:

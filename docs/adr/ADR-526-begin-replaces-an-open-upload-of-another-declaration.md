@@ -1,7 +1,7 @@
 # ADR-526: Begin Replaces an Open Upload of Another Declaration
 
 **Date:** 2026-12-07
-**Status:** Accepted
+**Status:** Accepted (items 1 and 3 hold below the cap of ADR-531: a job's generation starts at most 8 uploads of a kind)
 **Affects:** design 5.2, 14.3; `crates/server` (`uploads.rs` begin), `api/openapi.yaml`, `db/README.md`; amends ADR-493 items 3, 15, 17 and 30 and ADR-508 item 3; the agent's side follows in a later change (ADR-495, ADR-504)
 
 ## Context

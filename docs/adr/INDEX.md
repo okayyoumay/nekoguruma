@@ -515,11 +515,12 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-523](ADR-523-an-offline-agent-runs-read-only-procedures-from-a-signed-kit-and-the-server-records-the-runs-on-reconnection.md) | An Offline Agent Runs Read-Only Procedures From a Signed Kit, and the Server Records the Runs on Reconnection | Accepted | design 5.7, 5.7.1, 5.7.2, 6.1, 9.5 |
 | [ADR-524](ADR-524-a-poll-task-makes-no-native-call-on-a-channel-the-service-has-closed.md) | A Poll Task Makes No Native Call on a Channel the Service Has Closed | Accepted | `crates/j2534-0404-service` (`src/service/native.rs`, `src/service.rs`, `src/service/`); ADR-080, ADR-110, ADR-131, ADR-519 |
 | [ADR-525](ADR-525-three-cosmetic-lints-are-adopted-after-stage-3.md) | Three Cosmetic Lints Are Adopted After Stage 3 | Accepted | `Cargo.toml` (`[workspace.lints]`); ADR-502 |
-| [ADR-526](ADR-526-begin-replaces-an-open-upload-of-another-declaration.md) | Begin Replaces an Open Upload of Another Declaration | Accepted | design 5.2, 14.3, `crates/server` (`uploads.rs`), `api/openapi.yaml`, `db/README.md`; amends ADR-493 items 3, 15, 17 and 30, ADR-508 item 3 |
+| [ADR-526](ADR-526-begin-replaces-an-open-upload-of-another-declaration.md) | Begin Replaces an Open Upload of Another Declaration | Accepted (items 1 and 3 hold below the cap of ADR-531: a job's generation starts at most 8 uploads of a kind) | design 5.2, 14.3, `crates/server` (`uploads.rs`), `api/openapi.yaml`, `db/README.md`; amends ADR-493 items 3, 15, 17 and 30, ADR-508 item 3 |
 | [ADR-527](ADR-527-approved-codeql-dismissals-go-through-a-workflow.md) | Approved CodeQL Dismissals Go Through a Workflow, and Won't Fix Stays Manual | Accepted | `.github/workflows/codeql-alert-dismiss.yml`, `.claude/skills/codeql-alerts` |
 | [ADR-528](ADR-528-a-cancelled-executing-primitive-stops-at-its-next-wait-and-writes-nothing-more.md) | A Cancelled Executing Primitive Stops at Its Next Wait and Writes Nothing More | Accepted | `j2534-0404-service` events, rpc_primitive; extends ADR-053; corrects a note of ADR-087 |
 | [ADR-529](ADR-529-the-database-tests-copy-a-template-cluster-made-once-per-installation.md) | The Database Tests Copy a Template Cluster Made Once per Installation | Accepted (items 1 and 3 refined by ADR-530: the template has 1 MB WAL segments and only the `postgres` database) | `crates/ngr-server-harness`, `crates/server/tests/postgres/`; refines ADR-458 item 9 |
 | [ADR-530](ADR-530-the-template-cluster-holds-only-the-postgres-database-with-1-mb-wal-segments.md) | The Template Cluster Holds Only the `postgres` Database, with 1 MB WAL Segments | Accepted | `crates/ngr-server-harness`, `crates/server/tests/postgres/`; refines ADR-529 items 1 and 3 |
+| [ADR-531](ADR-531-a-job-generation-starts-at-most-8-uploads-of-a-kind.md) | A Job's Generation Starts at Most 8 Uploads of a Kind | Accepted | design 14.3, `crates/server` (`uploads.rs`), `db/`, `api/openapi.yaml`; amends ADR-526 items 1 and 3 |
 
 ## Status Legend
 
@@ -849,7 +850,8 @@ the predecessor repository these ADRs came from.
 - ADR-505 (items 9 to 14 added with the verifier and the agent's dial; items 15 to 19 added with the switch's design, and item 8 split by item 19; items 20 to 22 added with the switch, which meet item 6)
 - ADR-506
 - ADR-512
-- ADR-526
+- ADR-526 (items 1 and 3 hold below the cap of ADR-531)
+- ADR-531
 
 ### vci-service-manager Process Startup
 - ADR-073

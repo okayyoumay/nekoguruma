@@ -28,8 +28,8 @@
 //!   sends nothing of the part), a part URL answered 409 (the next begin reads the row), and a part URL that breaks the host rule. The server (or the
 //!   network) may be better soon.
 //! - [`Class::Abandon`]: a 409 of begin that the server proved. The server answers it only for a
-//!   `finished` row of another declaration or another agent's row (ADR-526), so the declaration
-//!   will never be stored: the entry is removed. The status decides; the problem body is not read.
+//!   `finished` row of another declaration, another agent's row (ADR-526) or a slot that has
+//!   started as many uploads as it may (ADR-531), so the declaration will never be stored: the entry is removed. The status decides; the problem body is not read.
 //! - [`Class::PassOver`]: a refusal the same request will meet again: 400, 404, 413, 500, any
 //!   other 4xx, and an answer the route does not promise (a status it never gives, a body that
 //!   is not the shape, over 64 KiB or not JSON). The entry is left for this pass.

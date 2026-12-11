@@ -807,7 +807,11 @@ an existing row is answered from the row whatever the request's state has become
 `result` needs no request. One function judges a row against the declaration for every read
 (`Row::verdict`): the same declaration is 200; another declaration of the calling agent's `open`
 row is replaced (ADR-526); a `finished` row of another declaration and another agent's row are
-409; everything else is 503: a `completing` row, and an `open` row of another declaration found on a re-read. The replacement, on the
+409; everything else is 503: a `completing` row, and an `open` row of another declaration found on a re-read.
+A begin that would start an upload (no live row, or a replacement) is refused with 409 and starts
+nothing once the job, generation and kind have started `MAX_UPLOADS` (8) uploads, counting their
+rows in every state over the `job_objects_slot` index; the count is read in the lookup's
+transaction, after a `commLog`'s request is judged (ADR-531). The replacement, on the
 first read only, begins the new store upload, moves the old row `open` to `failed` by its ID
 (`transition`, committed), inserts the new row, and then deletes the old store upload; a failed
 delete is a warning and the answer stays 201. Everything from the store's `begin` on

@@ -18,7 +18,7 @@ use server::storage::{
     GetUrl, MultipartStore, ObjectBody, ObjectKey, Part, PartUrl, S3Store, S3Tuning, StoreError,
     StoreFuture, UnfinishedUploads, Upload, UploadId,
 };
-use server::uploads::{BEGIN_PATH, Backend, MAX_SIZE, PART_BYTES, Pause};
+use server::uploads::{BEGIN_PATH, Backend, MAX_SIZE, MAX_UPLOADS, PART_BYTES, Pause};
 use sha2::{Digest, Sha256};
 use shared_proto::{AgentId, INSTRUCTION_VERSION, JobId, JobInstruction, JobKind, VciId};
 use tokio::io::AsyncReadExt;
@@ -1352,6 +1352,55 @@ async fn begin_makes_a_row_and_answers_the_same_row_again() {
     assert_eq!(log.status, 201, "{}", log.head);
     assert_ne!(upload_id(&log), id);
     assert_eq!(fx.sql("SELECT count(*) FROM job_objects").await, "4");
+    fx.finish().await;
+}
+
+/// A job's generation starts at most `MAX_UPLOADS` uploads of one kind (ADR-531): the begin
+/// that would start one more is refused with 409, starts nothing in the store and writes no row,
+/// while the live row's own declaration is still answered and the other kind has its own count.
+#[tokio::test]
+async fn a_begin_over_the_upload_cap_is_refused_and_starts_nothing() {
+    let fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    // A row that failed in the completion counts as well as one a replacement gave up.
+    fx.row(&job, 1, "result", 1, "failed", PART_BYTES).await;
+    let cap = u64::from(MAX_UPLOADS);
+    for size in 2..=cap {
+        let r = fx.begin(&result_of(&job, size)).await;
+        assert_eq!(r.status, 201, "begin of size {size}: {}", r.head);
+    }
+    let last = fx.begin(&result_of(&job, cap)).await;
+    assert_eq!(last.status, 200, "{}", last.head);
+    let begun = fx.wrap.calls()[0];
+    let rows = fx.sql("SELECT count(*) FROM job_objects").await;
+    assert_eq!(rows, cap.to_string());
+
+    problem(
+        &fx.begin(&result_of(&job, cap + 1)).await,
+        409,
+        "over the cap",
+    );
+    assert_eq!(fx.wrap.calls()[0], begun);
+    assert_eq!(fx.sql("SELECT count(*) FROM job_objects").await, rows);
+    // The refusal gave nothing up: the live row is still open and still answered.
+    assert_eq!(fx.state(&upload_id(&last)).await, "open");
+    assert_eq!(fx.begin(&result_of(&job, cap)).await.status, 200);
+    // Once that row is gone, nothing more starts either.
+    sqlx::query("UPDATE job_objects SET state = 'failed' WHERE id = $1::uuid")
+        .bind(upload_id(&last))
+        .execute(&fx.u.w.pool)
+        .await
+        .unwrap();
+    problem(
+        &fx.begin(&result_of(&job, cap)).await,
+        409,
+        "slot free, cap reached",
+    );
+    // The other kind counts on its own.
+    fx.comm_log_request(&job, 1, &fx.u.id, "requested").await;
+    let log = fx.begin(&decl(&job, 1, "commLog", 3, &digest())).await;
+    assert_eq!(log.status, 201, "{}", log.head);
+    assert_eq!(fx.wrap.calls()[0], begun + 1);
     fx.finish().await;
 }
 

@@ -112,6 +112,10 @@ kind) WHERE state <> 'failed'` holds the idempotency of begin: two racing begins
 (`ON CONFLICT ... DO NOTHING` names that index), and a `failed` row leaves the slot free for a new
 begin. The foreign keys (tenant, agent, and the job through `(tenant_id, job_id)`) have no cascade:
 a job, an agent or a tenant that has objects cannot be deleted under them.
+A plain index on the same four columns (`job_objects_slot`, migration 0019, ADR-531) serves begin's
+count of a slot's rows in every state: a begin that would start a ninth upload for the job,
+generation and kind (the first and every replacement, whatever became of them) is refused with
+409 and writes nothing.
 
 **Requests for a communication log: `comm_log_requests` (migration 0016, ADR-508)**
 One row per job and ownership generation: an operator's request for the job's communication log,

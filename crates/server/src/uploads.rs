@@ -10,7 +10,7 @@
 //! number, for the other two an empty body), for begin the declared length (413), the bearer token
 //! (401 with `WWW-Authenticate: Bearer`), the agent's row (401 and the agent's tokens dropped when
 //! it is revoked or missing, 503, 500), the job or the upload (404), the request against the row
-//! (400 for a part outside the count, 409), the object store (503, 500) and the answer.
+//! (400 for a part outside the count, 409, and for begin 409 over [`MAX_UPLOADS`]), the object store (503, 500) and the answer.
 //!
 //! A request that carries `Ngr-Nonce` is judged for it after the shape and, for begin, the
 //! declared length (413), and before the token (400 for a nonce or a target the proof cannot
@@ -77,6 +77,11 @@ pub const COMPLETE_PATH: &str = "/api/v1/agent/uploads/{uploadId}/complete";
 
 /// The largest body of these routes, in bytes; exactly this many pass.
 pub const MAX_BODY: usize = 4096;
+/// The most uploads a job's generation may start for one kind, the first and every replacement
+/// together, in any state (ADR-531). The begin that would start one more is refused with 409 and
+/// starts nothing.
+pub const MAX_UPLOADS: u32 = 8;
+
 /// The most an object may declare: 4 GiB.
 pub const MAX_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 /// The size of a part, which is the store's minimum part (ADR-493 item 3). A row keeps the size
@@ -986,6 +991,8 @@ enum JobLookup {
     /// A communication log no operator asked this agent for (design 8.11, ADR-508): answered as
     /// an unknown job.
     NotRequested,
+    /// The begin would start an upload over [`MAX_UPLOADS`] for the job, generation and kind.
+    OverCap,
     Found(Option<Row>),
 }
 
@@ -1065,6 +1072,13 @@ async fn lookup_job(
     {
         return Ok(JobLookup::NotRequested);
     }
+    // The cap counts only for a begin that would start an upload. A count read here may be one
+    // behind a racing begin's insert, but only one begin wins the slot (the live index, or the
+    // first read of a replacement), so the rows never pass the cap (ADR-531).
+    if needs_request && started_uploads(&mut tx, tenant, declared).await? >= i64::from(MAX_UPLOADS)
+    {
+        return Ok(JobLookup::OverCap);
+    }
     Ok(JobLookup::Found(row))
 }
 
@@ -1089,6 +1103,25 @@ async fn is_requested(
     .bind(&declared.job_id)
     .bind(generation)
     .bind(agent)
+    .fetch_one(tx)
+    .await
+}
+
+/// How many uploads the declared job, generation and kind have started: its rows in any state.
+async fn started_uploads(
+    tx: &mut sqlx::PgConnection,
+    tenant: &str,
+    declared: &Declared,
+) -> Result<i64, sqlx::Error> {
+    let generation = db::bigint(declared.generation)?;
+    sqlx::query_scalar(
+        "SELECT count(*) FROM job_objects WHERE tenant_id = $1::uuid AND job_id = $2::uuid \
+         AND generation = $3 AND kind = $4",
+    )
+    .bind(tenant)
+    .bind(&declared.job_id)
+    .bind(generation)
+    .bind(declared.kind)
     .fetch_one(tx)
     .await
 }
@@ -1538,6 +1571,12 @@ async fn begin_answer(u: &Uploads, caller: &Arc<Caller>, declared: Arc<Declared>
         Err(error) => return db_failure(u, &error),
         Ok(JobLookup::NoJob | JobLookup::OtherGeneration | JobLookup::NotRequested) => {
             return problem(StatusCode::NOT_FOUND, "No such job");
+        }
+        Ok(JobLookup::OverCap) => {
+            return problem(
+                StatusCode::CONFLICT,
+                "The job has started as many uploads of this kind as it may",
+            );
         }
         Ok(JobLookup::Undecodable) => {
             u.warn("a stored job instruction does not decode", "");

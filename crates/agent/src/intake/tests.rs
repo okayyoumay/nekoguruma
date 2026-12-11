@@ -325,7 +325,7 @@ impl VciLookup for FakeVcis {
         Ok(VciRoute {
             api: Api::J2534,
             workers: self.dir.join("no-workers"),
-            locks: self.dir.join("locks"),
+            locks: self.dir.join("locks").into(),
         })
     }
 }

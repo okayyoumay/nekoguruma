@@ -63,6 +63,14 @@ impl TempDir {
         let pid = std::process::id();
         let path = std::env::temp_dir().join(format!("ngr-agent-cli-{name}-{pid}-{nanos}"));
         std::fs::create_dir_all(&path).expect("temporary directory should be writable");
+        // The agent refuses an installation file below a directory others may write (design 7.2),
+        // which a umask of 0002 makes of a new one.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("temporary directory should be restricted");
+        }
         Self(path)
     }
 }
@@ -524,11 +532,7 @@ fn installation_with_lock_dir(dir: &Path, lock_dir: &Path) -> PathBuf {
     std::fs::create_dir_all(dir).expect("installation directory should be writable");
     installation_file::write(
         dir,
-        &format!(
-            "{}lock_dir = {:?}\n",
-            installation_file::text("user", "http://127.0.0.1:1"),
-            lock_dir.to_str().expect("a UTF-8 lock directory")
-        ),
+        &installation_file::text_with_lock_dir("user", "http://127.0.0.1:1", lock_dir),
     )
 }
 
@@ -572,6 +576,39 @@ fn a_run_refuses_an_installed_lock_dir_that_is_missing() {
     assert!(!missing.exists(), "the agent must not make the directory");
 }
 
+/// An identification whose installation file names a `lock_dir` that is not there ends with 1
+/// before any lock is taken, and the agent does not make the directory (ADR-532).
+#[cfg(debug_assertions)]
+#[test]
+fn identify_refuses_an_installed_lock_dir_that_is_missing() {
+    use diag_ir::plan::{IdentificationPlan, PLAN_SCHEMA_VERSION, Selection};
+    let temp = TempDir::new("identify-lock-dir-missing");
+    let missing = temp.0.join("locks");
+    let file = installation_with_lock_dir(&temp.0.join("install"), &missing);
+    let plan = IdentificationPlan {
+        schema_version: PLAN_SCHEMA_VERSION,
+        selection: Selection::EveryEcu,
+        candidates: Vec::new(),
+        definitions: Vec::new(),
+    };
+    let plan_file = temp.0.join("plan.bin");
+    std::fs::write(&plan_file, plan.encode().expect("the plan encodes")).expect("plan file");
+    let mut agent = ngr_agent();
+    installation_file::point(&mut agent, &file);
+    let output = agent
+        .args(["identify", "--vci", "test-vci", "--mode", "user", "--plan"])
+        .arg(&plan_file)
+        .arg("--workers")
+        .arg(&temp.0)
+        .output()
+        .expect("ngr-agent should run");
+    assert_fails_with(
+        &output,
+        "the installation file's lock_dir is not an existing directory; the installer creates it",
+    );
+    assert!(!missing.exists(), "the agent must not make the directory");
+}
+
 /// Runs `ngr-agent run` against a lock another job holds, with its locks in the directory
 /// `--locks` names, or in the installation file's `lock_dir` when `installed`, and checks that it
 /// waits for the lock and goes on once it is free.
@@ -587,7 +624,7 @@ fn run_waits_for_the_vci_lock(name: &str, installed: bool) {
     let locks = temp.0.join("locks");
     let mut agent = ngr_agent();
     if installed {
-        std::fs::create_dir(&locks).expect("the installer's lock directory");
+        installation_file::make_installer_dir(&locks);
         let file = installation_with_lock_dir(&temp.0.join("install"), &locks);
         installation_file::point(&mut agent, &file);
     }

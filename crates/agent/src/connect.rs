@@ -32,12 +32,19 @@
 //!    (exit 1); another process holding it (a `debug enqueue` that has not ended, or a second
 //!    agent), an unusable directory or a read that fails is exit 3. It is opened with the other
 //!    state, before the key store, so that nothing starts on a file that is refused.
-//! 6. The agent key, through [`crate::identity::agent_key`] (the create-once routine). A key
+//! 6. The VCI lookup ([`crate::vci_shell::RegisteredVcis`]): the lock directory
+//!    ([`resolve_lock_dir`], ADR-532), the installation file's `lock_dir`, which must be an
+//!    existing directory (a missing one is exit 1, one that cannot be examined exit 3), or the
+//!    default directory, made when missing (a failure to make it is exit 3), and the worker
+//!    directory beside the executable (exit 3). It is resolved after the state above is opened,
+//!    so their statuses stand, and before the key store, any lock a job takes, any worker or any
+//!    connection.
+//! 7. The agent key, through [`crate::identity::agent_key`] (the create-once routine). A key
 //!    store that is unavailable, or a creation lock held past its wait, is tried again with the
 //!    session's delays until the stop signal; any other error (a refused identity directory, a
 //!    lock that cannot be opened) ends the command at once. A key this run had to create, or one
 //!    that is not the record's, means registering again.
-//! 7. The uploader ([`crate::uploader::start`], design 5.2, ADR-493 item 10), then
+//! 8. The uploader ([`crate::uploader::start`], design 5.2, ADR-493 item 10), then
 //!    [`crate::control::Opened::start`]: two tasks, each with its own token exchange, and neither
 //!    ends the other. Then a wait for the stop signal or for the session task to end (a task that
 //!    ends alone is an error: exit 1 when its outbox or its ledger, poisoned and opened again,
@@ -369,30 +376,41 @@ fn identity_error(error: &IdentityError) -> ConnectError {
 /// resolves. `Ok` is a stop by the signal. Jobs run on the workers the agent launches, for the
 /// VCIs the registration definitions name, taking their locks in `lock_dir`, the installation
 /// file's, or the default directory without one ([`resolve_lock_dir`], ADR-532). The directory
-/// is resolved first: an installed one that does not exist ends the session (exit 1) before any
-/// lock or connection.
+/// is resolved after the registration state is opened and before the key store, any worker or
+/// connection: an installed one that does not exist ends the session (exit 1).
 pub async fn run(
     mode: OperatingMode,
     installed: &ServerOrigin,
     lock_dir: Option<&Path>,
     stop: impl Future<Output = ()>,
 ) -> Result<(), ConnectError> {
+    // The lookup is made after the registration state is opened, where the lookup of a hardware
+    // check is taken, so the statuses of the steps before it stay as they were.
+    let vcis = move || -> Result<Arc<dyn VciLookup + Send + Sync>, ConnectError> {
+        Ok(Arc::new(agent_lookup(mode, lock_dir)?))
+    };
+    run_session(mode, installed, stop, Arc::new(LaunchedWorkers), vcis, None).await
+}
+
+/// The lookup of [`run`]: the lock directory of `mode` ([`resolve_lock_dir`]) and the worker
+/// directory beside the executable. An installed `lock_dir` that is not an existing directory is
+/// exit 1, one that cannot be examined or a default that cannot be made exit 3.
+fn agent_lookup(
+    mode: OperatingMode,
+    lock_dir: Option<&Path>,
+) -> Result<RegisteredVcis, ConnectError> {
     let locks = resolve_lock_dir(mode, lock_dir).map_err(|error| match error {
         LockDirError::InstalledMissing => fail(Exit::CannotConnect, error.to_string()),
         LockDirError::InstalledUnreadable(_) | LockDirError::Default(_) => {
             fail(Exit::Unavailable, error.to_string())
         }
     })?;
-    let vcis = move || -> Result<Arc<dyn VciLookup + Send + Sync>, ConnectError> {
-        let vcis = RegisteredVcis::with_locks(locks).map_err(|error| {
-            fail(
-                Exit::Unavailable,
-                format!("cannot locate the worker directory: {error}"),
-            )
-        })?;
-        Ok(Arc::new(vcis))
-    };
-    run_session(mode, installed, stop, Arc::new(LaunchedWorkers), vcis, None).await
+    RegisteredVcis::with_locks(locks).map_err(|error| {
+        fail(
+            Exit::Unavailable,
+            format!("cannot locate the worker directory: {error}"),
+        )
+    })
 }
 
 /// [`run`], with each job's worker from `workers` and its VCI from `vcis` (ADR-514 item 4): a

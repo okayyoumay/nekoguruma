@@ -18,7 +18,7 @@ use worker_host::service::{LaunchOptions, OperatingMode, ServiceError, Stopped, 
 
 use crate::client::WorkerSource;
 use crate::comm_log::{CommLogStatus, VciFacts, VciMargins};
-use crate::guards::{GuardError, GuardSetup, JobGuards};
+use crate::guards::{DirPolicy, GuardError, GuardSetup, JobGuards};
 use crate::launch::{
     Api, LaunchError, Registered, RegisteredError, RelaunchingWorker, WorkerSlot, launch_worker,
     registered_api,
@@ -70,7 +70,7 @@ pub struct VciRoute {
     /// The directory of worker builds (design 7.3).
     pub workers: PathBuf,
     /// The device's lock directory. The lock files are created in it under the VCI's name.
-    pub locks: PathBuf,
+    pub locks: LockDir,
 }
 
 /// Where a job's worker comes from once its locks are held (ADR-514 item 4). The shell takes
@@ -183,14 +183,23 @@ pub trait VciLookup {
 #[derive(Debug, Clone)]
 pub struct RegisteredVcis {
     pub workers: PathBuf,
-    pub locks: PathBuf,
+    pub locks: LockDir,
 }
 
 impl RegisteredVcis {
+    /// The route of a VCI whose API is `api`: this lookup's worker and lock directories.
+    pub(crate) fn route(&self, api: Api) -> VciRoute {
+        VciRoute {
+            api,
+            workers: self.workers.clone(),
+            locks: self.locks.clone(),
+        }
+    }
+
     /// The lookup of the agent: the worker builds are the `workers` directory next to the running
     /// executable (only read), and the lock directory is `locks`, which
     /// [`resolve_lock_dir`] gave.
-    pub fn with_locks(locks: PathBuf) -> std::io::Result<Self> {
+    pub fn with_locks(locks: LockDir) -> std::io::Result<Self> {
         Ok(Self {
             workers: beside_executable("workers")?,
             locks,
@@ -214,14 +223,60 @@ pub enum LockDirError {
     Default(#[source] crate::state::StateDirError),
 }
 
+/// The directory of the VCI locks and the reprogramming slot, with whether the agent may make it.
+/// [`resolve_lock_dir`] gives the installation file's directory as one that must exist, so a job
+/// that finds it gone fails instead of making it (ADR-532); a path converted with [`From`] is one
+/// the guards make when missing (the default directory, a debug `--locks`, tests).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockDir {
+    path: PathBuf,
+    /// The directory is the installer's: it must exist, and the guards never make it.
+    must_exist: bool,
+}
+
+impl LockDir {
+    /// The directory itself.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The guards' setup for the VCI `vci` in this directory.
+    pub(crate) fn setup(&self, vci: &str) -> GuardSetup {
+        GuardSetup {
+            dir: self.path.clone(),
+            vci: vci.to_owned(),
+        }
+    }
+
+    /// What the guards may do about a missing directory.
+    pub(crate) fn policy(&self) -> DirPolicy {
+        if self.must_exist {
+            DirPolicy::MustExist
+        } else {
+            DirPolicy::Make
+        }
+    }
+}
+
+/// A directory the guards make when it is missing.
+impl From<PathBuf> for LockDir {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            path,
+            must_exist: false,
+        }
+    }
+}
+
 /// The directory of the VCI locks and the reprogramming slot, for `run`, `identify` and
 /// `connect` alike so that their jobs on one PC exclude each other (design 8.8, ADR-532): the
 /// installation file's `lock_dir` when `installed` has one, which must already be a directory
-/// (nothing is made), otherwise the default [`lock_dir`] of `mode`.
+/// (nothing is made, now or when a job takes its locks), otherwise the default directory of
+/// `mode`.
 pub fn resolve_lock_dir(
     mode: OperatingMode,
     installed: Option<&Path>,
-) -> Result<PathBuf, LockDirError> {
+) -> Result<LockDir, LockDirError> {
     resolve_lock_dir_from(mode, installed, &|name| std::env::var_os(name))
 }
 
@@ -230,12 +285,17 @@ fn resolve_lock_dir_from(
     mode: OperatingMode,
     installed: Option<&Path>,
     var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
-) -> Result<PathBuf, LockDirError> {
+) -> Result<LockDir, LockDirError> {
     let Some(dir) = installed else {
-        return lock_dir_from(mode, var).map_err(LockDirError::Default);
+        return lock_dir_from(mode, var)
+            .map(LockDir::from)
+            .map_err(LockDirError::Default);
     };
     match std::fs::metadata(dir) {
-        Ok(found) if found.is_dir() => Ok(dir.to_owned()),
+        Ok(found) if found.is_dir() => Ok(LockDir {
+            path: dir.to_owned(),
+            must_exist: true,
+        }),
         Ok(_) => Err(LockDirError::InstalledMissing),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Err(LockDirError::InstalledMissing)
@@ -247,16 +307,11 @@ fn resolve_lock_dir_from(
 /// The name of the lock directory in the state root of a mode.
 const LOCK_DIR_NAME: &str = "locks";
 
-/// The default lock directory of `mode`: `locks` in the mode's state root, which also holds its
-/// journal directory (ADR-511), made when missing and private to the agent's account like the
+/// The default lock directory of `mode`, for the environment `var` reads: `locks` in the mode's
+/// state root, which also holds its journal directory (ADR-511), made when missing and private to the agent's account like the
 /// directories of the journal. Agents of one mode therefore share their locks; an agent of
 /// another mode, or another account, has its own. Where the installation runs the agent as an
 /// unprivileged account, the directory is that account's, not a directory beside the executable.
-pub fn lock_dir(mode: OperatingMode) -> Result<PathBuf, crate::state::StateDirError> {
-    lock_dir_from(mode, &|name| std::env::var_os(name))
-}
-
-/// [`lock_dir`] for the environment `var` reads.
 fn lock_dir_from(
     mode: OperatingMode,
     var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
@@ -292,11 +347,7 @@ impl VciLookup for RegisteredVcis {
                 });
             }
         };
-        Ok(VciRoute {
-            api,
-            workers: self.workers.clone(),
-            locks: self.locks.clone(),
-        })
+        Ok(self.route(api))
     }
 }
 
@@ -401,10 +452,8 @@ where
     let VciShell { vci, mode, route } = shell;
     // The per-VCI lock, and the reprogramming slot for a program that writes (design 8.8.1). The
     // wait polls a file lock, so it runs off the runtime's threads.
-    let guard_setup = GuardSetup {
-        dir: route.locks.clone(),
-        vci: vci.clone(),
-    };
+    let guard_setup = route.locks.setup(&vci);
+    let policy = route.locks.policy();
     // A future dropped mid-wait (a `select!`, a timeout, a stop) leaves the blocking task
     // polling; the guard sets the flag so the task ends instead of taking locks nobody holds.
     let mut cancel_on_drop = CancelOnDrop {
@@ -414,9 +463,9 @@ where
     let wait_cancel = Arc::clone(&cancel);
     let waited = tokio::task::spawn_blocking(move || {
         if writes {
-            JobGuards::take(&guard_setup, GUARD_POLL, &wait_cancel)
+            JobGuards::take_in(&guard_setup, policy, GUARD_POLL, &wait_cancel)
         } else {
-            JobGuards::take_vci_only(&guard_setup, GUARD_POLL, &wait_cancel)
+            JobGuards::take_vci_only_in(&guard_setup, policy, GUARD_POLL, &wait_cancel)
         }
     })
     .await;
@@ -504,7 +553,7 @@ mod tests {
         VciRoute {
             api: Api::J2534,
             workers: PathBuf::from("no-workers"),
-            locks,
+            locks: locks.into(),
         }
     }
 
@@ -545,29 +594,96 @@ mod tests {
         None
     }
 
+    /// An existing directory made as the installer makes it: only its owner may write it, whatever
+    /// the umask of the test run.
+    fn installer_dir(path: &Path) {
+        std::fs::create_dir(path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn take_in(locks: &LockDir, vci: &str) -> Result<JobGuards, GuardError> {
+        JobGuards::take_vci_only_in(
+            &locks.setup(vci),
+            locks.policy(),
+            Duration::from_millis(10),
+            &AtomicBool::new(false),
+        )
+    }
+
     /// The installation file's `lock_dir` is used as it is, and a job's lock files are made in
     /// it (ADR-532).
     #[test]
     fn an_installed_lock_directory_that_exists_is_used_for_the_locks() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("installed-locks");
-        std::fs::create_dir(&dir).unwrap();
+        installer_dir(&dir);
         let before = std::fs::read_dir(&dir).unwrap().count();
         let resolved = resolve_lock_dir_from(OperatingMode::Device, Some(&dir), &no_var).unwrap();
-        assert_eq!(resolved, dir);
-        let guards = crate::guards::JobGuards::take_vci_only(
-            &crate::guards::GuardSetup {
-                dir: resolved,
-                vci: "ngr-test-installed-lock-dir".to_owned(),
-            },
-            Duration::from_millis(10),
-            &AtomicBool::new(false),
-        );
+        assert_eq!(resolved.path(), dir);
+        let guards = take_in(&resolved, "ngr-test-installed-lock-dir");
         assert!(guards.is_ok(), "{:?}", guards.err());
         assert!(
             std::fs::read_dir(&dir).unwrap().count() > before,
             "the lock file is in the installed directory"
         );
+    }
+
+    /// An installed directory that goes missing after it was resolved is not made by a job: the
+    /// take fails and the directory stays gone (ADR-532).
+    #[test]
+    fn an_installed_lock_directory_removed_after_resolving_is_not_made_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("installed-locks");
+        installer_dir(&dir);
+        let resolved = resolve_lock_dir_from(OperatingMode::Device, Some(&dir), &no_var).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        for _ in 0..2 {
+            let taken = take_in(&resolved, "ngr-test-removed-lock-dir");
+            assert!(
+                matches!(taken, Err(GuardError::MissingDir(ref path)) if path == &dir),
+                "{taken:?}"
+            );
+            assert!(!dir.exists(), "the guards made the installer's directory");
+        }
+        // The same through the shell: the job ends with the guards' error, with no worker.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ended = runtime.block_on(run_on_vci(
+            VciShell {
+                vci: "vci-a".to_owned(),
+                mode: OperatingMode::Device,
+                route: VciRoute {
+                    api: Api::J2534,
+                    workers: PathBuf::from("no-workers"),
+                    locks: resolved,
+                },
+            },
+            true,
+            Arc::new(AtomicBool::new(false)),
+            |_source, _facts, _guards| never(),
+        ));
+        assert!(
+            matches!(ended, Err(VciShellError::Guards(GuardError::MissingDir(_)))),
+            "{:?}",
+            ended.map(|run| run.worker_end)
+        );
+        assert!(!dir.exists(), "the shell made the installer's directory");
+    }
+
+    /// A directory the agent may make is made on the take, as before.
+    #[test]
+    fn a_default_lock_directory_is_made_by_the_take() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = LockDir::from(temp.path().join("made-locks"));
+        let guards = take_in(&dir, "ngr-test-made-lock-dir");
+        assert!(guards.is_ok(), "{:?}", guards.err());
+        assert!(dir.path().is_dir());
     }
 
     /// A `lock_dir` that is missing, or is a file, is refused, and the agent does not make it.
@@ -596,6 +712,30 @@ mod tests {
         );
     }
 
+    /// A `lock_dir` inside a directory the agent cannot search cannot be examined, which is not
+    /// "missing". Root searches any directory, so the test ends there without checking.
+    #[cfg(unix)]
+    #[test]
+    fn an_installed_lock_directory_that_cannot_be_examined_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path().join("outer");
+        let dir = outer.join("locks");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let refused = resolve_lock_dir_from(OperatingMode::Device, Some(&dir), &no_var);
+        let searchable = std::fs::metadata(&dir).is_ok();
+        std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if searchable {
+            return; // root: the permission is not enforced
+        }
+        assert!(
+            matches!(refused, Err(LockDirError::InstalledUnreadable(_))),
+            "{refused:?}"
+        );
+    }
+
     /// Without an installed `lock_dir` the default directory is used, made when missing.
     #[cfg(debug_assertions)]
     #[test]
@@ -604,8 +744,11 @@ mod tests {
         let root = temp.path().join("root").into_os_string();
         let var = move |name: &str| (name == crate::state::STATE_DIR_VAR).then(|| root.clone());
         let resolved = resolve_lock_dir_from(OperatingMode::User, None, &var).unwrap();
-        assert_eq!(resolved, temp.path().join("root").join("locks"));
-        assert!(resolved.is_dir());
+        assert_eq!(
+            resolved,
+            LockDir::from(temp.path().join("root").join("locks"))
+        );
+        assert!(resolved.path().is_dir());
     }
 
     /// A VCI that no definition on a test machine names is unknown, not a launch failure.
@@ -613,7 +756,7 @@ mod tests {
     fn the_agents_lookup_refuses_a_vci_no_definition_names() {
         let lookup = RegisteredVcis {
             workers: PathBuf::from("workers"),
-            locks: PathBuf::from("locks"),
+            locks: PathBuf::from("locks").into(),
         };
         let refused = lookup.find("ngr-test-no-such-vci-4f1c9a");
         assert!(

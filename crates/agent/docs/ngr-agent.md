@@ -499,11 +499,17 @@ printed, as `register` prints no argument value.
   10. the object cache (`ObjectStore::open`, "Fetching a job's objects" below), created when
      missing. A cache open in another process (a `debug fetch` that has not ended, or a second
      agent), or a directory that cannot be used, is exit 3;
-  11. the agent key through `agent::identity::agent_key` (create once). A key this run had to
+  11. the VCI lookup (`RegisteredVcis`, "Job guards" below): the lock directory, resolved by
+     `vci_shell::resolve_lock_dir` (ADR-532), and the `workers` directory next to the executable.
+     An installation file's `lock_dir` that is not an existing directory is exit 1, with the fixed
+     message about the installer; one that cannot be examined, or a default directory that cannot
+     be made, is exit 3. It comes after the steps above, so their statuses stand, and before the
+     key store, any lock a job takes, any worker and any connection;
+  12. the agent key through `agent::identity::agent_key` (create once). A key this run had to
      create cannot be the registered one, so it is "register again" (the key stays, and a code can
      be issued for its fingerprint); a key whose fingerprint differs from the record's
      (`KeyMismatch`, from `Opened::check`, which runs before the uploader or the session is spawned) is the same;
-  12. `uploader::start`, then the job intake (`intake::start`, over the `Fetcher` of the record and
+  13. `uploader::start`, then the job intake (`intake::start`, over the `Fetcher` of the record and
      the key), then `Opened::start` (with the intake and a `LogUploader` built from the same received-jobs ledger and `SharedLedger` as the uploader's, "Log requests" below), then the wait for a stop signal.
 - **The key's retry** covers two classes, each logged as one `warn` per try with a fixed class
   name (`key store` or `creation lock`) and the next delay: a key store that is unavailable, and
@@ -551,9 +557,9 @@ printed, as `register` prints no argument value.
 | Exit status | Meaning |
 |---|---|
 | 0 | Stopped by a signal |
-| 1 | The installation file is absent, refused, not readable by the agent's account, not valid or for the other mode; not registered; register again (a record for another server than the installation file's, a key just created, a key that is not the record's, a record that reads but is not valid, an outbox file, an issue-time mark file, a received-jobs ledger, an upload ledger or an outcome record that is corrupt at start, or an outbox or received-jobs ledger that is corrupt when a poisoned one is opened again); no key store (a release build, a build or mode without one, wrong debug variables); the stop handlers cannot be installed; the session ended without a stop |
+| 1 | The installation file is absent, refused, not readable by the agent's account, not valid or for the other mode; not registered; register again (a record for another server than the installation file's, a key just created, a key that is not the record's, a record that reads but is not valid, an outbox file, an issue-time mark file, a received-jobs ledger, an upload ledger or an outcome record that is corrupt at start, or an outbox or received-jobs ledger that is corrupt when a poisoned one is opened again); the installation file's `lock_dir` is not an existing directory; no key store (a release build, a build or mode without one, wrong debug variables); the stop handlers cannot be installed; the session ended without a stop |
 | 2 | Invalid command line |
-| 3 | The installation file cannot be read for a reason other than a refusal of access, the key store is unavailable (Linux device mode: a credential that is a symlink, a FIFO or unreadable, or a missing credential directory; the unit then restarts every 10 seconds), another session or a registration is running, a lock cannot be taken, the state directory or the identity directory is unusable, the creation lock cannot be opened, the registration record cannot be read for an I/O reason, the outbox is open elsewhere or cannot be opened, the issue-time mark is open elsewhere or cannot be read, the received-jobs ledger is open elsewhere or cannot be read, the upload ledger is open elsewhere or cannot be opened, the outcome record is open elsewhere or cannot be read, or the object cache is open elsewhere or cannot be opened |
+| 3 | The installation file cannot be read for a reason other than a refusal of access, the key store is unavailable (Linux device mode: a credential that is a symlink, a FIFO or unreadable, or a missing credential directory; the unit then restarts every 10 seconds), another session or a registration is running, a lock cannot be taken, the state directory or the identity directory is unusable, the creation lock cannot be opened, the registration record cannot be read for an I/O reason, the outbox is open elsewhere or cannot be opened, the issue-time mark is open elsewhere or cannot be read, the received-jobs ledger is open elsewhere or cannot be read, the upload ledger is open elsewhere or cannot be opened, the outcome record is open elsewhere or cannot be read, the object cache is open elsewhere or cannot be opened, the installation file's `lock_dir` cannot be examined, or the default lock directory cannot be made |
 | 4 | The agent key is present and cannot be used (it is not replaced) |
 
 ## Control channel session
@@ -1044,7 +1050,7 @@ release build has neither the variable nor the code.
 
 ## The job intake
 
-`agent::intake` is what a verified instruction becomes (design 5.3, 5.6, 8.2.6; ADR-511). `JobIntake` is the `control::Intake` the `connect` command gives the session, and `intake::start(Parts)` returns it with a `Handle` (`stop()`, `stopped()`; dropping the handle stops the task). `Parts` holds the seams (the jobs held at the start and what judges them again are `Parts::resume`, "Resuming held jobs" below): `Objects` (the `Fetcher` in production), a `PlanSource` (`NoPlans`), a `VciLookup` (`RegisteredVcis`, which gives the `workers` directory next to the executable and the mode's lock directory, `locks` in its state directory, "Job guards"), the journal directory's source (`journal::dir_source(mode)`), the shared outbox and upload ledger, the issue-time mark and clock, and the outcome record.
+`agent::intake` is what a verified instruction becomes (design 5.3, 5.6, 8.2.6; ADR-511). `JobIntake` is the `control::Intake` the `connect` command gives the session, and `intake::start(Parts)` returns it with a `Handle` (`stop()`, `stopped()`; dropping the handle stops the task). `Parts` holds the seams (the jobs held at the start and what judges them again are `Parts::resume`, "Resuming held jobs" below): `Objects` (the `Fetcher` in production), a `PlanSource` (`NoPlans`), a `VciLookup` (`RegisteredVcis`, which gives the `workers` directory next to the executable and the lock directory `vci_shell::resolve_lock_dir` returned, the installation file's `lock_dir` or `locks` in the mode's state directory, "Job guards"), the journal directory's source (`journal::dir_source(mode)`), the shared outbox and upload ledger, the issue-time mark and clock, and the outcome record.
 
 - **The queue.** `take` only stores the instruction and returns; it is an error only once the task has ended. When the channel has appended the job's `received` event it calls `received`, which moves the job to the end of the ready queue. One task serves the ready queue one job at a time, in that order, across the session's connections: a connection that ends neither ends nor repeats a job, and a job is served only after its `received` event, so no state of a job precedes it in the outbox. The queue has no bound.
 - **The order of a job's checks** (ADR-511 item 2); the first that fails decides.
@@ -2234,8 +2240,11 @@ log's path and the worker's end on stderr, and the intake logs them in the opera
   `VciShellError::AmbiguousVci`; the library file is not checked until the worker launches, which
   fails as `VciShellError::Launch`. `RegisteredVcis::with_locks(locks)` gives it the `workers`
   directory next to the executable, which is only read, and the lock directory
-  `vci_shell::resolve_lock_dir(mode, installed)` returned, the one function `connect`, `run` and
-  `identify` all resolve it with (ADR-532, "Lock directory" under "Job guards").
+  `vci_shell::resolve_lock_dir(mode, installed)` returned, as a `LockDir`: the one function
+  `connect`, `run` and `identify` all resolve it with, and the only way to a `LockDir` that must
+  already exist (ADR-532, "Lock directory" under "Job guards"). A `LockDir` made from a plain
+  path (`From<PathBuf>`: the default directory, a debug `--locks`, tests) is made by the guards
+  when it is missing.
 - A run's first step: `run_program_journaled` and `run_identification` take an optional
   `runner::FirstStep`, a `FnOnce` the job thread calls once, after the run's checks and before
   its first instruction or request. A run refused before that point never calls it, and the
@@ -2299,14 +2308,18 @@ a restart's replay keep the rule above (ADR-337). The
 job thread, with its guards and link, may therefore run on for as long as the section takes,
 waits included, and the worker must not be handed to another job meanwhile. A job that survives a worker crash, a VCI disconnect or a loss
 of the vehicle's supply alone gets them back, still held, and passes them to its next run. A
-VCI name has 1 to `MAX_VCI_NAME` (100) bytes. 
+VCI name has 1 to `MAX_VCI_NAME` (100) bytes.
+
 **Lock directory** (ADR-532). `run`, `identify` and `connect` resolve it with one function,
 `vci_shell::resolve_lock_dir`, so the jobs on one PC exclude each other (design 8.8). With a
 `lock_dir` in the installation file, that directory is used. It must already exist as a directory:
 otherwise the command ends before any lock or connection with the fixed message "the installation
 file's lock_dir is not an existing directory; the installer creates it" (exit status 1, as for any
-fault of the installation file; `connect` lists it with them), and the agent never makes the
-directory. Without a `lock_dir`, the default is `locks` in the state directory of the mode
+fault of the installation file; `connect` lists it with them, and resolves it after the registration
+state is open, "The order" under `connect`), and the agent never makes the directory: the
+resolved `LockDir` says the directory must exist, so a job that finds it removed later ends with
+"the lock directory ... is not an existing directory" (`GuardError::MissingDir`, which the guards
+return for such a take) instead of making it again. Without a `lock_dir`, the default is `locks` in the state directory of the mode
 (ADR-511 item 12), the account's own, made private to the account when missing, so agents of
 one mode on a device share it and a device-mode service and a user-mode run do not. A debug
 build's `--locks` replaces either for `run` and `identify`. A device whose agents run as several

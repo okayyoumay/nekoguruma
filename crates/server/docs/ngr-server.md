@@ -813,7 +813,10 @@ nothing once the job, generation and kind have started `MAX_UPLOADS` (8) uploads
 rows in every state over the `job_objects_slot` index. The count is read in the lookup's
 transaction, after a `commLog`'s request is judged, so a begin already over the cap calls no
 store, and again in the insert's transaction under an advisory lock named by the slot, which
-orders a slot's inserts; a begin refused there aborts the upload it began (ADR-531). The replacement, on the
+orders a slot's inserts; a begin refused there aborts the upload it began (ADR-531). Either count
+refuses only when the slot's live row, read in the same statement, is none at the insert, or the
+one the lookup judged: a live row answers first, so a racing begin of the same declaration gets
+its 200. The replacement, on the
 first read only, begins the new store upload, moves the old row `open` to `failed` by its ID
 (`transition`, committed), inserts the new row, and then deletes the old store upload; a failed
 delete is a warning and the answer stays 201. Everything from the store's `begin` on

@@ -37,7 +37,14 @@ communication log the agent appended to), which happens a few times at most for 
    committed. A begin refused there has started a store upload, which it aborts; if it was a
    replacement, its old row is `failed` already and its upload is aborted as before, so the slot
    is left with no live row.
-5. **An index over the slot** (`job_objects_slot`, migration 0019) serves the count; the partial
+5. **A live row answers before the cap.** Both counts read the slot's live row in the same
+   statement. The insert's count refuses only when the slot has no live row: with one, the
+   insert meets it and the request is answered by it as before (for a racing or repeated begin
+   of the same declaration, 200), so a begin whose own object took the last upload is never told
+   to abandon it. The lookup's count refuses only when the live row it reads is the one the
+   lookup judged; a row that appeared or changed meanwhile sends the begin on to the store and
+   the insert, which answer by it.
+6. **An index over the slot** (`job_objects_slot`, migration 0019) serves the count; the partial
    index of migration 0013 covers only live rows.
 
 ## Consequences

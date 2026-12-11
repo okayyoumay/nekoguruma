@@ -1446,6 +1446,40 @@ async fn a_begin_that_meets_the_cap_after_its_lookup_is_refused_at_the_insert() 
     fx.finish().await;
 }
 
+/// A begin whose own declaration took the slot's last upload after its lookup is answered by
+/// that row (200), not by the cap: a repeated or racing begin of the same object must not make the
+/// agent abandon an upload that exists (ADR-531 item 2).
+#[tokio::test]
+async fn a_begin_whose_declaration_took_the_last_upload_meanwhile_is_answered_by_its_row() {
+    let fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    let cap = i64::from(MAX_UPLOADS);
+    for size in 1..cap {
+        fx.row(&job, 1, "result", size, "failed", PART_BYTES).await;
+    }
+    let hold = Hold::new();
+    *fx.wrap.begin_hold.lock().unwrap() = Some(Arc::clone(&hold));
+    let body = result_of(&job, cap.unsigned_abs());
+    let begin = fx.begin(&body);
+    let race = async {
+        // The same declaration's racing begin inserts the slot's last row first.
+        hold.entered().await;
+        let won = fx.row(&job, 1, "result", cap, "open", PART_BYTES).await;
+        hold.release();
+        won
+    };
+    let (r, won) = tokio::join!(begin, race);
+    assert_eq!(r.status, 200, "{}", r.head);
+    assert_eq!(upload_id(&r), won);
+    assert_eq!(
+        fx.sql("SELECT count(*) FROM job_objects").await,
+        cap.to_string()
+    );
+    // The upload the begin started is not used, and is aborted.
+    assert_eq!(fx.wrap.deleted(), fx.wrap.issued());
+    fx.finish().await;
+}
+
 #[tokio::test]
 async fn a_failed_row_is_ignored_and_a_new_begin_makes_a_new_one() {
     let fx = Fx::new(With::Fake).await;

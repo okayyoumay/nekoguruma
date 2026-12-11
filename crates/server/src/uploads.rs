@@ -1074,10 +1074,14 @@ async fn lookup_job(
     }
     // The cap counts only for a begin that would start an upload. This read spares the store a
     // begin that is over it already; the insert judges the cap again under the slot's lock, which
-    // is what holds it against a racing begin (ADR-531).
-    if needs_request && started_uploads(&mut tx, tenant, declared).await? >= i64::from(MAX_UPLOADS)
-    {
-        return Ok(JobLookup::OverCap);
+    // is what holds it against a racing begin (ADR-531). A live row that appeared or changed since
+    // the read above is not judged here: the begin goes on, and the insert or the replacement
+    // meets that row and answers by it.
+    if needs_request {
+        let slot = slot_uploads(&mut tx, tenant, declared).await?;
+        if slot.live == row.as_ref().map(|r| r.id.clone()) && slot.over_cap() {
+            return Ok(JobLookup::OverCap);
+        }
     }
     Ok(JobLookup::Found(row))
 }
@@ -1107,25 +1111,6 @@ async fn is_requested(
     .await
 }
 
-/// How many uploads the declared job, generation and kind have started: its rows in any state.
-async fn started_uploads(
-    tx: &mut sqlx::PgConnection,
-    tenant: &str,
-    declared: &Declared,
-) -> Result<i64, sqlx::Error> {
-    let generation = db::bigint(declared.generation)?;
-    sqlx::query_scalar(
-        "SELECT count(*) FROM job_objects WHERE tenant_id = $1::uuid AND job_id = $2::uuid \
-         AND generation = $3 AND kind = $4",
-    )
-    .bind(tenant)
-    .bind(&declared.job_id)
-    .bind(generation)
-    .bind(declared.kind)
-    .fetch_one(tx)
-    .await
-}
-
 /// The SQL condition, as a string literal, for a `job_objects` row (named by `$alias`) that is
 /// live: any state but `failed`. The begin gate ([`live_row`]) and the delivery of a log request
 /// ([`crate::comm_log_requests`]) judge a stored object by it (ADR-397).
@@ -1135,6 +1120,39 @@ macro_rules! live_state {
     };
 }
 pub(crate) use live_state;
+
+/// The declared job, generation and kind as one statement reads them: how many uploads they have
+/// started (rows in any state) and the ID of the live row, if any.
+struct Slot {
+    started: i64,
+    live: Option<String>,
+}
+
+impl Slot {
+    fn over_cap(&self) -> bool {
+        self.started >= i64::from(MAX_UPLOADS)
+    }
+}
+
+async fn slot_uploads(
+    tx: &mut sqlx::PgConnection,
+    tenant: &str,
+    declared: &Declared,
+) -> Result<Slot, sqlx::Error> {
+    let generation = db::bigint(declared.generation)?;
+    let (started, live): (i64, Option<String>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*), (array_agg(id::text) FILTER (WHERE {}))[1] FROM job_objects \
+         WHERE tenant_id = $1::uuid AND job_id = $2::uuid AND generation = $3 AND kind = $4",
+        live_state!("job_objects")
+    )))
+    .bind(tenant)
+    .bind(&declared.job_id)
+    .bind(generation)
+    .bind(declared.kind)
+    .fetch_one(tx)
+    .await?;
+    Ok(Slot { started, live })
+}
 
 /// The row that is not `failed` for the declared job, generation and kind.
 async fn live_row(
@@ -1207,11 +1225,12 @@ async fn insert_statement(
     .execute(&mut *tx)
     .await
     .map_err(Statement)?;
-    if started_uploads(&mut tx, tenant, declared)
+    // A live row means the insert below meets it and changes nothing, and the request is
+    // answered by that row (the same declaration's 200 among them), never by the cap.
+    let slot = slot_uploads(&mut tx, tenant, declared)
         .await
-        .map_err(Statement)?
-        >= i64::from(MAX_UPLOADS)
-    {
+        .map_err(Statement)?;
+    if slot.live.is_none() && slot.over_cap() {
         return Ok(Inserted::OverCap);
     }
     let id: Option<(String,)> = sqlx::query_as(

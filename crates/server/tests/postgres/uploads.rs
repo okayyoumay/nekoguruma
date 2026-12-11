@@ -18,7 +18,7 @@ use server::storage::{
     GetUrl, MultipartStore, ObjectBody, ObjectKey, Part, PartUrl, S3Store, S3Tuning, StoreError,
     StoreFuture, UnfinishedUploads, Upload, UploadId,
 };
-use server::uploads::{BEGIN_PATH, Backend, MAX_SIZE, PART_BYTES, Pause};
+use server::uploads::{BEGIN_PATH, Backend, MAX_SIZE, MAX_UPLOADS, PART_BYTES, Pause};
 use sha2::{Digest, Sha256};
 use shared_proto::{AgentId, INSTRUCTION_VERSION, JobId, JobInstruction, JobKind, VciId};
 use tokio::io::AsyncReadExt;
@@ -1352,6 +1352,131 @@ async fn begin_makes_a_row_and_answers_the_same_row_again() {
     assert_eq!(log.status, 201, "{}", log.head);
     assert_ne!(upload_id(&log), id);
     assert_eq!(fx.sql("SELECT count(*) FROM job_objects").await, "4");
+    fx.finish().await;
+}
+
+/// A job's generation starts at most `MAX_UPLOADS` uploads of one kind (ADR-531): the begin
+/// that would start one more is refused with 409, starts nothing in the store and writes no row,
+/// while the live row's own declaration is still answered and the other kind has its own count.
+#[tokio::test]
+async fn a_begin_over_the_upload_cap_is_refused_and_starts_nothing() {
+    let fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    // A row that failed in the completion counts as well as one a replacement gave up.
+    fx.row(&job, 1, "result", 1, "failed", PART_BYTES).await;
+    let cap = u64::from(MAX_UPLOADS);
+    for size in 2..=cap {
+        let r = fx.begin(&result_of(&job, size)).await;
+        assert_eq!(r.status, 201, "begin of size {size}: {}", r.head);
+    }
+    let last = fx.begin(&result_of(&job, cap)).await;
+    assert_eq!(last.status, 200, "{}", last.head);
+    let begun = fx.wrap.calls()[0];
+    let rows = fx.sql("SELECT count(*) FROM job_objects").await;
+    assert_eq!(rows, cap.to_string());
+
+    problem(
+        &fx.begin(&result_of(&job, cap + 1)).await,
+        409,
+        "over the cap",
+    );
+    assert_eq!(fx.wrap.calls()[0], begun);
+    assert_eq!(fx.sql("SELECT count(*) FROM job_objects").await, rows);
+    // The refusal gave nothing up: the live row is still open and still answered.
+    assert_eq!(fx.state(&upload_id(&last)).await, "open");
+    assert_eq!(fx.begin(&result_of(&job, cap)).await.status, 200);
+    // Once that row is gone, nothing more starts either.
+    sqlx::query("UPDATE job_objects SET state = 'failed' WHERE id = $1::uuid")
+        .bind(upload_id(&last))
+        .execute(&fx.u.w.pool)
+        .await
+        .unwrap();
+    problem(
+        &fx.begin(&result_of(&job, cap)).await,
+        409,
+        "slot free, cap reached",
+    );
+    // The other kind counts on its own.
+    fx.comm_log_request(&job, 1, &fx.u.id, "requested").await;
+    let log = fx.begin(&decl(&job, 1, "commLog", 3, &digest())).await;
+    assert_eq!(log.status, 201, "{}", log.head);
+    assert_eq!(fx.wrap.calls()[0], begun + 1);
+    fx.finish().await;
+}
+
+/// The cap holds against a begin that passed its lookup before a racing begin started the slot's
+/// last upload (ADR-531): the insert judges it again under the slot's lock, refuses with 409 and
+/// aborts the upload it began.
+#[tokio::test]
+async fn a_begin_that_meets_the_cap_after_its_lookup_is_refused_at_the_insert() {
+    let fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    let cap = u64::from(MAX_UPLOADS);
+    for size in 1..i64::from(MAX_UPLOADS) {
+        fx.row(&job, 1, "result", size, "failed", PART_BYTES).await;
+    }
+    let hold = Hold::new();
+    *fx.wrap.begin_hold.lock().unwrap() = Some(Arc::clone(&hold));
+    let body = result_of(&job, cap + 1);
+    let begin = fx.begin(&body);
+    let race = async {
+        // The begin has counted one slot left and holds its new store upload; a racing begin
+        // takes that slot and its upload fails before this one inserts.
+        hold.entered().await;
+        fx.row(
+            &job,
+            1,
+            "result",
+            i64::from(MAX_UPLOADS),
+            "failed",
+            PART_BYTES,
+        )
+        .await;
+        hold.release();
+    };
+    let (r, ()) = tokio::join!(begin, race);
+    problem(&r, 409, "cap met after the lookup");
+    assert_eq!(
+        fx.sql("SELECT count(*) FROM job_objects").await,
+        cap.to_string()
+    );
+    let issued = fx.wrap.issued();
+    assert_eq!(issued.len(), 1);
+    assert_eq!(fx.wrap.deleted(), issued);
+    fx.finish().await;
+}
+
+/// A begin whose own declaration took the slot's last upload after its lookup is answered by
+/// that row (200), not by the cap: a repeated or racing begin of the same object must not make the
+/// agent abandon an upload that exists (ADR-531 item 2).
+#[tokio::test]
+async fn a_begin_whose_declaration_took_the_last_upload_meanwhile_is_answered_by_its_row() {
+    let fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    let cap = i64::from(MAX_UPLOADS);
+    for size in 1..cap {
+        fx.row(&job, 1, "result", size, "failed", PART_BYTES).await;
+    }
+    let hold = Hold::new();
+    *fx.wrap.begin_hold.lock().unwrap() = Some(Arc::clone(&hold));
+    let body = result_of(&job, cap.unsigned_abs());
+    let begin = fx.begin(&body);
+    let race = async {
+        // The same declaration's racing begin inserts the slot's last row first.
+        hold.entered().await;
+        let won = fx.row(&job, 1, "result", cap, "open", PART_BYTES).await;
+        hold.release();
+        won
+    };
+    let (r, won) = tokio::join!(begin, race);
+    assert_eq!(r.status, 200, "{}", r.head);
+    assert_eq!(upload_id(&r), won);
+    assert_eq!(
+        fx.sql("SELECT count(*) FROM job_objects").await,
+        cap.to_string()
+    );
+    // The upload the begin started is not used, and is aborted.
+    assert_eq!(fx.wrap.deleted(), fx.wrap.issued());
     fx.finish().await;
 }
 

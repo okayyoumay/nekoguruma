@@ -10,7 +10,7 @@
 //! number, for the other two an empty body), for begin the declared length (413), the bearer token
 //! (401 with `WWW-Authenticate: Bearer`), the agent's row (401 and the agent's tokens dropped when
 //! it is revoked or missing, 503, 500), the job or the upload (404), the request against the row
-//! (400 for a part outside the count, 409), the object store (503, 500) and the answer.
+//! (400 for a part outside the count, 409, and for begin 409 over [`MAX_UPLOADS`]), the object store (503, 500) and the answer.
 //!
 //! A request that carries `Ngr-Nonce` is judged for it after the shape and, for begin, the
 //! declared length (413), and before the token (400 for a nonce or a target the proof cannot
@@ -77,6 +77,11 @@ pub const COMPLETE_PATH: &str = "/api/v1/agent/uploads/{uploadId}/complete";
 
 /// The largest body of these routes, in bytes; exactly this many pass.
 pub const MAX_BODY: usize = 4096;
+/// The most uploads a job's generation may start for one kind, the first and every replacement
+/// together, in any state (ADR-531). The begin that would start one more is refused with 409 and
+/// starts nothing.
+pub const MAX_UPLOADS: u32 = 8;
+
 /// The most an object may declare: 4 GiB.
 pub const MAX_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 /// The size of a part, which is the store's minimum part (ADR-493 item 3). A row keeps the size
@@ -986,6 +991,8 @@ enum JobLookup {
     /// A communication log no operator asked this agent for (design 8.11, ADR-508): answered as
     /// an unknown job.
     NotRequested,
+    /// The begin would start an upload over [`MAX_UPLOADS`] for the job, generation and kind.
+    OverCap,
     Found(Option<Row>),
 }
 
@@ -1065,6 +1072,17 @@ async fn lookup_job(
     {
         return Ok(JobLookup::NotRequested);
     }
+    // The cap counts only for a begin that would start an upload. This read spares the store a
+    // begin that is over it already; the insert judges the cap again under the slot's lock, which
+    // is what holds it against a racing begin (ADR-531). A live row that appeared or changed since
+    // the read above is not judged here: the begin goes on, and the insert or the replacement
+    // meets that row and answers by it.
+    if needs_request {
+        let slot = slot_uploads(&mut tx, tenant, declared).await?;
+        if slot.live == row.as_ref().map(|r| r.id.clone()) && slot.over_cap() {
+            return Ok(JobLookup::OverCap);
+        }
+    }
     Ok(JobLookup::Found(row))
 }
 
@@ -1102,6 +1120,39 @@ macro_rules! live_state {
     };
 }
 pub(crate) use live_state;
+
+/// The declared job, generation and kind as one statement reads them: how many uploads they have
+/// started (rows in any state) and the ID of the live row, if any.
+struct Slot {
+    started: i64,
+    live: Option<String>,
+}
+
+impl Slot {
+    fn over_cap(&self) -> bool {
+        self.started >= i64::from(MAX_UPLOADS)
+    }
+}
+
+async fn slot_uploads(
+    tx: &mut sqlx::PgConnection,
+    tenant: &str,
+    declared: &Declared,
+) -> Result<Slot, sqlx::Error> {
+    let generation = db::bigint(declared.generation)?;
+    let (started, live): (i64, Option<String>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*), (array_agg(id::text) FILTER (WHERE {}))[1] FROM job_objects \
+         WHERE tenant_id = $1::uuid AND job_id = $2::uuid AND generation = $3 AND kind = $4",
+        live_state!("job_objects")
+    )))
+    .bind(tenant)
+    .bind(&declared.job_id)
+    .bind(generation)
+    .bind(declared.kind)
+    .fetch_one(tx)
+    .await?;
+    Ok(Slot { started, live })
+}
 
 /// The row that is not `failed` for the declared job, generation and kind.
 async fn live_row(
@@ -1141,7 +1192,7 @@ async fn insert_row(
     declared: &Declared,
     upload: &Upload,
     part_bytes: u64,
-) -> Result<Option<String>, InsertFailure> {
+) -> Result<Inserted, InsertFailure> {
     insert_statement(pool, tenant, agent, declared, upload, part_bytes).await
 }
 
@@ -1152,13 +1203,36 @@ async fn insert_statement(
     declared: &Declared,
     upload: &Upload,
     part_bytes: u64,
-) -> Result<Option<String>, InsertFailure> {
+) -> Result<Inserted, InsertFailure> {
     use InsertFailure::{Commit, Statement};
     let generation = db::bigint(declared.generation).map_err(Statement)?;
     let part_bytes = db::bigint(part_bytes).map_err(Statement)?;
     let size = db::bigint(declared.size).map_err(Statement)?;
     let mut tx = pool.begin().await.map_err(Statement)?;
     db::statement_timeouts(&mut tx).await.map_err(Statement)?;
+    // The slot's lock, held to the end of the transaction, orders the inserts of one job,
+    // generation and kind, so the count below sees every row an earlier insert committed and the
+    // slot never starts more than `MAX_UPLOADS` uploads (ADR-531). Two slots whose names hash
+    // alike only wait for each other.
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended( \
+             'job_objects:' || $1 || ':' || $2 || ':' || $3::text || ':' || $4, 0))",
+    )
+    .bind(tenant)
+    .bind(&declared.job_id)
+    .bind(generation)
+    .bind(declared.kind)
+    .execute(&mut *tx)
+    .await
+    .map_err(Statement)?;
+    // A live row means the insert below meets it and changes nothing, and the request is
+    // answered by that row (the same declaration's 200 among them), never by the cap.
+    let slot = slot_uploads(&mut tx, tenant, declared)
+        .await
+        .map_err(Statement)?;
+    if slot.live.is_none() && slot.over_cap() {
+        return Ok(Inserted::OverCap);
+    }
     let id: Option<(String,)> = sqlx::query_as(
         "INSERT INTO job_objects (tenant_id, id, job_id, generation, kind, agent_id, storage_key, \
              upload_id, part_bytes, size_bytes, digest, state) \
@@ -1180,7 +1254,17 @@ async fn insert_statement(
     .await
     .map_err(Statement)?;
     tx.commit().await.map_err(Commit)?;
-    Ok(id.map(|(id,)| id))
+    Ok(id.map_or(Inserted::Taken, |(id,)| Inserted::Row(id)))
+}
+
+/// What [`insert_row`] made of the slot.
+enum Inserted {
+    /// The new row's ID.
+    Row(String),
+    /// Another request's live row holds the slot: nothing was inserted.
+    Taken,
+    /// The slot has started [`MAX_UPLOADS`] uploads: nothing was inserted.
+    OverCap,
 }
 
 /// The ID of the row that names `storage_key`, if one does.
@@ -1496,6 +1580,14 @@ fn answer_for(row: &Row, verdict: Verdict) -> Response {
     }
 }
 
+/// The answer for a begin over [`MAX_UPLOADS`] (ADR-531).
+fn over_cap() -> Response {
+    problem(
+        StatusCode::CONFLICT,
+        "The job has started as many uploads of this kind as it may",
+    )
+}
+
 /// `POST /api/v1/agent/uploads`.
 pub async fn begin(State(u): State<Uploads>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
@@ -1539,6 +1631,7 @@ async fn begin_answer(u: &Uploads, caller: &Arc<Caller>, declared: Arc<Declared>
         Ok(JobLookup::NoJob | JobLookup::OtherGeneration | JobLookup::NotRequested) => {
             return problem(StatusCode::NOT_FOUND, "No such job");
         }
+        Ok(JobLookup::OverCap) => return over_cap(),
         Ok(JobLookup::Undecodable) => {
             u.warn("a stored job instruction does not decode", "");
             return problem(StatusCode::INTERNAL_SERVER_ERROR, "The request failed");
@@ -1663,7 +1756,7 @@ async fn insert_answer(
     )
     .await
     {
-        Ok(Some(id)) => json_answer(
+        Ok(Inserted::Row(id)) => json_answer(
             StatusCode::CREATED,
             &json!({
                 "uploadId": id,
@@ -1672,7 +1765,14 @@ async fn insert_answer(
                 "state": "open",
             }),
         ),
-        Ok(None) => {
+        Ok(Inserted::OverCap) => {
+            // A racing begin started the slot's last upload after this one's lookup: this upload
+            // is not used. A replacement's old row is `failed` already and its upload is aborted
+            // after this answer, so the slot is left empty, as the cap leaves it (ADR-531).
+            abort(store, upload).await;
+            over_cap()
+        }
+        Ok(Inserted::Taken) => {
             // Another request inserted the declaration first: this upload is not used.
             abort(store, upload).await;
             match reread(&u.pool, &caller.tenant, declared).await {

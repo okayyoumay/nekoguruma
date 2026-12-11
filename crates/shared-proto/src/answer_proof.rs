@@ -23,8 +23,9 @@ pub const SESSION_RESULTS: &[u16] = &[200];
 pub const UPGRADE_RESULTS: &[u16] = &[101];
 
 /// The upload begin route's results: 200 (an upload that exists), 201 (a new one) and 409 (a
-/// `finished` row of another declaration, or another agent's row: the server will never store this
-/// declaration, ADR-526).
+/// `finished` row of another declaration, another agent's row, or a job, generation and kind that
+/// have started as many uploads as they may: the server will never store this declaration,
+/// ADR-526, ADR-531).
 pub const BEGIN_RESULTS: &[u16] = &[200, 201, 409];
 
 /// The part URL route's result: 200.

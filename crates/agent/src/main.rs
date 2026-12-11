@@ -77,7 +77,7 @@ of access) or a key that did not verify (the message says whether the credential
 Every command first reads the installation file (agent.toml, beside the configuration file in
 the system directory; crates/agent/docs/ngr-agent.md): the device's mode, the server's origin
 and the distribution root key come from it, and --mode must equal its mode. run and identify use
-the mode and lock_dir; with a lock_dir, run, identify and connect take their VCI locks in it, and
+the mode; with a lock_dir, run, identify and connect take their VCI locks in it, and
 exit 1 before any lock when it is not an existing directory (the installer creates it; the agent
 does not), and without one they use 'locks' in the state directory of --mode. A command reads it
 after the log starts and before the key, a lock, a worker or a connection; when it is absent,
@@ -258,7 +258,7 @@ fn main() -> ExitCode {
         _ => None,
     };
     // The installation file (design 6.7, ADR-494): read once, after the log starts and before
-    // the key, a lock or a connection, by every command (`run` and `identify` use its mode and `lock_dir`).
+    // the key, a lock or a connection, by every command (`run` and `identify` use its mode; they and `connect` its `lock_dir`).
     let installation = match &command {
         Command::Identity(mode) => Some(installed("identity", *mode)),
         Command::Register(args) => Some(installed("register", args.mode)),

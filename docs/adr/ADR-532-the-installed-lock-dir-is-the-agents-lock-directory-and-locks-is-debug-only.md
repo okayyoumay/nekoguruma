@@ -31,11 +31,22 @@ administrator's choice, and what an agent does with a configured directory that 
    would leave it owned by whichever account ran first, so a second user's first lock would
    fail. (Decision by the maintainer, 2026-12-11.) The default directory is still made when
    missing, private to the agent's account, as ADR-511 item 12 says.
+4. **The rule holds for every take, not only at the start.** The resolved directory carries
+   whether it may be made, and the job guards check the installed directory without making it:
+   one that an administrator removed while `connect` runs fails the next job's take instead of
+   coming back owned by the service account. `connect` resolves the directory where it
+   resolved the lookup before, after the record and the other state checks, so the exit
+   statuses of those checks are unchanged.
 
 ## Consequences
 
 - An installation that names `lock_dir` must create the directory before the agent first runs;
   a missing one stops every command that takes VCI locks until it does.
-- A device-mode service and user-mode runs on one PC share their locks once the installation
-  names one `lock_dir` for both; without it they still do not (ADR-511 item 12).
+- The device-mode service and a `run` or `identify` that another account starts in device mode
+  share their locks once the installation names a `lock_dir`; without it each account has its
+  own (ADR-511 item 12). User-mode runs on a device-mode installation are refused anyway, since
+  the mode is the installed one (ADR-494).
+- The agent does not check who owns the installed directory; a directory that an ordinary
+  account owns passes the guards' checks, and its owner could remove another account's lock
+  files. Whether to require an administrator's ownership is left open.
 - Tests that need a lock directory of their own use a debug build's `--locks`.

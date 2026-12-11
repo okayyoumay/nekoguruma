@@ -256,6 +256,36 @@ fn an_unregistered_agent_is_exit_1_and_the_key_is_not_created() {
     assert!(!env.identity_dir().exists(), "the key store was touched");
 }
 
+/// An installation file whose `lock_dir` is not an existing directory ends the command with exit
+/// 1 before any lock, the record or the key store, and the agent does not make the directory
+/// (ADR-532).
+#[cfg(debug_assertions)]
+#[test]
+fn a_missing_installed_lock_dir_is_exit_1_before_any_lock() {
+    let env = Env::new();
+    let missing = env.home.path().join("no-locks");
+    installation_file::write(
+        env.home.path(),
+        &format!(
+            "{}lock_dir = {:?}\n",
+            installation_file::text("user", "http://127.0.0.1:1"),
+            missing.to_str().unwrap()
+        ),
+    );
+    let output = run(env.connect());
+    assert_exit(
+        &output,
+        1,
+        "the installation file's lock_dir is not an existing directory; the installer creates it",
+    );
+    assert!(!missing.exists(), "the agent must not make the directory");
+    assert!(
+        !env.state_root().join("control").exists(),
+        "a lock was taken"
+    );
+    assert!(!env.identity_dir().exists(), "the key store was touched");
+}
+
 /// H3 (ADR-494): a record for another server than the installation file names is exit 1 with the
 /// advice to register again. Both locks were taken and are released; the outbox, the issue-time
 /// mark, the received-jobs ledger and the key store are not touched; nothing connects and no

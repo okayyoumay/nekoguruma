@@ -77,9 +77,12 @@ of access) or a key that did not verify (the message says whether the credential
 Every command first reads the installation file (agent.toml, beside the configuration file in
 the system directory; crates/agent/docs/ngr-agent.md): the device's mode, the server's origin
 and the distribution root key come from it, and --mode must equal its mode. run and identify use
-only the mode. A command reads it after the log starts and before the key, a lock, a worker or a
-connection; when it is absent, refused, not valid or for the other mode, run and identify exit
-1, and when it cannot be read for another reason, 3.
+the mode and lock_dir; with a lock_dir, run, identify and connect take their VCI locks in it, and
+exit 1 before any lock when it is not an existing directory (the installer creates it; the agent
+does not), and without one they use 'locks' in the state directory of --mode. A command reads it
+after the log starts and before the key, a lock, a worker or a connection; when it is absent,
+refused, not valid or for the other mode, run and identify exit 1, and when it cannot be read for
+another reason, 3.
 
 register: registers the agent with the server the installation file names and stores the
 registration record in the agent's state directory. --server (http://127.0.0.1[:port]) is
@@ -105,7 +108,8 @@ over a channel of its own, until SIGINT or SIGTERM (Ctrl-C or the console closin
 but --mode and prints nothing on stdout. Exit status: 0 stopped by a signal; 1 the agent is not
 registered, or must register again (the key was just created, is not the registered one, or the
 record is not valid, or names another server than the installation file), the installation file
-is absent, refused, not valid, not readable by the agent's account or for the other mode, there is no key store, the stop handlers
+is absent, refused, not valid, not readable by the agent's account or for the other mode, its
+lock_dir is not an existing directory, there is no key store, the stop handlers
 cannot be installed, or the session ended without a stop; 2 a usage error; 3 the installation
 file cannot be read (other than for lack of access), another session or a registration is
 running, a lock, the state or identity directory is unusable, the upload ledger is open in another process, or the record cannot be read; 4 the
@@ -130,8 +134,9 @@ options:
                        the job is refused when the file hashes to something else
   --workers <dir>      worker binaries, laid out as <dir>/<ABI name>/<binary>
                        (default: the 'workers' directory next to ngr-agent)
-  --locks <dir>        the device's lock directory for the VCI lock and the reprogramming
-                       slot (default: 'locks' in the state directory of --mode)
+  --locks <dir>        debug build only: the lock directory for the VCI lock and the
+                       reprogramming slot, instead of the installation file's lock_dir (a
+                       release build refuses the option)
   --comm-log <dir>     writes the run's communication log (design 8.11) to this directory,
                        created if missing, and prints the log's path on stderr; without it
                        the run writes none, unless its procedure logs messages (diag.log):
@@ -253,7 +258,7 @@ fn main() -> ExitCode {
         _ => None,
     };
     // The installation file (design 6.7, ADR-494): read once, after the log starts and before
-    // the key, a lock or a connection, by every command (`run` and `identify` use its mode only).
+    // the key, a lock or a connection, by every command (`run` and `identify` use its mode and `lock_dir`).
     let installation = match &command {
         Command::Identity(mode) => Some(installed("identity", *mode)),
         Command::Register(args) => Some(installed("register", args.mode)),
@@ -301,13 +306,27 @@ fn main() -> ExitCode {
         }
     };
     let outcome = match command {
-        Command::Run(args) => runtime.block_on(run(args)),
-        Command::Identify(args) => runtime.block_on(identify(args)),
+        Command::Run(args) => {
+            let Some(installation) = &installation else {
+                unreachable!("read before the command runs")
+            };
+            runtime.block_on(run(args, installation.lock_dir()))
+        }
+        Command::Identify(args) => {
+            let Some(installation) = &installation else {
+                unreachable!("read before the command runs")
+            };
+            runtime.block_on(identify(args, installation.lock_dir()))
+        }
         Command::Connect(mode) => {
             let Some(installation) = installation else {
                 unreachable!("read before the command runs")
             };
-            let code = runtime.block_on(connect(mode, installation.server()));
+            let code = runtime.block_on(connect(
+                mode,
+                installation.server(),
+                installation.lock_dir(),
+            ));
             // A key load that a stop interrupted is a blocking task, which dropping the runtime
             // would wait for; give it a moment and let the process end.
             runtime.shutdown_timeout(std::time::Duration::from_secs(2));
@@ -527,6 +546,7 @@ fn register(
 async fn connect(
     mode: OperatingMode,
     server: &agent::registration::origin::ServerOrigin,
+    lock_dir: Option<&Path>,
 ) -> ExitCode {
     use std::io::Write;
     // The handlers come first, so a signal while the session starts is a stop, not a kill.
@@ -540,7 +560,7 @@ async fn connect(
             return ExitCode::from(1);
         }
     };
-    match agent::connect::run(mode, server, stop).await {
+    match agent::connect::run(mode, server, lock_dir, stop).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // A closed standard error keeps the documented exit status.
@@ -763,6 +783,11 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
     let mut artifact = None;
     let mut artifact_sha256 = None;
     let mut workers = None;
+    // Set only by `--locks`, which a release build refuses (ADR-532).
+    #[cfg_attr(
+        not(debug_assertions),
+        expect(unused_mut, reason = "only the debug-only --locks assigns it")
+    )]
     let mut locks = None;
     let mut comm_log = None;
     while let Some(flag) = args.next() {
@@ -822,10 +847,15 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
                 )
             }
             "--workers" => workers = Some(PathBuf::from(value)),
+            // The installation file's lock_dir is the device's; the option is for tests (ADR-532).
+            #[cfg(not(debug_assertions))]
+            "--locks" => return Err("--locks is only in a debug build".to_owned()),
             // A relative path would name a different lock set from each working directory.
+            #[cfg(debug_assertions)]
             "--locks" if !Path::new(&value).is_absolute() => {
                 return Err("--locks needs an absolute directory".to_owned());
             }
+            #[cfg(debug_assertions)]
             "--locks" => locks = Some(PathBuf::from(value)),
             "--comm-log" if comm_log.is_some() => {
                 return Err("give --comm-log once".to_owned());
@@ -1026,12 +1056,6 @@ fn default_workers() -> Result<PathBuf, String> {
     next_to_exe("workers", "--workers")
 }
 
-/// The lock directory of `mode`: `locks` in its state root.
-fn default_locks(mode: OperatingMode) -> Result<PathBuf, String> {
-    agent::vci_shell::lock_dir(mode)
-        .map_err(|error| format!("cannot make the lock directory: {error}; pass --locks"))
-}
-
 fn default_comm_logs() -> Result<PathBuf, String> {
     next_to_exe("commlog", "--comm-log")
 }
@@ -1074,14 +1098,18 @@ fn comm_log_setup(dir: PathBuf, key: JobKey) -> Result<CommLogSetup, String> {
 }
 
 /// Runs the job, in its span of the operational log, and returns the final VM state as JSON.
-async fn run(args: RunArgs) -> Result<String, String> {
+async fn run(args: RunArgs, installed_locks: Option<&Path>) -> Result<String, String> {
     // The run's job key: its communication log's and its span's (ADR-348 item 3).
     let key = run_key();
     let span = agent::logging::job_span(&key, &args.vci);
-    run_job(args, key).instrument(span).await
+    run_job(args, key, installed_locks).instrument(span).await
 }
 
-async fn run_job(args: RunArgs, key: JobKey) -> Result<String, String> {
+async fn run_job(
+    args: RunArgs,
+    key: JobKey,
+    installed_locks: Option<&Path>,
+) -> Result<String, String> {
     let mut job = with_artifact(read_job(&args.document)?, args.artifact)?;
     // A program the job would refuse does not need a worker, nor does a link the document
     // declares that cannot be used.
@@ -1097,7 +1125,14 @@ async fn run_job(args: RunArgs, key: JobKey) -> Result<String, String> {
         None if job.logs_messages() => Some(default_comm_logs()?),
         None => None,
     };
-    let shell = vci_shell(args.api, args.vci, args.mode, args.workers, args.locks)?;
+    let shell = vci_shell(
+        args.api,
+        args.vci,
+        args.mode,
+        args.workers,
+        args.locks,
+        installed_locks,
+    )?;
     let log = open_comm_log(log_dir, key)?;
     let writes = job.writes();
     let state = run_in_shell(
@@ -1124,10 +1159,12 @@ async fn run_job(args: RunArgs, key: JobKey) -> Result<String, String> {
 
 /// Runs an identification plan on the VCI, in its span of the operational log, and returns the
 /// report as JSON.
-async fn identify(args: IdentifyArgs) -> Result<String, String> {
+async fn identify(args: IdentifyArgs, installed_locks: Option<&Path>) -> Result<String, String> {
     let key = run_key();
     let span = agent::logging::job_span(&key, &args.vci);
-    identify_job(args, key).instrument(span).await
+    identify_job(args, key, installed_locks)
+        .instrument(span)
+        .await
 }
 
 /// Reads a file the command line names.
@@ -1135,7 +1172,11 @@ fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
 }
 
-async fn identify_job(args: IdentifyArgs, key: JobKey) -> Result<String, String> {
+async fn identify_job(
+    args: IdentifyArgs,
+    key: JobKey,
+    installed_locks: Option<&Path>,
+) -> Result<String, String> {
     // The plan and its documents are read and checked before anything else: a refused plan
     // creates no log directory, takes no lock and starts no worker.
     let plan_bytes = read_file(&args.plan)?;
@@ -1165,7 +1206,14 @@ async fn identify_job(args: IdentifyArgs, key: JobKey) -> Result<String, String>
         }
     }
     let plan = check_plan(&loaded).map_err(|error| format!("plan refused: {error}"))?;
-    let shell = vci_shell(args.api, args.vci, args.mode, args.workers, args.locks)?;
+    let shell = vci_shell(
+        args.api,
+        args.vci,
+        args.mode,
+        args.workers,
+        args.locks,
+        installed_locks,
+    )?;
     let log = open_comm_log(args.comm_log, key)?;
     // The job sends only the presence request and read-only VIN and ECU reads, so it needs the VCI lock
     // (the vehicle's lock follows from the VIN it reads), and it keeps a log only when asked.
@@ -1202,14 +1250,18 @@ fn vci_shell(
     mode: OperatingMode,
     workers: Option<PathBuf>,
     locks: Option<PathBuf>,
+    installed_locks: Option<&Path>,
 ) -> Result<VciShell, String> {
+    // `--locks` (a debug build only) wins; otherwise the directory `connect` resolves too
+    // (ADR-532).
+    let locks = match locks {
+        Some(dir) => dir,
+        None => agent::vci_shell::resolve_lock_dir(mode, installed_locks)
+            .map_err(|error| error.to_string())?,
+    };
     let workers = match workers {
         Some(dir) => dir,
         None => default_workers()?,
-    };
-    let locks = match locks {
-        Some(dir) => dir,
-        None => default_locks(mode)?,
     };
     Ok(VciShell {
         vci,
@@ -1686,13 +1738,10 @@ mod tests {
 
     #[test]
     fn parses_every_option() {
-        let locks = std::env::temp_dir().join("locks");
         let args = parse(&[
             "run",
             "--workers",
             "w",
-            "--locks",
-            locks.to_str().expect("a UTF-8 temp dir"),
             "--document",
             "v.dir",
             "--vci",
@@ -1716,8 +1765,65 @@ mod tests {
         assert_eq!(args.mode, OperatingMode::Device);
         assert_eq!(args.document, PathBuf::from("v.dir"));
         assert_eq!(args.workers, Some(PathBuf::from("w")));
-        assert_eq!(args.locks, Some(locks));
+        assert_eq!(args.locks, None);
         assert_eq!(args.comm_log, None);
+    }
+
+    /// A debug build takes `--locks` for `run` and `identify` (ADR-532).
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_debug_build_takes_the_locks_option() {
+        let locks = std::env::temp_dir().join("locks");
+        let locks_arg = locks.to_str().expect("a UTF-8 temp dir");
+        let run = parse(&[
+            "run",
+            "--vci",
+            "x",
+            "--mode",
+            "user",
+            "--document",
+            "d",
+            "--locks",
+            locks_arg,
+        ])
+        .expect("valid arguments");
+        assert_eq!(run.locks, Some(locks.clone()));
+        let identify = identify_args(&[
+            "identify", "--vci", "x", "--mode", "user", "--plan", "p", "--locks", locks_arg,
+        ])
+        .expect("valid arguments");
+        assert_eq!(identify.locks, Some(locks));
+    }
+
+    /// A release build refuses `--locks` for `run` and `identify`, with a usage error that says
+    /// where the option exists (ADR-532).
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn a_release_build_refuses_the_locks_option() {
+        let locks = std::env::temp_dir().join("locks");
+        let locks_arg = locks.to_str().expect("a UTF-8 temp dir");
+        for args in [
+            vec![
+                "run",
+                "--vci",
+                "x",
+                "--mode",
+                "user",
+                "--document",
+                "d",
+                "--locks",
+                locks_arg,
+            ],
+            vec![
+                "identify", "--vci", "x", "--mode", "user", "--plan", "p", "--locks", locks_arg,
+            ],
+        ] {
+            let error = parse_command(&args).unwrap_err();
+            assert!(
+                error.contains("--locks") && error.contains("debug build"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! the registration definitions the workers resolve names with, and tests give a lookup of
 //! their own.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -187,13 +187,60 @@ pub struct RegisteredVcis {
 }
 
 impl RegisteredVcis {
-    /// The lookup of the agent of `mode`: the worker builds are the `workers` directory next to
-    /// the running executable (only read), and the lock directory is that of [`lock_dir`].
-    pub fn for_mode(mode: OperatingMode) -> std::io::Result<Self> {
+    /// The lookup of the agent: the worker builds are the `workers` directory next to the running
+    /// executable (only read), and the lock directory is `locks`, which
+    /// [`resolve_lock_dir`] gave.
+    pub fn with_locks(locks: PathBuf) -> std::io::Result<Self> {
         Ok(Self {
             workers: beside_executable("workers")?,
-            locks: lock_dir(mode).map_err(std::io::Error::other)?,
+            locks,
         })
+    }
+}
+
+/// Why the directory of the VCI locks cannot be used (ADR-532).
+#[derive(Debug, thiserror::Error)]
+pub enum LockDirError {
+    /// The installation file's `lock_dir` is not an existing directory. The agent never makes it.
+    #[error(
+        "the installation file's lock_dir is not an existing directory; the installer creates it"
+    )]
+    InstalledMissing,
+    /// The installation file's `lock_dir` could not be examined.
+    #[error("cannot examine the installation file's lock_dir: {0}")]
+    InstalledUnreadable(#[source] std::io::Error),
+    /// The default directory could not be made.
+    #[error("cannot make the lock directory: {0}")]
+    Default(#[source] crate::state::StateDirError),
+}
+
+/// The directory of the VCI locks and the reprogramming slot, for `run`, `identify` and
+/// `connect` alike so that their jobs on one PC exclude each other (design 8.8, ADR-532): the
+/// installation file's `lock_dir` when `installed` has one, which must already be a directory
+/// (nothing is made), otherwise the default [`lock_dir`] of `mode`.
+pub fn resolve_lock_dir(
+    mode: OperatingMode,
+    installed: Option<&Path>,
+) -> Result<PathBuf, LockDirError> {
+    resolve_lock_dir_from(mode, installed, &|name| std::env::var_os(name))
+}
+
+/// [`resolve_lock_dir`] for the environment `var` reads.
+fn resolve_lock_dir_from(
+    mode: OperatingMode,
+    installed: Option<&Path>,
+    var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, LockDirError> {
+    let Some(dir) = installed else {
+        return lock_dir_from(mode, var).map_err(LockDirError::Default);
+    };
+    match std::fs::metadata(dir) {
+        Ok(found) if found.is_dir() => Ok(dir.to_owned()),
+        Ok(_) => Err(LockDirError::InstalledMissing),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(LockDirError::InstalledMissing)
+        }
+        Err(error) => Err(LockDirError::InstalledUnreadable(error)),
     }
 }
 
@@ -450,7 +497,6 @@ fn take_process(slot: &WorkerSlot) -> Option<worker_host::service::WorkerProcess
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
 
     use super::*;
 
@@ -493,6 +539,73 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert!(guards.is_ok(), "{:?}", guards.err());
+    }
+
+    fn no_var(_: &str) -> Option<std::ffi::OsString> {
+        None
+    }
+
+    /// The installation file's `lock_dir` is used as it is, and a job's lock files are made in
+    /// it (ADR-532).
+    #[test]
+    fn an_installed_lock_directory_that_exists_is_used_for_the_locks() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("installed-locks");
+        std::fs::create_dir(&dir).unwrap();
+        let before = std::fs::read_dir(&dir).unwrap().count();
+        let resolved = resolve_lock_dir_from(OperatingMode::Device, Some(&dir), &no_var).unwrap();
+        assert_eq!(resolved, dir);
+        let guards = crate::guards::JobGuards::take_vci_only(
+            &crate::guards::GuardSetup {
+                dir: resolved,
+                vci: "ngr-test-installed-lock-dir".to_owned(),
+            },
+            Duration::from_millis(10),
+            &AtomicBool::new(false),
+        );
+        assert!(guards.is_ok(), "{:?}", guards.err());
+        assert!(
+            std::fs::read_dir(&dir).unwrap().count() > before,
+            "the lock file is in the installed directory"
+        );
+    }
+
+    /// A `lock_dir` that is missing, or is a file, is refused, and the agent does not make it.
+    #[test]
+    fn an_installed_lock_directory_that_is_missing_is_refused_and_not_made() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("not-there");
+        let refused = resolve_lock_dir_from(OperatingMode::Device, Some(&missing), &no_var);
+        assert!(
+            matches!(refused, Err(LockDirError::InstalledMissing)),
+            "{refused:?}"
+        );
+        assert!(!missing.exists(), "the agent must not create the directory");
+
+        let file = temp.path().join("a-file");
+        std::fs::write(&file, b"").unwrap();
+        let refused = resolve_lock_dir_from(OperatingMode::Device, Some(&file), &no_var);
+        assert!(
+            matches!(refused, Err(LockDirError::InstalledMissing)),
+            "{refused:?}"
+        );
+        let text = refused.unwrap_err().to_string();
+        assert!(
+            text.contains("lock_dir") && text.contains("installer"),
+            "{text}"
+        );
+    }
+
+    /// Without an installed `lock_dir` the default directory is used, made when missing.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn without_an_installed_lock_directory_the_default_is_used() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root").into_os_string();
+        let var = move |name: &str| (name == crate::state::STATE_DIR_VAR).then(|| root.clone());
+        let resolved = resolve_lock_dir_from(OperatingMode::User, None, &var).unwrap();
+        assert_eq!(resolved, temp.path().join("root").join("locks"));
+        assert!(resolved.is_dir());
     }
 
     /// A VCI that no definition on a test machine names is unknown, not a launch failure.

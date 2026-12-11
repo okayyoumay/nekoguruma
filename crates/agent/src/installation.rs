@@ -19,7 +19,7 @@
 //! | `distribution_root_pem` | required: one P-256 public key in SPKI PEM form, parsed only and its fingerprint logged |
 //! | `profile` | optional: `local` (the default); `standard` is refused until it exists |
 //! | `startup` | optional: `explicit` or `auto`; `auto` for a device, `explicit` for a user; `explicit` with `device` is refused |
-//! | `lock_dir` | optional: an absolute path, validated only |
+//! | `lock_dir` | optional: an absolute path; the directory of the VCI locks, which must exist when a command resolves it (ADR-532) |
 //!
 //! An unknown key is refused. The first problem found decides, in this order: the syntax, an
 //! unknown key, then `mode`, `server_url`, `distribution_root_pem`, `profile`, `startup` and
@@ -123,7 +123,8 @@ impl Installation {
         self.startup
     }
 
-    /// The configured lock directory: validated, not used yet.
+    /// The configured lock directory, which `vci_shell::resolve_lock_dir` uses for the VCI locks
+    /// (ADR-532).
     pub fn lock_dir(&self) -> Option<&Path> {
         self.lock_dir.as_deref()
     }

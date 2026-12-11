@@ -57,6 +57,7 @@
 //! The command prints and logs nothing the server sent and no token; its messages are fixed
 //! wording.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -82,7 +83,9 @@ use crate::registration::record::{Record, RecordError};
 use crate::resume_attempts::{AttemptError, ResumeAttempts};
 use crate::upload_ledger::{LedgerError as UploadLedgerError, UploadLedger};
 use crate::uploader::{self, SharedLedger};
-use crate::vci_shell::{LaunchedWorkers, RegisteredVcis, VciLookup, WorkerSupply};
+use crate::vci_shell::{
+    LaunchedWorkers, LockDirError, RegisteredVcis, VciLookup, WorkerSupply, resolve_lock_dir,
+};
 
 /// The first wait before the key store is tried again, as the session's own delay starts.
 const RETRY_INITIAL: Duration = Duration::from_secs(1);
@@ -364,17 +367,27 @@ fn identity_error(error: &IdentityError) -> ConnectError {
 
 /// Runs the session of `mode` to the server `installed` (the installation file's) until `stop`
 /// resolves. `Ok` is a stop by the signal. Jobs run on the workers the agent launches, for the
-/// VCIs the registration definitions name.
+/// VCIs the registration definitions name, taking their locks in `lock_dir`, the installation
+/// file's, or the default directory without one ([`resolve_lock_dir`], ADR-532). The directory
+/// is resolved first: an installed one that does not exist ends the session (exit 1) before any
+/// lock or connection.
 pub async fn run(
     mode: OperatingMode,
     installed: &ServerOrigin,
+    lock_dir: Option<&Path>,
     stop: impl Future<Output = ()>,
 ) -> Result<(), ConnectError> {
+    let locks = resolve_lock_dir(mode, lock_dir).map_err(|error| match error {
+        LockDirError::InstalledMissing => fail(Exit::CannotConnect, error.to_string()),
+        LockDirError::InstalledUnreadable(_) | LockDirError::Default(_) => {
+            fail(Exit::Unavailable, error.to_string())
+        }
+    })?;
     let vcis = move || -> Result<Arc<dyn VciLookup + Send + Sync>, ConnectError> {
-        let vcis = RegisteredVcis::for_mode(mode).map_err(|error| {
+        let vcis = RegisteredVcis::with_locks(locks).map_err(|error| {
             fail(
                 Exit::Unavailable,
-                format!("cannot locate the worker and lock directories: {error}"),
+                format!("cannot locate the worker directory: {error}"),
             )
         })?;
         Ok(Arc::new(vcis))

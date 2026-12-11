@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-11
 **Status:** Accepted
-**Affects:** design 14.3; `crates/server` (`uploads.rs` begin), `db/migrations/0019_job_objects_slot.sql`, `db/README.md`, `api/openapi.yaml`, `crates/agent` (`uploader::routes` docs); amends ADR-526 items 1 and 3
+**Affects:** design 14.3; `crates/server` (`uploads.rs` begin), `db/migrations/0019_job_objects_slot.sql`, `db/README.md`, `api/openapi.yaml`, `crates/agent` (`uploader::routes` docs, `docs/ngr-agent.md`); amends ADR-526 items 1 and 3
 
 ## Context
 

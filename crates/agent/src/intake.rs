@@ -1126,7 +1126,9 @@ impl<S: WorkerSupply> Worker<S> {
                     key: key.clone(),
                     sources: ServiceSources::default(),
                     vin: named.vin.as_ref().map(|vin| Vin::new(vin.0.clone())),
-                    intended_software_version: None,
+                    // The version the artifact's image installs (ADR-268, ADR-534): the first
+                    // run records it and a resume compares it with the journal's.
+                    intended_software_version: named.intended_software_version.clone(),
                 };
                 let job = job.with_cancel(job_cancel);
                 let resume = mode.resume;

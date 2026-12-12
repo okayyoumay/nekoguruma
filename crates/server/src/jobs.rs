@@ -427,11 +427,18 @@ pub fn job_id(ms: u64, random: [u8; 10]) -> String {
     )
 }
 
-/// The instruction of a new job (design 11.1): version 1, generation 1, no plan, issued at
-/// `issued_at` and startable until the request's deadline, or for [`START_WINDOW_SECS`] after the
-/// issue time when the request names none. The caller has judged the request's deadline against
-/// the bounds ([`deadline_in_bounds`]).
-pub fn instruction(id: &str, operator_id: &str, spec: &Spec, issued_at: u64) -> JobInstruction {
+/// The instruction of a new job (design 11.1): generation 1, no plan, issued at `issued_at` and
+/// startable until the request's deadline, or for [`START_WINDOW_SECS`] after the issue time
+/// when the request names none. `intended_software_version` is the named artifact's recorded
+/// version (ADR-534). The caller has judged the request's deadline against the bounds
+/// ([`deadline_in_bounds`]).
+pub fn instruction(
+    id: &str,
+    operator_id: &str,
+    spec: &Spec,
+    intended_software_version: Option<Vec<u8>>,
+    issued_at: u64,
+) -> JobInstruction {
     JobInstruction {
         version: INSTRUCTION_VERSION,
         job_id: JobId(id.to_owned()),
@@ -443,6 +450,7 @@ pub fn instruction(id: &str, operator_id: &str, spec: &Spec, issued_at: u64) -> 
         vin: spec.vin.clone().map(Vin),
         document_hashes: spec.hashes.clone(),
         artifact_hash: spec.artifact,
+        intended_software_version,
         plan_hash: None,
         issued_at,
         start_deadline: match spec.start_deadline {
@@ -665,6 +673,9 @@ enum Outcome {
     DocumentNotStored,
     /// The named artifact has no `artifacts` row for the tenant (ADR-501); nothing was written.
     ArtifactNotStored,
+    /// The named artifact's row records no software version, which the instruction must carry
+    /// (ADR-534); nothing was written.
+    ArtifactVersionNotRecorded,
 }
 
 /// What a failed statement of a job route is: the database is unavailable, or this code has a
@@ -756,6 +767,12 @@ pub async fn create(
             "ARTIFACT_NOT_STORED",
         )
         .into_response(),
+        Ok(Outcome::ArtifactVersionNotRecorded) => Problem::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "The named artifact has no recorded software version",
+            "ARTIFACT_VERSION_NOT_RECORDED",
+        )
+        .into_response(),
         Ok(Outcome::KeyNotActive) => {
             if inner.gates.allow(SLOT_KEY_INACTIVE, now) {
                 tracing::error!("the instruction key is not the active key; no job is created");
@@ -829,20 +846,25 @@ impl Inner {
         // What the job names must be stored for the tenant (ADR-501): after the deadline and
         // before the key, so a refused caller learns nothing of the tenant's documents, and a
         // replay, answered above, is never judged again. The documents are judged before the
-        // artifact. The read takes no row lock: nothing deletes a row of either table.
+        // artifact, and the artifact's presence before its recorded software version, which the
+        // instruction carries (ADR-534). The read takes no row lock: nothing deletes a row of
+        // either table.
         let digests: Vec<String> = spec.hashes.iter().map(|h| hex(h)).collect();
         let artifact = spec.artifact.map(|h| hex(&h));
-        let (documents, artifact_stored): (i64, bool) = sqlx::query_as(
-            "SELECT (SELECT count(*) FROM ir_documents \
-                       WHERE tenant_id = $1::uuid AND digest = ANY($2)), \
-                    $3::text IS NULL OR EXISTS (SELECT 1 FROM artifacts \
-                       WHERE tenant_id = $1::uuid AND digest = $3)",
-        )
-        .bind(&operator.tenant_id)
-        .bind(&digests)
-        .bind(&artifact)
-        .fetch_one(&mut *tx)
-        .await?;
+        let (documents, artifact_stored, software_version): (i64, bool, Option<Vec<u8>>) =
+            sqlx::query_as(
+                "SELECT (SELECT count(*) FROM ir_documents \
+                           WHERE tenant_id = $1::uuid AND digest = ANY($2)), \
+                        $3::text IS NULL OR EXISTS (SELECT 1 FROM artifacts \
+                           WHERE tenant_id = $1::uuid AND digest = $3), \
+                        (SELECT software_version FROM artifacts \
+                           WHERE tenant_id = $1::uuid AND digest = $3)",
+            )
+            .bind(&operator.tenant_id)
+            .bind(&digests)
+            .bind(&artifact)
+            .fetch_one(&mut *tx)
+            .await?;
         // The digests are unique (`shape` sorts and dedups them) and the table's key is the
         // tenant and the digest, so the count is the number of named documents stored.
         if usize::try_from(documents).ok() != Some(digests.len()) {
@@ -850,6 +872,9 @@ impl Inner {
         }
         if !artifact_stored {
             return Ok(Outcome::ArtifactNotStored);
+        }
+        if spec.artifact.is_some() && software_version.is_none() {
+            return Ok(Outcome::ArtifactVersionNotRecorded);
         }
         if !key_active {
             return Ok(Outcome::KeyNotActive);
@@ -875,7 +900,13 @@ impl Inner {
         let mut tail = [0u8; 10];
         tail.copy_from_slice(&random[..10]);
         let id = job_id(now_ms, tail);
-        let instruction = instruction(&id, &operator.operator_id, spec, issued_at);
+        let instruction = instruction(
+            &id,
+            &operator.operator_id,
+            spec,
+            software_version,
+            issued_at,
+        );
         let start_deadline = i64::try_from(instruction.start_deadline)
             .map_err(|e| JobError::Internal(format!("start deadline: {e}")))?;
         let sealed = self
@@ -1564,11 +1595,11 @@ mod tests {
         let id = job_id(1, [0; 10]);
         let issued = 1_800_000_000;
         assert_eq!(
-            instruction(&id, operator, &spec, issued).start_deadline,
+            instruction(&id, operator, &spec, None, issued).start_deadline,
             issued + 900
         );
         spec.start_deadline = Some(i64::try_from(issued).unwrap() + 61);
-        let named = instruction(&id, operator, &spec, issued);
+        let named = instruction(&id, operator, &spec, None, issued);
         assert_eq!(named.start_deadline, issued + 61);
         assert_eq!(named.issued_at, issued);
     }
@@ -1590,6 +1621,7 @@ mod tests {
             &job_id(u64::MAX >> 16, [0xff; 10]),
             operator,
             &spec,
+            Some(vec![0xff; shared_proto::MAX_STRING_LEN]),
             u64::MAX / 2,
         );
         let payload = instruction.encode().unwrap();

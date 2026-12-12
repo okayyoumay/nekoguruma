@@ -1,7 +1,7 @@
 # ADR-501: Job Creation Refuses a Job That Names a Document or Artifact Its Tenant Has Not Stored
 
 **Date:** 2026-11-22
-**Status:** Accepted
+**Status:** Accepted (a third refusal, a named artifact without a recorded software version, judged after the artifact's row, ADR-534)
 **Affects:** design 5.1, 8.2.6; `crates/server` (`jobs`), `crates/server/docs/ngr-server.md`, `api/openapi.yaml`; replaces ADR-477 item 2's digests taken as named and ADR-500's consequence that job creation takes them
 
 ## Context

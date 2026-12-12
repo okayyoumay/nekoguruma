@@ -4012,6 +4012,7 @@ mod tests {
             vin: None,
             document_hashes: Vec::new(),
             artifact_hash: None,
+            intended_software_version: None,
             plan_hash,
             issued_at: 1_000,
             start_deadline: 2_000,

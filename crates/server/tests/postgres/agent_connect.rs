@@ -233,6 +233,7 @@ impl Fixture {
             vin: Some(Vin("VIN-UNDER-TEST".to_owned())),
             document_hashes: vec![],
             artifact_hash: None,
+            intended_software_version: None,
             plan_hash: None,
             // The real agent judges the deadline by its clock (ADR-486): issued now, due within
             // the hour the job row gives.

@@ -308,11 +308,15 @@ components:
               `malformed` (the command has its `commandId`, so it can be settled). When present,
               base64 of one envelope (11.1, ADR-461): a format byte (1), the SHA-256
               fingerprint of the signing key's SPKI (32 bytes), the signature (64 bytes, r then
-              s, low-S) and the payload, a postcard `JobInstruction` of at most 64 KiB. The
+              s, low-S) and the payload, a postcard `JobInstruction` (layout version 2, which
+              adds the artifact's intended software version, ADR-534) of at most 64 KiB. The
               signature covers the payload bytes under the tag "nekoguruma job instruction".
               The agent verifies it with the key pinned at registration before it parses the
               payload. The job's documents, artifact and plan are named by hash inside the
-              payload; nothing the agent acts on is carried beside it.
+              payload, and a job that names an artifact also carries the software version its
+              image installs, as raw bytes; nothing the agent acts on is carried beside it. A
+              payload of another layout version is answered `commandRejected` with the reason
+              `unsupportedVersion`.
       examples:
         - payload: {"type": "jobCommand", "commandId": "c-1", "signedJob": "AQIDBAUGBwgJCg=="}
 

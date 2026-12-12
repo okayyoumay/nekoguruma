@@ -543,6 +543,7 @@ fn sign(documents: Vec<[u8; 32]>, artifact: Option<[u8; 32]>) -> (VerifiedInstru
         vin: Some(Vin("VIN".to_owned())),
         document_hashes: documents,
         artifact_hash: artifact,
+        intended_software_version: artifact.map(|_| b"SW 1.0".to_vec()),
         plan_hash: None,
         issued_at: 1,
         start_deadline: 2,

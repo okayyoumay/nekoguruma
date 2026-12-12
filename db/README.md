@@ -154,6 +154,13 @@ object the store read back and found to match its digest. The document store rou
 `ir_documents` (migration 0015, ADR-500); nothing writes `artifacts` yet (tests seed it), and the
 download route only reads both.
 
+**Artifacts: `artifacts.software_version` (migration 0020, ADR-534)**
+The software version an artifact's image installs, as the raw bytes the ECU answers for its
+software-version field (1 to 1024 bytes; ADR-268 compares them bytewise). Job creation copies it
+into the signed instruction of a job that names the artifact, and refuses that job (422,
+`ARTIFACT_VERSION_NOT_RECORDED`) while the column is NULL. The ingestion of design 11.2, which is
+not built yet, fills it from the vendor manifest or the administrator's declaration.
+
 **IR documents: `ir_documents.extension_id` is nullable (migration 0015, ADR-500)**
 The document store route writes a row from the bytes of a document alone, and a document carries
 no ID of an extension package, so `extension_id` may be NULL; a placeholder would look like a real

@@ -1441,6 +1441,7 @@ fn signed_job_at(
         vin: Some(Vin("VIN-UNDER-TEST".to_owned())),
         document_hashes: vec![],
         artifact_hash: None,
+        intended_software_version: None,
         plan_hash: None,
         issued_at,
         start_deadline,

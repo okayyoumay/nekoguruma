@@ -155,6 +155,7 @@ impl Fixture {
             vin: None,
             document_hashes: documents,
             artifact_hash: None,
+            intended_software_version: None,
             plan_hash: None,
             issued_at: now,
             start_deadline: now + 3_600,

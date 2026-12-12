@@ -81,8 +81,8 @@ pub struct JournalSetup {
     /// against it. `None` when the job names none: a restart then never counts the vehicle as
     /// identified. It is personal data (design 16.2) and is never logged or put in an error.
     pub vin: Option<Vin>,
-    /// The software version the job intends to write (the procedure's software-version field,
-    /// raw bytes). A first run records it right after the target VIN in the creating write, and
+    /// The software version the job intends to write: the raw bytes of the ECU's software-version
+    /// field, as the job's artifact records them and its instruction names them (ADR-534). A first run records it right after the target VIN in the creating write, and
     /// a resume must name the same one, none included (ADR-268). `None` when the job names none.
     pub intended_software_version: Option<Vec<u8>>,
 }

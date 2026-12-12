@@ -123,7 +123,11 @@ paths:
         given, an artifact the tenant holds; otherwise the request is **422** with the `code`
         `DOCUMENT_NOT_STORED` or `ARTIFACT_NOT_STORED` (the documents are judged first), judged
         after the start deadline's bounds and before the instruction key (**503**), with nothing
-        created and the key still free. A replay is answered before this check.
+        created and the key still free. A replay is answered before this check. A named artifact
+        must also record the software version its image installs, which the server writes into
+        the signed instruction as the artifact record holds it (ADR-534); a stored artifact
+        without one is **422** with the `code` `ARTIFACT_VERSION_NOT_RECORDED`, judged after
+        `ARTIFACT_NOT_STORED`.
 
         Like every operator route the request needs a live session and, as a POST, the pinned
         Origin (**403**) before the cookie is read (**401**). The body is read within 5 seconds
@@ -188,7 +192,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '422':
-          description: The idempotency key belongs to another request or operator (the answer holds no data of the job), or `startDeadline` is not 60 to 86400 seconds after the issue time (`code` `START_DEADLINE_OUT_OF_BOUNDS`), or a named IR document or the named artifact is not stored for the tenant (`code` `DOCUMENT_NOT_STORED` or `ARTIFACT_NOT_STORED`); nothing was created and the idempotency key is not used
+          description: The idempotency key belongs to another request or operator (the answer holds no data of the job), or `startDeadline` is not 60 to 86400 seconds after the issue time (`code` `START_DEADLINE_OUT_OF_BOUNDS`), or a named IR document or the named artifact is not stored for the tenant (`code` `DOCUMENT_NOT_STORED` or `ARTIFACT_NOT_STORED`), or the named artifact records no software version (`code` `ARTIFACT_VERSION_NOT_RECORDED`); nothing was created and the idempotency key is not used
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -1881,6 +1885,7 @@ components:
             - START_DEADLINE_OUT_OF_BOUNDS
             - DOCUMENT_NOT_STORED
             - ARTIFACT_NOT_STORED
+            - ARTIFACT_VERSION_NOT_RECORDED
             - DIGEST_MISMATCH
             - INVALID_IR_DOCUMENT
             - VIN_MISMATCH
@@ -1922,7 +1927,7 @@ components:
             SHA-256 of each IR document of the job. The server writes them, sorted and without
             duplicates, into the signed instruction's `document_hashes` (ADR-454, ADR-461); an
             identification job names its documents through the plan instead.
-        artifactDigest: { type: string, pattern: '^[0-9a-f]{64}$', description: Written into the signed instruction's `artifact_hash` }
+        artifactDigest: { type: string, pattern: '^[0-9a-f]{64}$', description: Written into the signed instruction's `artifact_hash`, with the artifact's recorded software version as its `intended_software_version` (ADR-534) }
         parameters:
           type: object
           additionalProperties: true

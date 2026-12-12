@@ -133,7 +133,20 @@ impl Sim {
     fn set_faults(&self, text: &str) {
         let next = self.root.path().join("net-faults.next");
         std::fs::write(&next, text).unwrap();
-        std::fs::rename(&next, self.faults()).unwrap();
+        // On Windows another process (a virus scanner, for one) can hold the new file open for a
+        // moment, and replacing the fault file then fails; try again a few times.
+        let mut attempts = 0;
+        loop {
+            match std::fs::rename(&next, self.faults()) {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::PermissionDenied && attempts < 10 =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                result => break result.unwrap(),
+            }
+        }
     }
 
     fn trace(&self) -> PathBuf {
@@ -267,7 +280,7 @@ impl Lab {
         #[cfg(unix)]
         command.process_group(0);
         #[cfg(windows)]
-        command.creation_flags(crate::agent_connect::group::NEW_PROCESS_GROUP);
+        command.creation_flags(crate::agent_connect::group::LEADING_GROUP);
         command
             .env("VCI_CONFIG_PATH", &sim.config)
             .env("NGR_J2534_DEFINITION_DIR", &sim.definitions)
@@ -384,13 +397,27 @@ impl Lab {
     }
 
     /// Stops the server as a restart does: it stops listening and closes the agent's connection
-    /// (1001), and a [`StandIn`] takes its port. Answers when the stop began.
+    /// (1001), and a [`StandIn`] takes its port as soon as it is free. Answers when the stop
+    /// began. The port is claimed by binding it, not by probing it with a connect, which on
+    /// Windows takes about two seconds to be refused and would leave the agent's first redial
+    /// unanswered.
     async fn stop_server(&mut self) -> (Instant, StandIn) {
         let mut running = self.server.take().unwrap();
         let port = running.addr.port();
         let began = Instant::now();
-        running.begin_stop().await;
-        let stand_in = StandIn::bind(port).await;
+        running.signal_stop();
+        let stand_in = loop {
+            match StandIn::bind(port).await {
+                Ok(stand_in) => break stand_in,
+                Err(error) => {
+                    assert!(
+                        began.elapsed() < LIMIT,
+                        "port {port} still taken {LIMIT:?} after the stop: {error}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
         running.joined().await;
         (began, stand_in)
     }
@@ -527,10 +554,9 @@ struct StandIn {
 }
 
 impl StandIn {
-    async fn bind(port: u16) -> StandIn {
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-            .await
-            .unwrap();
+    /// Listens on `port`; fails while the server still listens there.
+    async fn bind(port: u16) -> std::io::Result<StandIn> {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
         let arrivals = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&arrivals);
         let task = tokio::spawn(async move {
@@ -539,11 +565,11 @@ impl StandIn {
                 drop(stream);
             }
         });
-        StandIn {
+        Ok(StandIn {
             port,
             arrivals,
             task,
-        }
+        })
     }
 
     fn arrivals(&self) -> Vec<Instant> {

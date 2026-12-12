@@ -1499,12 +1499,13 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   the route, are in `agent_connect.rs`, which also follows three accepted jobs' `received` events
   through a held cursor row, a kill of the agent, a restart (every event a repeat, answered) and a
   fourth job's event stored and acknowledged, with nothing sent or closed after a further restart.
-  `job_end_to_end.rs` (Unix, debug builds) runs an `acquire` job and then a `writeSettings` job,
-  both created through the route, on the real agent, the real worker and the simulators with the
-  bundled object server: each job's stored events and result object, one `jobCreated` audit row
-  each, the second job created only after the first's lock is freed, and the coding the write job
-  changed in the simulated ECU. It also kills the agent and its worker (SIGKILL to their process
-  group) while an `acquire` job waits for a response-pending VIN read, with the run started and
+  `job_end_to_end.rs` (debug builds, on Linux and Windows) runs an `acquire` job and then a
+  `writeSettings` job, both created through the route, on the real agent, the real worker and the
+  simulators with the bundled object server: each job's stored events and result object, one
+  `jobCreated` audit row each, the second job created only after the first's lock is freed, and
+  the coding the write job changed in the simulated ECU. It also kills the agent and its worker
+  (SIGKILL to their process group on Unix, the termination of their job object on Windows) while
+  an `acquire` job waits for a response-pending VIN read, with the run started and
   journaled, and starts `connect` again: the agent finds the job in its received-jobs ledger, goes
   on from the journal in its default journal directory and the job completes, with `running`
   reported by both runs, no second `received`, the same journal file extended and its result

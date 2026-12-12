@@ -582,98 +582,25 @@ fn kill_process_group(pid: u32) -> std::io::Result<()> {
     }
 }
 
-/// The Windows side of an agent that leads its process group: a kill-on-close job object that
-/// holds the agent and the workers it starts, and the Ctrl-Break that stops the agent.
+#[cfg(windows)]
+#[path = "../../../j2534-0404-service/tests/common/job_object.rs"]
+mod job_object;
+
+/// The Windows side of an agent that leads its process group: the job object that holds the
+/// agent and the workers it starts, and the Ctrl-Break that stops the agent.
 #[cfg(windows)]
 pub(crate) mod group {
-    use std::os::windows::io::AsRawHandle;
-    use std::process::Child;
-
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject,
-    };
 
-    /// `CREATE_NEW_PROCESS_GROUP`: the child leads a process group of its own, the target a
-    /// Ctrl-Break can be sent to without reaching the test process.
-    pub(crate) const NEW_PROCESS_GROUP: u32 =
-        windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+    pub(crate) use super::job_object::{Job, start_in_job};
 
-    /// A job object that holds an agent and its workers; closing it ends them all.
-    pub(crate) struct Job(HANDLE);
-
-    // SAFETY: the handle is a kernel object handle, usable from any thread.
-    #[expect(
-        unsafe_code,
-        reason = "a Win32 handle is a raw pointer, which is not `Send` by itself (ADR-502)"
-    )]
-    unsafe impl Send for Job {}
-
-    impl Job {
-        /// A kill-on-close job object holding `child`. The child is assigned right after its
-        /// start: it starts its worker only for a job, long after this, so the worker is created
-        /// in the job too.
-        #[expect(
-            unsafe_code,
-            reason = "creates a kill-on-close Win32 job object and assigns the agent to it (ADR-502)"
-        )]
-        pub(crate) fn holding(child: &Child) -> std::io::Result<Job> {
-            let info_size =
-                u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
-                    .expect("a Win32 limit-information structure is a few hundred bytes");
-            // SAFETY: plain Win32 calls with valid arguments. `info` is a zeroed plain-data
-            // structure of the size the call is told; the job handle is checked, and closed on
-            // failure or by the drop.
-            unsafe {
-                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-                if handle.is_null() {
-                    return Err(std::io::Error::last_os_error());
-                }
-                let job = Job(handle);
-                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                if SetInformationJobObject(
-                    job.0,
-                    JobObjectExtendedLimitInformation,
-                    std::ptr::addr_of!(info).cast(),
-                    info_size,
-                ) == 0
-                    || AssignProcessToJobObject(job.0, child.as_raw_handle()) == 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(job)
-            }
-        }
-
-        /// Ends every process in the job at once, as SIGKILL to a process group does.
-        #[expect(
-            unsafe_code,
-            reason = "terminates the Win32 job object holding the agent and its worker (ADR-502)"
-        )]
-        pub(crate) fn terminate(&self) -> std::io::Result<()> {
-            // SAFETY: the handle is open for the life of `self`.
-            if unsafe { TerminateJobObject(self.0, 1) } == 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    impl Drop for Job {
-        #[expect(
-            unsafe_code,
-            reason = "closes the Win32 job object handle, which ends what it still holds (ADR-502)"
-        )]
-        fn drop(&mut self) {
-            // SAFETY: the handle is open and not used after this.
-            unsafe { CloseHandle(self.0) };
-        }
-    }
+    /// The creation flags of an agent that leads its group: `CREATE_NEW_PROCESS_GROUP`, so that
+    /// it leads a process group of its own, the target a Ctrl-Break can be sent to without
+    /// reaching the test process, and `CREATE_SUSPENDED`, so that [`start_in_job`] puts it in its
+    /// job object before it runs.
+    pub(crate) const LEADING_GROUP: u32 =
+        windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP
+            | windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
 
     /// Sends Ctrl-Break to the process group `pid` leads, which shares the test's console.
     #[expect(
@@ -703,18 +630,11 @@ impl Agent {
     }
 
     /// An agent started in a process group of its own (`process_group(0)` on Unix,
-    /// [`group::NEW_PROCESS_GROUP`] on Windows), which on Windows this puts in a job object.
+    /// [`group::LEADING_GROUP`] on Windows), which on Windows this puts in a job object and
+    /// resumes.
     pub(crate) fn leading_group(child: Child, log: std::path::PathBuf) -> Agent {
         #[cfg(windows)]
-        let (child, job) = match group::Job::holding(&child) {
-            Ok(job) => (child, job),
-            Err(error) => {
-                let mut child = child;
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("putting the agent in a job object failed: {error}");
-            }
-        };
+        let (child, job) = group::start_in_job(child);
         Agent {
             child: Some(child),
             log,
@@ -730,7 +650,9 @@ impl Agent {
 
     /// Asks the agent to stop and waits for it to exit: SIGINT on Unix, Ctrl-C's counterpart
     /// Ctrl-Break on Windows for an agent that leads its group, a kill for any other agent there.
-    /// The exit status is `None` where the stop is a kill.
+    /// The exit status is `None` where the stop is a kill. Ctrl-Break reaches the agent's whole
+    /// group, a worker included, where SIGINT reaches the agent alone, so a test stops the agent
+    /// only once its jobs have ended.
     #[allow(
         unsafe_code,
         reason = "libc FFI with no safe std equivalent: `kill` sends a signal (ADR-502)"
@@ -748,11 +670,15 @@ impl Agent {
             };
             assert_eq!(result, 0);
         }
+        // An agent that already exited is not signalled: on Windows its group would then have no
+        // member, and the event could reach every process on the test's console.
         #[cfg(windows)]
-        if self.leads_group {
-            group::ctrl_break(child.id()).unwrap();
-        } else {
-            child.kill().unwrap();
+        if child.try_wait().unwrap().is_none() {
+            if self.leads_group {
+                group::ctrl_break(child.id()).unwrap();
+            } else {
+                child.kill().unwrap();
+            }
         }
         let deadline = Instant::now() + LIMIT;
         let status = loop {

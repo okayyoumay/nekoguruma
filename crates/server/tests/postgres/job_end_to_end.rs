@@ -24,13 +24,18 @@
 //!
 //! The agent is a copy of the built binary with a `workers` directory beside it, which is where
 //! `connect` looks for workers. A debug agent takes the simulator's registration definition and
-//! the simulator's files from its environment, so this module is compiled in debug builds, and on
-//! Unix, where the agent's stop signal is SIGINT.
+//! the simulator's files from its environment, so this module is compiled in debug builds. The
+//! agent runs in a process group of its own: a test stops it with SIGINT on Unix and with
+//! Ctrl-Break to its group on Windows, as an operator's Ctrl-C would, and kills it with its worker
+//! through the group on Unix and a job object on Windows (design 13.4).
 //!
 //! The ECU's state is kept in a file, since each job launches a worker of its own.
 
 use std::net::Ipv4Addr;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -95,7 +100,7 @@ impl Sim {
         let root = tempfile::tempdir().unwrap();
         let bin = root.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let agent_exe = bin.join("ngr-agent");
+        let agent_exe = bin.join(format!("ngr-agent{}", std::env::consts::EXE_SUFFIX));
         if std::fs::hard_link(&agent, &agent_exe).is_err() {
             std::fs::copy(&agent, &agent_exe).unwrap();
         }
@@ -257,9 +262,13 @@ impl Lab {
         let stderr = std::fs::File::create(&log).unwrap();
         let args: Vec<String> = ["connect", "--mode", "user"].map(str::to_owned).to_vec();
         let mut command = self.env.command_with(&sim.agent_exe, &args);
+        // A group of its own, so that a test can stop the agent, or end it and its worker
+        // together.
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(windows)]
+        command.creation_flags(crate::agent_connect::group::NEW_PROCESS_GROUP);
         command
-            // A group of its own, so that a test can end the agent and its worker together.
-            .process_group(0)
             .env("VCI_CONFIG_PATH", &sim.config)
             .env("NGR_J2534_DEFINITION_DIR", &sim.definitions)
             .env_remove("VCI_SERVICE_INSECURE_NO_AUTH")
@@ -293,12 +302,7 @@ impl Lab {
                 Ok(())
             });
         }
-        let child = command.spawn().unwrap();
-        Agent {
-            child: Some(child),
-            log,
-            leads_group: true,
-        }
+        Agent::leading_group(command.spawn().unwrap(), log)
     }
 
     /// Polls `ready` every 20 ms until it holds, panicking after [`LIMIT`] or when the agent

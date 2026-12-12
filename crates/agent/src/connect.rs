@@ -734,8 +734,10 @@ async fn load_key_retrying(
     }
 }
 
-/// The stop signal: SIGINT or SIGTERM on Unix, Ctrl-C or the console closing on Windows. The
-/// handlers are installed when this returns, and the future resolves on the first signal.
+/// The stop signal: SIGINT or SIGTERM on Unix, Ctrl-C, Ctrl-Break or the console closing on
+/// Windows. Ctrl-Break is the one a process started in a process group of its own can be sent
+/// (design 13.4). The handlers are installed when this returns, and the future resolves on the
+/// first signal.
 #[cfg(unix)]
 pub fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
     use tokio::signal::unix::{SignalKind, signal};
@@ -752,12 +754,14 @@ pub fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
 /// The stop signal (see the Unix variant).
 #[cfg(windows)]
 pub fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
-    use tokio::signal::windows::{ctrl_c, ctrl_close};
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
     let mut interrupt = ctrl_c()?;
+    let mut brk = ctrl_break()?;
     let mut close = ctrl_close()?;
     Ok(async move {
         tokio::select! {
             _ = interrupt.recv() => {}
+            _ = brk.recv() => {}
             _ = close.recv() => {}
         }
     })

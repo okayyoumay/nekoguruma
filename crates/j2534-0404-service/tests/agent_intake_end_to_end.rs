@@ -9,6 +9,10 @@
 //! result in the upload ledger, its communication log at the path a `logUploadCommand` reads, and
 //! the outcome record's `reported`.
 //!
+//! One of the taken jobs names an artifact and its intended software version, which its first
+//! run records in its journal (ADR-268, ADR-534); a held job whose journal an earlier run created
+//! with the same version resumes and runs to its end.
+//!
 //! This file holds a single test, so the process-wide environment it sets for the spawned
 //! service cannot race with another test.
 
@@ -26,12 +30,12 @@ use agent::fetch::{FetchError, Fetched, Kind as ObjectKind};
 use agent::identification::NoPlans;
 use agent::instruction::{self, VerifiedInstruction};
 use agent::intake::{self, ObjectFuture, Objects, Parts, Resume, Trust};
-use agent::journal::JobKey;
+use agent::journal::{JobContent, JobKey, Journal};
 use agent::launch::Api;
 use agent::log_upload::{LogUploader, LogUploads};
 use agent::outbox::Outbox;
 use agent::outcome_record::OutcomeRecord;
-use agent::received_jobs::ReceivedJobs;
+use agent::received_jobs::{HeldJob, ReceivedJobs};
 use agent::resume_attempts::ResumeAttempts;
 use agent::upload_ledger::{Kind as UploadKind, UploadLedger};
 use agent::uploader::SharedLedger;
@@ -47,6 +51,8 @@ const LIBRARY_NAME: &str = "sim-vci";
 const AGENT_ID: &str = "0194f0a2-7c3e-7d11-8a52-3f6f9b1c2d4e";
 /// The simulated ECU's built-in VIN (`crates/sim-vci/docs/simulated-vci.md`).
 const VIN: &[u8] = b"NGRSIMECU00000001";
+/// The software version the artifact's image installs, as the instruction names it.
+const VERSION: &[u8] = b"NGR SW 2.0";
 /// The longest the test waits for the whole flow.
 const FLOW_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -69,8 +75,12 @@ fn install_worker(workers: &Path, abi_name: &str) {
     );
 }
 
-/// The object source: the document of the test, which every fetch has in its cache.
-struct Served(HashMap<[u8; 32], Vec<u8>>);
+/// The object source: the document of the test, which every fetch has in its cache, and the
+/// artifact at `artifact`, which a fetch lists when the instruction names one.
+struct Served {
+    documents: HashMap<[u8; 32], Vec<u8>>,
+    artifact: PathBuf,
+}
 
 impl Objects for Served {
     fn fetch_all<'a>(
@@ -78,8 +88,8 @@ impl Objects for Served {
         instruction: &'a VerifiedInstruction,
         _attempts: u32,
     ) -> ObjectFuture<'a, Vec<Fetched>> {
-        let objects = instruction
-            .instruction()
+        let named = instruction.instruction();
+        let objects = named
             .document_hashes
             .iter()
             .map(|_| Fetched {
@@ -87,6 +97,11 @@ impl Objects for Served {
                 path: PathBuf::from("cache"),
                 length: 1,
             })
+            .chain(named.artifact_hash.map(|_| Fetched {
+                kind: ObjectKind::Artifact,
+                path: self.artifact.clone(),
+                length: 1,
+            }))
             .collect();
         Box::pin(std::future::ready(Ok(objects)))
     }
@@ -98,7 +113,7 @@ impl Objects for Served {
         _attempts: u32,
     ) -> ObjectFuture<'a, Vec<u8>> {
         Box::pin(std::future::ready(
-            self.0
+            self.documents
                 .get(digest)
                 .cloned()
                 .ok_or(FetchError::Local { why: "not served" }),
@@ -123,10 +138,12 @@ impl VciLookup for SimVci {
     }
 }
 
+/// The instruction of `job`; with `artifact`, it names the artifact and [`VERSION`].
 fn instruction_for(
     key: &SigningKey,
     job: u32,
     document: [u8; 32],
+    artifact: Option<[u8; 32]>,
     deadline: u64,
 ) -> VerifiedInstruction {
     let body = JobInstruction {
@@ -139,7 +156,8 @@ fn instruction_for(
         vci: VciId(LIBRARY_NAME.to_owned()),
         vin: None,
         document_hashes: vec![document],
-        artifact_hash: None,
+        artifact_hash: artifact,
+        intended_software_version: artifact.map(|_| VERSION.to_vec()),
         plan_hash: None,
         issued_at: 1,
         start_deadline: deadline,
@@ -212,14 +230,42 @@ async fn flow(root: &Path) {
         .sha256();
     let key = SigningKey::generate().expect("a key");
     let now = device_now();
+    // The artifact's bytes are not read by the procedure; the job only names them.
+    let artifact_path = root.join("artifact.bin");
+    let artifact_bytes = b"an image the procedure does not read".to_vec();
+    std::fs::write(&artifact_path, &artifact_bytes).expect("the artifact is written");
+    let artifact = *agent::artifact::Artifact::from_bytes(artifact_bytes.clone()).sha256();
 
     let outbox = SharedOutbox::new(Outbox::open_in(&outbox_dir, AGENT_ID).expect("outbox"));
     let uploads =
         SharedLedger::new(UploadLedger::open_in(&uploads_dir, AGENT_ID).expect("upload ledger"));
     let received = ReceivedJobs::open_in(&registration, AGENT_ID).expect("received jobs");
     let outcomes = OutcomeRecord::open_in(&registration, AGENT_ID).expect("outcome record");
+    // Job 3 is held: an earlier run took it from the channel and created its journal with the
+    // version its instruction names, then the agent stopped before anything else was journaled.
+    let held = instruction_for(&key, 3, hash, Some(artifact), now + 3_600);
+    received
+        .record(&job_key(3).job_id.0, 1, held.envelope())
+        .expect("the ledger records the held job");
+    Journal::create(
+        &journal,
+        &job_key(3),
+        None,
+        Some(VERSION),
+        Some(&artifact),
+        &JobContent::Document(hash),
+    )
+    .expect("the earlier run's journal");
+    let held = HeldJob {
+        job_id: job_key(3).job_id.0,
+        generation: 1,
+        envelope: held.envelope().to_vec(),
+    };
     let (intake, handle) = intake::start(Parts {
-        objects: Arc::new(Served(HashMap::from([(hash, bytes)]))),
+        objects: Arc::new(Served {
+            documents: HashMap::from([(hash, bytes)]),
+            artifact: artifact_path,
+        }),
         plans: Arc::new(NoPlans),
         vcis: Arc::new(SimVci {
             workers: root.join("workers"),
@@ -237,7 +283,7 @@ async fn flow(root: &Path) {
         clock: Arc::new(SystemClock),
         outcomes: outcomes.clone(),
         resume: Resume {
-            held: Vec::new(),
+            held: vec![held],
             ledger: received.clone(),
             attempts: ResumeAttempts::open_in(&registration, AGENT_ID).expect("resume attempts"),
             trust: Trust {
@@ -251,8 +297,10 @@ async fn flow(root: &Path) {
 
     // What the control channel does for each command: the ledger's record, the hand-over, and
     // (once the `received` event is appended) the word that the job may be served.
+    // Job 2 names the artifact and its version.
     for job in [1, 2] {
-        let verified = instruction_for(&key, job, hash, now + 3_600);
+        let verified =
+            instruction_for(&key, job, hash, (job == 2).then_some(artifact), now + 3_600);
         received
             .record(&job_key(job).job_id.0, 1, verified.envelope())
             .expect("the ledger records the job");
@@ -262,8 +310,9 @@ async fn flow(root: &Path) {
             .expect("the intake takes the job");
         intake.received(&job_key(job).job_id.0, 1);
     }
-    // Both ended and reported: the second only starts when the first is over.
-    for job in [1, 2] {
+    // All ended and reported: the held job first, then the taken ones, each only once the one
+    // before is over.
+    for job in [3, 1, 2] {
         wait_until(|| {
             outcomes
                 .standing(&job_key(job))
@@ -274,7 +323,7 @@ async fn flow(root: &Path) {
 
     // The log of a job the intake ran is where a `logUploadCommand` looks, and is queued.
     let log_uploads = LogUploader::in_dir(journal.clone(), received.clone(), uploads.clone());
-    for job in [1, 2] {
+    for job in [1, 2, 3] {
         let answer = log_uploads
             .handle(
                 job_key(job).job_id.0.clone(),
@@ -295,6 +344,17 @@ async fn flow(root: &Path) {
     handle.stopped().await;
     drop((intake, handle, uploads, log_uploads, outcomes, received));
 
+    // The first run of job 2 recorded the version its instruction names, and the resume of job 3
+    // found the same version in its journal (a different one would have ended it on site).
+    for job in [2, 3] {
+        let journaled = Journal::open(&journal, &job_key(job)).expect("the journal opens");
+        assert_eq!(
+            journaled.state().facts.intended_software_version.as_deref(),
+            Some(VERSION),
+            "job {job}"
+        );
+    }
+
     // What the server would be sent: running, then completed, job after job.
     let reopened = Outbox::open_in(&outbox_dir, AGENT_ID).expect("outbox reopens");
     let events: Vec<(String, String)> = reopened
@@ -307,19 +367,19 @@ async fn flow(root: &Path) {
             )
         })
         .collect();
-    let expected: Vec<(String, String)> = [1, 2]
-        .into_iter()
-        .flat_map(|job| {
-            ["running", "completed"].map(|state| (job_key(job).job_id.0, state.to_owned()))
-        })
-        .collect();
+    // The held job had not begun, so its resume appends `received` again; the taken jobs
+    // `received` is the control channel's, which this test does not run.
+    let mut expected = vec![(job_key(3).job_id.0, "received".to_owned())];
+    expected.extend([3, 1, 2].into_iter().flat_map(|job| {
+        ["running", "completed"].map(|state| (job_key(job).job_id.0, state.to_owned()))
+    }));
     assert_eq!(events, expected);
 
     // The results: the final state of each run, in the upload ledger.
     let ledger = UploadLedger::open_in(&uploads_dir, AGENT_ID).expect("upload ledger reopens");
     let mut vin = vec![0x62, 0xF1, 0x90];
     vin.extend_from_slice(VIN);
-    for job in [1, 2] {
+    for job in [1, 2, 3] {
         let entry = ledger
             .pending()
             .find(|entry| entry.kind == UploadKind::Result && entry.key == job_key(job))

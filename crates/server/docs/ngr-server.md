@@ -683,13 +683,15 @@ ngr-server user disable --config <file> --username alice
   `START_DEADLINE_OUT_OF_BOUNDS` (nothing written, the key unbound, no audit row, no lock). Then
   one read of what the job names (ADR-501): every named IR digest must have an `ir_documents` row
   of the session's tenant, else 422 with the `code` `DOCUMENT_NOT_STORED`, and the artifact digest,
-  when present, an `artifacts` row of the tenant, else 422 with `ARTIFACT_NOT_STORED`; the
-  documents are judged first, the problem names no digest, nothing is written and the key stays
-  unbound. The read takes no row lock, since nothing deletes those rows. A key that is not the
+  when present, an `artifacts` row of the tenant, else 422 with `ARTIFACT_NOT_STORED`, and that
+  row's `software_version`, else 422 with `ARTIFACT_VERSION_NOT_RECORDED` (ADR-534); the
+  documents are judged first, then the artifact's row, then its version, the problem names no
+  digest, nothing is written and the key stays unbound. The read takes no row lock, since nothing deletes those rows. A key that is not the
   active one is 503 and one logged error, judged after these. (c) The kind's confirmation level is read from
   `confirmation_defaults` (ADR-488); a kind without a row is 500 and nothing is signed or
-  written. The ID (UUIDv7 from the database's milliseconds and ten random bytes) and the instruction (version 1, generation 1, the session's operator, the
-  sorted unique hashes, no plan, issued at the database's second, start deadline the request's
+  written. The ID (UUIDv7 from the database's milliseconds and ten random bytes) and the instruction (layout version 2, generation 1, the session's operator, the
+  sorted unique hashes, the artifact's recorded software version as its bytes when the job names
+  an artifact, no plan, issued at the database's second, start deadline the request's
   second or, with none, 900 seconds later) are sealed; a signer's failure is 500 and nothing is written. (d) `INSERT ... ON
   CONFLICT (tenant_id, idempotency_key) DO NOTHING RETURNING`. On a returned row, and only
   then, the winner takes these steps in this order: the `audit_log` row (`jobCreated`, ADR-484),

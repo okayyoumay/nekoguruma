@@ -39,6 +39,7 @@ pub mod registration;
 pub(crate) mod revocation;
 pub mod session;
 pub mod storage;
+pub mod upload_cleanup;
 pub mod uploads;
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -720,6 +721,13 @@ impl Server {
         // (ADR-493 item 29), through the registry the routes use, and has nothing to do without
         // a store.
         if uploads.shared_store().is_some() {
+            // The cleanup of unfinished uploads is the next (ADR-533): it aborts the old ones no
+            // row names.
+            hub.adopt(upload_cleanup::run(
+                pool.clone(),
+                hub.clone(),
+                uploads.clone(),
+            ));
             hub.adopt(uploads::run_completion_pass(
                 pool.clone(),
                 hub.clone(),

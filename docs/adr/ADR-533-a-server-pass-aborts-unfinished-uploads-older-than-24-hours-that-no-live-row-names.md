@@ -28,6 +28,8 @@ cover a crash, and it needs a bound of its own.
    does not keep the upload. The rows are read after the listing, in short reads with no
    transaction open across a store call. (The 24-hour bound: decision by the maintainer,
    2026-12-11.)
+   A key is aborted only when every upload listed for it is that old; a start time in the
+   future (a skewed clock) counts as young.
 3. **The abort is the store's `delete` of the key**, which takes the key's lock, so it cannot
    run beside a completion of the same key in this process; deleting what is already gone
    succeeds.

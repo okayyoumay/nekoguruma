@@ -904,6 +904,26 @@ task that ends without an outcome (a panic, or the `open` row above) leaves its 
 pass and the pass goes on with the next row. The stop ends the pass in its wait and in its work,
 so `Server::run` sees the hub's set empty.
 
+**The cleanup of unfinished uploads (`upload_cleanup::run`, ADR-533).** One more task of the hub's
+set, adopted beside the completion pass when the backend has a store. It runs a pass as it starts
+and then every `upload_cleanup::CLEANUP_PERIOD` (1 hour; the test override is
+`Backend::with_cleanup_period`), a missed tick giving one pass, and ends at the stop in its wait and
+in its work. A pass lists the store's unfinished uploads (`MultipartStore::list_unfinished`) and
+aborts, with `MultipartStore::delete`, the key of each upload that was initiated at least
+`upload_cleanup::UNFINISHED_AGE` ago (24 hours; the test override is `Backend::with_cleanup_age`)
+and that no live row names. A key with one younger upload stays. The age keeps out of reach the
+upload a begin has started and not yet written a row for. A row names a key when it is in
+`artifacts` or `ir_documents`, or in `job_objects` in any state but `failed`: a failed row's upload
+is never used again, and the abort of a replaced upload that failed (ADR-526) is left to this pass.
+The rows are read after the listing, 500 keys at a time with `storage_key = ANY(...)`, across
+tenants (the keys are unique), in a read-only transaction with the statement timeouts that ends
+before any store call. It writes nothing to the database. A failed abort is a rate-limited warning
+with the store's (fixed-text) error and the pass goes on; a failed listing or read warns (the
+SQLSTATE only for the database) and ends the pass, and the next one tries again. A pass logs one
+line with the counts of aborted, failed, named and young keys, and a warning with the count of
+listed uploads the store left out as not its own (`skipped`) when it is nonzero. `Backend::cleanup_passes`
+counts the ended passes for tests.
+
 Never logged: the token, the body, the digest, the job, an object key, an upload ID, a URL and the
 text of a database error (the SQLSTATE only).
 

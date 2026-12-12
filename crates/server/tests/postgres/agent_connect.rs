@@ -606,6 +606,10 @@ pub(crate) mod group {
     pub(crate) struct Job(HANDLE);
 
     // SAFETY: the handle is a kernel object handle, usable from any thread.
+    #[expect(
+        unsafe_code,
+        reason = "a Win32 handle is a raw pointer, which is not `Send` by itself (ADR-502)"
+    )]
     unsafe impl Send for Job {}
 
     impl Job {

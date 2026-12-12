@@ -30,7 +30,8 @@
 //! requests only wait for its outcome (ADR-493 items 20 and 21). The completion pass
 //! ([`run_completion_pass`]) starts the same task for the `completing` rows that no request
 //! repeats, through the same registry (ADR-493 item 29), and so does the status of an `open` row
-//! whose upload the store has lost (ADR-493 item 30).
+//! whose upload the store has lost (ADR-493 item 30). Rows are not written by the cleanup of
+//! unfinished uploads ([`crate::upload_cleanup`], ADR-533), which only reads them.
 //!
 //! Never logged: a token, a body, a digest, an object key, an upload ID, a URL or the text of a
 //! database error (the SQLSTATE only).
@@ -65,6 +66,7 @@ use crate::session::{Sessions, now};
 use crate::storage::{
     MAX_PARTS, MultipartStore, ObjectKey, PART_URL_EXPIRY, Part, StoreError, Upload, UploadId,
 };
+use crate::upload_cleanup;
 
 /// The begin route's path.
 pub const BEGIN_PATH: &str = "/api/v1/agent/uploads";
@@ -133,6 +135,10 @@ pub struct Backend {
     pass_period: Duration,
     /// The completion passes that have ended, for a test that must know a pass has run.
     passes: Arc<AtomicUsize>,
+    cleanup_period: Duration,
+    cleanup_age: Duration,
+    /// The cleanup passes that have ended, for a test that must know a pass has run.
+    cleanup_passes: Arc<AtomicUsize>,
 }
 
 /// The completion tasks of one server, by tenant and upload. The routes' state and the completion
@@ -186,6 +192,9 @@ impl Backend {
             pause: Arc::new(Mutex::new(None)),
             pass_period: PASS_PERIOD,
             passes: Arc::new(AtomicUsize::new(0)),
+            cleanup_period: upload_cleanup::CLEANUP_PERIOD,
+            cleanup_age: upload_cleanup::UNFINISHED_AGE,
+            cleanup_passes: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -236,6 +245,40 @@ impl Backend {
     #[doc(hidden)]
     pub fn completion_passes(&self) -> usize {
         self.passes.load(Ordering::SeqCst)
+    }
+
+    /// Another time between two cleanup passes of unfinished uploads, so that a test sees a later
+    /// pass without waiting [`upload_cleanup::CLEANUP_PERIOD`]. Tests only.
+    #[doc(hidden)]
+    pub fn with_cleanup_period(mut self, period: Duration) -> Backend {
+        self.cleanup_period = period;
+        self
+    }
+
+    /// Another age an unfinished upload must reach before the cleanup aborts it, so that a test
+    /// needs no 24 hours ([`upload_cleanup::UNFINISHED_AGE`]). Tests only.
+    #[doc(hidden)]
+    pub fn with_cleanup_age(mut self, age: Duration) -> Backend {
+        self.cleanup_age = age;
+        self
+    }
+
+    /// How many cleanup passes have ended, in this backend and its clones. Tests only.
+    #[doc(hidden)]
+    pub fn cleanup_passes(&self) -> usize {
+        self.cleanup_passes.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn cleanup_period(&self) -> Duration {
+        self.cleanup_period
+    }
+
+    pub(crate) fn cleanup_age(&self) -> Duration {
+        self.cleanup_age
+    }
+
+    pub(crate) fn count_cleanup_pass(&self) {
+        self.cleanup_passes.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Another part size, so that a test can send small parts. A size under which the largest

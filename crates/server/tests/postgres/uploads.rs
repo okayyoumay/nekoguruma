@@ -16,8 +16,9 @@ use server::config::Http;
 use server::object_server::ObjectServer;
 use server::storage::{
     GetUrl, MultipartStore, ObjectBody, ObjectKey, Part, PartUrl, S3Store, S3Tuning, StoreError,
-    StoreFuture, UnfinishedUploads, Upload, UploadId,
+    StoreFuture, UnfinishedUpload, UnfinishedUploads, Upload, UploadId,
 };
+use server::upload_cleanup::{Report, pass_for_test};
 use server::uploads::{BEGIN_PATH, Backend, MAX_SIZE, MAX_UPLOADS, PART_BYTES, Pause};
 use sha2::{Digest, Sha256};
 use shared_proto::{AgentId, INSTRUCTION_VERSION, JobId, JobInstruction, JobKind, VciId};
@@ -177,6 +178,10 @@ pub(crate) struct Wrap {
     delete_hold: Mutex<Option<Arc<Hold>>>,
     issued: Mutex<Vec<String>>,
     deleted: Mutex<Vec<String>>,
+    /// The uploads a fake (no real store) lists as unfinished.
+    unfinished: Mutex<Vec<UnfinishedUpload>>,
+    /// The `skipped` count a fake lists.
+    unfinished_skipped: AtomicUsize,
 }
 
 impl Wrap {
@@ -389,8 +394,8 @@ impl MultipartStore for Wrap {
             Some(inner) => inner.list_unfinished(),
             None => Box::pin(async {
                 Ok(UnfinishedUploads {
-                    uploads: Vec::new(),
-                    skipped: 0,
+                    uploads: self.unfinished.lock().unwrap().clone(),
+                    skipped: self.unfinished_skipped.load(Ordering::SeqCst),
                 })
             }),
         }
@@ -4980,5 +4985,220 @@ async fn the_signed_target_is_the_bytes_the_agent_sends() {
             }
         }
     }
+    fx.finish().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cleanup of unfinished uploads (ADR-533)
+
+/// The fixture's store, as the cleanup pass takes it.
+fn shared(fx: &Fx) -> Arc<dyn MultipartStore> {
+    Arc::clone(&fx.wrap) as Arc<dyn MultipartStore>
+}
+
+/// The keys of the uploads the store lists as unfinished, sorted.
+async fn unfinished_keys(fx: &Fx) -> Vec<String> {
+    let listed = fx.wrap.list_unfinished().await.unwrap();
+    let mut keys: Vec<String> = listed.uploads.iter().map(|u| u.key.to_string()).collect();
+    keys.sort();
+    keys
+}
+
+/// A `job_objects` row in `state` of a new job that names `key`.
+async fn row_naming(fx: &Fx, key: &str, state: &str) {
+    let job = fx.job().await;
+    let id = fx.row(&job, 1, "result", 10, state, PART_BYTES).await;
+    sqlx::query("UPDATE job_objects SET storage_key = $2 WHERE id = $1::uuid")
+        .bind(&id)
+        .bind(key)
+        .execute(&fx.u.w.pool)
+        .await
+        .unwrap();
+}
+
+/// An upload the fake lists as unfinished, begun an hour ago.
+fn listed_upload(key: &str) -> UnfinishedUpload {
+    UnfinishedUpload {
+        key: ObjectKey::parse(key).unwrap(),
+        id: UploadId::parse(&format!("fake-{}", v4())).unwrap(),
+        initiated: std::time::SystemTime::now() - Duration::from_secs(3600),
+    }
+}
+
+/// Against the object server: an upload that no row names is aborted once it is old enough, a
+/// young one stays, and a live row of any of the three tables keeps its upload, as a `failed`
+/// `job_objects` row does not.
+#[tokio::test]
+async fn the_cleanup_aborts_old_unnamed_uploads_and_keeps_the_named_and_the_young() {
+    let fx = Fx::new(With::Real).await;
+    let mut keys = Vec::new();
+    for _ in 0..5 {
+        keys.push(fx.wrap.begin().await.unwrap().key.to_string());
+    }
+    let [unnamed, open, failed, artifact, document] = &keys[..] else {
+        unreachable!("five uploads were begun")
+    };
+    row_naming(&fx, open, "open").await;
+    row_naming(&fx, failed, "failed").await;
+    sqlx::query(
+        "INSERT INTO artifacts (tenant_id, digest, size_bytes, storage_key) \
+         SELECT tenant_id, $1, 1, $2 FROM agents LIMIT 1",
+    )
+    .bind("a".repeat(64))
+    .bind(artifact)
+    .execute(&fx.u.w.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ir_documents (tenant_id, digest, extension_id, schema_version, \
+             variant_name, source_format, storage_key) \
+         SELECT tenant_id, $1, NULL, 1, 'v', 'odx', $2 FROM agents LIMIT 1",
+    )
+    .bind("b".repeat(64))
+    .bind(document)
+    .execute(&fx.u.w.pool)
+    .await
+    .unwrap();
+    let mut all = keys.clone();
+    all.sort();
+
+    // Every upload is young at the default age: nothing is aborted.
+    let report = pass_for_test(
+        &fx.u.w.pool,
+        &shared(&fx),
+        server::upload_cleanup::UNFINISHED_AGE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        report,
+        Report {
+            young: 5,
+            ..Report::default()
+        }
+    );
+    assert_eq!(unfinished_keys(&fx).await, all);
+
+    // At age 0 the unnamed upload and the failed row's go; the three live rows keep theirs.
+    let report = pass_for_test(&fx.u.w.pool, &shared(&fx), Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        report,
+        Report {
+            aborted: 2,
+            named: 3,
+            ..Report::default()
+        }
+    );
+    let mut kept = vec![open.clone(), artifact.clone(), document.clone()];
+    kept.sort();
+    assert_eq!(unfinished_keys(&fx).await, kept);
+    assert!(!kept.contains(unnamed) && !kept.contains(failed));
+    fx.finish().await;
+}
+
+/// A begin whose insert loses its commit leaves an upload no row names: the pass at the age keeps
+/// it while it is young, and aborts it once it is old.
+#[tokio::test]
+async fn the_cleanup_aborts_the_upload_of_a_begin_whose_insert_commit_was_lost() {
+    let fx = Fx::new(With::Real).await;
+    let job = fx.job().await;
+    refuse_commit(
+        &fx,
+        "CREATE CONSTRAINT TRIGGER test_insert_commit_refused AFTER INSERT ON job_objects \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_commit_refused()",
+    )
+    .await;
+    let r = fx.begin(&result_of(&job, 10)).await;
+    assert!(r.status == 503 || r.status == 500, "{}", r.head);
+    assert_eq!(fx.sql("SELECT count(*) FROM job_objects").await, "0");
+    let issued = fx.wrap.issued();
+    assert_eq!(issued.len(), 1);
+    assert_eq!(unfinished_keys(&fx).await, issued, "the upload is left");
+
+    let young = pass_for_test(
+        &fx.u.w.pool,
+        &shared(&fx),
+        server::upload_cleanup::UNFINISHED_AGE,
+    )
+    .await
+    .unwrap();
+    assert_eq!((young.aborted, young.young), (0, 1));
+    assert_eq!(unfinished_keys(&fx).await, issued);
+
+    let report = pass_for_test(&fx.u.w.pool, &shared(&fx), Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!((report.aborted, report.failed), (1, 0));
+    assert!(unfinished_keys(&fx).await.is_empty());
+    fx.finish().await;
+}
+
+/// The task the server runs: its passes are counted, it aborts an old unnamed upload without a
+/// request, reports the listed uploads the store left out as a count, logs no key, and the stop
+/// ends it.
+#[tokio::test]
+async fn the_server_runs_the_cleanup_and_reports_what_the_store_skipped() {
+    let (log, _guard) = capture();
+    let key = v4();
+    let mut counted = None;
+    let fx = Fx::tuned(With::Fake, |backend| {
+        let backend = backend
+            .with_cleanup_period(PASS)
+            .with_cleanup_age(Duration::ZERO);
+        counted = Some(backend.clone());
+        backend
+    })
+    .await;
+    let counted = counted.expect("the fixture tuned its backend");
+    fx.wrap.unfinished.lock().unwrap().push(listed_upload(&key));
+    fx.wrap.unfinished_skipped.store(3, Ordering::SeqCst);
+    let ended = counted.cleanup_passes();
+    for _ in 0..500 {
+        if counted.cleanup_passes() >= ended + 2 && fx.wrap.deleted().contains(&key) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(counted.cleanup_passes() >= ended + 2, "later passes ran");
+    assert!(fx.wrap.deleted().contains(&key), "the upload was aborted");
+    let text = log.text();
+    assert!(text.contains("skipped=3"), "{text}");
+    assert!(text.contains("pass ended"), "{text}");
+    assert!(!text.contains(&key), "{text}");
+    // The stop ends the task, which the hub's set waits for.
+    fx.finish().await;
+}
+
+/// A failed abort is a warning and the pass goes on with the other keys.
+#[tokio::test]
+async fn a_failed_abort_does_not_stop_the_cleanup() {
+    let (log, _guard) = capture();
+    let fx = Fx::new(With::Fake).await;
+    let keys = [v4(), v4(), v4()];
+    for key in &keys {
+        fx.wrap.unfinished.lock().unwrap().push(listed_upload(key));
+    }
+    Wrap::set(&fx.wrap.delete_fail, Some(Fail::Io));
+    let report = pass_for_test(&fx.u.w.pool, &shared(&fx), Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!((report.aborted, report.failed), (0, 3));
+    let mut asked = fx.wrap.deleted();
+    asked.sort();
+    let mut expected = keys.to_vec();
+    expected.sort();
+    assert_eq!(asked, expected, "every key was tried");
+    let text = log.text();
+    assert!(text.contains("could not be aborted"), "{text}");
+    assert!(keys.iter().all(|key| !text.contains(key)), "{text}");
+
+    // Once the store answers, the next pass aborts them.
+    Wrap::set(&fx.wrap.delete_fail, None);
+    let report = pass_for_test(&fx.u.w.pool, &shared(&fx), Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!((report.aborted, report.failed), (3, 0));
     fx.finish().await;
 }

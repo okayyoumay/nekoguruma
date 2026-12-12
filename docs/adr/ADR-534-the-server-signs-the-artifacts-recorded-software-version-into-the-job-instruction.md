@@ -57,6 +57,17 @@ images. The server's record of an image is the `artifacts` row, which had no fie
   column.
 - A job without an artifact still journals no version. If such a job writes, a resume can never
   reach read-back verification, as ADR-268 item 5 already decides for a job that names none.
+- The server decodes the instructions it stored when an agent begins an upload, downloads an
+  object or an operator requests a communication log. A `jobs` row signed before this change
+  holds a version 1 instruction, which no longer decodes, so those routes answer such a job with
+  500. No migration rewrites the rows: their signatures cover the old bytes.
+- Only job creation pairs an artifact with its version. Decoding refuses a version without an
+  artifact, but accepts an artifact without a version, so the agent does not check the pairing
+  itself.
+- Job creation reads the artifact's row without a lock, as ADR-501 does, so a version that changes
+  while a request is being judged could be judged differently by a concurrent replay of the same
+  key. A recorded version is therefore written once and never changed or cleared; the ingestion
+  route that writes it keeps that rule.
 - A job held across this change keeps its version 1 instruction in the agent's ledger. Its
   resume refuses the recorded instruction and ends with the code `instructionNoLongerVerifies`,
   by the journal's standing (ADR-513).

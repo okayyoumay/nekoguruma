@@ -1873,8 +1873,9 @@ journal recorded at the first run (none included) ends in
 `OnSiteInterventionRequired(TargetVinDiffers)`, with nothing sent and no resume counted
 (ADR-261).
 
-The same holds for `JournalSetup::intended_software_version`, the raw bytes of the procedure's
-software-version field: a resume whose value differs from the one the journal recorded at the
+The same holds for `JournalSetup::intended_software_version`, the raw bytes of the ECU's
+software-version field as the job's artifact records them and its instruction names them
+(ADR-534): a resume whose value differs from the one the journal recorded at the
 first run (none included, on either side) ends in
 `OnSiteInterventionRequired(IntendedVersionDiffers)`, checked right after the VIN and before the
 classification, with nothing sent and no resume counted (ADR-268). Both records belong to the

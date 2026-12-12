@@ -2536,6 +2536,15 @@ async fn a_job_naming_an_artifact_without_a_recorded_version_is_a_422_and_one_wi
         )
         .await;
     assert_not_stored(&lab, &r, "ARTIFACT_NOT_STORED", "not stored").await;
+    // The documents are judged before the artifact's version.
+    let r = lab
+        .post(
+            &cookie,
+            "k",
+            &lab.body(&json!({ "vin": VIN, "irDigests": [DIGEST_C], "artifactDigest": DIGEST_B })),
+        )
+        .await;
+    assert_not_stored(&lab, &r, "DOCUMENT_NOT_STORED", "documents first").await;
     // A job that names no artifact needs no version, and its instruction names none.
     let id = job_id(&lab.post(&cookie, "k-2", &lab.body(&json!({}))).await);
     assert_eq!(lab.instruction(&id).await.intended_software_version, None);
@@ -2550,6 +2559,16 @@ async fn a_job_naming_an_artifact_without_a_recorded_version_is_a_422_and_one_wi
         lab.instruction(&id).await.intended_software_version,
         Some(vec![0x00, 0xff, 0x41])
     );
+    // The version is judged before the instruction key: a retired key answers 503 only for a
+    // request whose artifact has a version.
+    lab.exec(&format!(
+        "UPDATE artifacts SET software_version = NULL WHERE digest = '{DIGEST_B}'; \
+         UPDATE instruction_keys SET retired_at = now()"
+    ))
+    .await;
+    let r = lab.post(&cookie, "k-3", &named).await;
+    assert_problem(&r, 422, "before the key");
+    assert_eq!(json(&r)["code"], "ARTIFACT_VERSION_NOT_RECORDED");
     lab.finish().await;
 }
 

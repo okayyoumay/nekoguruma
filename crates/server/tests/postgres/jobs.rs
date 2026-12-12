@@ -168,7 +168,8 @@ pub(crate) async fn hold_named(pool: &sqlx::PgPool, agent_id: &str) {
 }
 
 /// Gives `tenant` a row for each of `documents` in `ir_documents` and each of `artifacts` in
-/// `artifacts`, each with a storage key of its own, so that a job may name them (ADR-501).
+/// `artifacts`, each with a storage key of its own, so that a job may name them (ADR-501). An
+/// artifact records the software version [`version_of`] its digest (ADR-534).
 async fn hold(pool: &sqlx::PgPool, tenant: &str, documents: &[&str], artifacts: &[&str]) {
     sqlx::query(
         "INSERT INTO ir_documents (tenant_id, digest, extension_id, schema_version, \
@@ -184,14 +185,20 @@ async fn hold(pool: &sqlx::PgPool, tenant: &str, documents: &[&str], artifacts: 
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO artifacts (tenant_id, digest, size_bytes, storage_key) \
-         SELECT $1::uuid, d, 1, gen_random_uuid()::text FROM unnest($2::text[]) AS d",
+        "INSERT INTO artifacts (tenant_id, digest, size_bytes, storage_key, software_version) \
+         SELECT $1::uuid, d, 1, gen_random_uuid()::text, convert_to('sw-' || left(d, 4), 'UTF8') \
+         FROM unnest($2::text[]) AS d",
     )
     .bind(tenant)
     .bind(artifacts)
     .execute(pool)
     .await
     .unwrap();
+}
+
+/// The software version [`hold`] records for the artifact `digest`.
+fn version_of(digest: &str) -> Vec<u8> {
+    format!("sw-{}", &digest[..4]).into_bytes()
 }
 
 fn http() -> Http {
@@ -868,6 +875,11 @@ async fn the_vin_the_artifact_and_the_sorted_unique_digests_reach_the_instructio
     assert_eq!(instruction.vin.as_ref().map(|v| v.0.as_str()), Some(VIN));
     assert_eq!(instruction.document_hashes, vec![[0xaa; 32], [0xbb; 32]]);
     assert_eq!(instruction.artifact_hash, Some([0xbb; 32]));
+    // The artifact's recorded version, as its row holds the bytes (ADR-534).
+    assert_eq!(
+        instruction.intended_software_version,
+        Some(version_of(DIGEST_B))
+    );
     assert_eq!(instruction.plan_hash, None);
     assert_eq!(instruction.start_deadline - instruction.issued_at, 900);
     assert_eq!(
@@ -2500,6 +2512,44 @@ async fn a_job_naming_a_document_or_an_artifact_its_tenant_does_not_hold_is_a_42
     }));
     job_id(&lab.post(&cookie, "k", &good).await);
     lab.assert_one_audit_per_job("stored").await;
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn a_job_naming_an_artifact_without_a_recorded_version_is_a_422_and_one_without_an_artifact_is_not()
+ {
+    let lab = Lab::new().await;
+    let cookie = lab.login("alice").await;
+    lab.exec(&format!(
+        "UPDATE artifacts SET software_version = NULL WHERE digest = '{DIGEST_B}'"
+    ))
+    .await;
+    let named = lab.body(&json!({ "vin": VIN, "artifactDigest": DIGEST_B }));
+    let r = lab.post(&cookie, "k", &named).await;
+    assert_not_stored(&lab, &r, "ARTIFACT_VERSION_NOT_RECORDED", "no version").await;
+    // An artifact that is not stored is judged first.
+    let r = lab
+        .post(
+            &cookie,
+            "k",
+            &lab.body(&json!({ "vin": VIN, "artifactDigest": DIGEST_C })),
+        )
+        .await;
+    assert_not_stored(&lab, &r, "ARTIFACT_NOT_STORED", "not stored").await;
+    // A job that names no artifact needs no version, and its instruction names none.
+    let id = job_id(&lab.post(&cookie, "k-2", &lab.body(&json!({}))).await);
+    assert_eq!(lab.instruction(&id).await.intended_software_version, None);
+    // The key is unbound: once the version is recorded, the same key creates the job, and its
+    // instruction carries the recorded bytes as they are.
+    lab.exec(&format!(
+        "UPDATE artifacts SET software_version = '\\x00ff41'::bytea WHERE digest = '{DIGEST_B}'"
+    ))
+    .await;
+    let id = job_id(&lab.post(&cookie, "k", &named).await);
+    assert_eq!(
+        lab.instruction(&id).await.intended_software_version,
+        Some(vec![0x00, 0xff, 0x41])
+    );
     lab.finish().await;
 }
 

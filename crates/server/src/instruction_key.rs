@@ -377,6 +377,7 @@ mod tests {
             vin: None,
             document_hashes: vec![random_32().unwrap()],
             artifact_hash: None,
+            intended_software_version: None,
             plan_hash: None,
             issued_at: 1_000,
             start_deadline: 2_000,

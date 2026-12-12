@@ -16,7 +16,7 @@ use crate::{AgentId, JobId, JobKind, VciId, Vin};
 use serde::{Deserialize, Serialize};
 
 /// The layout version this crate writes and the only one it reads.
-pub const INSTRUCTION_VERSION: u32 = 1;
+pub const INSTRUCTION_VERSION: u32 = 2;
 
 /// Longest instruction payload, in bytes (64 KiB), the same bound as the envelope's.
 pub const MAX_INSTRUCTION_LEN: usize = 64 * 1024;
@@ -61,6 +61,10 @@ pub struct JobInstruction {
     pub document_hashes: Vec<[u8; 32]>,
     /// The ECU distribution artifact of a write job (ADR-336).
     pub artifact_hash: Option<[u8; 32]>,
+    /// The software version the artifact's image installs, as the raw bytes the ECU answers for
+    /// its software-version field (ADR-268 item 4, ADR-534). Named only with `artifact_hash`,
+    /// and then 1 to [`MAX_STRING_LEN`] bytes.
+    pub intended_software_version: Option<Vec<u8>>,
     /// The identification plan of an identification job; this hash is the plan's signature
     /// (ADR-395 item 2).
     pub plan_hash: Option<[u8; 32]>,
@@ -126,7 +130,8 @@ impl JobInstruction {
     }
 
     /// The checks the layout cannot express: the version, the canonical job ID, the string
-    /// bounds and the order of the document hashes.
+    /// bounds, the intended software version's bounds and its artifact, and the order of the
+    /// document hashes.
     pub fn validate(&self) -> Result<(), InstructionError> {
         let invalid = |field, why| InstructionError::Invalid { field, why };
         if self.version != INSTRUCTION_VERSION {
@@ -153,6 +158,20 @@ impl JobInstruction {
             && (vin.0.is_empty() || vin.0.len() > MAX_STRING_LEN)
         {
             return Err(invalid("vin", "must be 1 to 1024 bytes when present"));
+        }
+        if let Some(version) = &self.intended_software_version {
+            if self.artifact_hash.is_none() {
+                return Err(invalid(
+                    "intended_software_version",
+                    "is named only with an artifact",
+                ));
+            }
+            if version.is_empty() || version.len() > MAX_STRING_LEN {
+                return Err(invalid(
+                    "intended_software_version",
+                    "must be 1 to 1024 bytes when present",
+                ));
+            }
         }
         if !self.document_hashes.windows(2).all(|w| w[0] < w[1]) {
             return Err(invalid(
@@ -213,6 +232,7 @@ mod tests {
             vin: Some(Vin("V1".to_owned())),
             document_hashes: vec![[1; 32], [2; 32]],
             artifact_hash: Some([3; 32]),
+            intended_software_version: Some(b"SW 1.2".to_vec()),
             plan_hash: None,
             issued_at: 1_000,
             start_deadline: 2_000,
@@ -228,7 +248,7 @@ mod tests {
     #[test]
     fn the_body_has_the_documented_layout() {
         let i = JobInstruction {
-            version: 1,
+            version: 2,
             job_id: JobId(JOB.to_owned()),
             ownership_generation: 300,
             agent_id: AgentId("a".to_owned()),
@@ -238,11 +258,12 @@ mod tests {
             vin: None,
             document_hashes: vec![[7; 32]],
             artifact_hash: None,
+            intended_software_version: None,
             plan_hash: Some([9; 32]),
             issued_at: 5,
             start_deadline: 6,
         };
-        let mut want = vec![0x01, 36];
+        let mut want = vec![0x02, 36];
         want.extend(JOB.as_bytes());
         want.extend([0xac, 0x02]); // 300 as a varint
         want.extend([1, b'a', 1, b'o']);
@@ -252,11 +273,64 @@ mod tests {
         want.push(1); // one document hash
         want.extend([7; 32]);
         want.push(0); // no artifact hash
+        want.push(0); // no intended software version
         want.push(1);
         want.extend([9; 32]);
         want.extend([5, 6]);
         assert_eq!(i.encode().unwrap(), want);
         assert_eq!(JobInstruction::decode(&want).unwrap(), i);
+    }
+
+    #[test]
+    fn the_intended_software_version_follows_the_artifact_hash_as_length_and_bytes() {
+        let mut i = base();
+        i.plan_hash = None;
+        i.intended_software_version = Some(vec![0x00, 0xff, b'a']);
+        let bytes = i.encode().unwrap();
+        let mut tail = vec![1];
+        tail.extend([3; 32]);
+        tail.extend([1, 3, 0x00, 0xff, b'a']);
+        tail.push(0); // no plan hash
+        tail.extend([0xe8, 0x07, 0xd0, 0x0f]); // 1000 and 2000 as varints
+        assert!(bytes.ends_with(&tail), "{bytes:02x?}");
+        assert_eq!(JobInstruction::decode(&bytes).unwrap(), i);
+    }
+
+    #[test]
+    fn a_version_1_instruction_is_refused_as_unsupported() {
+        let mut bytes = base().encode().unwrap();
+        bytes[0] = 1;
+        assert_eq!(
+            JobInstruction::decode(&bytes),
+            Err(InstructionError::UnsupportedVersion { found: 1 })
+        );
+    }
+
+    #[test]
+    fn an_intended_software_version_needs_an_artifact_and_1_to_1024_bytes() {
+        let field = "intended_software_version";
+        let mut without_artifact = base();
+        without_artifact.artifact_hash = None;
+        let mut empty = base();
+        empty.intended_software_version = Some(Vec::new());
+        let mut long = base();
+        long.intended_software_version = Some(vec![b'v'; MAX_STRING_LEN + 1]);
+        for refused in [&without_artifact, &empty, &long] {
+            assert!(
+                matches!(
+                    decode_err(refused),
+                    InstructionError::Invalid { field: f, .. } if f == field
+                ),
+                "{refused:?}"
+            );
+            refused.encode().unwrap_err();
+        }
+        let mut longest = base();
+        longest.intended_software_version = Some(vec![b'v'; MAX_STRING_LEN]);
+        assert_eq!(
+            JobInstruction::decode(&longest.encode().unwrap()).unwrap(),
+            longest
+        );
     }
 
     #[test]
@@ -339,18 +413,18 @@ mod tests {
     #[test]
     fn an_unknown_version_is_refused_before_the_rest_is_read() {
         let mut bytes = base().encode().unwrap();
-        bytes[0] = 2;
+        bytes[0] = 3;
         assert_eq!(
             JobInstruction::decode(&bytes),
-            Err(InstructionError::UnsupportedVersion { found: 2 })
+            Err(InstructionError::UnsupportedVersion { found: 3 })
         );
         // Even when what follows the version is not an instruction at all.
         assert_eq!(
-            JobInstruction::decode(&[2, 0xff]),
-            Err(InstructionError::UnsupportedVersion { found: 2 })
+            JobInstruction::decode(&[3, 0xff]),
+            Err(InstructionError::UnsupportedVersion { found: 3 })
         );
         let mut v = base();
-        v.version = 2;
+        v.version = 3;
         v.encode().unwrap_err();
     }
 

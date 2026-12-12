@@ -496,6 +496,7 @@ mod tests {
             vin: None,
             document_hashes: vec![[1; 32], [2; 32]],
             artifact_hash: Some([3; 32]),
+            intended_software_version: Some(b"SW 1.0".to_vec()),
             plan_hash: Some([4; 32]),
             issued_at: 1,
             start_deadline: 2,

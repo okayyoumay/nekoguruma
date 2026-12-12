@@ -131,6 +131,7 @@ impl Spec {
             vin: None,
             document_hashes: self.documents.clone(),
             artifact_hash: self.artifact,
+            intended_software_version: self.artifact.map(|_| b"SW 1.0".to_vec()),
             plan_hash: self.plan,
             issued_at: 1,
             start_deadline: NOW + self.deadline_in,

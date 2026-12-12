@@ -236,6 +236,7 @@ mod tests {
             vin: Some(Vin("VIN-UNDER-TEST".to_owned())),
             document_hashes: vec![random_32().unwrap(), random_32().unwrap()],
             artifact_hash: Some(random_32().unwrap()),
+            intended_software_version: Some(b"SW 1.0".to_vec()),
             plan_hash: None,
             issued_at: 1_000,
             start_deadline: 2_000,

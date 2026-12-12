@@ -429,6 +429,7 @@ pub(crate) async fn signed_job(
         vin: None,
         document_hashes,
         artifact_hash,
+        intended_software_version: artifact_hash.map(|_| b"SW 1.0".to_vec()),
         plan_hash,
         issued_at: 1,
         start_deadline: 2,

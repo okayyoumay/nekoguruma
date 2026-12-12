@@ -256,6 +256,39 @@ fn an_unregistered_agent_is_exit_1_and_the_key_is_not_created() {
     assert!(!env.identity_dir().exists(), "the key store was touched");
 }
 
+/// An installation file whose `lock_dir` is not an existing directory ends the command with exit
+/// 1 before the key store, any worker or any connection, and the agent does not make the
+/// directory (ADR-532). The lock directory is resolved once the registration state is open, so a
+/// command that is not registered still ends as "not registered".
+#[cfg(debug_assertions)]
+#[test]
+fn a_missing_installed_lock_dir_is_exit_1_before_the_key_store() {
+    let env = Env::new();
+    let missing = env.home.path().join("no-locks");
+    let closed = ClosedPort::new();
+    env.register(&"ab".repeat(32), closed.port());
+    installation_file::write(
+        env.home.path(),
+        &installation_file::text_with_lock_dir(
+            "user",
+            &format!("http://127.0.0.1:{}", closed.port()),
+            &missing,
+        ),
+    );
+    let output = run(env.connect());
+    assert_exit(
+        &output,
+        1,
+        "the installation file's lock_dir is not an existing directory; the installer creates it",
+    );
+    assert!(!missing.exists(), "the agent must not make the directory");
+    assert!(!env.identity_dir().exists(), "the key store was touched");
+
+    // Without a record the earlier step decides, as it does without a lock_dir.
+    std::fs::remove_file(env.state.path().join("registration").join(RECORD_FILE)).unwrap();
+    assert_exit(&run(env.connect()), 1, "not registered");
+}
+
 /// H3 (ADR-494): a record for another server than the installation file names is exit 1 with the
 /// advice to register again. Both locks were taken and are released; the outbox, the issue-time
 /// mark, the received-jobs ledger and the key store are not touched; nothing connects and no

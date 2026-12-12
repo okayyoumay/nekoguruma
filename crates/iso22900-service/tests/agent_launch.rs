@@ -301,7 +301,7 @@ async fn a_cancel_during_the_worker_launch_ends_the_shell_without_running_the_jo
         route: VciRoute {
             api: Api::Dpdu,
             workers: workers.root.clone(),
-            locks: locks.clone(),
+            locks: locks.clone().into(),
         },
     };
     let ran = Arc::clone(&job_ran);

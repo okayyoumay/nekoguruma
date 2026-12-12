@@ -486,7 +486,10 @@ fn d13_d14_the_lock_dir_is_an_absolute_path() {
     let dir = std::env::temp_dir();
     let text = with(
         &device(),
-        &format!("lock_dir = {:?}", dir.to_str().unwrap()),
+        &format!(
+            "lock_dir = {}",
+            toml::Value::String(dir.to_str().unwrap().to_owned())
+        ),
     );
     assert_eq!(ok(&text).lock_dir(), Some(dir.as_path()));
     for bad in [

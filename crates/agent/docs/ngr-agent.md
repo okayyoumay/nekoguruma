@@ -13,7 +13,7 @@ declarations to decode with and no declared link, so `run` takes none.
 ## `ngr-agent run`
 
 ```sh
-ngr-agent run --vci <name> --mode <device|user> --document <file> [--artifact <file> --artifact-sha256 <hex>] [--api <j2534|dpdu>] [--workers <dir>] [--locks <dir>] [--comm-log <dir>]
+ngr-agent run --vci <name> --mode <device|user> --document <file> [--artifact <file> --artifact-sha256 <hex>] [--api <j2534|dpdu>] [--workers <dir>] [--comm-log <dir>]
 ```
 
 | Option | Meaning |
@@ -24,7 +24,7 @@ ngr-agent run --vci <name> --mode <device|user> --document <file> [--artifact <f
 | `--document` | A variant's document (design 8.2.6, `.dir`): its procedure is the program, and the job decodes response fields through its variant's declarations (`agent::JobDocument`). The document is checked as `diag_ir::declaration::load_ecu_document` checks it (ADR-296), and one without a procedure, or whose procedure is not exactly one program, is refused (ADR-318). Required, given once. The options `--program`, `--tx-id` and `--rx-id` of earlier versions are gone: they are refused as unknown options (exit status 2) |
 | `--artifact`, `--artifact-sha256` | The flash artifact a procedure reads its blocks from (`Op::FlashBlock`, design 8.2.5, 11.3, ADR-336 items 1 and 12), and the SHA-256 the job names for it, 64 hexadecimal digits in either case. Both or neither, each at most once. The file is read once, before any worker starts, and its bytes stay in memory for the job (`agent::Artifact`), so a file changed on disk after the check cannot change a block. See step 1 for the check |
 | `--workers` | Directory of worker builds, laid out as `<dir>/<ABI name>/j2534-0404-service[.exe]` and `<dir>/<ABI name>/iso22900-service[.exe]` (design 7.3). Default: `workers` next to the `ngr-agent` executable |
-| `--locks` | The device's lock directory for the job's guards ("Job guards" below), as an absolute path. Default: `locks` in the state directory of `--mode`, the directory that holds the mode's journal (ADR-511 item 12), made private to the account if missing. Agents of one mode share their locks with no flag; a device-mode service and a user-mode run have different state directories and so do not, unless both pass the same `--locks`. Lock files are opened read-only, so a file another user created still locks. The agent creates a missing directory writable by its owner only, so a device whose agents run as several users needs it prepared beforehand and named by `--locks`: writable by all of them, and with the sticky bit (or an equivalent ACL) so that no user can delete another's lock files (ADR-257). It must also be readable by every agent user, since the per-vehicle lock lists it, and on Unix support hard links, with which it creates its files (ADR-262). On Unix a directory that group or others may write without the sticky bit, or without being readable by them, is refused |
+| `--locks` | Debug builds only (a release build refuses it with a usage error, exit status 2, ADR-532): the lock directory for the job's guards ("Job guards" below), as an absolute path, instead of the one "Lock directory" below names. It exists for tests, which give each run a directory of its own |
 | `--comm-log` | The directory of the run's communication log (design 8.11, ADR-347), created if missing (on Unix writable and readable by its owner only; an existing directory keeps its permissions, which are not checked); at most once. The run gets a job ID of its own (`run-{unix ms}-{process ID}-{count}`, generation 0), so two runs never share a log, and the log's path is printed on stderr after the run, when the log was opened. A log that ends incomplete is reported on stderr and does not change the exit status. Without it the run writes no log, unless its procedure logs with `diag.log`: then it gets a log of its own in `commlog/` beside `ngr-agent`, as `--workers` defaults to `workers/`, with its path and an incomplete end reported the same way ("Communication log" below) |
 
 The job opens the link its variant declares (`agent::Job::declared_link`, ADR-324):
@@ -97,7 +97,7 @@ Steps (`agent::check_job`, `agent::guards::JobGuards`, `agent::launch::launch_wo
    than one target (`JobError::SeveralTargets`; the agent opens one link per job, ADR-409), fails here,
    before any worker starts. The same check refuses a job whose artifact does not hash to the name it gives (also when no instruction reads it), a program with a `FlashBlock` and no artifact, and any segment of a flash session the program names (by a `FlashBlock` or a flash recovery plan; artifact offset plus length, overflow-checked) that reaches past the end of the file (`JobError::ArtifactMismatch`, `NoArtifact`, `SegmentOutsideArtifact`). A bad operand, such as a missing constant, fails only when the VM
    reaches it, after the worker has started.
-2. Take the job's guards from the `--locks` directory, named by `--vci` ("Job guards" below):
+2. Take the job's guards from the lock directory ("Job guards" below), named by `--vci` ("Job guards" below):
    the per-VCI lock, plus the reprogramming slot when the program writes (`Job::writes`; a
    send-receive counts by its declared service, ADR-322).
    The run waits here while another job on the device holds them.
@@ -180,7 +180,7 @@ The worker's own log goes to stderr.
 ## `ngr-agent identify`
 
 ```sh
-ngr-agent identify --vci <name> --mode <device|user> --plan <file> [--document <file>]... [--api <j2534|dpdu>] [--workers <dir>] [--locks <dir>] [--comm-log <dir>]
+ngr-agent identify --vci <name> --mode <device|user> --plan <file> [--document <file>]... [--api <j2534|dpdu>] [--workers <dir>] [--comm-log <dir>]
 ```
 
 Runs the functional presence requests of an identification plan, then reads the VIN its VIN
@@ -188,7 +188,7 @@ rules name, then reads the ECU definitions it names in the order ADR-327 item 4 
 fields the candidates' matching rules read, narrowing the candidates on what the reads, the VIN
 rules and those fields show (`run_identification`, ADR-396, ADR-399, ADR-401, ADR-402, ADR-403;
 design 8.8.2), and prints the report, which lists the remaining candidates, the rule fields and
-the component values the rules gave. `--vci`, `--api`, `--mode`, `--workers`, `--locks` and
+the component values the rules gave. `--vci`, `--api`, `--mode`, `--workers`, the debug-only `--locks` and
 `--comm-log` mean what they mean for `run`, and both commands run their job in one shell, a
 library function the intake shares (`agent::vci_shell::run_on_vci`, ADR-397, ADR-511 item 9):
 the guards, the worker's launch, its source with the slot, and the worker's stop with the
@@ -233,11 +233,11 @@ What the installation decides for this device (design 6.2, 6.5, 6.7; ADR-494) is
 | `distribution_root_pem` | Required: one P-256 public key in SPKI PEM form (design 11.1). Parsed only, its fingerprint is logged, and the agent holds the parsed key; nothing verifies against it before M6 |
 | `profile` | Optional: `local` (the default); `standard` is refused until it exists |
 | `startup` | Optional: `explicit` or `auto`; `auto` for a device and `explicit` for a user by default; `explicit` with `device` is refused |
-| `lock_dir` | Optional: an absolute path; validated only |
+| `lock_dir` | Optional: an absolute path. When set, `run`, `identify` and `connect` take their VCI locks and the reprogramming slot in it; it must already be a directory, which the installer creates and the agent never does ("Lock directory" under "Job guards", ADR-532) |
 
 An unknown key is refused. The first problem found decides, in a fixed order: the syntax, an unknown key, then `mode`, `server_url`, `distribution_root_pem`, `profile`, `startup` and `lock_dir`.
 
-**The order in `main`.** The command line is parsed (exit 2), the operational log starts, `register`'s terminal check on standard input runs (exit 2), and then the file is read, once, before the key, a lock, a worker, the communication log directory or a connection. `--mode` stays required and must equal the file's `mode` (exit 1 on a difference, with both modes named: they are fixed words). `run` and `identify` use the installed mode only (no server check) and pass it to the worker. The other commands use the installed mode and origin: `register` takes the server from the file (`--server` is optional and must be the same origin), and `connect` compares the record's origin with the installed one (below).
+**The order in `main`.** The command line is parsed (exit 2), the operational log starts, `register`'s terminal check on standard input runs (exit 2), and then the file is read, once, before the key, a lock, a worker, the communication log directory or a connection. `--mode` stays required and must equal the file's `mode` (exit 1 on a difference, with both modes named: they are fixed words). `run` and `identify` use the installed mode (no server check), which they pass to the worker; they and `connect` use the installed `lock_dir`. The other commands use the installed mode and origin: `register` takes the server from the file (`--server` is optional and must be the same origin), and `connect` compares the record's origin with the installed one (below).
 
 | Exit status | Meaning |
 |---|---|
@@ -499,11 +499,17 @@ printed, as `register` prints no argument value.
   10. the object cache (`ObjectStore::open`, "Fetching a job's objects" below), created when
      missing. A cache open in another process (a `debug fetch` that has not ended, or a second
      agent), or a directory that cannot be used, is exit 3;
-  11. the agent key through `agent::identity::agent_key` (create once). A key this run had to
+  11. the VCI lookup (`RegisteredVcis`, "Job guards" below): the lock directory, resolved by
+     `vci_shell::resolve_lock_dir` (ADR-532), and the `workers` directory next to the executable.
+     An installation file's `lock_dir` that is not an existing directory is exit 1, with the fixed
+     message about the installer; one that cannot be examined, or a default directory that cannot
+     be made, is exit 3. It comes after the steps above, so their statuses stand, and before the
+     key store, any lock a job takes, any worker and any connection;
+  12. the agent key through `agent::identity::agent_key` (create once). A key this run had to
      create cannot be the registered one, so it is "register again" (the key stays, and a code can
      be issued for its fingerprint); a key whose fingerprint differs from the record's
      (`KeyMismatch`, from `Opened::check`, which runs before the uploader or the session is spawned) is the same;
-  12. `uploader::start`, then the job intake (`intake::start`, over the `Fetcher` of the record and
+  13. `uploader::start`, then the job intake (`intake::start`, over the `Fetcher` of the record and
      the key), then `Opened::start` (with the intake and a `LogUploader` built from the same received-jobs ledger and `SharedLedger` as the uploader's, "Log requests" below), then the wait for a stop signal.
 - **The key's retry** covers two classes, each logged as one `warn` per try with a fixed class
   name (`key store` or `creation lock`) and the next delay: a key store that is unavailable, and
@@ -551,9 +557,9 @@ printed, as `register` prints no argument value.
 | Exit status | Meaning |
 |---|---|
 | 0 | Stopped by a signal |
-| 1 | The installation file is absent, refused, not readable by the agent's account, not valid or for the other mode; not registered; register again (a record for another server than the installation file's, a key just created, a key that is not the record's, a record that reads but is not valid, an outbox file, an issue-time mark file, a received-jobs ledger, an upload ledger or an outcome record that is corrupt at start, or an outbox or received-jobs ledger that is corrupt when a poisoned one is opened again); no key store (a release build, a build or mode without one, wrong debug variables); the stop handlers cannot be installed; the session ended without a stop |
+| 1 | The installation file is absent, refused, not readable by the agent's account, not valid or for the other mode; not registered; register again (a record for another server than the installation file's, a key just created, a key that is not the record's, a record that reads but is not valid, an outbox file, an issue-time mark file, a received-jobs ledger, an upload ledger or an outcome record that is corrupt at start, or an outbox or received-jobs ledger that is corrupt when a poisoned one is opened again); the installation file's `lock_dir` is not an existing directory; no key store (a release build, a build or mode without one, wrong debug variables); the stop handlers cannot be installed; the session ended without a stop |
 | 2 | Invalid command line |
-| 3 | The installation file cannot be read for a reason other than a refusal of access, the key store is unavailable (Linux device mode: a credential that is a symlink, a FIFO or unreadable, or a missing credential directory; the unit then restarts every 10 seconds), another session or a registration is running, a lock cannot be taken, the state directory or the identity directory is unusable, the creation lock cannot be opened, the registration record cannot be read for an I/O reason, the outbox is open elsewhere or cannot be opened, the issue-time mark is open elsewhere or cannot be read, the received-jobs ledger is open elsewhere or cannot be read, the upload ledger is open elsewhere or cannot be opened, the outcome record is open elsewhere or cannot be read, or the object cache is open elsewhere or cannot be opened |
+| 3 | The installation file cannot be read for a reason other than a refusal of access, the key store is unavailable (Linux device mode: a credential that is a symlink, a FIFO or unreadable, or a missing credential directory; the unit then restarts every 10 seconds), another session or a registration is running, a lock cannot be taken, the state directory or the identity directory is unusable, the creation lock cannot be opened, the registration record cannot be read for an I/O reason, the outbox is open elsewhere or cannot be opened, the issue-time mark is open elsewhere or cannot be read, the received-jobs ledger is open elsewhere or cannot be read, the upload ledger is open elsewhere or cannot be opened, the outcome record is open elsewhere or cannot be read, the object cache is open elsewhere or cannot be opened, the installation file's `lock_dir` cannot be examined, or the default lock directory cannot be made |
 | 4 | The agent key is present and cannot be used (it is not replaced) |
 
 ## Control channel session
@@ -1044,7 +1050,7 @@ release build has neither the variable nor the code.
 
 ## The job intake
 
-`agent::intake` is what a verified instruction becomes (design 5.3, 5.6, 8.2.6; ADR-511). `JobIntake` is the `control::Intake` the `connect` command gives the session, and `intake::start(Parts)` returns it with a `Handle` (`stop()`, `stopped()`; dropping the handle stops the task). `Parts` holds the seams (the jobs held at the start and what judges them again are `Parts::resume`, "Resuming held jobs" below): `Objects` (the `Fetcher` in production), a `PlanSource` (`NoPlans`), a `VciLookup` (`RegisteredVcis`, which gives the `workers` directory next to the executable and the mode's lock directory, `locks` in its state directory, "Job guards"), the journal directory's source (`journal::dir_source(mode)`), the shared outbox and upload ledger, the issue-time mark and clock, and the outcome record.
+`agent::intake` is what a verified instruction becomes (design 5.3, 5.6, 8.2.6; ADR-511). `JobIntake` is the `control::Intake` the `connect` command gives the session, and `intake::start(Parts)` returns it with a `Handle` (`stop()`, `stopped()`; dropping the handle stops the task). `Parts` holds the seams (the jobs held at the start and what judges them again are `Parts::resume`, "Resuming held jobs" below): `Objects` (the `Fetcher` in production), a `PlanSource` (`NoPlans`), a `VciLookup` (`RegisteredVcis`, which gives the `workers` directory next to the executable and the lock directory `vci_shell::resolve_lock_dir` returned, the installation file's `lock_dir` or `locks` in the mode's state directory, "Job guards"), the journal directory's source (`journal::dir_source(mode)`), the shared outbox and upload ledger, the issue-time mark and clock, and the outcome record.
 
 - **The queue.** `take` only stores the instruction and returns; it is an error only once the task has ended. When the channel has appended the job's `received` event it calls `received`, which moves the job to the end of the ready queue. One task serves the ready queue one job at a time, in that order, across the session's connections: a connection that ends neither ends nor repeats a job, and a job is served only after its `received` event, so no state of a job precedes it in the outbox. The queue has no bound.
 - **The order of a job's checks** (ADR-511 item 2); the first that fails decides.
@@ -2232,12 +2238,13 @@ log's path and the worker's end on stderr, and the intake logs them in the opera
   API is the one whose definitions name the VCI. A name no definition holds is
   `VciShellError::UnknownVci`, and one that both APIs' definitions name is
   `VciShellError::AmbiguousVci`; the library file is not checked until the worker launches, which
-  fails as `VciShellError::Launch`. `RegisteredVcis::for_mode(mode)` gives it the `workers`
-  directory next to the executable, which is only read, and `vci_shell::lock_dir(mode)`: `locks`
-  in the mode's state root, beside the journal directory, made private to the account when
-  missing. That is where `connect` and, without `--locks`, `ngr-agent run` and `identify` take
-  their locks, so a device-mode service, which runs as an unprivileged account that cannot write
-  next to the executable, can create it.
+  fails as `VciShellError::Launch`. `RegisteredVcis::with_locks(locks)` gives it the `workers`
+  directory next to the executable, which is only read, and the lock directory
+  `vci_shell::resolve_lock_dir(mode, installed)` returned, as a `LockDir`: the one function
+  `connect`, `run` and `identify` all resolve it with, and the only way to a `LockDir` that must
+  already exist (ADR-532, "Lock directory" under "Job guards"). A `LockDir` made from a plain
+  path (`From<PathBuf>`: the default directory, a debug `--locks`, tests) is made by the guards
+  when it is missing.
 - A run's first step: `run_program_journaled` and `run_identification` take an optional
   `runner::FirstStep`, a `FnOnce` the job thread calls once, after the run's checks and before
   its first instruction or request. A run refused before that point never calls it, and the
@@ -2301,9 +2308,25 @@ a restart's replay keep the rule above (ADR-337). The
 job thread, with its guards and link, may therefore run on for as long as the section takes,
 waits included, and the worker must not be handed to another job meanwhile. A job that survives a worker crash, a VCI disconnect or a loss
 of the vehicle's supply alone gets them back, still held, and passes them to its next run. A
-VCI name has 1 to `MAX_VCI_NAME` (100) bytes. The default lock directory is `locks` in the state directory of the mode (ADR-511 item 12),
-the account's own, so agents of one mode on a device share it and a device-mode service and a
-user-mode run do not. A directory shared by several accounts is named with `--locks`: each of
+VCI name has 1 to `MAX_VCI_NAME` (100) bytes.
+
+**Lock directory** (ADR-532). `run`, `identify` and `connect` resolve it with one function,
+`vci_shell::resolve_lock_dir`, so the jobs on one PC exclude each other (design 8.8). With a
+`lock_dir` in the installation file, that directory is used. It must already exist as a directory:
+otherwise the command ends before any lock or connection with the fixed message "the installation
+file's lock_dir is not an existing directory; the installer creates it" (exit status 1, as for any
+fault of the installation file; `connect` lists it with them, and resolves it after the registration
+state is open, "The order" under `connect`), and the agent never makes the directory: the
+resolved `LockDir` says the directory must exist, so a job that finds it removed later ends with
+"the lock directory ... is not an existing directory" (`GuardError::MissingDir`, which the guards
+return for such a take) instead of making it again. Without a `lock_dir`, the default is `locks` in the state directory of the mode
+(ADR-511 item 12), the account's own, made private to the account when missing, so agents of
+one mode on a device share it and a device-mode service and a user-mode run do not. A debug
+build's `--locks` replaces either for `run` and `identify`. A device whose agents run as several
+users names a directory shared by all of them in `lock_dir`, prepared by the installer: writable
+by all of them, with the sticky bit (or an equivalent ACL) so that no user can delete another's
+lock files (ADR-257), readable by every agent user (the per-vehicle lock lists it) and, on Unix,
+supporting hard links, with which the guards create their files (ADR-262). Each of
 them must be able to create files in it, list it (the per-vehicle lock counts its bucket files,
 ADR-262) and read the lock files there (lock files are opened read-only).
 
@@ -2320,7 +2343,7 @@ directory that group or others may write unless it has the sticky bit and those 
 read it (`GuardError::UnsafeDir`, or `GuardError::UnlistableDir` for a sticky directory they
 cannot read): another user could otherwise delete a lock file a job holds, and a second job
 would lock the new file at the same path. A directory the guards create is writable by its owner
-only. `ngr-agent run` takes the guards from `--locks` and `--vci` before it runs the program,
+only. `ngr-agent run` takes the guards from the lock directory and `--vci` before it runs the program,
 and holds them until the run ends.
 
 ## Restart inputs

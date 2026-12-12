@@ -39,6 +39,43 @@ pub fn text(mode: &str, server_url: &str) -> String {
     )
 }
 
+/// `value` as a TOML basic string: quotes, backslashes and control characters escaped, anything
+/// else (a non-ASCII path included) as it is, which TOML reads as UTF-8.
+pub fn toml_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A valid file's text as [`text`] gives it, with `lock_dir` (ADR-532).
+pub fn text_with_lock_dir(mode: &str, server_url: &str, lock_dir: &Path) -> String {
+    format!(
+        "{}lock_dir = {}\n",
+        text(mode, server_url),
+        toml_string(lock_dir.to_str().expect("a UTF-8 lock directory"))
+    )
+}
+
+/// Makes `dir` as the installer does: an existing directory only its owner may write. A
+/// directory a test makes takes its mode from the umask, and one that is group-writable without
+/// the sticky bit (0775 under a umask of 0002) is refused by the guards.
+pub fn make_installer_dir(dir: &Path) {
+    std::fs::create_dir(dir).expect("the installer's lock directory");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
 /// Writes `contents` as `agent.toml` in `dir`, readable by everyone and writable by its owner
 /// alone, and returns the path. The file is written aside and renamed into place, so a process
 /// that reads it while a test writes it again never sees half of it.

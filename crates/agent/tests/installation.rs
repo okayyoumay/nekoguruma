@@ -567,13 +567,13 @@ fn run_and_identify_without_an_installed_mode_start_no_worker() {
     let workers = env.home.path().join("workers");
     for (name, args) in commands("user").into_iter().take(2) {
         let mut command = env.command(&missing, &args);
-        command
-            .arg("--comm-log")
-            .arg(&logs)
-            .arg("--locks")
-            .arg(&locks)
-            .arg("--workers")
-            .arg(&workers);
+        command.arg("--comm-log").arg(&logs);
+        // A release build refuses --locks (ADR-532); it has no installation file here, so it
+        // makes no lock directory either.
+        if cfg!(debug_assertions) {
+            command.arg("--locks").arg(&locks);
+        }
+        command.arg("--workers").arg(&workers);
         let output = command.output().unwrap();
         assert_refused(&output, name, "there is no installation file");
         assert!(!logs.exists() && !locks.exists(), "{name} made a directory");

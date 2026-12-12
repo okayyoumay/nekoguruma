@@ -30,7 +30,9 @@
 //!
 //! On Unix the lock directory must stop users deleting or replacing each other's lock files: a
 //! directory that group or others may write must have the sticky bit, or the guards refuse it
-//! (ADR-257). A directory the guards create is writable by its owner only.
+//! (ADR-257). A directory the guards create is writable by its owner only. The installer's
+//! directory (ADR-532) is never created by them: a take in it ends with
+//! [`GuardError::MissingDir`] when it is gone.
 //!
 //! A job whose link could not be confirmed closed marks its guards ([`JobGuards::link_unconfirmed`],
 //! ADR-258): the worker may still hold the VCI, so dropping them would let another job in on a
@@ -83,6 +85,9 @@ pub enum GuardError {
          who may write it read permission as well, since the per-vehicle lock lists it"
     )]
     UnlistableDir(PathBuf),
+    /// The lock directory must already exist (it is the installer's, ADR-532) and does not.
+    #[error("the lock directory {0} is not an existing directory; the installer creates it")]
+    MissingDir(PathBuf),
     #[error("the guards already hold the lock of another vehicle: a job serves one vehicle")]
     OtherVehicleHeld,
     #[error("the VIN is not well-formed, so it cannot name a vehicle lock")]
@@ -111,6 +116,9 @@ impl crate::oplog::LogSafe for GuardError {
             GuardError::UnlistableDir(_) => {
                 "the lock directory may be written but not listed by other users".to_owned()
             }
+            GuardError::MissingDir(_) => {
+                "the lock directory is not an existing directory".to_owned()
+            }
             GuardError::NotAFile(_) => "a lock file is not a regular file".to_owned(),
             // The I/O error's text is the operating system's, not NGR's.
             GuardError::Io(error) => format!("a guard's lock file failed: {:?}", error.kind()),
@@ -123,11 +131,22 @@ impl crate::oplog::LogSafe for GuardError {
             GuardError::InvalidVci(name) => Some(crate::oplog::external(name)),
             GuardError::UnsafeDir(path)
             | GuardError::UnlistableDir(path)
+            | GuardError::MissingDir(path)
             | GuardError::NotAFile(path) => Some(crate::oplog::external(path.display())),
             GuardError::Io(error) => Some(crate::oplog::external(error)),
             _ => None,
         }
     }
+}
+
+/// Whether the guards may make the lock directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirPolicy {
+    /// Make the directory when it is missing.
+    Make,
+    /// The directory is the installer's (ADR-532): a missing one is [`GuardError::MissingDir`] and
+    /// is never made, whenever it went missing.
+    MustExist,
 }
 
 /// How many vehicle lock files a lock directory has (ADR-262).
@@ -156,7 +175,17 @@ impl JobGuards {
         poll: Duration,
         cancelled: &AtomicBool,
     ) -> Result<Self, GuardError> {
-        let vci = Self::take_vci(setup, poll, cancelled)?;
+        Self::take_in(setup, DirPolicy::Make, poll, cancelled)
+    }
+
+    /// [`JobGuards::take`] with `policy` for the lock directory.
+    pub(crate) fn take_in(
+        setup: &GuardSetup,
+        policy: DirPolicy,
+        poll: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, GuardError> {
+        let vci = Self::take_vci(setup, policy, poll, cancelled)?;
         let slot = LockFile::wait(&setup.dir.join("reprogramming.lock"), poll, cancelled)?;
         Ok(Self {
             _vci: vci,
@@ -175,7 +204,7 @@ impl JobGuards {
     /// guards with [`JobGuards::take`].
     #[doc(hidden)]
     pub fn try_take(setup: &GuardSetup) -> Result<Option<Self>, GuardError> {
-        Self::prepare(setup)?;
+        Self::prepare(setup, DirPolicy::Make)?;
         let Some(vci) = LockFile::try_take(&vci_path(&setup.dir, &setup.vci))? else {
             return Ok(None);
         };
@@ -198,8 +227,18 @@ impl JobGuards {
         poll: Duration,
         cancelled: &AtomicBool,
     ) -> Result<Self, GuardError> {
+        Self::take_vci_only_in(setup, DirPolicy::Make, poll, cancelled)
+    }
+
+    /// [`JobGuards::take_vci_only`] with `policy` for the lock directory.
+    pub(crate) fn take_vci_only_in(
+        setup: &GuardSetup,
+        policy: DirPolicy,
+        poll: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, GuardError> {
         Ok(Self {
-            _vci: Self::take_vci(setup, poll, cancelled)?,
+            _vci: Self::take_vci(setup, policy, poll, cancelled)?,
             _slot: None,
             dir: setup.dir.clone(),
             _vehicle: None,
@@ -289,20 +328,21 @@ impl JobGuards {
         self.link_unconfirmed = false;
     }
 
-    /// Validates the VCI name and creates the lock directory if needed.
-    fn prepare(setup: &GuardSetup) -> Result<(), GuardError> {
+    /// Validates the VCI name and checks the lock directory, making it first when `policy` lets.
+    fn prepare(setup: &GuardSetup, policy: DirPolicy) -> Result<(), GuardError> {
         if setup.vci.is_empty() || setup.vci.len() > MAX_VCI_NAME {
             return Err(GuardError::InvalidVci(setup.vci.clone()));
         }
-        prepare_dir(&setup.dir)
+        prepare_dir(&setup.dir, policy)
     }
 
     fn take_vci(
         setup: &GuardSetup,
+        policy: DirPolicy,
         poll: Duration,
         cancelled: &AtomicBool,
     ) -> Result<LockFile, GuardError> {
-        Self::prepare(setup)?;
+        Self::prepare(setup, policy)?;
         LockFile::wait(&vci_path(&setup.dir, &setup.vci), poll, cancelled)
     }
 }
@@ -461,18 +501,33 @@ pub(crate) fn open_read_only(path: &Path) -> Result<File, GuardError> {
     Ok(file)
 }
 
-/// Creates the lock directory if it is missing, writable by its owner only, and refuses one in
+/// Requires `dir` to be an existing directory, as the installer's lock directory is (ADR-532).
+fn require_dir(dir: &Path) -> Result<(), GuardError> {
+    match fs::metadata(dir) {
+        Ok(found) if found.is_dir() => Ok(()),
+        Ok(_) => Err(GuardError::MissingDir(dir.to_owned())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(GuardError::MissingDir(dir.to_owned()))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Creates the lock directory if it is missing (when `policy` lets), writable by its owner only, and refuses one in
 /// which another user could delete or replace a lock file another job holds: such a file's path
 /// would then name a new file, which a second job could lock at the same time. A class that may
 /// write the directory must also be able to read it, so every user can count the vehicle files.
 #[cfg(unix)]
-fn prepare_dir(dir: &Path) -> Result<(), GuardError> {
+fn prepare_dir(dir: &Path, policy: DirPolicy) -> Result<(), GuardError> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(dir)?;
+    match policy {
+        DirPolicy::Make => fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(dir)?,
+        DirPolicy::MustExist => require_dir(dir)?,
+    }
     let mode = fs::metadata(dir)?.permissions().mode();
     let shared = mode & 0o022 != 0;
     let sticky = mode & 0o1000 != 0;
@@ -489,10 +544,14 @@ fn prepare_dir(dir: &Path) -> Result<(), GuardError> {
     Ok(())
 }
 
-/// Creates the lock directory if it is missing. Its ACL is the installation's (ADR-257).
+/// Creates the lock directory if it is missing and `policy` lets. Its ACL is the installation's
+/// (ADR-257).
 #[cfg(not(unix))]
-fn prepare_dir(dir: &Path) -> Result<(), GuardError> {
-    fs::create_dir_all(dir)?;
+fn prepare_dir(dir: &Path, policy: DirPolicy) -> Result<(), GuardError> {
+    match policy {
+        DirPolicy::Make => fs::create_dir_all(dir)?,
+        DirPolicy::MustExist => require_dir(dir)?,
+    }
     Ok(())
 }
 
@@ -636,6 +695,17 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    /// Makes `dir` as the guards would: only its owner may write it, whatever the umask of the
+    /// test run (0775 under 0002, which the guards refuse).
+    fn make_dir(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     fn setup(dir: &Path, vci: &str) -> GuardSetup {
@@ -901,7 +971,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = dir("read-only");
-        fs::create_dir_all(&dir).unwrap();
+        make_dir(&dir);
         let path = vci_path(&dir, "VCI-1");
         fs::write(&path, b"").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
@@ -1156,7 +1226,7 @@ mod tests {
         let bucket = vehicle_bucket(&vin(VIN_A));
         for (tag, present) in [("partial-low", 0..0x800u16), ("partial-fff", 0xfff..0x1000)] {
             let dir = dir(tag);
-            fs::create_dir_all(&dir).unwrap();
+            make_dir(&dir);
             for k in present {
                 if k != bucket {
                     fs::write(vehicle_path(&dir, k), b"").unwrap();
@@ -1399,7 +1469,7 @@ mod tests {
     fn a_symlink_is_not_followed_as_a_lock_file() {
         let dir = dir("symlink");
         let never = AtomicBool::new(false);
-        fs::create_dir_all(&dir).unwrap();
+        make_dir(&dir);
         let target = dir.join("target");
         fs::write(&target, b"").unwrap();
         let bucket = vehicle_bucket(&vin(VIN_A));
@@ -1429,7 +1499,7 @@ mod tests {
     fn a_fifo_lock_file_fails_the_take_promptly() {
         let dir = dir("fifo");
         let never = AtomicBool::new(false);
-        fs::create_dir_all(&dir).unwrap();
+        make_dir(&dir);
         let path = vehicle_path(&dir, vehicle_bucket(&vin(VIN_A)));
         let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
         // SAFETY: `c_path` is a valid NUL-terminated path.
@@ -1462,7 +1532,7 @@ mod tests {
     fn a_windows_symlink_is_not_followed_as_a_lock_file() {
         let dir = dir("win-symlink");
         let never = AtomicBool::new(false);
-        fs::create_dir_all(&dir).unwrap();
+        make_dir(&dir);
         let target = dir.join("target");
         fs::write(&target, b"").unwrap();
         let bucket = vehicle_bucket(&vin(VIN_A));

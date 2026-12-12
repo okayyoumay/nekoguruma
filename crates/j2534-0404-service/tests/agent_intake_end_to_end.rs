@@ -118,7 +118,7 @@ impl VciLookup for SimVci {
         Ok(VciRoute {
             api: Api::J2534,
             workers: self.workers.clone(),
-            locks: self.locks.clone(),
+            locks: self.locks.clone().into(),
         })
     }
 }

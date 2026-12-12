@@ -110,7 +110,7 @@ impl VciLookup for OneVci {
         Ok(VciRoute {
             api: self.api,
             workers: PathBuf::from("the-supply-gives-the-worker"),
-            locks: self.locks.clone(),
+            locks: self.locks.clone().into(),
         })
     }
 }

@@ -815,3 +815,30 @@ fn a_corrupt_ledger_file_does_not_open_and_one_in_use_is_exit_3() {
     assert_eq!(ledger_error(&error).exit_code(), 3);
     drop(first);
 }
+
+/// The agent's lookup takes its locks in the installation file's `lock_dir`, which a job must
+/// not make (ADR-532).
+#[test]
+fn the_lookup_takes_its_locks_in_the_installed_lock_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("installed-locks");
+    std::fs::create_dir(&dir).unwrap();
+    let lookup = agent_lookup(OperatingMode::User, Some(&dir)).unwrap();
+    let route = lookup.route(crate::launch::Api::J2534);
+    assert_eq!(route.locks.path(), dir);
+    assert_eq!(
+        route.locks.policy(),
+        crate::guards::DirPolicy::MustExist,
+        "a job must not make the installer's directory"
+    );
+}
+
+/// An installed `lock_dir` that is not there ends the lookup with exit 1, and is not made.
+#[test]
+fn a_missing_installed_lock_dir_ends_the_lookup_with_exit_1() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("not-there");
+    let error = agent_lookup(OperatingMode::User, Some(&dir)).unwrap_err();
+    assert_eq!(error.exit(), Exit::CannotConnect);
+    assert!(!dir.exists());
+}

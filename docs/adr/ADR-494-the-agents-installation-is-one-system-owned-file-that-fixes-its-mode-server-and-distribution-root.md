@@ -1,7 +1,7 @@
 # ADR-494: The Agent's Installation Is One System-Owned File That Fixes Its Mode, Server and Distribution Root
 
 **Date:** 2026-11-19
-**Status:** Accepted
+**Status:** Accepted (`lock_dir` is the agent's lock directory, no longer validated only, ADR-532)
 **Affects:** design 6.2, 6.5, 6.7, 7.2, 11.1, 13; `crates/agent` (`installation`, `ngr-agent run`, `identify`, `identity`, `register` and `connect`), `crates/vci-service-config` (`agent_installation_file()`), `crates/agent/docs/ngr-agent.md`; annotates ADR-228, ADR-285, ADR-460, ADR-463, ADR-470, ADR-471
 
 ## Context

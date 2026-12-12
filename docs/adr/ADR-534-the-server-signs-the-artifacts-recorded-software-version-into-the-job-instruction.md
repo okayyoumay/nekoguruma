@@ -4,7 +4,8 @@
 **Status:** Accepted
 **Affects:** `shared-proto` (`instruction.rs`), `server` (`jobs.rs`, migration 0020), `agent`
 (`intake.rs`), `api/openapi.yaml`, `api/asyncapi.yaml`, `db/README.md`, design 11.1 and 11.2;
-details ADR-268's consequence on the instruction's form
+details ADR-268's consequence on the instruction's form; replaces ADR-461 items 2 and 4's body
+version 1
 
 ## Context
 
@@ -30,7 +31,8 @@ images. The server's record of an image is the `artifacts` row, which had no fie
    ADR-268 item 4 records and compares bytewise, so the agent passes it to the journal unchanged
    and needs no encoding rule. Text with an encoding was rejected for that reason.
 3. **The signed instruction carries it.** `JobInstruction` gains `intended_software_version`, an
-   optional byte string after `artifact_hash`, and the layout version becomes 2. The crate's rule
+   optional byte string after `artifact_hash`, and the layout version becomes 2, in place of
+   ADR-461's body version 1 (items 2 and 4), whose other fields keep their order. The crate's rule
    that anything the agent acts on is a new layout version applies: the agent reads only version
    2 and answers a version 1 payload with `commandRejected` and the reason
    `unsupportedVersion`. Decoding refuses a version without an artifact hash, an empty one and

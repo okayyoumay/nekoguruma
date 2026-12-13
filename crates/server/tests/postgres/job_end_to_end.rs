@@ -24,13 +24,18 @@
 //!
 //! The agent is a copy of the built binary with a `workers` directory beside it, which is where
 //! `connect` looks for workers. A debug agent takes the simulator's registration definition and
-//! the simulator's files from its environment, so this module is compiled in debug builds, and on
-//! Unix, where the agent's stop signal is SIGINT.
+//! the simulator's files from its environment, so this module is compiled in debug builds. The
+//! agent runs in a process group of its own: a test stops it with SIGINT on Unix and with
+//! Ctrl-Break to its group on Windows, as an operator's Ctrl-C would, and kills it with its worker
+//! through the group on Unix and a job object on Windows (design 13.4).
 //!
 //! The ECU's state is kept in a file, since each job launches a worker of its own.
 
 use std::net::Ipv4Addr;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -95,7 +100,7 @@ impl Sim {
         let root = tempfile::tempdir().unwrap();
         let bin = root.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let agent_exe = bin.join("ngr-agent");
+        let agent_exe = bin.join(format!("ngr-agent{}", std::env::consts::EXE_SUFFIX));
         if std::fs::hard_link(&agent, &agent_exe).is_err() {
             std::fs::copy(&agent, &agent_exe).unwrap();
         }
@@ -128,7 +133,20 @@ impl Sim {
     fn set_faults(&self, text: &str) {
         let next = self.root.path().join("net-faults.next");
         std::fs::write(&next, text).unwrap();
-        std::fs::rename(&next, self.faults()).unwrap();
+        // On Windows another process (a virus scanner, for one) can hold the new file open for a
+        // moment, and replacing the fault file then fails; try again a few times.
+        let mut attempts = 0;
+        loop {
+            match std::fs::rename(&next, self.faults()) {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::PermissionDenied && attempts < 10 =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                result => break result.unwrap(),
+            }
+        }
     }
 
     fn trace(&self) -> PathBuf {
@@ -257,9 +275,13 @@ impl Lab {
         let stderr = std::fs::File::create(&log).unwrap();
         let args: Vec<String> = ["connect", "--mode", "user"].map(str::to_owned).to_vec();
         let mut command = self.env.command_with(&sim.agent_exe, &args);
+        // A group of its own, so that a test can stop the agent, or end it and its worker
+        // together.
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(windows)]
+        command.creation_flags(crate::agent_connect::group::LEADING_GROUP);
         command
-            // A group of its own, so that a test can end the agent and its worker together.
-            .process_group(0)
             .env("VCI_CONFIG_PATH", &sim.config)
             .env("NGR_J2534_DEFINITION_DIR", &sim.definitions)
             .env_remove("VCI_SERVICE_INSECURE_NO_AUTH")
@@ -293,12 +315,7 @@ impl Lab {
                 Ok(())
             });
         }
-        let child = command.spawn().unwrap();
-        Agent {
-            child: Some(child),
-            log,
-            leads_group: true,
-        }
+        Agent::leading_group(command.spawn().unwrap(), log)
     }
 
     /// Polls `ready` every 20 ms until it holds, panicking after [`LIMIT`] or when the agent
@@ -380,13 +397,27 @@ impl Lab {
     }
 
     /// Stops the server as a restart does: it stops listening and closes the agent's connection
-    /// (1001), and a [`StandIn`] takes its port. Answers when the stop began.
+    /// (1001), and a [`StandIn`] takes its port as soon as it is free. Answers when the stop
+    /// began. The port is claimed by binding it, not by probing it with a connect, which on
+    /// Windows takes about two seconds to be refused and would leave the agent's first redial
+    /// unanswered.
     async fn stop_server(&mut self) -> (Instant, StandIn) {
         let mut running = self.server.take().unwrap();
         let port = running.addr.port();
         let began = Instant::now();
-        running.begin_stop().await;
-        let stand_in = StandIn::bind(port).await;
+        running.signal_stop();
+        let stand_in = loop {
+            match StandIn::bind(port).await {
+                Ok(stand_in) => break stand_in,
+                Err(error) => {
+                    assert!(
+                        began.elapsed() < LIMIT,
+                        "port {port} still taken {LIMIT:?} after the stop: {error}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
         running.joined().await;
         (began, stand_in)
     }
@@ -523,10 +554,9 @@ struct StandIn {
 }
 
 impl StandIn {
-    async fn bind(port: u16) -> StandIn {
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-            .await
-            .unwrap();
+    /// Listens on `port`; fails while the server still listens there.
+    async fn bind(port: u16) -> std::io::Result<StandIn> {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
         let arrivals = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&arrivals);
         let task = tokio::spawn(async move {
@@ -535,11 +565,11 @@ impl StandIn {
                 drop(stream);
             }
         });
-        StandIn {
+        Ok(StandIn {
             port,
             arrivals,
             task,
-        }
+        })
     }
 
     fn arrivals(&self) -> Vec<Instant> {

@@ -155,11 +155,7 @@ impl Fixture {
             .stderr(stderr)
             .spawn()
             .unwrap();
-        Agent {
-            child: Some(child),
-            log,
-            leads_group: false,
-        }
+        Agent::alone(child, log)
     }
 
     fn is_connected(&self) -> bool {
@@ -561,17 +557,13 @@ impl Fixture {
 pub(crate) struct Agent {
     pub(crate) child: Option<Child>,
     pub(crate) log: std::path::PathBuf,
-    /// The agent is the leader of a process group of its own, which holds its worker: a drop and
-    /// [`Agent::kill_group`] end the whole group. Only Unix has process groups, so nothing reads
-    /// it elsewhere.
-    #[cfg_attr(
-        not(unix),
-        expect(
-            dead_code,
-            reason = "process groups are a Unix facility; only Unix reads it"
-        )
-    )]
-    pub(crate) leads_group: bool,
+    /// The agent leads a process group of its own, which holds its worker: on Unix a drop and
+    /// [`Agent::kill_group`] signal the group, and [`Agent::stop`] sends SIGINT to the agent; on
+    /// Windows the agent and its worker are in [`Agent::job`] as well, which a drop and
+    /// [`Agent::kill_group`] terminate, and [`Agent::stop`] sends Ctrl-Break to the group.
+    leads_group: bool,
+    #[cfg(windows)]
+    job: Option<group::Job>,
 }
 
 /// Sends SIGKILL to the process group `pid` leads.
@@ -590,13 +582,77 @@ fn kill_process_group(pid: u32) -> std::io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+#[path = "../../../j2534-0404-service/tests/common/job_object.rs"]
+mod job_object;
+
+/// The Windows side of an agent that leads its process group: the job object that holds the
+/// agent and the workers it starts, and the Ctrl-Break that stops the agent.
+#[cfg(windows)]
+pub(crate) mod group {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+
+    pub(crate) use super::job_object::{Job, start_in_job};
+
+    /// The creation flags of an agent that leads its group: `CREATE_NEW_PROCESS_GROUP`, so that
+    /// it leads a process group of its own, the target a Ctrl-Break can be sent to without
+    /// reaching the test process, and `CREATE_SUSPENDED`, so that [`start_in_job`] puts it in its
+    /// job object before it runs.
+    pub(crate) const LEADING_GROUP: u32 =
+        windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP
+            | windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+    /// Sends Ctrl-Break to the process group `pid` leads, which shares the test's console.
+    #[expect(
+        unsafe_code,
+        reason = "Win32 FFI with no safe std equivalent: sends a console control event (ADR-502)"
+    )]
+    pub(crate) fn ctrl_break(pid: u32) -> std::io::Result<()> {
+        // SAFETY: the call takes an event and a process group ID and touches no memory of ours.
+        if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) } == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl Agent {
+    /// An agent started as the test's direct child, in the test's process group.
+    pub(crate) fn alone(child: Child, log: std::path::PathBuf) -> Agent {
+        Agent {
+            child: Some(child),
+            log,
+            leads_group: false,
+            #[cfg(windows)]
+            job: None,
+        }
+    }
+
+    /// An agent started in a process group of its own (`process_group(0)` on Unix,
+    /// [`group::LEADING_GROUP`] on Windows), which on Windows this puts in a job object and
+    /// resumes.
+    pub(crate) fn leading_group(child: Child, log: std::path::PathBuf) -> Agent {
+        #[cfg(windows)]
+        let (child, job) = group::start_in_job(child);
+        Agent {
+            child: Some(child),
+            log,
+            leads_group: true,
+            #[cfg(windows)]
+            job: Some(job),
+        }
+    }
+
     pub(crate) fn log_text(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    /// Asks the agent to stop (SIGINT on Unix, a kill elsewhere) and waits for it to exit. The exit
-    /// status is `None` where the stop is a kill.
+    /// Asks the agent to stop and waits for it to exit: SIGINT on Unix, Ctrl-C's counterpart
+    /// Ctrl-Break on Windows for an agent that leads its group, a kill for any other agent there.
+    /// The exit status is `None` where the stop is a kill. Ctrl-Break reaches the agent's whole
+    /// group, a worker included, where SIGINT reaches the agent alone, so a test stops the agent
+    /// only once its jobs have ended.
     #[allow(
         unsafe_code,
         reason = "libc FFI with no safe std equivalent: `kill` sends a signal (ADR-502)"
@@ -614,8 +670,16 @@ impl Agent {
             };
             assert_eq!(result, 0);
         }
-        #[cfg(not(unix))]
-        child.kill().unwrap();
+        // An agent that already exited is not signalled: on Windows its group would then have no
+        // member, and the event could reach every process on the test's console.
+        #[cfg(windows)]
+        if child.try_wait().unwrap().is_none() {
+            if self.leads_group {
+                group::ctrl_break(child.id()).unwrap();
+            } else {
+                child.kill().unwrap();
+            }
+        }
         let deadline = Instant::now() + LIMIT;
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -629,7 +693,8 @@ impl Agent {
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         self.child = None;
-        cfg!(unix).then(|| status.code().expect("exited, not killed"))
+        let asked = cfg!(unix) || (cfg!(windows) && self.leads_group);
+        asked.then(|| status.code().expect("exited, not killed"))
     }
 
     /// Kills the process at once (SIGKILL on Unix) and waits for it, so that it sends and writes
@@ -640,18 +705,25 @@ impl Agent {
         child.wait().unwrap();
     }
 
-    /// Kills the process and everything it started (SIGKILL to its process group) and waits for
-    /// it, as a power loss would: the agent must have been started in a group of its own
-    /// (`leads_group`). If the group cannot be signalled the agent alone is killed and reaped
-    /// before the test fails.
-    #[cfg(unix)]
+    /// Kills the process and everything it started and waits for it, as a power loss would:
+    /// SIGKILL to its process group on Unix, the termination of its job object on Windows. The
+    /// agent must have been started by [`Agent::leading_group`]. If the group cannot be ended
+    /// the agent alone is killed and reaped before the test fails.
     pub(crate) fn kill_group(&mut self) {
         assert!(
             self.leads_group,
             "the agent was not started in a group of its own"
         );
         let mut child = self.child.take().unwrap();
-        if let Err(error) = kill_process_group(child.id()) {
+        #[cfg(unix)]
+        let ended = kill_process_group(child.id());
+        #[cfg(windows)]
+        let ended = self
+            .job
+            .as_ref()
+            .expect("a group's agent has a job")
+            .terminate();
+        if let Err(error) = ended {
             let _ = child.kill();
             let _ = child.wait();
             panic!("the kill of the agent's process group failed: {error}");
@@ -673,6 +745,13 @@ impl Drop for Agent {
             // is killed when its group cannot be.
             #[cfg(unix)]
             if self.leads_group && kill_process_group(child.id()).is_ok() {
+                let _ = child.wait();
+                return;
+            }
+            #[cfg(windows)]
+            if let Some(job) = &self.job
+                && job.terminate().is_ok()
+            {
                 let _ = child.wait();
                 return;
             }

@@ -578,11 +578,7 @@ impl Fixture {
             .stderr(stderr)
             .spawn()
             .unwrap();
-        Agent {
-            child: Some(child),
-            log,
-            leads_group: false,
-        }
+        Agent::alone(child, log)
     }
 
     fn ledger_file(&self) -> PathBuf {

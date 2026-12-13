@@ -534,7 +534,7 @@ printed, as `register` prints no argument value.
   process's short shutdown does not cut a ledger rewrite. An uploader that had already ended is
   not waited for or logged again. `Opened::check` (the key is the record's; the origin, audience
   and instruction key parse) runs before either task is spawned.
-- **A stop** is SIGINT or SIGTERM on Unix, and Ctrl-C or the console closing on Windows. The
+- **A stop** is SIGINT or SIGTERM on Unix, and Ctrl-C, Ctrl-Break or the console closing on Windows. The
   command then calls `Handle::stop` on the session, the intake and the uploader; the session sends
   Close 1001 on a live connection and its task, which releases both locks, is awaited, then the
   intake and the uploader, each for `STOP_BOUND`, and the command exits 0. The intake leaves a job

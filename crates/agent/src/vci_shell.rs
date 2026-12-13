@@ -618,6 +618,7 @@ mod tests {
 
     /// An existing directory made as the installer makes it: only its owner may write it, whatever
     /// the umask of the test run.
+    #[cfg(debug_assertions)]
     fn installer_dir(path: &Path) {
         std::fs::create_dir(path).unwrap();
         #[cfg(unix)]

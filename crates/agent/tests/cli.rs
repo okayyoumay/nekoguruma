@@ -576,6 +576,37 @@ fn a_run_refuses_an_installed_lock_dir_that_is_missing() {
     assert!(!missing.exists(), "the agent must not make the directory");
 }
 
+/// A run whose installation file names a `lock_dir` under a directory every user can write ends
+/// with 1 before any lock is taken (ADR-535). The message is fixed: it names no path from the
+/// installation file, which goes only to the operational log's `external` field.
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn a_run_refuses_an_installed_lock_dir_a_regular_user_can_replace() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new("lock-dir-untrusted");
+    let outer = temp.0.join("open-to-everyone");
+    let locks = outer.join("locks");
+    std::fs::create_dir_all(&locks).expect("lock directory");
+    std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    let file = installation_with_lock_dir(&temp.0.join("install"), &locks);
+    let mut agent = ngr_agent();
+    installation_file::point(&mut agent, &file);
+    let output = agent
+        .args(["run", "--vci", "test-vci", "--mode", "user", "--document"])
+        .arg(read_vin(&temp.0))
+        .arg("--workers")
+        .arg(&temp.0)
+        .output()
+        .expect("ngr-agent should run");
+    assert_fails_with(
+        &output,
+        "the installation file's lock_dir is not owned by the system, or it or a directory above it \
+         can be changed by a regular user",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("open-to-everyone"), "{stderr}");
+}
+
 /// An identification whose installation file names a `lock_dir` that is not there ends with 1
 /// before any lock is taken, and the agent does not make the directory (ADR-532).
 #[cfg(debug_assertions)]

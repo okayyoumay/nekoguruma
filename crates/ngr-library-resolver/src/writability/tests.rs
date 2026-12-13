@@ -204,17 +204,18 @@ mod unix {
         );
     }
 
-    /// A shared directory passes with any mode, sticky and world-writable included, while its
-    /// ancestors are still held to the container rule.
+    /// A shared directory passes sticky and world-writable, but not world-writable without the
+    /// sticky bit, and its ancestors are held to the same container rule.
     #[test]
-    fn shared_directory_is_judged_by_its_owner_and_its_ancestors() {
+    fn shared_directory_and_its_ancestors_are_judged_as_containers() {
         let t = tree();
         chmod(&t.dir, 0o1777);
         let r = check_shared_directory_with(&t.dir, &policy());
         assert!(r.is_ok(), "{r:?}");
         chmod(&t.dir, 0o777);
-        let r = check_shared_directory_with(&t.dir, &policy());
-        assert!(r.is_ok(), "{r:?}");
+        let e = check_shared_directory_with(&t.dir, &policy()).unwrap_err();
+        assert!(strictly_find(&e, &t.dir, Role::SharedDirectory), "{e}");
+        chmod(&t.dir, 0o1777);
         chmod(&t.base, 0o777);
         let e = check_shared_directory_with(&t.dir, &policy()).unwrap_err();
         assert_eq!(found(&Err(e.clone())).len(), 1, "{e}");

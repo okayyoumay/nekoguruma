@@ -19,7 +19,7 @@
 //! | `distribution_root_pem` | required: one P-256 public key in SPKI PEM form, parsed only and its fingerprint logged |
 //! | `profile` | optional: `local` (the default); `standard` is refused until it exists |
 //! | `startup` | optional: `explicit` or `auto`; `auto` for a device, `explicit` for a user; `explicit` with `device` is refused |
-//! | `lock_dir` | optional: an absolute path; the directory of the VCI locks, which must exist when a command resolves it, owned by the system under directories no regular user can change (ADR-532, ADR-535) |
+//! | `lock_dir` | optional: an absolute path with no `..` component; the directory of the VCI locks, which must exist when a command resolves it, owned by the system under directories no regular user can change (ADR-532, ADR-535) |
 //!
 //! An unknown key is refused. The first problem found decides, in this order: the syntax, an
 //! unknown key, then `mode`, `server_url`, `distribution_root_pem`, `profile`, `startup` and
@@ -442,6 +442,17 @@ fn parse_lock_dir(table: &toml::Table) -> Result<Option<PathBuf>, InstallationEr
         return Err(InstallationError::Invalid {
             key: "lock_dir",
             rule: "must be an absolute path",
+        });
+    }
+    // The owner check judges the path's components as written, and `..` would let the path name
+    // another directory than the one it walks (ADR-535).
+    if path
+        .components()
+        .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(InstallationError::Invalid {
+            key: "lock_dir",
+            rule: "must not contain a `..` component",
         });
     }
     Ok(Some(path.to_owned()))

@@ -9,8 +9,8 @@
 //! The caller decides what a finding means: device mode refuses the library, user mode warns.
 //!
 //! A shared directory ([`check_shared_directory_with`]), such as the agent's installed lock
-//! directory, is checked the same way except that the directory itself is judged by its owner
-//! alone: every account may create entries in it, and whoever checks it judges its mode.
+//! directory, is checked the same way, with the directory itself judged by the container rule:
+//! every account may add entries to it, but none may remove or replace what is in it.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -43,7 +43,7 @@ pub enum Role {
     /// A symbolic link or other reparse point met while resolving a path.
     Link,
     /// A directory every account may add entries to, such as a lock directory several agent
-    /// accounts share: only its owner is checked.
+    /// accounts share: it must be a directory, and is judged by the container rule.
     SharedDirectory,
 }
 
@@ -216,9 +216,9 @@ pub fn check_files_with(files: &[PathBuf], policy: &Policy) -> Result<(), Writab
     check_with_probe(&*probe(policy), None, files)
 }
 
-/// Checks the shared directory `dir` and its ancestors: `dir` must be a directory owned by a
-/// trusted owner, whatever its mode or ACL; each ancestor, and each link on the way, follows the
-/// naming-file rule for a container. All findings are collected.
+/// Checks the shared directory `dir` and its ancestors: `dir` must be a directory, and it, each
+/// ancestor and each link on the way follow the rule for a container (a sticky directory on Unix,
+/// add-only rights on Windows). All findings are collected.
 pub fn check_shared_directory_with(dir: &Path, policy: &Policy) -> Result<(), WritabilityError> {
     let mut walker = Walker {
         probe: &*probe(policy),

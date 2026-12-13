@@ -233,7 +233,7 @@ What the installation decides for this device (design 6.2, 6.5, 6.7; ADR-494) is
 | `distribution_root_pem` | Required: one P-256 public key in SPKI PEM form (design 11.1). Parsed only, its fingerprint is logged, and the agent holds the parsed key; nothing verifies against it before M6 |
 | `profile` | Optional: `local` (the default); `standard` is refused until it exists |
 | `startup` | Optional: `explicit` or `auto`; `auto` for a device and `explicit` for a user by default; `explicit` with `device` is refused |
-| `lock_dir` | Optional: an absolute path. When set, `run`, `identify` and `connect` take their VCI locks and the reprogramming slot in it; it must already be a directory, which the installer creates and the agent never does, owned by the system under directories no regular user can change ("Lock directory" under "Job guards", ADR-532, ADR-535) |
+| `lock_dir` | Optional: an absolute path with no `..` component. When set, `run`, `identify` and `connect` take their VCI locks and the reprogramming slot in it; it must already be a directory, which the installer creates and the agent never does, owned by the system under directories no regular user can change ("Lock directory" under "Job guards", ADR-532, ADR-535) |
 
 An unknown key is refused. The first problem found decides, in a fixed order: the syntax, an unknown key, then `mode`, `server_url`, `distribution_root_pem`, `profile`, `startup` and `lock_dir`.
 
@@ -2321,12 +2321,14 @@ state is open, "The order" under `connect`), and the agent never makes the direc
 resolved `LockDir` says the directory must exist, so a job that finds it removed later ends with
 "the lock directory ... is not an existing directory" (`GuardError::MissingDir`, which the guards
 return for such a take) instead of making it again. The directory must also be owned by a system owner (root; SYSTEM,
-BUILTIN\Administrators or TrustedInstaller on Windows), and every directory above it, and each link
-on the way, must pass design 7.2's container rule, as those above the installation file do
-(`ngr_library_resolver::check_shared_directory_with`, ADR-535): otherwise the command ends the same
-way, with "the installation file's lock_dir is not owned by the system, or a directory above it can
-be changed by a regular user" and the findings. Its own mode is not judged there; the guards judge
-it. The owners are the installation's (`installation::trusted_owners`): a debug build with the
+BUILTIN\Administrators or TrustedInstaller on Windows), and it, every directory above it and each
+link on the way must pass design 7.2's container rule, as those above the installation file do
+(`ngr_library_resolver::check_shared_directory_with`, ADR-535): no regular user may remove or
+replace what is in it (sticky on Unix; on Windows add-file and add-subdirectory rights only, no
+null DACL). Otherwise the command ends the same way, with the fixed message "the installation
+file's lock_dir is not owned by the system, or it or a directory above it can be changed by a
+regular user"; the findings, which name paths, go only to the operational log's `external` field.
+The owners are the installation's (`installation::trusted_owners`): a debug build with the
 installation file's location override also trusts its own user. The check runs when the directory
 is resolved, not on each take. Without a `lock_dir`, the default is `locks` in the state directory of the mode
 (ADR-511 item 12), the account's own, made private to the account when missing, so agents of

@@ -248,8 +248,8 @@ check no longer includes that file (ADR-285).
 
 `check_shared_directory_with` walks a directory that every account may add entries to, such as the
 agent's installed lock directory (ADR-535): the directory itself (`Role::SharedDirectory`) must be a
-directory (`NotADirectory` otherwise) and is judged by its owner alone, whatever its mode or ACL;
-its ancestors and the links on the way follow the container rule.
+directory (`NotADirectory` otherwise) and, like its ancestors and the links on the way, follows the
+container rule.
 
 `Resolved::naming_files()` is the definition file for `Source::Definition` and empty for
 `Source::Registry` (HKLM is trusted by premise, 7.2). The result is `Err(WritabilityError)` with

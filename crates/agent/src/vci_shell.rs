@@ -218,11 +218,13 @@ pub enum LockDirError {
     /// The installation file's `lock_dir` could not be examined.
     #[error("cannot examine the installation file's lock_dir: {0}")]
     InstalledUnreadable(#[source] std::io::Error),
-    /// The installation file's `lock_dir` belongs to an account the installation does not trust,
-    /// or a directory above it can be changed by one (ADR-535).
+    /// The installation file's `lock_dir`, or a directory or link above it, belongs to an
+    /// account the installation does not trust or can be changed by a regular user (ADR-535).
+    /// The text is fixed, since the findings name paths from the installation file (design 6.7);
+    /// [`resolve_lock_dir`] logs them in the operational log's `external` field.
     #[error(
-        "the installation file's lock_dir is not owned by the system, or a directory above it can \
-         be changed by a regular user: {0}"
+        "the installation file's lock_dir is not owned by the system, or it or a directory above \
+         it can be changed by a regular user"
     )]
     InstalledUntrusted(#[source] ngr_library_resolver::WritabilityError),
     /// The default directory could not be made.
@@ -280,8 +282,9 @@ impl From<PathBuf> for LockDir {
 /// installation file's `lock_dir` when `installed` has one, otherwise the default directory of
 /// `mode`. The installed directory must already be a directory (nothing is made, now or when a
 /// job takes its locks), owned by one of `owners` (the installation's,
-/// [`crate::installation::trusted_owners`]) under ancestors no other account can change; its own
-/// mode is the guards' to judge (ADR-535).
+/// [`crate::installation::trusted_owners`]), and neither it nor a directory or link above it may
+/// let another account remove or replace what is in it (design 7.2's container rule, ADR-535).
+/// A refusal is logged with its findings.
 pub fn resolve_lock_dir(
     mode: OperatingMode,
     installed: Option<&Path>,
@@ -310,8 +313,14 @@ fn resolve_lock_dir_from(
         }
         Err(error) => return Err(LockDirError::InstalledUnreadable(error)),
     }
-    ngr_library_resolver::check_shared_directory_with(dir, owners)
-        .map_err(LockDirError::InstalledUntrusted)?;
+    if let Err(findings) = ngr_library_resolver::check_shared_directory_with(dir, owners) {
+        tracing::error!(
+            external = crate::oplog::external(&findings),
+            "the installation file's lock_dir is refused: it is not owned by the system, or it or a \
+             directory above it can be changed by a regular user"
+        );
+        return Err(LockDirError::InstalledUntrusted(findings));
+    }
     Ok(LockDir {
         path: dir.to_owned(),
         must_exist: true,

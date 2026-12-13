@@ -1,7 +1,7 @@
 # ADR-528: A Cancelled Executing Primitive Stops at Its Next Wait and Writes Nothing More
 
 **Date:** 2026-12-07
-**Status:** Accepted (the open points on `CoptStopcomm` sparing an executing primitive and on clearing the transmit buffer settled by ADR-536)
+**Status:** Accepted (the last Consequence, on a `PDU_COPT_STOPCOMM` start marking an executing primitive, superseded by ADR-536, which also settles the transmit-buffer question)
 **Affects:** `crates/j2534-0404-service` (`events.rs`: `isotp_send`, the RC21/RC23 request-time wait, the `cancelled_cops` take step; `rpc_primitive.rs` comments), `docs/j2534-0404-architecture.md`, `docs/rpc-api-guide.md`; extends ADR-053 and corrects the note in ADR-087 that chunking the request-time sleep leaves send-receive timing unchanged
 
 ## Context

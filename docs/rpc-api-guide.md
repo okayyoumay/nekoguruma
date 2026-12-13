@@ -791,7 +791,7 @@ A ComPrimitive (COP) is a single communication operation on a CLL.
 | Type | Hex | Description |
 |------|-----|-------------|
 | `COPT_STARTCOMM` | 0x8001 | Send tester-present / start communication |
-| `COPT_STOPCOMM` | 0x8002 | Stop communication. It runs in queue order; when it completes, the link's other primitives, queued and executing, end `PDU_COPST_CANCELLED` (`j2534-0404-service`: ADR-536) |
+| `COPT_STOPCOMM` | 0x8002 | Stop communication. It runs in queue order; when it completes, the link's other primitives, queued and executing, end `PDU_COPST_CANCELLED`, except a TP2.0 broadcast-periodic one (`j2534-0404-service`: ADR-536) |
 | `COPT_UPDATEPARAM` | 0x8003 | Apply working-set ComParams to active set |
 | `COPT_SENDRECV` | 0x8004 | Send a message and wait for response |
 | `COPT_DELAY` | 0x8005 | Wait for a specified time |

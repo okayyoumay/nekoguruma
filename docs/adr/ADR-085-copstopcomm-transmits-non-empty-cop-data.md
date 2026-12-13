@@ -1,7 +1,7 @@
 # ADR-085: CoptStopcomm Non-Empty cop_data Transmits a Final Fire-and-Forget Message
 
 **Date:** 2026-07-14
-**Status:** Accepted
+**Status:** Accepted (the stop cancels the link's other primitives when it completes, ADR-536)
 **Affects:** `j2534-0404-service/src/service.rs`, `src/service/rpc_primitive.rs`,
 `src/service/events.rs`
 

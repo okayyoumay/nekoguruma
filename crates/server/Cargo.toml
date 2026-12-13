@@ -79,7 +79,7 @@ libc = "0.2"
 
 # Windows only: the kill-on-close job object that holds the object server child (ADR-491).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_JobObjects",
@@ -89,7 +89,7 @@ windows-sys = { version = "0.61", features = [
 # Windows only: the job object and the Ctrl-Break with which the end-to-end tests stop the agent
 # they start and end it with its worker (design 13.4).
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",

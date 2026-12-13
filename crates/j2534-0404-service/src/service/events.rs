@@ -9004,10 +9004,11 @@ async fn handle_send_recv(cycle: SendRecvCycle, ctx: &ChannelPollCtx) -> Option<
                             // (`handle_stop_comm`'s `tp20_connection = None`
                             // writeback) can complete after this COP was
                             // bound and queued but before this cycle actually
-                            // dispatches, escaping `CoptStopcomm`'s own
-                            // `cops_to_cancel` sweep entirely (that sweep only
-                            // cancels COPs already present in `primitives` at
-                            // the moment `CoptStopcomm` itself was called).
+                            // dispatches. The stop's own completion marks
+                            // every COP present in `primitives` then
+                            // (`mark_link_cops_cancelled_on_stop`, ADR-536),
+                            // so this check covers a COP that registered
+                            // after that mark.
                             // Re-read the CLL's CURRENT `tp20_connection`
                             // here, under this same lock, rather than trust
                             // the bind-time snapshot: drifted when this CLL
@@ -12723,11 +12724,10 @@ async fn handle_start_comm(
                 return;
             }
             J1939ClaimLoopOutcome::StopCommPending => unreachable!(
-                "ADR-180 Decision 24: LogicalLinkState::stop_comm_pending is only ever set \
-                 while comm_started == true (rpc_primitive.rs), and PDU_COPT_STARTCOMM is \
-                 rejected while comm_started is already true -- so this branch's own \
-                 Some(cop_handle) call into run_j1939_claim_loop can never observe it; only \
-                 run_j1939_reclaim_duties's cancel_cop = None call site can (see that \
+                "ADR-180 Decision 24, ADR-536: run_j1939_claim_loop honours \
+                 LogicalLinkState::stop_comm_pending only when cancel_cop is None, and this \
+                 call passes Some(cop_handle) -- only run_j1939_reclaim_duties's \
+                 cancel_cop = None call site can observe StopCommPending (see that \
                  function's own match arm)"
             ),
         }
@@ -14483,6 +14483,40 @@ async fn handle_start_comm(
     .await;
 }
 
+/// Marks every primitive of `cll_handle` other than the completed StopComm
+/// `stop_cop` as cancelled (ISO 22900-2:2022 8.4.17.2.1 g and 8.4.17.2.2:
+/// a completed stop cancels the link's remaining primitives, ADR-536).
+///
+/// Queued and executing primitives are treated alike: each consumer of
+/// `cancelled_cops` (the queue dequeue check, the receive loop's per-pass
+/// check, parked and cyclic dispatch, the held-item paths and the detached
+/// tier-2 registrant handling) ends the primitive with one
+/// `PduCopstCancelled`. The TP2.0 broadcast-periodic COP is spared: it is a
+/// live native periodic message with its own lifecycle (ADR-192). Primitives
+/// queued ahead of the stop have already run to their end (the queue is
+/// FIFO), so only the ones still alive here are marked.
+///
+/// Called only where `handle_stop_comm` clears `comm_started`, with
+/// `primitives` locked under the held `logical_links` guard.
+fn mark_link_cops_cancelled_on_stop(
+    link: &mut LogicalLinkState,
+    prims: &HashMap<u32, CopEntry>,
+    cll_handle: u32,
+    stop_cop: u32,
+) {
+    let broadcast_periodic_cop = link.tp20_broadcast_periodic.map(|p| p.cop_handle);
+    link.cancelled_cops.extend(
+        prims
+            .iter()
+            .filter(|&(&cop, entry)| {
+                entry.cll_handle == cll_handle
+                    && cop != stop_cop
+                    && Some(cop) != broadcast_periodic_cop
+            })
+            .map(|(&cop, _)| cop),
+    );
+}
+
 /// Processes `TxItem::StopComm` in the poll task:
 ///
 /// 1. Reads and clears `tester_present_state` from the link state (ADR-083):
@@ -14500,7 +14534,9 @@ async fn handle_start_comm(
 ///    phase (ADR-087) -- `0` (the default) stays receive-less. This step
 ///    runs strictly after step 1 (disarm) and strictly before step 3, per
 ///    ADR-085.
-/// 3. Clears `LogicalLinkState.comm_started`.
+/// 3. Clears `LogicalLinkState.comm_started` and, in the same critical
+///    section, marks every other primitive of the link cancelled
+///    ([`mark_link_cops_cancelled_on_stop`], ADR-536).
 /// 4. Emits `PduCllstOnline` and `PduCopstFinished`.
 async fn handle_stop_comm(
     cop_handle: u32,
@@ -15045,6 +15081,14 @@ async fn handle_stop_comm(
             {
                 link.comm_started = false;
                 link.stop_comm_pending = false;
+                // ADR-536: the stop has completed, so every other primitive
+                // of the link is cancelled now, in the same critical section
+                // that clears `comm_started`. `primitives` nests under the
+                // held `logical_links` guard (ADR-080/ADR-118 order).
+                {
+                    let prims = ctx.primitives.lock().await;
+                    mark_link_cops_cancelled_on_stop(link, &prims, cll_handle, cop_handle);
+                }
                 let connection = link.tp20_connection.take();
                 (true, connection)
             }
@@ -19226,3 +19270,9 @@ mod revert_hardware_to_live_active_locked_tests;
 #[cfg(test)]
 #[path = "events_handle_send_recv_api_fence_tests.rs"]
 mod handle_send_recv_api_fence_tests;
+
+/// `mark_link_cops_cancelled_on_stop`, the sweep a completed StopComm makes
+/// over its link's other primitives (ADR-536).
+#[cfg(test)]
+#[path = "events_mark_link_cops_cancelled_on_stop_tests.rs"]
+mod mark_link_cops_cancelled_on_stop_tests;

@@ -1352,11 +1352,10 @@ async fn delay_does_not_overtake_held_transmitting_item_under_error_suspend() {
     // A `CoptDelay` (non-transmitting, NOT an UpdateParam), queued behind it
     // -- must NOT overtake. (`CoptDelay` is used here rather than the
     // brief's literal "CoptStartcomm ... then an empty-data CoptStopcomm":
-    // `CoptStopcomm` cancels every OTHER queued primitive on the link as
-    // part of its own, unrelated semantics (`rpc_primitive.rs`, "Cancel all
-    // queued primitives for this link so they do not execute after StopComm
-    // is processed"), which would cancel the held transmitting item
-    // regardless of FIFO order and so cannot demonstrate this guard; and
+    // a completed `CoptStopcomm` cancels every OTHER primitive of the link as
+    // part of its own, unrelated semantics (ADR-536), which would cancel the
+    // held transmitting item regardless of FIFO order and so cannot
+    // demonstrate this guard; and
     // `CoptStartcomm`/`CoptStopcomm`'s call-time preconditions
     // (`comm_started` must be `false`/`true` respectively) are mutually
     // exclusive, so a not-yet-executed, still-held `CoptStartcomm` can never

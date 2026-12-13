@@ -532,7 +532,7 @@ pub(in crate::service) async fn emit_nonterminal_if_live(
 /// ADR-182 follow-up fix (Codex review round, PR #78; batch-cancel sites
 /// added in a later PR #78 edge-case-hunter follow-up): drains a possibly
 /// stale `cancelled_cops` mark for `cop_handle` once `primitives` no longer
-/// contains it. Shared by four call sites that each close one instance of
+/// contains it. Shared by three call sites that each close one instance of
 /// the same leak class, all stemming from a read-then-mark structure (two
 /// separate lock acquisitions, or a lookup separated from a later extend)
 /// racing the maintenance reap (`reap_expired_cyclic_registrants`):
@@ -541,8 +541,6 @@ pub(in crate::service) async fn emit_nonterminal_if_live(
 ///   `cancelled_cops.insert` -- covers the reap having already fully
 ///   finished (including the `primitives` removal) while that insert was
 ///   in flight.
-/// - `CoptStopcomm`'s cancel-all block (`rpc_primitive.rs`), right after its
-///   `cancelled_cops.extend` -- same race, batch form.
 /// - `PDU_IOCTL_CLEAR_TX_QUEUE`'s handler (`rpc_misc.rs`), right after its
 ///   `cancelled_cops.extend` -- same race, batch form.
 /// - `cancel_send_recv_cops_for_cll` (`events_j1939_claim.rs`), right after

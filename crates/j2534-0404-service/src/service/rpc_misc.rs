@@ -9847,8 +9847,7 @@ mod repeat_message_leak_tests {
 /// call-time `link.registrants` recheck (closing the gap where the earlier
 /// `detached_tier2_cops` snapshot could be stale relative to a tier-1 ->
 /// tier-2 migration landing before the extend), and the same
-/// `events::drain_cancelled_cop_if_finalized` batch drain loop
-/// `rpc_primitive.rs`'s `CoptStopcomm` cancel-all block also gained (see
+/// `events::drain_cancelled_cop_if_finalized` batch drain loop (see
 /// `docs/adr/ADR-182-cp-cyclic-resp-timeout-finite-receive-only-scope.md`'s
 /// Consequences section). The genuine reap race the drain loop guards
 /// against is covered at the loop-shape level in

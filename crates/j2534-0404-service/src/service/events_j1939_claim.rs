@@ -445,15 +445,14 @@ pub(super) enum J1939ClaimLoopOutcome {
     /// ADR-180 Decision 24 (round-27 correction to Decision 22, `design-
     /// advisor` consult, Codex review PR #72): a `PDU_COPT_STOPCOMM`
     /// against `cll_handle` set `LogicalLinkState::stop_comm_pending = true`
-    /// (`rpc_primitive.rs`) while this loop was running. Checked
-    /// unconditionally, both at the outer-loop top and inside the inner
-    /// wait loop's own per-tick check, regardless of whether `cancel_cop` is
-    /// `Some` or `None` -- `stop_comm_pending` is only ever set while
-    /// `comm_started == true`, and `CoptStartcomm` is rejected while
-    /// `comm_started` is already `true`, so `handle_start_comm`'s own
-    /// initial-claim call site (`cancel_cop = Some(cop_handle)`) can never
-    /// actually observe this variant; only `run_j1939_reclaim_duties`'s
-    /// spontaneous-reclaim call site (`cancel_cop = None`) can. Since
+    /// (`rpc_primitive.rs`) while this loop was running. Checked, both at
+    /// the outer-loop top and inside the inner wait loop's own per-tick
+    /// check, only when `cancel_cop` is `None`: a `PDU_COPT_STOPCOMM` cancels
+    /// nothing when it is started (ADR-536), so a client StartComm queued
+    /// ahead of it (`cancel_cop = Some(cop_handle)`) can run while
+    /// `stop_comm_pending` is set, and its claim runs on to its own end. Only
+    /// `run_j1939_reclaim_duties`'s spontaneous-reclaim call site
+    /// (`cancel_cop = None`) can therefore observe this variant. Since
     /// `stop_comm_pending` is only provisional until the StopComm actually
     /// runs, this function's own caller does not treat this as final: it
     /// re-arms this CLL's `j1939_reclaim_pending` entry (round-27 own-round
@@ -600,11 +599,13 @@ pub(super) async fn run_j1939_claim_loop(
                 l.channel_id == Some(ctx.channel_id) && l.connect_generation == connect_generation
             });
             // ADR-180 Decision 24: read in the SAME `logical_links`
-            // acquisition as `cancelled`/`stale` above, unconditionally
-            // (see [`J1939ClaimLoopOutcome::StopCommPending`]'s own doc
-            // comment for why this is safe to check regardless of which
-            // call site reached this loop).
-            let stop_comm_pending = links.get(&cll_handle).is_some_and(|l| l.stop_comm_pending);
+            // acquisition as `cancelled`/`stale` above, and only for the
+            // spontaneous reclaim (`cancel_cop` is `None`): a client
+            // StartComm queued ahead of a StopComm claims on, since that
+            // stop cancels nothing at start (ADR-536; see
+            // [`J1939ClaimLoopOutcome::StopCommPending`]).
+            let stop_comm_pending =
+                cancel_cop.is_none() && links.get(&cll_handle).is_some_and(|l| l.stop_comm_pending);
             (cancelled, stale, stop_comm_pending)
         };
         if was_cancelled {
@@ -995,7 +996,8 @@ pub(super) async fn run_j1939_claim_loop(
                     l.channel_id == Some(ctx.channel_id)
                         && l.connect_generation == connect_generation
                 });
-                let stop_comm_pending = links.get(&cll_handle).is_some_and(|l| l.stop_comm_pending);
+                let stop_comm_pending = cancel_cop.is_none()
+                    && links.get(&cll_handle).is_some_and(|l| l.stop_comm_pending);
                 (cancelled, stale, stop_comm_pending)
             };
             if was_cancelled {
@@ -2090,7 +2092,7 @@ pub(super) async fn cancel_send_recv_cops_for_cll(
         // ADR-182 follow-up fix (Codex review round, PR #78; one of the
         // sibling sites of the same fix, added in a later PR #78
         // edge-case-hunter follow-up): same read-then-mark race as
-        // `rpc_cancel_com_primitive` / `CoptStopcomm`'s cancel-all block /
+        // `rpc_cancel_com_primitive` /
         // `PDU_IOCTL_CLEAR_TX_QUEUE`'s handler -- `reap_expired_cyclic_
         // registrants`'s own former late drain was folded into
         // `emit_terminal_if_live` itself by the PR #78 edge-case-hunter

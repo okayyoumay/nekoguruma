@@ -14496,6 +14496,12 @@ async fn handle_start_comm(
 /// queued ahead of the stop have already run to their end (the queue is
 /// FIFO), so only the ones still alive here are marked.
 ///
+/// Items of the swept set that sit in `tx_held` are taken out of it and their
+/// handles returned: while the queue stays blocked nothing would dequeue them
+/// to end them, so the caller ends them (`PduCopstCancelled`) once the locks
+/// are released. Held items that were not swept (started after the stop
+/// completed) stay.
+///
 /// Called only where `handle_stop_comm` clears `comm_started`, with
 /// `primitives` locked under the held `logical_links` guard.
 fn mark_link_cops_cancelled_on_stop(
@@ -14503,18 +14509,26 @@ fn mark_link_cops_cancelled_on_stop(
     prims: &HashMap<u32, CopEntry>,
     cll_handle: u32,
     stop_cop: u32,
-) {
+) -> Vec<u32> {
     let broadcast_periodic_cop = link.tp20_broadcast_periodic.map(|p| p.cop_handle);
-    link.cancelled_cops.extend(
-        prims
-            .iter()
-            .filter(|&(&cop, entry)| {
-                entry.cll_handle == cll_handle
-                    && cop != stop_cop
-                    && Some(cop) != broadcast_periodic_cop
-            })
-            .map(|(&cop, _)| cop),
-    );
+    let swept: HashSet<u32> = prims
+        .iter()
+        .filter(|&(&cop, entry)| {
+            entry.cll_handle == cll_handle && cop != stop_cop && Some(cop) != broadcast_periodic_cop
+        })
+        .map(|(&cop, _)| cop)
+        .collect();
+    link.cancelled_cops.extend(swept.iter().copied());
+    let mut held_cancelled = Vec::new();
+    link.tx_held.retain(|item| {
+        let cop = item.handles().0;
+        let is_swept = swept.contains(&cop);
+        if is_swept {
+            held_cancelled.push(cop);
+        }
+        !is_swept
+    });
+    held_cancelled
 }
 
 /// Processes `TxItem::StopComm` in the poll task:
@@ -15072,7 +15086,7 @@ async fn handle_stop_comm(
     // must already be held before that inspection for the serialization to
     // close the race.
     let mut chans = ctx.service.shared_channels.lock().await;
-    let (still_on_this_channel, tp20_connection) = {
+    let (still_on_this_channel, tp20_connection, held_cancelled) = {
         let mut links = ctx.logical_links.lock().await;
         match links.get_mut(&cll_handle) {
             Some(link)
@@ -15085,14 +15099,14 @@ async fn handle_stop_comm(
                 // of the link is cancelled now, in the same critical section
                 // that clears `comm_started`. `primitives` nests under the
                 // held `logical_links` guard (ADR-080/ADR-118 order).
-                {
+                let held_cancelled = {
                     let prims = ctx.primitives.lock().await;
-                    mark_link_cops_cancelled_on_stop(link, &prims, cll_handle, cop_handle);
-                }
+                    mark_link_cops_cancelled_on_stop(link, &prims, cll_handle, cop_handle)
+                };
                 let connection = link.tp20_connection.take();
-                (true, connection)
+                (true, connection, held_cancelled)
             }
-            _ => (false, None),
+            _ => (false, None, Vec::new()),
         }
     };
     // ADR-190/Phase 7 Stage 7b section 4: a passive-arm's own connection
@@ -15126,6 +15140,26 @@ async fn handle_stop_comm(
         .await;
         return;
     }
+
+    // ADR-536: the swept primitives that were parked in `tx_held` never reach
+    // the poll task's dequeue check while the queue stays blocked, so they end
+    // here, each by whichever side removes it from `primitives` first. The
+    // marks left on detached receive-only registrants are taken now too, so
+    // that a frame in the first tick after this stop does not reach one as a
+    // result.
+    for cop in held_cancelled {
+        emit_terminal_if_live(
+            &ctx.primitives,
+            &ctx.logical_links,
+            &ctx.subscriptions,
+            &ctx.service.terminal_cops,
+            cll_handle,
+            cop,
+            PduComPrimitiveStatus::PduCopstCancelled,
+        )
+        .await;
+    }
+    reap_cancelled_detached_registrants(ctx).await;
 
     if tp20_teardown.is_some() {
         // Codex review finding (PR #97): a repeat message slot started

@@ -4843,14 +4843,10 @@ impl J2534Service {
                 // cop_data preserves the pre-ADR-085 behavior exactly: no
                 // transmit, no receive, no resolution.
                 //
-                // Resolved BEFORE the queued-primitives cancellation below: a
-                // synchronous rejection here (oversized/malformed cop_data)
-                // must leave every other queued ComPrimitive on this link
-                // untouched, exactly as a rejected CoptStopcomm today leaves
-                // the link's comm_started state untouched (Codex-review fix
-                // -- an earlier version resolved this after cancellation,
-                // so a rejected call still cancelled sibling COPs it never
-                // actually superseded).
+                // A synchronous rejection here (oversized/malformed
+                // cop_data) leaves the stop unqueued and `stop_comm_pending`
+                // rolled back, so the link's comm_started state and every
+                // other primitive stay untouched.
                 let tx: Option<Box<OneShotCommTx>> = if request.cop_data.is_empty() {
                     None
                 } else {
@@ -6606,6 +6602,34 @@ mod reserve_tp20_broadcast_periodic_tests {
                 pending_clear_generation: 0,
             }),
             "the None-sentinel reservation should be written"
+        );
+    }
+
+    /// ADR-536: a StopComm completing while this start was in flight marked
+    /// the start's handle cancelled; publishing the reservation drops that
+    /// mark (and only that one), so the live message never reports Cancelled.
+    #[tokio::test]
+    async fn reserving_drops_the_start_s_own_stray_cancel_mark_only() {
+        let generation = 5;
+        let service = service_with_one_link(generation, false).await;
+        {
+            let mut links = service.logical_links.lock().await;
+            let link = links.get_mut(&TEST_HANDLE).unwrap();
+            link.connected = true;
+            link.channel_id = Some(j2534_0404::ChannelId(42));
+            link.cancelled_cops.extend([TEST_COP_HANDLE, 201]);
+        }
+
+        service
+            .reserve_tp20_broadcast_periodic(TEST_HANDLE, TEST_COP_HANDLE, generation)
+            .await
+            .expect("the reservation should succeed");
+
+        let links = service.logical_links.lock().await;
+        assert_eq!(
+            links.get(&TEST_HANDLE).unwrap().cancelled_cops,
+            HashSet::from([201]),
+            "the reserved start's own mark goes; another primitive's mark stays"
         );
     }
 

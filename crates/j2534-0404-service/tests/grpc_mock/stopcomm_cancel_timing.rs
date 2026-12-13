@@ -277,8 +277,10 @@ async fn a_send_receive_started_after_the_stop_is_cancelled_when_it_completes() 
     server.shutdown().await;
 }
 
-/// A cyclic send-receive that is already running when the stop is started goes
-/// on until the stop completes, then ends cancelled and writes nothing more.
+/// A cyclic send-receive that is already running when the stop is started is
+/// not cancelled while the stop is still pending (here, waiting for its
+/// answer); it ends cancelled only once the stop has finished, and writes
+/// nothing more.
 #[tokio::test]
 #[serial]
 async fn a_cyclic_send_receive_is_cancelled_when_the_stop_completes() {
@@ -288,16 +290,24 @@ async fn a_cyclic_send_receive_is_cancelled_when_the_stop_completes() {
 
     let cyclic = start_read(&mut client, cll, 100, -1, 0).await;
     wait_for_written_count(&server, MOCK_CHANNEL_ID, 2).await;
-    let stop = start_stop(&mut client, cll, false).await;
+    let stop = start_stop(&mut client, cll, true).await;
 
-    let mut seen = terminals_of(&mut events, &[cyclic, stop], 2, 3000).await;
-    seen.sort_by_key(|&(cop, _)| cop);
-    let mut expected = vec![
-        (cyclic.cop_handle, PduComPrimitiveStatus::PduCopstCancelled),
-        (stop.cop_handle, PduComPrimitiveStatus::PduCopstFinished),
-    ];
-    expected.sort_by_key(|&(cop, _)| cop);
-    assert_eq!(seen, expected);
+    let early = terminals_of(&mut events, &[cyclic, stop], 1, 400).await;
+    assert!(
+        early.is_empty(),
+        "nothing may end while the stop waits for its answer, got {early:?}"
+    );
+    inject_answer(&server, 0xC2);
+
+    let seen = terminals_of(&mut events, &[cyclic, stop], 2, 3000).await;
+    assert_eq!(
+        seen,
+        vec![
+            (stop.cop_handle, PduComPrimitiveStatus::PduCopstFinished),
+            (cyclic.cop_handle, PduComPrimitiveStatus::PduCopstCancelled),
+        ],
+        "the stop finishes, then the cyclic send is cancelled"
+    );
 
     let written_at_end = server.backdoor.written_count(MOCK_CHANNEL_ID);
     let later = terminals_of(&mut events, &[cyclic, stop], 1, 500).await;
@@ -309,6 +319,108 @@ async fn a_cyclic_send_receive_is_cancelled_when_the_stop_completes() {
         server.backdoor.written_count(MOCK_CHANNEL_ID),
         written_at_end,
         "the cancelled cyclic send must write nothing after it ended"
+    );
+
+    drop(events);
+    server.shutdown().await;
+}
+
+/// A cyclic send-receive with no cycle time is put back in the queue after
+/// each cycle, so it sits behind the stop; it ends cancelled when the stop has
+/// completed, and writes nothing after that.
+#[tokio::test]
+#[serial]
+async fn a_cyclic_send_receive_without_cycle_time_is_cancelled_behind_the_stop() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let (cll, mut events) = started_link(&server, &mut client).await;
+
+    let cyclic = start_read(&mut client, cll, 0, -1, 0).await;
+    wait_for_written_count(&server, MOCK_CHANNEL_ID, 2).await;
+    let stop = start_stop(&mut client, cll, false).await;
+
+    let seen = terminals_of(&mut events, &[cyclic, stop], 2, 3000).await;
+    assert_eq!(
+        seen,
+        vec![
+            (stop.cop_handle, PduComPrimitiveStatus::PduCopstFinished),
+            (cyclic.cop_handle, PduComPrimitiveStatus::PduCopstCancelled),
+        ],
+        "the stop finishes, then the re-queued cyclic send is cancelled"
+    );
+    let written_at_end = server.backdoor.written_count(MOCK_CHANNEL_ID);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        server.backdoor.written_count(MOCK_CHANNEL_ID),
+        written_at_end,
+        "the cancelled cyclic send must write nothing after it ended"
+    );
+
+    drop(events);
+    server.shutdown().await;
+}
+
+/// A detached receive-only IS-CYCLIC primitive delivers answers until the stop
+/// completes, ends cancelled before the stop's `Finished`, and delivers no
+/// `ResultData` after it.
+#[tokio::test]
+#[serial]
+async fn a_receive_only_cyclic_registrant_is_cancelled_when_the_stop_completes() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let (cll, mut events) = started_link(&server, &mut client).await;
+
+    let monitor = start_read(&mut client, cll, 0, 0, -1).await;
+    // The poll task takes the primitive up and detaches it as a registrant.
+    let mut executing = false;
+    for _ in 0..200 {
+        executing = client
+            .get_status(vci_service_interface::GetStatusRequest {
+                handle: Some(vci_service_interface::get_status_request::Handle::CopHandle(monitor)),
+            })
+            .await
+            .expect("get_status should succeed")
+            .into_inner()
+            .status
+            == Some(vci_service_interface::status_response::Status::CopStatus(
+                PduComPrimitiveStatus::PduCopstExecuting as i32,
+            ));
+        if executing {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(executing, "the receive-only primitive should be executing");
+
+    inject_answer(&server, 0x62);
+    assert!(
+        wait_for_event(&mut events, 2000, |item| matches!(
+            item.data,
+            Some(event_item::Data::ResultData(_))
+        ))
+        .await,
+        "an answer before the stop is delivered"
+    );
+
+    let stop = start_stop(&mut client, cll, false).await;
+    let seen = terminals_of(&mut events, &[monitor, stop], 2, 3000).await;
+    assert_eq!(
+        seen,
+        vec![
+            (monitor.cop_handle, PduComPrimitiveStatus::PduCopstCancelled),
+            (stop.cop_handle, PduComPrimitiveStatus::PduCopstFinished),
+        ],
+        "the registrant is cancelled when the stop completes, not after it"
+    );
+
+    inject_answer(&server, 0x62);
+    assert!(
+        !wait_for_event(&mut events, 400, |item| matches!(
+            item.data,
+            Some(event_item::Data::ResultData(_))
+        ))
+        .await,
+        "no ResultData may reach the cancelled registrant after the stop"
     );
 
     drop(events);

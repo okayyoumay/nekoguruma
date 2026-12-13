@@ -2426,8 +2426,7 @@ mod tests {
     /// Builds a full `ChannelPollCtx` (a real mock-library-backed
     /// `J2534Api0404`, a cheap `J2534Service` clone, and fresh per-channel
     /// gap-timing state) around one `primitives`/`logical_links` pair --
-    /// mirrors `rpc_primitive.rs::copt_stopcomm_cancel_all_cancelled_cops_
-    /// tests::service_with_a_started_link`'s construction shape. No device
+    /// built from a mock-library-backed API. No device
     /// open or channel connect is needed: `cancel_send_recv_cops_for_cll`
     /// only ever reads `ctx.primitives`/`ctx.logical_links`, never
     /// `ctx.api`/`ctx.service`, so both are populated with inert values.
@@ -2515,17 +2514,15 @@ mod tests {
     /// throughout the call, so the new drain loop's per-cop
     /// `drain_cancelled_cop_if_finalized` check sees it still present and
     /// leaves its freshly-inserted `cancelled_cops` mark alone -- mirrors
-    /// `rpc_primitive.rs::copt_stopcomm_cancel_all_cancelled_cops_tests::
-    /// leaves_a_still_live_queued_cops_mark_in_place` and `rpc_misc.rs::
-    /// ioctl_clear_tx_queue_cancelled_cops_tests`'s own equivalent case for
-    /// the other two batch-cancel sites.
+    /// `rpc_misc.rs::ioctl_clear_tx_queue_cancelled_cops_tests`'s own
+    /// equivalent case for the other batch-cancel site.
     ///
     /// The genuine race this drain loop guards against -- the maintenance
     /// reap (`reap_expired_cyclic_registrants`) fully finishing this cop,
     /// including its `primitives` removal, in the gap between this
     /// function's own `primitives` read and its `cancelled_cops.extend` --
     /// is understood to be structurally infeasible to reproduce
-    /// deterministically here too, same as the other four sites: this
+    /// deterministically here too, same as the other batch-cancel site: this
     /// function only ever runs against a full `ChannelPollCtx` from inside
     /// the poll-task pipeline, with no test-only pause hook to land the reap
     /// inside that narrow window. See `events_drain_cancelled_cop_if_

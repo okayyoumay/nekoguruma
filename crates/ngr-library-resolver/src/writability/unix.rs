@@ -14,7 +14,7 @@ const STICKY: u32 = 0o1000;
 /// The reasons an entry fails, from its owner, mode and role.
 ///
 /// A link is checked for its owner only: its own mode is meaningless and the target is walked
-/// separately. A container directory (`Role::Directory`) may be sticky, which keeps others from
+/// separately. So is a shared directory, which every account may write to by design. A container directory (`Role::Directory`) may be sticky, which keeps others from
 /// replacing what is in it; the library's own directory may not, since an add-only directory is
 /// not enough there.
 pub(super) fn reasons(owner: u32, mode: u32, role: Role, trusted: &[u32]) -> Vec<Reason> {
@@ -22,7 +22,7 @@ pub(super) fn reasons(owner: u32, mode: u32, role: Role, trusted: &[u32]) -> Vec
     if !trusted.contains(&owner) {
         out.push(Reason::UnprivilegedOwner(format!("uid {owner}")));
     }
-    if role == Role::Link {
+    if matches!(role, Role::Link | Role::SharedDirectory) {
         return out;
     }
     let sticky_ok = role == Role::Directory && mode & STICKY != 0;
@@ -110,6 +110,16 @@ mod tests {
     fn link_is_checked_for_its_owner_only() {
         assert!(reasons(0, 0o777, Role::Link, ROOT).is_empty());
         assert_eq!(reasons(5, 0o777, Role::Link, ROOT).len(), 1);
+    }
+
+    #[test]
+    fn shared_directory_is_checked_for_its_owner_only() {
+        assert!(reasons(0, 0o1777, Role::SharedDirectory, ROOT).is_empty());
+        assert!(reasons(0, 0o777, Role::SharedDirectory, ROOT).is_empty());
+        assert_eq!(
+            reasons(1000, 0o1777, Role::SharedDirectory, ROOT),
+            [Reason::UnprivilegedOwner("uid 1000".to_owned())]
+        );
     }
 
     #[test]

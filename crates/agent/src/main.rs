@@ -1256,8 +1256,12 @@ fn vci_shell(
     // (ADR-532).
     let locks = match locks {
         Some(dir) => dir.into(),
-        None => agent::vci_shell::resolve_lock_dir(mode, installed_locks)
-            .map_err(|error| error.to_string())?,
+        None => agent::vci_shell::resolve_lock_dir(
+            mode,
+            installed_locks,
+            &agent::installation::trusted_owners(),
+        )
+        .map_err(|error| error.to_string())?,
     };
     let workers = match workers {
         Some(dir) => dir,

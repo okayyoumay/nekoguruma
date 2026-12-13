@@ -61,6 +61,8 @@ fn write_mask(role: Role) -> u32 {
     match role {
         // Adding files or subdirectories to a container is accepted; removing from it is not.
         Role::Directory => COMMON_WRITE | FILE_DELETE_CHILD,
+        // Not asked: `reasons` checks a shared directory's owner only.
+        Role::SharedDirectory => 0,
         Role::LibraryDirectory => {
             COMMON_WRITE | FILE_DELETE_CHILD | FILE_WRITE_DATA | FILE_APPEND_DATA
         }
@@ -80,6 +82,10 @@ pub(super) fn reasons(
     let mut out = Vec::new();
     if !is_trusted(owner) {
         out.push(Reason::UnprivilegedOwner(owner.to_owned()));
+    }
+    // Every account may write to a shared directory by design; only its owner is checked.
+    if role == Role::SharedDirectory {
+        return out;
     }
     let Some(dacl) = dacl else {
         out.push(Reason::NullDacl);
@@ -417,6 +423,21 @@ mod tests {
         ] {
             assert!(check(SYSTEM, Some(&dacl), role).is_empty(), "{role}");
         }
+    }
+
+    #[test]
+    fn shared_directory_is_checked_for_its_owner_only() {
+        let everyone_writes = [allow(USERS, 0x1f_01ff)];
+        assert!(check(SYSTEM, Some(&everyone_writes), Role::SharedDirectory).is_empty());
+        assert!(check(SYSTEM, None, Role::SharedDirectory).is_empty());
+        assert_eq!(
+            check(
+                "S-1-5-21-1-2-3-1001",
+                Some(&everyone_writes),
+                Role::SharedDirectory
+            ),
+            [Reason::UnprivilegedOwner("S-1-5-21-1-2-3-1001".to_owned())]
+        );
     }
 
     #[test]

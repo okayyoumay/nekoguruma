@@ -233,7 +233,7 @@ What the installation decides for this device (design 6.2, 6.5, 6.7; ADR-494) is
 | `distribution_root_pem` | Required: one P-256 public key in SPKI PEM form (design 11.1). Parsed only, its fingerprint is logged, and the agent holds the parsed key; nothing verifies against it before M6 |
 | `profile` | Optional: `local` (the default); `standard` is refused until it exists |
 | `startup` | Optional: `explicit` or `auto`; `auto` for a device and `explicit` for a user by default; `explicit` with `device` is refused |
-| `lock_dir` | Optional: an absolute path. When set, `run`, `identify` and `connect` take their VCI locks and the reprogramming slot in it; it must already be a directory, which the installer creates and the agent never does ("Lock directory" under "Job guards", ADR-532) |
+| `lock_dir` | Optional: an absolute path. When set, `run`, `identify` and `connect` take their VCI locks and the reprogramming slot in it; it must already be a directory, which the installer creates and the agent never does, owned by the system under directories no regular user can change ("Lock directory" under "Job guards", ADR-532, ADR-535) |
 
 An unknown key is refused. The first problem found decides, in a fixed order: the syntax, an unknown key, then `mode`, `server_url`, `distribution_root_pem`, `profile`, `startup` and `lock_dir`.
 
@@ -501,8 +501,8 @@ printed, as `register` prints no argument value.
      agent), or a directory that cannot be used, is exit 3;
   11. the VCI lookup (`RegisteredVcis`, "Job guards" below): the lock directory, resolved by
      `vci_shell::resolve_lock_dir` (ADR-532), and the `workers` directory next to the executable.
-     An installation file's `lock_dir` that is not an existing directory is exit 1, with the fixed
-     message about the installer; one that cannot be examined, or a default directory that cannot
+     An installation file's `lock_dir` that is not an existing directory, or that fails the owner
+     check (ADR-535), is exit 1, with a fixed message; one that cannot be examined, or a default directory that cannot
      be made, is exit 3. It comes after the steps above, so their statuses stand, and before the
      key store, any lock a job takes, any worker and any connection;
   12. the agent key through `agent::identity::agent_key` (create once). A key this run had to
@@ -557,7 +557,7 @@ printed, as `register` prints no argument value.
 | Exit status | Meaning |
 |---|---|
 | 0 | Stopped by a signal |
-| 1 | The installation file is absent, refused, not readable by the agent's account, not valid or for the other mode; not registered; register again (a record for another server than the installation file's, a key just created, a key that is not the record's, a record that reads but is not valid, an outbox file, an issue-time mark file, a received-jobs ledger, an upload ledger or an outcome record that is corrupt at start, or an outbox or received-jobs ledger that is corrupt when a poisoned one is opened again); the installation file's `lock_dir` is not an existing directory; no key store (a release build, a build or mode without one, wrong debug variables); the stop handlers cannot be installed; the session ended without a stop |
+| 1 | The installation file is absent, refused, not readable by the agent's account, not valid or for the other mode; not registered; register again (a record for another server than the installation file's, a key just created, a key that is not the record's, a record that reads but is not valid, an outbox file, an issue-time mark file, a received-jobs ledger, an upload ledger or an outcome record that is corrupt at start, or an outbox or received-jobs ledger that is corrupt when a poisoned one is opened again); the installation file's `lock_dir` is not an existing directory, or is not owned by the system or lies under a directory a regular user can change; no key store (a release build, a build or mode without one, wrong debug variables); the stop handlers cannot be installed; the session ended without a stop |
 | 2 | Invalid command line |
 | 3 | The installation file cannot be read for a reason other than a refusal of access, the key store is unavailable (Linux device mode: a credential that is a symlink, a FIFO or unreadable, or a missing credential directory; the unit then restarts every 10 seconds), another session or a registration is running, a lock cannot be taken, the state directory or the identity directory is unusable, the creation lock cannot be opened, the registration record cannot be read for an I/O reason, the outbox is open elsewhere or cannot be opened, the issue-time mark is open elsewhere or cannot be read, the received-jobs ledger is open elsewhere or cannot be read, the upload ledger is open elsewhere or cannot be opened, the outcome record is open elsewhere or cannot be read, the object cache is open elsewhere or cannot be opened, the installation file's `lock_dir` cannot be examined, or the default lock directory cannot be made |
 | 4 | The agent key is present and cannot be used (it is not replaced) |
@@ -2241,7 +2241,7 @@ log's path and the worker's end on stderr, and the intake logs them in the opera
   `VciShellError::AmbiguousVci`; the library file is not checked until the worker launches, which
   fails as `VciShellError::Launch`. `RegisteredVcis::with_locks(locks)` gives it the `workers`
   directory next to the executable, which is only read, and the lock directory
-  `vci_shell::resolve_lock_dir(mode, installed)` returned, as a `LockDir`: the one function
+  `vci_shell::resolve_lock_dir(mode, installed, owners)` returned, as a `LockDir`: the one function
   `connect`, `run` and `identify` all resolve it with, and the only way to a `LockDir` that must
   already exist (ADR-532, "Lock directory" under "Job guards"). A `LockDir` made from a plain
   path (`From<PathBuf>`: the default directory, a debug `--locks`, tests) is made by the guards
@@ -2320,7 +2320,15 @@ fault of the installation file; `connect` lists it with them, and resolves it af
 state is open, "The order" under `connect`), and the agent never makes the directory: the
 resolved `LockDir` says the directory must exist, so a job that finds it removed later ends with
 "the lock directory ... is not an existing directory" (`GuardError::MissingDir`, which the guards
-return for such a take) instead of making it again. Without a `lock_dir`, the default is `locks` in the state directory of the mode
+return for such a take) instead of making it again. The directory must also be owned by a system owner (root; SYSTEM,
+BUILTIN\Administrators or TrustedInstaller on Windows), and every directory above it, and each link
+on the way, must pass design 7.2's container rule, as those above the installation file do
+(`ngr_library_resolver::check_shared_directory_with`, ADR-535): otherwise the command ends the same
+way, with "the installation file's lock_dir is not owned by the system, or a directory above it can
+be changed by a regular user" and the findings. Its own mode is not judged there; the guards judge
+it. The owners are the installation's (`installation::trusted_owners`): a debug build with the
+installation file's location override also trusts its own user. The check runs when the directory
+is resolved, not on each take. Without a `lock_dir`, the default is `locks` in the state directory of the mode
 (ADR-511 item 12), the account's own, made private to the account when missing, so agents of
 one mode on a device share it and a device-mode service and a user-mode run do not. A debug
 build's `--locks` replaces either for `run` and `identify`. A device whose agents run as several

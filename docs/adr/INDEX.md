@@ -521,9 +521,10 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-529](ADR-529-the-database-tests-copy-a-template-cluster-made-once-per-installation.md) | The Database Tests Copy a Template Cluster Made Once per Installation | Accepted (items 1 and 3 refined by ADR-530: the template has 1 MB WAL segments and only the `postgres` database) | `crates/ngr-server-harness`, `crates/server/tests/postgres/`; refines ADR-458 item 9 |
 | [ADR-530](ADR-530-the-template-cluster-holds-only-the-postgres-database-with-1-mb-wal-segments.md) | The Template Cluster Holds Only the `postgres` Database, with 1 MB WAL Segments | Accepted | `crates/ngr-server-harness`, `crates/server/tests/postgres/`; refines ADR-529 items 1 and 3 |
 | [ADR-531](ADR-531-a-job-generation-starts-at-most-8-uploads-of-a-kind.md) | A Job's Generation Starts at Most 8 Uploads of a Kind | Accepted | design 14.3, `crates/server` (`uploads.rs`), `db/`, `api/openapi.yaml`; amends ADR-526 items 1 and 3 |
-| [ADR-532](ADR-532-the-installed-lock-dir-is-the-agents-lock-directory-and-locks-is-debug-only.md) | The Installed `lock_dir` Is the Agent's Lock Directory, and `--locks` Is Debug-Only | Accepted | design 6.7, 8.8, `crates/agent`; amends ADR-494 and ADR-511 item 12 |
+| [ADR-532](ADR-532-the-installed-lock-dir-is-the-agents-lock-directory-and-locks-is-debug-only.md) | The Installed `lock_dir` Is the Agent's Lock Directory, and `--locks` Is Debug-Only | Accepted (the Consequence that the owner is not checked superseded by ADR-535) | design 6.7, 8.8, `crates/agent`; amends ADR-494 and ADR-511 item 12 |
 | [ADR-533](ADR-533-a-server-pass-aborts-unfinished-uploads-older-than-24-hours-that-no-live-row-names.md) | A Server Pass Aborts Unfinished Uploads Older Than 24 Hours That No Live Row Names | Accepted | design 14.3, `crates/server` (`uploads`); details ADR-493 item 8 and ADR-526 |
 | [ADR-534](ADR-534-the-server-signs-the-artifacts-recorded-software-version-into-the-job-instruction.md) | The Server Signs the Artifact's Recorded Software Version into the Job Instruction | Accepted | design 11.1, 11.2, `crates/shared-proto` (`JobInstruction` layout version 2), `crates/server` (`jobs`, migration 0020), `crates/agent` (`intake`), `api/`; details ADR-268, replaces ADR-461's body version 1 |
+| [ADR-535](ADR-535-the-installed-lock-dir-must-be-system-owned-under-ancestors-no-regular-user-can-change.md) | The Installed `lock_dir` Must Be System-Owned, Under Ancestors No Regular User Can Change | Accepted | design 6.7, 8.8, `crates/ngr-library-resolver` (`writability`), `crates/agent` (`installation`, `vci_shell`, `connect`); amends ADR-532 |
 
 ## Status Legend
 
@@ -1177,4 +1178,5 @@ the predecessor repository these ADRs came from.
 - ADR-520 (item 4 never applies to an offline run, ADR-523 item 8)
 - ADR-521 (the offline execution capability is defined by ADR-523 item 4)
 - ADR-523
-- ADR-532
+- ADR-532 (the Consequence that the owner is not checked superseded by ADR-535)
+- ADR-535

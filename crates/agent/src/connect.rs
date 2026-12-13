@@ -34,7 +34,8 @@
 //!    state, before the key store, so that nothing starts on a file that is refused.
 //! 6. The VCI lookup ([`crate::vci_shell::RegisteredVcis`]): the lock directory
 //!    ([`resolve_lock_dir`], ADR-532), the installation file's `lock_dir`, which must be an
-//!    existing directory (a missing one is exit 1, one that cannot be examined exit 3), or the
+//!    existing directory owned by the system under ancestors no regular user can change (a
+//!    missing or untrusted one is exit 1, one that cannot be examined exit 3; ADR-535), or the
 //!    default directory, made when missing (a failure to make it is exit 3), and the worker
 //!    directory beside the executable (exit 3). It is resolved after the state above is opened,
 //!    so their statuses stand, and before the key store, any lock a job takes, any worker or any
@@ -387,20 +388,28 @@ pub async fn run(
     // The lookup is made after the registration state is opened, where the lookup of a hardware
     // check is taken, so the statuses of the steps before it stay as they were.
     let vcis = move || -> Result<Arc<dyn VciLookup + Send + Sync>, ConnectError> {
-        Ok(Arc::new(agent_lookup(mode, lock_dir)?))
+        Ok(Arc::new(agent_lookup(
+            mode,
+            lock_dir,
+            &crate::installation::trusted_owners(),
+        )?))
     };
     run_session(mode, installed, stop, Arc::new(LaunchedWorkers), vcis, None).await
 }
 
 /// The lookup of [`run`]: the lock directory of `mode` ([`resolve_lock_dir`]) and the worker
-/// directory beside the executable. An installed `lock_dir` that is not an existing directory is
-/// exit 1, one that cannot be examined or a default that cannot be made exit 3.
+/// directory beside the executable. An installed `lock_dir` that is not an existing directory, or
+/// that `owners` do not hold, is exit 1, one that cannot be examined or a default that cannot be
+/// made exit 3.
 fn agent_lookup(
     mode: OperatingMode,
     lock_dir: Option<&Path>,
+    owners: &ngr_library_resolver::Policy,
 ) -> Result<RegisteredVcis, ConnectError> {
-    let locks = resolve_lock_dir(mode, lock_dir).map_err(|error| match error {
-        LockDirError::InstalledMissing => fail(Exit::CannotConnect, error.to_string()),
+    let locks = resolve_lock_dir(mode, lock_dir, owners).map_err(|error| match error {
+        LockDirError::InstalledMissing | LockDirError::InstalledUntrusted(_) => {
+            fail(Exit::CannotConnect, error.to_string())
+        }
         LockDirError::InstalledUnreadable(_) | LockDirError::Default(_) => {
             fail(Exit::Unavailable, error.to_string())
         }

@@ -204,6 +204,58 @@ mod unix {
         );
     }
 
+    /// A shared directory passes with any mode, sticky and world-writable included, while its
+    /// ancestors are still held to the container rule.
+    #[test]
+    fn shared_directory_is_judged_by_its_owner_and_its_ancestors() {
+        let t = tree();
+        chmod(&t.dir, 0o1777);
+        let r = check_shared_directory_with(&t.dir, &policy());
+        assert!(r.is_ok(), "{r:?}");
+        chmod(&t.dir, 0o777);
+        let r = check_shared_directory_with(&t.dir, &policy());
+        assert!(r.is_ok(), "{r:?}");
+        chmod(&t.base, 0o777);
+        let e = check_shared_directory_with(&t.dir, &policy()).unwrap_err();
+        assert_eq!(found(&Err(e.clone())).len(), 1, "{e}");
+        assert!(strictly_find(&e, &t.base, Role::Directory));
+    }
+
+    /// A shared directory that belongs to an account outside the policy is found: as a test
+    /// user under the system policy, or as root once the directory is given to `nobody`.
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "libc FFI with no safe std equivalent: `geteuid` reads the effective user id and `chown` gives the directory away (ADR-502)"
+    )]
+    fn shared_directory_of_an_untrusted_owner_is_found() {
+        let t = tree();
+        chmod(&t.dir, 0o1777);
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            let path = std::ffi::CString::new(t.dir.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: `path` is a NUL-terminated string that lives across the call.
+            assert_eq!(unsafe { libc::chown(path.as_ptr(), 65534, 65534) }, 0);
+        }
+        let e = check_shared_directory_with(&t.dir, &Policy::system()).unwrap_err();
+        assert!(
+            e.findings.iter().any(|f| f.path == t.dir
+                && f.role == Role::SharedDirectory
+                && matches!(f.reason, Reason::UnprivilegedOwner(_))),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn shared_directory_that_is_a_file_is_not_a_directory() {
+        let t = tree();
+        let e = check_shared_directory_with(&t.lib, &policy()).unwrap_err();
+        assert_eq!(
+            found(&Err(e)),
+            [(Role::SharedDirectory, &Reason::NotADirectory)]
+        );
+    }
+
     #[test]
     fn symlinked_directory_is_followed() {
         let t = tree();

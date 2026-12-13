@@ -7,6 +7,10 @@
 //! must not grant write access to anyone else. The per-entry rules are pure functions over
 //! plain data (`unix.rs`, `windows.rs`); a walker feeds them what the operating system reports.
 //! The caller decides what a finding means: device mode refuses the library, user mode warns.
+//!
+//! A shared directory ([`check_shared_directory_with`]), such as the agent's installed lock
+//! directory, is checked the same way except that the directory itself is judged by its owner
+//! alone: every account may create entries in it, and whoever checks it judges its mode.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -38,6 +42,9 @@ pub enum Role {
     NamingFile,
     /// A symbolic link or other reparse point met while resolving a path.
     Link,
+    /// A directory every account may add entries to, such as a lock directory several agent
+    /// accounts share: only its owner is checked.
+    SharedDirectory,
 }
 
 impl fmt::Display for Role {
@@ -48,6 +55,7 @@ impl fmt::Display for Role {
             Role::Directory => "directory",
             Role::NamingFile => "naming file",
             Role::Link => "link",
+            Role::SharedDirectory => "shared directory",
         })
     }
 }
@@ -75,6 +83,9 @@ pub enum Reason {
     /// The path does not end at a regular file.
     #[error("not a regular file")]
     NotARegularFile,
+    /// The path of a shared directory does not end at a directory.
+    #[error("not a directory")]
+    NotADirectory,
     /// Resolving the path followed more links than the limit.
     #[error("too many symbolic links")]
     TooManyLinks,
@@ -203,6 +214,25 @@ pub fn check_writability_with(
 /// (ADR-270 Decision item 5). All findings are collected.
 pub fn check_files_with(files: &[PathBuf], policy: &Policy) -> Result<(), WritabilityError> {
     check_with_probe(&*probe(policy), None, files)
+}
+
+/// Checks the shared directory `dir` and its ancestors: `dir` must be a directory owned by a
+/// trusted owner, whatever its mode or ACL; each ancestor, and each link on the way, follows the
+/// naming-file rule for a container. All findings are collected.
+pub fn check_shared_directory_with(dir: &Path, policy: &Policy) -> Result<(), WritabilityError> {
+    let mut walker = Walker {
+        probe: &*probe(policy),
+        cache: HashMap::new(),
+        findings: Vec::new(),
+    };
+    walker.walk(dir, Role::SharedDirectory, Role::Directory);
+    if walker.findings.is_empty() {
+        Ok(())
+    } else {
+        Err(WritabilityError {
+            findings: walker.findings,
+        })
+    }
 }
 
 /// The operating system's probe for `policy`.
@@ -423,8 +453,8 @@ impl Walker<'_> {
                         }
                         Kind::Dir if !last => current = candidate,
                         Kind::File | Kind::Other | Kind::Dir if last => {
-                            if kind != Kind::File {
-                                self.report(&candidate, leaf_role, Reason::NotARegularFile);
+                            if kind != leaf_kind(leaf_role) {
+                                self.report(&candidate, leaf_role, wrong_kind(leaf_role));
                             }
                             return;
                         }
@@ -440,8 +470,26 @@ impl Walker<'_> {
                 }
             }
         }
-        // The walk ended on a root or a `..` of a link target, not on a file name.
-        self.report(path, leaf_role, Reason::NotARegularFile);
+        // The walk ended on a root or a `..` of a link target, not on a name.
+        self.report(path, leaf_role, wrong_kind(leaf_role));
+    }
+}
+
+/// What the path of `role` must end at: a directory for a shared directory, else a file.
+fn leaf_kind(role: Role) -> Kind {
+    if role == Role::SharedDirectory {
+        Kind::Dir
+    } else {
+        Kind::File
+    }
+}
+
+/// The finding for a path of `role` that ends at something else than [`leaf_kind`].
+fn wrong_kind(role: Role) -> Reason {
+    if role == Role::SharedDirectory {
+        Reason::NotADirectory
+    } else {
+        Reason::NotARegularFile
     }
 }
 

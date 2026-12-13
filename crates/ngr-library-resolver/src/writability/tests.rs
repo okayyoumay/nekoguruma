@@ -247,6 +247,22 @@ mod unix {
         );
     }
 
+    /// A shared directory named through a link to `.` or `..` is the directory the walk reaches,
+    /// judged by the container rule like any other.
+    #[test]
+    fn shared_directory_through_a_link_to_a_dot_entry_is_judged_where_it_ends() {
+        let t = tree();
+        for target in [".", ".."] {
+            let link = t.dir.join(format!("link-{}", target.len()));
+            symlink(target, &link).unwrap();
+            let r = check_shared_directory_with(&link, &policy());
+            assert!(r.is_ok(), "{target}: {r:?}");
+        }
+        chmod(&t.dir, 0o777);
+        let e = check_shared_directory_with(&t.dir.join("link-1"), &policy()).unwrap_err();
+        assert!(strictly_find(&e, &t.dir, Role::Directory), "{e}");
+    }
+
     #[test]
     fn shared_directory_that_is_a_file_is_not_a_directory() {
         let t = tree();

@@ -470,8 +470,12 @@ impl Walker<'_> {
                 }
             }
         }
-        // The walk ended on a root or a `..` of a link target, not on a name.
-        self.report(path, leaf_role, wrong_kind(leaf_role));
+        // The walk ended on a root or a `.` or `..` of a link target, not on a name: a directory,
+        // already judged as a container. A shared directory is judged by that same rule, so it
+        // passes as it stands; anything else had to end at a file.
+        if leaf_role != Role::SharedDirectory {
+            self.report(path, leaf_role, wrong_kind(leaf_role));
+        }
     }
 }
 

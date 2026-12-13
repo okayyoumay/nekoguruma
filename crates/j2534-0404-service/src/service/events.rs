@@ -15141,26 +15141,6 @@ async fn handle_stop_comm(
         return;
     }
 
-    // ADR-536: the swept primitives that were parked in `tx_held` never reach
-    // the poll task's dequeue check while the queue stays blocked, so they end
-    // here, each by whichever side removes it from `primitives` first. The
-    // marks left on detached receive-only registrants are taken now too, so
-    // that a frame in the first tick after this stop does not reach one as a
-    // result.
-    for cop in held_cancelled {
-        emit_terminal_if_live(
-            &ctx.primitives,
-            &ctx.logical_links,
-            &ctx.subscriptions,
-            &ctx.service.terminal_cops,
-            cll_handle,
-            cop,
-            PduComPrimitiveStatus::PduCopstCancelled,
-        )
-        .await;
-    }
-    reap_cancelled_detached_registrants(ctx).await;
-
     if tp20_teardown.is_some() {
         // Codex review finding (PR #97): a repeat message slot started
         // while this connection was live still carries the connection's
@@ -15376,6 +15356,27 @@ async fn handle_stop_comm(
         PduComPrimitiveStatus::PduCopstFinished,
     )
     .await;
+    // ADR-536: the link's other primitives end after the stop's own Online and
+    // Finished (ISO 22900-2:2022 Table 8), as the queued ones do at dequeue. The
+    // swept primitives that were parked in `tx_held` never reach
+    // the poll task's dequeue check while the queue stays blocked, so they end
+    // here, each by whichever side removes it from `primitives` first. The
+    // marks left on detached receive-only registrants are taken now too, so
+    // that a frame in the first tick after this stop does not reach one as a
+    // result; no poll pass runs between the Finished above and this reap.
+    for cop in held_cancelled {
+        emit_terminal_if_live(
+            &ctx.primitives,
+            &ctx.logical_links,
+            &ctx.subscriptions,
+            &ctx.service.terminal_cops,
+            cll_handle,
+            cop,
+            PduComPrimitiveStatus::PduCopstCancelled,
+        )
+        .await;
+    }
+    reap_cancelled_detached_registrants(ctx).await;
 }
 
 /// Captures the channel's actual pre-bracket HARDWARE value (native units,

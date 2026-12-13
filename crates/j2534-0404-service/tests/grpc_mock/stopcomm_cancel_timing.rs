@@ -361,8 +361,9 @@ async fn a_cyclic_send_receive_without_cycle_time_is_cancelled_behind_the_stop()
 }
 
 /// A detached receive-only IS-CYCLIC primitive delivers answers until the stop
-/// completes, ends cancelled before the stop's `Finished`, and delivers no
-/// `ResultData` after it.
+/// completes, ends cancelled right after the stop's `Finished` (ISO
+/// 22900-2:2022 Table 8 orders the cancellations after the stop), and delivers
+/// no `ResultData` after it.
 #[tokio::test]
 #[serial]
 async fn a_receive_only_cyclic_registrant_is_cancelled_when_the_stop_completes() {
@@ -407,10 +408,10 @@ async fn a_receive_only_cyclic_registrant_is_cancelled_when_the_stop_completes()
     assert_eq!(
         seen,
         vec![
-            (monitor.cop_handle, PduComPrimitiveStatus::PduCopstCancelled),
             (stop.cop_handle, PduComPrimitiveStatus::PduCopstFinished),
+            (monitor.cop_handle, PduComPrimitiveStatus::PduCopstCancelled),
         ],
-        "the registrant is cancelled when the stop completes, not after it"
+        "the registrant is cancelled when the stop completes, after its Finished"
     );
 
     inject_answer(&server, 0x62);

@@ -1,7 +1,7 @@
 # ADR-532: The Installed `lock_dir` Is the Agent's Lock Directory, and `--locks` Is Debug-Only
 
 **Date:** 2026-12-11
-**Status:** Accepted
+**Status:** Accepted (the Consequence that the owner is not checked superseded by ADR-535: the directory must be system-owned, under ancestors no regular user can change)
 **Affects:** design 6.7, 8.8; `crates/agent` (`installation`, `vci_shell`, `ngr-agent run`, `identify` and `connect`), `crates/agent/docs/ngr-agent.md`; amends ADR-494 (the `lock_dir` key is no longer validated only) and ADR-511 item 12 (the default and `--locks`)
 
 ## Context

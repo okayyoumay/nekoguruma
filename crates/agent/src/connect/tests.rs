@@ -818,12 +818,18 @@ fn a_corrupt_ledger_file_does_not_open_and_one_in_use_is_exit_3() {
 
 /// The agent's lookup takes its locks in the installation file's `lock_dir`, which a job must
 /// not make (ADR-532).
+#[cfg(debug_assertions)]
 #[test]
 fn the_lookup_takes_its_locks_in_the_installed_lock_dir() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("installed-locks");
     std::fs::create_dir(&dir).unwrap();
-    let lookup = agent_lookup(OperatingMode::User, Some(&dir)).unwrap();
+    let lookup = agent_lookup(
+        OperatingMode::User,
+        Some(&dir),
+        &ngr_library_resolver::Policy::system().trusting_current_user(),
+    )
+    .unwrap();
     let route = lookup.route(crate::launch::Api::J2534);
     assert_eq!(route.locks.path(), dir);
     assert_eq!(
@@ -833,12 +839,38 @@ fn the_lookup_takes_its_locks_in_the_installed_lock_dir() {
     );
 }
 
+/// An installed `lock_dir` that a regular user could replace, here through the directory above
+/// it, ends the lookup with exit 1 (ADR-535).
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn an_untrusted_installed_lock_dir_ends_the_lookup_with_exit_1() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let outer = temp.path().join("outer");
+    let dir = outer.join("locks");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let error = agent_lookup(
+        OperatingMode::User,
+        Some(&dir),
+        &ngr_library_resolver::Policy::system().trusting_current_user(),
+    )
+    .unwrap_err();
+    assert_eq!(error.exit(), Exit::CannotConnect);
+}
+
 /// An installed `lock_dir` that is not there ends the lookup with exit 1, and is not made.
 #[test]
 fn a_missing_installed_lock_dir_ends_the_lookup_with_exit_1() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("not-there");
-    let error = agent_lookup(OperatingMode::User, Some(&dir)).unwrap_err();
+    let error = agent_lookup(
+        OperatingMode::User,
+        Some(&dir),
+        &ngr_library_resolver::Policy::system(),
+    )
+    .unwrap_err();
     assert_eq!(error.exit(), Exit::CannotConnect);
     assert!(!dir.exists());
 }

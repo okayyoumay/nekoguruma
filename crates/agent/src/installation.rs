@@ -19,7 +19,7 @@
 //! | `distribution_root_pem` | required: one P-256 public key in SPKI PEM form, parsed only and its fingerprint logged |
 //! | `profile` | optional: `local` (the default); `standard` is refused until it exists |
 //! | `startup` | optional: `explicit` or `auto`; `auto` for a device, `explicit` for a user; `explicit` with `device` is refused |
-//! | `lock_dir` | optional: an absolute path; the directory of the VCI locks, which must exist when a command resolves it (ADR-532) |
+//! | `lock_dir` | optional: an absolute path with no `..` component; the directory of the VCI locks, which must exist when a command resolves it, owned by the system under directories no regular user can change (ADR-532, ADR-535) |
 //!
 //! An unknown key is refused. The first problem found decides, in this order: the syntax, an
 //! unknown key, then `mode`, `server_url`, `distribution_root_pem`, `profile`, `startup` and
@@ -224,8 +224,18 @@ impl InstallationError {
 }
 
 /// The file's location and the owners it trusts: [`vci_service_config::agent_installation_file`]
-/// and the system owners, and in a debug build with the location override also the current user.
+/// and [`trusted_owners`].
 fn location() -> (PathBuf, Policy) {
+    (
+        vci_service_config::agent_installation_file(),
+        trusted_owners(),
+    )
+}
+
+/// The owners the installation trusts, for the installation file and for the `lock_dir` it names
+/// (`vci_shell::resolve_lock_dir`): the system owners, and in a debug build with the location
+/// override also the current user, so tests can use files and directories they own.
+pub fn trusted_owners() -> Policy {
     let policy = Policy::system();
     #[cfg(debug_assertions)]
     let policy = if vci_service_config::agent_installation_file_override().is_some() {
@@ -233,7 +243,7 @@ fn location() -> (PathBuf, Policy) {
     } else {
         policy
     };
-    (vci_service_config::agent_installation_file(), policy)
+    policy
 }
 
 /// Reads the installation file of this build, and logs what it decided (or why it cannot be
@@ -432,6 +442,17 @@ fn parse_lock_dir(table: &toml::Table) -> Result<Option<PathBuf>, InstallationEr
         return Err(InstallationError::Invalid {
             key: "lock_dir",
             rule: "must be an absolute path",
+        });
+    }
+    // The owner check judges the path's components as written, and `..` would let the path name
+    // another directory than the one it walks (ADR-535).
+    if path
+        .components()
+        .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(InstallationError::Invalid {
+            key: "lock_dir",
+            rule: "must not contain a `..` component",
         });
     }
     Ok(Some(path.to_owned()))

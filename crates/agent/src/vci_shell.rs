@@ -218,6 +218,15 @@ pub enum LockDirError {
     /// The installation file's `lock_dir` could not be examined.
     #[error("cannot examine the installation file's lock_dir: {0}")]
     InstalledUnreadable(#[source] std::io::Error),
+    /// The installation file's `lock_dir`, or a directory or link above it, belongs to an
+    /// account the installation does not trust or can be changed by a regular user (ADR-535).
+    /// The text is fixed, since the findings name paths from the installation file (design 6.7);
+    /// [`resolve_lock_dir`] logs them in the operational log's `external` field.
+    #[error(
+        "the installation file's lock_dir is not owned by the system, or it or a directory above \
+         it can be changed by a regular user"
+    )]
+    InstalledUntrusted(#[source] ngr_library_resolver::WritabilityError),
     /// The default directory could not be made.
     #[error("cannot make the lock directory: {0}")]
     Default(#[source] crate::state::StateDirError),
@@ -270,20 +279,25 @@ impl From<PathBuf> for LockDir {
 
 /// The directory of the VCI locks and the reprogramming slot, for `run`, `identify` and
 /// `connect` alike so that their jobs on one PC exclude each other (design 8.8, ADR-532): the
-/// installation file's `lock_dir` when `installed` has one, which must already be a directory
-/// (nothing is made, now or when a job takes its locks), otherwise the default directory of
-/// `mode`.
+/// installation file's `lock_dir` when `installed` has one, otherwise the default directory of
+/// `mode`. The installed directory must already be a directory (nothing is made, now or when a
+/// job takes its locks), owned by one of `owners` (the installation's,
+/// [`crate::installation::trusted_owners`]), and neither it nor a directory or link above it may
+/// let another account remove or replace what is in it (design 7.2's container rule, ADR-535).
+/// A refusal is logged with its findings.
 pub fn resolve_lock_dir(
     mode: OperatingMode,
     installed: Option<&Path>,
+    owners: &ngr_library_resolver::Policy,
 ) -> Result<LockDir, LockDirError> {
-    resolve_lock_dir_from(mode, installed, &|name| std::env::var_os(name))
+    resolve_lock_dir_from(mode, installed, owners, &|name| std::env::var_os(name))
 }
 
 /// [`resolve_lock_dir`] for the environment `var` reads.
 fn resolve_lock_dir_from(
     mode: OperatingMode,
     installed: Option<&Path>,
+    owners: &ngr_library_resolver::Policy,
     var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<LockDir, LockDirError> {
     let Some(dir) = installed else {
@@ -292,16 +306,25 @@ fn resolve_lock_dir_from(
             .map_err(LockDirError::Default);
     };
     match std::fs::metadata(dir) {
-        Ok(found) if found.is_dir() => Ok(LockDir {
-            path: dir.to_owned(),
-            must_exist: true,
-        }),
-        Ok(_) => Err(LockDirError::InstalledMissing),
+        Ok(found) if found.is_dir() => {}
+        Ok(_) => return Err(LockDirError::InstalledMissing),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Err(LockDirError::InstalledMissing)
+            return Err(LockDirError::InstalledMissing);
         }
-        Err(error) => Err(LockDirError::InstalledUnreadable(error)),
+        Err(error) => return Err(LockDirError::InstalledUnreadable(error)),
     }
+    if let Err(findings) = ngr_library_resolver::check_shared_directory_with(dir, owners) {
+        tracing::error!(
+            external = crate::oplog::external(&findings),
+            "the installation file's lock_dir is refused: it is not owned by the system, or it or a \
+             directory above it can be changed by a regular user"
+        );
+        return Err(LockDirError::InstalledUntrusted(findings));
+    }
+    Ok(LockDir {
+        path: dir.to_owned(),
+        must_exist: true,
+    })
 }
 
 /// The name of the lock directory in the state root of a mode.
@@ -548,6 +571,7 @@ fn take_process(slot: &WorkerSlot) -> Option<worker_host::service::WorkerProcess
 mod tests {
 
     use super::*;
+    use ngr_library_resolver::Policy;
 
     fn route(locks: PathBuf) -> VciRoute {
         VciRoute {
@@ -590,12 +614,20 @@ mod tests {
         assert!(guards.is_ok(), "{:?}", guards.err());
     }
 
+    /// The owners a debug build's installation trusts with the location override: the system's
+    /// and the user the tests run as, who owns the tests' directories.
+    #[cfg(debug_assertions)]
+    fn trusting() -> Policy {
+        Policy::system().trusting_current_user()
+    }
+
     fn no_var(_: &str) -> Option<std::ffi::OsString> {
         None
     }
 
     /// An existing directory made as the installer makes it: only its owner may write it, whatever
     /// the umask of the test run.
+    #[cfg(debug_assertions)]
     fn installer_dir(path: &Path) {
         std::fs::create_dir(path).unwrap();
         #[cfg(unix)]
@@ -616,13 +648,15 @@ mod tests {
 
     /// The installation file's `lock_dir` is used as it is, and a job's lock files are made in
     /// it (ADR-532).
+    #[cfg(debug_assertions)]
     #[test]
     fn an_installed_lock_directory_that_exists_is_used_for_the_locks() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("installed-locks");
         installer_dir(&dir);
         let before = std::fs::read_dir(&dir).unwrap().count();
-        let resolved = resolve_lock_dir_from(OperatingMode::Device, Some(&dir), &no_var).unwrap();
+        let resolved =
+            resolve_lock_dir_from(OperatingMode::Device, Some(&dir), &trusting(), &no_var).unwrap();
         assert_eq!(resolved.path(), dir);
         let guards = take_in(&resolved, "ngr-test-installed-lock-dir");
         assert!(guards.is_ok(), "{:?}", guards.err());
@@ -634,12 +668,14 @@ mod tests {
 
     /// An installed directory that goes missing after it was resolved is not made by a job: the
     /// take fails and the directory stays gone (ADR-532).
+    #[cfg(debug_assertions)]
     #[test]
     fn an_installed_lock_directory_removed_after_resolving_is_not_made_again() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("installed-locks");
         installer_dir(&dir);
-        let resolved = resolve_lock_dir_from(OperatingMode::Device, Some(&dir), &no_var).unwrap();
+        let resolved =
+            resolve_lock_dir_from(OperatingMode::Device, Some(&dir), &trusting(), &no_var).unwrap();
         std::fs::remove_dir(&dir).unwrap();
         for _ in 0..2 {
             let taken = take_in(&resolved, "ngr-test-removed-lock-dir");
@@ -691,7 +727,12 @@ mod tests {
     fn an_installed_lock_directory_that_is_missing_is_refused_and_not_made() {
         let temp = tempfile::tempdir().unwrap();
         let missing = temp.path().join("not-there");
-        let refused = resolve_lock_dir_from(OperatingMode::Device, Some(&missing), &no_var);
+        let refused = resolve_lock_dir_from(
+            OperatingMode::Device,
+            Some(&missing),
+            &Policy::system(),
+            &no_var,
+        );
         assert!(
             matches!(refused, Err(LockDirError::InstalledMissing)),
             "{refused:?}"
@@ -700,7 +741,12 @@ mod tests {
 
         let file = temp.path().join("a-file");
         std::fs::write(&file, b"").unwrap();
-        let refused = resolve_lock_dir_from(OperatingMode::Device, Some(&file), &no_var);
+        let refused = resolve_lock_dir_from(
+            OperatingMode::Device,
+            Some(&file),
+            &Policy::system(),
+            &no_var,
+        );
         assert!(
             matches!(refused, Err(LockDirError::InstalledMissing)),
             "{refused:?}"
@@ -724,7 +770,12 @@ mod tests {
         let dir = outer.join("locks");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let refused = resolve_lock_dir_from(OperatingMode::Device, Some(&dir), &no_var);
+        let refused = resolve_lock_dir_from(
+            OperatingMode::Device,
+            Some(&dir),
+            &Policy::system(),
+            &no_var,
+        );
         let searchable = std::fs::metadata(&dir).is_ok();
         std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o755)).unwrap();
         if searchable {
@@ -736,6 +787,77 @@ mod tests {
         );
     }
 
+    /// A `lock_dir` that belongs to an account the installation does not trust is refused
+    /// (ADR-535): as a test user under the system's owners, or as root once the directory is
+    /// given to `nobody`. Its sticky, world-writable mode is no reason, since a shared lock
+    /// directory has it.
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "libc FFI with no safe std equivalent: `geteuid` reads the effective user id and `chown` gives the directory away (ADR-502)"
+    )]
+    fn an_installed_lock_directory_of_an_untrusted_owner_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("installed-locks");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: `path` is a NUL-terminated string that lives across the call.
+            assert_eq!(unsafe { libc::chown(path.as_ptr(), 65534, 65534) }, 0);
+        }
+        let refused = resolve_lock_dir_from(
+            OperatingMode::Device,
+            Some(&dir),
+            &Policy::system(),
+            &no_var,
+        );
+        let Err(LockDirError::InstalledUntrusted(findings)) = &refused else {
+            panic!("{refused:?}");
+        };
+        assert!(
+            findings.findings.iter().any(|f| f.path == dir
+                && matches!(f.reason, ngr_library_resolver::Reason::UnprivilegedOwner(_))),
+            "{findings}"
+        );
+        let text = refused.unwrap_err().to_string();
+        assert!(
+            text.contains("lock_dir") && text.contains("not owned by the system"),
+            "{text}"
+        );
+    }
+
+    /// A `lock_dir` owned by a trusted account under a directory a regular user can change is
+    /// refused: that user could replace it (ADR-535).
+    #[cfg(all(unix, debug_assertions))]
+    #[test]
+    fn an_installed_lock_directory_under_a_writable_directory_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path().join("outer");
+        let dir = outer.join("locks");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let refused =
+            resolve_lock_dir_from(OperatingMode::Device, Some(&dir), &trusting(), &no_var);
+        let Err(LockDirError::InstalledUntrusted(findings)) = &refused else {
+            panic!("{refused:?}");
+        };
+        assert!(
+            findings.findings.iter().any(|f| f.path == outer
+                && matches!(
+                    f.reason,
+                    ngr_library_resolver::Reason::WritableByRegularUsers(_)
+                )),
+            "{findings}"
+        );
+    }
+
     /// Without an installed `lock_dir` the default directory is used, made when missing.
     #[cfg(debug_assertions)]
     #[test]
@@ -743,7 +865,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root").into_os_string();
         let var = move |name: &str| (name == crate::state::STATE_DIR_VAR).then(|| root.clone());
-        let resolved = resolve_lock_dir_from(OperatingMode::User, None, &var).unwrap();
+        let resolved =
+            resolve_lock_dir_from(OperatingMode::User, None, &Policy::system(), &var).unwrap();
         assert_eq!(
             resolved,
             LockDir::from(temp.path().join("root").join("locks"))

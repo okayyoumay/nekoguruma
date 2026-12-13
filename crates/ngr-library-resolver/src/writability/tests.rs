@@ -204,6 +204,75 @@ mod unix {
         );
     }
 
+    /// A shared directory passes sticky and world-writable, but not world-writable without the
+    /// sticky bit, and its ancestors are held to the same container rule.
+    #[test]
+    fn shared_directory_and_its_ancestors_are_judged_as_containers() {
+        let t = tree();
+        chmod(&t.dir, 0o1777);
+        let r = check_shared_directory_with(&t.dir, &policy());
+        assert!(r.is_ok(), "{r:?}");
+        chmod(&t.dir, 0o777);
+        let e = check_shared_directory_with(&t.dir, &policy()).unwrap_err();
+        assert!(strictly_find(&e, &t.dir, Role::SharedDirectory), "{e}");
+        chmod(&t.dir, 0o1777);
+        chmod(&t.base, 0o777);
+        let e = check_shared_directory_with(&t.dir, &policy()).unwrap_err();
+        assert_eq!(found(&Err(e.clone())).len(), 1, "{e}");
+        assert!(strictly_find(&e, &t.base, Role::Directory));
+    }
+
+    /// A shared directory that belongs to an account outside the policy is found: as a test
+    /// user under the system policy, or as root once the directory is given to `nobody`.
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "libc FFI with no safe std equivalent: `geteuid` reads the effective user id and `chown` gives the directory away (ADR-502)"
+    )]
+    fn shared_directory_of_an_untrusted_owner_is_found() {
+        let t = tree();
+        chmod(&t.dir, 0o1777);
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            let path = std::ffi::CString::new(t.dir.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: `path` is a NUL-terminated string that lives across the call.
+            assert_eq!(unsafe { libc::chown(path.as_ptr(), 65534, 65534) }, 0);
+        }
+        let e = check_shared_directory_with(&t.dir, &Policy::system()).unwrap_err();
+        assert!(
+            e.findings.iter().any(|f| f.path == t.dir
+                && f.role == Role::SharedDirectory
+                && matches!(f.reason, Reason::UnprivilegedOwner(_))),
+            "{e}"
+        );
+    }
+
+    /// A shared directory named through a link to `.` or `..` is the directory the walk reaches,
+    /// judged by the container rule like any other.
+    #[test]
+    fn shared_directory_through_a_link_to_a_dot_entry_is_judged_where_it_ends() {
+        let t = tree();
+        for target in [".", ".."] {
+            let link = t.dir.join(format!("link-{}", target.len()));
+            symlink(target, &link).unwrap();
+            let r = check_shared_directory_with(&link, &policy());
+            assert!(r.is_ok(), "{target}: {r:?}");
+        }
+        chmod(&t.dir, 0o777);
+        let e = check_shared_directory_with(&t.dir.join("link-1"), &policy()).unwrap_err();
+        assert!(strictly_find(&e, &t.dir, Role::Directory), "{e}");
+    }
+
+    #[test]
+    fn shared_directory_that_is_a_file_is_not_a_directory() {
+        let t = tree();
+        let e = check_shared_directory_with(&t.lib, &policy()).unwrap_err();
+        assert_eq!(
+            found(&Err(e)),
+            [(Role::SharedDirectory, &Reason::NotADirectory)]
+        );
+    }
+
     #[test]
     fn symlinked_directory_is_followed() {
         let t = tree();

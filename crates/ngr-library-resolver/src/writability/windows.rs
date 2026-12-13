@@ -60,7 +60,7 @@ pub(super) struct Ace {
 fn write_mask(role: Role) -> u32 {
     match role {
         // Adding files or subdirectories to a container is accepted; removing from it is not.
-        Role::Directory => COMMON_WRITE | FILE_DELETE_CHILD,
+        Role::Directory | Role::SharedDirectory => COMMON_WRITE | FILE_DELETE_CHILD,
         Role::LibraryDirectory => {
             COMMON_WRITE | FILE_DELETE_CHILD | FILE_WRITE_DATA | FILE_APPEND_DATA
         }
@@ -417,6 +417,35 @@ mod tests {
         ] {
             assert!(check(SYSTEM, Some(&dacl), role).is_empty(), "{role}");
         }
+    }
+
+    /// Every account may add files and subdirectories to a shared directory, but none may
+    /// delete, rename or re-own it or what is in it, and a null DACL is refused.
+    #[test]
+    fn shared_directory_is_judged_as_a_container() {
+        /// Delete on the directory itself, as an inherited Modify grant gives.
+        const DELETE: u32 = 0x1_0000;
+        let add_only = [allow(SYSTEM, 0x1f_01ff), allow(USERS, WD | AD)];
+        assert!(check(SYSTEM, Some(&add_only), Role::SharedDirectory).is_empty());
+        for mask in [DELETE, 0x1f_01ff] {
+            let r = check(SYSTEM, Some(&[allow(USERS, mask)]), Role::SharedDirectory);
+            assert!(
+                matches!(r.as_slice(), [Reason::WritableByRegularUsers(_)]),
+                "{mask:#x}: {r:?}"
+            );
+        }
+        assert_eq!(
+            check(SYSTEM, None, Role::SharedDirectory),
+            [Reason::NullDacl]
+        );
+        assert_eq!(
+            check(
+                "S-1-5-21-1-2-3-1001",
+                Some(&add_only),
+                Role::SharedDirectory
+            ),
+            [Reason::UnprivilegedOwner("S-1-5-21-1-2-3-1001".to_owned())]
+        );
     }
 
     #[test]

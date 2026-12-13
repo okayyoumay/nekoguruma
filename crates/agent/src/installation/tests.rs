@@ -498,6 +498,8 @@ fn d13_d14_the_lock_dir_is_an_absolute_path() {
         "\"locks\"",
         "\".\"",
         "\"/tmp\\u0000x\"",
+        "\"/tmp/../etc\"",
+        "\"C:\\\\ngr\\\\..\\\\locks\"",
         "1",
         "[\"/tmp\"]",
     ] {
@@ -922,5 +924,32 @@ fn a_file_with_a_bad_key_is_refused_after_the_check() {
     );
     assert!(
         matches!(&load(&path, &trusting()), Err(e) if is_invalid(e, "mode", "must be \"device\" or \"user\""))
+    );
+}
+
+/// Without the location override the installation trusts the system's owners alone, also in a
+/// debug build: a directory the test's own user owns is refused unless that user is root
+/// (ADR-535). The override is never set in these unit tests.
+#[cfg(unix)]
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "libc FFI with no safe std equivalent: `geteuid` reads the effective user id (ADR-502)"
+)]
+fn without_the_override_only_the_systems_owners_are_trusted() {
+    assert!(vci_service_config::agent_installation_file_override().is_none());
+    let temp = tempfile::tempdir().unwrap();
+    let checked = ngr_library_resolver::check_shared_directory_with(temp.path(), &trusted_owners());
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let refused = checked.unwrap_err();
+    assert!(
+        refused
+            .findings
+            .iter()
+            .any(|f| matches!(f.reason, ngr_library_resolver::Reason::UnprivilegedOwner(_))),
+        "{refused}"
     );
 }

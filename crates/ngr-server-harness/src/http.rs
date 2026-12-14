@@ -69,10 +69,42 @@ pub async fn exchange(addr: SocketAddr, raw: &str) -> Reply {
         .await
         .unwrap_or_else(|e| panic!("send to {addr}: {e}"));
     let mut buf = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
+    let read = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
         .await
         .expect("the server closes the connection after the answer");
-    Reply::parse(&buf)
+    answer(addr, &buf, read)
+}
+
+/// The answer read from `addr`. A read that failed before any byte arrived names its error, so a
+/// reset connection is told apart from one the server closed without answering.
+fn answer(addr: SocketAddr, buf: &[u8], read: std::io::Result<usize>) -> Reply {
+    if buf.is_empty()
+        && let Err(e) = read
+    {
+        panic!(
+            "no answer from {addr}: the read failed with {:?} ({e})",
+            e.kind()
+        );
+    }
+    Reply::parse(buf)
+}
+
+/// Like [`exchange`], but sends the request and waits `delay` before it reads, so that the server
+/// has answered and closed the connection before the client takes a byte of the answer.
+pub async fn exchange_reading_late(addr: SocketAddr, raw: &str, delay: Duration) -> Reply {
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect to {addr}: {e}"));
+    stream
+        .write_all(raw.as_bytes())
+        .await
+        .unwrap_or_else(|e| panic!("send to {addr}: {e}"));
+    tokio::time::sleep(delay).await;
+    let mut buf = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
+        .await
+        .expect("the server closes the connection after the answer");
+    answer(addr, &buf, read)
 }
 
 /// Sends `head` and `body` and reads the answer until the server closes, at most 60 seconds. A

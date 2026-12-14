@@ -66,7 +66,7 @@ zbus = { version = "6.3", default-features = false, features = ["default-rt"] }
 # `GetProfileType` (Win32_UI_Shell), ADR-507. `IsWow64Process2` (Win32_System_Threading and
 # Win32_System_SystemInformation) names the host's architecture in the capabilities report (ADR-521).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
     "Win32_System_SystemInformation",

@@ -8456,3 +8456,127 @@ async fn raw_chx_id_combined_with_explicit_pins_is_still_rejected() {
 
     server.shutdown().await;
 }
+
+/// ADR-536: a `CoptStopcomm` cancels nothing when it is started, so a
+/// negotiating `CoptStartcomm` queued ahead of it can run while the stop is
+/// pending and its address claim runs to its end instead of being cut short.
+/// Two StartComms are accepted before the first completes (`comm_started` is
+/// set only at the end of a StartComm); the stop is accepted once the first has
+/// finished, while the second still waits behind a `CoptDelay`.
+#[tokio::test]
+#[serial]
+async fn a_negotiating_startcomm_queued_ahead_of_the_stop_completes_its_claim() {
+    let server = start_j2534_2_server().await;
+    let mut client = server.client().await;
+
+    let cll_handle = create_and_connect_j1939_cll(
+        &mut client,
+        J1939_ISO_OBD_RESOURCE_ID,
+        CAN_PINS,
+        &[(CP_J1939_TARGET_ADDRESS, 0x00)],
+        &[
+            (CP_J1939_PREFERRED_ADDRESS, vec![0x80]),
+            (CP_J1939_NAME, vec![1, 2, 3, 4, 5, 6, 7, 8]),
+        ],
+        1,
+    )
+    .await;
+    let mut events = client
+        .subscribe_event(vci_service_interface::SubscribeEventRequest {
+            handle: Some(subscribe_event_request::Handle::CllHandle(cll_handle)),
+        })
+        .await
+        .expect("subscribe_event should succeed")
+        .into_inner();
+
+    async fn start_delay(
+        client: &mut vci_service_interface::vci_service_client::VciServiceClient<
+            tonic::transport::Channel,
+        >,
+        cll_handle: ComLogicalLinkHandle,
+        time_ms: u32,
+    ) {
+        client
+            .start_com_primitive(StartComPrimitiveRequest {
+                cop_tag: None,
+                cll_handle: Some(cll_handle),
+                cop_type: vci_service_interface::ComOperationType::CoptDelay as i32,
+                cop_data: vec![],
+                cop_ctrl_data: Some(ComPrimitiveCtrlData {
+                    time: time_ms,
+                    ..Default::default()
+                }),
+            })
+            .await
+            .expect("start_com_primitive(CoptDelay) should succeed");
+    }
+    async fn wait_for_terminal(
+        events: &mut tonic::Streaming<vci_service_interface::EventNotification>,
+        cop: ComPrimitiveHandle,
+        expected: PduComPrimitiveStatus,
+        what: &str,
+    ) {
+        assert!(
+            wait_for_event(events, 4000, |item| {
+                matches!(item.data, Some(event_item::Data::CopStatus(status))
+                    if status == expected as i32)
+                    && item
+                        .cop_handle
+                        .as_ref()
+                        .is_some_and(|h| h.cop_handle == cop.cop_handle)
+            })
+            .await,
+            "{what} should reach {expected:?}"
+        );
+    }
+
+    start_delay(&mut client, cll_handle, 300).await;
+    let first = start_comm(&mut client, cll_handle)
+        .await
+        .expect("the first CoptStartcomm should be accepted");
+    start_delay(&mut client, cll_handle, 800).await;
+    let second = start_comm(&mut client, cll_handle)
+        .await
+        .expect("the second CoptStartcomm should be accepted before the first completed");
+
+    wait_for_terminal(
+        &mut events,
+        first,
+        PduComPrimitiveStatus::PduCopstFinished,
+        "the first StartComm",
+    )
+    .await;
+    // The first StartComm has set `comm_started`; the second is still behind
+    // the 800 ms delay, so the stop queues ahead of nothing but it.
+    let stop = client
+        .start_com_primitive(StartComPrimitiveRequest {
+            cop_tag: None,
+            cll_handle: Some(cll_handle),
+            cop_type: vci_service_interface::ComOperationType::CoptStopcomm as i32,
+            cop_data: vec![],
+            cop_ctrl_data: None,
+        })
+        .await
+        .expect("the CoptStopcomm should be accepted once the first StartComm finished")
+        .into_inner()
+        .cop_handle
+        .expect("cop_handle should be present");
+
+    wait_for_terminal(
+        &mut events,
+        second,
+        PduComPrimitiveStatus::PduCopstFinished,
+        "the second StartComm, run while the stop is pending",
+    )
+    .await;
+    wait_for_terminal(
+        &mut events,
+        stop,
+        PduComPrimitiveStatus::PduCopstFinished,
+        "the StopComm",
+    )
+    .await;
+
+    drop(events);
+    server.shutdown().await;
+}

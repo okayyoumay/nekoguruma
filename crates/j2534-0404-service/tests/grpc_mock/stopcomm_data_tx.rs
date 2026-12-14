@@ -125,11 +125,10 @@ async fn connect_sibling_cll(
 /// Holds the shared poll-task queue busy for [`SIBLING_HOLD_MS`] with a
 /// `CoptDelay` on `sibling` (from [`connect_sibling_cll`]), so a `CoptStopcomm`
 /// queued next on the test's own CLL is guaranteed to still sit in the queue
-/// while the test makes further calls. The delay must not be on the test's
-/// own CLL: accepting a `CoptStopcomm` marks every other COP on that CLL
-/// cancelled, including a running `CoptDelay`, which then ends within one
-/// poll interval and lets the StopComm run before the test's next call
-/// arrives. A COP on another CLL is not touched by that sweep.
+/// while the test makes further calls. The delay is on a sibling CLL so that
+/// it ends on its own timer, whatever the test does to its own CLL: a
+/// completed `CoptStopcomm` marks every other COP of its own CLL cancelled
+/// (ADR-536), and that sweep does not reach a COP of another CLL.
 async fn hold_queue_on_sibling_cll(
     client: &mut VciServiceClient<tonic::transport::Channel>,
     sibling: ComLogicalLinkHandle,
@@ -1916,8 +1915,8 @@ async fn stopcomm_disconnect_then_reconnect_same_channel_suppresses_stale_final_
 ///
 /// cll_a's `CoptStopcomm` is queued behind a `CoptDelay` on cll_b that pins
 /// their shared ORIGINAL physical channel's poll task busy for `DELAY_MS`
-/// (on cll_b because accepting a `CoptStopcomm` cancels every other COP on
-/// its own CLL, a running `CoptDelay` included). Disconnecting
+/// (on cll_b so that the delay ends on its own timer, not through anything
+/// done to cll_a). Disconnecting
 /// cll_a immediately cancels that queued StopComm (`cancel_link_cops`,
 /// `PduCopstCancelled`), but the `CoptDelay` itself keeps that channel's poll
 /// task -- and the stale StopComm still parked behind it in the same FIFO --

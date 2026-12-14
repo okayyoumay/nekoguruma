@@ -203,6 +203,7 @@ mod response_distribution;
 mod rx_header_split;
 mod startcomm_comparam;
 mod startcomm_optional_message_tx;
+mod stopcomm_cancel_timing;
 mod stopcomm_data_tx;
 mod sw_can;
 mod t0_loopback_check;

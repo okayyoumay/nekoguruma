@@ -1,7 +1,7 @@
 # ADR-002: COP Status Tracking via `primitives` Map
 
 **Date:** 2026-06-28  
-**Status:** Accepted  
+**Status:** Accepted (`CoptStopcomm` marks the link's other primitives when it completes, not when it is started, ADR-536)  
 **Affects:** `j2534-0404-service/src/service/rpc_primitive.rs`,
              `j2534-0404-service/src/service/events.rs`
 

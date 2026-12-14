@@ -1271,9 +1271,9 @@ async fn second_cll_reusing_an_established_siblings_rx_id_is_rejected_and_does_n
 /// -- including a receive-only monitor's own required TX-header resolution,
 /// `resolve_send_recv_tx`/`build_tx_message` -- rejects outright on ANY
 /// non-`Established` TP2.0 CLL) means a monitor can only ever be armed WHILE
-/// B is still `Established`; and `CoptStopcomm` (`rpc_primitive.rs`'s own
-/// `cops_to_cancel` sweep, the "cancel all queued primitives for this link"
-/// block) unconditionally cancels every other COP on the CLL, including an
+/// B is still `Established`; and `CoptStopcomm`, once it completes
+/// (`events.rs`'s `mark_link_cops_cancelled_on_stop`, ADR-536), cancels every
+/// other COP on the CLL, including an
 /// already-detached tier-2 (`RegistrantTier::ReceiveOnly`) receive-only
 /// registrant -- unlike `PDU_IOCTL_CLEAR_TX_QUEUE`, which explicitly
 /// excludes a live tier-2 registrant from its own equivalent sweep
@@ -1365,18 +1365,18 @@ async fn non_established_sibling_does_not_disrupt_an_established_peers_delivery(
     server.shutdown().await;
 }
 
-/// ADR-188 fix (edge-case-hunter, PR #97 round following the initial TX-ID
-/// fix): `CoptSendrecv` has no `comm_started` precondition gate the way
-/// `CoptStartcomm`/`CoptStopcomm` do, so a `CoptSendrecv` can bind (capturing
-/// this CLL's currently-`Established` TX-ID) and be enqueued strictly AFTER
-/// a `CoptStopcomm`'s own `StartComPrimitive` call has already returned --
-/// escaping that `CoptStopcomm`'s own `cops_to_cancel` sweep entirely (that
-/// sweep only cancels COPs already present in `primitives` at the moment
-/// `CoptStopcomm` ITSELF was called). Without the fix, this `CoptSendrecv`
-/// would still transmit later, using the now-stale, already-torn-down
-/// TX-ID -- because `tp20_established_tx_id` was resolved exactly once, at
-/// `StartComPrimitive` bind time, and never re-verified at actual dispatch
-/// time.
+/// ADR-188, ADR-536: `CoptSendrecv` has no `comm_started` precondition gate
+/// the way `CoptStartcomm`/`CoptStopcomm` do, so a `CoptSendrecv` can bind
+/// (capturing this CLL's currently-`Established` TX-ID) and be queued behind a
+/// `CoptStopcomm` whose own `StartComPrimitive` call has already returned.
+/// Without a guard it would still transmit later, using the now-stale,
+/// already-torn-down TX-ID, because the TX-ID is resolved once, at bind
+/// time. A completed `CoptStopcomm` marks every other primitive of its link
+/// cancelled, the queued `CoptSendrecv` included, so it ends
+/// `PduCopstCancelled` and never writes. `handle_send_recv`'s dispatch-time
+/// re-check of the connection stays as a second guard for a send that binds
+/// before the stop completes but registers after it; that window sits inside
+/// one RPC, so this test reaches the guard only through the mark.
 ///
 /// Deterministic construction (`PDU_IOCTL_SUSPEND_TX_QUEUE`/
 /// `RESUME_TX_QUEUE`, the same technique `j1939.rs`'s own
@@ -1393,9 +1393,7 @@ async fn non_established_sibling_does_not_disrupt_an_established_peers_delivery(
 /// dispatches first (tearing the connection down), then `CoptSendrecv`
 /// dispatches against an already-torn-down connection.
 ///
-/// With the fix, `handle_send_recv`'s transmit-time re-check re-reads the
-/// CLL's CURRENT `tp20_connection` and finds it gone, so the queued
-/// `CoptSendrecv` is cancelled (`PduCopstCancelled`) rather than
+/// The queued `CoptSendrecv` is cancelled (`PduCopstCancelled`) rather than
 /// transmitted -- proven both by the event and by the wire: no message ever
 /// reaches the mock (`written_count` stays at the pre-suspend baseline).
 #[tokio::test]
@@ -6297,9 +6295,9 @@ async fn clear_tx_queue_does_not_mark_a_live_broadcast_periodic_cop_cancelled() 
     server.shutdown().await;
 }
 
-/// Fix 2 companion (edge-case-hunter follow-up, ADR-192/Phase 7 Stage 7c):
-/// the same exclusion, but via `CoptStopcomm`'s own "cancel all queued
-/// primitives" sweep rather than `PDU_IOCTL_CLEAR_TX_QUEUE`.
+/// Fix 2 companion (ADR-192/Phase 7 Stage 7c): the same exclusion, but via
+/// the sweep a completed `CoptStopcomm` makes over its link's primitives
+/// (ADR-536) rather than `PDU_IOCTL_CLEAR_TX_QUEUE`.
 #[tokio::test]
 #[serial]
 async fn coptstopcomm_cancel_sweep_does_not_mark_a_live_broadcast_periodic_cop_cancelled() {
@@ -6335,7 +6333,7 @@ async fn coptstopcomm_cancel_sweep_does_not_mark_a_live_broadcast_periodic_cop_c
 
     // Empty cop_data: no final message, so CoptStopcomm's own dispatch is a
     // no-op transmit -- only its cancel-all sweep and teardown matter here.
-    client
+    let stop_comm = client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
             cll_handle: Some(cll_handle),
@@ -6344,10 +6342,31 @@ async fn coptstopcomm_cancel_sweep_does_not_mark_a_live_broadcast_periodic_cop_c
             cop_ctrl_data: None,
         })
         .await
-        .expect("start_com_primitive(CoptStopcomm) should succeed");
+        .expect("start_com_primitive(CoptStopcomm) should succeed")
+        .into_inner()
+        .cop_handle
+        .expect("cop_handle should be present");
 
-    // The cancel-all sweep runs synchronously inside CoptStopcomm's own RPC
-    // handler, before it returns -- no need to wait for anything else.
+    // The sweep runs when the stop completes: wait for its Finished first.
+    let mut stop_finished = false;
+    for _ in 0..200 {
+        stop_finished = client
+            .get_status(GetStatusRequest {
+                handle: Some(get_status_request::Handle::CopHandle(stop_comm)),
+            })
+            .await
+            .expect("get_status(COP) should succeed")
+            .into_inner()
+            .status
+            == Some(status_response::Status::CopStatus(
+                PduComPrimitiveStatus::PduCopstFinished as i32,
+            ));
+        if stop_finished {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(stop_finished, "CoptStopcomm should finish within about 2 s");
     let status = client
         .get_status(GetStatusRequest {
             handle: Some(get_status_request::Handle::CopHandle(periodic_cop)),

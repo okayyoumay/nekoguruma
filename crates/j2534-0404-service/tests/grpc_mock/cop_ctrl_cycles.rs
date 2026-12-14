@@ -7204,12 +7204,12 @@ async fn cancel_during_the_consecutive_frame_block_stops_the_send() {
     server.shutdown().await;
 }
 
-/// ADR-528: a `CoptStopcomm` started on the link marks the executing
-/// primitive too, so the ConsecutiveFrame block (STmin 127 ms) stops and the
-/// primitive ends `PduCopstCancelled` exactly once.
+/// ADR-536: a `CoptStopcomm` queued behind an executing send cancels nothing
+/// when it is started, so the ConsecutiveFrame block (STmin 127 ms) runs to
+/// its end, the send finishes, and only then does the stop run.
 #[tokio::test]
 #[serial]
-async fn stopcomm_start_stops_the_consecutive_frame_block_of_an_executing_send() {
+async fn stopcomm_queued_behind_an_executing_send_lets_the_consecutive_frame_block_finish() {
     let server = TestServer::start_with_can_mode(Some("software-isotp")).await;
     let mut client = server.client().await;
     let cll = connect_soft_isotp_link(&mut client, 0x7A0, None).await;
@@ -7241,35 +7241,40 @@ async fn stopcomm_start_stops_the_consecutive_frame_block_of_an_executing_send()
     inject_fc_stmin_127(&server, 0x7A8);
     wait_for_written_count(&server, MOCK_CHANNEL_ID, 2).await;
 
-    client
+    let stop_comm = client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
             cll_handle: Some(cll),
             cop_type: vci_service_interface::ComOperationType::CoptStopcomm as i32,
             cop_data: vec![],
-            cop_ctrl_data: Some(ComPrimitiveCtrlData {
-                num_send_cycles: 1,
-                ..Default::default()
-            }),
+            cop_ctrl_data: None,
         })
         .await
-        .expect("start_com_primitive for the StopComm should succeed");
-    let written_at_start = server.backdoor.written_count(MOCK_CHANNEL_ID);
+        .expect("start_com_primitive for the StopComm should succeed")
+        .into_inner()
+        .cop_handle
+        .expect("cop_handle should be present");
 
+    // The 14 ConsecutiveFrames still to go take about 1.8 s.
     expect_single_terminal(
         &mut events,
         cop_a,
-        PduComPrimitiveStatus::PduCopstCancelled,
-        127 + 2 * GRPC_ROUND_TRIP_OVERHEAD_CEILING_MS,
+        PduComPrimitiveStatus::PduCopstFinished,
+        127 * 14 + 1500,
         300,
     )
     .await;
-    let written = server.backdoor.written_count(MOCK_CHANNEL_ID);
-    assert!(
-        written <= written_at_start + 1,
-        "{written} frames written, {written_at_start} when the StopComm started: \
-         the send kept writing ConsecutiveFrames"
+    assert_eq!(
+        server.backdoor.written_count(MOCK_CHANNEL_ID),
+        16,
+        "the send must write its FirstFrame and all 15 ConsecutiveFrames"
     );
+    wait_for_cop_status(
+        &mut client,
+        stop_comm,
+        PduComPrimitiveStatus::PduCopstFinished,
+    )
+    .await;
 
     drop(events);
     server.shutdown().await;

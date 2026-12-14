@@ -2579,6 +2579,15 @@ impl J2534Service {
                         started_epoch: 0,
                         pending_clear_generation: 0,
                     });
+                    // ADR-536: this start's `primitives` entry exists from
+                    // before this reservation, so a StopComm completing in
+                    // that window marked it cancelled (the stop's sweep
+                    // spares only a published reservation). Once the
+                    // reservation is published the sweep spares it, and the
+                    // native periodic message must never report Cancelled
+                    // while it transmits, so drop the stray mark in this
+                    // same critical section.
+                    l.cancelled_cops.remove(&cop_handle);
                     Ok((channel_id, l.hw_protocol_id))
                 }
                 None => Err(Status::internal(
@@ -4834,14 +4843,10 @@ impl J2534Service {
                 // cop_data preserves the pre-ADR-085 behavior exactly: no
                 // transmit, no receive, no resolution.
                 //
-                // Resolved BEFORE the queued-primitives cancellation below: a
-                // synchronous rejection here (oversized/malformed cop_data)
-                // must leave every other queued ComPrimitive on this link
-                // untouched, exactly as a rejected CoptStopcomm today leaves
-                // the link's comm_started state untouched (Codex-review fix
-                // -- an earlier version resolved this after cancellation,
-                // so a rejected call still cancelled sibling COPs it never
-                // actually superseded).
+                // A synchronous rejection here (oversized/malformed
+                // cop_data) leaves the stop unqueued and `stop_comm_pending`
+                // rolled back, so the link's comm_started state and every
+                // other primitive stay untouched.
                 let tx: Option<Box<OneShotCommTx>> = if request.cop_data.is_empty() {
                     None
                 } else {
@@ -4992,87 +4997,11 @@ impl J2534Service {
                     }
                 };
 
-                // Cancel all queued primitives for this link so they do not
-                // execute after StopComm is processed.  Every primitive of the
-                // link is marked except the StopComm itself and the TP2.0
-                // broadcast-periodic one, an executing primitive included: it
-                // sees the mark at its next wait and ends Cancelled (ADR-528).
-                // The poll task emits PduCopstCancelled for each queued item it
-                // dequeues, before reaching the StopComm item.
-                //
-                // Do NOT remove from primitives here: keeping the entry allows
-                // GetStatus to return PduCopstCancelled until the poll task
-                // dequeues and removes each item in order.  Removing early would
-                // cause GetStatus to return PduCopstFinished for a brief window.
-                // ADR-192/Phase 7 Stage 7c edge-case-hunter fix: a TP2.0
-                // broadcast periodic COP (`link.tp20_broadcast_periodic`) has
-                // its own out-of-band lifecycle -- a live native
-                // `PassThruStartPeriodicMsg` message, stopped only by
-                // `CoptCancel`, CLL teardown, or `CLEAR_PERIODIC_MSGS` -- and
-                // must not be marked `cancelled_cops` by this sweep, or
-                // `GetStatus` would report it `Cancelled` while its native
-                // periodic message is still actually transmitting broadcast
-                // frames on the wire.
-                let broadcast_periodic_cop = self
-                    .logical_links
-                    .lock()
-                    .await
-                    .get(&handle)
-                    .and_then(|l| l.tp20_broadcast_periodic.map(|p| p.cop_handle));
-                let cops_to_cancel: Vec<u32> = {
-                    let prims = self.primitives.lock().await;
-                    prims
-                        .iter()
-                        .filter(|&(&c, entry)| {
-                            entry.cll_handle == handle
-                                && c != cop_handle
-                                && Some(c) != broadcast_periodic_cop
-                        })
-                        .map(|(&c, _)| c)
-                        .collect()
-                };
-                if !cops_to_cancel.is_empty() {
-                    let mut links = self.logical_links.lock().await;
-                    if let Some(link) = links.get_mut(&handle) {
-                        // Codex review fix (P1, PR #101, round 10):
-                        // `broadcast_periodic_cop` above was snapshotted from
-                        // a strictly earlier `logical_links` lock
-                        // acquisition than this extend. A concurrent
-                        // `StartComPrimitive` publishing a fresh
-                        // broadcast-periodic reservation into `link.
-                        // tp20_broadcast_periodic` in that gap would be
-                        // invisible to the stale snapshot and wrongly marked
-                        // `cancelled_cops` here. Re-check fresh, under the
-                        // same lock this block already holds.
-                        let broadcast_periodic_cop_now: Option<u32> =
-                            link.tp20_broadcast_periodic.map(|p| p.cop_handle);
-                        link.cancelled_cops.extend(
-                            cops_to_cancel
-                                .iter()
-                                .copied()
-                                .filter(|c| Some(*c) != broadcast_periodic_cop_now),
-                        );
-                    }
-                }
-                // ADR-182 follow-up fix (Codex review round, PR #78): batch
-                // sibling of `rpc_cancel_com_primitive`'s own self-check
-                // (see that RPC's cancel-lookup comment above for the full
-                // interleaving) -- a queued COP that the maintenance reap
-                // (`events::reap_expired_cyclic_registrants`) fully finished,
-                // including removing it from `primitives`, in the gap
-                // between the read above and the `cancelled_cops.extend`
-                // just above would otherwise leave its mark permanently
-                // stale. Drain each one through the same shared helper.
-                for &cop in &cops_to_cancel {
-                    events::drain_cancelled_cop_if_finalized(
-                        &self.primitives,
-                        &self.logical_links,
-                        handle,
-                        cop,
-                    )
-                    .await;
-                }
-
+                // Nothing is cancelled when the StopComm is started: primitives
+                // queued ahead of it run to their end first, and the ones that
+                // are still alive when the stop completes are marked
+                // cancelled by `handle_stop_comm` (ADR-536; ISO 22900-2:2022
+                // 8.4.17.2.1 g and 8.4.17.2.2).
                 if tx_queue
                     .send(TxItem::StopComm {
                         cop_handle,
@@ -6673,6 +6602,34 @@ mod reserve_tp20_broadcast_periodic_tests {
                 pending_clear_generation: 0,
             }),
             "the None-sentinel reservation should be written"
+        );
+    }
+
+    /// ADR-536: a StopComm completing while this start was in flight marked
+    /// the start's handle cancelled; publishing the reservation drops that
+    /// mark (and only that one), so the live message never reports Cancelled.
+    #[tokio::test]
+    async fn reserving_drops_the_start_s_own_stray_cancel_mark_only() {
+        let generation = 5;
+        let service = service_with_one_link(generation, false).await;
+        {
+            let mut links = service.logical_links.lock().await;
+            let link = links.get_mut(&TEST_HANDLE).unwrap();
+            link.connected = true;
+            link.channel_id = Some(j2534_0404::ChannelId(42));
+            link.cancelled_cops.extend([TEST_COP_HANDLE, 201]);
+        }
+
+        service
+            .reserve_tp20_broadcast_periodic(TEST_HANDLE, TEST_COP_HANDLE, generation)
+            .await
+            .expect("the reservation should succeed");
+
+        let links = service.logical_links.lock().await;
+        assert_eq!(
+            links.get(&TEST_HANDLE).unwrap().cancelled_cops,
+            HashSet::from([201]),
+            "the reserved start's own mark goes; another primitive's mark stays"
         );
     }
 
@@ -9988,243 +9945,5 @@ mod rpc_subscribe_event_live_sender_tests {
         );
 
         drop(stream);
-    }
-}
-
-/// PR #78 edge-case-hunter follow-up: `CoptStopcomm`'s cancel-all block
-/// gained the same `events::drain_cancelled_cop_if_finalized` batch drain
-/// loop as `PDU_IOCTL_CLEAR_TX_QUEUE`'s handler (`rpc_misc.rs`), right after
-/// its own `cancelled_cops.extend`. Unlike site 2, this block does not have
-/// a tier-2-exclusion correctness bug to cover -- ADR-100 S5's own tier-2
-/// exclusion is deliberately NOT applied here (a `CoptStopcomm` marks every
-/// queued primitive, tier-2 registrants included; `reap_cancelled_detached_
-/// registrants` is what actually consumes those marks), so the only new
-/// behavior to verify at this site is the drain loop's steady-state no-op
-/// on a still-live cop. The genuine reap race the loop guards against is
-/// covered at the loop-shape level by `events_drain_cancelled_cop_if_
-/// finalized_tests.rs`'s `batch_drain_loop_drains_only_the_stranded_marks_
-/// in_a_mixed_batch` -- see that test's own doc comment for why reproducing
-/// it end-to-end through `rpc_start_com_primitive` itself is infeasible
-/// without a test-only pause hook (the same class of infeasibility this
-/// file's own `rollback_stop_comm_pending_tests` module doc comment
-/// documents for a different narrow race).
-#[cfg(test)]
-mod copt_stopcomm_cancel_all_cancelled_cops_tests {
-
-    use super::*;
-
-    const TEST_CLL: u32 = 1;
-    const OTHER_QUEUED_COP: u32 = 901;
-    const CONNECT_GENERATION: u64 = 3;
-
-    /// A connected, `comm_started: true` `LogicalLinkState` sharing
-    /// `channel_key`/`channel_id` with a `SharedChannel` this helper also
-    /// inserts -- mirrors `rpc_misc.rs::repeat_message_leak_tests::
-    /// service_with_two_sibling_clls_sharing_a_channel`'s construction
-    /// shape, reduced to a single CLL.
-    async fn service_with_a_started_link() -> J2534Service {
-        let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
-        let api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
-        let device_id = api.open(None).expect("mock open");
-        let channel_id = api
-            .connect(device_id, j2534_0404::CAN, 0, 500_000)
-            .expect("mock connect");
-        let channel_key: ChannelKey = (j2534_0404::CAN, 500_000, 0, 0);
-
-        let mut logical_links = HashMap::new();
-        logical_links.insert(
-            TEST_CLL,
-            LogicalLinkState {
-                channel_id: Some(channel_id),
-                protocol: ChannelProtocol::CAN,
-                hw_protocol_id: j2534_0404::CAN,
-                software_isotp: false,
-                uudt_channel_id: None,
-                uudt_channel_key: None,
-                isotp_rx: Arc::new(Mutex::new(HashMap::new())),
-                connect_in_flight: std::sync::Weak::new(),
-                connected: true,
-                comm_started: true,
-                raw_mode: false,
-                checksum_mode: false,
-                connect_generation: CONNECT_GENERATION,
-                stop_comm_pending: false,
-                channel_key: Some(channel_key),
-                pin_select: None,
-                channel_index: None,
-                base_hw_protocol_override: None,
-                rx_buf: Arc::new(Mutex::new(CllEventQueue {
-                    event_queue_cap: 16,
-                    ..CllEventQueue::default()
-                })),
-                working: ComParamSet::default(),
-                active: ComParamSet::default(),
-                tester_present_state: TesterPresentState::None,
-                tester_present_base_tx_flags: 0,
-                open_tp_discards: Vec::new(),
-                open_func_tx: None,
-                working_unique_resp_id_table: Vec::new(),
-                active_unique_resp_id_table: Vec::new(),
-                unique_resp_filter_ids: Vec::new(),
-                cancelled_cops: HashSet::new(),
-                held_lock_mask: 0,
-                last_error: None,
-                tx_held: VecDeque::new(),
-                tx_suspended_by_ioctl: false,
-                tx_suspended_by_lock: false,
-                tx_suspended_by_error: false,
-                error_clear_seq: 0,
-                error_set_seq: 0,
-                client_filters: HashMap::new(),
-                repeat_message_ids: Vec::new(),
-                pending_client_filters: HashMap::new(),
-                registrants: Vec::new(),
-                next_registrant_seq: 0,
-                j1939_claimed_address: None,
-                j1939_claim_cursor: 0,
-                j1939_negotiation_posture: J1939NegotiationPosture::Undecided,
-                tp20_connection: None,
-                tp20_broadcast_periodic: None,
-            },
-        );
-
-        let mut primitives = HashMap::new();
-        primitives.insert(
-            OTHER_QUEUED_COP,
-            CopEntry {
-                cll_handle: TEST_CLL,
-                dispatched: false,
-                transmits: false,
-                is_send_recv: false,
-                cop_tag: None,
-            },
-        );
-
-        let mut shared_channels = HashMap::new();
-        // The receiver is intentionally dropped: this test module only
-        // exercises the `cancelled_cops`/drain-loop bookkeeping that runs
-        // BEFORE this RPC's own `tx_queue.send(TxItem::StopComm { .. })` --
-        // a closed-channel send failure afterward (surfaced as an
-        // `Err(Status::internal(..))` return, handled by this same RPC's
-        // existing rollback path) does not undo that earlier bookkeeping.
-        let (tx_tx, _tx_rx) = mpsc::unbounded_channel();
-        let (cancel_tx, _cancel_rx) = tokio::sync::oneshot::channel();
-        shared_channels.insert(
-            channel_key,
-            SharedChannel {
-                channel_id,
-                ref_count: 1,
-                tx_queue: tx_tx,
-                executing_cop: Arc::new(Mutex::new(None)),
-                _poll_cancel: crate::service::native::PollStop::new(cancel_tx, Arc::default()),
-                connect_flags: 0,
-                dead: false,
-                occupancy_epoch: 0,
-                leaked_repeat_message_ids: Vec::new(),
-                leaked_periodic_message_ids: Vec::new(),
-                p2p_filters: Default::default(),
-                applied_analog_sample_rate: None,
-                applied_analog_samples_per_reading: None,
-                applied_analog_readings_per_msg: None,
-                j1939_claims: HashMap::new(),
-                j1939_claim_results: HashMap::new(),
-                j1939_reclaim_pending: HashMap::new(),
-                leaked_j1939_claims: Vec::new(),
-                tp20_connections: HashMap::new(),
-                tp20_connection_results: HashMap::new(),
-                become_master_in_flight: Arc::new(portable_atomic::AtomicBool::new(false)),
-                tp20_passive: None,
-            },
-        );
-
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        std::mem::forget(shutdown_tx);
-
-        J2534Service {
-            api: Arc::new(Mutex::new(crate::service::native::NativeApi::new(api))),
-            startup_config: Arc::new(
-                crate::config::parse_startup_arg("j2534-0404:mock-lib?mode=user").unwrap(),
-            ),
-            can_channel_mode: CanChannelMode::default(),
-            resolved_can_channel_mode: Arc::new(Mutex::new(None)),
-            modules: Arc::new(vec![crate::config::ModuleEntry {
-                label: "j2534-0404".to_string(),
-                pname: None,
-            }]),
-            vendor_ioctls: Arc::new(HashMap::new()),
-            device_id: Arc::new(Mutex::new(Some((DEFAULT_MODULE_HANDLE, device_id)))),
-            device_epoch: Arc::new(portable_atomic::AtomicU64::new(0)),
-            periodic_clear_epoch: Arc::new(portable_atomic::AtomicU64::new(0)),
-            logical_links: Arc::new(Mutex::new(logical_links)),
-            drain_watermarks: Arc::new(Mutex::new(HashMap::new())),
-            shared_channels: Arc::new(Mutex::new(shared_channels)),
-            primitives: Arc::new(Mutex::new(primitives)),
-            terminal_cops: Arc::new(Mutex::new(TerminalCopsLedger::default())),
-            next_cll_handle: Arc::new(Mutex::new(0)),
-            next_cop_handle: Arc::new(Mutex::new(0)),
-            next_connect_generation: Arc::new(Mutex::new(0)),
-            next_occupancy_epoch: Arc::new(Mutex::new(0)),
-            subscriptions: Arc::new(Mutex::new(HashMap::new())),
-            shutdown: shutdown_rx,
-            module_state: Arc::new(Mutex::new(ModuleState::default())),
-            module_event_buf: Arc::new(Mutex::new(VecDeque::new())),
-            system_event_buf: Arc::new(Mutex::new(VecDeque::new())),
-            j1850_bus_flavor: Arc::new(Mutex::new(None)),
-            prog_voltage: Arc::new(Mutex::new(HashMap::new())),
-            discovery_device_info: Arc::new(Mutex::new(HashMap::new())),
-            discovery_protocol_info: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    /// A `CoptStopcomm` request with empty `cop_data`: no native transmit,
-    /// no receive resolution -- reaches the cancel-all block with only
-    /// `self.primitives`/`self.logical_links` state, exactly like every
-    /// other request this module builds.
-    fn stop_comm_request() -> Request<vci_service_interface::StartComPrimitiveRequest> {
-        Request::new(vci_service_interface::StartComPrimitiveRequest {
-            cop_tag: None,
-            cll_handle: Some(vci_service_interface::ComLogicalLinkHandle {
-                module_handle: DEFAULT_MODULE_HANDLE,
-                cll_handle: TEST_CLL,
-            }),
-            cop_type: vci_service_interface::ComOperationType::CoptStopcomm as i32,
-            cop_data: vec![],
-            cop_ctrl_data: None,
-        })
-    }
-
-    /// (b) A queued cop that stays live in `primitives` throughout the
-    /// call: the cancel-all block's extend marks it, and the new drain
-    /// loop's per-cop `drain_cancelled_cop_if_finalized` check sees it
-    /// still present in `primitives` and leaves the mark alone.
-    #[tokio::test]
-    async fn leaves_a_still_live_queued_cops_mark_in_place() {
-        let service = service_with_a_started_link().await;
-
-        // Ignore the RPC's own return value: the `tx_queue.send` after this
-        // module's own target block will fail (receiver dropped above,
-        // deliberately) and roll back only `STOPPING_COP`'s own
-        // `primitives` entry via the existing `rollback_stop_comm_pending`
-        // path -- irrelevant to this test's assertions about
-        // `OTHER_QUEUED_COP`.
-        let _ = service.rpc_start_com_primitive(stop_comm_request()).await;
-
-        assert!(
-            service
-                .primitives
-                .lock()
-                .await
-                .contains_key(&OTHER_QUEUED_COP),
-            "CoptStopcomm's cancel-all block must not remove a queued cop from primitives"
-        );
-        let links = service.logical_links.lock().await;
-        assert!(
-            links
-                .get(&TEST_CLL)
-                .unwrap()
-                .cancelled_cops
-                .contains(&OTHER_QUEUED_COP),
-            "a still-live queued cop must be marked cancelled and its mark left in place"
-        );
     }
 }

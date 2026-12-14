@@ -5,7 +5,7 @@ const TEST_CLL: u32 = 1;
 /// A `LogicalLinkState` with every field at its `CreateComLogicalLink`
 /// default -- mirrors `events_cyclic_deadline_confirm_writeback_tests::
 /// minimal_link`/`registrant_lifecycle_tests::minimal_link`.
-fn minimal_link() -> LogicalLinkState {
+pub(super) fn minimal_link() -> LogicalLinkState {
     LogicalLinkState {
         channel_id: None,
         protocol: ChannelProtocol::CAN,
@@ -60,7 +60,7 @@ fn minimal_link() -> LogicalLinkState {
     }
 }
 
-fn cop_entry(cll_handle: u32) -> CopEntry {
+pub(super) fn cop_entry(cll_handle: u32) -> CopEntry {
     CopEntry {
         cll_handle,
         dispatched: true,
@@ -192,9 +192,9 @@ async fn no_panic_when_the_cll_is_already_gone() {
     assert!(!drained);
 }
 
-/// PR #78 edge-case-hunter follow-up: `CoptStopcomm`'s cancel-all block
-/// (`rpc_primitive.rs`) and `PDU_IOCTL_CLEAR_TX_QUEUE`'s handler
-/// (`rpc_misc.rs`) both added the SAME shape of batch drain loop --
+/// `PDU_IOCTL_CLEAR_TX_QUEUE`'s handler (`rpc_misc.rs`) and the J1939
+/// claim-relinquishment sweep (`events_j1939_claim.rs`) both run the SAME
+/// shape of batch drain loop --
 /// `for &cop in &cop_handles { drain_cancelled_cop_if_finalized(...).await; }`
 /// -- right after their own `cancelled_cops.extend`. Since everything that
 /// loop does beyond "call this already-exhaustively-tested helper once per
@@ -205,19 +205,13 @@ async fn no_panic_when_the_cll_is_already_gone() {
 /// drained, the live one is left untouched for
 /// `reap_cancelled_detached_registrants`/`GetStatus` to keep reporting
 /// normally. A true end-to-end reproduction of the reap race through either
-/// call site would need a test-only pause/gate hook inside `rpc_start_com_
-/// primitive`/`ioctl_clear_tx_queue` themselves -- the same class of
-/// infrastructure `rollback_stop_comm_pending_tests`'s own doc comment
-/// (`rpc_primitive.rs`) judges not worth the invasiveness elsewhere in this
-/// crate, since both functions' OWN earlier locking of the very locks this
-/// race needs (`cancel_held_tx_items`'s `primitives` use ahead of
-/// `ioctl_clear_tx_queue`'s own `cop_handles` read, `cops_to_cancel`'s
-/// single-task sequential execution in `CoptStopcomm`) leaves no reusable
-/// external contention point to force the exact narrow window between "cop
-/// still in primitives when the batch was built" and "cop gone from
-/// primitives by the time this loop's own per-cop check runs" -- so this
-/// test exercises the loop construct directly instead, matching both sites'
-/// actual code shape one-for-one.
+/// call site would need a test-only pause/gate hook inside
+/// `ioctl_clear_tx_queue`/`cancel_send_recv_cops_for_cll` themselves, which
+/// leaves no reusable external contention point to force the exact narrow
+/// window between "cop still in primitives when the batch was built" and
+/// "cop gone from primitives by the time this loop's own per-cop check runs"
+/// -- so this test exercises the loop construct directly instead, matching
+/// both sites' actual code shape one-for-one.
 #[tokio::test]
 async fn batch_drain_loop_drains_only_the_stranded_marks_in_a_mixed_batch() {
     let mut link = minimal_link();

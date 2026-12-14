@@ -4368,6 +4368,8 @@ reset) plausibly affects J1939's own analogous block too -- out of scope
 for this TP2.0-specific finding, flagged as a new P3 backlog entry
 for a future look rather than silently assumed safe.
 
+Since ADR-539, the second of two such starts is refused at admission with `PduErrResourceBusy` on every protocol, so Fix Q's dispatch-time check remains only as a backstop.
+
 **Fix R (Codex review finding, P2, PR #97, 14th round): every NORMAL,
 successful TP2.0 teardown (`CoptStopcomm`, `DisconnectComLogicalLink`,
 `DestroyComLogicalLink`) left the torn-down `rx_id` unquarantined, unlike
@@ -4473,6 +4475,8 @@ arms in this same function, each independently covered by this codebase's
 existing `temp_param_update` test suite for their own protocols) in a
 newly-identified but structurally identical position; recorded as a new
 P3 backlog entry rather than silently left untested.
+
+Since ADR-539, `StartComPrimitive` refuses the second start at admission while the first is still live, so the rejection above is reached only when a start cancelled while executing still completes after a new start was admitted.
 
 **Fix U (Codex review finding, P2, PR #97, 17th round): the mock's
 simulated TX-ID formula produced a CAN ID outside the valid 29-bit range.**

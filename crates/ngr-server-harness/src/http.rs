@@ -69,10 +69,52 @@ pub async fn exchange(addr: SocketAddr, raw: &str) -> Reply {
         .await
         .unwrap_or_else(|e| panic!("send to {addr}: {e}"));
     let mut buf = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
+    let read = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
         .await
         .expect("the server closes the connection after the answer");
-    Reply::parse(&buf)
+    answer(addr, &buf, read)
+}
+
+/// The answer read from `addr`. A read that failed before any byte arrived names its error, so a
+/// reset connection is told apart from one the server closed without answering.
+fn answer(addr: SocketAddr, buf: &[u8], read: std::io::Result<usize>) -> Reply {
+    if buf.is_empty()
+        && let Err(e) = read
+    {
+        panic!(
+            "no answer from {addr}: the read failed with {:?} ({e})",
+            e.kind()
+        );
+    }
+    Reply::parse(buf)
+}
+
+/// Like [`exchange`], but holds back the last `tail` bytes of `raw`: it sends the rest, waits
+/// `delay`, sends the tail, waits `delay` again and only then reads. With a `delay` long enough
+/// for the server to answer early and end its side, the tail reaches the server after its answer.
+/// Returns the answer and the result of the write of the tail.
+pub async fn exchange_with_late_tail(
+    addr: SocketAddr,
+    raw: &str,
+    tail: usize,
+    delay: Duration,
+) -> (Reply, std::io::Result<()>) {
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect to {addr}: {e}"));
+    let (first, last) = raw.as_bytes().split_at(raw.len() - tail);
+    stream
+        .write_all(first)
+        .await
+        .unwrap_or_else(|e| panic!("send to {addr}: {e}"));
+    tokio::time::sleep(delay).await;
+    let late = stream.write_all(last).await;
+    tokio::time::sleep(delay).await;
+    let mut buf = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
+        .await
+        .expect("the server closes the connection after the answer");
+    (answer(addr, &buf, read), late)
 }
 
 /// Sends `head` and `body` and reads the answer until the server closes, at most 60 seconds. A

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use ngr_server_harness::http::{Reply, exchange};
+use ngr_server_harness::http::{Reply, exchange, exchange_with_late_tail};
 use ngr_server_harness::postgres::TestPostgres;
 use server::config::Http;
 use server::registration::{self, IssueRequest};
@@ -1266,6 +1266,19 @@ async fn a_declared_length_over_the_limit_is_answered_413_before_the_body_is_rea
     let raw = post(&s.host(), Some("application/json"), &"x".repeat(65536));
     let r = exchange(s.addr, &raw).await;
     assert_eq!(r.status, 413, "{}", r.head);
+    s.finish().await;
+}
+
+/// The early 413 still reaches a client whose last request bytes arrive after the server has
+/// answered and ended its side (ADR-537): the server goes on reading them, so the late write
+/// succeeds and nothing aborts the connection while the answer waits to be read.
+#[tokio::test]
+async fn an_early_413_survives_request_bytes_that_arrive_after_it() {
+    let s = dead(instruction_key()).await;
+    let raw = post(&s.host(), Some("application/json"), &"x".repeat(65536));
+    let (r, late) = exchange_with_late_tail(s.addr, &raw, 200, Duration::from_millis(100)).await;
+    assert_eq!(r.status, 413, "{}", r.head);
+    late.expect("the server still reads after its answer");
     s.finish().await;
 }
 

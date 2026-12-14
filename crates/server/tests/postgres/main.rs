@@ -28,6 +28,7 @@ mod migrations;
 mod object_server;
 mod object_server_rustfs;
 mod object_server_tls;
+mod probe_early_413;
 mod redeem;
 mod registration;
 mod serving;

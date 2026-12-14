@@ -43,10 +43,10 @@
 use super::super::SharedChannel;
 use super::*;
 
-const HEBP_TEST_CLL: u32 = 1;
-const HEBP_COP_HANDLE: u32 = 501;
+pub(super) const HEBP_TEST_CLL: u32 = 1;
+pub(super) const HEBP_COP_HANDLE: u32 = 501;
 const HEBP_CHANNEL_ID: ChannelId = ChannelId(7);
-const HEBP_CHANNEL_KEY: ChannelKey = (j2534_0404::CAN, 500_000, 0, 0);
+pub(super) const HEBP_CHANNEL_KEY: ChannelKey = (j2534_0404::CAN, 500_000, 0, 0);
 
 /// A `LogicalLinkState` connected on `HEBP_CHANNEL_ID`/`HEBP_CHANNEL_KEY`
 /// (this is this CLL's PRIMARY channel, `was_primary` in `handle_channel_
@@ -68,6 +68,7 @@ fn link_with_a_live_broadcast_periodic() -> LogicalLinkState {
         checksum_mode: false,
         connect_generation: 1,
         stop_comm_pending: false,
+        stop_comm_deferred_cancels: None,
         channel_key: Some(HEBP_CHANNEL_KEY),
         pin_select: None,
         channel_index: None,
@@ -125,7 +126,7 @@ fn link_with_a_live_broadcast_periodic() -> LogicalLinkState {
 /// unconditionally, and never as a native call. See
 /// `ctx_with_an_in_flight_broadcast_periodic_reservation` below for the ctx
 /// shape that DOES exercise that conditional acquisition.
-async fn ctx_with_a_live_broadcast_periodic() -> ChannelPollCtx {
+pub(super) async fn ctx_with_a_live_broadcast_periodic() -> ChannelPollCtx {
     let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
     let api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
 
@@ -254,7 +255,7 @@ fn link_with_an_in_flight_start_reservation() -> LogicalLinkState {
 /// Same construction as `ctx_with_a_live_broadcast_periodic`, but the CLL
 /// carries `link_with_an_in_flight_start_reservation`'s `None`-sentinel
 /// entry instead of an already-committed one.
-async fn ctx_with_an_in_flight_broadcast_periodic_reservation() -> ChannelPollCtx {
+pub(super) async fn ctx_with_an_in_flight_broadcast_periodic_reservation() -> ChannelPollCtx {
     let ctx = ctx_with_a_live_broadcast_periodic().await;
     let mut links = ctx.logical_links.lock().await;
     links.insert(HEBP_TEST_CLL, link_with_an_in_flight_start_reservation());
@@ -269,7 +270,7 @@ async fn ctx_with_an_in_flight_broadcast_periodic_reservation() -> ChannelPollCt
 /// `service.clone()` fence tests (`tp20_broadcast_periodic_api_fence_tests`);
 /// `ChannelPollCtx` itself is not `Clone` (it is not needed anywhere else),
 /// so this is a manual field-by-field clone rather than a derive.
-fn clone_ctx(ctx: &ChannelPollCtx) -> ChannelPollCtx {
+pub(super) fn clone_ctx(ctx: &ChannelPollCtx) -> ChannelPollCtx {
     ChannelPollCtx {
         channel_id: ctx.channel_id,
         primitives: Arc::clone(&ctx.primitives),

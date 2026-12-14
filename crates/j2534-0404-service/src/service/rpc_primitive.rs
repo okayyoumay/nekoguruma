@@ -2335,6 +2335,21 @@ pub(super) fn resolve_init_tx_flags(
     )
 }
 
+/// How `J2534Service::reserve_tp20_broadcast_periodic` answered a start that
+/// passed its other checks (ADR-538).
+#[derive(Debug, PartialEq, Eq)]
+enum BroadcastPeriodicReservation {
+    /// The `None`-sentinel reservation is written; the start goes on with
+    /// this channel and hardware protocol id.
+    Reserved(ChannelId, u32),
+    /// The start was marked cancelled before its reservation; its caller ends
+    /// it Cancelled.
+    Cancelled,
+    /// As `Cancelled`, but a completing `PDU_COPT_STOPCOMM` marked it and
+    /// ends it after its own end events (`stop_comm_deferred_cancels`).
+    CancelledByTheStop,
+}
+
 /// Outcome of `J2534Service::revalidate_tp20_broadcast_periodic_reservation`
 /// (Codex review round 15 Fix 2, P1, PR #101, ADR-193).
 ///
@@ -2548,7 +2563,7 @@ impl J2534Service {
         handle: u32,
         cop_handle: u32,
         snapshot_connect_generation: u64,
-    ) -> Result<(ChannelId, u32), Status> {
+    ) -> Result<BroadcastPeriodicReservation, Status> {
         let mut links = self.logical_links.lock().await;
         match links.get_mut(&handle) {
             Some(l) if l.connect_generation != snapshot_connect_generation || !l.connected => {
@@ -2567,6 +2582,22 @@ impl J2534Service {
                  ComPrimitive, a native periodic message cannot be queued for later dispatch; \
                  retry once the suspension clears",
             )),
+            // ADR-538: this start's `primitives` entry exists from before this
+            // reservation, so a `PDU_COPT_STOPCOMM` completing in that window
+            // (or a `CoptCancel` that found no reservation to take) marked it
+            // cancelled. The start is then not reserved, and it ends
+            // Cancelled: after the stop's own end events when a completing
+            // stop is still sending them, so the stop ends it; at once
+            // otherwise, by the caller.
+            Some(l) if l.cancelled_cops.contains(&cop_handle) => {
+                Ok(match l.stop_comm_deferred_cancels.as_mut() {
+                    Some(deferred) => {
+                        deferred.push(cop_handle);
+                        BroadcastPeriodicReservation::CancelledByTheStop
+                    }
+                    None => BroadcastPeriodicReservation::Cancelled,
+                })
+            }
             Some(l) if l.tp20_broadcast_periodic.is_some() => Err(Status::failed_precondition(
                 "a TP2.0 broadcast periodic re-trigger is already active on this ComLogicalLink \
                  -- cancel it first before starting another",
@@ -2579,16 +2610,10 @@ impl J2534Service {
                         started_epoch: 0,
                         pending_clear_generation: 0,
                     });
-                    // ADR-536: this start's `primitives` entry exists from
-                    // before this reservation, so a StopComm completing in
-                    // that window marked it cancelled (the stop's sweep
-                    // spares only a published reservation). Once the
-                    // reservation is published the sweep spares it, and the
-                    // native periodic message must never report Cancelled
-                    // while it transmits, so drop the stray mark in this
-                    // same critical section.
-                    l.cancelled_cops.remove(&cop_handle);
-                    Ok((channel_id, l.hw_protocol_id))
+                    Ok(BroadcastPeriodicReservation::Reserved(
+                        channel_id,
+                        l.hw_protocol_id,
+                    ))
                 }
                 None => Err(Status::internal(
                     "logical link is connected but channel_id is not set",
@@ -3697,7 +3722,44 @@ impl J2534Service {
                         )
                         .await
                     {
-                        Ok(pair) => pair,
+                        Ok(BroadcastPeriodicReservation::Reserved(channel_id, hw_protocol_id)) => {
+                            (channel_id, hw_protocol_id)
+                        }
+                        Ok(
+                            reservation @ (BroadcastPeriodicReservation::Cancelled
+                            | BroadcastPeriodicReservation::CancelledByTheStop),
+                        ) => {
+                            // Accepted and cancelled before it was reserved
+                            // (ADR-538): it ends Cancelled and transmits
+                            // nothing. A completing stop that marked it ends
+                            // it after its own end events.
+                            if matches!(reservation, BroadcastPeriodicReservation::Cancelled) {
+                                events::emit_terminal_if_live(
+                                    &self.primitives,
+                                    &self.logical_links,
+                                    &self.subscriptions,
+                                    &self.terminal_cops,
+                                    handle,
+                                    cop_handle,
+                                    vci_service_interface::PduComPrimitiveStatus::PduCopstCancelled,
+                                )
+                                .await;
+                            }
+                            self.apply_temp_param_working_writeback(
+                                handle,
+                                temp_param_update && temp_eligible,
+                            )
+                            .await;
+                            return Ok(Response::new(
+                                vci_service_interface::ComPrimitiveResponse {
+                                    cop_handle: Some(vci_service_interface::ComPrimitiveHandle {
+                                        module_handle: DEFAULT_MODULE_HANDLE,
+                                        cll_handle: handle,
+                                        cop_handle,
+                                    }),
+                                },
+                            ));
+                        }
                         Err(status) => {
                             self.primitives.lock().await.remove(&cop_handle);
                             return Err(status);
@@ -5771,18 +5833,26 @@ impl J2534Service {
                             .await
                             .get(&cll_handle)
                             .and_then(|l| l.last_error.clone());
-                        self.restore_or_leak_track_broadcast_periodic(
-                            cll_handle,
-                            periodic,
-                            message_id,
-                            CapturedBroadcastPeriodicSession {
-                                connect_generation,
-                                channel_key,
-                                channel_id: Some(channel_id),
-                            },
-                            "CoptCancel",
-                        )
-                        .await;
+                        // ADR-538: a stop that completed meanwhile swept the
+                        // primitive; the helper then ended it Cancelled with
+                        // the message leak-tracked, which is what this cancel
+                        // asked for.
+                        if self
+                            .restore_or_leak_track_broadcast_periodic(
+                                cll_handle,
+                                periodic,
+                                message_id,
+                                CapturedBroadcastPeriodicSession {
+                                    connect_generation,
+                                    channel_key,
+                                    channel_id: Some(channel_id),
+                                },
+                                "CoptCancel",
+                            )
+                            .await
+                        {
+                            return Ok(Self::empty_response());
+                        }
                         return Err(map_native_error_for_link(
                             "PassThruStopPeriodicMsg",
                             &err,
@@ -6389,6 +6459,7 @@ mod rollback_stop_comm_pending_tests {
                 checksum_mode: false,
                 connect_generation,
                 stop_comm_pending,
+                stop_comm_deferred_cancels: None,
                 channel_key: None,
                 pin_select: None,
                 channel_index: None,
@@ -6585,13 +6656,18 @@ mod reserve_tp20_broadcast_periodic_tests {
             link.hw_protocol_id = j2534_0404::PROTOCOL_TP2_0_PS;
         }
 
-        let (channel_id, hw_protocol_id) = service
+        let reservation = service
             .reserve_tp20_broadcast_periodic(TEST_HANDLE, TEST_COP_HANDLE, generation)
             .await
             .expect("matching generation, connected, idle CLL should reserve successfully");
 
-        assert_eq!(channel_id, j2534_0404::ChannelId(42));
-        assert_eq!(hw_protocol_id, j2534_0404::PROTOCOL_TP2_0_PS);
+        assert_eq!(
+            reservation,
+            BroadcastPeriodicReservation::Reserved(
+                j2534_0404::ChannelId(42),
+                j2534_0404::PROTOCOL_TP2_0_PS
+            )
+        );
         let links = service.logical_links.lock().await;
         assert_eq!(
             links.get(&TEST_HANDLE).unwrap().tp20_broadcast_periodic,
@@ -6605,11 +6681,11 @@ mod reserve_tp20_broadcast_periodic_tests {
         );
     }
 
-    /// ADR-536: a StopComm completing while this start was in flight marked
-    /// the start's handle cancelled; publishing the reservation drops that
-    /// mark (and only that one), so the live message never reports Cancelled.
+    /// ADR-538: a start marked cancelled before its reservation (by a
+    /// `CoptCancel`, or by a stop that has already sent its end events) is
+    /// not reserved, leaves every mark in place, and is ended by its caller.
     #[tokio::test]
-    async fn reserving_drops_the_start_s_own_stray_cancel_mark_only() {
+    async fn a_start_marked_cancelled_before_its_reservation_is_not_reserved() {
         let generation = 5;
         let service = service_with_one_link(generation, false).await;
         {
@@ -6620,16 +6696,51 @@ mod reserve_tp20_broadcast_periodic_tests {
             link.cancelled_cops.extend([TEST_COP_HANDLE, 201]);
         }
 
-        service
+        let reserved = service
             .reserve_tp20_broadcast_periodic(TEST_HANDLE, TEST_COP_HANDLE, generation)
             .await
-            .expect("the reservation should succeed");
+            .expect("a cancelled start is not an error");
+        assert_eq!(
+            reserved,
+            BroadcastPeriodicReservation::Cancelled,
+            "a cancelled start must not be reserved, and its caller ends it"
+        );
 
         let links = service.logical_links.lock().await;
+        let link = links.get(&TEST_HANDLE).unwrap();
+        assert_eq!(link.tp20_broadcast_periodic, None);
+        assert_eq!(link.cancelled_cops, HashSet::from([TEST_COP_HANDLE, 201]));
+    }
+
+    /// ADR-538: a start marked by a stop that is still sending its own end
+    /// events is not reserved and is handed to that stop, which ends it after
+    /// its `PduCopstFinished`.
+    #[tokio::test]
+    async fn a_start_marked_by_a_stop_still_ending_is_handed_to_that_stop() {
+        let generation = 5;
+        let service = service_with_one_link(generation, false).await;
+        {
+            let mut links = service.logical_links.lock().await;
+            let link = links.get_mut(&TEST_HANDLE).unwrap();
+            link.connected = true;
+            link.channel_id = Some(j2534_0404::ChannelId(42));
+            link.cancelled_cops.insert(TEST_COP_HANDLE);
+            link.stop_comm_deferred_cancels = Some(Vec::new());
+        }
+
+        let reserved = service
+            .reserve_tp20_broadcast_periodic(TEST_HANDLE, TEST_COP_HANDLE, generation)
+            .await
+            .expect("a cancelled start is not an error");
+        assert_eq!(reserved, BroadcastPeriodicReservation::CancelledByTheStop);
+
+        let links = service.logical_links.lock().await;
+        let link = links.get(&TEST_HANDLE).unwrap();
+        assert_eq!(link.tp20_broadcast_periodic, None);
         assert_eq!(
-            links.get(&TEST_HANDLE).unwrap().cancelled_cops,
-            HashSet::from([201]),
-            "the reserved start's own mark goes; another primitive's mark stays"
+            link.stop_comm_deferred_cancels,
+            Some(vec![TEST_COP_HANDLE]),
+            "the stop ends the start after its own end events"
         );
     }
 
@@ -9099,6 +9210,7 @@ mod rpc_cancel_com_primitive_broadcast_periodic_session_gate_tests {
             checksum_mode: false,
             connect_generation: LIVE_GENERATION,
             stop_comm_pending: false,
+            stop_comm_deferred_cancels: None,
             channel_key: Some(TEST_CHANNEL_KEY),
             pin_select: None,
             channel_index: None,
@@ -9224,6 +9336,66 @@ mod rpc_cancel_com_primitive_broadcast_periodic_session_gate_tests {
             started_epoch: 3,
             pending_clear_generation: 0,
         }
+    }
+
+    /// ADR-538: a stop that completed while the entry was off the link marked
+    /// the primitive cancelled. Even in the same session the failed stop is
+    /// then leak-tracked, not restored, and the primitive ends (it leaves
+    /// `primitives`), so no live message hides behind a Cancelled mark.
+    #[tokio::test]
+    async fn a_primitive_swept_by_a_completed_stop_is_leak_tracked_and_ended_not_restored() {
+        let service = service_with_live_link(Some(shared_channel(1))).await;
+        service
+            .logical_links
+            .lock()
+            .await
+            .get_mut(&TEST_CLL)
+            .unwrap()
+            .cancelled_cops
+            .insert(COP_HANDLE);
+        service.primitives.lock().await.insert(
+            COP_HANDLE,
+            CopEntry {
+                cll_handle: TEST_CLL,
+                dispatched: false,
+                transmits: true,
+                is_send_recv: true,
+                cop_tag: None,
+            },
+        );
+
+        let ended = service
+            .restore_or_leak_track_broadcast_periodic(
+                TEST_CLL,
+                test_periodic(),
+                j2534_0404::PeriodicMessageId(777),
+                CapturedBroadcastPeriodicSession {
+                    connect_generation: LIVE_GENERATION,
+                    channel_key: Some(TEST_CHANNEL_KEY),
+                    channel_id: Some(TEST_CHANNEL_ID),
+                },
+                "CoptCancel",
+            )
+            .await;
+
+        assert!(ended, "the helper ends a swept primitive itself");
+        let links = service.logical_links.lock().await;
+        let link = links.get(&TEST_CLL).unwrap();
+        assert!(link.tp20_broadcast_periodic.is_none(), "never restored");
+        assert!(
+            !link.cancelled_cops.contains(&COP_HANDLE),
+            "the mark is drained"
+        );
+        drop(links);
+        assert!(!service.primitives.lock().await.contains_key(&COP_HANDLE));
+        let chans = service.shared_channels.lock().await;
+        assert_eq!(
+            chans
+                .get(&TEST_CHANNEL_KEY)
+                .unwrap()
+                .leaked_periodic_message_ids,
+            vec![(j2534_0404::PeriodicMessageId(777), 3)]
+        );
     }
 
     /// (a) Generation mismatch with a matching `shared_channels` entry a

@@ -1,7 +1,7 @@
 # ADR-536: PDU_COPT_STOPCOMM Cancels the Link's Other Primitives When It Completes
 
 **Date:** 2026-12-13
-**Status:** Accepted
+**Status:** Accepted (Decision item 2's TP2.0 broadcast-periodic exception and item 4 superseded by ADR-538: the completed stop stops and cancels it too, and a start it marked is not reserved)
 **Affects:** `crates/j2534-0404-service` (`rpc_primitive.rs`: the `CoptStopcomm` arm of `rpc_start_com_primitive`, the TP2.0 broadcast-periodic reservation; `events.rs`: `handle_stop_comm`'s terminal block, the client `CoptStartcomm`'s J1939 claim; `events_j1939_claim.rs`: `run_j1939_claim_loop`), `docs/j2534-0404-architecture.md`, `docs/rpc-api-guide.md`, `crates/j2534-0404-service/docs/implementation-notes.md`; amends ADR-002, ADR-085 and ADR-180 Decision 24; supersedes ADR-528's last Consequence and settles its transmit-buffer question
 
 ## Context

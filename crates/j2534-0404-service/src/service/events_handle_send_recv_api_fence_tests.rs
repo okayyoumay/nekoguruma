@@ -212,6 +212,7 @@ fn link_on(channel_id: ChannelId) -> LogicalLinkState {
         checksum_mode: false,
         connect_generation: HSRF_CONNECT_GENERATION,
         stop_comm_pending: false,
+        stop_comm_deferred_cancels: None,
         channel_key: Some((j2534_0404::PROTOCOL_TP2_0_PS, 500_000, 0, 0)),
         pin_select: None,
         channel_index: None,

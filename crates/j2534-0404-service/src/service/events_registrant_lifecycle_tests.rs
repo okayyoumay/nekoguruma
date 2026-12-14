@@ -21,6 +21,7 @@ fn minimal_link() -> LogicalLinkState {
         checksum_mode: false,
         connect_generation: 0,
         stop_comm_pending: false,
+        stop_comm_deferred_cancels: None,
         channel_key: None,
         pin_select: None,
         channel_index: None,

@@ -2543,6 +2543,7 @@ impl J2534Service {
                 checksum_mode,
                 connect_generation: 0,
                 stop_comm_pending: false,
+                stop_comm_deferred_cancels: None,
                 channel_key: None,
                 pin_select: pin_selection.map(|(_, _, pin_select)| pin_select),
                 // ADR-156 Decision 3/Phase 2b: `Some(1..=128)` exactly when
@@ -7365,6 +7366,7 @@ impl J2534Service {
             link.connected = false;
             link.comm_started = false;
             link.stop_comm_pending = false;
+            link.stop_comm_deferred_cancels = None;
             // Physical resource locks are tied to the connection; release them so other
             // CLLs are not permanently blocked while this CLL is offline.
             link.held_lock_mask = 0;
@@ -9237,6 +9239,7 @@ mod tests {
             checksum_mode: false,
             connect_generation: 0,
             stop_comm_pending: false,
+            stop_comm_deferred_cancels: None,
             channel_key: None,
             pin_select: None,
             channel_index: None,

@@ -46,5 +46,10 @@ the start gets the same guard, on every protocol.
 - A client that issued overlapping starts now gets the second refused instead of both running.
   A client that wants to restart issues a `CoptStopcomm` first, as it already had to once a start
   completed, or cancels the queued start.
+- A client `CoptStartcomm` queued ahead of a pending `CoptStopcomm` (ADR-536 Decision item 5) now
+  needs a start admitted before another completes, so it is reached only when a start cancelled
+  while executing still completes after a new start was admitted. Item 5's rule stays for that
+  case; no gRPC test can hold the window open, and the test that covered it with two queued starts
+  now checks the refusal instead.
 - The check scans `primitives` for the link's entries on each `CoptStartcomm`, a cost linear in the
   live primitives, paid once per start.

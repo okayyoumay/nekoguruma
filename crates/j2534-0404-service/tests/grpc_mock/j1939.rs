@@ -8457,15 +8457,15 @@ async fn raw_chx_id_combined_with_explicit_pins_is_still_rejected() {
     server.shutdown().await;
 }
 
-/// ADR-536: a `CoptStopcomm` cancels nothing when it is started, so a
-/// negotiating `CoptStartcomm` queued ahead of it can run while the stop is
-/// pending and its address claim runs to its end instead of being cut short.
-/// Two StartComms are accepted before the first completes (`comm_started` is
-/// set only at the end of a StartComm); the stop is accepted once the first has
-/// finished, while the second still waits behind a `CoptDelay`.
+/// ADR-539: a negotiating `CoptStartcomm` queued behind a `CoptDelay` (the
+/// poll task's own queue, not a suspended one) refuses a second start while it
+/// waits, then claims, and a `CoptStopcomm` accepted once it has finished ends
+/// the session. The case ADR-536 item 5 covered, a client start queued ahead
+/// of a pending stop, now needs two starts admitted before the first completes,
+/// which this refusal prevents.
 #[tokio::test]
 #[serial]
-async fn a_negotiating_startcomm_queued_ahead_of_the_stop_completes_its_claim() {
+async fn a_negotiating_startcomm_queued_behind_a_delay_refuses_a_second_and_then_stops() {
     let server = start_j2534_2_server().await;
     let mut client = server.client().await;
 
@@ -8534,10 +8534,13 @@ async fn a_negotiating_startcomm_queued_ahead_of_the_stop_completes_its_claim() 
     let first = start_comm(&mut client, cll_handle)
         .await
         .expect("the first CoptStartcomm should be accepted");
-    start_delay(&mut client, cll_handle, 800).await;
-    let second = start_comm(&mut client, cll_handle)
+    let status = start_comm(&mut client, cll_handle)
         .await
-        .expect("the second CoptStartcomm should be accepted before the first completed");
+        .expect_err("a second CoptStartcomm should be refused while the first waits");
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    let detail =
+        error_detail_from_status(&status).expect("the refusal should carry an ErrorDetail");
+    assert_eq!(detail.pdu_error, PduError::PduErrResourceBusy as i32);
 
     wait_for_terminal(
         &mut events,
@@ -8546,8 +8549,6 @@ async fn a_negotiating_startcomm_queued_ahead_of_the_stop_completes_its_claim() 
         "the first StartComm",
     )
     .await;
-    // The first StartComm has set `comm_started`; the second is still behind
-    // the 800 ms delay, so the stop queues ahead of nothing but it.
     let stop = client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
@@ -8562,13 +8563,6 @@ async fn a_negotiating_startcomm_queued_ahead_of_the_stop_completes_its_claim() 
         .cop_handle
         .expect("cop_handle should be present");
 
-    wait_for_terminal(
-        &mut events,
-        second,
-        PduComPrimitiveStatus::PduCopstFinished,
-        "the second StartComm, run while the stop is pending",
-    )
-    .await;
     wait_for_terminal(
         &mut events,
         stop,

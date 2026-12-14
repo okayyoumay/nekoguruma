@@ -525,8 +525,9 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-533](ADR-533-a-server-pass-aborts-unfinished-uploads-older-than-24-hours-that-no-live-row-names.md) | A Server Pass Aborts Unfinished Uploads Older Than 24 Hours That No Live Row Names | Accepted | design 14.3, `crates/server` (`uploads`); details ADR-493 item 8 and ADR-526 |
 | [ADR-534](ADR-534-the-server-signs-the-artifacts-recorded-software-version-into-the-job-instruction.md) | The Server Signs the Artifact's Recorded Software Version into the Job Instruction | Accepted | design 11.1, 11.2, `crates/shared-proto` (`JobInstruction` layout version 2), `crates/server` (`jobs`, migration 0020), `crates/agent` (`intake`), `api/`; details ADR-268, replaces ADR-461's body version 1 |
 | [ADR-535](ADR-535-the-installed-lock-dir-must-be-system-owned-under-ancestors-no-regular-user-can-change.md) | The Installed `lock_dir` Must Be System-Owned, Under Ancestors No Regular User Can Change | Accepted | design 6.7, 8.8, `crates/ngr-library-resolver` (`writability`), `crates/agent` (`installation`, `vci_shell`, `connect`); amends ADR-532 |
-| [ADR-536](ADR-536-copt-stopcomm-cancels-the-links-other-primitives-when-it-completes.md) | PDU_COPT_STOPCOMM Cancels the Link's Other Primitives When It Completes | Accepted | `j2534-0404-service` rpc_primitive, events, events_j1939_claim; amends ADR-002, ADR-085, ADR-180 Decision 24; partly supersedes ADR-528 |
+| [ADR-536](ADR-536-copt-stopcomm-cancels-the-links-other-primitives-when-it-completes.md) | PDU_COPT_STOPCOMM Cancels the Link's Other Primitives When It Completes | Accepted (Decision item 2's TP2.0 broadcast-periodic exception superseded by ADR-538: the completed stop stops and cancels it too) | `j2534-0404-service` rpc_primitive, events, events_j1939_claim; amends ADR-002, ADR-085, ADR-180 Decision 24; partly supersedes ADR-528 |
 | [ADR-537](ADR-537-the-server-reads-and-discards-for-a-bounded-time-before-it-drops-an-http-connection.md) | The Server Reads and Discards for a Bounded Time Before It Drops an HTTP Connection | Accepted | `crates/server`, `crates/server/docs/ngr-server.md`, `crates/ngr-server-harness`; extends ADR-468 item 5 |
+| [ADR-538](ADR-538-a-completed-copt-stopcomm-ends-the-links-tp20-broadcast-periodic-too.md) | A Completed PDU_COPT_STOPCOMM Ends the Link's TP2.0 Broadcast Periodic Too | Accepted | `j2534-0404-service` (`events.rs`), `docs/j2534-0404-architecture.md`, `docs/rpc-api-guide.md`; amends ADR-536 Decision item 2 |
 
 ## Status Legend
 
@@ -575,7 +576,8 @@ the predecessor repository these ADRs came from.
 - ADR-204 (`cop_tag` added to `StartComPrimitiveRequest`/`EventItem`)
 - ADR-205 (hardens ADR-204's `cop_tag` correctness invariant: capture at liveness, never look up at emission; Decision item 1's operational definition sharpened, round 5, to also cover the entry-absence-flattened-into-tag-absence idiom and checking liveness after an irreversible side effect)
 - ADR-528 (the last Consequence superseded by ADR-536, which also settles the transmit-buffer question)
-- ADR-536
+- ADR-536 (Decision item 2's TP2.0 broadcast-periodic exception superseded by ADR-538: the completed stop stops and cancels it too)
+- ADR-538
 
 ### Response Matching & Binding
 - ADR-003

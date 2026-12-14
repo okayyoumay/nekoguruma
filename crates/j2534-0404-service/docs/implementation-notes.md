@@ -5437,7 +5437,8 @@ live broadcast-periodic message is supported per CLL — a second concurrent
 start is rejected (`FailedPrecondition`) rather than silently clobbering the
 first one's tracking `Option` and orphaning its native periodic message
 (edge-case-hunter follow-up). `CoptStopcomm`'s completion sweep (ADR-536; the reservation
-itself also removes the COP's own mark when it is published), `PDU_IOCTL_CLEAR_TX_QUEUE`'s `cop_handles` filter, and (defensively)
+itself also removes the COP's own mark when it is published; the stop then stops and ends the
+periodic itself, ADR-538), `PDU_IOCTL_CLEAR_TX_QUEUE`'s `cop_handles` filter, and (defensively)
 `cancel_send_recv_cops_for_cll` all exclude a live broadcast-periodic COP's
 handle from `cancelled_cops`, the same way they already exclude
 `executing_cop`/detached-tier-2 handles — without this, `GetStatus` would

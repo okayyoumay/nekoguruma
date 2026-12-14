@@ -14491,8 +14491,9 @@ async fn handle_start_comm(
 /// `cancelled_cops` (the queue dequeue check, the receive loop's per-pass
 /// check, parked and cyclic dispatch, the held-item paths and the detached
 /// tier-2 registrant handling) ends the primitive with one
-/// `PduCopstCancelled`. The TP2.0 broadcast-periodic COP is spared: it is a
-/// live native periodic message with its own lifecycle (ADR-192). Primitives
+/// `PduCopstCancelled`. The TP2.0 broadcast-periodic COP is not marked: a
+/// mark cannot stop its native periodic message (ADR-192), so the caller takes
+/// it off the link, stops it and ends it itself (ADR-538). Primitives
 /// queued ahead of the stop have already run to their end (the queue is
 /// FIFO), so only the ones still alive here are marked.
 ///
@@ -15086,7 +15087,7 @@ async fn handle_stop_comm(
     // must already be held before that inspection for the serialization to
     // close the race.
     let mut chans = ctx.service.shared_channels.lock().await;
-    let (still_on_this_channel, tp20_connection, held_cancelled) = {
+    let (still_on_this_channel, tp20_connection, held_cancelled, broadcast_periodic) = {
         let mut links = ctx.logical_links.lock().await;
         match links.get_mut(&cll_handle) {
             Some(link)
@@ -15098,15 +15099,26 @@ async fn handle_stop_comm(
                 // ADR-536: the stop has completed, so every other primitive
                 // of the link is cancelled now, in the same critical section
                 // that clears `comm_started`. `primitives` nests under the
-                // held `logical_links` guard (ADR-080/ADR-118 order).
-                let held_cancelled = {
+                // held `logical_links` guard (ADR-080/ADR-118 order). The
+                // TP2.0 broadcast periodic is left out of that sweep and taken
+                // off the link here instead, with its `cop_tag` for a failure
+                // event (ADR-538): it runs natively, not through the queue.
+                let (held_cancelled, broadcast_periodic) = {
                     let prims = ctx.primitives.lock().await;
-                    mark_link_cops_cancelled_on_stop(link, &prims, cll_handle, cop_handle)
+                    let held =
+                        mark_link_cops_cancelled_on_stop(link, &prims, cll_handle, cop_handle);
+                    let periodic = link.tp20_broadcast_periodic.take().map(|periodic| {
+                        let cop_tag = prims
+                            .get(&periodic.cop_handle)
+                            .and_then(|entry| entry.cop_tag.clone());
+                        (periodic, cop_tag)
+                    });
+                    (held, periodic)
                 };
                 let connection = link.tp20_connection.take();
-                (true, connection, held_cancelled)
+                (true, connection, held_cancelled, broadcast_periodic)
             }
-            _ => (false, None, Vec::new()),
+            _ => (false, None, Vec::new(), None),
         }
     };
     // ADR-190/Phase 7 Stage 7b section 4: a passive-arm's own connection
@@ -15330,6 +15342,14 @@ async fn handle_stop_comm(
             );
         }
     }
+    let broadcast_periodic_end = match broadcast_periodic {
+        Some((periodic, cop_tag)) => Some((
+            periodic.cop_handle,
+            cop_tag,
+            stop_broadcast_periodic_on_stop_comm(cll_handle, periodic, &mut chans, ctx).await,
+        )),
+        None => None,
+    };
     drop(chans);
 
     send_cll_status(
@@ -15376,7 +15396,98 @@ async fn handle_stop_comm(
         )
         .await;
     }
+    // ADR-538: the broadcast periodic ends Cancelled too, whether its native
+    // stop succeeded or not; a failed stop is reported first, bound to it.
+    if let Some((periodic_cop, cop_tag, stop_failed)) = broadcast_periodic_end {
+        if stop_failed {
+            send_named_error_event(
+                &ctx.subscriptions,
+                &ctx.logical_links,
+                cll_handle,
+                PduErrorEvent::PduErrEvtTxError,
+                Some(TP20_BROADCAST_STOP_FAILED_NAME),
+                Some((periodic_cop, cop_tag)),
+            )
+            .await;
+        }
+        emit_terminal_if_live(
+            &ctx.primitives,
+            &ctx.logical_links,
+            &ctx.subscriptions,
+            &ctx.service.terminal_cops,
+            cll_handle,
+            periodic_cop,
+            PduComPrimitiveStatus::PduCopstCancelled,
+        )
+        .await;
+    }
     reap_cancelled_detached_registrants(ctx).await;
+}
+
+/// The name of the error event a completed `PDU_COPT_STOPCOMM` raises when the
+/// native stop of the link's TP2.0 broadcast periodic fails (ADR-538).
+pub(super) const TP20_BROADCAST_STOP_FAILED_NAME: &str = "TP20_BROADCAST_STOP_FAILED";
+
+/// Stops the TP2.0 broadcast periodic a completed `PDU_COPT_STOPCOMM` took off
+/// its link (ADR-538), and returns whether the native stop failed.
+///
+/// The take happened under `logical_links` with the stop's own sweep; the
+/// native-stop decision is fenced by the channel's `api` lock, as
+/// `DisconnectComLogicalLink` fences its own (ADR-193 Decision item 3): a
+/// `None`-sentinel entry (a start still in flight) needs no native call, since
+/// the start's revalidation under the same lock finds its reservation gone. A
+/// closed channel ended the message with it (ADR-524), and
+/// `ERR_INVALID_MSG_ID` means the device already forgot it. Any other failure
+/// is logged and the id is leak-tracked on this physical channel
+/// (`SharedChannel::leaked_periodic_message_ids`), from where later stops are
+/// retried; the primitive still ends. `chans` is the caller's held
+/// `shared_channels` guard (ADR-080: `api` nests under it).
+async fn stop_broadcast_periodic_on_stop_comm(
+    cll_handle: u32,
+    periodic: Tp20BroadcastPeriodic,
+    chans: &mut HashMap<ChannelKey, super::SharedChannel>,
+    ctx: &ChannelPollCtx,
+) -> bool {
+    let channel_id = ctx.channel_id;
+    let failure = match ctx.api.lock().await {
+        Err(_) => None,
+        Ok(mut api) => match periodic.message_id {
+            None => None,
+            Some(message_id) => match api
+                .call(move |api| api.stop_periodic_message(channel_id, message_id))
+                .await
+            {
+                Ok(()) => None,
+                Err(j2534_0404::Error::ApiStatus { code, .. })
+                    if code.as_u32() == j2534_0404::ERR_INVALID_MSG_ID =>
+                {
+                    None
+                }
+                Err(err) => Some((message_id, err)),
+            },
+        },
+    };
+    let Some((message_id, err)) = failure else {
+        return false;
+    };
+    warn!(
+        cll_handle,
+        cop_handle = periodic.cop_handle,
+        message_id = message_id.0,
+        %err,
+        "PassThruStopPeriodicMsg failed for a TP2.0 broadcast periodic ended by \
+         PDU_COPT_STOPCOMM; the message is tracked as leaked for a later retry"
+    );
+    if let Some(sc) = chans.values_mut().find(|sc| sc.channel_id == channel_id)
+        && !sc
+            .leaked_periodic_message_ids
+            .iter()
+            .any(|&(id, _)| id == message_id)
+    {
+        sc.leaked_periodic_message_ids
+            .push((message_id, periodic.started_epoch));
+    }
+    true
 }
 
 /// Captures the channel's actual pre-bracket HARDWARE value (native units,

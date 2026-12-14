@@ -6295,16 +6295,19 @@ async fn clear_tx_queue_does_not_mark_a_live_broadcast_periodic_cop_cancelled() 
     server.shutdown().await;
 }
 
-/// Fix 2 companion (ADR-192/Phase 7 Stage 7c): the same exclusion, but via
-/// the sweep a completed `CoptStopcomm` makes over its link's primitives
-/// (ADR-536) rather than `PDU_IOCTL_CLEAR_TX_QUEUE`.
-#[tokio::test]
-#[serial]
-async fn coptstopcomm_cancel_sweep_does_not_mark_a_live_broadcast_periodic_cop_cancelled() {
-    let server = start_j2534_2_server().await;
-    let mut client = server.client().await;
-
-    let cll_handle = create_and_connect_tp20_cll(&mut client, 0x0321, 1).await;
+/// Starts a TP2.0 CLL with a live broadcast periodic primitive and a started
+/// connection, subscribed to its events, for the `CoptStopcomm` tests below.
+async fn started_cll_with_a_broadcast_periodic(
+    server: &TestServer,
+    client: &mut vci_service_interface::vci_service_client::VciServiceClient<
+        tonic::transport::Channel,
+    >,
+) -> (
+    ComLogicalLinkHandle,
+    ComPrimitiveHandle,
+    tonic::Streaming<vci_service_interface::EventNotification>,
+) {
+    let cll_handle = create_and_connect_tp20_cll(client, 0x0321, 1).await;
     let mut events = client
         .subscribe_event(vci_service_interface::SubscribeEventRequest {
             handle: Some(subscribe_event_request::Handle::CllHandle(cll_handle)),
@@ -6312,9 +6315,7 @@ async fn coptstopcomm_cancel_sweep_does_not_mark_a_live_broadcast_periodic_cop_c
         .await
         .expect("subscribe_event should succeed")
         .into_inner();
-
-    // CoptStopcomm requires comm_started -- establish the connection first.
-    start_comm(&mut client, cll_handle)
+    start_comm(client, cll_handle)
         .await
         .expect("start_com_primitive(CoptStartcomm) should succeed");
     assert!(
@@ -6326,13 +6327,25 @@ async fn coptstopcomm_cancel_sweep_does_not_mark_a_live_broadcast_periodic_cop_c
         .await,
         "CoptStartcomm should finish"
     );
-
-    let periodic_cop = start_broadcast_periodic(&mut client, cll_handle, 0xFF).await;
-    wait_for_cop_executing(&mut client, periodic_cop).await;
+    let periodic_cop = start_broadcast_periodic(client, cll_handle, 0xFF).await;
+    wait_for_cop_executing(client, periodic_cop).await;
     assert_eq!(server.backdoor.periodic_msg_count(MOCK_CHANNEL_ID), 1);
+    (cll_handle, periodic_cop, events)
+}
 
-    // Empty cop_data: no final message, so CoptStopcomm's own dispatch is a
-    // no-op transmit -- only its cancel-all sweep and teardown matter here.
+/// Starts a `CoptStopcomm` with no final message and collects the events of
+/// the CLL until the broadcast periodic ends: each item's COP handle and data.
+async fn stop_comm_until_the_periodic_ends(
+    client: &mut vci_service_interface::vci_service_client::VciServiceClient<
+        tonic::transport::Channel,
+    >,
+    cll_handle: ComLogicalLinkHandle,
+    periodic_cop: &ComPrimitiveHandle,
+    events: &mut tonic::Streaming<vci_service_interface::EventNotification>,
+) -> (
+    ComPrimitiveHandle,
+    Vec<(Option<ComPrimitiveHandle>, event_item::Data)>,
+) {
     let stop_comm = client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
@@ -6346,49 +6359,134 @@ async fn coptstopcomm_cancel_sweep_does_not_mark_a_live_broadcast_periodic_cop_c
         .into_inner()
         .cop_handle
         .expect("cop_handle should be present");
-
-    // The sweep runs when the stop completes: wait for its Finished first.
-    let mut stop_finished = false;
-    for _ in 0..200 {
-        stop_finished = client
-            .get_status(GetStatusRequest {
-                handle: Some(get_status_request::Handle::CopHandle(stop_comm)),
-            })
-            .await
-            .expect("get_status(COP) should succeed")
-            .into_inner()
-            .status
-            == Some(status_response::Status::CopStatus(
-                PduComPrimitiveStatus::PduCopstFinished as i32,
-            ));
-        if stop_finished {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(stop_finished, "CoptStopcomm should finish within about 2 s");
-    let status = client
-        .get_status(GetStatusRequest {
-            handle: Some(get_status_request::Handle::CopHandle(periodic_cop)),
+    let mut seen = Vec::new();
+    assert!(
+        wait_for_event(events, 3000, |item| {
+            let Some(data) = item.data.clone() else {
+                return false;
+            };
+            let ended = item.cop_handle.as_ref() == Some(periodic_cop)
+                && matches!(data, event_item::Data::CopStatus(status)
+                    if status == PduComPrimitiveStatus::PduCopstCancelled as i32
+                        || status == PduComPrimitiveStatus::PduCopstFinished as i32);
+            seen.push((item.cop_handle, data));
+            ended
         })
-        .await
-        .expect("get_status(COP) should succeed")
-        .into_inner()
-        .status;
+        .await,
+        "the broadcast periodic should end after CoptStopcomm: {seen:?}"
+    );
+    (stop_comm, seen)
+}
+
+/// ADR-538: a completed `CoptStopcomm` ends the link's TP2.0 broadcast
+/// periodic as `CoptCancel` would: its native periodic message is stopped and
+/// the primitive ends Cancelled, after the stop's own Finished (ADR-536).
+#[tokio::test]
+#[serial]
+async fn coptstopcomm_stops_a_live_broadcast_periodic_and_cancels_it_after_its_own_finished() {
+    let server = start_j2534_2_server().await;
+    let mut client = server.client().await;
+    let (cll_handle, periodic_cop, mut events) =
+        started_cll_with_a_broadcast_periodic(&server, &mut client).await;
+
+    let (stop_comm, seen) =
+        stop_comm_until_the_periodic_ends(&mut client, cll_handle, &periodic_cop, &mut events)
+            .await;
+
+    let finished = seen.iter().position(|(cop, data)| {
+        cop.as_ref() == Some(&stop_comm)
+            && *data == event_item::Data::CopStatus(PduComPrimitiveStatus::PduCopstFinished as i32)
+    });
+    let cancelled = seen.iter().position(|(cop, data)| {
+        cop.as_ref() == Some(&periodic_cop)
+            && *data == event_item::Data::CopStatus(PduComPrimitiveStatus::PduCopstCancelled as i32)
+    });
+    assert!(
+        matches!((finished, cancelled), (Some(f), Some(c)) if f < c),
+        "the periodic ends Cancelled after the stop's Finished: {seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|(_, data)| matches!(data, event_item::Data::ErrorData(_))),
+        "a successful native stop raises no error: {seen:?}"
+    );
     assert_eq!(
-        status,
-        Some(status_response::Status::CopStatus(
-            PduComPrimitiveStatus::PduCopstExecuting as i32
-        )),
-        "CoptStopcomm's cancel-all sweep must not mark a live broadcast periodic COP cancelled"
+        server.backdoor.stop_periodic_count(),
+        1,
+        "CoptStopcomm must issue a native PassThruStopPeriodicMsg for the periodic"
+    );
+    assert_eq!(
+        server.backdoor.periodic_msg_count(MOCK_CHANNEL_ID),
+        0,
+        "the native periodic message must be stopped"
     );
 
+    drop(events);
+    server.shutdown().await;
+}
+
+/// ADR-538: when the native stop fails, the primitive still ends Cancelled,
+/// after an error event bound to it, and the message is tracked as leaked: it
+/// keeps blocking a `LOCK_PHYSICAL_TX_QUEUE` grant until a stop succeeds.
+#[tokio::test]
+#[serial]
+async fn coptstopcomm_leak_tracks_a_broadcast_periodic_whose_native_stop_fails() {
+    const LOCK_PHYSICAL_TX_QUEUE: u32 = 0x02;
+
+    let server = start_j2534_2_server().await;
+    let mut client = server.client().await;
+    let (cll_handle, periodic_cop, mut events) =
+        started_cll_with_a_broadcast_periodic(&server, &mut client).await;
+    server.backdoor.set_stop_periodic_message_error(Some(
+        j2534_0404::ERR_FAILED.cast_signed() as std::os::raw::c_long
+    ));
+
+    let (_, seen) =
+        stop_comm_until_the_periodic_ends(&mut client, cll_handle, &periodic_cop, &mut events)
+            .await;
+
+    let error = seen.iter().position(|(cop, data)| {
+        cop.as_ref() == Some(&periodic_cop)
+            && matches!(data, event_item::Data::ErrorData(ErrorData {
+                error_event,
+                extra_error_info: None,
+                extra_error_info_name: Some(name),
+            }) if *error_event == PduErrorEvent::PduErrEvtTxError as i32
+                && name == "TP20_BROADCAST_STOP_FAILED")
+    });
+    let cancelled = seen.iter().position(|(cop, data)| {
+        cop.as_ref() == Some(&periodic_cop)
+            && *data == event_item::Data::CopStatus(PduComPrimitiveStatus::PduCopstCancelled as i32)
+    });
+    assert!(
+        matches!((error, cancelled), (Some(e), Some(c)) if e < c),
+        "a named error bound to the periodic comes before its Cancelled: {seen:?}"
+    );
     assert_eq!(
         server.backdoor.periodic_msg_count(MOCK_CHANNEL_ID),
         1,
-        "the native periodic message must still be live (untouched) after CoptStopcomm's \
-         cancel-all sweep"
+        "the native periodic message is still live after the failed stop"
     );
+    let err = client
+        .lock_resource(LockResourceRequest {
+            cll_handle: Some(cll_handle),
+            lock_mask: LOCK_PHYSICAL_TX_QUEUE,
+        })
+        .await
+        .expect_err("the leaked periodic keeps blocking LOCK_PHYSICAL_TX_QUEUE");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+    // Once the native stop works again, the retry on the next grant stops it.
+    server.backdoor.set_stop_periodic_message_error(None);
+    client
+        .lock_resource(LockResourceRequest {
+            cll_handle: Some(cll_handle),
+            lock_mask: LOCK_PHYSICAL_TX_QUEUE,
+        })
+        .await
+        .expect("the retried stop frees the physical TX queue lock");
+    assert_eq!(server.backdoor.periodic_msg_count(MOCK_CHANNEL_ID), 0);
 
     drop(events);
     server.shutdown().await;

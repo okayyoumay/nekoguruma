@@ -446,7 +446,8 @@ answers:
    A declared `Content-Length` over 4096 is answered 413 before any byte is read. A streamed
    (chunked) body has no declared length and is cut with a 413 when it grows past 4096. The
    server keeps reading after such an answer for a bounded time ("The request guard" below), so a
-   client that is still sending reads the 413 if it stops within that time.
+   client that is still sending reads the 413 if it stops within that time; one that is still
+   sending after it can see the connection aborted instead.
 4. `Content-Type` and shape, with no database lookup: 400 unless there is one `Content-Type` of
    `application/json` (parameters allowed), a JSON object with `code`, `publicKey`, `mode` and
    `proof` exactly once each as strings and no other field, a code of at most 64 characters that

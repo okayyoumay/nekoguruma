@@ -38,7 +38,7 @@ fn set_stop_periodic_message_error(code: Option<c_long>) {
     }
 }
 
-async fn stop(ctx: &ChannelPollCtx) -> bool {
+async fn stop(ctx: &ChannelPollCtx) -> Option<bool> {
     let mut chans = ctx.service.shared_channels.lock().await;
     stop_broadcast_periodic_on_stop_comm(
         HEBP_TEST_CLL,
@@ -87,9 +87,10 @@ async fn a_stop_takes_an_in_flight_reservation_only_under_the_fence() {
     }
     drop(api);
 
-    assert!(
-        !stopping.await.expect("the stop task should not panic"),
-        "the mock stops the committed id"
+    assert_eq!(
+        stopping.await.expect("the stop task should not panic"),
+        Some(false),
+        "the stop owns the committed entry and the mock stops it"
     );
     assert_eq!(
         reservation(&ctx).await,
@@ -120,12 +121,12 @@ async fn a_failed_stop_of_an_id_an_in_flight_start_committed_is_leak_tracked() {
     let failed = stop(&ctx).await;
     set_stop_periodic_message_error(None);
 
-    assert!(failed, "the failed native stop is reported");
+    assert_eq!(failed, Some(true), "the failed native stop is reported");
     assert_eq!(reservation(&ctx).await, None, "the entry is taken");
     assert_eq!(leaked(&ctx).await, vec![(COMMITTED_ID, 0)]);
 }
 
-/// A reservation another terminator took first is left to it, and the
+/// A reservation another terminator took first is left to it to end, and the
 /// primitive is marked so that terminator does not restore it after a failed
 /// native stop of its own; a primitive already ended is not marked.
 #[tokio::test]
@@ -139,7 +140,11 @@ async fn a_reservation_another_terminator_took_is_left_to_it_with_the_primitive_
         .expect("the link exists")
         .tp20_broadcast_periodic = None;
 
-    assert!(!stop(&ctx).await, "nothing was stopped, so nothing failed");
+    assert_eq!(
+        stop(&ctx).await,
+        None,
+        "the terminator that took the reservation owns ending the primitive"
+    );
     assert!(
         ctx.logical_links.lock().await[&HEBP_TEST_CLL]
             .cancelled_cops
@@ -155,7 +160,7 @@ async fn a_reservation_another_terminator_took_is_left_to_it_with_the_primitive_
         .cancelled_cops
         .clear();
     ctx.primitives.lock().await.remove(&HEBP_COP_HANDLE);
-    assert!(!stop(&ctx).await);
+    assert_eq!(stop(&ctx).await, None);
     assert!(
         !ctx.logical_links.lock().await[&HEBP_TEST_CLL]
             .cancelled_cops

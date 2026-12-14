@@ -33,9 +33,9 @@ and the failure reported.
      committed its id under the same lock, which is stopped like any committed one. Taking the
      sentinel earlier would let a start already inside its bracket see the reservation gone and
      stop its own message as an orphan, whose failure only that start would see. If another
-     terminator took the reservation in between, the stop leaves it to that terminator and marks
+     terminator took the reservation in between, the stop leaves it to that terminator: it marks
      the primitive, if it is still live, so that terminator's failed native stop does not restore
-     it (item 6);
+     it (item 6), and does not end the primitive itself, since its end would drain that mark;
    - a channel the service has closed took the message with it (ADR-524);
    - otherwise `PassThruStopPeriodicMsg` runs for the committed id, and `ERR_INVALID_MSG_ID` counts
      as stopped.
@@ -48,7 +48,8 @@ and the failure reported.
    - a warning is logged;
    - an error event bound to the primitive (with its `cop_tag`) reports the failure:
      `PduErrEvtTxError` with the worker's name `TP20_BROADCAST_STOP_FAILED` and no code (ADR-351).
-4. **The primitive ends Cancelled after the stop's own end.** After the stop's `PduCllstOnline` and
+4. **The primitive ends Cancelled after the stop's own end**, unless another terminator took it
+   first (item 2), which then ends it. After the stop's `PduCllstOnline` and
    `PduCopstFinished` and after the swept primitives' cancellations (ADR-536 item 2), it ends with
    one `PduCopstCancelled`, first-wins through `primitives`. On a failed stop the error event comes
    just before it, and only while the link is still the session the stop ran on and the primitive

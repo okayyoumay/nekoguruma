@@ -15408,7 +15408,8 @@ async fn handle_stop_comm(
     }
     // ADR-538: the broadcast periodic ends Cancelled too, whether its native
     // stop succeeded or not; a failed stop is reported first, bound to it.
-    if let Some((periodic_cop, cop_tag, stop_failed)) = broadcast_periodic_end {
+    // One another terminator took first is left to that terminator to end.
+    if let Some((periodic_cop, cop_tag, Some(stop_failed))) = broadcast_periodic_end {
         // The error is bound to the primitive and recorded on the link, so it
         // goes only while both are still the ones the stop ended: a disconnect
         // in the meantime ended the primitive itself, and a reconnect is a new
@@ -15470,7 +15471,9 @@ impl StopCommBroadcastPeriodic {
 pub(super) const TP20_BROADCAST_STOP_FAILED_NAME: &str = "TP20_BROADCAST_STOP_FAILED";
 
 /// Stops the TP2.0 broadcast periodic a completed `PDU_COPT_STOPCOMM` found on
-/// its link (ADR-538), and returns whether the native stop failed.
+/// its link (ADR-538). Returns `Some(stop_failed)` when the stop owns ending
+/// the primitive, and `None` when another terminator took an in-flight
+/// start's reservation first (or the link is gone) and owns it instead.
 ///
 /// A committed message was taken under `logical_links` with the stop's own
 /// sweep. An in-flight start's `None` sentinel is taken here, under the
@@ -15489,7 +15492,7 @@ async fn stop_broadcast_periodic_on_stop_comm(
     target: StopCommBroadcastPeriodic,
     chans: &mut HashMap<ChannelKey, super::SharedChannel>,
     ctx: &ChannelPollCtx,
-) -> bool {
+) -> Option<bool> {
     let channel_id = ctx.channel_id;
     let api = ctx.api.lock().await;
     let periodic = match target {
@@ -15499,11 +15502,13 @@ async fn stop_broadcast_periodic_on_stop_comm(
             // the start either has not revalidated yet and will find its
             // reservation gone, or has already committed its id, which is
             // stopped below. A reservation another terminator took meanwhile
-            // is that terminator's to end; the primitive is marked, as the
-            // sweep marks one whose slot it finds empty, so that terminator
-            // does not restore it if its own native stop fails.
+            // is that terminator's to end, so the stop does not end it: the
+            // primitive is marked instead, as the sweep marks one whose slot
+            // it finds empty, and that terminator reads the mark to leak-track
+            // rather than restore after a failed native stop of its own
+            // (ADR-538 item 6). Ending it here would drain that mark.
             let mut links = ctx.logical_links.lock().await;
-            match links.get_mut(&cll_handle) {
+            let taken = match links.get_mut(&cll_handle) {
                 None => None,
                 Some(link) => {
                     let taken = link
@@ -15514,7 +15519,8 @@ async fn stop_broadcast_periodic_on_stop_comm(
                     }
                     taken
                 }
-            }
+            };
+            Some(taken?)
         }
     };
     let failure = match (api, periodic) {
@@ -15536,7 +15542,7 @@ async fn stop_broadcast_periodic_on_stop_comm(
         _ => None,
     };
     let Some((periodic, message_id, err)) = failure else {
-        return false;
+        return Some(false);
     };
     warn!(
         cll_handle,
@@ -15555,7 +15561,7 @@ async fn stop_broadcast_periodic_on_stop_comm(
         sc.leaked_periodic_message_ids
             .push((message_id, periodic.started_epoch));
     }
-    true
+    Some(true)
 }
 
 /// Captures the channel's actual pre-bracket HARDWARE value (native units,

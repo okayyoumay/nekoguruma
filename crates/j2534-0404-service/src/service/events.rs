@@ -15399,7 +15399,19 @@ async fn handle_stop_comm(
     // ADR-538: the broadcast periodic ends Cancelled too, whether its native
     // stop succeeded or not; a failed stop is reported first, bound to it.
     if let Some((periodic_cop, cop_tag, stop_failed)) = broadcast_periodic_end {
-        if stop_failed {
+        // The error is bound to the primitive and recorded on the link, so it
+        // goes only while both are still the ones the stop ended: a disconnect
+        // in the meantime ended the primitive itself, and a reconnect is a new
+        // session (the same re-check as the terminal block's, ADR-086, with
+        // the same no-I/O residual before the send).
+        let still_ours = stop_failed && {
+            let links = ctx.logical_links.lock().await;
+            links.get(&cll_handle).is_some_and(|link| {
+                link.channel_id == Some(ctx.channel_id)
+                    && link.connect_generation == connect_generation
+            }) && ctx.primitives.lock().await.contains_key(&periodic_cop)
+        };
+        if still_ours {
             send_named_error_event(
                 &ctx.subscriptions,
                 &ctx.logical_links,

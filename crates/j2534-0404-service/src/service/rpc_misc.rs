@@ -6454,6 +6454,13 @@ impl J2534Service {
     /// Per ADR-080, `shared_channels` is acquired before `logical_links`
     /// here even though the restore path never touches it, to keep the
     /// lock ordering uniform across all outcomes.
+    ///
+    /// A primitive marked cancelled since the take is never restored
+    /// (ADR-538): a `PDU_COPT_STOPCOMM` that completed while the entry was off
+    /// the link swept it, and restoring would leave a live message behind a
+    /// Cancelled status that nothing ever sends. The failed stop is
+    /// leak-tracked as above and the primitive ends Cancelled here; the return
+    /// value is `true` in that case only.
     pub(super) async fn restore_or_leak_track_broadcast_periodic(
         &self,
         cll_handle: u32,
@@ -6461,12 +6468,16 @@ impl J2534Service {
         message_id: j2534_0404::PeriodicMessageId,
         session: CapturedBroadcastPeriodicSession,
         context: &str,
-    ) {
+    ) -> bool {
         let mut chans = self.shared_channels.lock().await;
         let mut links = self.logical_links.lock().await;
-        let same_session = links.get(&cll_handle).is_some_and(|link| {
-            link.connect_generation == session.connect_generation && link.connected
-        });
+        let swept = links
+            .get(&cll_handle)
+            .is_some_and(|link| link.cancelled_cops.contains(&periodic.cop_handle));
+        let same_session = !swept
+            && links.get(&cll_handle).is_some_and(|link| {
+                link.connect_generation == session.connect_generation && link.connected
+            });
         let slot_reclaimed = same_session
             && links
                 .get(&cll_handle)
@@ -6475,7 +6486,7 @@ impl J2534Service {
             if let Some(link) = links.get_mut(&cll_handle) {
                 link.tp20_broadcast_periodic = Some(periodic);
             }
-            return;
+            return false;
         }
         // Either the session no longer matches (disconnect/reconnect raced
         // this failure), or it does but `slot_reclaimed` shows a fresh
@@ -6513,6 +6524,21 @@ impl J2534Service {
                  accepted-residual double-fault, nothing left to restore or leak-track"
             );
         }
+        drop(links);
+        drop(chans);
+        if swept {
+            events::emit_terminal_if_live(
+                &self.primitives,
+                &self.logical_links,
+                &self.subscriptions,
+                &self.terminal_cops,
+                cll_handle,
+                periodic.cop_handle,
+                vci_service_interface::PduComPrimitiveStatus::PduCopstCancelled,
+            )
+            .await;
+        }
+        swept
     }
 
     /// The shared "take a TP2.0 broadcast-periodic tracking entry safely"

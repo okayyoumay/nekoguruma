@@ -6295,6 +6295,9 @@ async fn clear_tx_queue_does_not_mark_a_live_broadcast_periodic_cop_cancelled() 
     server.shutdown().await;
 }
 
+/// The `cop_tag` of the broadcast periodic in the `CoptStopcomm` tests below.
+const PERIODIC_TAG: &[u8] = b"periodic";
+
 /// Starts a TP2.0 CLL with a live broadcast periodic primitive and a started
 /// connection, subscribed to its events, for the `CoptStopcomm` tests below.
 async fn started_cll_with_a_broadcast_periodic(
@@ -6327,14 +6330,36 @@ async fn started_cll_with_a_broadcast_periodic(
         .await,
         "CoptStartcomm should finish"
     );
-    let periodic_cop = start_broadcast_periodic(client, cll_handle, 0xFF).await;
+    // Tagged, so the tests can see the tag on the periodic's own events.
+    set_com_param_unum32(client, cll_handle, CP_TP20_BROADCAST_ADDRESS, 0xFF).await;
+    let periodic_cop = client
+        .start_com_primitive(StartComPrimitiveRequest {
+            cop_tag: Some(PERIODIC_TAG.to_vec()),
+            cll_handle: Some(cll_handle),
+            cop_type: vci_service_interface::ComOperationType::CoptSendrecv as i32,
+            cop_data: vec![0x01, 0x02],
+            cop_ctrl_data: Some(ComPrimitiveCtrlData {
+                time: 50,
+                num_send_cycles: -1,
+                num_receive_cycles: 0,
+                temp_param_update: 1,
+                expected_response_array: Vec::new(),
+                tx_flag: None,
+            }),
+        })
+        .await
+        .expect("broadcast periodic CoptSendrecv should be accepted")
+        .into_inner()
+        .cop_handle
+        .expect("cop_handle should be present");
     wait_for_cop_executing(client, periodic_cop).await;
     assert_eq!(server.backdoor.periodic_msg_count(MOCK_CHANNEL_ID), 1);
     (cll_handle, periodic_cop, events)
 }
 
 /// Starts a `CoptStopcomm` with no final message and collects the events of
-/// the CLL until the broadcast periodic ends: each item's COP handle and data.
+/// the CLL until the broadcast periodic ends: each item's COP handle, data and
+/// tag.
 async fn stop_comm_until_the_periodic_ends(
     client: &mut vci_service_interface::vci_service_client::VciServiceClient<
         tonic::transport::Channel,
@@ -6344,7 +6369,11 @@ async fn stop_comm_until_the_periodic_ends(
     events: &mut tonic::Streaming<vci_service_interface::EventNotification>,
 ) -> (
     ComPrimitiveHandle,
-    Vec<(Option<ComPrimitiveHandle>, event_item::Data)>,
+    Vec<(
+        Option<ComPrimitiveHandle>,
+        event_item::Data,
+        Option<Vec<u8>>,
+    )>,
 ) {
     let stop_comm = client
         .start_com_primitive(StartComPrimitiveRequest {
@@ -6369,7 +6398,7 @@ async fn stop_comm_until_the_periodic_ends(
                 && matches!(data, event_item::Data::CopStatus(status)
                     if status == PduComPrimitiveStatus::PduCopstCancelled as i32
                         || status == PduComPrimitiveStatus::PduCopstFinished as i32);
-            seen.push((item.cop_handle, data));
+            seen.push((item.cop_handle, data, item.cop_tag.clone()));
             ended
         })
         .await,
@@ -6393,12 +6422,13 @@ async fn coptstopcomm_stops_a_live_broadcast_periodic_and_cancels_it_after_its_o
         stop_comm_until_the_periodic_ends(&mut client, cll_handle, &periodic_cop, &mut events)
             .await;
 
-    let finished = seen.iter().position(|(cop, data)| {
+    let finished = seen.iter().position(|(cop, data, _)| {
         cop.as_ref() == Some(&stop_comm)
             && *data == event_item::Data::CopStatus(PduComPrimitiveStatus::PduCopstFinished as i32)
     });
-    let cancelled = seen.iter().position(|(cop, data)| {
+    let cancelled = seen.iter().position(|(cop, data, tag)| {
         cop.as_ref() == Some(&periodic_cop)
+            && tag.as_deref() == Some(PERIODIC_TAG)
             && *data == event_item::Data::CopStatus(PduComPrimitiveStatus::PduCopstCancelled as i32)
     });
     assert!(
@@ -6408,7 +6438,7 @@ async fn coptstopcomm_stops_a_live_broadcast_periodic_and_cancels_it_after_its_o
     assert!(
         !seen
             .iter()
-            .any(|(_, data)| matches!(data, event_item::Data::ErrorData(_))),
+            .any(|(_, data, _)| matches!(data, event_item::Data::ErrorData(_))),
         "a successful native stop raises no error: {seen:?}"
     );
     assert_eq!(
@@ -6446,8 +6476,9 @@ async fn coptstopcomm_leak_tracks_a_broadcast_periodic_whose_native_stop_fails()
         stop_comm_until_the_periodic_ends(&mut client, cll_handle, &periodic_cop, &mut events)
             .await;
 
-    let error = seen.iter().position(|(cop, data)| {
+    let error = seen.iter().position(|(cop, data, tag)| {
         cop.as_ref() == Some(&periodic_cop)
+            && tag.as_deref() == Some(PERIODIC_TAG)
             && matches!(data, event_item::Data::ErrorData(ErrorData {
                 error_event,
                 extra_error_info: None,
@@ -6455,8 +6486,9 @@ async fn coptstopcomm_leak_tracks_a_broadcast_periodic_whose_native_stop_fails()
             }) if *error_event == PduErrorEvent::PduErrEvtTxError as i32
                 && name == "TP20_BROADCAST_STOP_FAILED")
     });
-    let cancelled = seen.iter().position(|(cop, data)| {
+    let cancelled = seen.iter().position(|(cop, data, tag)| {
         cop.as_ref() == Some(&periodic_cop)
+            && tag.as_deref() == Some(PERIODIC_TAG)
             && *data == event_item::Data::CopStatus(PduComPrimitiveStatus::PduCopstCancelled as i32)
     });
     assert!(

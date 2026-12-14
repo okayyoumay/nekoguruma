@@ -5,7 +5,9 @@
 **Affects:** `crates/j2534-0404-service` (`events.rs`: `handle_stop_comm`,
 `stop_broadcast_periodic_on_stop_comm`, `mark_link_cops_cancelled_on_stop`'s doc;
 `tests/grpc_mock/tp20.rs`), `docs/j2534-0404-architecture.md`, `docs/rpc-api-guide.md`,
-`crates/j2534-0404-service/docs/implementation-notes.md`; amends ADR-536 Decision item 2
+`crates/j2534-0404-service/docs/implementation-notes.md`; amends ADR-536 Decision item 2 and
+supersedes its item 4; `rpc_primitive.rs` (`reserve_tp20_broadcast_periodic`, the `CoptCancel`
+arm), `rpc_misc.rs` (`restore_or_leak_track_broadcast_periodic`)
 
 ## Context
 
@@ -42,7 +44,19 @@ and the failure reported.
 4. **The primitive ends Cancelled after the stop's own end.** After the stop's `PduCllstOnline` and
    `PduCopstFinished` and after the swept primitives' cancellations (ADR-536 item 2), it ends with
    one `PduCopstCancelled`, first-wins through `primitives`. On a failed stop the error event comes
-   just before it.
+   just before it, and only while the link is still the session the stop ran on and the primitive
+   is still in `primitives` (the terminal block's re-check, ADR-086).
+5. **A start marked before its reservation is not reserved.** A broadcast-periodic start's
+   `primitives` entry exists before its reservation, so a stop that completes in between (or a
+   `CoptCancel` that finds no reservation to take) marks it. ADR-536 item 4 dropped that mark when
+   the reservation was published, which let the start transmit on the ONLINE link after the stop.
+   Now `reserve_tp20_broadcast_periodic` writes nothing for a marked start, and the start ends it
+   Cancelled and returns its handle, as any primitive started before a stop completes ends.
+6. **A failed stop by another terminator does not restore a swept primitive.** When `CoptCancel`
+   or a suspension took the entry, a stop completing before their native stop fails finds the slot
+   empty and marks the primitive. `restore_or_leak_track_broadcast_periodic` then leak-tracks the id
+   instead of restoring it, and ends the primitive Cancelled; `CoptCancel` reports success in that
+   case.
 
 ## Consequences
 

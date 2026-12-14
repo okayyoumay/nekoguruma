@@ -870,22 +870,55 @@ async fn stop_object_server(object: Option<ObjectServer>) {
 type Upgradeable = http1::UpgradeableConnection<TokioIo<TcpStream>, TowerToHyperService<Router>>;
 
 /// Serves one connection until it ends, asking it to finish its request and close when `stop`
-/// turns true.
+/// turns true, then lingers on a socket that did not upgrade (ADR-537).
 async fn serve_connection(connection: Upgradeable, mut stop: watch::Receiver<bool>) {
-    let mut connection = std::pin::pin!(connection);
+    // The connection is `Unpin`, so it is polled in place and still owned for `into_parts`.
+    let mut connection = connection;
     let mut stopped = false;
     let result = loop {
         tokio::select! {
-            result = connection.as_mut() => break result,
+            result = &mut connection => break result,
             // `Err` means the sender is gone, which is a stop as well.
             _ = async { let _ = stop.wait_for(|stop| *stop).await; }, if !stopped => {
                 stopped = true;
-                connection.as_mut().graceful_shutdown();
+                std::pin::Pin::new(&mut connection).graceful_shutdown();
             }
         }
     };
-    if let Err(error) = result {
+    if let Err(error) = &result {
         tracing::debug!(%error, "connection ended with an error");
+    }
+    // `None` after an upgrade: the socket is the hub's.
+    if let Some(parts) = connection.into_parts() {
+        linger(parts.io.into_inner(), stop).await;
+    }
+}
+
+/// How long [`linger`] reads before it drops the socket.
+const LINGER: Duration = Duration::from_secs(5);
+
+/// Ends a connection without losing an answer the peer has not read yet (ADR-537): shuts the
+/// write side (hyper has done so already unless the connection ended with an error), then reads
+/// and discards until the peer closes, a read fails, [`LINGER`] has passed or the server stops.
+/// Request bytes that reach a closed socket make some stacks (Windows) abort the connection and
+/// drop the answer still waiting in the peer's receive buffer.
+async fn linger(mut stream: TcpStream, mut stop: watch::Receiver<bool>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // A second shutdown of the write side only fails, which changes nothing.
+    let _ = stream.shutdown().await;
+    let discard = async {
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = stream.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        () = discard => {}
+        () = tokio::time::sleep(LINGER) => {}
+        _ = stop.wait_for(|stop| *stop) => {}
     }
 }
 

@@ -444,8 +444,9 @@ answers:
 2. A method other than POST: 405 with `Allow: POST`.
 3. The body, read within 5 seconds (408), at most 4096 bytes (413; exactly 4096 passes).
    A declared `Content-Length` over 4096 is answered 413 before any byte is read. A streamed
-   (chunked) body has no declared length and is cut when it grows past 4096, so a client that
-   keeps sending may see the connection reset instead of the 413.
+   (chunked) body has no declared length and is cut with a 413 when it grows past 4096. The
+   server keeps reading after such an answer for a bounded time ("The request guard" below), so a
+   client that is still sending reads the 413 if it stops within that time.
 4. `Content-Type` and shape, with no database lookup: 400 unless there is one `Content-Type` of
    `application/json` (parameters allowed), a JSON object with `code`, `publicKey`, `mode` and
    `proof` exactly once each as strings and no other field, a code of at most 64 characters that
@@ -517,6 +518,12 @@ value. The 307 carries `Cache-Control: no-store` and an absolute `Location`.
   connection builder itself, so the protocol does not depend on which features the build unifies.
 - A connection must deliver a complete request head within 5 seconds (`HEADER_READ_TIMEOUT`);
   a client that sends nothing, or one byte at a time, is dropped.
+- A connection that ends without an upgrade, cleanly or with an error, is not dropped at once
+  (ADR-537): the task takes the socket back from hyper, shuts its write side and reads and
+  discards until the peer closes, a read fails, `LINGER` (5 seconds) has passed or the stop
+  signal is set. An early answer (a 413 before the body, any refusal that leaves the body
+  unread) is otherwise lost on some stacks: request bytes that reach a dropped socket make
+  Windows abort the connection and discard the answer the client has not read yet.
 - The guard wraps the whole route table, so a request it rejects never gets a method router's
   405 with `Allow` or the fallback's 404.
 

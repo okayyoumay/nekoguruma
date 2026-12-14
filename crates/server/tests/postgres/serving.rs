@@ -488,3 +488,73 @@ async fn start_fails_when_the_port_is_taken() {
     Server::bind(&http, pool, test_key()).await.unwrap_err();
     s.finish().await;
 }
+
+/// Connects, sends a registration request that declares a body over the limit with only its first
+/// bytes, and reads the early 413 until the server ends its side. The connection stays open.
+async fn answered_early(s: &Running) -> TcpStream {
+    let mut stream = TcpStream::connect(s.addr).await.unwrap();
+    let head = format!(
+        "POST /api/v1/agents/register HTTP/1.1\r\n{}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: 65536\r\n\r\n",
+        s.host()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&[b'x'; 100]).await.unwrap();
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
+        .await
+        .expect("the server ends its side after the answer")
+        .expect("the answer is read");
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.starts_with("HTTP/1.1 413"), "{text}");
+    stream
+}
+
+/// Writes `bytes` twice, 100 ms apart, so that a reset the first write provokes fails the second.
+async fn write_twice(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+    stream.write_all(bytes).await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stream.write_all(bytes).await
+}
+
+/// After an early answer the server reads what the client still sends for a bounded time
+/// (ADR-537): writes succeed well inside the bound and fail once the server has dropped the
+/// socket after it.
+#[tokio::test]
+async fn after_an_early_answer_the_server_reads_until_its_linger_bound() {
+    let s = Running::start_with_grace(2).await;
+    let mut stream = answered_early(&s).await;
+    let answered = std::time::Instant::now();
+    write_twice(&mut stream, &[b'x'; 1000])
+        .await
+        .expect("the server reads right after its answer");
+    tokio::time::sleep_until((answered + Duration::from_secs(3)).into()).await;
+    write_twice(&mut stream, &[b'x'; 1000])
+        .await
+        .expect("the server still reads inside its bound");
+    tokio::time::sleep_until((answered + Duration::from_secs(7)).into()).await;
+    let mut dropped = false;
+    for _ in 0..10 {
+        if write_twice(&mut stream, &[b'x'; 1000]).await.is_err() {
+            dropped = true;
+            break;
+        }
+    }
+    assert!(dropped, "the server dropped the socket after its bound");
+    s.finish().await;
+}
+
+/// A stop ends the reading after an early answer at once: it does not wait for the bound.
+#[tokio::test]
+async fn a_stop_ends_the_reading_after_an_early_answer_at_once() {
+    let s = Running::start_with_grace(30).await;
+    let stream = answered_early(&s).await;
+    let started = std::time::Instant::now();
+    s.finish().await;
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "{:?}",
+        started.elapsed()
+    );
+    drop(stream);
+}

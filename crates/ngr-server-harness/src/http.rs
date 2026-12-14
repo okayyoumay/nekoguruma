@@ -89,22 +89,32 @@ fn answer(addr: SocketAddr, buf: &[u8], read: std::io::Result<usize>) -> Reply {
     Reply::parse(buf)
 }
 
-/// Like [`exchange`], but sends the request and waits `delay` before it reads, so that the server
-/// has answered and closed the connection before the client takes a byte of the answer.
-pub async fn exchange_reading_late(addr: SocketAddr, raw: &str, delay: Duration) -> Reply {
+/// Like [`exchange`], but holds back the last `tail` bytes of `raw`: it sends the rest, waits
+/// `delay`, sends the tail, waits `delay` again and only then reads. With a `delay` long enough
+/// for the server to answer early and end its side, the tail reaches the server after its answer.
+/// Returns the answer and the result of the write of the tail.
+pub async fn exchange_with_late_tail(
+    addr: SocketAddr,
+    raw: &str,
+    tail: usize,
+    delay: Duration,
+) -> (Reply, std::io::Result<()>) {
     let mut stream = TcpStream::connect(addr)
         .await
         .unwrap_or_else(|e| panic!("connect to {addr}: {e}"));
+    let (first, last) = raw.as_bytes().split_at(raw.len() - tail);
     stream
-        .write_all(raw.as_bytes())
+        .write_all(first)
         .await
         .unwrap_or_else(|e| panic!("send to {addr}: {e}"));
+    tokio::time::sleep(delay).await;
+    let late = stream.write_all(last).await;
     tokio::time::sleep(delay).await;
     let mut buf = Vec::new();
     let read = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
         .await
         .expect("the server closes the connection after the answer");
-    answer(addr, &buf, read)
+    (answer(addr, &buf, read), late)
 }
 
 /// Sends `head` and `body` and reads the answer until the server closes, at most 60 seconds. A

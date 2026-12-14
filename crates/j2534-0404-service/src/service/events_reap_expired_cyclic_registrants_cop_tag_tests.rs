@@ -103,6 +103,7 @@ fn link_with_the_expired_registrant(deadline: tokio::time::Instant) -> LogicalLi
         checksum_mode: false,
         connect_generation: 7,
         stop_comm_pending: false,
+        stop_comm_deferred_cancels: None,
         channel_key: None,
         pin_select: None,
         channel_index: None,

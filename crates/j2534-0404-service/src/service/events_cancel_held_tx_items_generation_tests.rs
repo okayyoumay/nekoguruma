@@ -25,6 +25,7 @@ fn seeded_link(connect_generation: u64) -> LogicalLinkState {
         checksum_mode: false,
         connect_generation,
         stop_comm_pending: true,
+        stop_comm_deferred_cancels: None,
         channel_key: None,
         pin_select: None,
         channel_index: None,

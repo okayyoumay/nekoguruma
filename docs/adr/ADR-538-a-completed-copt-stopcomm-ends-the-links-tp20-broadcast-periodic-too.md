@@ -58,8 +58,14 @@ and the failure reported.
    `primitives` entry exists before its reservation, so a stop that completes in between (or a
    `CoptCancel` that finds no reservation to take) marks it. ADR-536 item 4 dropped that mark when
    the reservation was published, which let the start transmit on the ONLINE link after the stop.
-   Now `reserve_tp20_broadcast_periodic` writes nothing for a marked start, and the start ends it
-   Cancelled and returns its handle, as any primitive started before a stop completes ends.
+   Now `reserve_tp20_broadcast_periodic` writes nothing for a marked start, which returns its
+   handle and ends Cancelled, as any primitive started before a stop completes ends. The start's
+   RPC is not queued behind the stop, so while the stop is still sending its own end events (from
+   the critical section that marks, until its last Cancelled) the reservation hands the start to
+   it on `LogicalLinkState::stop_comm_deferred_cancels`, and the stop ends it after its
+   `PduCopstFinished`, as item 4 orders the periodic it took. Otherwise (a `CoptCancel`'s mark, or a
+   stop that has finished) the start's RPC ends it at once. A disconnect or hard error clears the
+   list, since it ends every primitive of the link itself.
 6. **A failed stop by another terminator does not restore a swept primitive.** When `CoptCancel`
    or a suspension took the entry, a stop completing before their native stop fails finds the slot
    empty and marks the primitive. `restore_or_leak_track_broadcast_periodic` then leak-tracks the id

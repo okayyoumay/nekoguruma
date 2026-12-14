@@ -14,7 +14,7 @@ use serial_test::serial;
 
 use super::hard_error_broadcast_periodic_tests::{
     HEBP_CHANNEL_KEY, HEBP_COP_HANDLE, HEBP_TEST_CLL, clone_ctx,
-    ctx_with_an_in_flight_broadcast_periodic_reservation,
+    ctx_with_a_live_broadcast_periodic, ctx_with_an_in_flight_broadcast_periodic_reservation,
 };
 use super::*;
 
@@ -166,5 +166,109 @@ async fn a_reservation_another_terminator_took_is_left_to_it_with_the_primitive_
             .cancelled_cops
             .contains(&HEBP_COP_HANDLE),
         "an ended primitive is not marked"
+    );
+}
+
+/// A broadcast-periodic start the stop marked before its reservation hands its
+/// end to the stop while the stop is still running (the reservation's
+/// `CancelledByTheStop`); the stop ends it after its own `PduCopstFinished`,
+/// as it ends the periodic it took.
+#[tokio::test]
+#[serial(tp20_stop_periodic_call_counter)]
+async fn a_start_handed_to_the_stop_ends_after_the_stops_finished() {
+    const STOP_COP: u32 = 900;
+    const START_COP: u32 = 901;
+    let ctx = ctx_with_a_live_broadcast_periodic().await;
+    {
+        let mut prims = ctx.primitives.lock().await;
+        for cop in [STOP_COP, START_COP] {
+            prims.insert(
+                cop,
+                CopEntry {
+                    cll_handle: HEBP_TEST_CLL,
+                    dispatched: cop == STOP_COP,
+                    transmits: true,
+                    is_send_recv: false,
+                    cop_tag: None,
+                },
+            );
+        }
+    }
+    let connect_generation = ctx.logical_links.lock().await[&HEBP_TEST_CLL].connect_generation;
+
+    // Held, the fence parks the stop at its native periodic stop, after the
+    // critical section that marks the start and before its end events.
+    let api = ctx.api.lock().await;
+    let spawned_ctx = clone_ctx(&ctx);
+    let stopping = tokio::spawn(async move {
+        handle_stop_comm(
+            STOP_COP,
+            HEBP_TEST_CLL,
+            j2534_0404::CAN,
+            None,
+            connect_generation,
+            &spawned_ctx,
+        )
+        .await;
+    });
+    let mut marked = false;
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+        let links = ctx.logical_links.lock().await;
+        let link = &links[&HEBP_TEST_CLL];
+        if link.stop_comm_deferred_cancels.is_some() {
+            assert!(
+                link.cancelled_cops.contains(&START_COP),
+                "the stop's sweep marks the unreserved start"
+            );
+            marked = true;
+            break;
+        }
+    }
+    assert!(marked, "the stop should reach its critical section");
+    // What the start's reservation does when it finds itself marked.
+    ctx.logical_links
+        .lock()
+        .await
+        .get_mut(&HEBP_TEST_CLL)
+        .and_then(|link| link.stop_comm_deferred_cancels.as_mut())
+        .expect("the stop is still ending")
+        .push(START_COP);
+    drop(api);
+    stopping.await.expect("the stop should not panic");
+
+    let link_queue = {
+        let links = ctx.logical_links.lock().await;
+        Arc::clone(&links[&HEBP_TEST_CLL].rx_buf)
+    };
+    let statuses: Vec<(u32, PduComPrimitiveStatus)> = link_queue
+        .lock()
+        .await
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            CllQueueItem::Status(TrackedStatus {
+                event:
+                    StatusEvent::Cop {
+                        cop_handle, status, ..
+                    },
+                ..
+            }) => Some((*cop_handle, *status)),
+            _ => None,
+        })
+        .collect();
+    let position = |cop, status| {
+        statuses
+            .iter()
+            .position(|&entry| entry == (cop, status))
+            .unwrap_or_else(|| panic!("no {status:?} for COP {cop} in {statuses:?}"))
+    };
+    let finished = position(STOP_COP, PduComPrimitiveStatus::PduCopstFinished);
+    assert!(position(START_COP, PduComPrimitiveStatus::PduCopstCancelled) > finished);
+    assert!(position(HEBP_COP_HANDLE, PduComPrimitiveStatus::PduCopstCancelled) > finished);
+    assert_eq!(
+        ctx.logical_links.lock().await[&HEBP_TEST_CLL].stop_comm_deferred_cancels,
+        None,
+        "the stop clears the list once it has ended what it held"
     );
 }

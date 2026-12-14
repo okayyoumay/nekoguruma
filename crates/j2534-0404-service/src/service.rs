@@ -3944,6 +3944,13 @@ struct LogicalLinkState {
     /// without this, a retried CoptStopcomm could cancel the first's
     /// in-flight final transmit or produce a duplicate one. See ADR-085.
     stop_comm_pending: bool,
+    /// `Some` from the critical section where a completing `CoptStopcomm`
+    /// marks the link's other primitives (ADR-536) until it has sent its own
+    /// end events: the TP2.0 broadcast-periodic starts that find themselves
+    /// marked before their reservation are listed here, and the stop ends
+    /// them Cancelled after its `PduCopstFinished` (ADR-538). `None` at any
+    /// other time, when such a start ends itself.
+    stop_comm_deferred_cancels: Option<Vec<u32>>,
     /// Key into `J2534Service::shared_channels`; `None` when not connected.
     channel_key: Option<ChannelKey>,
     /// SAE J2534-2 clause 6 Pin Selection value (ADR-156 Decision 2):
@@ -4708,6 +4715,7 @@ mod clear_error_suspension_tests {
             checksum_mode: false,
             connect_generation: 7,
             stop_comm_pending: false,
+            stop_comm_deferred_cancels: None,
             channel_key: None,
             pin_select: None,
             channel_index: None,

@@ -5438,7 +5438,7 @@ start is rejected (`FailedPrecondition`) rather than silently clobbering the
 first one's tracking `Option` and orphaning its native periodic message
 (edge-case-hunter follow-up). `CoptStopcomm`'s completion sweep (ADR-536; the stop then stops and ends the
 periodic itself, taking an in-flight start's sentinel only under the `api` fence, and a start it marked before its reservation is not reserved but ends
-Cancelled, ADR-538), `PDU_IOCTL_CLEAR_TX_QUEUE`'s `cop_handles` filter, and (defensively)
+Cancelled after the stop's own end events, ADR-538), `PDU_IOCTL_CLEAR_TX_QUEUE`'s `cop_handles` filter, and (defensively)
 `cancel_send_recv_cops_for_cll` all exclude a live broadcast-periodic COP's
 handle from `cancelled_cops`, the same way they already exclude
 `executing_cop`/detached-tier-2 handles — without this, `GetStatus` would

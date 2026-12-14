@@ -68,6 +68,7 @@ fn link_with_a_live_broadcast_periodic() -> LogicalLinkState {
         checksum_mode: false,
         connect_generation: 1,
         stop_comm_pending: false,
+        stop_comm_deferred_cancels: None,
         channel_key: Some(HEBP_CHANNEL_KEY),
         pin_select: None,
         channel_index: None,
@@ -125,7 +126,7 @@ fn link_with_a_live_broadcast_periodic() -> LogicalLinkState {
 /// unconditionally, and never as a native call. See
 /// `ctx_with_an_in_flight_broadcast_periodic_reservation` below for the ctx
 /// shape that DOES exercise that conditional acquisition.
-async fn ctx_with_a_live_broadcast_periodic() -> ChannelPollCtx {
+pub(super) async fn ctx_with_a_live_broadcast_periodic() -> ChannelPollCtx {
     let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
     let api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
 

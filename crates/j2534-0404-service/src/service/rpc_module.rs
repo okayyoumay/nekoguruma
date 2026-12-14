@@ -1090,6 +1090,7 @@ mod tests {
             checksum_mode: false,
             connect_generation: 1,
             stop_comm_pending: false,
+            stop_comm_deferred_cancels: None,
             channel_key: Some(RMD_CHANNEL_KEY),
             pin_select: None,
             channel_index: None,

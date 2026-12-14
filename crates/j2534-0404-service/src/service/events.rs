@@ -470,6 +470,7 @@ async fn handle_channel_hard_error(
                 });
                 l.comm_started = false;
                 l.stop_comm_pending = false;
+                l.stop_comm_deferred_cancels = None;
                 if l.channel_id == Some(channel_id) {
                     l.channel_id = None;
                     l.unique_resp_filter_ids.clear();
@@ -15096,6 +15097,7 @@ async fn handle_stop_comm(
             {
                 link.comm_started = false;
                 link.stop_comm_pending = false;
+                link.stop_comm_deferred_cancels = Some(Vec::new());
                 // ADR-536: the stop has completed, so every other primitive
                 // of the link is cancelled now, in the same critical section
                 // that clears `comm_started`. `primitives` nests under the
@@ -15440,6 +15442,29 @@ async fn handle_stop_comm(
             &ctx.service.terminal_cops,
             cll_handle,
             periodic_cop,
+            PduComPrimitiveStatus::PduCopstCancelled,
+        )
+        .await;
+    }
+    // ADR-538: the broadcast-periodic starts this stop marked before their
+    // reservation left their end to it, so it follows the stop's own. A
+    // disconnect in the meantime ended them and cleared the list.
+    let deferred_cancels = ctx
+        .logical_links
+        .lock()
+        .await
+        .get_mut(&cll_handle)
+        .filter(|link| link.connect_generation == connect_generation)
+        .and_then(|link| link.stop_comm_deferred_cancels.take())
+        .unwrap_or_default();
+    for deferred_cop in deferred_cancels {
+        emit_terminal_if_live(
+            &ctx.primitives,
+            &ctx.logical_links,
+            &ctx.subscriptions,
+            &ctx.service.terminal_cops,
+            cll_handle,
+            deferred_cop,
             PduComPrimitiveStatus::PduCopstCancelled,
         )
         .await;

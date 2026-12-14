@@ -142,6 +142,7 @@ pub(super) async fn ctx_with_a_live_broadcast_periodic() -> ChannelPollCtx {
             dispatched: true,
             transmits: true,
             is_send_recv: true,
+            start_comm: false,
             cop_tag: None,
         },
     );

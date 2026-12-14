@@ -9987,6 +9987,7 @@ mod ioctl_clear_tx_queue_cancelled_cops_tests {
             dispatched: false,
             transmits: false,
             is_send_recv: false,
+            start_comm: false,
             cop_tag: None,
         }
     }
@@ -10293,6 +10294,7 @@ mod clear_periodic_msgs_epoch_gating_tests {
                 dispatched: true,
                 transmits: true,
                 is_send_recv: true,
+                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -11136,6 +11138,7 @@ mod terminate_tp20_broadcast_periodic_for_suspension_tests {
                 dispatched: true,
                 transmits: true,
                 is_send_recv: true,
+                start_comm: false,
                 cop_tag: None,
             },
         );

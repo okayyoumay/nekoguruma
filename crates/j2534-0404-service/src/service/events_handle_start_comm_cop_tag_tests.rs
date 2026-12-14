@@ -161,6 +161,7 @@ async fn cop_tag_capture_survives_a_primitives_removal_racing_the_temp_apply_fai
             dispatched: true,
             transmits: false,
             is_send_recv: false,
+            start_comm: false,
             cop_tag: Some(tag.clone()),
         },
     )])));
@@ -380,6 +381,7 @@ async fn cop_tag_capture_survives_a_primitives_removal_racing_the_kline_fast_ini
             dispatched: true,
             transmits: false,
             is_send_recv: false,
+            start_comm: false,
             cop_tag: Some(tag.clone()),
         },
     )])));
@@ -575,6 +577,7 @@ async fn handle_start_comm_bails_when_primitives_entry_is_already_gone_before_th
             dispatched: true,
             transmits: false,
             is_send_recv: false,
+            start_comm: false,
             cop_tag: Some(tag),
         },
     )])));

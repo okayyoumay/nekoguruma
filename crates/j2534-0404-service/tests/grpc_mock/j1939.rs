@@ -8580,3 +8580,165 @@ async fn a_negotiating_startcomm_queued_ahead_of_the_stop_completes_its_claim() 
     drop(events);
     server.shutdown().await;
 }
+
+/// A J1939 link with the one preferred address 0x80, its transmit queue
+/// suspended (`PDU_IOCTL_SUSPEND_TX_QUEUE`) so that a `CoptStartcomm` stays
+/// queued, and a subscription to its events (ADR-539).
+async fn j1939_cll_with_a_suspended_queue(
+    client: &mut vci_service_interface::vci_service_client::VciServiceClient<
+        tonic::transport::Channel,
+    >,
+) -> (
+    ComLogicalLinkHandle,
+    tonic::Streaming<vci_service_interface::EventNotification>,
+) {
+    let cll_handle = create_and_connect_j1939_cll(
+        client,
+        J1939_ISO_OBD_RESOURCE_ID,
+        CAN_PINS,
+        &[(CP_J1939_TARGET_ADDRESS, 0x00)],
+        &[
+            (CP_J1939_PREFERRED_ADDRESS, vec![0x80]),
+            (CP_J1939_NAME, vec![1, 2, 3, 4, 5, 6, 7, 8]),
+        ],
+        1,
+    )
+    .await;
+    let events = client
+        .subscribe_event(vci_service_interface::SubscribeEventRequest {
+            handle: Some(subscribe_event_request::Handle::CllHandle(cll_handle)),
+        })
+        .await
+        .expect("subscribe_event should succeed")
+        .into_inner();
+    let suspend_id = resolve_ioctl_id(client, "PDU_IOCTL_SUSPEND_TX_QUEUE").await;
+    io_ctl_cll(client, cll_handle, suspend_id, None, false)
+        .await
+        .expect("PDU_IOCTL_SUSPEND_TX_QUEUE should succeed");
+    (cll_handle, events)
+}
+
+/// Resumes the link's queue and waits for `cop`'s own terminal status.
+async fn resume_and_wait_for_the_end_of(
+    client: &mut vci_service_interface::vci_service_client::VciServiceClient<
+        tonic::transport::Channel,
+    >,
+    events: &mut tonic::Streaming<vci_service_interface::EventNotification>,
+    cll_handle: ComLogicalLinkHandle,
+    cop: &ComPrimitiveHandle,
+    status: PduComPrimitiveStatus,
+) -> bool {
+    let resume_id = resolve_ioctl_id(client, "PDU_IOCTL_RESUME_TX_QUEUE").await;
+    io_ctl_cll(client, cll_handle, resume_id, None, false)
+        .await
+        .expect("PDU_IOCTL_RESUME_TX_QUEUE should succeed");
+    let cop_handle = cop.cop_handle;
+    wait_for_event(events, 2000, |item| {
+        matches!(item.data, Some(event_item::Data::CopStatus(s)) if s == status as i32)
+            && item.cop_handle.as_ref().map(|h| h.cop_handle) == Some(cop_handle)
+    })
+    .await
+}
+
+/// ADR-539: a second `CoptStartcomm` on a link whose first one is still
+/// queued is refused with `PDU_ERR_RESOURCE_BUSY`, and the first one then
+/// claims its address undisturbed.
+#[tokio::test]
+#[serial]
+async fn a_second_startcomm_while_the_first_is_queued_is_refused_and_leaves_the_claim_alone() {
+    let server = start_j2534_2_server().await;
+    let mut client = server.client().await;
+    let (cll_handle, mut events) = j1939_cll_with_a_suspended_queue(&mut client).await;
+
+    let first = start_comm(&mut client, cll_handle)
+        .await
+        .expect("the first CoptStartcomm should be accepted");
+    let status = start_comm(&mut client, cll_handle)
+        .await
+        .expect_err("a second CoptStartcomm should be refused while the first is queued");
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert!(
+        status.message().contains("already in progress"),
+        "{}",
+        status.message()
+    );
+    let detail =
+        error_detail_from_status(&status).expect("the refusal should carry an ErrorDetail");
+    assert_eq!(detail.pdu_error, PduError::PduErrResourceBusy as i32);
+
+    assert!(
+        resume_and_wait_for_the_end_of(
+            &mut client,
+            &mut events,
+            cll_handle,
+            &first,
+            PduComPrimitiveStatus::PduCopstFinished,
+        )
+        .await,
+        "the first CoptStartcomm should finish once the queue resumes"
+    );
+    drop(events);
+
+    send_data(&mut client, cll_handle, vec![0xAA, 0xBB, 0xCC], vec![]).await;
+    let written = server.backdoor.written_data(MOCK_CHANNEL_ID, 0);
+    assert_eq!(
+        written.get(3).copied(),
+        Some(0x80),
+        "the first CoptStartcomm's claim of 0x80 should be the source address of a later send; \
+         got {written:#04x?}"
+    );
+
+    server.shutdown().await;
+}
+
+/// ADR-539: a `CoptStartcomm` that ended (here cancelled while queued) no
+/// longer blocks the link, so a new one is accepted and claims the address.
+#[tokio::test]
+#[serial]
+async fn a_startcomm_is_accepted_once_the_queued_one_was_cancelled() {
+    let server = start_j2534_2_server().await;
+    let mut client = server.client().await;
+    let (cll_handle, mut events) = j1939_cll_with_a_suspended_queue(&mut client).await;
+
+    let first = start_comm(&mut client, cll_handle)
+        .await
+        .expect("the first CoptStartcomm should be accepted");
+    client
+        .cancel_com_primitive(CancelComPrimitiveRequest {
+            cop_handle: Some(first),
+        })
+        .await
+        .expect("cancel_com_primitive should succeed");
+    let second = start_comm(&mut client, cll_handle)
+        .await
+        .expect("a CoptStartcomm should be accepted once the queued one was cancelled");
+
+    assert!(
+        resume_and_wait_for_the_end_of(
+            &mut client,
+            &mut events,
+            cll_handle,
+            &first,
+            PduComPrimitiveStatus::PduCopstCancelled,
+        )
+        .await,
+        "the cancelled CoptStartcomm should end Cancelled once the queue resumes"
+    );
+    let second_handle = second.cop_handle;
+    assert!(
+        wait_for_event(&mut events, 2000, |item| {
+            matches!(item.data, Some(event_item::Data::CopStatus(s))
+                if s == PduComPrimitiveStatus::PduCopstFinished as i32)
+                && item.cop_handle.as_ref().map(|h| h.cop_handle) == Some(second_handle)
+        })
+        .await,
+        "the second CoptStartcomm should then finish"
+    );
+    drop(events);
+
+    send_data(&mut client, cll_handle, vec![0xAA], vec![]).await;
+    let written = server.backdoor.written_data(MOCK_CHANNEL_ID, 0);
+    assert_eq!(written.get(3).copied(), Some(0x80), "got {written:#04x?}");
+
+    server.shutdown().await;
+}

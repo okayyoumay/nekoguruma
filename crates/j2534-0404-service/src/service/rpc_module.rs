@@ -1178,6 +1178,7 @@ mod tests {
                 dispatched: true,
                 transmits: true,
                 is_send_recv: true,
+                start_comm: false,
                 cop_tag: None,
             },
         );

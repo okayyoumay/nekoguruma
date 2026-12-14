@@ -915,6 +915,17 @@ first (ADR-085 amendment). A `COPT_STOPCOMM` issued after the CLL's
 stop-comm sequence has fully completed and returned to
 `PDU_CLLST_ONLINE` is unaffected.
 
+`COPT_STARTCOMM` has the same guard (ADR-539): while an earlier
+`COPT_STARTCOMM` on the same CLL is still queued or executing, a second one
+is rejected synchronously with `FAILED_PRECONDITION` and
+`PDU_ERR_RESOURCE_BUSY` ("a CoptStartcomm is already in progress for this
+ComLogicalLink"), on every protocol, and the first one runs undisturbed (on an
+SAE J1939 link, its address claim included). A start the client has cancelled
+with `CancelComPrimitive` no longer counts, even while a suspended TX queue
+still holds it: it ends `PDU_COPST_CANCELLED` without running, and the new
+start runs after it. Once a start has completed, a further one is rejected
+with `PDU_ERR_CLL_CONNECTED` as before.
+
 `COPT_UPDATEPARAM` also promotes the Working UniqueRespIdTable to Active
 (`J2534Service::promote_unique_resp_id_table`), reconciling ISO15765
 `FLOW_CONTROL_FILTER`s against hardware — diff-gated against the previous

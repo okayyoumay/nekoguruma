@@ -2449,6 +2449,7 @@ mod tests {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: true,
+                start_comm: false,
                 cop_tag: None,
             },
         );

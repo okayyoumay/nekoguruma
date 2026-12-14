@@ -3658,6 +3658,16 @@ j1939_negotiation_engaged` flag, set at each real `CoptStartcomm`'s own dispatch
 Temp-bound staging) and reset at reconnect, ORed into the shared predicate. Full J1939 integration suite is
 now 49 tests.
 
+**One start at a time (ADR-539).** A second `CoptStartcomm` issued while the first was still queued used
+to pass the `comm_started` check (set only when a start completes) and run its own claim over the first
+one's. `StartComPrimitive` now refuses it with `PduErrResourceBusy` while an admitted start of the link is
+still live and not in `cancelled_cops`; `CopEntry::start_comm` marks the admitted start, set in the same
+`logical_links` + `primitives` critical section as the `comm_started` re-check. The rule holds on every
+protocol. `tests/grpc_mock/j1939.rs` checks it with the TX queue suspended (`PDU_IOCTL_SUSPEND_TX_QUEUE`),
+so the first start stays queued: the second is refused and the first then claims its preferred address,
+and a start issued after the queued one was cancelled is accepted, the cancelled one ending Cancelled on
+resume before the new one finishes.
+
 ## SAE J2534-2 TP2.0 (ADR-188, Phase 7 Stage 7a)
 
 Clause 19 covers VW/Audi's TP2.0 (SAE J2819) connection-oriented transport

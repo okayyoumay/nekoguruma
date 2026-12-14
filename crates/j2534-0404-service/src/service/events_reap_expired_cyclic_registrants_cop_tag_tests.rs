@@ -172,6 +172,7 @@ async fn cop_tag_capture_survives_a_primitives_removal_racing_the_later_emission
             dispatched: true,
             transmits: false,
             is_send_recv: true,
+            start_comm: false,
             cop_tag: Some(tag.clone()),
         },
     )])));

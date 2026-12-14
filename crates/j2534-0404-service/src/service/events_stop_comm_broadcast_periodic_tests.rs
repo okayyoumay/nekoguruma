@@ -1,0 +1,165 @@
+//! ADR-538 Decision item 2: the TP2.0 broadcast periodic of a completed
+//! `PDU_COPT_STOPCOMM` whose start is still in flight is taken only under the
+//! channel's `api` fence, so the stop ends whatever that start commits.
+//!
+//! These drive `stop_broadcast_periodic_on_stop_comm` directly on hand-built
+//! state, as `hard_error_broadcast_periodic_tests` drives its sweep: the mock
+//! has no hook to hold a native `PassThruStartPeriodicMsg` open, so the
+//! in-flight start is stood in for by this test holding the fence and
+//! committing the id itself, as the start's own bracket does under it.
+
+use std::os::raw::c_long;
+
+use serial_test::serial;
+
+use super::hard_error_broadcast_periodic_tests::{
+    HEBP_CHANNEL_KEY, HEBP_COP_HANDLE, HEBP_TEST_CLL, clone_ctx,
+    ctx_with_an_in_flight_broadcast_periodic_reservation,
+};
+use super::*;
+
+const COMMITTED_ID: j2534_0404::PeriodicMessageId = j2534_0404::PeriodicMessageId(777);
+
+#[expect(
+    unsafe_code,
+    reason = "loads the mock library and looks up its `__mock_*` test-control symbol; libloading's `Library::new` and `get` are unsafe (ADR-502)"
+)]
+fn set_stop_periodic_message_error(code: Option<c_long>) {
+    let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
+    // SAFETY: the mock cdylib exports `__mock_set_stop_periodic_message_error` with the signature
+    // the `Symbol` type below declares, and `lib` stays loaded until the block ends.
+    unsafe {
+        let lib = j2534_0404_sys::libloading::Library::new(&lib_path)
+            .expect("mock library should be loadable");
+        let f: j2534_0404_sys::libloading::Symbol<unsafe extern "system" fn(c_long) -> c_long> =
+            lib.get(b"__mock_set_stop_periodic_message_error\0")
+                .expect("__mock_set_stop_periodic_message_error should be exported");
+        f(code.unwrap_or(0));
+    }
+}
+
+async fn stop(ctx: &ChannelPollCtx) -> bool {
+    let mut chans = ctx.service.shared_channels.lock().await;
+    stop_broadcast_periodic_on_stop_comm(
+        HEBP_TEST_CLL,
+        StopCommBroadcastPeriodic::InFlight(HEBP_COP_HANDLE),
+        &mut chans,
+        ctx,
+    )
+    .await
+}
+
+async fn reservation(ctx: &ChannelPollCtx) -> Option<Tp20BroadcastPeriodic> {
+    ctx.logical_links.lock().await[&HEBP_TEST_CLL].tp20_broadcast_periodic
+}
+
+async fn leaked(ctx: &ChannelPollCtx) -> Vec<(j2534_0404::PeriodicMessageId, u64)> {
+    ctx.service.shared_channels.lock().await[&HEBP_CHANNEL_KEY]
+        .leaked_periodic_message_ids
+        .clone()
+}
+
+/// While the start holds the fence, the stop leaves its reservation alone;
+/// once the start has committed its id under the fence, the stop takes the
+/// committed entry and stops it.
+#[tokio::test]
+#[serial(tp20_stop_periodic_call_counter)]
+async fn a_stop_takes_an_in_flight_reservation_only_under_the_fence() {
+    let ctx = ctx_with_an_in_flight_broadcast_periodic_reservation().await;
+    let api = ctx.api.lock().await;
+    let spawned_ctx = clone_ctx(&ctx);
+    let stopping = tokio::spawn(async move { stop(&spawned_ctx).await });
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        reservation(&ctx).await.map(|p| p.message_id),
+        Some(None),
+        "the stop must not take the sentinel while the start holds the fence"
+    );
+    {
+        let mut links = ctx.logical_links.lock().await;
+        let periodic = links
+            .get_mut(&HEBP_TEST_CLL)
+            .and_then(|link| link.tp20_broadcast_periodic.as_mut())
+            .expect("the sentinel is still on the link");
+        periodic.message_id = Some(COMMITTED_ID);
+    }
+    drop(api);
+
+    assert!(
+        !stopping.await.expect("the stop task should not panic"),
+        "the mock stops the committed id"
+    );
+    assert_eq!(
+        reservation(&ctx).await,
+        None,
+        "the committed entry is taken"
+    );
+    assert!(
+        leaked(&ctx).await.is_empty(),
+        "a stopped id is not leak-tracked"
+    );
+}
+
+/// The stop of an id the in-flight start committed fails: the id is
+/// leak-tracked on the physical channel and the failure is reported.
+#[tokio::test]
+#[serial(tp20_stop_periodic_call_counter)]
+async fn a_failed_stop_of_an_id_an_in_flight_start_committed_is_leak_tracked() {
+    let ctx = ctx_with_an_in_flight_broadcast_periodic_reservation().await;
+    {
+        let mut links = ctx.logical_links.lock().await;
+        let periodic = links
+            .get_mut(&HEBP_TEST_CLL)
+            .and_then(|link| link.tp20_broadcast_periodic.as_mut())
+            .expect("the sentinel is on the link");
+        periodic.message_id = Some(COMMITTED_ID);
+    }
+    set_stop_periodic_message_error(Some(c_long::from(j2534_0404::ERR_FAILED.cast_signed())));
+    let failed = stop(&ctx).await;
+    set_stop_periodic_message_error(None);
+
+    assert!(failed, "the failed native stop is reported");
+    assert_eq!(reservation(&ctx).await, None, "the entry is taken");
+    assert_eq!(leaked(&ctx).await, vec![(COMMITTED_ID, 0)]);
+}
+
+/// A reservation another terminator took first is left to it, and the
+/// primitive is marked so that terminator does not restore it after a failed
+/// native stop of its own; a primitive already ended is not marked.
+#[tokio::test]
+#[serial(tp20_stop_periodic_call_counter)]
+async fn a_reservation_another_terminator_took_is_left_to_it_with_the_primitive_marked() {
+    let ctx = ctx_with_an_in_flight_broadcast_periodic_reservation().await;
+    ctx.logical_links
+        .lock()
+        .await
+        .get_mut(&HEBP_TEST_CLL)
+        .expect("the link exists")
+        .tp20_broadcast_periodic = None;
+
+    assert!(!stop(&ctx).await, "nothing was stopped, so nothing failed");
+    assert!(
+        ctx.logical_links.lock().await[&HEBP_TEST_CLL]
+            .cancelled_cops
+            .contains(&HEBP_COP_HANDLE),
+        "a live primitive whose reservation is gone is marked"
+    );
+
+    ctx.logical_links
+        .lock()
+        .await
+        .get_mut(&HEBP_TEST_CLL)
+        .expect("the link exists")
+        .cancelled_cops
+        .clear();
+    ctx.primitives.lock().await.remove(&HEBP_COP_HANDLE);
+    assert!(!stop(&ctx).await);
+    assert!(
+        !ctx.logical_links.lock().await[&HEBP_TEST_CLL]
+            .cancelled_cops
+            .contains(&HEBP_COP_HANDLE),
+        "an ended primitive is not marked"
+    );
+}

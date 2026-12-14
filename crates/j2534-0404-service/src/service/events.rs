@@ -15101,17 +15101,27 @@ async fn handle_stop_comm(
                 // that clears `comm_started`. `primitives` nests under the
                 // held `logical_links` guard (ADR-080/ADR-118 order). The
                 // TP2.0 broadcast periodic is left out of that sweep and taken
-                // off the link here instead, with its `cop_tag` for a failure
+                // off the link instead, with its `cop_tag` for a failure
                 // event (ADR-538): it runs natively, not through the queue.
+                // A committed one is taken here. An in-flight start's
+                // `None` sentinel is taken only under the `api` fence
+                // (ADR-193), as `CoptCancel` takes it, so that start either
+                // finds its reservation gone or has committed its id.
                 let (held_cancelled, broadcast_periodic) = {
                     let prims = ctx.primitives.lock().await;
                     let held =
                         mark_link_cops_cancelled_on_stop(link, &prims, cll_handle, cop_handle);
-                    let periodic = link.tp20_broadcast_periodic.take().map(|periodic| {
+                    let periodic = link.tp20_broadcast_periodic.map(|periodic| {
                         let cop_tag = prims
                             .get(&periodic.cop_handle)
                             .and_then(|entry| entry.cop_tag.clone());
-                        (periodic, cop_tag)
+                        let target = if periodic.message_id.is_some() {
+                            link.tp20_broadcast_periodic = None;
+                            StopCommBroadcastPeriodic::Committed(periodic)
+                        } else {
+                            StopCommBroadcastPeriodic::InFlight(periodic.cop_handle)
+                        };
+                        (target, cop_tag)
                     });
                     (held, periodic)
                 };
@@ -15343,10 +15353,10 @@ async fn handle_stop_comm(
         }
     }
     let broadcast_periodic_end = match broadcast_periodic {
-        Some((periodic, cop_tag)) => Some((
-            periodic.cop_handle,
+        Some((target, cop_tag)) => Some((
+            target.cop_handle(),
             cop_tag,
-            stop_broadcast_periodic_on_stop_comm(cll_handle, periodic, &mut chans, ctx).await,
+            stop_broadcast_periodic_on_stop_comm(cll_handle, target, &mut chans, ctx).await,
         )),
         None => None,
     };
@@ -15436,19 +15446,39 @@ async fn handle_stop_comm(
     reap_cancelled_detached_registrants(ctx).await;
 }
 
+/// The link's TP2.0 broadcast periodic as a completed `PDU_COPT_STOPCOMM`
+/// found it (ADR-538 Decision items 1 and 2).
+enum StopCommBroadcastPeriodic {
+    /// A committed message, already taken off the link.
+    Committed(Tp20BroadcastPeriodic),
+    /// An in-flight start's `None` sentinel, left on the link to be taken
+    /// under the `api` fence.
+    InFlight(u32),
+}
+
+impl StopCommBroadcastPeriodic {
+    fn cop_handle(&self) -> u32 {
+        match self {
+            Self::Committed(periodic) => periodic.cop_handle,
+            Self::InFlight(cop_handle) => *cop_handle,
+        }
+    }
+}
+
 /// The name of the error event a completed `PDU_COPT_STOPCOMM` raises when the
 /// native stop of the link's TP2.0 broadcast periodic fails (ADR-538).
 pub(super) const TP20_BROADCAST_STOP_FAILED_NAME: &str = "TP20_BROADCAST_STOP_FAILED";
 
-/// Stops the TP2.0 broadcast periodic a completed `PDU_COPT_STOPCOMM` took off
+/// Stops the TP2.0 broadcast periodic a completed `PDU_COPT_STOPCOMM` found on
 /// its link (ADR-538), and returns whether the native stop failed.
 ///
-/// The take happened under `logical_links` with the stop's own sweep; the
-/// native-stop decision is fenced by the channel's `api` lock, as
-/// `DisconnectComLogicalLink` fences its own (ADR-193 Decision item 3): a
-/// `None`-sentinel entry (a start still in flight) needs no native call, since
-/// the start's revalidation under the same lock finds its reservation gone. A
-/// closed channel ended the message with it (ADR-524), and
+/// A committed message was taken under `logical_links` with the stop's own
+/// sweep. An in-flight start's `None` sentinel is taken here, under the
+/// channel's `api` lock, as `CoptCancel` takes one (ADR-193): the start either
+/// has not revalidated yet and finds its reservation gone, so no native call is
+/// needed, or has committed its id under the same lock, which is then stopped
+/// like any committed one. The native stop is fenced the same way. A closed
+/// channel ended the message with it (ADR-524), and
 /// `ERR_INVALID_MSG_ID` means the device already forgot it. Any other failure
 /// is logged and the id is leak-tracked on this physical channel
 /// (`SharedChannel::leaked_periodic_message_ids`), from where later stops are
@@ -15456,14 +15486,39 @@ pub(super) const TP20_BROADCAST_STOP_FAILED_NAME: &str = "TP20_BROADCAST_STOP_FA
 /// `shared_channels` guard (ADR-080: `api` nests under it).
 async fn stop_broadcast_periodic_on_stop_comm(
     cll_handle: u32,
-    periodic: Tp20BroadcastPeriodic,
+    target: StopCommBroadcastPeriodic,
     chans: &mut HashMap<ChannelKey, super::SharedChannel>,
     ctx: &ChannelPollCtx,
 ) -> bool {
     let channel_id = ctx.channel_id;
-    let failure = match ctx.api.lock().await {
-        Err(_) => None,
-        Ok(mut api) => match periodic.message_id {
+    let api = ctx.api.lock().await;
+    let periodic = match target {
+        StopCommBroadcastPeriodic::Committed(periodic) => Some(periodic),
+        StopCommBroadcastPeriodic::InFlight(periodic_cop) => {
+            // Under the fence (`logical_links` nests inside `api`, ADR-110):
+            // the start either has not revalidated yet and will find its
+            // reservation gone, or has already committed its id, which is
+            // stopped below. A reservation another terminator took meanwhile
+            // is that terminator's to end; the primitive is marked, as the
+            // sweep marks one whose slot it finds empty, so that terminator
+            // does not restore it if its own native stop fails.
+            let mut links = ctx.logical_links.lock().await;
+            match links.get_mut(&cll_handle) {
+                None => None,
+                Some(link) => {
+                    let taken = link
+                        .tp20_broadcast_periodic
+                        .take_if(|periodic| periodic.cop_handle == periodic_cop);
+                    if taken.is_none() && ctx.primitives.lock().await.contains_key(&periodic_cop) {
+                        link.cancelled_cops.insert(periodic_cop);
+                    }
+                    taken
+                }
+            }
+        }
+    };
+    let failure = match (api, periodic) {
+        (Ok(mut api), Some(periodic)) => match periodic.message_id {
             None => None,
             Some(message_id) => match api
                 .call(move |api| api.stop_periodic_message(channel_id, message_id))
@@ -15475,11 +15530,12 @@ async fn stop_broadcast_periodic_on_stop_comm(
                 {
                     None
                 }
-                Err(err) => Some((message_id, err)),
+                Err(err) => Some((periodic, message_id, err)),
             },
         },
+        _ => None,
     };
-    let Some((message_id, err)) = failure else {
+    let Some((periodic, message_id, err)) = failure else {
         return false;
     };
     warn!(
@@ -19410,6 +19466,12 @@ mod module_clock_reset_tests;
 #[cfg(test)]
 #[path = "events_hard_error_broadcast_periodic_tests.rs"]
 mod hard_error_broadcast_periodic_tests;
+
+/// ADR-538: a completed `PDU_COPT_STOPCOMM` takes an in-flight broadcast
+/// periodic start's reservation only under the `api` fence.
+#[cfg(test)]
+#[path = "events_stop_comm_broadcast_periodic_tests.rs"]
+mod stop_comm_broadcast_periodic_tests;
 
 /// Codex review round 8 Finding 1 (PR #101, ADR-192/Phase 7 Stage 7c):
 /// direct unit coverage of `revert_hardware_to_live_active_locked` -- see

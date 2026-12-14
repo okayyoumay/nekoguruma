@@ -21,14 +21,21 @@ and the failure reported.
 
 ## Decision
 
-1. **The stop takes the periodic off its link** in the critical section where it clears
-   `comm_started` and sweeps the other primitives (ADR-536 item 2), together with the primitive's
-   `cop_tag`. The sweep still does not mark it.
+1. **The stop takes a committed periodic off its link** in the critical section where it clears
+   `comm_started` and sweeps the other primitives (ADR-536 item 2), and reads the primitive's
+   `cop_tag` there for either kind. The sweep still does not mark it.
 2. **The native stop is fenced like a teardown's.** With `shared_channels` still held, the poll task
    takes its channel's `api` lock and decides there, as `DisconnectComLogicalLink` does (ADR-193
    Decision item 3):
-   - a `None` sentinel (a start still in flight) needs no native call, since that start's
-     revalidation under the same lock finds its reservation gone;
+   - a `None` sentinel (a start still in flight) is left on the link in the critical section and
+     taken only now, under the lock, as `CoptCancel` takes one (ADR-193). The start then either
+     has not revalidated and finds its reservation gone, so no native call is needed, or has
+     committed its id under the same lock, which is stopped like any committed one. Taking the
+     sentinel earlier would let a start already inside its bracket see the reservation gone and
+     stop its own message as an orphan, whose failure only that start would see. If another
+     terminator took the reservation in between, the stop leaves it to that terminator and marks
+     the primitive, if it is still live, so that terminator's failed native stop does not restore
+     it (item 6);
    - a channel the service has closed took the message with it (ADR-524);
    - otherwise `PassThruStopPeriodicMsg` runs for the committed id, and `ERR_INVALID_MSG_ID` counts
      as stopped.

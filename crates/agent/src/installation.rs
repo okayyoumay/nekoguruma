@@ -10,7 +10,7 @@
 //! installed. Only a debug build with the runtime location override also trusts the current user
 //! as owner, so tests can use files they own.
 //!
-//! The keys, all strings:
+//! The keys, all strings except `lock_owners`:
 //!
 //! | Key | Rule |
 //! |---|---|
@@ -20,10 +20,11 @@
 //! | `profile` | optional: `local` (the default); `standard` is refused until it exists |
 //! | `startup` | optional: `explicit` or `auto`; `auto` for a device, `explicit` for a user; `explicit` with `device` is refused |
 //! | `lock_dir` | optional: an absolute path with no `..` component; the directory of the VCI locks, which must exist when a command resolves it, owned by the system under directories no regular user can change (ADR-532, ADR-535) |
+//! | `lock_owners` | optional: an array of accounts, each a decimal user id on Unix or a SID in text form on Windows; the accounts besides the system and the agent's own that may own a lock file (design 8.8) |
 //!
 //! An unknown key is refused. The first problem found decides, in this order: the syntax, an
-//! unknown key, then `mode`, `server_url`, `distribution_root_pem`, `profile`, `startup` and
-//! `lock_dir`.
+//! unknown key, then `mode`, `server_url`, `distribution_root_pem`, `profile`, `startup`,
+//! `lock_dir` and `lock_owners`.
 //!
 //! The file is read as bytes, at most [`MAX_SIZE`], checked as UTF-8 (a leading byte order mark
 //! is accepted) and parsed to a [`toml::Table`], which is validated by hand: no message repeats
@@ -34,7 +35,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use ngr_library_resolver::Policy;
+use ngr_library_resolver::{Policy, TrustedOwner};
 use shared_crypto::PublicKey;
 use worker_host::service::OperatingMode;
 
@@ -44,13 +45,14 @@ use crate::registration::origin::ServerOrigin;
 pub const MAX_SIZE: u64 = 64 * 1024;
 
 /// The keys the file may hold.
-const KEYS: [&str; 6] = [
+const KEYS: [&str; 7] = [
     "mode",
     "server_url",
     "distribution_root_pem",
     "profile",
     "startup",
     "lock_dir",
+    "lock_owners",
 ];
 
 /// The longest key name a message repeats.
@@ -97,6 +99,7 @@ pub struct Installation {
     profile: Profile,
     startup: Startup,
     lock_dir: Option<PathBuf>,
+    lock_owners: Vec<TrustedOwner>,
 }
 
 impl Installation {
@@ -127,6 +130,12 @@ impl Installation {
     /// (ADR-532).
     pub fn lock_dir(&self) -> Option<&Path> {
         self.lock_dir.as_deref()
+    }
+
+    /// The accounts besides the system's and the agent's own that may own a lock file; the guards
+    /// refuse a lock file owned by any other account (design 8.8).
+    pub fn lock_owners(&self) -> &[TrustedOwner] {
+        &self.lock_owners
     }
 
     /// Logs what the file decided, without the origin, which goes in `external` with the path
@@ -332,6 +341,7 @@ pub fn parse(bytes: &[u8]) -> Result<Installation, InstallationError> {
     let profile = parse_profile(&table)?;
     let startup = parse_startup(&table, mode)?;
     let lock_dir = parse_lock_dir(&table)?;
+    let lock_owners = parse_lock_owners(&table)?;
     Ok(Installation {
         mode,
         server,
@@ -339,6 +349,7 @@ pub fn parse(bytes: &[u8]) -> Result<Installation, InstallationError> {
         profile,
         startup,
         lock_dir,
+        lock_owners,
     })
 }
 
@@ -456,6 +467,35 @@ fn parse_lock_dir(table: &toml::Table) -> Result<Option<PathBuf>, InstallationEr
         });
     }
     Ok(Some(path.to_owned()))
+}
+
+fn parse_lock_owners(table: &toml::Table) -> Result<Vec<TrustedOwner>, InstallationError> {
+    const KEY: &str = "lock_owners";
+    let Some(value) = table.get(KEY) else {
+        return Ok(Vec::new());
+    };
+    let toml::Value::Array(items) = value else {
+        return Err(InstallationError::Invalid {
+            key: KEY,
+            rule: "must be an array of strings",
+        });
+    };
+    items
+        .iter()
+        .map(|item| {
+            let toml::Value::String(text) = item else {
+                return Err(InstallationError::Invalid {
+                    key: KEY,
+                    rule: "must be an array of strings",
+                });
+            };
+            TrustedOwner::parse(text).map_err(|source| InstallationError::Unparsed {
+                key: KEY,
+                rule: "must list accounts: user ids on Unix, SIDs on Windows",
+                source: Box::new(source),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

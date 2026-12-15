@@ -310,13 +310,21 @@ fn main() -> ExitCode {
             let Some(installation) = &installation else {
                 unreachable!("read before the command runs")
             };
-            runtime.block_on(run(args, installation.lock_dir()))
+            runtime.block_on(run(
+                args,
+                installation.lock_dir(),
+                installation.lock_owners(),
+            ))
         }
         Command::Identify(args) => {
             let Some(installation) = &installation else {
                 unreachable!("read before the command runs")
             };
-            runtime.block_on(identify(args, installation.lock_dir()))
+            runtime.block_on(identify(
+                args,
+                installation.lock_dir(),
+                installation.lock_owners(),
+            ))
         }
         Command::Connect(mode) => {
             let Some(installation) = installation else {
@@ -326,6 +334,7 @@ fn main() -> ExitCode {
                 mode,
                 installation.server(),
                 installation.lock_dir(),
+                installation.lock_owners(),
             ));
             // A key load that a stop interrupted is a blocking task, which dropping the runtime
             // would wait for; give it a moment and let the process end.
@@ -547,6 +556,7 @@ async fn connect(
     mode: OperatingMode,
     server: &agent::registration::origin::ServerOrigin,
     lock_dir: Option<&Path>,
+    lock_owners: &[ngr_library_resolver::TrustedOwner],
 ) -> ExitCode {
     use std::io::Write;
     // The handlers come first, so a signal while the session starts is a stop, not a kill.
@@ -560,7 +570,7 @@ async fn connect(
             return ExitCode::from(1);
         }
     };
-    match agent::connect::run(mode, server, lock_dir, stop).await {
+    match agent::connect::run(mode, server, lock_dir, lock_owners, stop).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // A closed standard error keeps the documented exit status.
@@ -1098,17 +1108,24 @@ fn comm_log_setup(dir: PathBuf, key: JobKey) -> Result<CommLogSetup, String> {
 }
 
 /// Runs the job, in its span of the operational log, and returns the final VM state as JSON.
-async fn run(args: RunArgs, installed_locks: Option<&Path>) -> Result<String, String> {
+async fn run(
+    args: RunArgs,
+    installed_locks: Option<&Path>,
+    lock_owners: &[ngr_library_resolver::TrustedOwner],
+) -> Result<String, String> {
     // The run's job key: its communication log's and its span's (ADR-348 item 3).
     let key = run_key();
     let span = agent::logging::job_span(&key, &args.vci);
-    run_job(args, key, installed_locks).instrument(span).await
+    run_job(args, key, installed_locks, lock_owners)
+        .instrument(span)
+        .await
 }
 
 async fn run_job(
     args: RunArgs,
     key: JobKey,
     installed_locks: Option<&Path>,
+    lock_owners: &[ngr_library_resolver::TrustedOwner],
 ) -> Result<String, String> {
     let mut job = with_artifact(read_job(&args.document)?, args.artifact)?;
     // A program the job would refuse does not need a worker, nor does a link the document
@@ -1132,6 +1149,7 @@ async fn run_job(
         args.workers,
         args.locks,
         installed_locks,
+        lock_owners,
     )?;
     let log = open_comm_log(log_dir, key)?;
     let writes = job.writes();
@@ -1159,10 +1177,14 @@ async fn run_job(
 
 /// Runs an identification plan on the VCI, in its span of the operational log, and returns the
 /// report as JSON.
-async fn identify(args: IdentifyArgs, installed_locks: Option<&Path>) -> Result<String, String> {
+async fn identify(
+    args: IdentifyArgs,
+    installed_locks: Option<&Path>,
+    lock_owners: &[ngr_library_resolver::TrustedOwner],
+) -> Result<String, String> {
     let key = run_key();
     let span = agent::logging::job_span(&key, &args.vci);
-    identify_job(args, key, installed_locks)
+    identify_job(args, key, installed_locks, lock_owners)
         .instrument(span)
         .await
 }
@@ -1176,6 +1198,7 @@ async fn identify_job(
     args: IdentifyArgs,
     key: JobKey,
     installed_locks: Option<&Path>,
+    lock_owners: &[ngr_library_resolver::TrustedOwner],
 ) -> Result<String, String> {
     // The plan and its documents are read and checked before anything else: a refused plan
     // creates no log directory, takes no lock and starts no worker.
@@ -1213,6 +1236,7 @@ async fn identify_job(
         args.workers,
         args.locks,
         installed_locks,
+        lock_owners,
     )?;
     let log = open_comm_log(args.comm_log, key)?;
     // The job sends only the presence request and read-only VIN and ECU reads, so it needs the VCI lock
@@ -1251,15 +1275,19 @@ fn vci_shell(
     workers: Option<PathBuf>,
     locks: Option<PathBuf>,
     installed_locks: Option<&Path>,
+    lock_owners: &[ngr_library_resolver::TrustedOwner],
 ) -> Result<VciShell, String> {
     // `--locks` (a debug build only) wins; otherwise the directory `connect` resolves too
     // (ADR-532).
     let locks = match locks {
-        Some(dir) => dir.into(),
+        Some(dir) => agent::vci_shell::LockDir::from(dir)
+            .trusting(lock_owners)
+            .map_err(|error| error.to_string())?,
         None => agent::vci_shell::resolve_lock_dir(
             mode,
             installed_locks,
             &agent::installation::trusted_owners(),
+            lock_owners,
         )
         .map_err(|error| error.to_string())?,
     };

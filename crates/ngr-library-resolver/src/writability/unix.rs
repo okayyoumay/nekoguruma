@@ -35,6 +35,24 @@ pub(super) fn reasons(owner: u32, mode: u32, role: Role, trusted: &[u32]) -> Vec
     out
 }
 
+/// The effective user id of the process.
+#[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "libc FFI with no safe std equivalent: `geteuid` reads the effective user id; compiled on Unix only (ADR-502)"
+)]
+pub(super) fn current_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// The owner uid of an open file.
+#[cfg(unix)]
+pub(super) fn file_owner(file: &std::fs::File) -> std::io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.uid())
+}
+
 #[cfg(unix)]
 pub(super) struct UnixProbe {
     pub(super) uids: Vec<u32>,

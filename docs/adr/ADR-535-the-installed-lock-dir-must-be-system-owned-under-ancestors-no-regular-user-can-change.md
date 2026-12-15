@@ -1,7 +1,7 @@
 # ADR-535: The Installed `lock_dir` Must Be System-Owned, Under Ancestors No Regular User Can Change
 
 **Date:** 2026-12-13
-**Status:** Accepted
+**Status:** Accepted (the Consequence on lock files of another owner answered by ADR-540)
 **Affects:** design 6.7, 7.2, 8.8, `docs/glossary.md`; `crates/ngr-library-resolver` (`writability`: `Role::SharedDirectory`, `check_shared_directory_with`), `crates/agent` (`installation::trusted_owners`, `vci_shell::resolve_lock_dir`, `connect`), `crates/agent/docs/ngr-agent.md`, `crates/ngr-library-resolver/docs/library-resolver.md`; amends ADR-532 (its Consequence that the owner is not checked); annotates ADR-494
 
 ## Context

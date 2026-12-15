@@ -516,6 +516,57 @@ fn d13_d14_the_lock_dir_is_an_absolute_path() {
     }
 }
 
+/// The lock owners are an optional array of accounts of the platform's form; an absent key lists
+/// none, and anything else than strings of that form is refused.
+#[test]
+fn the_lock_owners_are_an_array_of_accounts() {
+    assert!(ok(&device()).lock_owners().is_empty());
+    assert!(
+        ok(&with(&device(), "lock_owners = []"))
+            .lock_owners()
+            .is_empty()
+    );
+    let (good, other_platform) = if cfg!(windows) {
+        (["S-1-5-21-1-2-3-1001", "s-1-5-32-545"], "1000")
+    } else {
+        (["1000", "4242"], "S-1-5-32-545")
+    };
+    let text = with(&device(), &format!("lock_owners = {good:?}"));
+    let owners = ok(&text);
+    let expected: Vec<_> = good
+        .iter()
+        .map(|account| TrustedOwner::parse(account).unwrap())
+        .collect();
+    assert_eq!(owners.lock_owners(), expected);
+    for bad in [
+        "\"1000\"".to_owned(),
+        "1000".to_owned(),
+        "[1000]".to_owned(),
+        "[[\"1000\"]]".to_owned(),
+        "[\"\"]".to_owned(),
+        "[\"-1\"]".to_owned(),
+        "[\"root\"]".to_owned(),
+        format!("[\"{other_platform}\"]"),
+        format!("[\"{}\", \"x\"]", good[0]),
+    ] {
+        let error = err(&with(&device(), &format!("lock_owners = {bad}")));
+        assert!(
+            matches!(
+                error,
+                InstallationError::Invalid {
+                    key: "lock_owners",
+                    ..
+                } | InstallationError::Unparsed {
+                    key: "lock_owners",
+                    ..
+                }
+            ),
+            "{bad}: {error}"
+        );
+        assert!(!error.to_string().contains("1000"), "{error}");
+    }
+}
+
 /// D15: the first problem in the fixed order decides: the syntax, an unknown key, then the keys
 /// in the order of the table in the module's documentation.
 #[test]
@@ -527,15 +578,19 @@ fn d15_the_first_problem_in_the_fixed_order_decides() {
         "profile",
         "startup",
         "lock_dir",
+        "lock_owners",
     ];
     let pem = format!("{:?}", root_pem());
+    // An absolute path on every platform: `/x` is relative on Windows.
+    let dir = toml::Value::String(std::env::temp_dir().to_str().unwrap().to_owned()).to_string();
     let good = [
         "\"device\"",
         "\"http://127.0.0.1:1\"",
         pem.as_str(),
         "\"local\"",
         "\"auto\"",
-        "\"/x\"",
+        dir.as_str(),
+        "[]",
     ];
     for first in 0..keys.len() {
         // Every value from `first` on is a number, which none of the keys accepts.

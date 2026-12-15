@@ -657,8 +657,8 @@ T0 and T3, and the test fails without `NGR_HW_PROFILE`. On T1 the operator start
   `checks::web_api_acquisition::run`. CI runs it on the example ECU's definition, for a T1 and a
   T2 profile, through each worker (`tests/web_api_acquisition_check.rs` in both crates), on Linux
   and Windows (pull requests leave the J2534 one out on Windows, as they do the rest of its
-  package): against `sim-vci` behind `j2534-0404-service`, and against the simulated ECU `iso22900-mock` answers
-  from (ADR-299) behind `iso22900-service`. Each `hw_` test refuses a profile whose VCI belongs to the
+  package): against `sim-vci` behind `j2534-0404-service`, and against the simulated ECU
+  `iso22900-mock` answers from (ADR-299) behind `iso22900-service`. Each `hw_` test refuses a profile whose VCI belongs to the
   other worker, and a set debug-only override of the library lookup (`NGR_J2534_DEFINITION_DIR`
   or `NGR_PDU_API_ROOT_FILE`, ADR-282).
 

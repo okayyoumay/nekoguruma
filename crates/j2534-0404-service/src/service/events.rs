@@ -469,7 +469,7 @@ async fn handle_channel_hard_error(
                     name: None,
                 });
                 l.comm_started = false;
-                l.stop_comm_pending = false;
+                l.pending_stop_cops.clear();
                 l.stop_comm_deferred_cancels = None;
                 if l.channel_id == Some(channel_id) {
                     l.channel_id = None;
@@ -6948,7 +6948,7 @@ pub(super) async fn cancel_link_cops(
 /// that actually removes the entry.
 ///
 /// `expected_generation` (ADR-161): when `Some(g)`, this call is a no-op
-/// (no drain, no suspend-flag reset, no `stop_comm_pending` clear, no
+/// (no drain, no suspend-flag reset, no `pending_stop_cops` clear, no
 /// `PduCopstCancelled` emission) unless the live `LogicalLinkState`'s
 /// `connect_generation` still equals `g`, checked inside this function's one
 /// `logical_links` critical section so the check and the mutation stay
@@ -6985,15 +6985,14 @@ pub(super) async fn cancel_held_tx_items(
                 let drained: Vec<TxItem> = link.tx_held.drain(..).collect();
                 // A held CoptStopcomm cancelled here never reaches
                 // handle_stop_comm, which is the only other place that
-                // clears stop_comm_pending on a non-error path -- without
-                // this, a still-comm_started link would reject every later
-                // CoptStopcomm with "already in progress" until disconnect/
-                // hard-error (Codex-review fix, ADR-085 amendment).
-                if drained
-                    .iter()
-                    .any(|item| matches!(item, TxItem::StopComm { .. }))
-                {
-                    link.stop_comm_pending = false;
+                // removes a stop from `pending_stop_cops` on a non-error path
+                // -- without this, the cancelled stop would stay pending and
+                // the J1939 claim would keep yielding to it (ADR-085
+                // amendment, ADR-541).
+                for item in &drained {
+                    if let TxItem::StopComm { cop_handle, .. } = item {
+                        link.pending_stop_cops.remove(cop_handle);
+                    }
                 }
                 drained.into_iter().map(|item| item.handles().0).collect()
             }
@@ -7073,8 +7072,8 @@ pub(super) fn spawn_channel_poll_task(
 /// `CancelComPrimitive`) is now skipped like any other COP: `PduCopstCancelled`
 /// is emitted, `handle_stop_comm` never runs, and `comm_started` stays `true`
 /// (a truthful, retryable state -- the TP session genuinely never stopped).
-/// `stop_comm_pending` is cleared in the same critical section so a follow-up
-/// `CoptStopcomm` is not permanently rejected with "already in progress".
+/// The stop leaves `pending_stop_cops` in the same critical section, so the
+/// J1939 claim stops yielding to it.
 ///
 /// A prior version of this function carved `StopComm` out of the skip path so
 /// it would always execute even when explicitly cancelled, on the theory that
@@ -7108,11 +7107,11 @@ async fn should_skip_cancelled_item(
                     // or CancelComPrimitive) is now cancelled like any other COP --
                     // PduCopstCancelled, handle_stop_comm never runs, comm_started stays
                     // true (a truthful, retryable state; TP genuinely still running).
-                    // stop_comm_pending must be cleared in this same critical section,
-                    // or a follow-up CoptStopcomm would be permanently rejected with
-                    // "already in progress" (the same class of bug round 3 fixed for
-                    // the tx_held path -- see ADR-085).
-                    l.stop_comm_pending = false;
+                    // The stop must leave `pending_stop_cops` in this same critical
+                    // section, or the J1939 claim would keep yielding to a stop that
+                    // never runs (the same class of bug as the tx_held path -- see
+                    // ADR-085).
+                    l.pending_stop_cops.remove(&item_cop);
                 }
                 // ADR-086 (round 5): a queued item's captured connect_generation
                 // no longer matching the live one means a disconnect+reconnect
@@ -7121,8 +7120,8 @@ async fn should_skip_cancelled_item(
                 // `l.connected`/`was_cancelled` alone can't see that, since the
                 // reconnect made `connected` true again and this item was never
                 // in `cancelled_cops` to begin with. Deliberately does NOT clear
-                // `stop_comm_pending` here: `DisconnectComLogicalLink` already
-                // resets it as part of its own teardown (rpc_link.rs), and a new
+                // `pending_stop_cops` here: `DisconnectComLogicalLink` already
+                // clears it as part of its own teardown (rpc_link.rs), and a new
                 // session on this same cll_handle may have its own legitimate
                 // CoptStopcomm in progress with it set -- touching it here would
                 // corrupt that new session's state.
@@ -11560,7 +11559,10 @@ async fn frame_tester_present_data(
 ///    for the first send (ADR-084). Subsequent sends are dispatched by
 ///    `dispatch_due_tester_present` per its mode-aware due-check formula.
 /// 6. Updates `LogicalLinkState.comm_started` and `tester_present_state`.
-/// 7. Emits `PduCllstCommStarted` and `PduCopstFinished`.
+/// 7. Emits `PduCllstCommStarted` (only when the link was not already
+///    started: a start that runs again on a started link repeats the protocol
+///    step and re-arms tester-present, and changes no link state, ADR-541) and
+///    `PduCopstFinished`.
 async fn handle_start_comm(
     cop_handle: u32,
     cll_handle: u32,
@@ -11929,11 +11931,11 @@ async fn handle_start_comm(
         // defers a mode-1 sibling by design (ADR-083) -- `force` never
         // bypasses the due-check for mode-1 CLLs, so they are left alone
         // here and continue to follow their normal idle-triggered logic.
-        // `exclude_cll = Some(cll_handle)` (defensive/for consistency with
-        // every other call site in this file): this CLL has no
-        // tester-present armed yet at this point regardless, since arming
-        // happens later in this same function, well after this call
-        // returns. `defer = None`: this is a one-shot call outside
+        // `exclude_cll = Some(cll_handle)`: on a link that is already started
+        // (a start that runs again, ADR-541) this CLL's own armed
+        // tester-present must not fire ahead of the init this start is
+        // about to run, and this start re-arms it after the init anyway.
+        // `defer = None`: this is a one-shot call outside
         // any match-sensitive receive-phase loop, so there is no
         // `wait_for_expected_response`-style reason to defer an unprobed
         // `poll_rx` inside `wait_for_p3_gap`. `exclude_isotp_target = None`
@@ -12726,7 +12728,7 @@ async fn handle_start_comm(
             }
             J1939ClaimLoopOutcome::StopCommPending => unreachable!(
                 "ADR-180 Decision 24, ADR-536: run_j1939_claim_loop honours \
-                 LogicalLinkState::stop_comm_pending only when cancel_cop is None, and this \
+                 LogicalLinkState::pending_stop_cops only when cancel_cop is None, and this \
                  call passes Some(cop_handle) -- only run_j1939_reclaim_duties's \
                  cancel_cop = None call site can observe StopCommPending (see that \
                  function's own match arm)"
@@ -13032,10 +13034,10 @@ async fn handle_start_comm(
         };
 
         if let Some((identifier, rx_id_passive)) = passive_params {
-            // Stage 7a's own Fix Q dispatch-time `comm_started` recheck
-            // applies to this arm identically (ADR-190 section 1): a second
-            // concurrent `CoptStartcomm` racing the first must still be
-            // rejected, not overwrite it.
+            // A second `CoptStartcomm` on a started link closes the open
+            // connection (or listener) first and arms again (ADR-541); the
+            // started flag is read at execution time, since the queue runs
+            // starts one after another.
             let (already_started, still_on_this_channel) = {
                 let links = ctx.logical_links.lock().await;
                 match links.get(&cll_handle).filter(|l| {
@@ -13071,36 +13073,21 @@ async fn handle_start_comm(
                 return;
             }
             if already_started {
-                if matches!(&binding, ParamBinding::Temp { .. }) {
-                    revert_hardware_to_live_active(
-                        &ctx.api,
-                        &ctx.logical_links,
-                        cll_handle,
-                        ctx.channel_id,
-                        protocol_id,
-                        &channel_wide_restore,
-                    )
-                    .await;
+                let closed =
+                    close_tp20_connection_for_restart(cll_handle, connect_generation, ctx).await;
+                if !tp20_restart_may_proceed(
+                    closed,
+                    &binding,
+                    &channel_wide_restore,
+                    protocol_id,
+                    cll_handle,
+                    (cop_handle, &cop_tag),
+                    ctx,
+                )
+                .await
+                {
+                    return;
                 }
-                send_error_event(
-                    &ctx.subscriptions,
-                    &ctx.logical_links,
-                    cll_handle,
-                    PduErrorEvent::PduErrEvtInitError,
-                    Some((cop_handle, cop_tag.clone())),
-                )
-                .await;
-                emit_terminal_if_live(
-                    &ctx.primitives,
-                    &ctx.logical_links,
-                    &ctx.subscriptions,
-                    &ctx.service.terminal_cops,
-                    cll_handle,
-                    cop_handle,
-                    PduComPrimitiveStatus::PduCopstFinished,
-                )
-                .await;
-                return;
             }
 
             let arm_outcome = arm_tp20_passive_listener(
@@ -13259,33 +13246,15 @@ async fn handle_start_comm(
 
             // Fresh attempt: record the Requested phase before issuing the
             // native call, mirroring the J1939 branch's own "fresh attempt"
-            // reset above -- a StopComm -> re-StartComm cycle re-runs this from
-            // scratch.
+            // reset above.
             //
-            // Codex review fix (PR #97, round 13): recheck `comm_started` under
-            // this SAME lock acquisition first -- two concurrent `CoptStartcomm`
-            // RPCs on the SAME `cll_handle` can both pass `rpc_primitive.rs`'s
-            // own pre-flight/TOCTOU-recheck precondition, since `comm_started`
-            // is only ever set `true` at the very END of `handle_start_comm`'s
-            // overall processing (Step 3, well after this point), so it stays
-            // `false` for this entire connection-request's own wait. Both then
-            // get queued as separate `TxItem::StartComm` entries, and this
-            // codebase's single-poll-task-per-physical-channel serialization
-            // runs them one after another rather than concurrently -- so by the
-            // time a SECOND attempt reaches this point, a FIRST one may have
-            // already run to completion and set `comm_started = true`.
-            // Proceeding unconditionally would overwrite the first attempt's
-            // own just-established `Tp20Connection` state with a fresh
-            // `Requested`, then issue a SECOND native
-            // `IOCTL_REQUEST_CONNECTION` for the identical `rx_id_proposal` --
-            // rejected as a duplicate (`ERR_NOT_UNIQUE`, Fix N-1) -- leaving
-            // `comm_started == true` but the service's own bookkeeping stuck at
-            // `Requested`: `build_tx_message`'s TP2.0 arm then rejects every
-            // send (it requires `Established` specifically), and
-            // `handle_stop_comm`'s own TP2.0 teardown -- gated on `Established`
-            // too -- never tears down the still-genuinely-active native
-            // connection the FIRST attempt established, leaking one of the four
-            // slots until the device's own maintenance timeout.
+            // A link that is already started (an earlier start ran to
+            // completion before this one, or this is a deliberate second
+            // start) closes its open connection first and then requests
+            // again (ADR-541), so the earlier connection's state is neither
+            // overwritten nor left holding a native slot. The started flag is
+            // read at execution time under the same lock acquisition that
+            // records `Requested` for a start on a link that is not started.
             let already_started = {
                 let mut links = ctx.logical_links.lock().await;
                 match links.get_mut(&cll_handle).filter(|l| {
@@ -13294,58 +13263,40 @@ async fn handle_start_comm(
                 }) {
                     Some(link) if link.comm_started => true,
                     Some(link) => {
-                        link.tp20_connection = Some(Tp20Connection {
-                            requested_rx_id: u32::from(params.rx_id_proposal),
-                            established_tx_id: None,
-                            phase: Tp20ConnectionPhase::Requested,
-                            passive: false,
-                        });
+                        mark_tp20_connection_requested(link, &params);
                         false
                     }
                     None => false,
                 }
             };
             if already_started {
-                // Codex review fix (PR #97, round 16): this is an async-COP
-                // failure path like every other one in this function, and needs
-                // the SAME `Temp` hardware-revert call they all make -- a
-                // racing second `CoptStartcomm` with `temp_param_update = 1`
-                // already pushed its own effective Working set to hardware (the
-                // Temp apply at this function's own start, before any of this
-                // dispatch-time work runs), so without this call an allowed
-                // temporary setting (e.g. `CP_Loopback`) would stay active on
-                // the FIRST attempt's own now-established connection even
-                // though Active still holds the old value.
-                if matches!(&binding, ParamBinding::Temp { .. }) {
-                    revert_hardware_to_live_active(
-                        &ctx.api,
-                        &ctx.logical_links,
-                        cll_handle,
-                        ctx.channel_id,
-                        protocol_id,
-                        &channel_wide_restore,
-                    )
-                    .await;
+                let closed =
+                    close_tp20_connection_for_restart(cll_handle, connect_generation, ctx).await;
+                if !tp20_restart_may_proceed(
+                    closed,
+                    &binding,
+                    &channel_wide_restore,
+                    protocol_id,
+                    cll_handle,
+                    (cop_handle, &cop_tag),
+                    ctx,
+                )
+                .await
+                {
+                    return;
                 }
-                send_error_event(
-                    &ctx.subscriptions,
-                    &ctx.logical_links,
-                    cll_handle,
-                    PduErrorEvent::PduErrEvtInitError,
-                    Some((cop_handle, cop_tag.clone())),
-                )
-                .await;
-                emit_terminal_if_live(
-                    &ctx.primitives,
-                    &ctx.logical_links,
-                    &ctx.subscriptions,
-                    &ctx.service.terminal_cops,
-                    cll_handle,
-                    cop_handle,
-                    PduComPrimitiveStatus::PduCopstFinished,
-                )
-                .await;
-                return;
+                if let Some(link) =
+                    ctx.logical_links
+                        .lock()
+                        .await
+                        .get_mut(&cll_handle)
+                        .filter(|l| {
+                            l.channel_id == Some(ctx.channel_id)
+                                && l.connect_generation == connect_generation
+                        })
+                {
+                    mark_tp20_connection_requested(link, &params);
+                }
             }
 
             let request_outcome =
@@ -14407,12 +14358,17 @@ async fn handle_start_comm(
     // entirely. Nothing is orphaned when this CLL is no longer on this
     // channel -- `new_tester_present_state` is simply dropped, since it is
     // pure software state with no hardware resource to release.
-    let still_on_this_channel = {
+    // `was_started` is read in the same critical section as the write: a
+    // start that runs again on a started link changes no state, so it
+    // reports no `PduCllstCommStarted` (ADR-541).
+    let (still_on_this_channel, was_started) = {
         let mut links = ctx.logical_links.lock().await;
         let on_channel = links.get(&cll_handle).is_some_and(|l| {
             l.channel_id == Some(ctx.channel_id) && l.connect_generation == connect_generation
         });
+        let mut was_started = false;
         if on_channel && let Some(link) = links.get_mut(&cll_handle) {
+            was_started = link.comm_started;
             link.comm_started = true;
             link.tester_present_state = new_tester_present_state;
             link.tester_present_base_tx_flags = tester_present.base_tx_flags;
@@ -14427,7 +14383,7 @@ async fn handle_start_comm(
                 new_open_tp_discard,
             );
         }
-        on_channel
+        (on_channel, was_started)
     };
     if !still_on_this_channel {
         // Same first-wins idiom as the arm-time pre-send gate's own
@@ -14450,13 +14406,15 @@ async fn handle_start_comm(
     }
 
     // ── Step 4: emit status events ────────────────────────────────────────────
-    send_cll_status(
-        &ctx.subscriptions,
-        &ctx.logical_links,
-        cll_handle,
-        PduComLogicalLinkStatus::PduCllstCommStarted,
-    )
-    .await;
+    if !was_started {
+        send_cll_status(
+            &ctx.subscriptions,
+            &ctx.logical_links,
+            cll_handle,
+            PduComLogicalLinkStatus::PduCllstCommStarted,
+        )
+        .await;
+    }
     // ADR-128 correction: this final COP-status emission used to be
     // unconditional, with `send_cll_status`'s own `.await` sitting between
     // the `still_on_this_channel` check above and this send -- a narrow but
@@ -14482,6 +14440,67 @@ async fn handle_start_comm(
         PduComPrimitiveStatus::PduCopstFinished,
     )
     .await;
+}
+
+/// Decides whether a `CoptStartcomm` that closed the open TP2.0 connection for a
+/// restart (ADR-541) goes on to request or arm again, and ends it when it does
+/// not. Returns `true` for [`Tp20RestartClose::Ready`]. Otherwise it reverts a
+/// `Temp` binding and ends the COP: `PduCopstCancelled` when the link went
+/// stale, `PduErrEvtInitError` and `PduCopstFinished` when the quarantine was
+/// not released in time, and nothing when a hard channel error has already
+/// ended everything. The link stays started in every case.
+async fn tp20_restart_may_proceed(
+    closed: Tp20RestartClose,
+    binding: &ParamBinding,
+    channel_wide_restore: &[(u32, u32)],
+    protocol_id: u32,
+    cll_handle: u32,
+    (cop_handle, cop_tag): (u32, &Option<Vec<u8>>),
+    ctx: &ChannelPollCtx,
+) -> bool {
+    if closed == Tp20RestartClose::Ready {
+        return true;
+    }
+    if closed == Tp20RestartClose::HardError {
+        // handle_channel_hard_error already emitted the full loss-of-comms
+        // sequence (including PduCopstCancelled for this COP).
+        return false;
+    }
+    if matches!(binding, ParamBinding::Temp { .. }) {
+        revert_hardware_to_live_active(
+            &ctx.api,
+            &ctx.logical_links,
+            cll_handle,
+            ctx.channel_id,
+            protocol_id,
+            channel_wide_restore,
+        )
+        .await;
+    }
+    let terminal = if closed == Tp20RestartClose::Stale {
+        PduComPrimitiveStatus::PduCopstCancelled
+    } else {
+        send_error_event(
+            &ctx.subscriptions,
+            &ctx.logical_links,
+            cll_handle,
+            PduErrorEvent::PduErrEvtInitError,
+            Some((cop_handle, cop_tag.clone())),
+        )
+        .await;
+        PduComPrimitiveStatus::PduCopstFinished
+    };
+    emit_terminal_if_live(
+        &ctx.primitives,
+        &ctx.logical_links,
+        &ctx.subscriptions,
+        &ctx.service.terminal_cops,
+        cll_handle,
+        cop_handle,
+        terminal,
+    )
+    .await;
+    false
 }
 
 /// Marks every primitive of `cll_handle` other than the completed StopComm
@@ -14607,11 +14626,11 @@ async fn handle_stop_comm(
     // write-back's existing single-lock pattern below.
     //
     // `comm_started` is NOT cleared here (Codex-review fix, P2): `GetStatus
-    // (CLL)` (`rpc_get_status`) and `CoptStartcomm`'s "comm already started"
+    // (CLL)` (`rpc_get_status`) and a `CoptStopcomm`'s "comm not started"
     // precondition (`rpc_start_com_primitive`) both read `comm_started`
     // live, so clearing it this early let a client observe
-    // `PduCllstOnline`-equivalent state -- and start a NEW `CoptStartcomm`
-    // -- before the ADR-085 final transmit below had run. It is cleared
+    // `PduCllstOnline`-equivalent state -- and a start would find the link
+    // not started -- before the ADR-085 final transmit below had run. It is cleared
     // instead right before the `PduCllstOnline`/`PduCopstFinished` emission
     // at the end of this function, once the optional transmit has actually
     // been attempted.
@@ -14686,7 +14705,7 @@ async fn handle_stop_comm(
                 // check (events.rs, `P3GapOutcome::Ready` arm above): a
                 // `PDU_COPT_STOPCOMM` final message is deliberately excluded
                 // from `cancel_send_recv_cops_for_cll`'s own cancellation
-                // sweep (ADR-085's `stop_comm_pending` deadlock; see that
+                // sweep (ADR-085's pending-stop deadlock; see that
                 // function's own doc comment), so an address relinquished
                 // between this COP's enqueue and this dispatch would
                 // otherwise transmit under a source this CLL no longer owns,
@@ -15096,7 +15115,7 @@ async fn handle_stop_comm(
                     && link.connect_generation == connect_generation =>
             {
                 link.comm_started = false;
-                link.stop_comm_pending = false;
+                link.pending_stop_cops.clear();
                 link.stop_comm_deferred_cancels = Some(Vec::new());
                 // ADR-536: the stop has completed, so every other primitive
                 // of the link is cancelled now, in the same critical section
@@ -15165,194 +15184,15 @@ async fn handle_stop_comm(
         return;
     }
 
-    if tp20_teardown.is_some() {
-        // Codex review finding (PR #97): a repeat message slot started
-        // while this connection was live still carries the connection's
-        // fixed TX-ID baked into its payload -- unlike an ordinary
-        // ComPrimitive, PDU_IOCTL_STOP_REPEAT_MESSAGE is not tied to
-        // `comm_started`, so it would otherwise keep autonomously
-        // retransmitting that now-stale TX-ID as raw traffic after this
-        // connection tears down. Stop this CLL's own repeat slots first,
-        // mirroring the existing `stop_repeat_slots_for_cll`/
-        // `record_leaked_repeat_slots` best-effort shape (ADR-180 Decision
-        // 10's own precedent), before issuing the native connection
-        // teardown below. `stop_repeat_slots_for_cll` itself only acquires
-        // `logical_links` and `api` (never `shared_channels`, see its own
-        // doc comment), so calling it here while `chans` is already held is
-        // safe and does not invert the lock order.
-        let failed = stop_repeat_slots_for_cll(cll_handle, connect_generation, ctx).await;
-        // `push_leaked_repeat_slots` (Fix I), not `record_leaked_repeat_slots`:
-        // `chans` is already held by this caller above -- `record_leaked_
-        // repeat_slots` acquires `shared_channels` itself internally, which
-        // would self-deadlock against the guard already held here (this
-        // repo's mutexes are not reentrant).
-        push_leaked_repeat_slots(&mut chans, ctx.channel_id, failed);
-    }
-
     if let Some(conn) = tp20_teardown {
-        // `api` nested under the still-held `chans` (Fix I): the native
-        // teardown must also complete before `chans` releases below, or a
-        // repeat-slot START arriving in the gap between releasing `chans`
-        // and this native call could still interleave with the connection
-        // tearing down.
-        let channel_id = ctx.channel_id;
-        let requested_rx_id = conn.requested_rx_id;
-        // A closed channel has no connection left to tear down (ADR-524).
-        // The guard drops at the end of this `if`, still before `chans`.
-        if let Ok(mut api) = ctx.api.lock().await
-            && let Err(err) = api
-                .call(move |api| api.tp20_teardown_connection(channel_id, requested_rx_id))
-                .await
-        {
-            warn!(
-                cll_handle,
-                requested_rx_id = conn.requested_rx_id,
-                %err,
-                "best-effort TP2.0 IOCTL_TEARDOWN_CONNECTION failed (PDU_COPT_STOPCOMM) -- \
-                 leaked native connection slot is an accepted residual (ADR-188 Consequences)"
-            );
-        }
-        // Codex review fix (PR #97, round 14, corrected round 17, reverted
-        // round 21): `IOCTL_TEARDOWN_CONNECTION` is non-blocking -- the
-        // device's own delayed `CONNECTION_LOST` confirmation for
-        // `conn.requested_rx_id` can still arrive well after this call
-        // returns. Without a quarantine entry here, a promptly-issued new
-        // `CoptStartcomm` proposing the SAME rx_id (nothing prevents it --
-        // `tp20_connections` already has no entry for this rx_id, since
-        // `run_tp20_connection_request`'s own success path already removed
-        // it when this connection first established) could register its
-        // own pending entry before that stale indication drains, letting
-        // `deliver_tp20_connection_indication` misattribute this
-        // teardown's own delayed confirmation to the NEW request -- the
-        // same class of bug Fix J/K's quarantine mechanism already closes
-        // for the LOCAL-abandonment paths, reached here via a normal,
-        // successful StopComm instead. Quarantining (vacant-only insert,
-        // the same helper Fix K's write-back arm uses) blocks any new
-        // request against this rx_id until the delayed indication actually
-        // arrives and releases it, exactly like an abandoned entry already
-        // does.
-        //
-        // Deliberately UNCONDITIONAL, not gated on whether the teardown
-        // call above succeeded (Codex review finding, PR #97, round 21):
-        // round 17 (Fix V) gated this on teardown success, reasoning that a
-        // synchronous failure means the device never received this
-        // teardown at all, so no delayed indication would ever arrive.
-        // Round 21 identified the same race rounds 19-20 already forced a
-        // revert for at `best_effort_teardown_on_abandon`'s own call
-        // sites: the device may have independently and spontaneously lost
-        // this connection (ADR-188's own "no ongoing monitoring for a
-        // later spontaneous loss once established" residual) before this
-        // deliberate teardown ever ran, in which case the call fails
-        // precisely BECAUSE a stale `CONNECTION_LOST` indication may
-        // already be queued, not because none is coming -- skipping the
-        // quarantine then risks the exact same misattribution race this
-        // fix exists to prevent. Reverted to Fix R's original unconditional
-        // insert, accepting the same leaked-native-slot residual this
-        // call's own log message already documents (`ADR-188` Consequences)
-        // as the uniform behavior across every quarantine call site in this
-        // mechanism.
-        if let Some(sc) = chans
-            .values_mut()
-            .find(|sc| sc.channel_id == ctx.channel_id)
-        {
-            quarantine_tp20_connection_for_orphaned_write_back(
-                conn.requested_rx_id,
-                cll_handle,
-                connect_generation,
-                &mut sc.tp20_connections,
-            );
-        }
+        teardown_tp20_active_connection(cll_handle, connect_generation, conn, &mut chans, ctx)
+            .await;
     }
 
-    // ADR-190/Phase 7 Stage 7b section 4: passive disarm -- reverses
-    // `arm_tp20_passive_listener`. `chans` is still held from above (the
-    // same outermost-first discipline Fix I's comment already documents),
-    // so steps 1-4 run as one unbroken sequence here too.
+    // ADR-190/Phase 7 Stage 7b section 4: a passive listener is fully disarmed,
+    // whatever its phase.
     if let Some(conn) = tp20_passive_disarm {
-        let rx_id_passive = conn.requested_rx_id;
-        let was_established = conn.phase == Tp20ConnectionPhase::Established;
-        // Codex review finding (P2, PR #99, round 3): the active-connection
-        // arm above only stops this CLL's own repeat slots when `tp20_
-        // teardown.is_some()`, which the passive-vs-active split (`!c.
-        // passive` on `tp20_teardown`'s own filter) deliberately excludes a
-        // passive connection from -- but nothing else in THIS arm ever
-        // called `stop_repeat_slots_for_cll` for it either, so an
-        // established passive connection's own repeat slot survived a
-        // `CoptStopcomm` disarm and kept autonomously retransmitting the
-        // now-stale peer TX-ID, both across the disarm and into whatever
-        // establishes on this rx_id next. Mirrors the active arm's own
-        // stop-before-teardown ordering and `deliver_tp20_connection_
-        // indication_once`'s own identical fix for the passive `Lost`
-        // outcome (ADR-190's Correction paragraph, round 2) -- stop first,
-        // so a still-running slot cannot autonomously transmit while the
-        // native config-clear/teardown below is still in flight.
-        if was_established {
-            let failed = stop_repeat_slots_for_cll(cll_handle, connect_generation, ctx).await;
-            push_leaked_repeat_slots(&mut chans, ctx.channel_id, failed);
-        }
-        let config_cleared;
-        {
-            // Step 1: best-effort clear native config, `TP2_0_IDENTIFER`
-            // first -- before anything else runs (stops the device from
-            // accepting any further inbound connection before service-side
-            // state changes; reversing the order would open a window where
-            // the device accepts a fresh, now-orphan connection between
-            // service-side teardown and the native config actually
-            // clearing).
-            let channel_id = ctx.channel_id;
-            match ctx.api.lock().await {
-                // A closed channel keeps no native config and no connection
-                // (ADR-524).
-                Err(_) => config_cleared = true,
-                Ok(mut api) => {
-                    config_cleared = api
-                        .call(move |api| {
-                            best_effort_disarm_tp20_passive_native_config(
-                                api, channel_id, cll_handle,
-                            )
-                        })
-                        .await;
-                    // Step 2: best-effort TEARDOWN_CONNECTION, only if this
-                    // passive slot is currently Established (spec-available per
-                    // Table 79/81, unlike active REQUEST_CONNECTION).
-                    if was_established
-                        && let Err(err) = api
-                            .call(move |api| {
-                                api.tp20_teardown_connection(channel_id, rx_id_passive)
-                            })
-                            .await
-                    {
-                        warn!(
-                            cll_handle,
-                            rx_id_passive,
-                            %err,
-                            "best-effort TP2.0 IOCTL_TEARDOWN_CONNECTION on passive disarm \
-                             (PDU_COPT_STOPCOMM) failed -- leaked native connection slot is an accepted \
-                             residual (ADR-190 Consequences), or the whole call is spec-ambiguous on a \
-                             real adapter and self-heals via the maintenance timeout"
-                        );
-                    }
-                }
-            }
-        }
-        // Steps 3-4: unconditionally mark the persistent routing entry
-        // abandoned (never removed -- ADR-188 rounds 19-21's quarantine
-        // convention) and clear the exclusivity token. `was_established`/
-        // `config_cleared` additionally gate a bounded release deadline for
-        // the never-`Established` case (ADR-190's Correction paragraph,
-        // Codex review finding, P1, PR #99) -- see `quarantine_tp20_
-        // passive_slot_on_disarm`'s own doc comment.
-        if let Some(sc) = chans
-            .values_mut()
-            .find(|sc| sc.channel_id == ctx.channel_id)
-        {
-            quarantine_tp20_passive_slot_on_disarm(
-                rx_id_passive,
-                sc,
-                was_established,
-                config_cleared,
-            );
-        }
+        disarm_tp20_passive_listener(cll_handle, connect_generation, conn, &mut chans, ctx).await;
     }
     let broadcast_periodic_end = match broadcast_periodic {
         Some((target, cop_tag)) => Some((

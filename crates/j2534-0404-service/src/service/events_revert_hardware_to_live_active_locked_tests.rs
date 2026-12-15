@@ -122,7 +122,7 @@ fn link_with_active(channel_id: ChannelId, broadcast_interval: u32) -> LogicalLi
         raw_mode: false,
         checksum_mode: false,
         connect_generation: 1,
-        stop_comm_pending: false,
+        pending_stop_cops: HashSet::new(),
         stop_comm_deferred_cancels: None,
         channel_key: Some((j2534_0404::PROTOCOL_TP2_0_PS, 500_000, 0, 0)),
         pin_select: None,

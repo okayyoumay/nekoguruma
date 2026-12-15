@@ -444,16 +444,16 @@ pub(super) enum J1939ClaimLoopOutcome {
     Cancelled,
     /// ADR-180 Decision 24 (round-27 correction to Decision 22, `design-
     /// advisor` consult, Codex review PR #72): a `PDU_COPT_STOPCOMM`
-    /// against `cll_handle` set `LogicalLinkState::stop_comm_pending = true`
+    /// against `cll_handle` added to `LogicalLinkState::pending_stop_cops`
     /// (`rpc_primitive.rs`) while this loop was running. Checked, both at
     /// the outer-loop top and inside the inner wait loop's own per-tick
     /// check, only when `cancel_cop` is `None`: a `PDU_COPT_STOPCOMM` cancels
     /// nothing when it is started (ADR-536), so a client StartComm queued
     /// ahead of it (`cancel_cop = Some(cop_handle)`) can run while
-    /// `stop_comm_pending` is set, and its claim runs on to its own end. Only
+    /// a stop is pending, and its claim runs on to its own end. Only
     /// `run_j1939_reclaim_duties`'s spontaneous-reclaim call site
     /// (`cancel_cop = None`) can therefore observe this variant. Since
-    /// `stop_comm_pending` is only provisional until the StopComm actually
+    /// a pending stop is only provisional until the StopComm actually
     /// runs, this function's own caller does not treat this as final: it
     /// re-arms this CLL's `j1939_reclaim_pending` entry (round-27 own-round
     /// correction, edge-case-hunter finding) so a later due-tick retries the
@@ -604,8 +604,10 @@ pub(super) async fn run_j1939_claim_loop(
             // StartComm queued ahead of a StopComm claims on, since that
             // stop cancels nothing at start (ADR-536; see
             // [`J1939ClaimLoopOutcome::StopCommPending`]).
-            let stop_comm_pending =
-                cancel_cop.is_none() && links.get(&cll_handle).is_some_and(|l| l.stop_comm_pending);
+            let stop_comm_pending = cancel_cop.is_none()
+                && links
+                    .get(&cll_handle)
+                    .is_some_and(|l| !l.pending_stop_cops.is_empty());
             (cancelled, stale, stop_comm_pending)
         };
         if was_cancelled {
@@ -981,7 +983,7 @@ pub(super) async fn run_j1939_claim_loop(
             // native claim, so a cancellation observed here cannot `return`
             // immediately; it must fall through to the SAME cleanup block a
             // timeout already uses, so the native claim is cancelled first.
-            // ADR-180 Decision 24 extends this with `stop_comm_pending`,
+            // ADR-180 Decision 24 extends this with `the pending-stop check`,
             // read in the same acquisition, for the identical reason.
             let (was_cancelled, is_stale, stop_comm_pending) = {
                 let mut links = ctx.logical_links.lock().await;
@@ -997,7 +999,9 @@ pub(super) async fn run_j1939_claim_loop(
                         && l.connect_generation == connect_generation
                 });
                 let stop_comm_pending = cancel_cop.is_none()
-                    && links.get(&cll_handle).is_some_and(|l| l.stop_comm_pending);
+                    && links
+                        .get(&cll_handle)
+                        .is_some_and(|l| !l.pending_stop_cops.is_empty());
                 (cancelled, stale, stop_comm_pending)
             };
             if was_cancelled {
@@ -1443,7 +1447,7 @@ pub(super) async fn run_j1939_reclaim_duties(ctx: &ChannelPollCtx) {
                 // already gives it.
                 //
                 // Unlike the original round-27 text, this is a PAUSE, not
-                // an abandonment: `stop_comm_pending` is only provisional
+                // an abandonment: a pending stop is only provisional
                 // until `handle_stop_comm` actually runs the StopComm --
                 // `CancelComPrimitive` on a held StopComm,
                 // `PDU_IOCTL_CLEAR_TX_QUEUE`/`RESET`, or a malformed-
@@ -2014,7 +2018,7 @@ pub(super) async fn record_leaked_repeat_slots(ctx: &ChannelPollCtx, failed: Vec
 /// never puts a frame on the bus and has nothing to invalidate;
 /// `is_send_recv` excludes `CoptStartcomm` (would cancel the very reclaim
 /// attempt driving this call) and a terminal-send `CoptStopcomm` (would
-/// recreate ADR-085's `stop_comm_pending` deadlock) -- both also set
+/// recreate ADR-085's pending-stop deadlock) -- both also set
 /// `transmits`.
 ///
 /// `CopEntry::transmits`/`is_send_recv` are computed once, statically, at
@@ -2136,7 +2140,7 @@ mod tests {
             raw_mode: false,
             checksum_mode: false,
             connect_generation: 0,
-            stop_comm_pending: false,
+            pending_stop_cops: HashSet::new(),
             stop_comm_deferred_cancels: None,
             channel_key: None,
             pin_select: None,
@@ -2449,7 +2453,6 @@ mod tests {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: true,
-                start_comm: false,
                 cop_tag: None,
             },
         );

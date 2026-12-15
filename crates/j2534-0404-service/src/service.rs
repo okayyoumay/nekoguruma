@@ -2540,7 +2540,7 @@ pub(in crate::service) enum TxItem {
         /// `OneShotCommTx::timing_cfg` above.
         tx: Option<Box<OneShotCommTx>>,
         /// `LogicalLinkState.connect_generation`, captured atomically with
-        /// the `stop_comm_pending = true` test-and-set in the same critical
+        /// the `pending_stop_cops` insertion in the same critical
         /// section (`rpc_start_com_primitive`'s `CoptStopcomm` branch).
         /// Compared against the live value by `handle_stop_comm`'s
         /// `still_on_this_channel`-style guards to detect a disconnect-then-
@@ -3837,14 +3837,8 @@ pub(super) struct CopEntry {
     /// survive an address change) without also catching `CoptStartcomm`
     /// (would cancel the very reclaim attempt driving this) or a
     /// terminal-send `CoptStopcomm` (would recreate ADR-085's
-    /// `stop_comm_pending` deadlock) -- both of which also set `transmits`.
+    /// pending-stop deadlock) -- both of which also set `transmits`.
     pub(super) is_send_recv: bool,
-    /// Whether this entry is a `PDU_COPT_STARTCOMM` that `StartComPrimitive`
-    /// admitted: set in the critical section that re-checks `comm_started`,
-    /// where a second `CoptStartcomm` on the same link is refused while any
-    /// admitted one is still live, queued or executing (ADR-539). Like
-    /// `dispatched`, it lives exactly as long as this entry.
-    pub(super) start_comm: bool,
 }
 
 /// Full logical link state.
@@ -3942,14 +3936,14 @@ struct LogicalLinkState {
     /// accepted, even when `channel_id` happens to match again on a shared
     /// channel (ADR-086).
     connect_generation: u64,
-    /// `true` from a `CoptStopcomm` RPC call's acceptance until its
-    /// `handle_stop_comm` poll-task execution fully completes (or the link
-    /// is disconnected/hard-errored) -- guards against a second concurrent
-    /// `CoptStopcomm` being accepted while comm_started stays `true`
-    /// throughout the first one's stop-comm sequence (ADR-085 amendment):
-    /// without this, a retried CoptStopcomm could cancel the first's
-    /// in-flight final transmit or produce a duplicate one. See ADR-085.
-    stop_comm_pending: bool,
+    /// Handles of the `CoptStopcomm` COPs accepted on this link and not yet
+    /// finished: inserted at the RPC's acceptance, removed when that stop is
+    /// cancelled while queued or held, rolled back, or completes; cleared
+    /// when the link is disconnected or hard-errors. Non-empty means a stop
+    /// is pending (the J1939 claim then yields to it, ADR-536). A second
+    /// stop is accepted while one is pending and ends Cancelled when the
+    /// first completes (ADR-541).
+    pending_stop_cops: HashSet<u32>,
     /// `Some` from the critical section where a completing `CoptStopcomm`
     /// marks the link's other primitives (ADR-536) until it has sent its own
     /// end events: the TP2.0 broadcast-periodic starts that find themselves
@@ -4720,7 +4714,7 @@ mod clear_error_suspension_tests {
             raw_mode: false,
             checksum_mode: false,
             connect_generation: 7,
-            stop_comm_pending: false,
+            pending_stop_cops: HashSet::new(),
             stop_comm_deferred_cancels: None,
             channel_key: None,
             pin_select: None,

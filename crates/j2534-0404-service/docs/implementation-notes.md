@@ -3658,15 +3658,15 @@ j1939_negotiation_engaged` flag, set at each real `CoptStartcomm`'s own dispatch
 Temp-bound staging) and reset at reconnect, ORed into the shared predicate. Full J1939 integration suite is
 now 49 tests.
 
-**One start at a time (ADR-539).** A second `CoptStartcomm` issued while the first was still queued used
-to pass the `comm_started` check (set only when a start completes) and run its own claim over the first
-one's. `StartComPrimitive` now refuses it with `PduErrResourceBusy` while an admitted start of the link is
-still live and not in `cancelled_cops`; `CopEntry::start_comm` marks the admitted start, set in the same
-`logical_links` + `primitives` critical section as the `comm_started` re-check. The rule holds on every
-protocol. `tests/grpc_mock/j1939.rs` checks it with the TX queue suspended (`PDU_IOCTL_SUSPEND_TX_QUEUE`),
-so the first start stays queued: the second is refused and the first then claims its preferred address,
-and a start issued after the queued one was cancelled is accepted, the cancelled one ending Cancelled on
-resume before the new one finishes.
+**A start on a started link runs again (ADR-541, superseding ADR-539).** `StartComPrimitive` accepts
+every `CoptStartcomm`, also while another is queued or executing and after communication has started; a
+start that executes on a started link claims again on SAE J1939 (the existing claim arm cancels the old
+claim and its bound SendRecvs and re-runs the claim loop, so the newer claim replaces the older one) and
+re-runs the protocol's own start sequence elsewhere. `handle_start_comm` reads the previous `comm_started`
+under the lock of its write-back and emits `PduCllstCommStarted` only when the link was not already started.
+`CopEntry::start_comm`, which marked the admitted start for ADR-539's refusal, is gone.
+`tests/grpc_mock/startcomm_restart.rs` covers the queued and restarted combinations, and the two J1939
+tests that checked the refusal now check that the second start is accepted and the claim still holds.
 
 ## SAE J2534-2 TP2.0 (ADR-188, Phase 7 Stage 7a)
 
@@ -4368,7 +4368,7 @@ reset) plausibly affects J1939's own analogous block too -- out of scope
 for this TP2.0-specific finding, flagged as a new P3 backlog entry
 for a future look rather than silently assumed safe.
 
-Since ADR-539, the second of two such starts is refused at admission with `PduErrResourceBusy` on every protocol, so Fix Q's dispatch-time check remains only as a backstop.
+Since ADR-541, a second start that executes on a started TP2.0 link no longer ends with `PduErrEvtInitError`: it closes the link's connection with the teardown `handle_stop_comm` uses (`teardown_tp20_active_connection`, or `disarm_tp20_passive_listener` for a passive listener), waits up to `TP20_CONNECTION_TIMEOUT_MS` for its own receive-identifier quarantine to be released (`close_tp20_connection_for_restart`), and requests or arms the connection again; the wait running out ends it with `PduErrEvtInitError`. The concurrent-start test now checks that both starts finish and the link's TX-ID still frames a `CoptSendrecv`.
 
 **Fix R (Codex review finding, P2, PR #97, 14th round): every NORMAL,
 successful TP2.0 teardown (`CoptStopcomm`, `DisconnectComLogicalLink`,
@@ -4476,7 +4476,7 @@ existing `temp_param_update` test suite for their own protocols) in a
 newly-identified but structurally identical position; recorded as a new
 P3 backlog entry rather than silently left untested.
 
-Since ADR-539, `StartComPrimitive` refuses the second start at admission while the first is still live, so the rejection above is reached only when a start cancelled while executing still completes after a new start was admitted.
+Since ADR-541, the `already_started` rejection above is replaced by the restart described under Fix Q.
 
 **Fix U (Codex review finding, P2, PR #97, 17th round): the mock's
 simulated TX-ID formula produced a CAN ID outside the valid 29-bit range.**

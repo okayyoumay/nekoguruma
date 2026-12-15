@@ -30,7 +30,7 @@ fn minimal_link() -> LogicalLinkState {
         raw_mode: false,
         checksum_mode: false,
         connect_generation: 7,
-        stop_comm_pending: false,
+        pending_stop_cops: HashSet::new(),
         stop_comm_deferred_cancels: None,
         channel_key: None,
         pin_select: None,
@@ -546,7 +546,6 @@ fn primitives_with_tag(tag: Vec<u8>) -> Arc<Mutex<HashMap<u32, CopEntry>>> {
             dispatched: true,
             transmits: false,
             is_send_recv: true,
-            start_comm: false,
             cop_tag: Some(tag),
         },
     )])))

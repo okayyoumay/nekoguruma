@@ -1013,6 +1013,7 @@ D.3's "Not used by the D-PDU API" designation is carried forward in B20's entry 
 rather than lost.
 
 **A2-28. FIXED: Duplicate-`CoptStopcomm` guard now uses `PDU_ERR_RESOURCE_BUSY` (the correct D.3 code) instead of `PDU_ERR_RSC_LOCKED` (lock semantics).**
+- Superseded by ADR-541: the duplicate-stop guard is removed, since neither code is among `PDUStartComPrimitive`'s return values (2022 Table 26); a second stop is queued and ends Cancelled when the first completes.
 - Fixed by changing the guard's `PduError` from `PduErrRscLocked` to
   `PduErrResourceBusy` in `rpc_primitive.rs`, matching D.3's "the requested resource is
   already in use" semantics (this is a same-operation-already-running guard, not a

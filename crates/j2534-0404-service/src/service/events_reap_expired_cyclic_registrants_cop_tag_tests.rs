@@ -102,7 +102,7 @@ fn link_with_the_expired_registrant(deadline: tokio::time::Instant) -> LogicalLi
         raw_mode: false,
         checksum_mode: false,
         connect_generation: 7,
-        stop_comm_pending: false,
+        pending_stop_cops: HashSet::new(),
         stop_comm_deferred_cancels: None,
         channel_key: None,
         pin_select: None,
@@ -172,7 +172,6 @@ async fn cop_tag_capture_survives_a_primitives_removal_racing_the_later_emission
             dispatched: true,
             transmits: false,
             is_send_recv: true,
-            start_comm: false,
             cop_tag: Some(tag.clone()),
         },
     )])));

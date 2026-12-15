@@ -211,7 +211,7 @@ fn link_on(channel_id: ChannelId) -> LogicalLinkState {
         raw_mode: false,
         checksum_mode: false,
         connect_generation: HSRF_CONNECT_GENERATION,
-        stop_comm_pending: false,
+        pending_stop_cops: HashSet::new(),
         stop_comm_deferred_cancels: None,
         channel_key: Some((j2534_0404::PROTOCOL_TP2_0_PS, 500_000, 0, 0)),
         pin_select: None,
@@ -301,7 +301,6 @@ async fn ctx_with_a_connected_link() -> (ChannelPollCtx, ChannelId, std::path::P
             dispatched: true,
             transmits: true,
             is_send_recv: true,
-            start_comm: false,
             cop_tag: None,
         },
     );

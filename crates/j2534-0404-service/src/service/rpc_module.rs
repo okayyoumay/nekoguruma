@@ -1089,7 +1089,7 @@ mod tests {
             raw_mode: false,
             checksum_mode: false,
             connect_generation: 1,
-            stop_comm_pending: false,
+            pending_stop_cops: HashSet::new(),
             stop_comm_deferred_cancels: None,
             channel_key: Some(RMD_CHANNEL_KEY),
             pin_select: None,
@@ -1178,7 +1178,6 @@ mod tests {
                 dispatched: true,
                 transmits: true,
                 is_send_recv: true,
-                start_comm: false,
                 cop_tag: None,
             },
         );

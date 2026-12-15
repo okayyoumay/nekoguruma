@@ -152,6 +152,7 @@ stateDiagram-v2
     Created --> Connected : ConnectComLogicalLink
     Connected --> CommStarted : StartComPrimitive (COPT_STARTCOMM)
     CommStarted --> Connected : StartComPrimitive (COPT_STOPCOMM)
+    CommStarted --> CommStarted : StartComPrimitive (COPT_STARTCOMM) runs again (ADR-541)
     Connected --> Created : DisconnectComLogicalLink
     Created --> [*] : DestroyComLogicalLink
 ```

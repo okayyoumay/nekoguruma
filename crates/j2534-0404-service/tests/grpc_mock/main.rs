@@ -85,6 +85,9 @@
 //!   client primitives per ISO 22900-2:2022 8.1.3 Table 1, its window ending
 //!   at the final answer, and the error event for a missing or negative
 //!   answer (ADR-419)
+//! - [`startcomm_restart`] — `CoptStartcomm`/second `CoptStopcomm` accepted
+//!   whatever the link's state, a start on a started link, and queued
+//!   start/stop pairs (ADR-541)
 //! - [`modules`] — config-declared multi-module device selection: `GetModuleIds`/
 //!   `ModuleConnect` over N configured entries, `pname` reaching `PassThruOpen`,
 //!   single-open-device reject-on-switch, and `modules = []` startup failure
@@ -203,6 +206,7 @@ mod response_distribution;
 mod rx_header_split;
 mod startcomm_comparam;
 mod startcomm_optional_message_tx;
+mod startcomm_restart;
 mod stopcomm_cancel_timing;
 mod stopcomm_data_tx;
 mod sw_can;

@@ -7051,6 +7051,19 @@ pub(super) fn spawn_channel_poll_task(
     ));
 }
 
+/// Takes `item_cop`'s cancel mark off `link` when a queued item is dequeued,
+/// and returns whether it was set. A cancel-marked `CoptStopcomm` also leaves
+/// `pending_stop_cops` here, in the same critical section, so the J1939 claim
+/// stops yielding to a stop that will never run; the other pending stops stay
+/// (ADR-541).
+fn take_queued_cancel_mark(link: &mut LogicalLinkState, item_cop: u32, is_stop_comm: bool) -> bool {
+    let was_cancelled = link.cancelled_cops.remove(&item_cop);
+    if is_stop_comm && was_cancelled {
+        link.pending_stop_cops.remove(&item_cop);
+    }
+    was_cancelled
+}
+
 /// Checks whether `(item_cop, item_cll_pre)` was cancelled — explicitly via
 /// `CancelComPrimitive`, or implicitly because the CLL disconnected or was
 /// destroyed while the item was queued — and, if so, emits `PduCopstCancelled`
@@ -7101,18 +7114,7 @@ async fn should_skip_cancelled_item(
         let mut links = logical_links.lock().await;
         match links.get_mut(&item_cll_pre) {
             Some(l) if l.connected => {
-                let was_cancelled = l.cancelled_cops.remove(&item_cop);
-                if is_stop_comm && was_cancelled {
-                    // A queued CoptStopcomm that was explicitly cancelled (CLEAR_TX_QUEUE
-                    // or CancelComPrimitive) is now cancelled like any other COP --
-                    // PduCopstCancelled, handle_stop_comm never runs, comm_started stays
-                    // true (a truthful, retryable state; TP genuinely still running).
-                    // The stop must leave `pending_stop_cops` in this same critical
-                    // section, or the J1939 claim would keep yielding to a stop that
-                    // never runs (the same class of bug as the tx_held path -- see
-                    // ADR-085).
-                    l.pending_stop_cops.remove(&item_cop);
-                }
+                let was_cancelled = take_queued_cancel_mark(l, item_cop, is_stop_comm);
                 // ADR-086 (round 5): a queued item's captured connect_generation
                 // no longer matching the live one means a disconnect+reconnect
                 // happened while this item sat in the queue -- `cancel_link_cops`
@@ -13073,8 +13075,13 @@ async fn handle_start_comm(
                 return;
             }
             if already_started {
-                let closed =
-                    close_tp20_connection_for_restart(cll_handle, connect_generation, ctx).await;
+                let closed = close_tp20_connection_for_restart(
+                    cop_handle,
+                    cll_handle,
+                    connect_generation,
+                    ctx,
+                )
+                .await;
                 if !tp20_restart_may_proceed(
                     closed,
                     &binding,
@@ -13270,8 +13277,13 @@ async fn handle_start_comm(
                 }
             };
             if already_started {
-                let closed =
-                    close_tp20_connection_for_restart(cll_handle, connect_generation, ctx).await;
+                let closed = close_tp20_connection_for_restart(
+                    cop_handle,
+                    cll_handle,
+                    connect_generation,
+                    ctx,
+                )
+                .await;
                 if !tp20_restart_may_proceed(
                     closed,
                     &binding,
@@ -14446,8 +14458,9 @@ async fn handle_start_comm(
 /// restart (ADR-541) goes on to request or arm again, and ends it when it does
 /// not. Returns `true` for [`Tp20RestartClose::Ready`]. Otherwise it reverts a
 /// `Temp` binding and ends the COP: `PduCopstCancelled` when the link went
-/// stale, `PduErrEvtInitError` and `PduCopstFinished` when the quarantine was
-/// not released in time, and nothing when a hard channel error has already
+/// stale or cancelled (a cancelled primitive that its link's teardown already
+/// ended is a no-op), `PduErrEvtInitError` and `PduCopstFinished` when the
+/// quarantine was not released in time, and nothing when a hard channel error has already
 /// ended everything. The link stays started in every case.
 async fn tp20_restart_may_proceed(
     closed: Tp20RestartClose,
@@ -14477,7 +14490,10 @@ async fn tp20_restart_may_proceed(
         )
         .await;
     }
-    let terminal = if closed == Tp20RestartClose::Stale {
+    let terminal = if matches!(
+        closed,
+        Tp20RestartClose::Stale | Tp20RestartClose::Cancelled
+    ) {
         PduComPrimitiveStatus::PduCopstCancelled
     } else {
         send_error_event(

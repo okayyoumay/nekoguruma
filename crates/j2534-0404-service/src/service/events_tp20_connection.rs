@@ -661,7 +661,7 @@ pub(super) async fn disarm_tp20_passive_listener(
                         rx_id_passive,
                         %err,
                         "best-effort TP2.0 IOCTL_TEARDOWN_CONNECTION on passive disarm \
-                         (PDU_COPT_STOPCOMM) failed -- leaked native connection slot is an accepted \
+                         (PDU_COPT_STOPCOMM, or a PDU_COPT_STARTCOMM that restarts the listener) failed -- leaked native connection slot is an accepted \
                          residual (ADR-190 Consequences), or the whole call is spec-ambiguous on a \
                          real adapter and self-heals via the maintenance timeout"
                     );
@@ -692,6 +692,9 @@ pub(super) enum Tp20RestartClose {
     Ready,
     /// `cll_handle` went stale (disconnected/reconnected) meanwhile.
     Stale,
+    /// The restarting primitive was cancelled (its cancel mark, or its link's
+    /// teardown) while the wait ran (ADR-528).
+    Cancelled,
     /// The delayed loss indication did not release the quarantine within
     /// [`TP20_CONNECTION_TIMEOUT_MS`].
     TimedOut,
@@ -711,9 +714,11 @@ pub(super) enum Tp20RestartClose {
 /// delayed loss indication (or, for a passive listener that never
 /// established, the idle-release deadline) releases it, and a request or arm
 /// proposing it is refused meanwhile. This waits, driving `poll_rx` as the
-/// connection request does, until this link's own quarantine entry is gone, or
+/// connection request does, until this link's own quarantine entry is gone, the
+/// restarting primitive `cop_handle` is cancelled (ADR-528), or
 /// [`TP20_CONNECTION_TIMEOUT_MS`] elapses.
 pub(super) async fn close_tp20_connection_for_restart(
+    cop_handle: u32,
     cll_handle: u32,
     connect_generation: u64,
     ctx: &ChannelPollCtx,
@@ -778,6 +783,9 @@ pub(super) async fn close_tp20_connection_for_restart(
         }
         if !still_quarantined {
             return Tp20RestartClose::Ready;
+        }
+        if cop_must_stop(ctx, cll_handle, cop_handle).await {
+            return Tp20RestartClose::Cancelled;
         }
         if tokio::time::Instant::now() >= deadline {
             return Tp20RestartClose::TimedOut;

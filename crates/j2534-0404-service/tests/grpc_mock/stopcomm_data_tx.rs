@@ -916,8 +916,9 @@ async fn stopcomm_queued_and_cancelled_by_clear_tx_queue_never_transmits() {
     );
 
     // comm_started stays true (the stop genuinely never happened): a
-    // follow-up CoptStopcomm must succeed; the cancelled stop also leaves the
-    // pending-stop set in the same critical section as the cancellation above.
+    // follow-up CoptStopcomm is accepted and runs to completion. (That the
+    // cancelled stop left the pending-stop set is checked at unit level, by
+    // `a_cancel_marked_queued_stop_leaves_only_itself_in_pending_stop_cops`.)
     client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
@@ -927,10 +928,7 @@ async fn stopcomm_queued_and_cancelled_by_clear_tx_queue_never_transmits() {
             cop_ctrl_data: None,
         })
         .await
-        .expect(
-            "a follow-up CoptStopcomm after the queued-and-cancelled one should succeed -- \
-             pending_stop_cops must have been cleared",
-        );
+        .expect("a follow-up CoptStopcomm after the queued-and-cancelled one should be accepted");
     wait_for_cll_online(&mut events).await;
     wait_for_cop_finished(&mut events).await;
 
@@ -1016,8 +1014,9 @@ async fn stopcomm_queued_and_cancelled_by_cancel_com_primitive_never_transmits()
     );
 
     // comm_started stays true (the stop genuinely never happened): a
-    // follow-up CoptStopcomm must succeed; the cancelled stop also leaves the
-    // pending-stop set in the same critical section as the cancellation above.
+    // follow-up CoptStopcomm is accepted and runs to completion. (That the
+    // cancelled stop left the pending-stop set is checked at unit level, by
+    // `a_cancel_marked_queued_stop_leaves_only_itself_in_pending_stop_cops`.)
     client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
@@ -1027,10 +1026,7 @@ async fn stopcomm_queued_and_cancelled_by_cancel_com_primitive_never_transmits()
             cop_ctrl_data: None,
         })
         .await
-        .expect(
-            "a follow-up CoptStopcomm after the queued-and-cancelled one should succeed -- \
-             pending_stop_cops must have been cleared",
-        );
+        .expect("a follow-up CoptStopcomm after the queued-and-cancelled one should be accepted");
     wait_for_cll_online(&mut events).await;
     wait_for_cop_finished(&mut events).await;
 
@@ -1043,7 +1039,7 @@ async fn stopcomm_queued_and_cancelled_by_cancel_com_primitive_never_transmits()
 /// task ever runs `handle_stop_comm` -- the only other place that clears
 /// `pending_stop_cops` on a non-error path. If `PDU_IOCTL_CLEAR_TX_QUEUE`
 /// then drains and cancels that held item via `cancel_held_tx_items`, without
-/// this fix `pending_stop_cops` would stay stuck `true` forever (the link is
+/// this fix the stop would stay in `pending_stop_cops` forever (the link is
 /// still `comm_started`, so neither `handle_channel_hard_error` nor
 /// disconnect ever runs to clear it either), so the J1939 claim would keep
 /// yielding to a stop that never runs.
@@ -1117,10 +1113,10 @@ async fn stopcomm_held_and_cancelled_by_clear_tx_queue_removes_it_from_the_pendi
         .await
         .expect("PDU_IOCTL_RESUME_TX_QUEUE should succeed");
 
-    // A later CoptStopcomm must be accepted -- comm_started is still true
-    // (the cancelled StopComm never ran handle_stop_comm), and
-    // pending_stop_cops must have been cleared by cancel_held_tx_items, not
-    // left stuck from the cancelled attempt above.
+    // comm_started is still true (the cancelled StopComm never ran
+    // handle_stop_comm), so a later CoptStopcomm is accepted and runs to
+    // completion. (The drained stop leaving pending_stop_cops is covered at
+    // unit level by cancel_held_tx_items' generation tests.)
     client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
@@ -1130,10 +1126,7 @@ async fn stopcomm_held_and_cancelled_by_clear_tx_queue_removes_it_from_the_pendi
             cop_ctrl_data: None,
         })
         .await
-        .expect(
-            "a CoptStopcomm after the held-and-cancelled one should succeed -- pending_stop_cops \
-             must have been cleared by cancel_held_tx_items",
-        );
+        .expect("a CoptStopcomm after the held-and-cancelled one should be accepted");
     wait_for_cll_online(&mut events).await;
     wait_for_cop_finished(&mut events).await;
 
@@ -1146,7 +1139,7 @@ async fn stopcomm_held_and_cancelled_by_clear_tx_queue_removes_it_from_the_pendi
 /// `CancelComPrimitive` -- with the queue never resumed, cleared, or
 /// disconnected -- must be cancelled synchronously by the RPC itself
 /// (ADR-085 round 5). Before this fix, nothing re-examined `tx_held` until a
-/// later resume/clear/disconnect, so `pending_stop_cops` stayed stuck `true`
+/// later resume/clear/disconnect, so the stop stayed in `pending_stop_cops`
 /// and the cancelled stop stayed in the pending-stop set even
 /// though `GetStatus` already reported the held COP Cancelled.
 #[tokio::test]
@@ -1219,9 +1212,8 @@ async fn stopcomm_held_and_cancelled_by_cancel_com_primitive_removes_it_from_the
          not executed to PduCopstFinished"
     );
 
-    // Without resuming, clearing, or disconnecting: a second CoptStopcomm
-    // must be accepted immediately -- proving pending_stop_cops was cleared
-    // synchronously by the cancel RPC itself, not by some later drain.
+    // Without resuming, clearing, or disconnecting: a second CoptStopcomm is
+    // accepted at once, the link still being started.
     client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
@@ -1232,8 +1224,7 @@ async fn stopcomm_held_and_cancelled_by_cancel_com_primitive_removes_it_from_the
         })
         .await
         .expect(
-            "a CoptStopcomm after the held-and-cancelled one should succeed without resuming -- \
-             pending_stop_cops must have been cleared synchronously by CancelComPrimitive",
+            "a CoptStopcomm after the held-and-cancelled one should be accepted without resuming",
         );
 
     drop(events);
@@ -2134,8 +2125,8 @@ async fn stopcomm_num_receive_cycles_is_cyclic_rejected_synchronously() {
     assert!(status.message().contains("-1"), "{}", status.message());
     assert_eq!(server.backdoor.written_count(MOCK_CHANNEL_ID), 0);
 
-    // comm is still started, and pending_stop_cops was rolled back: a
-    // follow-up (valid) CoptStopcomm succeeds normally.
+    // comm is still started: a follow-up (valid) CoptStopcomm succeeds
+    // normally.
     client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
@@ -2147,7 +2138,7 @@ async fn stopcomm_num_receive_cycles_is_cyclic_rejected_synchronously() {
         .await
         .expect(
             "a valid CoptStopcomm immediately after the rejected IS-CYCLIC attempt should \
-             succeed -- pending_stop_cops must have been rolled back",
+             succeed",
         );
     wait_for_cll_online(&mut events).await;
     wait_for_cop_finished(&mut events).await;
@@ -2217,10 +2208,7 @@ async fn stopcomm_num_receive_cycles_below_minus_two_rejected_synchronously() {
             cop_ctrl_data: None,
         })
         .await
-        .expect(
-            "a valid CoptStopcomm immediately after the rejected attempt should succeed -- \
-             pending_stop_cops must have been rolled back",
-        );
+        .expect("a valid CoptStopcomm immediately after the rejected attempt should succeed");
     wait_for_cll_online(&mut events).await;
     wait_for_cop_finished(&mut events).await;
 
@@ -2675,9 +2663,8 @@ async fn stopcomm_disconnect_during_receive_phase_first_wins_cancelled_no_online
         "no duplicate terminal status should be emitted for the StopComm cop_handle"
     );
 
-    // pending_stop_cops was cleared by the disconnect: reconnecting cll_a and
-    // running a fresh CoptStartcomm -> CoptStopcomm cycle must succeed, not
-    // be treated as pending.
+    // The disconnect ended the earlier session: reconnecting cll_a and
+    // running a fresh CoptStartcomm -> CoptStopcomm cycle must succeed.
     client
         .connect_com_logical_link(ConnectComLogicalLinkRequest {
             cll_handle: Some(cll_a),
@@ -2699,9 +2686,8 @@ async fn stopcomm_disconnect_during_receive_phase_first_wins_cancelled_no_online
         })
         .await
         .expect(
-            "a follow-up CoptStopcomm after the reconnect should succeed -- pending_stop_cops \
-             must have been cleared by the disconnect that raced the earlier StopComm's receive \
-             phase",
+            "a follow-up CoptStopcomm after the reconnect should succeed after the disconnect \
+             that raced the earlier StopComm's receive phase",
         );
     wait_for_cll_online(&mut events).await;
     wait_for_cop_finished(&mut events).await;

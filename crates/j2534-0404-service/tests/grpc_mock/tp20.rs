@@ -7517,9 +7517,18 @@ async fn start_and_wait(
     events: &mut tonic::Streaming<vci_service_interface::EventNotification>,
     cll_handle: ComLogicalLinkHandle,
 ) -> StartOutcome {
-    start_comm(client, cll_handle)
+    let start = client
+        .start_com_primitive(StartComPrimitiveRequest {
+            cop_tag: None,
+            cll_handle: Some(cll_handle),
+            cop_type: vci_service_interface::ComOperationType::CoptStartcomm as i32,
+            cop_data: vec![],
+            cop_ctrl_data: None,
+        })
         .await
-        .expect("start_com_primitive(CoptStartcomm) should be accepted");
+        .expect("start_com_primitive(CoptStartcomm) should be accepted")
+        .into_inner()
+        .cop_handle;
     let mut outcome = StartOutcome {
         comm_started: 0,
         errors: Vec::new(),
@@ -7538,6 +7547,7 @@ async fn start_and_wait(
         }
         matches!(item.data, Some(event_item::Data::CopStatus(status))
             if status == PduComPrimitiveStatus::PduCopstFinished as i32)
+            && item.cop_handle == start
     })
     .await;
     assert!(finished, "the CoptStartcomm should finish");
@@ -7695,7 +7705,30 @@ async fn startcomm_on_a_started_link_without_an_established_connection_requests_
             .backdoor
             .tp20_teardown_connection_directly(MOCK_CHANNEL_ID, 0x0321)
     );
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The loss is reconciled once the link no longer frames a send with the
+    // connection's TX-ID: a send is rejected synchronously from then on.
+    let mut reconciled = false;
+    for _ in 0..200 {
+        if client
+            .start_com_primitive(StartComPrimitiveRequest {
+                cop_tag: None,
+                cll_handle: Some(cll_handle),
+                cop_type: vci_service_interface::ComOperationType::CoptSendrecv as i32,
+                cop_data: vec![0xEE],
+                cop_ctrl_data: None,
+            })
+            .await
+            .is_err()
+        {
+            reconciled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(reconciled, "the connection loss should be reconciled");
+    // Frames the polling above got onto the bus before the loss was seen.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let before = server.backdoor.written_count(MOCK_CHANNEL_ID);
 
     let again = start_and_wait(&mut client, &mut events, cll_handle).await;
     assert_eq!(again.comm_started, 0);
@@ -7704,9 +7737,181 @@ async fn startcomm_on_a_started_link_without_an_established_connection_requests_
     drop(events);
     send_data(&mut client, cll_handle, vec![0xAA], vec![]).await;
     assert_eq!(
-        server.backdoor.written_data(MOCK_CHANNEL_ID, 0),
+        server.backdoor.written_data(MOCK_CHANNEL_ID, before),
         vec![0x10, 0x00, 0x03, 0x21, 0xAA]
     );
 
+    server.shutdown().await;
+}
+
+/// ADR-541, B7 with an `Established` passive connection: the restart stops the
+/// connection (native teardown, the device's loss indication releasing the
+/// RX-ID) before it arms the listener again, so the start ends cleanly and the
+/// re-armed listener accepts a new inbound connection.
+#[tokio::test]
+#[serial]
+async fn startcomm_on_a_started_link_closes_an_established_passive_connection_and_rearms() {
+    let server = start_j2534_2_server().await;
+    let mut client = server.client().await;
+    let cll_handle = create_and_connect_tp20_cll_passive(&mut client, 0x0250, 0x0350, 1).await;
+    let mut events = client
+        .subscribe_event(vci_service_interface::SubscribeEventRequest {
+            handle: Some(subscribe_event_request::Handle::CllHandle(cll_handle)),
+        })
+        .await
+        .expect("subscribe_event should succeed")
+        .into_inner();
+    let first = start_and_wait(&mut client, &mut events, cll_handle).await;
+    assert_eq!((first.comm_started, first.errors.len()), (1, 0));
+    assert!(
+        server
+            .backdoor
+            .inject_tp20_passive_connection(MOCK_CHANNEL_ID, 0x1000_0350)
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let again = start_and_wait(&mut client, &mut events, cll_handle).await;
+    assert_eq!(again.comm_started, 0);
+    assert!(again.errors.is_empty(), "errors: {:?}", again.errors);
+    assert!(cll_is_comm_started(&mut client, cll_handle).await);
+    assert!(
+        server
+            .backdoor
+            .inject_tp20_passive_connection(MOCK_CHANNEL_ID, 0x1000_0350),
+        "the mock slot of the closed connection is free and the listener is armed again"
+    );
+
+    drop(events);
+    server.shutdown().await;
+}
+
+/// Starts a restart that waits for a quarantine release that never comes (the
+/// mock's loss indication is suppressed), and returns the restarting COP once
+/// it is executing.
+async fn start_a_restart_that_waits(
+    server: &TestServer,
+    client: &mut vci_service_interface::vci_service_client::VciServiceClient<
+        tonic::transport::Channel,
+    >,
+    events: &mut tonic::Streaming<vci_service_interface::EventNotification>,
+    cll_handle: ComLogicalLinkHandle,
+) -> ComPrimitiveHandle {
+    let first = start_and_wait(client, events, cll_handle).await;
+    assert!(first.errors.is_empty());
+    server.backdoor.set_tp20_no_indication(true);
+    let restart = client
+        .start_com_primitive(StartComPrimitiveRequest {
+            cop_tag: None,
+            cll_handle: Some(cll_handle),
+            cop_type: vci_service_interface::ComOperationType::CoptStartcomm as i32,
+            cop_data: vec![],
+            cop_ctrl_data: None,
+        })
+        .await
+        .expect("the restarting CoptStartcomm should be accepted")
+        .into_inner()
+        .cop_handle
+        .expect("cop_handle should be present");
+    assert!(
+        wait_for_event(events, 2000, |item| matches!(
+            item.data,
+            Some(event_item::Data::CopStatus(status))
+                if status == PduComPrimitiveStatus::PduCopstExecuting as i32
+        ) && item.cop_handle == Some(restart))
+        .await,
+        "the restart should be executing"
+    );
+    restart
+}
+
+/// ADR-541 decision 5 and ADR-528: a `CancelComPrimitive` on a restart that is
+/// waiting for the quarantine release ends it Cancelled at once, not after the
+/// bounded wait, and leaves the link started.
+#[tokio::test]
+#[serial]
+async fn a_cancel_during_the_restart_wait_ends_it_cancelled_and_keeps_the_link_started() {
+    let server = start_j2534_2_server().await;
+    let mut client = server.client().await;
+    let cll_handle = create_and_connect_tp20_cll(&mut client, 0x0321, 1).await;
+    let mut events = client
+        .subscribe_event(vci_service_interface::SubscribeEventRequest {
+            handle: Some(subscribe_event_request::Handle::CllHandle(cll_handle)),
+        })
+        .await
+        .expect("subscribe_event should succeed")
+        .into_inner();
+    let restart = start_a_restart_that_waits(&server, &mut client, &mut events, cll_handle).await;
+
+    let cancelled_at = std::time::Instant::now();
+    client
+        .cancel_com_primitive(vci_service_interface::CancelComPrimitiveRequest {
+            cop_handle: Some(restart),
+        })
+        .await
+        .expect("cancel_com_primitive should succeed");
+    let mut errors = Vec::new();
+    assert!(
+        wait_for_event(&mut events, 1500, |item| {
+            if let Some(event_item::Data::ErrorData(ErrorData { error_event, .. })) = &item.data {
+                errors.push(*error_event);
+            }
+            matches!(item.data, Some(event_item::Data::CopStatus(status))
+                if status == PduComPrimitiveStatus::PduCopstCancelled as i32)
+                && item.cop_handle == Some(restart)
+        })
+        .await,
+        "the restart should end Cancelled before the bounded wait runs out"
+    );
+    assert!(cancelled_at.elapsed() < std::time::Duration::from_millis(1500));
+    assert!(errors.is_empty(), "errors: {errors:?}");
+    server.backdoor.set_tp20_no_indication(false);
+    assert!(cll_is_comm_started(&mut client, cll_handle).await);
+
+    drop(events);
+    server.shutdown().await;
+}
+
+/// ADR-541 C3: a disconnect during the restart's wait ends it Cancelled.
+#[tokio::test]
+#[serial]
+async fn a_disconnect_during_the_restart_wait_ends_it_cancelled() {
+    let server = start_j2534_2_server().await;
+    let mut client = server.client().await;
+    let cll_handle = create_and_connect_tp20_cll(&mut client, 0x0321, 1).await;
+    let mut events = client
+        .subscribe_event(vci_service_interface::SubscribeEventRequest {
+            handle: Some(subscribe_event_request::Handle::CllHandle(cll_handle)),
+        })
+        .await
+        .expect("subscribe_event should succeed")
+        .into_inner();
+    let restart = start_a_restart_that_waits(&server, &mut client, &mut events, cll_handle).await;
+
+    client
+        .disconnect_com_logical_link(DisconnectComLogicalLinkRequest {
+            cll_handle: Some(cll_handle),
+        })
+        .await
+        .expect("disconnect_com_logical_link should succeed");
+    let mut saw_finished = false;
+    assert!(
+        wait_for_event(&mut events, 3000, |item| {
+            if matches!(item.data, Some(event_item::Data::CopStatus(status))
+                if status == PduComPrimitiveStatus::PduCopstFinished as i32)
+                && item.cop_handle == Some(restart)
+            {
+                saw_finished = true;
+            }
+            matches!(item.data, Some(event_item::Data::CopStatus(status))
+                if status == PduComPrimitiveStatus::PduCopstCancelled as i32)
+                && item.cop_handle == Some(restart)
+        })
+        .await,
+        "the restart should end Cancelled"
+    );
+    assert!(!saw_finished);
+    server.backdoor.set_tp20_no_indication(false);
+
+    drop(events);
     server.shutdown().await;
 }

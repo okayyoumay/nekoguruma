@@ -7744,20 +7744,20 @@ async fn leaked_claim_blocks_repeat_message_start_on_an_opted_out_sibling_cll() 
 /// `cancel_cop: None`, so the loop's own `cancelled_cops` cancellation check
 /// (Decision 21) could never fire for it -- meaning a spontaneous reclaim
 /// could never observe a concurrent `CoptStopcomm`, even though
-/// `CoptStopcomm` sets `LogicalLinkState::pending_stop_cops = true`
+/// `CoptStopcomm` adds itself to `LogicalLinkState::pending_stop_cops`
 /// synchronously (`rpc_primitive.rs`). Since the reclaim runs on the SAME
 /// physical channel's single poll task as the queued `CoptStopcomm` work,
 /// the queued StopComm could not execute until the reclaim either succeeded
 /// or exhausted its whole candidate list -- a potentially multi-minute delay
 /// against an unresponsive adapter.
 ///
-/// Getting `pending_stop_cops == true` and a live, not-yet-serviced
+/// Getting a non-empty `pending_stop_cops` and a live, not-yet-serviced
 /// `SharedChannel::j1939_reclaim_pending` entry to coexist at the SAME
 /// instant needs care: this crate's physical-channel poll task is a single
 /// sequential loop (`poll_channel_events`) -- an ordinary (not suspended)
 /// `CoptStopcomm` with empty `cop_data` dispatches and completes almost
-/// instantly once its `TxItem` reaches the front of the queue (clearing
-/// `pending_stop_cops` again well before the channel's next periodic tick
+/// instantly once its `TxItem` reaches the front of the queue (removing
+/// itself from `pending_stop_cops` again well before the channel's next periodic tick
 /// would ever reach `run_j1939_reclaim_duties`), so a bare back-to-back RPC
 /// race can never land reliably. `PDU_IOCTL_SUSPEND_TX_QUEUE` (this file's
 /// own established determinism trick, e.g. `coptupdateparam_execution_
@@ -7765,11 +7765,11 @@ async fn leaked_claim_blocks_repeat_message_start_on_an_opted_out_sibling_cll() 
 /// deterministic instead: it siphons the queued `TxItem::StopComm` into
 /// `tx_held` UNCONDITIONALLY (`dispatch_tx_item`'s own `tx_suspended_by_
 /// ioctl` check has no StopComm carve-out), so `handle_stop_comm` never
-/// actually runs -- and therefore never clears `pending_stop_cops` -- until
+/// actually runs -- and therefore never leaves `pending_stop_cops` -- until
 /// `PDU_IOCTL_RESUME_TX_QUEUE` is issued. `poll_rx` (channel-wide RX
 /// polling, including spontaneous-loss delivery) is entirely unaffected by
 /// per-CLL TX suspension, so the loss injection below still arms `j1939_
-/// reclaim_pending` normally while `pending_stop_cops` stays pinned `true`.
+/// reclaim_pending` normally while `pending_stop_cops` stays non-empty.
 ///
 /// Setup for the loss injection itself mirrors `spontaneous_reclaim_after_
 /// a_temp_bound_claim_uses_the_temp_bound_name_not_active`'s own `inject_
@@ -7879,10 +7879,10 @@ async fn spontaneous_reclaim_aborts_on_a_pending_stopcomm_without_issuing_a_clai
     drop(events_a);
 
     // -- Act 2: suspend CLL A's TX queue, then issue an empty-cop_data
-    // CoptStopcomm -- its own critical section sets pending_stop_cops =
-    // true synchronously before this call returns, but the queued
+    // CoptStopcomm -- its own critical section adds it to pending_stop_cops
+    // synchronously before this call returns, but the queued
     // TxItem::StopComm is siphoned into tx_held (never dispatched) while
-    // suspended, so pending_stop_cops stays true indefinitely until
+    // suspended, so pending_stop_cops stays non-empty indefinitely until
     // resumed. --
     let suspend_id = resolve_ioctl_id(&mut client, "PDU_IOCTL_SUSPEND_TX_QUEUE").await;
     let resume_id = resolve_ioctl_id(&mut client, "PDU_IOCTL_RESUME_TX_QUEUE").await;
@@ -7901,7 +7901,7 @@ async fn spontaneous_reclaim_aborts_on_a_pending_stopcomm_without_issuing_a_clai
         .await
         .expect(
             "start_com_primitive(CoptStopcomm, empty cop_data) should be accepted synchronously \
-             (siphoned into tx_held while suspended, but pending_stop_cops is already set)",
+             (siphoned into tx_held while suspended, but pending_stop_cops already holds it)",
         );
 
     // -- Act 3: synthesize a spontaneous RX_FLAG_J1939_ADDRESS_LOST for 0x80
@@ -7985,7 +7985,7 @@ async fn spontaneous_reclaim_aborts_on_a_pending_stopcomm_without_issuing_a_clai
 /// consult): the sibling test above
 /// (`spontaneous_reclaim_aborts_on_a_pending_stopcomm_without_issuing_a_claim`)
 /// proves an abort on a pending `CoptStopcomm` issues no native claim -- but
-/// while `pending_stop_cops` stays pinned `true` (the held `CoptStopcomm`
+/// while `pending_stop_cops` stays non-empty (the held `CoptStopcomm`
 /// never dispatches), that was the extent of the original round-27 fix: the
 /// abort was treated as final, and CLL A's `SharedChannel::j1939_reclaim_
 /// pending` entry was never re-armed. Since `pending_stop_cops` is only
@@ -8000,8 +8000,8 @@ async fn spontaneous_reclaim_aborts_on_a_pending_stopcomm_without_issuing_a_clai
 /// comm_pending = true`), and a synthesized spontaneous loss for 0x80 arms a
 /// reclaim that a due-tick aborts (`StopCommPending`) -- same setup as the
 /// sibling test above. Unlike that test, this one then *cancels* the held
-/// `CoptStopcomm` via `CancelComPrimitive` (reverting `pending_stop_cops` to
-/// `false` without it ever executing) and resumes the TX queue, giving the
+/// `CoptStopcomm` via `CancelComPrimitive` (removing the stop from `pending_stop_cops`, so the set is
+/// empty without it ever executing) and resumes the TX queue, giving the
 /// NEXT due-tick a chance to retry the now-unblocked reclaim. Proven the
 /// same indirect sibling-probe way the sibling test's own doc comment
 /// describes ("no direct claim-issue counter exists in the mock -- uses a
@@ -8080,10 +8080,10 @@ async fn spontaneous_reclaim_resumes_after_a_cancelled_stopcomm_reverts_stop_com
     );
 
     // -- Act 2: suspend CLL A's TX queue, then issue an empty-cop_data
-    // CoptStopcomm -- its own critical section sets pending_stop_cops = true
+    // CoptStopcomm -- its own critical section adds it to pending_stop_cops
     // synchronously before this call returns, but the queued TxItem::
     // StopComm is siphoned into tx_held (never dispatched) while suspended,
-    // so pending_stop_cops stays true until resumed or cancelled. Capture
+    // so pending_stop_cops stays non-empty until resumed or cancelled. Capture
     // its own cop_handle -- needed below to cancel it directly. --
     let suspend_id = resolve_ioctl_id(&mut client, "PDU_IOCTL_SUSPEND_TX_QUEUE").await;
     let resume_id = resolve_ioctl_id(&mut client, "PDU_IOCTL_RESUME_TX_QUEUE").await;
@@ -8102,7 +8102,7 @@ async fn spontaneous_reclaim_resumes_after_a_cancelled_stopcomm_reverts_stop_com
         .await
         .expect(
             "start_com_primitive(CoptStopcomm, empty cop_data) should be accepted synchronously \
-             (siphoned into tx_held while suspended, but pending_stop_cops is already set)",
+             (siphoned into tx_held while suspended, but pending_stop_cops already holds it)",
         )
         .into_inner()
         .cop_handle
@@ -8121,14 +8121,14 @@ async fn spontaneous_reclaim_resumes_after_a_cancelled_stopcomm_reverts_stop_com
 
     // Give the channel poll task's periodic run_due_tick_duties (10ms ticks)
     // several ticks to pick up j1939_reclaim_pending and run (and abort --
-    // pending_stop_cops is still pinned true) the fresh claim loop at least
+    // pending_stop_cops is still non-empty) the fresh claim loop at least
     // once. With the fix, each abort re-arms the entry, so it keeps
-    // aborting/re-arming harmlessly every tick until pending_stop_cops
+    // aborting/re-arming harmlessly every tick until pending_stop_cops is empty
     // actually reverts (Act 4 below).
     tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
 
     // -- Act 4: cancel the held CoptStopcomm directly -- this is the exact
-    // "reverts pending_stop_cops WITHOUT the StopComm ever running" path
+    // "removes the stop from pending_stop_cops WITHOUT the StopComm ever running" path
     // this test exists to exercise (`rpc_cancel_com_primitive`'s own
     // StopComm-only eager-extraction branch, ADR-085 round 5). --
     client
@@ -8151,7 +8151,7 @@ async fn spontaneous_reclaim_resumes_after_a_cancelled_stopcomm_reverts_stop_com
     // -- Act 5: resume CLL A's TX queue (nothing left queued for the
     // cancelled StopComm; this just restores ordinary operation) and give
     // the NEXT due-tick a chance to drain the re-armed entry and retry the
-    // reclaim -- now unblocked, since pending_stop_cops is false. --
+    // reclaim -- now unblocked, since pending_stop_cops is empty. --
     io_ctl_cll(&mut client, cll_a, resume_id, None, false)
         .await
         .expect("PDU_IOCTL_RESUME_TX_QUEUE should succeed");
@@ -8747,6 +8747,134 @@ async fn a_startcomm_is_accepted_once_the_queued_one_was_cancelled() {
     send_data(&mut client, cll_handle, vec![0xAA], vec![]).await;
     let written = server.backdoor.written_data(MOCK_CHANNEL_ID, 0);
     assert_eq!(written.get(3).copied(), Some(0x80), "got {written:#04x?}");
+
+    server.shutdown().await;
+}
+
+/// ADR-541, B5: a `CoptStartcomm` on a started J1939 link whose
+/// `CP_J1939AddressNegotiationRule` was promoted to non-negotiated between the
+/// starts takes the opt-out branch: it finishes without a claim attempt and
+/// without a second `PduCllstCommStarted`, and the address its earlier start
+/// claimed is released (a sibling can claim it), with no `CoptStopcomm` in
+/// between.
+#[tokio::test]
+#[serial]
+async fn a_startcomm_that_opts_out_of_negotiation_on_a_started_link_releases_the_claim() {
+    let server = start_j2534_2_server().await;
+    let mut client = server.client().await;
+
+    let cll_a = create_and_connect_j1939_cll(
+        &mut client,
+        J1939_ISO_OBD_RESOURCE_ID,
+        CAN_PINS,
+        &[(CP_J1939_TARGET_ADDRESS, 0x00)],
+        &[
+            (CP_J1939_PREFERRED_ADDRESS, vec![0x80]),
+            (CP_J1939_NAME, vec![1, 2, 3, 4, 5, 6, 7, 8]),
+        ],
+        1,
+    )
+    .await;
+    let cll_b = create_and_connect_j1939_cll(
+        &mut client,
+        J1939_ISO_OBD_RESOURCE_ID,
+        CAN_PINS,
+        &[(CP_J1939_TARGET_ADDRESS, 0x00)],
+        &[
+            (CP_J1939_PREFERRED_ADDRESS, vec![0x80]),
+            (CP_J1939_NAME, vec![8, 7, 6, 5, 4, 3, 2, 1]),
+        ],
+        2,
+    )
+    .await;
+    promote_via_update_param(&mut client, cll_b).await;
+
+    let mut events_a = client
+        .subscribe_event(vci_service_interface::SubscribeEventRequest {
+            handle: Some(subscribe_event_request::Handle::CllHandle(cll_a)),
+        })
+        .await
+        .expect("subscribe_event should succeed")
+        .into_inner();
+    let first = start_comm(&mut client, cll_a)
+        .await
+        .expect("the first CoptStartcomm should be accepted");
+    assert!(
+        wait_for_event(&mut events_a, 2000, |item| matches!(
+            item.data,
+            Some(event_item::Data::CopStatus(status))
+                if status == PduComPrimitiveStatus::PduCopstFinished as i32
+        ) && item
+            .cop_handle
+            .as_ref()
+            .map(|h| h.cop_handle)
+            == Some(first.cop_handle))
+        .await,
+        "the first CoptStartcomm should claim 0x80"
+    );
+
+    set_com_param_unum32(&mut client, cll_a, CP_J1939_ADDR_NEG_RULE, 0b10).await;
+    promote_via_update_param(&mut client, cll_a).await;
+    let again = start_comm(&mut client, cll_a)
+        .await
+        .expect("a CoptStartcomm on the started link should be accepted");
+    let mut comm_started = 0;
+    let mut errors = Vec::new();
+    assert!(
+        wait_for_event(&mut events_a, 3000, |item| {
+            match &item.data {
+                Some(event_item::Data::CllStatus(status))
+                    if *status
+                        == vci_service_interface::PduComLogicalLinkStatus::PduCllstCommStarted
+                            as i32 =>
+                {
+                    comm_started += 1;
+                }
+                Some(event_item::Data::ErrorData(ErrorData { error_event, .. })) => {
+                    errors.push(*error_event);
+                }
+                _ => {}
+            }
+            matches!(item.data, Some(event_item::Data::CopStatus(status))
+                if status == PduComPrimitiveStatus::PduCopstFinished as i32)
+                && item.cop_handle.as_ref().map(|h| h.cop_handle) == Some(again.cop_handle)
+        })
+        .await,
+        "the opting-out CoptStartcomm should finish"
+    );
+    assert_eq!(comm_started, 0);
+    assert!(errors.is_empty(), "errors: {errors:?}");
+    drop(events_a);
+
+    let mut events_b = client
+        .subscribe_event(vci_service_interface::SubscribeEventRequest {
+            handle: Some(subscribe_event_request::Handle::CllHandle(cll_b)),
+        })
+        .await
+        .expect("subscribe_event should succeed")
+        .into_inner();
+    start_comm(&mut client, cll_b)
+        .await
+        .expect("the sibling's CoptStartcomm should be accepted");
+    let mut saw_init_error = false;
+    assert!(
+        wait_for_event(&mut events_b, 2000, |item| {
+            if matches!(&item.data, Some(event_item::Data::ErrorData(ErrorData { error_event, .. }))
+                if *error_event == PduErrorEvent::PduErrEvtInitError as i32)
+            {
+                saw_init_error = true;
+            }
+            matches!(item.data, Some(event_item::Data::CopStatus(status))
+                if status == PduComPrimitiveStatus::PduCopstFinished as i32)
+        })
+        .await,
+        "the sibling's CoptStartcomm should finish"
+    );
+    assert!(
+        !saw_init_error,
+        "the sibling should claim 0x80, which the opt-out start released"
+    );
+    drop(events_b);
 
     server.shutdown().await;
 }

@@ -983,7 +983,7 @@ pub(super) async fn run_j1939_claim_loop(
             // native claim, so a cancellation observed here cannot `return`
             // immediately; it must fall through to the SAME cleanup block a
             // timeout already uses, so the native claim is cancelled first.
-            // ADR-180 Decision 24 extends this with `the pending-stop check`,
+            // ADR-180 Decision 24 extends this with the pending-stop check,
             // read in the same acquisition, for the identical reason.
             let (was_cancelled, is_stale, stop_comm_pending) = {
                 let mut links = ctx.logical_links.lock().await;

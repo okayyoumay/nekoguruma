@@ -254,3 +254,32 @@ async fn matching_expected_generation_drains_and_notifies_as_before() {
         "expected a CopStatus(PduCopstCancelled) notification, got {notification:?}"
     );
 }
+
+/// A cancel-marked queued `CoptStopcomm` leaves `pending_stop_cops` when it is
+/// dequeued, and the other pending stops stay (ADR-541). Without the removal
+/// the set would keep the stop that never runs.
+#[test]
+fn a_cancel_marked_queued_stop_leaves_only_itself_in_pending_stop_cops() {
+    let mut link = seeded_link(1);
+    link.pending_stop_cops = HashSet::from([100, 101]);
+    link.cancelled_cops.insert(100);
+
+    assert!(take_queued_cancel_mark(&mut link, 100, true));
+
+    assert_eq!(link.pending_stop_cops, HashSet::from([101]));
+    assert!(link.cancelled_cops.is_empty());
+}
+
+/// An unmarked stop, and a marked item that is not a stop, leave
+/// `pending_stop_cops` alone.
+#[test]
+fn dequeuing_an_unmarked_stop_or_a_marked_non_stop_keeps_pending_stop_cops() {
+    let mut link = seeded_link(1);
+    link.pending_stop_cops = HashSet::from([100]);
+    link.cancelled_cops.insert(200);
+
+    assert!(!take_queued_cancel_mark(&mut link, 100, true));
+    assert!(take_queued_cancel_mark(&mut link, 200, false));
+
+    assert_eq!(link.pending_stop_cops, HashSet::from([100]));
+}

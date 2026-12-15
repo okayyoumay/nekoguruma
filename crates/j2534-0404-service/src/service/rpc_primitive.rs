@@ -3149,8 +3149,7 @@ impl J2534Service {
         // `connect_generation` is captured unconditionally in this same
         // critical section, mirroring `active_table` above -- it is only
         // consumed by the CoptStartcomm branch below (folded into
-        // TxItem::StartComm), but reading it here, at this point (after the
-        // comm_started-already-started precondition check above, so it
+        // TxItem::StartComm), but reading it here, at this point (so it
         // reflects the connection this COP is actually being accepted
         // against), keeps the read atomic with the rest of this call-time
         // snapshot rather than adding a second, later, racy lock acquisition

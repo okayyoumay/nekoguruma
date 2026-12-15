@@ -992,3 +992,71 @@ async fn a_failed_startcomm_on_a_started_kline_link_leaves_the_link_started() {
     drop(events);
     server.shutdown().await;
 }
+
+/// Decision 5: after a K-line re-run whose initialisation failed, the earlier
+/// start's tester-present keeps firing (frames keep arriving on the bus).
+#[tokio::test]
+#[serial]
+async fn a_failed_startcomm_rerun_leaves_the_earlier_tester_present_firing() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+
+    let cll_handle = create_cll(&mut client, j2534_0404::ISO14230, 1).await;
+    set_com_param_unum32(&mut client, cll_handle, j2534_0404::DATA_RATE, 10_400).await;
+    set_com_param_unum32(&mut client, cll_handle, CP_INIT_SETTINGS, 2).await;
+    set_com_param_bytes(
+        &mut client,
+        cll_handle,
+        CP_TESTER_PRESENT_MESSAGE,
+        vec![0x3E],
+    )
+    .await;
+    set_com_param_unum32(&mut client, cll_handle, CP_TESTER_PRESENT_TIME, 100_000).await;
+    set_com_param_unum32(&mut client, cll_handle, CP_TESTER_PRESENT_HANDLING, 1).await;
+    client
+        .connect_com_logical_link(ConnectComLogicalLinkRequest {
+            cll_handle: Some(cll_handle),
+        })
+        .await
+        .expect("connect_com_logical_link should succeed");
+    let mut events = subscribe(&mut client, cll_handle).await;
+
+    let first = cop(
+        &mut client,
+        cll_handle,
+        ComOperationType::CoptStartcomm,
+        vec![0x33],
+    )
+    .await;
+    collect_until_cop(&mut events, first, PduComPrimitiveStatus::PduCopstFinished).await;
+    assert!(
+        server.backdoor.written_count(MOCK_CHANNEL_ID) >= 1,
+        "the first start arms the tester-present with a frame at once"
+    );
+
+    server.backdoor.set_fast_init_error(Some(
+        j2534_0404::ERR_FAILED.cast_signed() as std::os::raw::c_long
+    ));
+    let again = cop(
+        &mut client,
+        cll_handle,
+        ComOperationType::CoptStartcomm,
+        vec![0x33],
+    )
+    .await;
+    let seen = collect_until_cop(&mut events, again, PduComPrimitiveStatus::PduCopstFinished).await;
+    server.backdoor.set_fast_init_error(None);
+    assert_eq!(
+        seen.errors_of(
+            again,
+            vci_service_interface::PduErrorEvent::PduErrEvtInitError
+        ),
+        1
+    );
+
+    let after_failure = server.backdoor.written_count(MOCK_CHANNEL_ID);
+    wait_for_written_count(&server, MOCK_CHANNEL_ID, after_failure + 2).await;
+
+    drop(events);
+    server.shutdown().await;
+}

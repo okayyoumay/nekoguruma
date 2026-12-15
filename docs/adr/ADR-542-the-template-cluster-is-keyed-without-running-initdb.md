@@ -31,9 +31,13 @@ modification time.
 
 ## Consequences
 
-- Finding the template on the Windows runner: MEASUREMENT_FIND (the `ci-windows-server` step's
-  per-phase totals over the tests that start a cluster, from a measurement-only commit that
-  wrote each phase's time per test and summed them).
+- On the Windows runner, finding the template fell from 0.331 s to 0.191 s per test on average,
+  and from 188 s to 108 s summed over the 567 tests that start a cluster (the `ci-windows-server`
+  step's per-phase totals, from a measurement-only commit that wrote each phase's time per test
+  and summed them, one run before and one after). The phase also covers creating the test's
+  temporary directories and, on a runner whose temporary directory is new, making the template
+  in the first tests. The other phases did not change beyond their spread between runs: the
+  copy 0.84 s and 0.88 s, `pg_ctl start` 0.86 s and 0.82 s. They are the largest left.
 - Copying the same binaries over an installation while keeping their size and modification time
   would reuse the old template. Package managers and installers set a new time, and a template
   from the wrong version fails to start with PostgreSQL's own message that names the version,

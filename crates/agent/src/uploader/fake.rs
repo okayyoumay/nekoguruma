@@ -5,6 +5,7 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -27,11 +28,14 @@ pub(crate) enum Mode {
     Hang,
 }
 
-/// The server's end of a pipe whose every read waits `per_read` and returns at most 128 bytes: a
-/// server that takes its input slowly but steadily, below the TLS that runs over it.
+/// The server's end of a pipe whose every read, once `active` is set, waits `per_read` and returns
+/// at most 128 bytes: a server that takes its input slowly but steadily, below the TLS that runs
+/// over it. Reads before `active` is set (the handshake) pass through, so the time the handshake
+/// takes does not depend on how many bytes the TLS library sends in it.
 struct Throttled {
     inner: DuplexStream,
     per_read: Duration,
+    active: Arc<AtomicBool>,
     wait: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
@@ -41,6 +45,9 @@ impl AsyncRead for Throttled {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Pin::new(&mut self.inner).poll_read(cx, buf);
+        }
         let per_read = self.per_read;
         let wait = self
             .wait
@@ -135,8 +142,8 @@ impl FakeDial {
         (dial, pin)
     }
 
-    /// [`FakeDial::tls`] whose server reads the bytes of the pipe (handshake included) slowly:
-    /// at most 128 bytes per read, each read `per_read` after the last.
+    /// [`FakeDial::tls`] whose server, once the handshake is done, reads the bytes of the pipe
+    /// slowly: at most 128 bytes per read, each read `per_read` after the last.
     pub(crate) fn tls_throttled(
         capacity: usize,
         per_read: Duration,
@@ -181,14 +188,19 @@ impl PortDial for FakeDial {
                                 .accept(server)
                                 .await
                                 .map(|stream| Box::new(stream) as ServerEnd),
-                            Some(per_read) => acceptor
-                                .accept(Throttled {
-                                    inner: server,
-                                    per_read,
-                                    wait: None,
-                                })
-                                .await
-                                .map(|stream| Box::new(stream) as ServerEnd),
+                            Some(per_read) => {
+                                let active = Arc::new(AtomicBool::new(false));
+                                let accepted = acceptor
+                                    .accept(Throttled {
+                                        inner: server,
+                                        per_read,
+                                        active: Arc::clone(&active),
+                                        wait: None,
+                                    })
+                                    .await;
+                                active.store(true, Ordering::SeqCst);
+                                accepted.map(|stream| Box::new(stream) as ServerEnd)
+                            }
                         };
                         if let Ok(stream) = accepted {
                             handler(port, stream);

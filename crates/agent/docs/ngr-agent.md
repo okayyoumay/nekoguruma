@@ -231,8 +231,8 @@ What the installation decides for this device (design 6.2, 6.5, 6.7; ADR-494) is
 | `mode` | Required: `device` or `user` |
 | `server_url` | Required: the pinned origin `http://127.0.0.1[:port]` (the `--server` form, any spelling the origin parser unifies, kept in its canonical text) |
 | `distribution_root_pem` | Required: one P-256 public key in SPKI PEM form (design 11.1). Parsed only, its fingerprint is logged, and the agent holds the parsed key; nothing verifies against it before M6 |
-| `profile` | Optional: `local` (the default); `standard` is refused until it exists |
-| `startup` | Optional: `explicit` or `auto`; `auto` for a device and `explicit` for a user by default; `explicit` with `device` is refused |
+| `profile` | Optional: `local` (the default); `standard` is refused until it exists. Recorded and logged only, since `local` is the one profile that exists |
+| `startup` | Optional: `explicit` or `auto`; `auto` for a device and `explicit` for a user by default; `explicit` with `device` is refused. The agent only logs it: the start-up artifacts act on it (design 6.5) |
 | `lock_dir` | Optional: an absolute path with no `..` component. When set, `run`, `identify` and `connect` take their VCI locks and the reprogramming slot in it; it must already be a directory, which the installer creates and the agent never does, owned by the system under directories no regular user can change ("Lock directory" under "Job guards", ADR-532, ADR-535) |
 | `lock_owners` | Optional: an array of strings, each a decimal uid on Unix or a SID (`S-1-...`) on Windows. The accounts, besides the system's and the agent's own, that may own a lock file in the lock directory: list every account an agent of the device runs as. A value of another form is refused when the file is read ("Lock file owners" under "Job guards", ADR-540) |
 

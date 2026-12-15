@@ -20,7 +20,7 @@ fn minimal_link() -> LogicalLinkState {
         raw_mode: false,
         checksum_mode: false,
         connect_generation: 0,
-        stop_comm_pending: false,
+        pending_stop_cops: HashSet::new(),
         stop_comm_deferred_cancels: None,
         channel_key: None,
         pin_select: None,
@@ -408,7 +408,6 @@ async fn finalize_and_deliver_concat_buffers_if_live_delivers_and_advances_when_
             dispatched: true,
             transmits: false,
             is_send_recv: true,
-            start_comm: false,
             cop_tag: None,
         },
     )])));
@@ -593,7 +592,6 @@ async fn finalize_and_deliver_concat_buffers_if_live_guard_holds_no_open_buffers
             dispatched: true,
             transmits: false,
             is_send_recv: true,
-            start_comm: false,
             cop_tag: None,
         },
     )])));

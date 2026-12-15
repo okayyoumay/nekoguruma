@@ -10,9 +10,8 @@ use vci_service_interface::{
     CancelComPrimitiveRequest, ComLogicalLinkHandle, ComPrimitiveCtrlData,
     ConnectComLogicalLinkRequest, DisconnectComLogicalLinkRequest, ErrorData, ExpectedResponseData,
     GetObjectIdRequest, IoCtlRequest, LockResourceRequest, ObjectType, PduComPrimitiveStatus,
-    PduError, PduErrorEvent, StartComPrimitiveRequest, UnlockResourceRequest,
-    error_detail_from_status, event_item, io_ctl_request, subscribe_event_request,
-    vci_service_client::VciServiceClient,
+    PduErrorEvent, StartComPrimitiveRequest, UnlockResourceRequest, event_item, io_ctl_request,
+    subscribe_event_request, vci_service_client::VciServiceClient,
 };
 
 use crate::harness::*;
@@ -37,7 +36,7 @@ const CP_RC78_HANDLING: u32 = 0x8027;
 
 /// Resolves a `PDU_IOCTL_*` shortname via `GetObjectId(OBJT_IO_CTRL, ...)`,
 /// matching `pdu_ioctl.rs`'s helper of the same name/shape.
-async fn resolve_ioctl_id(
+pub(crate) async fn resolve_ioctl_id(
     client: &mut VciServiceClient<tonic::transport::Channel>,
     name: &str,
 ) -> u32 {
@@ -52,7 +51,7 @@ async fn resolve_ioctl_id(
         .pdu_object_id
 }
 
-async fn io_ctl_cll(
+pub(crate) async fn io_ctl_cll(
     client: &mut VciServiceClient<tonic::transport::Channel>,
     cll_handle: ComLogicalLinkHandle,
     cmd_id: u32,
@@ -72,7 +71,7 @@ async fn io_ctl_cll(
 /// queue open across subsequent RPC calls so ordering is structural rather
 /// than timing-lucky (same pattern `param_binding.rs`'s claim9/claim4 tests
 /// use).
-async fn queue_delay(
+pub(crate) async fn queue_delay(
     client: &mut vci_service_interface::vci_service_client::VciServiceClient<
         tonic::transport::Channel,
     >,
@@ -107,7 +106,7 @@ const SIBLING_HOLD_MS: u32 = 500;
 /// Connects a second CLL on the same physical channel as the test's own CLL
 /// (so both share one poll task and its FIFO queue), for
 /// [`hold_queue_on_sibling_cll`].
-async fn connect_sibling_cll(
+pub(crate) async fn connect_sibling_cll(
     server: &TestServer,
     client: &mut VciServiceClient<tonic::transport::Channel>,
 ) -> ComLogicalLinkHandle {
@@ -129,7 +128,7 @@ async fn connect_sibling_cll(
 /// it ends on its own timer, whatever the test does to its own CLL: a
 /// completed `CoptStopcomm` marks every other COP of its own CLL cancelled
 /// (ADR-536), and that sweep does not reach a COP of another CLL.
-async fn hold_queue_on_sibling_cll(
+pub(crate) async fn hold_queue_on_sibling_cll(
     client: &mut VciServiceClient<tonic::transport::Channel>,
     sibling: ComLogicalLinkHandle,
 ) {
@@ -166,7 +165,7 @@ async fn wait_for_cll_online(
     );
 }
 
-async fn start_comm(
+pub(crate) async fn start_comm(
     client: &mut vci_service_interface::vci_service_client::VciServiceClient<
         tonic::transport::Channel,
     >,
@@ -591,22 +590,19 @@ async fn stopcomm_rejected_oversized_cop_data_does_not_cancel_other_queued_cops(
     server.shutdown().await;
 }
 
-/// ADR-085 amendment: a second concurrent `CoptStopcomm` on the same CLL,
-/// issued while the first one is still queued/executing, is rejected
-/// synchronously (`FAILED_PRECONDITION`, "already in progress") rather than
-/// being accepted -- and the first StopComm's own final transmit and
-/// terminal `PduCllstOnline`/`PduCopstFinished` sequence are unaffected by
-/// the rejected second attempt.
+/// ADR-541: a second `CoptStopcomm` on the same CLL, issued while the first
+/// one is still queued, is accepted rather than refused, and ends Cancelled
+/// once the first one completes (ADR-536). The first StopComm's own final
+/// transmit and terminal `PduCllstOnline`/`PduCopstFinished` sequence are
+/// unaffected, and the second one transmits nothing.
 ///
 /// A `CoptDelay` on a sibling CLL is queued ahead of the first
-/// `CoptStopcomm` ([`hold_queue_on_sibling_cll`]) so that both the first
-/// `CoptStopcomm`'s RPC call AND the second (racing) `CoptStopcomm` RPC call
-/// are guaranteed to return while the first StopComm is still sitting
-/// unprocessed in the poll task's FIFO queue -- i.e. genuinely "in
-/// progress" per `stop_comm_pending`, not yet finished.
+/// `CoptStopcomm` ([`hold_queue_on_sibling_cll`]) so that both RPC calls are
+/// guaranteed to return while the first StopComm is still sitting unprocessed
+/// in the poll task's FIFO queue.
 #[tokio::test]
 #[serial]
-async fn stopcomm_second_concurrent_call_rejected_while_first_in_progress() {
+async fn stopcomm_second_concurrent_call_is_accepted_and_cancelled_when_the_first_completes() {
     let server = TestServer::start().await;
     let mut client = server.client().await;
 
@@ -644,44 +640,42 @@ async fn stopcomm_second_concurrent_call_rejected_while_first_in_progress() {
         .await
         .expect("start_com_primitive(CoptStopcomm, first call) should succeed");
 
-    // Second, racing CoptStopcomm on the same CLL: rejected synchronously --
-    // stop_comm_pending, set when the first call was accepted above, is
-    // still true (comm_started alone would have let this through).
-    let status = client
+    let second = client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
             cll_handle: Some(cll_handle),
             cop_type: vci_service_interface::ComOperationType::CoptStopcomm as i32,
-            cop_data: vec![],
+            cop_data: vec![0x82, 0xF1, 0x02],
             cop_ctrl_data: None,
         })
         .await
-        .expect_err(
-            "a second concurrent CoptStopcomm should be rejected while the first is in progress",
-        );
-    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
-    assert!(
-        status.message().contains("already in progress"),
-        "{}",
-        status.message()
-    );
-    // A2-28: this is a same-operation-already-running guard (nobody called
-    // LockResource), so the closer code must be PDU_ERR_RESOURCE_BUSY, not
-    // the lock-holder-conflict PDU_ERR_RSC_LOCKED.
-    let error_detail =
-        error_detail_from_status(&status).expect("failing RPC should carry an ErrorDetail");
-    assert_eq!(error_detail.pdu_error, PduError::PduErrResourceBusy as i32);
+        .expect("a second CoptStopcomm is accepted while the first is pending")
+        .into_inner()
+        .cop_handle
+        .expect("cop_handle should be present");
 
     // The first StopComm's transmit and terminal sequence proceed
-    // unaffected by the rejected second attempt.
+    // unaffected by the second one, which ends Cancelled.
     wait_for_cll_online(&mut events).await;
     wait_for_cop_finished(&mut events).await;
+    assert!(
+        wait_for_event(&mut events, 2000, |item| matches!(
+            item.data,
+            Some(event_item::Data::CopStatus(status))
+                if status == vci_service_interface::PduComPrimitiveStatus::PduCopstCancelled as i32
+        ) && item
+            .cop_handle
+            .as_ref()
+            .is_some_and(|h| h.cop_handle == second.cop_handle))
+        .await,
+        "the second CoptStopcomm should end Cancelled once the first completes"
+    );
 
     assert_eq!(
         server.backdoor.written_count(MOCK_CHANNEL_ID),
         1,
-        "the first StopComm's non-empty cop_data must still transmit exactly once, unaffected \
-         by the rejected second CoptStopcomm"
+        "the first StopComm's non-empty cop_data must still transmit exactly once; the \
+         cancelled second CoptStopcomm transmits nothing"
     );
     let mut expected = 0x7E0_u32.to_be_bytes().to_vec();
     expected.extend_from_slice(&final_payload);
@@ -696,7 +690,7 @@ async fn stopcomm_second_concurrent_call_rejected_while_first_in_progress() {
                 if status == vci_service_interface::PduComLogicalLinkStatus::PduCllstOnline as i32
         ))
         .await,
-        "must observe exactly one PduCllstOnline, not a duplicate from a second StopComm run"
+        "must observe exactly one PduCllstOnline, not a duplicate from the cancelled second StopComm"
     );
 
     drop(events);
@@ -704,10 +698,9 @@ async fn stopcomm_second_concurrent_call_rejected_while_first_in_progress() {
 }
 
 /// A full `CoptStartcomm` -> `CoptStopcomm` -> `CoptStartcomm` ->
-/// `CoptStopcomm` cycle on the same CLL still works end-to-end, confirming
-/// `stop_comm_pending` is correctly cleared at each StopComm's normal
-/// completion (not left stuck `true`, which would permanently reject every
-/// subsequent `CoptStopcomm` on this CLL).
+/// `CoptStopcomm` cycle on the same CLL still works end-to-end, so each
+/// StopComm's normal completion leaves the link ready for the next start and
+/// stop.
 #[tokio::test]
 #[serial]
 async fn stopcomm_pending_cleared_after_normal_completion_allows_full_cycle() {
@@ -748,7 +741,7 @@ async fn stopcomm_pending_cleared_after_normal_completion_allows_full_cycle() {
     wait_for_cop_finished(&mut events).await;
 
     // Second CoptStartcomm -> CoptStopcomm cycle: only reachable if the
-    // first StopComm cleared both comm_started AND stop_comm_pending.
+    // first StopComm cleared comm_started.
     let startcomm_cop = start_comm(&mut client, cll_handle).await;
     wait_for_cop_finished_matching(&mut events, startcomm_cop).await;
 
@@ -770,15 +763,14 @@ async fn stopcomm_pending_cleared_after_normal_completion_allows_full_cycle() {
 }
 
 /// A synchronously-rejected `CoptStopcomm` (oversized `cop_data`, the same
-/// scenario as `stopcomm_oversized_cop_data_rejected_synchronously`) must
-/// roll back `stop_comm_pending` to `false` on its way out, not just leave
+/// scenario as `stopcomm_oversized_cop_data_rejected_synchronously`) leaves
 /// `comm_started` untouched: a follow-up valid `CoptStopcomm` issued
-/// immediately afterward must succeed, not be rejected with "already in
-/// progress" by a `stop_comm_pending` left stuck `true` from the rejected
-/// attempt's test-and-set.
+/// immediately afterward is accepted and completes. That the rejected stop's
+/// entry also leaves the link's pending-stop set is covered at unit level
+/// (`rollback_stop_comm_pending_tests`).
 #[tokio::test]
 #[serial]
-async fn stopcomm_rejected_synchronously_rolls_back_stop_comm_pending() {
+async fn stopcomm_rejected_synchronously_is_rolled_back() {
     let server = TestServer::start().await;
     let mut client = server.client().await;
 
@@ -802,8 +794,8 @@ async fn stopcomm_rejected_synchronously_rolls_back_stop_comm_pending() {
     wait_for_cop_finished_matching(&mut events, startcomm_cop).await;
 
     // 9-byte payload -> 4-byte header + 9 = 13 bytes, exceeds the 12-byte
-    // max: rejected by resolve_send_recv_tx AFTER stop_comm_pending was
-    // already set true by the test-and-set above it in the same RPC call.
+    // max: rejected by resolve_send_recv_tx AFTER the stop was already
+    // recorded as pending by the admission above it in the same RPC call.
     let too_long_payload = vec![0u8; 9];
     let status = client
         .start_com_primitive(StartComPrimitiveRequest {
@@ -817,9 +809,7 @@ async fn stopcomm_rejected_synchronously_rolls_back_stop_comm_pending() {
         .expect_err("start_com_primitive(CoptStopcomm) should reject an oversized cop_data");
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
 
-    // Immediately afterward: a valid CoptStopcomm must succeed. If the
-    // rollback in the Err(err) arm did not clear stop_comm_pending, this
-    // would fail with FAILED_PRECONDITION ("already in progress") instead.
+    // Immediately afterward: a valid CoptStopcomm must succeed.
     client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
@@ -830,8 +820,7 @@ async fn stopcomm_rejected_synchronously_rolls_back_stop_comm_pending() {
         })
         .await
         .expect(
-            "a valid CoptStopcomm immediately after a synchronously-rejected one should succeed \
-             -- stop_comm_pending must have been rolled back",
+            "a valid CoptStopcomm immediately after a synchronously-rejected one should succeed",
         );
     wait_for_cll_online(&mut events).await;
     wait_for_cop_finished(&mut events).await;
@@ -845,8 +834,7 @@ async fn stopcomm_rejected_synchronously_rolls_back_stop_comm_pending() {
 /// dispatched, and never parked in `tx_held`) when `PDU_IOCTL_CLEAR_TX_QUEUE`
 /// runs, must be fully cancelled: `PduCopstCancelled` (not `PduCopstFinished`)
 /// for the StopComm's own `cop_handle`, its `cop_data` payload never
-/// transmitted, and `stop_comm_pending` cleared so a follow-up `CoptStopcomm`
-/// succeeds instead of being rejected "already in progress". A prior version
+/// transmitted, and a follow-up `CoptStopcomm` runs normally. A prior version
 /// of `should_skip_cancelled_item` carved `StopComm` out of the skip path,
 /// letting it execute (and, since this ADR, transmit) anyway even when
 /// explicitly cancelled -- silently violating `CLEAR_TX_QUEUE`'s documented
@@ -928,9 +916,9 @@ async fn stopcomm_queued_and_cancelled_by_clear_tx_queue_never_transmits() {
     );
 
     // comm_started stays true (the stop genuinely never happened): a
-    // follow-up CoptStopcomm must succeed, not be rejected "already in
-    // progress" -- proving stop_comm_pending was cleared in the same
-    // critical section as the cancellation above.
+    // follow-up CoptStopcomm is accepted and runs to completion. (That the
+    // cancelled stop left the pending-stop set is checked at unit level, by
+    // `a_cancel_marked_queued_stop_leaves_only_itself_in_pending_stop_cops`.)
     client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
@@ -940,10 +928,7 @@ async fn stopcomm_queued_and_cancelled_by_clear_tx_queue_never_transmits() {
             cop_ctrl_data: None,
         })
         .await
-        .expect(
-            "a follow-up CoptStopcomm after the queued-and-cancelled one should succeed -- \
-             stop_comm_pending must have been cleared",
-        );
+        .expect("a follow-up CoptStopcomm after the queued-and-cancelled one should be accepted");
     wait_for_cll_online(&mut events).await;
     wait_for_cop_finished(&mut events).await;
 
@@ -1029,9 +1014,9 @@ async fn stopcomm_queued_and_cancelled_by_cancel_com_primitive_never_transmits()
     );
 
     // comm_started stays true (the stop genuinely never happened): a
-    // follow-up CoptStopcomm must succeed, not be rejected "already in
-    // progress" -- proving stop_comm_pending was cleared in the same
-    // critical section as the cancellation above.
+    // follow-up CoptStopcomm is accepted and runs to completion. (That the
+    // cancelled stop left the pending-stop set is checked at unit level, by
+    // `a_cancel_marked_queued_stop_leaves_only_itself_in_pending_stop_cops`.)
     client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
@@ -1041,10 +1026,7 @@ async fn stopcomm_queued_and_cancelled_by_cancel_com_primitive_never_transmits()
             cop_ctrl_data: None,
         })
         .await
-        .expect(
-            "a follow-up CoptStopcomm after the queued-and-cancelled one should succeed -- \
-             stop_comm_pending must have been cleared",
-        );
+        .expect("a follow-up CoptStopcomm after the queued-and-cancelled one should be accepted");
     wait_for_cll_online(&mut events).await;
     wait_for_cop_finished(&mut events).await;
 
@@ -1055,15 +1037,15 @@ async fn stopcomm_queued_and_cancelled_by_cancel_com_primitive_never_transmits()
 /// A `CoptStopcomm` accepted while the CLL's TX queue is suspended
 /// (`PDU_IOCTL_SUSPEND_TX_QUEUE`) is siphoned into `tx_held` before the poll
 /// task ever runs `handle_stop_comm` -- the only other place that clears
-/// `stop_comm_pending` on a non-error path. If `PDU_IOCTL_CLEAR_TX_QUEUE`
+/// `pending_stop_cops` on a non-error path. If `PDU_IOCTL_CLEAR_TX_QUEUE`
 /// then drains and cancels that held item via `cancel_held_tx_items`, without
-/// this fix `stop_comm_pending` would stay stuck `true` forever (the link is
+/// this fix the stop would stay in `pending_stop_cops` forever (the link is
 /// still `comm_started`, so neither `handle_channel_hard_error` nor
-/// disconnect ever runs to clear it either), permanently rejecting every
-/// later `CoptStopcomm` on this CLL with "already in progress".
+/// disconnect ever runs to clear it either), so the J1939 claim would keep
+/// yielding to a stop that never runs.
 #[tokio::test]
 #[serial]
-async fn stopcomm_held_and_cancelled_by_clear_tx_queue_clears_stop_comm_pending() {
+async fn stopcomm_held_and_cancelled_by_clear_tx_queue_removes_it_from_the_pending_stops() {
     let server = TestServer::start().await;
     let mut client = server.client().await;
 
@@ -1131,10 +1113,10 @@ async fn stopcomm_held_and_cancelled_by_clear_tx_queue_clears_stop_comm_pending(
         .await
         .expect("PDU_IOCTL_RESUME_TX_QUEUE should succeed");
 
-    // A later CoptStopcomm must be accepted -- comm_started is still true
-    // (the cancelled StopComm never ran handle_stop_comm), and
-    // stop_comm_pending must have been cleared by cancel_held_tx_items, not
-    // left stuck from the cancelled attempt above.
+    // comm_started is still true (the cancelled StopComm never ran
+    // handle_stop_comm), so a later CoptStopcomm is accepted and runs to
+    // completion. (The drained stop leaving pending_stop_cops is covered at
+    // unit level by cancel_held_tx_items' generation tests.)
     client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
@@ -1144,10 +1126,7 @@ async fn stopcomm_held_and_cancelled_by_clear_tx_queue_clears_stop_comm_pending(
             cop_ctrl_data: None,
         })
         .await
-        .expect(
-            "a CoptStopcomm after the held-and-cancelled one should succeed -- stop_comm_pending \
-             must have been cleared by cancel_held_tx_items",
-        );
+        .expect("a CoptStopcomm after the held-and-cancelled one should be accepted");
     wait_for_cll_online(&mut events).await;
     wait_for_cop_finished(&mut events).await;
 
@@ -1160,12 +1139,12 @@ async fn stopcomm_held_and_cancelled_by_clear_tx_queue_clears_stop_comm_pending(
 /// `CancelComPrimitive` -- with the queue never resumed, cleared, or
 /// disconnected -- must be cancelled synchronously by the RPC itself
 /// (ADR-085 round 5). Before this fix, nothing re-examined `tx_held` until a
-/// later resume/clear/disconnect, so `stop_comm_pending` stayed stuck `true`
-/// and a follow-up `CoptStopcomm` was rejected "already in progress" even
+/// later resume/clear/disconnect, so the stop stayed in `pending_stop_cops`
+/// and the cancelled stop stayed in the pending-stop set even
 /// though `GetStatus` already reported the held COP Cancelled.
 #[tokio::test]
 #[serial]
-async fn stopcomm_held_and_cancelled_by_cancel_com_primitive_clears_stop_comm_pending() {
+async fn stopcomm_held_and_cancelled_by_cancel_com_primitive_removes_it_from_the_pending_stops() {
     let server = TestServer::start().await;
     let mut client = server.client().await;
 
@@ -1233,9 +1212,8 @@ async fn stopcomm_held_and_cancelled_by_cancel_com_primitive_clears_stop_comm_pe
          not executed to PduCopstFinished"
     );
 
-    // Without resuming, clearing, or disconnecting: a second CoptStopcomm
-    // must be accepted immediately -- proving stop_comm_pending was cleared
-    // synchronously by the cancel RPC itself, not by some later drain.
+    // Without resuming, clearing, or disconnecting: a second CoptStopcomm is
+    // accepted at once, the link still being started.
     client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
@@ -1246,8 +1224,7 @@ async fn stopcomm_held_and_cancelled_by_cancel_com_primitive_clears_stop_comm_pe
         })
         .await
         .expect(
-            "a CoptStopcomm after the held-and-cancelled one should succeed without resuming -- \
-             stop_comm_pending must have been cleared synchronously by CancelComPrimitive",
+            "a CoptStopcomm after the held-and-cancelled one should be accepted without resuming",
         );
 
     drop(events);
@@ -1535,7 +1512,7 @@ async fn stopcomm_disconnect_racing_the_p3_gap_wait_suppresses_the_final_transmi
 
 /// ADR-085 round 7: `handle_stop_comm`'s terminal-block `still_on_this_channel`
 /// re-check (folded into the same `logical_links` lock acquisition as the
-/// `comm_started`/`stop_comm_pending` write-back) detects a
+/// `comm_started`/`pending_stop_cops` write-back) detects a
 /// `DisconnectComLogicalLink` that raced the (non-cancellable) multi-frame
 /// ISO-TP transmit and lands before the terminal status is emitted. Reuses
 /// `stopcomm_multiframe_cancel_during_transmit_does_not_abort`'s
@@ -2100,7 +2077,7 @@ async fn stopcomm_stale_queued_item_does_not_tear_down_a_reconnected_sessions_te
 /// now honored instead of silently ignored. `-1` (IS-CYCLIC) is rejected
 /// synchronously: an "until cancelled" receive contradicts a COP that must
 /// terminate to return the ComLogicalLink to `PDU_CLLST_ONLINE`. The COP is
-/// never enqueued, so `stop_comm_pending` is rolled back and `comm_started`
+/// never enqueued, so `pending_stop_cops` is rolled back and `comm_started`
 /// stays `true` -- a follow-up `CoptStopcomm` succeeds normally.
 #[tokio::test]
 #[serial]
@@ -2148,8 +2125,8 @@ async fn stopcomm_num_receive_cycles_is_cyclic_rejected_synchronously() {
     assert!(status.message().contains("-1"), "{}", status.message());
     assert_eq!(server.backdoor.written_count(MOCK_CHANNEL_ID), 0);
 
-    // comm is still started, and stop_comm_pending was rolled back: a
-    // follow-up (valid) CoptStopcomm succeeds normally.
+    // comm is still started: a follow-up (valid) CoptStopcomm succeeds
+    // normally.
     client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
@@ -2161,7 +2138,7 @@ async fn stopcomm_num_receive_cycles_is_cyclic_rejected_synchronously() {
         .await
         .expect(
             "a valid CoptStopcomm immediately after the rejected IS-CYCLIC attempt should \
-             succeed -- stop_comm_pending must have been rolled back",
+             succeed",
         );
     wait_for_cll_online(&mut events).await;
     wait_for_cop_finished(&mut events).await;
@@ -2231,10 +2208,7 @@ async fn stopcomm_num_receive_cycles_below_minus_two_rejected_synchronously() {
             cop_ctrl_data: None,
         })
         .await
-        .expect(
-            "a valid CoptStopcomm immediately after the rejected attempt should succeed -- \
-             stop_comm_pending must have been rolled back",
-        );
+        .expect("a valid CoptStopcomm immediately after the rejected attempt should succeed");
     wait_for_cll_online(&mut events).await;
     wait_for_cop_finished(&mut events).await;
 
@@ -2534,7 +2508,7 @@ async fn stopcomm_cancel_during_receive_phase_does_not_cancel_still_reaches_term
 /// land inside the NEW receive-phase code path specifically, with
 /// `NumReceiveCycles = 1` instead of that test's `0`). Asserts: the StopComm
 /// COP gets `PduCopstCancelled` (first-wins, from `cancel_link_cops`), no
-/// `PduCllstOnline` follows for the stale session, and `stop_comm_pending`
+/// `PduCllstOnline` follows for the stale session, and `pending_stop_cops`
 /// was cleared -- proven by a fresh reconnect + `CoptStartcomm` +
 /// `CoptStopcomm` cycle succeeding afterward.
 #[tokio::test]
@@ -2689,9 +2663,8 @@ async fn stopcomm_disconnect_during_receive_phase_first_wins_cancelled_no_online
         "no duplicate terminal status should be emitted for the StopComm cop_handle"
     );
 
-    // stop_comm_pending was cleared by the disconnect: reconnecting cll_a and
-    // running a fresh CoptStartcomm -> CoptStopcomm cycle must succeed, not
-    // be rejected "already in progress".
+    // The disconnect ended the earlier session: reconnecting cll_a and
+    // running a fresh CoptStartcomm -> CoptStopcomm cycle must succeed.
     client
         .connect_com_logical_link(ConnectComLogicalLinkRequest {
             cll_handle: Some(cll_a),
@@ -2713,9 +2686,8 @@ async fn stopcomm_disconnect_during_receive_phase_first_wins_cancelled_no_online
         })
         .await
         .expect(
-            "a follow-up CoptStopcomm after the reconnect should succeed -- stop_comm_pending \
-             must have been cleared by the disconnect that raced the earlier StopComm's receive \
-             phase",
+            "a follow-up CoptStopcomm after the reconnect should succeed after the disconnect \
+             that raced the earlier StopComm's receive phase",
         );
     wait_for_cll_online(&mut events).await;
     wait_for_cop_finished(&mut events).await;

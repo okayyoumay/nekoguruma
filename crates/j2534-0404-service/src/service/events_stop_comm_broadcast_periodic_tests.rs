@@ -189,7 +189,6 @@ async fn a_start_handed_to_the_stop_ends_after_the_stops_finished() {
                     dispatched: cop == STOP_COP,
                     transmits: true,
                     is_send_recv: false,
-                    start_comm: false,
                     cop_tag: None,
                 },
             );

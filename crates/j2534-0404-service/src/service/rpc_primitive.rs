@@ -2463,11 +2463,12 @@ impl J2534Service {
     }
 
     /// Rolls back a CoptStopcomm RPC's `self.primitives` entry unconditionally
-    /// and clears `stop_comm_pending` ONLY if the live `LogicalLinkState` is
-    /// still on the same `connect_generation` this RPC captured -- a
-    /// disconnect+reconnect completing while this rollback was suspended on
-    /// either lock must not clear a NEW CoptStopcomm's own guard flag
-    /// (Codex review, PR #92).
+    /// and removes this COP from `pending_stop_cops` ONLY if the live
+    /// `LogicalLinkState` is still on the same `connect_generation` this RPC
+    /// captured -- a disconnect+reconnect completing while this rollback was
+    /// suspended on either lock must not touch the new connection's pending
+    /// stops. Only this COP's own handle is removed, so a stop admitted
+    /// earlier stays pending (ADR-541).
     async fn rollback_stop_comm_pending(
         &self,
         handle: u32,
@@ -2478,7 +2479,7 @@ impl J2534Service {
         if let Some(link) = self.logical_links.lock().await.get_mut(&handle)
             && link.connect_generation == connect_generation
         {
-            link.stop_comm_pending = false;
+            link.pending_stop_cops.remove(&cop_handle);
         }
     }
 
@@ -3081,17 +3082,11 @@ impl J2534Service {
             ));
         }
 
-        // Pre-flight state checks: enforce comm_started invariants before allocating
-        // a cop_handle so that no cleanup is needed on early return.
+        // Pre-flight state check: a `CoptStopcomm` needs a started link, checked before
+        // allocating a cop_handle so that no cleanup is needed on early return. A
+        // `CoptStartcomm` is accepted whatever the link's state: it queues, and what it
+        // does is decided when it runs (ADR-541).
         match cop_type {
-            vci_service_interface::ComOperationType::CoptStartcomm if link.comm_started => {
-                return Err(state_guard_status(
-                    Code::FailedPrecondition,
-                    "comm is already started; issue CoptStopcomm before starting again",
-                    PduError::PduErrCllConnected,
-                    link.last_error,
-                ));
-            }
             vci_service_interface::ComOperationType::CoptStopcomm if !link.comm_started => {
                 return Err(state_guard_status(
                     Code::FailedPrecondition,
@@ -3154,8 +3149,7 @@ impl J2534Service {
         // `connect_generation` is captured unconditionally in this same
         // critical section, mirroring `active_table` above -- it is only
         // consumed by the CoptStartcomm branch below (folded into
-        // TxItem::StartComm), but reading it here, at this point (after the
-        // comm_started-already-started precondition check above, so it
+        // TxItem::StartComm), but reading it here, at this point (so it
         // reflects the connection this COP is actually being accepted
         // against), keeps the read atomic with the rest of this call-time
         // snapshot rather than adding a second, later, racy lock acquisition
@@ -3380,7 +3374,6 @@ impl J2534Service {
                 dispatched: false,
                 transmits,
                 is_send_recv: cop_type == vci_service_interface::ComOperationType::CoptSendrecv,
-                start_comm: false,
                 // ADR-204: the client's own correlation tag, if any --
                 // validated against MAX_COP_TAG_LEN above. Echoed on every
                 // COP-status event this cop_handle produces while this
@@ -4213,54 +4206,6 @@ impl J2534Service {
             }
 
             vci_service_interface::ComOperationType::CoptStartcomm => {
-                // Re-check comm_started under the lock to close the TOCTOU window
-                // between the pre-flight snapshot (get_link_state above) and here.
-                // In the same critical section, refuse this start while another
-                // admitted `CoptStartcomm` of the link is still live (queued or
-                // executing) and not marked cancelled, and otherwise admit it,
-                // so of two concurrent starts exactly one is admitted (ADR-539). `primitives` nests
-                // under `logical_links` (ADR-080/ADR-118 order).
-                {
-                    let links = self.logical_links.lock().await;
-                    if links.get(&handle).map(|l| l.comm_started).unwrap_or(false) {
-                        let last_error = links.get(&handle).and_then(|l| l.last_error.clone());
-                        drop(links);
-                        self.primitives.lock().await.remove(&cop_handle);
-                        return Err(state_guard_status(
-                            Code::FailedPrecondition,
-                            "comm is already started; issue CoptStopcomm before starting again",
-                            PduError::PduErrCllConnected,
-                            last_error,
-                        ));
-                    }
-                    // One a cancel has marked no longer counts: it ends
-                    // Cancelled without running, even if a suspended queue
-                    // holds it until it resumes.
-                    let cancelled = links.get(&handle).map(|l| &l.cancelled_cops);
-                    let mut prims = self.primitives.lock().await;
-                    let another_in_progress = prims.iter().any(|(&other, entry)| {
-                        other != cop_handle
-                            && entry.cll_handle == handle
-                            && entry.start_comm
-                            && !cancelled.is_some_and(|marks| marks.contains(&other))
-                    });
-                    if another_in_progress {
-                        prims.remove(&cop_handle);
-                        drop(prims);
-                        let last_error = links.get(&handle).and_then(|l| l.last_error.clone());
-                        return Err(state_guard_status(
-                            Code::FailedPrecondition,
-                            "PDU_ERR_RESOURCE_BUSY: a CoptStartcomm is already in progress for \
-                             this ComLogicalLink",
-                            PduError::PduErrResourceBusy,
-                            last_error,
-                        ));
-                    }
-                    if let Some(entry) = prims.get_mut(&cop_handle) {
-                        entry.start_comm = true;
-                    }
-                }
-
                 let ctrl = request.cop_ctrl_data.as_ref();
                 let base_tx_flags = ctrl
                     .map(|c| compute_j2534_tx_flags(c, link.raw_mode, link.hw_protocol_id))
@@ -4868,11 +4813,10 @@ impl J2534Service {
 
             vci_service_interface::ComOperationType::CoptStopcomm => {
                 // Re-check comm_started under the lock to close the TOCTOU
-                // window, and atomically test-and-set stop_comm_pending in
-                // the SAME critical section so a second concurrent
-                // CoptStopcomm is rejected synchronously rather than being
-                // accepted while the first one's stop-comm sequence is still
-                // executing (ADR-085 amendment).
+                // window, and record this stop in `pending_stop_cops` in the
+                // SAME critical section. A second CoptStopcomm is accepted
+                // while the first is pending and ends Cancelled when the
+                // first completes (ADR-541, ADR-536).
                 // `connect_generation` is NOT re-read here: it was already
                 // captured, and consistency-checked against the RPC's
                 // initial `link` snapshot, by the shared ADR-067 critical
@@ -4894,18 +4838,6 @@ impl J2534Service {
                             last_error,
                         ));
                     }
-                    if link.as_ref().map(|l| l.stop_comm_pending).unwrap_or(false) {
-                        let last_error = link.as_ref().and_then(|l| l.last_error.clone());
-                        drop(links);
-                        self.primitives.lock().await.remove(&cop_handle);
-                        return Err(state_guard_status(
-                            Code::FailedPrecondition,
-                            "PDU_ERR_RESOURCE_BUSY: a CoptStopcomm is already in progress for \
-                             this ComLogicalLink",
-                            PduError::PduErrResourceBusy,
-                            last_error,
-                        ));
-                    }
                     if link.as_ref().map(|l| l.connect_generation) != Some(connect_generation) {
                         let last_error = link.as_ref().and_then(|l| l.last_error.clone());
                         drop(links);
@@ -4920,7 +4852,7 @@ impl J2534Service {
                         ));
                     }
                     if let Some(link) = link {
-                        link.stop_comm_pending = true;
+                        link.pending_stop_cops.insert(cop_handle);
                     }
                 }
 
@@ -4938,8 +4870,8 @@ impl J2534Service {
                 // transmit, no receive, no resolution.
                 //
                 // A synchronous rejection here (oversized/malformed
-                // cop_data) leaves the stop unqueued and `stop_comm_pending`
-                // rolled back, so the link's comm_started state and every
+                // cop_data) leaves the stop unqueued and removed from
+                // `pending_stop_cops`, so the link's comm_started state and every
                 // other primitive stay untouched.
                 let tx: Option<Box<OneShotCommTx>> = if request.cop_data.is_empty() {
                     None
@@ -5923,9 +5855,9 @@ impl J2534Service {
         // StopComm-only exception (ADR-085 round 5): a CoptStopcomm already
         // siphoned into `tx_held` (by PDU_IOCTL_SUSPEND_TX_QUEUE) is not
         // re-examined by anything until a later resume/clear/disconnect --
-        // mark-and-defer alone would leave `stop_comm_pending` stuck `true`
-        // indefinitely, permanently rejecting a retry with "already in
-        // progress" even though GetStatus already reports this COP
+        // mark-and-defer alone would leave this stop in `pending_stop_cops`
+        // indefinitely, so the J1939 claim would keep treating a stop as
+        // pending even though GetStatus already reports this COP
         // Cancelled. So this RPC eagerly extracts a matching held
         // TxItem::StopComm and completes the cancellation synchronously,
         // right here. Every other held COP type keeps the existing
@@ -5941,7 +5873,7 @@ impl J2534Service {
                         matches!(item, TxItem::StopComm { cop_handle: c, .. } if *c == cop_handle)
                     }) {
                         link.tx_held.remove(idx);
-                        link.stop_comm_pending = false; // same critical section, per ADR-085 convention
+                        link.pending_stop_cops.remove(&cop_handle); // same critical section, per ADR-085 convention
                         link.cancelled_cops.remove(&cop_handle); // defensive; normally absent
                         (true, false, Some(events::CllQueueTarget::from_link(link)))
                     } else {
@@ -6468,7 +6400,7 @@ mod rollback_stop_comm_pending_tests {
     /// shape this already builds.
     pub(super) async fn service_with_one_link(
         connect_generation: u64,
-        stop_comm_pending: bool,
+        stop_pending: bool,
     ) -> J2534Service {
         let lib_path = j2534_0404_mock::mock_library_path().expect("mock cdylib should be built");
         let api = j2534_0404::J2534Api0404::from_path(&lib_path).expect("mock cdylib should load");
@@ -6490,7 +6422,11 @@ mod rollback_stop_comm_pending_tests {
                 raw_mode: false,
                 checksum_mode: false,
                 connect_generation,
-                stop_comm_pending,
+                pending_stop_cops: if stop_pending {
+                    HashSet::from([TEST_COP_HANDLE])
+                } else {
+                    HashSet::new()
+                },
                 stop_comm_deferred_cancels: None,
                 channel_key: None,
                 pin_select: None,
@@ -6539,7 +6475,6 @@ mod rollback_stop_comm_pending_tests {
                 dispatched: false,
                 transmits: false,
                 is_send_recv: false,
-                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -6597,12 +6532,11 @@ mod rollback_stop_comm_pending_tests {
 
     /// A rollback whose captured `connect_generation` no longer matches the
     /// live `LogicalLinkState` (a reconnect completed since this RPC's own
-    /// generation check) must NOT clear `stop_comm_pending` -- doing so
-    /// would clear a new, unrelated `CoptStopcomm`'s own duplicate-call
-    /// guard. `self.primitives`'s entry is still removed unconditionally,
+    /// generation check) must NOT touch `pending_stop_cops` -- doing so
+    /// would drop a stop of the new connection. `self.primitives`'s entry is still removed unconditionally,
     /// matching every other rollback site's existing behavior.
     #[tokio::test]
-    async fn stale_generation_does_not_clear_stop_comm_pending() {
+    async fn stale_generation_does_not_touch_pending_stop_cops() {
         let live_generation = 5;
         let stale_captured_generation = 4;
         let service = service_with_one_link(live_generation, true).await;
@@ -6613,8 +6547,12 @@ mod rollback_stop_comm_pending_tests {
 
         let links = service.logical_links.lock().await;
         assert!(
-            links.get(&TEST_HANDLE).unwrap().stop_comm_pending,
-            "a stale-generation rollback must not clear a live CoptStopcomm's own guard"
+            links
+                .get(&TEST_HANDLE)
+                .unwrap()
+                .pending_stop_cops
+                .contains(&TEST_COP_HANDLE),
+            "a stale-generation rollback must not clear a live CoptStopcomm's pending mark"
         );
         drop(links);
         assert!(
@@ -6628,12 +6566,22 @@ mod rollback_stop_comm_pending_tests {
     }
 
     /// A rollback whose captured `connect_generation` still matches the live
-    /// `LogicalLinkState` (the common case: no reconnect happened) clears
-    /// `stop_comm_pending` exactly as before this fix.
+    /// `LogicalLinkState` (the common case: no reconnect happened) removes
+    /// only the rolled-back stop from `pending_stop_cops`; a stop admitted
+    /// earlier stays pending (ADR-541).
     #[tokio::test]
-    async fn matching_generation_clears_stop_comm_pending() {
+    async fn matching_generation_removes_only_own_pending_stop() {
         let generation = 5;
         let service = service_with_one_link(generation, true).await;
+        let earlier_stop = TEST_COP_HANDLE + 1;
+        service
+            .logical_links
+            .lock()
+            .await
+            .get_mut(&TEST_HANDLE)
+            .unwrap()
+            .pending_stop_cops
+            .insert(earlier_stop);
 
         service
             .rollback_stop_comm_pending(TEST_HANDLE, TEST_COP_HANDLE, generation)
@@ -6641,8 +6589,8 @@ mod rollback_stop_comm_pending_tests {
 
         let links = service.logical_links.lock().await;
         assert!(
-            !links.get(&TEST_HANDLE).unwrap().stop_comm_pending,
-            "a matching-generation rollback should clear stop_comm_pending as before"
+            links.get(&TEST_HANDLE).unwrap().pending_stop_cops == HashSet::from([earlier_stop]),
+            "a matching-generation rollback removes its own stop and keeps the earlier one"
         );
         drop(links);
         assert!(
@@ -7000,7 +6948,6 @@ mod tp20_broadcast_periodic_api_fence_tests {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: true,
-                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -8301,7 +8248,6 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: true,
-                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -8465,7 +8411,6 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: true,
-                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -8645,7 +8590,6 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: true,
-                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -8748,7 +8692,6 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: true,
-                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -8846,7 +8789,6 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
                     dispatched: false,
                     transmits: true,
                     is_send_recv: true,
-                    start_comm: false,
                     cop_tag: None,
                 },
             );
@@ -8901,7 +8843,6 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
                     dispatched: false,
                     transmits: true,
                     is_send_recv: true,
-                    start_comm: false,
                     cop_tag: None,
                 },
             );
@@ -8966,7 +8907,6 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: true,
-                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -9074,7 +9014,6 @@ mod rpc_cancel_com_primitive_zero_message_id_tests {
                 dispatched: true,
                 transmits: true,
                 is_send_recv: true,
-                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -9145,7 +9084,6 @@ mod rpc_cancel_com_primitive_zero_message_id_tests {
                 dispatched: true,
                 transmits: true,
                 is_send_recv: true,
-                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -9252,7 +9190,7 @@ mod rpc_cancel_com_primitive_broadcast_periodic_session_gate_tests {
             raw_mode: false,
             checksum_mode: false,
             connect_generation: LIVE_GENERATION,
-            stop_comm_pending: false,
+            pending_stop_cops: HashSet::new(),
             stop_comm_deferred_cancels: None,
             channel_key: Some(TEST_CHANNEL_KEY),
             pin_select: None,
@@ -9403,7 +9341,6 @@ mod rpc_cancel_com_primitive_broadcast_periodic_session_gate_tests {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: true,
-                start_comm: false,
                 cop_tag: None,
             },
         );

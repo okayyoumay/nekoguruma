@@ -19,7 +19,7 @@ fn minimal_link() -> LogicalLinkState {
         raw_mode: false,
         checksum_mode: false,
         connect_generation: 7,
-        stop_comm_pending: false,
+        pending_stop_cops: HashSet::new(),
         stop_comm_deferred_cancels: None,
         channel_key: None,
         pin_select: None,

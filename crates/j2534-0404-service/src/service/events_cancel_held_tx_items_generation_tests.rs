@@ -7,7 +7,7 @@ const STALE_GENERATION: u64 = 2;
 /// A `LogicalLinkState` with every field at its `CreateComLogicalLink`
 /// default (mirrors `events_registrant_lifecycle_tests.rs`'s own
 /// `minimal_link()`), except `connect_generation`, `tx_suspended_by_ioctl`,
-/// `tx_suspended_by_error`, and `stop_comm_pending`, which callers seed
+/// `tx_suspended_by_error`, and `pending_stop_cops`, which callers seed
 /// explicitly for this module's ADR-161 generation-gating tests.
 fn seeded_link(connect_generation: u64) -> LogicalLinkState {
     LogicalLinkState {
@@ -24,7 +24,8 @@ fn seeded_link(connect_generation: u64) -> LogicalLinkState {
         raw_mode: false,
         checksum_mode: false,
         connect_generation,
-        stop_comm_pending: true,
+        // 999 is a stop that is not held: draining the held ones must leave it.
+        pending_stop_cops: HashSet::from([100, 101, 999]),
         stop_comm_deferred_cancels: None,
         channel_key: None,
         pin_select: None,
@@ -82,7 +83,7 @@ fn seeded_link(connect_generation: u64) -> LogicalLinkState {
 
 /// ADR-161: `expected_generation: Some(g)` disagreeing with the live
 /// `connect_generation` must skip the whole function -- no drain, no
-/// suspend-flag reset, no `stop_comm_pending` clear, and no
+/// suspend-flag reset, no `pending_stop_cops` clear, and no
 /// `PduCopstCancelled` notification -- exactly as if `PDU_IOCTL_RESET`'s
 /// snapshot had raced a disconnect+reconnect of this `cll_handle`.
 ///
@@ -108,7 +109,6 @@ async fn mismatched_expected_generation_skips_drain_flags_and_notification() {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: false,
-                start_comm: false,
                 cop_tag: None,
             },
         ),
@@ -119,7 +119,6 @@ async fn mismatched_expected_generation_skips_drain_flags_and_notification() {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: false,
-                start_comm: false,
                 cop_tag: None,
             },
         ),
@@ -158,8 +157,8 @@ async fn mismatched_expected_generation_skips_drain_flags_and_notification() {
         "error_clear_seq must not bump on a generation mismatch"
     );
     assert!(
-        link.stop_comm_pending,
-        "stop_comm_pending must not clear on a generation mismatch"
+        link.pending_stop_cops == HashSet::from([100, 101, 999]),
+        "pending_stop_cops must not change on a generation mismatch"
     );
     drop(links);
 
@@ -193,7 +192,6 @@ async fn matching_expected_generation_drains_and_notifies_as_before() {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: false,
-                start_comm: false,
                 cop_tag: None,
             },
         ),
@@ -204,7 +202,6 @@ async fn matching_expected_generation_drains_and_notifies_as_before() {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: false,
-                start_comm: false,
                 cop_tag: None,
             },
         ),
@@ -231,7 +228,11 @@ async fn matching_expected_generation_drains_and_notifies_as_before() {
     );
     assert!(!link.tx_suspended_by_ioctl);
     assert!(!link.tx_suspended_by_error);
-    assert!(!link.stop_comm_pending);
+    assert_eq!(
+        link.pending_stop_cops,
+        HashSet::from([999]),
+        "only the drained stops leave pending_stop_cops"
+    );
     drop(links);
 
     assert!(primitives.lock().await.is_empty());
@@ -252,4 +253,33 @@ async fn matching_expected_generation_drains_and_notifies_as_before() {
         ),
         "expected a CopStatus(PduCopstCancelled) notification, got {notification:?}"
     );
+}
+
+/// A cancel-marked queued `CoptStopcomm` leaves `pending_stop_cops` when it is
+/// dequeued, and the other pending stops stay (ADR-541). Without the removal
+/// the set would keep the stop that never runs.
+#[test]
+fn a_cancel_marked_queued_stop_leaves_only_itself_in_pending_stop_cops() {
+    let mut link = seeded_link(1);
+    link.pending_stop_cops = HashSet::from([100, 101]);
+    link.cancelled_cops.insert(100);
+
+    assert!(take_queued_cancel_mark(&mut link, 100, true));
+
+    assert_eq!(link.pending_stop_cops, HashSet::from([101]));
+    assert!(link.cancelled_cops.is_empty());
+}
+
+/// An unmarked stop, and a marked item that is not a stop, leave
+/// `pending_stop_cops` alone.
+#[test]
+fn dequeuing_an_unmarked_stop_or_a_marked_non_stop_keeps_pending_stop_cops() {
+    let mut link = seeded_link(1);
+    link.pending_stop_cops = HashSet::from([100]);
+    link.cancelled_cops.insert(200);
+
+    assert!(!take_queued_cancel_mark(&mut link, 100, true));
+    assert!(take_queued_cancel_mark(&mut link, 200, false));
+
+    assert_eq!(link.pending_stop_cops, HashSet::from([100]));
 }

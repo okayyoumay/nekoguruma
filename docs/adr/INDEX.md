@@ -86,7 +86,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-082](ADR-082-client-filters-imply-sole-channel-ownership.md) | `client_filters` Non-Empty Implies Sole Channel Ownership — No Orphaned-Filter Teardown Needed | Accepted | `j2534-0404-service` rpc_link |
 | [ADR-083](ADR-083-tester-present-send-type-and-interval-unit-conversion.md) | CP_TesterPresentSendType Software Idle Mode, and CP_TesterPresentTime Unit Conversion | Accepted | `j2534-0404-service` service, service_params, comparam_id, rpc_primitive, events, rpc_link, rpc_misc |
 | [ADR-084](ADR-084-tester-present-immediate-first-send.md) | CP_TesterPresentSendType=1 Sends Its First Frame Immediately on Arm/Re-arm | Accepted | `j2534-0404-service` service, events, rpc_primitive |
-| [ADR-085](ADR-085-copstopcomm-transmits-non-empty-cop-data.md) | CoptStopcomm Non-Empty cop_data Transmits a Final Fire-and-Forget Message | Accepted (the stop cancels the link's other primitives when it completes, ADR-536) | `j2534-0404-service` service, rpc_primitive, events |
+| [ADR-085](ADR-085-copstopcomm-transmits-non-empty-cop-data.md) | CoptStopcomm Non-Empty cop_data Transmits a Final Fire-and-Forget Message | Accepted (the stop cancels the link's other primitives when it completes, ADR-536; the `stop_comm_pending` amendment superseded by ADR-541) | `j2534-0404-service` service, rpc_primitive, events |
 | [ADR-086](ADR-086-connection-generation-distinguishes-reconnect-from-continuous-connection.md) | `connect_generation` Distinguishes a Same-Channel Reconnect from a Continuous Connection | Accepted (amended by ADR-100) | `j2534-0404-service` service, rpc_link, rpc_primitive, events |
 | [ADR-087](ADR-087-copstopcomm-final-message-receive-phase.md) | CoptStopcomm's Final Message Gains a Bounded, Non-Cancellable Receive Phase | Accepted (amends ADR-085; amended by ADR-100; the note that the chunked request-time sleep leaves send-receive timing unchanged is corrected by ADR-528) | `j2534-0404-service` service, rpc_primitive, events |
 | [ADR-088](ADR-088-tester-present-reqrsp-response-discard.md) | CP_TesterPresentReqRsp Discards the ECU's Tester-Present Response | Accepted (amended twice; mode-0 scoping superseded by ADR-093; extended by ADR-099; precedence rule superseded by ADR-100; the end of the discard window of a send that expects an answer superseded by ADR-419) | `j2534-0404-service` service, events |
@@ -528,8 +528,9 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-536](ADR-536-copt-stopcomm-cancels-the-links-other-primitives-when-it-completes.md) | PDU_COPT_STOPCOMM Cancels the Link's Other Primitives When It Completes | Accepted (Decision item 2's TP2.0 broadcast-periodic exception and item 4 superseded by ADR-538: the completed stop stops and cancels it too, and a start it marked is not reserved) | `j2534-0404-service` rpc_primitive, events, events_j1939_claim; amends ADR-002, ADR-085, ADR-180 Decision 24; partly supersedes ADR-528 |
 | [ADR-537](ADR-537-the-server-reads-and-discards-for-a-bounded-time-before-it-drops-an-http-connection.md) | The Server Reads and Discards for a Bounded Time Before It Drops an HTTP Connection | Accepted | `crates/server`, `crates/server/docs/ngr-server.md`, `crates/ngr-server-harness`; extends ADR-468 item 5 |
 | [ADR-538](ADR-538-a-completed-copt-stopcomm-ends-the-links-tp20-broadcast-periodic-too.md) | A Completed PDU_COPT_STOPCOMM Ends the Link's TP2.0 Broadcast Periodic Too | Accepted | `j2534-0404-service` (`events.rs`), `docs/j2534-0404-architecture.md`, `docs/rpc-api-guide.md`; amends ADR-536 Decision item 2, supersedes its item 4 |
-| [ADR-539](ADR-539-a-second-copt-startcomm-is-refused-while-one-is-in-progress.md) | A Second PDU_COPT_STARTCOMM Is Refused While One Is in Progress | Accepted | `j2534-0404-service` (`service.rs`, `rpc_primitive.rs`), `docs/rpc-api-guide.md`, `docs/j2534-0404-architecture.md` |
+| [ADR-539](ADR-539-a-second-copt-startcomm-is-refused-while-one-is-in-progress.md) | A Second PDU_COPT_STARTCOMM Is Refused While One Is in Progress | Superseded by ADR-541 | `j2534-0404-service` (`service.rs`, `rpc_primitive.rs`), `docs/rpc-api-guide.md`, `docs/j2534-0404-architecture.md` |
 | [ADR-540](ADR-540-the-job-guards-check-the-owner-of-every-lock-file.md) | The Job Guards Check the Owner of Every Lock File | Accepted | design 6.7, 8.8, `ngr-library-resolver` (`writability`), `agent` (`guards`, `installation`, `vci_shell`); answers ADR-535's Consequence on lock files of another owner |
+| [ADR-541](ADR-541-start-com-primitive-queues-start-and-stop-instead-of-refusing-them.md) | StartComPrimitive Queues a Start or a Stop Instead of Refusing It for the Link's State | Accepted | `j2534-0404-service` rpc_primitive, events, events_j1939_claim, rpc_link; supersedes ADR-539 and the `stop_comm_pending` amendment of ADR-085 |
 
 ## Status Legend
 
@@ -563,7 +564,7 @@ the predecessor repository these ADRs came from.
 - ADR-053 (an executing send-receive stops at its next wait on a cancel, ADR-528)
 - ADR-058
 - ADR-059
-- ADR-085 (the stop cancels the link's other primitives when it completes, ADR-536)
+- ADR-085 (the stop cancels the link's other primitives when it completes, ADR-536; the `stop_comm_pending` amendment superseded by ADR-541)
 - ADR-086
 - ADR-087 (the note that the chunked request-time sleep leaves send-receive timing unchanged is corrected by ADR-528)
 - ADR-111
@@ -580,7 +581,8 @@ the predecessor repository these ADRs came from.
 - ADR-528 (the last Consequence superseded by ADR-536, which also settles the transmit-buffer question)
 - ADR-536 (Decision item 2's TP2.0 broadcast-periodic exception and item 4 superseded by ADR-538: the completed stop stops and cancels it too, and a start it marked is not reserved)
 - ADR-538
-- ADR-539
+- ADR-539 (superseded by ADR-541)
+- ADR-541
 
 ### Response Matching & Binding
 - ADR-003

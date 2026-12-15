@@ -67,7 +67,7 @@ fn link_with_a_live_broadcast_periodic() -> LogicalLinkState {
         raw_mode: false,
         checksum_mode: false,
         connect_generation: 1,
-        stop_comm_pending: false,
+        pending_stop_cops: HashSet::new(),
         stop_comm_deferred_cancels: None,
         channel_key: Some(HEBP_CHANNEL_KEY),
         pin_select: None,
@@ -142,7 +142,6 @@ pub(super) async fn ctx_with_a_live_broadcast_periodic() -> ChannelPollCtx {
             dispatched: true,
             transmits: true,
             is_send_recv: true,
-            start_comm: false,
             cop_tag: None,
         },
     );

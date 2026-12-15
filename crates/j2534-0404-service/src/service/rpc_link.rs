@@ -2542,7 +2542,7 @@ impl J2534Service {
                 // D.6's own "ignored when RawMode is OFF" rule.
                 checksum_mode,
                 connect_generation: 0,
-                stop_comm_pending: false,
+                pending_stop_cops: HashSet::new(),
                 stop_comm_deferred_cancels: None,
                 channel_key: None,
                 pin_select: pin_selection.map(|(_, _, pin_select)| pin_select),
@@ -7365,7 +7365,7 @@ impl J2534Service {
             link.channel_id = None;
             link.connected = false;
             link.comm_started = false;
-            link.stop_comm_pending = false;
+            link.pending_stop_cops.clear();
             link.stop_comm_deferred_cancels = None;
             // Physical resource locks are tied to the connection; release them so other
             // CLLs are not permanently blocked while this CLL is offline.
@@ -9238,7 +9238,7 @@ mod tests {
             raw_mode: false,
             checksum_mode: false,
             connect_generation: 0,
-            stop_comm_pending: false,
+            pending_stop_cops: HashSet::new(),
             stop_comm_deferred_cancels: None,
             channel_key: None,
             pin_select: None,

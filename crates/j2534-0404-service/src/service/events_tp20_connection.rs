@@ -486,6 +486,333 @@ pub(in crate::service) fn quarantine_tp20_connection_for_orphaned_write_back(
     });
 }
 
+/// Closes `conn`, an `Established` active TP2.0 connection of `cll_handle`: stops
+/// the link's repeat slots, issues the best-effort native teardown and
+/// quarantines the connection's RX-ID until the device's delayed loss
+/// indication releases it. Shared by a completing `PDU_COPT_STOPCOMM` and by a
+/// `PDU_COPT_STARTCOMM` that restarts the connection (ADR-541).
+///
+/// `chans` is the caller's held `shared_channels` guard, held across the whole
+/// sequence (see the comment below); `conn` is the connection the caller took
+/// off the link.
+pub(super) async fn teardown_tp20_active_connection(
+    cll_handle: u32,
+    connect_generation: u64,
+    conn: Tp20Connection,
+    chans: &mut HashMap<ChannelKey, SharedChannel>,
+    ctx: &ChannelPollCtx,
+) {
+    // Codex review finding (PR #97): a repeat message slot started
+    // while this connection was live still carries the connection's
+    // fixed TX-ID baked into its payload -- unlike an ordinary
+    // ComPrimitive, PDU_IOCTL_STOP_REPEAT_MESSAGE is not tied to
+    // `comm_started`, so it would otherwise keep autonomously
+    // retransmitting that now-stale TX-ID as raw traffic after this
+    // connection tears down. Stop this CLL's own repeat slots first,
+    // mirroring the existing `stop_repeat_slots_for_cll`/
+    // `record_leaked_repeat_slots` best-effort shape (ADR-180 Decision
+    // 10's own precedent), before issuing the native connection
+    // teardown below. `stop_repeat_slots_for_cll` itself only acquires
+    // `logical_links` and `api` (never `shared_channels`, see its own
+    // doc comment), so calling it here while `chans` is already held is
+    // safe and does not invert the lock order.
+    let failed = stop_repeat_slots_for_cll(cll_handle, connect_generation, ctx).await;
+    // `push_leaked_repeat_slots` (Fix I), not `record_leaked_repeat_slots`:
+    // `chans` is already held by this caller above -- `record_leaked_
+    // repeat_slots` acquires `shared_channels` itself internally, which
+    // would self-deadlock against the guard already held here (this
+    // repo's mutexes are not reentrant).
+    push_leaked_repeat_slots(chans, ctx.channel_id, failed);
+    // `api` nested under the still-held `chans` (Fix I): the native
+    // teardown must also complete before `chans` releases below, or a
+    // repeat-slot START arriving in the gap between releasing `chans`
+    // and this native call could still interleave with the connection
+    // tearing down.
+    let channel_id = ctx.channel_id;
+    let requested_rx_id = conn.requested_rx_id;
+    // A closed channel has no connection left to tear down (ADR-524).
+    // The guard drops at the end of this `if`, still before `chans`.
+    if let Ok(mut api) = ctx.api.lock().await
+        && let Err(err) = api
+            .call(move |api| api.tp20_teardown_connection(channel_id, requested_rx_id))
+            .await
+    {
+        warn!(
+            cll_handle,
+            requested_rx_id = conn.requested_rx_id,
+            %err,
+            "best-effort TP2.0 IOCTL_TEARDOWN_CONNECTION failed (closing the connection) -- \
+             leaked native connection slot is an accepted residual (ADR-188 Consequences)"
+        );
+    }
+    // Codex review fix (PR #97, round 14, corrected round 17, reverted
+    // round 21): `IOCTL_TEARDOWN_CONNECTION` is non-blocking -- the
+    // device's own delayed `CONNECTION_LOST` confirmation for
+    // `conn.requested_rx_id` can still arrive well after this call
+    // returns. Without a quarantine entry here, a promptly-issued new
+    // `CoptStartcomm` proposing the SAME rx_id (nothing prevents it --
+    // `tp20_connections` already has no entry for this rx_id, since
+    // `run_tp20_connection_request`'s own success path already removed
+    // it when this connection first established) could register its
+    // own pending entry before that stale indication drains, letting
+    // `deliver_tp20_connection_indication` misattribute this
+    // teardown's own delayed confirmation to the NEW request -- the
+    // same class of bug Fix J/K's quarantine mechanism already closes
+    // for the LOCAL-abandonment paths, reached here via a normal,
+    // successful StopComm instead. Quarantining (vacant-only insert,
+    // the same helper Fix K's write-back arm uses) blocks any new
+    // request against this rx_id until the delayed indication actually
+    // arrives and releases it, exactly like an abandoned entry already
+    // does.
+    //
+    // Deliberately UNCONDITIONAL, not gated on whether the teardown
+    // call above succeeded (Codex review finding, PR #97, round 21):
+    // round 17 (Fix V) gated this on teardown success, reasoning that a
+    // synchronous failure means the device never received this
+    // teardown at all, so no delayed indication would ever arrive.
+    // Round 21 identified the same race rounds 19-20 already forced a
+    // revert for at `best_effort_teardown_on_abandon`'s own call
+    // sites: the device may have independently and spontaneously lost
+    // this connection (ADR-188's own "no ongoing monitoring for a
+    // later spontaneous loss once established" residual) before this
+    // deliberate teardown ever ran, in which case the call fails
+    // precisely BECAUSE a stale `CONNECTION_LOST` indication may
+    // already be queued, not because none is coming -- skipping the
+    // quarantine then risks the exact same misattribution race this
+    // fix exists to prevent. Reverted to Fix R's original unconditional
+    // insert, accepting the same leaked-native-slot residual this
+    // call's own log message already documents (`ADR-188` Consequences)
+    // as the uniform behavior across every quarantine call site in this
+    // mechanism.
+    if let Some(sc) = chans
+        .values_mut()
+        .find(|sc| sc.channel_id == ctx.channel_id)
+    {
+        quarantine_tp20_connection_for_orphaned_write_back(
+            conn.requested_rx_id,
+            cll_handle,
+            connect_generation,
+            &mut sc.tp20_connections,
+        );
+    }
+}
+
+/// Disarms `conn`, the passive TP2.0 listener of `cll_handle` in whichever phase
+/// it is in (ADR-190 section 4), reversing `arm_tp20_passive_listener`. Shared
+/// by a completing `PDU_COPT_STOPCOMM` and by a `PDU_COPT_STARTCOMM` that
+/// restarts the listener (ADR-541).
+///
+/// `chans` is the caller's held `shared_channels` guard; `conn` is the
+/// connection the caller took off the link.
+pub(super) async fn disarm_tp20_passive_listener(
+    cll_handle: u32,
+    connect_generation: u64,
+    conn: Tp20Connection,
+    chans: &mut HashMap<ChannelKey, SharedChannel>,
+    ctx: &ChannelPollCtx,
+) {
+    // `chans` is held by the caller (the same outermost-first discipline the
+    // active teardown above documents), so steps 1-4 run as one unbroken
+    // sequence.
+    let rx_id_passive = conn.requested_rx_id;
+    let was_established = conn.phase == Tp20ConnectionPhase::Established;
+    // An established passive connection's repeat slot would otherwise keep
+    // autonomously retransmitting the now-stale peer TX-ID, across the disarm
+    // and into whatever establishes on this rx_id next. Mirrors the active
+    // teardown's stop-before-teardown ordering and
+    // `deliver_tp20_connection_indication_once`'s fix for the passive `Lost`
+    // outcome (ADR-190's Correction paragraph): stop first, so a still-running
+    // slot cannot transmit while the native config-clear/teardown below is in
+    // flight.
+    if was_established {
+        let failed = stop_repeat_slots_for_cll(cll_handle, connect_generation, ctx).await;
+        push_leaked_repeat_slots(chans, ctx.channel_id, failed);
+    }
+    let config_cleared;
+    {
+        // Step 1: best-effort clear native config, `TP2_0_IDENTIFER`
+        // first -- before anything else runs (stops the device from
+        // accepting any further inbound connection before service-side
+        // state changes; reversing the order would open a window where
+        // the device accepts a fresh, now-orphan connection between
+        // service-side teardown and the native config actually
+        // clearing).
+        let channel_id = ctx.channel_id;
+        match ctx.api.lock().await {
+            // A closed channel keeps no native config and no connection
+            // (ADR-524).
+            Err(_) => config_cleared = true,
+            Ok(mut api) => {
+                config_cleared = api
+                    .call(move |api| {
+                        best_effort_disarm_tp20_passive_native_config(api, channel_id, cll_handle)
+                    })
+                    .await;
+                // Step 2: best-effort TEARDOWN_CONNECTION, only if this
+                // passive slot is currently Established (spec-available per
+                // Table 79/81, unlike active REQUEST_CONNECTION).
+                if was_established
+                    && let Err(err) = api
+                        .call(move |api| api.tp20_teardown_connection(channel_id, rx_id_passive))
+                        .await
+                {
+                    warn!(
+                        cll_handle,
+                        rx_id_passive,
+                        %err,
+                        "best-effort TP2.0 IOCTL_TEARDOWN_CONNECTION on passive disarm \
+                         (PDU_COPT_STOPCOMM, or a PDU_COPT_STARTCOMM that restarts the listener) failed -- leaked native connection slot is an accepted \
+                         residual (ADR-190 Consequences), or the whole call is spec-ambiguous on a \
+                         real adapter and self-heals via the maintenance timeout"
+                    );
+                }
+            }
+        }
+    }
+    // Steps 3-4: unconditionally mark the persistent routing entry
+    // abandoned (never removed -- ADR-188 rounds 19-21's quarantine
+    // convention) and clear the exclusivity token. `was_established`/
+    // `config_cleared` additionally gate a bounded release deadline for
+    // the never-`Established` case (ADR-190's Correction paragraph,
+    // Codex review finding, P1, PR #99) -- see `quarantine_tp20_
+    // passive_slot_on_disarm`'s own doc comment.
+    if let Some(sc) = chans
+        .values_mut()
+        .find(|sc| sc.channel_id == ctx.channel_id)
+    {
+        quarantine_tp20_passive_slot_on_disarm(rx_id_passive, sc, was_established, config_cleared);
+    }
+}
+
+/// Outcome of [`close_tp20_connection_for_restart`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tp20RestartClose {
+    /// The open connection (if any) is closed and its RX-ID quarantine
+    /// released: the restarting start may request or arm again.
+    Ready,
+    /// `cll_handle` went stale (disconnected/reconnected) meanwhile.
+    Stale,
+    /// The restarting primitive was cancelled (its cancel mark, or its link's
+    /// teardown) while the wait ran (ADR-528).
+    Cancelled,
+    /// The delayed loss indication did not release the quarantine within
+    /// [`TP20_CONNECTION_TIMEOUT_MS`].
+    TimedOut,
+    /// A hard channel error ended the wait; `handle_channel_hard_error` has
+    /// already reported it.
+    HardError,
+}
+
+/// Closes the TP2.0 connection a started link still has open, for a
+/// `PDU_COPT_STARTCOMM` that runs again on that link (ADR-541): an active
+/// `Established` connection is torn down and a passive listener disarmed,
+/// each through the same helper a completing `PDU_COPT_STOPCOMM` uses. A link
+/// with no open connection, or an active one that is not `Established`, has
+/// nothing to close.
+///
+/// The close leaves the connection's RX-ID quarantined until the device's
+/// delayed loss indication (or, for a passive listener that never
+/// established, the idle-release deadline) releases it, and a request or arm
+/// proposing it is refused meanwhile. This waits, driving `poll_rx` as the
+/// connection request does, until this link's own quarantine entry is gone, the
+/// restarting primitive `cop_handle` is cancelled (ADR-528), or
+/// [`TP20_CONNECTION_TIMEOUT_MS`] elapses.
+pub(super) async fn close_tp20_connection_for_restart(
+    cop_handle: u32,
+    cll_handle: u32,
+    connect_generation: u64,
+    ctx: &ChannelPollCtx,
+) -> Tp20RestartClose {
+    let quarantined_rx_id = {
+        let mut chans = ctx.service.shared_channels.lock().await;
+        let conn = {
+            let mut links = ctx.logical_links.lock().await;
+            match links.get_mut(&cll_handle).filter(|l| {
+                l.channel_id == Some(ctx.channel_id) && l.connect_generation == connect_generation
+            }) {
+                Some(link) => link.tp20_connection.take(),
+                None => return Tp20RestartClose::Stale,
+            }
+        };
+        match conn {
+            Some(conn) if conn.passive => {
+                disarm_tp20_passive_listener(cll_handle, connect_generation, conn, &mut chans, ctx)
+                    .await;
+                Some(conn.requested_rx_id)
+            }
+            Some(conn) if conn.phase == Tp20ConnectionPhase::Established => {
+                teardown_tp20_active_connection(
+                    cll_handle,
+                    connect_generation,
+                    conn,
+                    &mut chans,
+                    ctx,
+                )
+                .await;
+                Some(conn.requested_rx_id)
+            }
+            _ => None,
+        }
+    };
+    let Some(rx_id) = quarantined_rx_id else {
+        return Tp20RestartClose::Ready;
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(TP20_CONNECTION_TIMEOUT_MS);
+    let poll_interval = Duration::from_millis(POLL_INTERVAL_MS);
+    loop {
+        let (still_on_this_channel, still_quarantined) = {
+            let chans = ctx.service.shared_channels.lock().await;
+            let links = ctx.logical_links.lock().await;
+            let still_on_this_channel = links.get(&cll_handle).is_some_and(|l| {
+                l.channel_id == Some(ctx.channel_id) && l.connect_generation == connect_generation
+            });
+            let still_quarantined = chans
+                .values()
+                .find(|sc| sc.channel_id == ctx.channel_id)
+                .and_then(|sc| sc.tp20_connections.get(&rx_id))
+                .is_some_and(|entry| {
+                    entry.abandoned
+                        && entry.cll_handle == cll_handle
+                        && entry.connect_generation == connect_generation
+                });
+            (still_on_this_channel, still_quarantined)
+        };
+        if !still_on_this_channel {
+            return Tp20RestartClose::Stale;
+        }
+        if !still_quarantined {
+            return Tp20RestartClose::Ready;
+        }
+        if cop_must_stop(ctx, cll_handle, cop_handle).await {
+            return Tp20RestartClose::Cancelled;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Tp20RestartClose::TimedOut;
+        }
+        run_detached_registrant_maintenance(ctx).await;
+        release_idle_passive_slots(ctx).await;
+        tokio::time::sleep(poll_interval).await;
+        if !poll_rx(ctx).await.is_ok() {
+            return Tp20RestartClose::HardError;
+        }
+    }
+}
+
+/// Sets `link`'s TP2.0 connection state to a fresh `Requested` attempt for
+/// `params`.
+pub(super) fn mark_tp20_connection_requested(
+    link: &mut LogicalLinkState,
+    params: &Tp20ConnectionParams,
+) {
+    link.tp20_connection = Some(Tp20Connection {
+        requested_rx_id: u32::from(params.rx_id_proposal),
+        established_tx_id: None,
+        phase: Tp20ConnectionPhase::Requested,
+        passive: false,
+    });
+}
+
 /// Drives SAE J2534-2 clause 19's connection-request lifecycle (ADR-188
 /// Decision item 2, steps 2-5) for `cll_handle`: packs and issues
 /// `IOCTL_REQUEST_CONNECTION`, registers this attempt in the physical
@@ -498,7 +825,7 @@ pub(in crate::service) fn quarantine_tp20_connection_for_orphaned_write_back(
 /// `Lost(1)`, the timeout reason byte, clause 19.4.4 Table 81).
 ///
 /// Unlike `run_j1939_claim_loop`, this function does not check
-/// `cancelled_cops`/`stop_comm_pending` mid-wait (documented residual, see
+/// `cancelled_cops`/`pending_stop_cops` mid-wait (documented residual, see
 /// this module's own doc comment) -- a `CancelComPrimitive` or
 /// `PDU_COPT_STOPCOMM` racing an in-flight request still resolves once the
 /// bounded wait above completes.

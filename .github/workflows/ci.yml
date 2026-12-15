@@ -243,11 +243,6 @@ jobs:
       - if: github.event_name == 'pull_request'
         shell: bash
         run: cargo nextest run -p j2534-0404-service --locked --profile ci-windows --test agent_restart_end_to_end
-      # TEMPORARY (reverted before merge): the J2534 Web API acquisition check on Windows, which
-      # pull requests otherwise leave out.
-      - if: github.event_name == 'pull_request'
-        shell: bash
-        run: cargo nextest run -p j2534-0404-service --locked --profile ci-windows --test web_api_acquisition_check
       # The agent's Windows device-mode key as a service account (ADR-507): the runs above skip
       # this test, which needs `NGR_TEST_WINDOWS_SERVICE_ACCOUNT=1` and an elevated account (the
       # runner's). It creates a service under `NT SERVICE\<name>`, runs the agent through it twice

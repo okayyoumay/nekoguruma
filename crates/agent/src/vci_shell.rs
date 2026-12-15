@@ -704,8 +704,9 @@ mod tests {
 
     /// The installation's `lock_owners` reach the guards of the default directory, of an
     /// installed `lock_dir` and of a debug `--locks` directory alike, and none listed leaves the
-    /// default (the system and the process user) (ADR-540).
-    #[cfg(unix)]
+    /// default (the system and the process user) (ADR-540). The default directory is found
+    /// through the state-root override, which only a debug build reads.
+    #[cfg(all(unix, debug_assertions))]
     #[test]
     fn the_listed_lock_owners_reach_the_directory_the_guards_take() {
         let temp = tempfile::tempdir().unwrap();

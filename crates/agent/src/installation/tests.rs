@@ -581,13 +581,15 @@ fn d15_the_first_problem_in_the_fixed_order_decides() {
         "lock_owners",
     ];
     let pem = format!("{:?}", root_pem());
+    // An absolute path on every platform: `/x` is relative on Windows.
+    let dir = toml::Value::String(std::env::temp_dir().to_str().unwrap().to_owned()).to_string();
     let good = [
         "\"device\"",
         "\"http://127.0.0.1:1\"",
         pem.as_str(),
         "\"local\"",
         "\"auto\"",
-        "\"/x\"",
+        dir.as_str(),
         "[]",
     ];
     for first in 0..keys.len() {

@@ -1,7 +1,7 @@
 # ADR-529: The Database Tests Copy a Template Cluster Made Once per Installation
 
 **Date:** 2026-12-09
-**Status:** Accepted (items 1 and 3 refined by ADR-530: the template has 1 MB WAL segments and only the `postgres` database)
+**Status:** Accepted (items 1 and 3 refined by ADR-530: the template has 1 MB WAL segments and only the `postgres` database; item 1's key refined by ADR-542: the binaries' size and modification time instead of `initdb --version`)
 **Affects:** `crates/ngr-server-harness` (`postgres.rs`), the server's database tests (`crates/server/tests/postgres/`), the hardware checks that start a server; refines ADR-458 item 9
 
 ## Context

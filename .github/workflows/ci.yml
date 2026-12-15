@@ -233,7 +233,14 @@ jobs:
       # The server's database tests run eight at a time, more than the rest, since much of their
       # time goes to waiting on the processes they start (`ci-windows-server` in .config/nextest.toml).
       - shell: bash
-        run: cargo nextest run --workspace --locked $EXCLUDE --profile ci-windows-server -E "$SERVER_DB_TESTS"
+        run: |
+          mkdir -p "$RUNNER_TEMP/pg-phases"
+          NGR_TEST_PG_PHASES="$(cygpath -w "$RUNNER_TEMP/pg-phases")" cargo nextest run --workspace --locked $EXCLUDE --profile ci-windows-server -E "$SERVER_DB_TESTS"
+      # MEASUREMENT ONLY (reverted before merge): the harness's per-phase totals.
+      - if: always()
+        shell: bash
+        run: |
+          cat "$RUNNER_TEMP"/pg-phases/*.txt | awk '{s[$1]+=$2; n[$1]++} END {for (p in s) printf "%s: %d tests, %.1f s total, %.3f s mean\n", p, n[p], s[p], s[p]/n[p]}' | tee -a "$GITHUB_STEP_SUMMARY"
       - shell: bash
         run: cargo nextest run --workspace --locked $EXCLUDE --profile ci-windows -E "not package(agent) & not ($SERVER_DB_TESTS)"
       # On pull requests the run above leaves j2534-0404-service out, but its restart end to end is

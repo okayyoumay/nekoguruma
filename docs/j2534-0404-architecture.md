@@ -684,7 +684,7 @@ findings and loads it.
 | Type | Behaviour |
 |------|-----------|
 | `CoptSendrecv` | Transmit a request and run its receive phase; cyclic send / multi-response receive via `PDU_COP_CTRL_DATA` (ADR-053) |
-| `CoptStartcomm` | Start communication (init sequence + tester-present setup); refused with `PDU_ERR_RESOURCE_BUSY` while another start on the link is queued or executing and not cancelled (ADR-539) |
+| `CoptStartcomm` | Start communication (init sequence + tester-present setup); queued whatever the link's start state; on a started link it runs again and the link stays started (ADR-541) |
 | `CoptStopcomm` | Stop communication and tester-present; when it completes, cancel the link's other primitives, queued and executing, and stop and cancel its TP2.0 broadcast periodic (ADR-536, ADR-538) |
 | `CoptDelay` | Sleep for N milliseconds |
 | `CoptUpdateparam` | Promote Working params → Active and apply to hardware |
@@ -1058,7 +1058,8 @@ struct LogicalLinkState {
     connect_generation: u64,                       // bumped by finalize_connected_link on every ConnectComLogicalLink,
                                                     // including a same-channel reconnect; distinguishes a reconnect
                                                     // from a continuous connection when channel_id matches again (ADR-086)
-    stop_comm_pending: bool,                       // true while a CoptStopcomm is in flight (ADR-085 amendment)
+    pending_stop_cops: HashSet<u32>,               // admitted CoptStopcomm handles not yet ended; a stop is pending
+                                                    // while not empty (ADR-541)
     channel_key: Option<ChannelKey>,               // (hw_protocol_id, baud_rate, pin_select, fd_data_phase_rate)
                                                     // (ADR-156; widened to a 4-tuple by ADR-158's PR #30 Correction)
     pin_select: Option<u32>,                       // ADR-156: Some(0x0000PPSS) for a SAE J2534-2 clause 6

@@ -1,7 +1,7 @@
 # ADR-539: A Second PDU_COPT_STARTCOMM Is Refused While One Is in Progress
 
 **Date:** 2026-12-14
-**Status:** Accepted
+**Status:** Superseded by ADR-541
 **Affects:** `crates/j2534-0404-service` (`service.rs`: `CopEntry::start_comm`;
 `rpc_primitive.rs`: the `CoptStartcomm` arm of `StartComPrimitive`; `tests/grpc_mock/j1939.rs`),
 `docs/rpc-api-guide.md`, `docs/j2534-0404-architecture.md`,

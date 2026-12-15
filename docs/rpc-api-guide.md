@@ -907,24 +907,29 @@ the same way `COPT_SENDRECV` rejects it. `COPT_STOPCOMM` with empty
 transmitted for a response to answer.
 
 `comm_started` stays `true` for the CLL's entire stop-comm sequence (not
-just the periodic-message teardown), so a SECOND `COPT_STOPCOMM` call on the
-same CLL while the first is still queued or executing is now rejected
-synchronously with `FAILED_PRECONDITION` ("a CoptStopcomm is already in
-progress for this ComLogicalLink"), instead of being accepted and racing the
-first (ADR-085 amendment). A `COPT_STOPCOMM` issued after the CLL's
-stop-comm sequence has fully completed and returned to
-`PDU_CLLST_ONLINE` is unaffected.
+just the periodic-message teardown). A second `COPT_STOPCOMM` issued while
+the first is still queued or executing is accepted and queued, as ISO 22900-2
+(2022 edition 8.4.17.2) places every started primitive in the queue: when the
+first stop completes it cancels the link's other primitives, so the second
+ends `PDU_COPST_CANCELLED`; if the first is cancelled before it completes, the
+second runs as any stop does (ADR-541). A `COPT_STOPCOMM` on a CLL whose
+communication was never started is still rejected with
+`PDU_ERR_CLL_NOT_STARTED`.
 
-`COPT_STARTCOMM` has the same guard (ADR-539): while an earlier
-`COPT_STARTCOMM` on the same CLL is still queued or executing, a second one
-is rejected synchronously with `FAILED_PRECONDITION` and
-`PDU_ERR_RESOURCE_BUSY` ("a CoptStartcomm is already in progress for this
-ComLogicalLink"), on every protocol, and the first one runs undisturbed (on an
-SAE J1939 link, its address claim included). A start the client has cancelled
-with `CancelComPrimitive` no longer counts, even while a suspended TX queue
-still holds it: it ends `PDU_COPST_CANCELLED` without running, and the new
-start runs after it. Once a start has completed, a further one is rejected
-with `PDU_ERR_CLL_CONNECTED` as before.
+`COPT_STARTCOMM` is accepted whatever the CLL's start state (ADR-541): a
+start issued while another is queued or executing, or after communication
+has started, is queued like any primitive. When it executes on a CLL whose
+communication is already started, it runs again on every protocol and the CLL
+stays `PDU_CLLST_COMM_STARTED`, with no second link status item: SAE J1939
+claims its address again by `CP_J1939AddressNegotiationRule`, the newer claim
+replacing the older one; CAN, ISO 15765 and J1850 send the optional message;
+K-Line initializes again; TP2.0 closes the link's channel and requests or arms
+it again, first waiting, for at most the TP2.0 connection timeout, until the
+closed channel's receive identifier is released (`PDU_ERR_EVT_INIT_ERROR` if
+it is not). A start that fails or is cancelled on a started CLL leaves it
+started; only a completed stop, a disconnect or a loss of communication leaves
+that state. A start or stop queued behind a stop ends `PDU_COPST_CANCELLED`
+when that stop completes.
 
 `COPT_UPDATEPARAM` also promotes the Working UniqueRespIdTable to Active
 (`J2534Service::promote_unique_resp_id_table`), reconciling ISO15765

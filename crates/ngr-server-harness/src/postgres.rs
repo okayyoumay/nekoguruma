@@ -48,7 +48,6 @@ impl TestPostgres {
     /// Creates and starts a cluster. Panics, naming what it looked for, when PostgreSQL is
     /// missing or does not start.
     pub fn start() -> TestPostgres {
-        let t_find = std::time::Instant::now();
         let bin = find_bin();
         #[cfg(unix)]
         let run_as = root_identity();
@@ -74,8 +73,6 @@ impl TestPostgres {
             #[cfg(unix)]
             run_as,
         );
-        measure_phase("find", t_find);
-        let t_copy = std::time::Instant::now();
         copy_tree(
             &template.data(),
             &dir.path().join("data"),
@@ -92,8 +89,6 @@ impl TestPostgres {
             run_as,
             running: false,
         };
-        measure_phase("copy", t_copy);
-        let t_start = std::time::Instant::now();
         // A free port is only known to be free for a moment; try again when another process
         // takes it before the server binds.
         let mut last = String::new();
@@ -103,7 +98,6 @@ impl TestPostgres {
             match pg.pg_ctl(&["start", "-w", "-t", "60", "-l"], Some(&pg.log_path())) {
                 Ok(()) => {
                     pg.running = true;
-                    measure_phase("start", t_start);
                     return pg;
                 }
                 Err(message) => last = message,
@@ -774,20 +768,4 @@ fn root_identity() -> Option<(u32, u32)> {
              to run it as: run the tests as an ordinary user"
         ),
     }
-}
-
-/// MEASUREMENT ONLY (reverted before merge): appends a phase's time to a file of this process's
-/// own in `NGR_TEST_PG_PHASES`, when set.
-fn measure_phase(phase: &str, since: std::time::Instant) {
-    let Some(dir) = std::env::var_os("NGR_TEST_PG_PHASES") else {
-        return;
-    };
-    use std::io::Write as _;
-    let path = Path::new(&dir).join(format!("{}.txt", std::process::id()));
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .expect("open the phase file");
-    writeln!(f, "{phase} {:.6}", since.elapsed().as_secs_f64()).expect("write the phase file");
 }

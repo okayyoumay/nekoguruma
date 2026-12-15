@@ -272,6 +272,23 @@ impl LockDir {
         }
     }
 
+    /// The directory with the installation's `lock_owners` trusted besides the system's accounts
+    /// and the process's own, as [`resolve_lock_dir`] gives them, for a directory named another
+    /// way (a debug build's `--locks`). An empty list keeps the default.
+    ///
+    /// # Errors
+    ///
+    /// When the process's account cannot be read (Windows).
+    pub fn trusting(
+        mut self,
+        lock_owners: &[ngr_library_resolver::TrustedOwner],
+    ) -> Result<Self, LockDirError> {
+        if !lock_owners.is_empty() {
+            self.owners = Some(LockOwners::with_listed(lock_owners).map_err(LockDirError::Owners)?);
+        }
+        Ok(self)
+    }
+
     /// What the guards may do about a missing directory.
     pub(crate) fn policy(&self) -> DirPolicy {
         if self.must_exist {
@@ -685,10 +702,9 @@ mod tests {
         )
     }
 
-    /// The installation file's `lock_dir` is used as it is, and a job's lock files are made in
-    /// it (ADR-532).
-    /// The installation's `lock_owners` reach the guards of both kinds of directory, and none
-    /// listed leaves the default (the system and the process user).
+    /// The installation's `lock_owners` reach the guards of the default directory, of an
+    /// installed `lock_dir` and of a debug `--locks` directory alike, and none listed leaves the
+    /// default (the system and the process user) (ADR-540).
     #[cfg(unix)]
     #[test]
     fn the_listed_lock_owners_reach_the_directory_the_guards_take() {
@@ -709,8 +725,44 @@ mod tests {
             LockOwners::with_listed(&listed).unwrap()
         );
         assert_ne!(resolved.owners().unwrap(), default.owners().unwrap());
+        let named = LockDir::from(temp.path().join("named"))
+            .trusting(&listed)
+            .unwrap();
+        assert_eq!(
+            named.owners().unwrap(),
+            LockOwners::with_listed(&listed).unwrap()
+        );
+        let unlisted = LockDir::from(temp.path().join("named"))
+            .trusting(&[])
+            .unwrap();
+        assert_eq!(unlisted.owners().unwrap(), default.owners().unwrap());
     }
 
+    /// The installation's `lock_owners` also reach the guards of an installed `lock_dir`
+    /// (ADR-540).
+    #[cfg(all(unix, debug_assertions))]
+    #[test]
+    fn the_listed_lock_owners_reach_an_installed_lock_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("installed-locks");
+        installer_dir(&dir);
+        let listed = [ngr_library_resolver::TrustedOwner::parse("4242").unwrap()];
+        let resolved = resolve_lock_dir_from(
+            OperatingMode::Device,
+            Some(&dir),
+            &trusting(),
+            &listed,
+            &no_var,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.owners().unwrap(),
+            LockOwners::with_listed(&listed).unwrap()
+        );
+    }
+
+    /// The installation file's `lock_dir` is used as it is, and a job's lock files are made in
+    /// it (ADR-532).
     #[cfg(debug_assertions)]
     #[test]
     fn an_installed_lock_directory_that_exists_is_used_for_the_locks() {

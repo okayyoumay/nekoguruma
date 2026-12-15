@@ -1280,7 +1280,9 @@ fn vci_shell(
     // `--locks` (a debug build only) wins; otherwise the directory `connect` resolves too
     // (ADR-532).
     let locks = match locks {
-        Some(dir) => dir.into(),
+        Some(dir) => agent::vci_shell::LockDir::from(dir)
+            .trusting(lock_owners)
+            .map_err(|error| error.to_string())?,
         None => agent::vci_shell::resolve_lock_dir(
             mode,
             installed_locks,

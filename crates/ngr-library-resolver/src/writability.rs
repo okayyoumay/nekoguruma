@@ -191,16 +191,24 @@ fn parse_uid(text: &str) -> Result<TrustedOwner, OwnerParseError> {
 
 fn parse_sid(text: &str) -> Result<TrustedOwner, OwnerParseError> {
     let error = OwnerParseError {
-        expected: "a SID in text form, S-1- and decimal parts",
+        expected: "a SID in text form: S-1-, then up to 16 decimal parts without leading zeros",
     };
     let rest = text
         .get(..4)
         .filter(|prefix| prefix.eq_ignore_ascii_case("S-1-"))
         .map(|_| &text[4..])
         .ok_or(error)?;
-    let well_formed = rest
-        .split('-')
-        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    // The form Windows prints (`ConvertSidToStringSidW`), which the owner check compares as text:
+    // an identifier authority below 2^32 and at most 15 sub-authorities, every part a u32 in
+    // decimal without leading zeros. Any other spelling could never match a file's owner.
+    let parts: Vec<&str> = rest.split('-').collect();
+    let canonical = |part: &&str| {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && (*part == "0" || !part.starts_with('0'))
+            && part.parse::<u32>().is_ok()
+    };
+    let well_formed = (1..=16).contains(&parts.len()) && parts.iter().all(canonical);
     if well_formed {
         Ok(TrustedOwner(OwnerId::Sid(format!("S-1-{rest}"))))
     } else {
@@ -306,7 +314,7 @@ impl Policy {
         }
     }
 
-    /// Adds the account the process runs as.
+    /// Adds the account the process runs as (and on Windows its token's default owner).
     fn add_process_user(&mut self) -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -315,7 +323,13 @@ impl Policy {
         }
         #[cfg(windows)]
         {
+            // A file the process creates is owned by its token's default owner, which is the
+            // user, or BUILTIN\Administrators for an elevated administrator.
             self.sids.push(windows::current_user_sid()?);
+            let owner = windows::current_owner_sid()?;
+            if !self.sids.contains(&owner) {
+                self.sids.push(owner);
+            }
             Ok(())
         }
         #[cfg(not(any(unix, windows)))]

@@ -236,7 +236,7 @@ What the installation decides for this device (design 6.2, 6.5, 6.7; ADR-494) is
 | `lock_dir` | Optional: an absolute path with no `..` component. When set, `run`, `identify` and `connect` take their VCI locks and the reprogramming slot in it; it must already be a directory, which the installer creates and the agent never does, owned by the system under directories no regular user can change ("Lock directory" under "Job guards", ADR-532, ADR-535) |
 | `lock_owners` | Optional: an array of strings, each a decimal uid on Unix or a SID (`S-1-...`) on Windows. The accounts, besides the system's and the agent's own, that may own a lock file in the lock directory: list every account an agent of the device runs as. A value of another form is refused when the file is read ("Lock file owners" under "Job guards", ADR-540) |
 
-An unknown key is refused. The first problem found decides, in a fixed order: the syntax, an unknown key, then `mode`, `server_url`, `distribution_root_pem`, `profile`, `startup` and `lock_dir`.
+An unknown key is refused. The first problem found decides, in a fixed order: the syntax, an unknown key, then `mode`, `server_url`, `distribution_root_pem`, `profile`, `startup`, `lock_dir` and `lock_owners`.
 
 **The order in `main`.** The command line is parsed (exit 2), the operational log starts, `register`'s terminal check on standard input runs (exit 2), and then the file is read, once, before the key, a lock, a worker, the communication log directory or a connection. `--mode` stays required and must equal the file's `mode` (exit 1 on a difference, with both modes named: they are fixed words). `run` and `identify` use the installed mode (no server check), which they pass to the worker; they and `connect` use the installed `lock_dir`. The other commands use the installed mode and origin: `register` takes the server from the file (`--server` is optional and must be the same origin), and `connect` compares the record's origin with the installed one (below).
 
@@ -504,7 +504,7 @@ printed, as `register` prints no argument value.
      `vci_shell::resolve_lock_dir` (ADR-532), and the `workers` directory next to the executable.
      An installation file's `lock_dir` that is not an existing directory, or that fails the owner
      check (ADR-535), is exit 1, with a fixed message; one that cannot be examined, a default directory that cannot
-     be made, or a lock-file owner set that cannot be built (the process's account unreadable, ADR-540), is exit 3. It comes after the steps above, so their statuses stand, and before the
+     be made, or, with `lock_owners` listed, a lock-file owner set that cannot be built (the process's account unreadable, ADR-540), is exit 3. It comes after the steps above, so their statuses stand, and before the
      key store, any lock a job takes, any worker and any connection;
   12. the agent key through `agent::identity::agent_key` (create once). A key this run had to
      create cannot be the registered one, so it is "register again" (the key stays, and a code can
@@ -2337,7 +2337,7 @@ is resolved, not on each take.
 bucket's) is checked for its owner right after it is opened and before it is locked, in every lock
 directory: it must belong to a system owner, to the account the agent runs as, or to an account
 the installation file lists in `lock_owners` (a uid on Unix, a SID on Windows). A file of any
-other owner fails the job with "the lock file ... is owned by ..., an account the installation
+other owner fails the take with "the lock file ... is owned by ..., an account the installation
 does not trust" (`GuardError::UntrustedOwner`; for a vehicle file `UntrustedVehicleOwner`, without
 its name); the log's text leaves out the path and the owner, which go to the `external` field.
 The guards neither wait for nor delete such a file: an administrator removes it. Agents of one

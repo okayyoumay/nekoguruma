@@ -114,7 +114,7 @@ pub(super) fn reasons(
 #[cfg(windows)]
 pub(super) use probe::WindowsProbe;
 #[cfg(windows)]
-pub(super) use probe::{current_user_sid, file_owner};
+pub(super) use probe::{current_owner_sid, current_user_sid, file_owner};
 
 #[cfg(windows)]
 #[expect(
@@ -356,8 +356,34 @@ mod probe {
 
     /// The user SID text of the current process token.
     pub(in crate::writability) fn current_user_sid() -> io::Result<String> {
+        use windows_sys::Win32::Security::{TOKEN_USER, TokenUser};
+
+        let buffer = token_information(TokenUser)?;
+        // SAFETY: the buffer holds a TOKEN_USER (the class asked for) whose SID points into the
+        // same buffer, which is alive here.
+        let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        sid_string(sid)
+    }
+
+    /// The SID text of the default owner of what the current process token creates: the user,
+    /// or for an elevated administrator BUILTIN\Administrators.
+    pub(in crate::writability) fn current_owner_sid() -> io::Result<String> {
+        use windows_sys::Win32::Security::{TOKEN_OWNER, TokenOwner};
+
+        let buffer = token_information(TokenOwner)?;
+        // SAFETY: the buffer holds a TOKEN_OWNER (the class asked for) whose SID points into the
+        // same buffer, which is alive here.
+        let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_OWNER>()).Owner };
+        sid_string(sid)
+    }
+
+    /// One class of information about the current process token, in a buffer aligned for the
+    /// structures `GetTokenInformation` writes.
+    fn token_information(
+        class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS,
+    ) -> io::Result<Vec<u64>> {
         use windows_sys::Win32::{
-            Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
+            Security::{GetTokenInformation, TOKEN_QUERY},
             System::Threading::{GetCurrentProcess, OpenProcessToken},
         };
 
@@ -372,30 +398,22 @@ mod probe {
         // SAFETY: a zero-length query only reports the required size in `needed`; it is expected
         // to fail with an insufficient-buffer error, which is ignored.
         unsafe {
-            GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut needed);
+            GetTokenInformation(token.0, class, null_mut(), 0, &mut needed);
         }
         if needed == 0 {
             return Err(io::Error::last_os_error());
         }
-        // u64 elements keep the buffer aligned for TOKEN_USER.
+        // u64 elements keep the buffer aligned for the token structures.
         let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
-        // SAFETY: the buffer is writable and at least `needed` bytes long.
+        let len = u32::try_from(buffer.len() * 8).map_err(io::Error::other)?;
+        // SAFETY: the buffer is writable and `len` bytes long, at least `needed`.
         let ok = unsafe {
-            GetTokenInformation(
-                token.0,
-                TokenUser,
-                buffer.as_mut_ptr().cast(),
-                u32::try_from(buffer.len() * 8).expect("the token buffer is a few hundred bytes"),
-                &mut needed,
-            )
+            GetTokenInformation(token.0, class, buffer.as_mut_ptr().cast(), len, &mut needed)
         };
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: on success the buffer starts with a TOKEN_USER whose SID points into the same
-        // buffer, which is alive here.
-        let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-        sid_string(sid)
+        Ok(buffer)
     }
 }
 

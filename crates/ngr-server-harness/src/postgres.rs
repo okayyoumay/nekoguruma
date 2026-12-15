@@ -10,7 +10,8 @@
 //! `initdb` runs once per PostgreSQL installation, not once per test: its output, with 1 MB WAL
 //! segments and with the `template0` and `template1` databases dropped (ADR-530), is kept as a
 //! template cluster, shut down cleanly, in a directory of the running account's own inside the
-//! temporary directory, under a name derived from the binaries' directory, their version and the
+//! temporary directory, under a name derived from the binaries' directory, the size and
+//! modification time of `initdb` and `postgres` (read without running them, ADR-542) and the
 //! account the cluster runs as, and each test starts a copy of it (ADR-529). Processes that find no
 //! template make one each in a directory of their own and rename it into place; the first rename
 //! wins and the others drop theirs, so the template that is found is always complete. Every copy
@@ -434,9 +435,38 @@ fn tool_command(
     c
 }
 
+/// The size and modification time of `initdb` and `postgres` in `bin`, which a new version or
+/// a reinstall of PostgreSQL changes. Read from the file system rather than by running
+/// `initdb --version`, so that finding the template starts no process.
+fn binaries_stamp(bin: &Path) -> String {
+    let mut stamp = String::new();
+    for tool in ["initdb", "postgres"] {
+        let path = bin.join(format!("{tool}{EXE}"));
+        let meta = std::fs::metadata(&path)
+            .unwrap_or_else(|e| panic!("cannot read the metadata of {}: {e}", path.display()));
+        let modified = meta
+            .modified()
+            .unwrap_or_else(|e| panic!("no modification time for {}: {e}", path.display()));
+        let since_epoch = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{} was modified before 1970 ({e}); its time cannot key the template",
+                    path.display()
+                )
+            });
+        stamp.push_str(&format!(
+            "{tool} {} {};",
+            meta.len(),
+            since_epoch.as_nanos()
+        ));
+    }
+    stamp
+}
+
 /// Bumped when what `initdb` is given, or what is done to its output, changes, so that an older
 /// template is not used.
-const TEMPLATE_FORMAT: &str = "3";
+const TEMPLATE_FORMAT: &str = "4";
 
 /// A cluster `initdb` made and nobody started, which each test copies (module documentation).
 struct Template {
@@ -451,11 +481,7 @@ impl Template {
 
     /// The template for the binaries in `bin`, made first if there is none yet.
     fn find_or_make(bin: &Path, #[cfg(unix)] run_as: Option<(u32, u32)>) -> Template {
-        let version = Command::new(bin.join(format!("initdb{EXE}")))
-            .arg("--version")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap_or_else(|e| panic!("cannot run initdb: {e}"));
+        let binaries = binaries_stamp(bin);
         #[cfg(unix)]
         let account = format!("{run_as:?}");
         #[cfg(not(unix))]
@@ -466,7 +492,7 @@ impl Template {
             for part in [
                 TEMPLATE_FORMAT.as_bytes(),
                 bin.as_os_str().as_encoded_bytes(),
-                &version.stdout,
+                binaries.as_bytes(),
                 account.as_bytes(),
             ] {
                 hash.update((part.len() as u64).to_le_bytes());

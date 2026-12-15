@@ -2331,7 +2331,18 @@ file's lock_dir is not owned by the system, or it or a directory above it can be
 regular user"; the findings, which name paths, go only to the operational log's `external` field.
 The owners are the installation's (`installation::trusted_owners`): a debug build with the
 installation file's location override also trusts its own user. The check runs when the directory
-is resolved, not on each take.
+is resolved, not on each take. Without a `lock_dir`, the default is `locks` in the state directory of the mode
+(ADR-511 item 12), the account's own, made private to the account when missing, so agents of
+one mode on a device share it and a device-mode service and a user-mode run do not. A debug
+build's `--locks` replaces either for `run` and `identify`. A device whose agents run as several
+users names a directory shared by all of them in `lock_dir`, prepared by the installer: writable
+by all of them, with the sticky bit (or an equivalent ACL) so that no user can delete another's
+lock files (ADR-257), readable by every agent user (the per-vehicle lock lists it) and, on Unix,
+supporting hard links, with which the guards create their files (ADR-262). Each of
+them must be able to create files in it, list it (the per-vehicle lock counts its bucket files,
+ADR-262) and read the lock files there (lock files are opened read-only), and every one of them
+is listed in the installation file's `lock_owners`, since each trusts the others' lock files only
+then.
 
 **Lock file owners (ADR-540).** Each lock file (the VCI's, the reprogramming slot's, a vehicle
 bucket's) is checked for its owner right after it is opened and before it is locked, in every lock
@@ -2341,16 +2352,7 @@ other owner fails the take with "the lock file ... is owned by ..., an account t
 does not trust" (`GuardError::UntrustedOwner`; for a vehicle file `UntrustedVehicleOwner`, without
 its name); the log's text leaves out the path and the owner, which go to the `external` field.
 The guards neither wait for nor delete such a file: an administrator removes it. Agents of one
-device that run as different accounts therefore need each other listed. Without a `lock_dir`, the default is `locks` in the state directory of the mode
-(ADR-511 item 12), the account's own, made private to the account when missing, so agents of
-one mode on a device share it and a device-mode service and a user-mode run do not. A debug
-build's `--locks` replaces either for `run` and `identify`. A device whose agents run as several
-users names a directory shared by all of them in `lock_dir`, prepared by the installer: writable
-by all of them, with the sticky bit (or an equivalent ACL) so that no user can delete another's
-lock files (ADR-257), readable by every agent user (the per-vehicle lock lists it) and, on Unix,
-supporting hard links, with which the guards create their files (ADR-262). Each of
-them must be able to create files in it, list it (the per-vehicle lock counts its bucket files,
-ADR-262) and read the lock files there (lock files are opened read-only).
+device that run as different accounts therefore need each other listed.
 
 A run whose link close fails or panics, or whose open fails partway and cannot close what it had
 opened, gives its guards back marked (`JobGuards::link_unconfirmed`), whatever the job's own

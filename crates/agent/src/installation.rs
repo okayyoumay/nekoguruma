@@ -17,8 +17,8 @@
 //! | `mode` | required: `device` or `user` |
 //! | `server_url` | required: the pinned origin of [`ServerOrigin::parse`] |
 //! | `distribution_root_pem` | required: one P-256 public key in SPKI PEM form, parsed only and its fingerprint logged |
-//! | `profile` | optional: `local` (the default); `standard` is refused until it exists |
-//! | `startup` | optional: `explicit` or `auto`; `auto` for a device, `explicit` for a user; `explicit` with `device` is refused |
+//! | `profile` | optional: `local` (the default); `standard` is refused until it exists; recorded and logged only, since `local` is the one profile that exists |
+//! | `startup` | optional: `explicit` or `auto`; `auto` for a device, `explicit` for a user; `explicit` with `device` is refused; logged only, the start-up artifacts act on it (design 6.5) |
 //! | `lock_dir` | optional: an absolute path with no `..` component; the directory of the VCI locks, which must exist when a command resolves it, owned by the system under directories no regular user can change (ADR-532, ADR-535) |
 //! | `lock_owners` | optional: an array of accounts, each a decimal user id on Unix or a SID in text form on Windows; the accounts besides the system and the agent's own that may own a lock file (design 8.8) |
 //!

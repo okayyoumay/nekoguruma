@@ -59,8 +59,8 @@ offline. Nothing else leaves the communication-started state.
      identifier until its lost indication arrives; the restart waits for its own quarantine
      entry to be released, for at most the TP2.0 connection timeout, before it requests the new
      channel. If the wait runs out, the start ends with `PDU_ERR_EVT_INIT_ERROR` and Finished. A
-     stop followed by a separate start keeps the earlier behaviour. Stop and restart share one
-     teardown sequence.
+     stop followed by a separate start keeps the earlier behaviour. A cancel seen during the wait
+     ends the start Cancelled (ADR-528). Stop and restart share one teardown sequence.
    The tester-present arming is replaced by the new start's, as a first start sets it.
 3. **A start that runs again reports no state change.** The link's state does not change, so no
    `PDU_CLLST_COMM_STARTED` status item is emitted again; the primitive reports Executing,
@@ -91,5 +91,11 @@ offline. Nothing else leaves the communication-started state.
   The client learns of it from the start's error event.
 - A TP2.0 restart takes up to the TP2.0 connection timeout longer than a first start when the
   closed channel's lost indication is late.
+- A SendRecv issued between a start and its re-run depends on the protocol. On SAE J1939 the
+  re-claim cancels it (ADR-180 Decision 11), even when the address stays the same. On TP2.0 it is
+  cancelled at transmit when the new channel's transmit identifier differs. Elsewhere it runs.
+- A TP2.0 restart waits for the receive identifier of the channel it closed, not for the one it
+  proposes next. If that channel's lost indication never arrives, the restart ends with
+  `PDU_ERR_EVT_INIT_ERROR` even when the identifier it proposes is free.
 - ADR-536 Decision item 5 (a start queued ahead of a pending stop) is reached again by ordinary
   overlapping starts, and its rule applies to them.

@@ -142,8 +142,85 @@ pub(crate) fn list(findings: &[Finding]) -> String {
         .join("\n")
 }
 
+/// An account an installation lists as trusted, parsed from its text form: a decimal user id on
+/// Unix, a SID in text form (`S-1-...`) on Windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedOwner(OwnerId);
+
+/// The two forms of an account id. Both parse on every platform; a policy keeps the one its
+/// platform uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OwnerId {
+    Uid(u32),
+    /// Upper-case text form, such as `S-1-5-18`.
+    Sid(String),
+}
+
+/// The text is not an account id of this platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("not an account id: expected {expected}")]
+pub struct OwnerParseError {
+    expected: &'static str,
+}
+
+impl TrustedOwner {
+    /// Parses `text`: on Unix a user id in decimal digits only (no sign, no spaces); on Windows a
+    /// SID in text form, `S-1-` (any case) followed by one or more decimal parts separated by
+    /// `-`, which is kept in upper case.
+    pub fn parse(text: &str) -> Result<TrustedOwner, OwnerParseError> {
+        if cfg!(windows) {
+            parse_sid(text)
+        } else {
+            parse_uid(text)
+        }
+    }
+}
+
+fn parse_uid(text: &str) -> Result<TrustedOwner, OwnerParseError> {
+    let error = OwnerParseError {
+        expected: "a decimal user id",
+    };
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(error);
+    }
+    text.parse()
+        .ok()
+        .map(|uid| TrustedOwner(OwnerId::Uid(uid)))
+        .ok_or(error)
+}
+
+fn parse_sid(text: &str) -> Result<TrustedOwner, OwnerParseError> {
+    let error = OwnerParseError {
+        expected: "a SID in text form, S-1- and decimal parts",
+    };
+    let rest = text
+        .get(..4)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("S-1-"))
+        .map(|_| &text[4..])
+        .ok_or(error)?;
+    let well_formed = rest
+        .split('-')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    if well_formed {
+        Ok(TrustedOwner(OwnerId::Sid(format!("S-1-{rest}"))))
+    } else {
+        Err(error)
+    }
+}
+
+/// The file's owner is not one the policy trusts, or could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum OwnerError {
+    /// The owner is not in the [`Policy`] (the detail is the uid or SID).
+    #[error("owned by {owner}, who is not trusted")]
+    Untrusted { owner: String },
+    /// The owner could not be read.
+    #[error("cannot read the file's owner: {0}")]
+    Io(#[source] io::Error),
+}
+
 /// The owners trusted to hold write access (7.2).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     /// Trusted owner uids.
     #[cfg(unix)]
@@ -175,15 +252,10 @@ impl Policy {
     ///
     /// On Windows, if the process token cannot be read.
     #[cfg(any(test, debug_assertions))]
-    #[allow(
-        unsafe_code,
-        reason = "libc FFI with no safe std equivalent: `geteuid` reads the effective user id; the call is compiled on Unix only (ADR-502)"
-    )]
     pub fn trusting_current_user(mut self) -> Policy {
         #[cfg(unix)]
         {
-            // SAFETY: geteuid has no preconditions and cannot fail.
-            self.uids.push(unsafe { libc::geteuid() });
+            self.uids.push(unix::current_uid());
         }
         #[cfg(windows)]
         {
@@ -191,6 +263,109 @@ impl Policy {
                 .push(windows::current_user_sid().expect("read the process token user"));
         }
         self
+    }
+
+    /// Exactly the `listed` owners: no system owner and not the current user.
+    pub fn trusting(listed: &[TrustedOwner]) -> Policy {
+        let mut policy = Policy {
+            #[cfg(unix)]
+            uids: Vec::new(),
+            #[cfg(windows)]
+            sids: Vec::new(),
+        };
+        for owner in listed {
+            policy.add(owner);
+        }
+        policy
+    }
+
+    /// The owners of the files an agent locks (design 8.8): the system owners, the account the
+    /// process runs as, in release builds too, and the `listed` accounts.
+    ///
+    /// # Errors
+    ///
+    /// On Windows, if the process token cannot be read; on a platform with no owner check.
+    pub fn for_lock_files(listed: &[TrustedOwner]) -> io::Result<Policy> {
+        let mut policy = Policy::system();
+        policy.add_process_user()?;
+        for owner in listed {
+            policy.add(owner);
+        }
+        Ok(policy)
+    }
+
+    /// Whether `owner` is one of the policy's owners.
+    pub fn trusts(&self, owner: &TrustedOwner) -> bool {
+        match &owner.0 {
+            #[cfg(unix)]
+            OwnerId::Uid(uid) => self.uids.contains(uid),
+            #[cfg(windows)]
+            OwnerId::Sid(sid) => self.sids.contains(sid),
+            // An id of the other platform's form.
+            _ => false,
+        }
+    }
+
+    /// Adds the account the process runs as.
+    fn add_process_user(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.uids.push(unix::current_uid());
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            self.sids.push(windows::current_user_sid()?);
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no owner check on this platform",
+        ))
+    }
+
+    fn add(&mut self, owner: &TrustedOwner) {
+        match &owner.0 {
+            #[cfg(unix)]
+            OwnerId::Uid(uid) => self.uids.push(*uid),
+            #[cfg(windows)]
+            OwnerId::Sid(sid) => self.sids.push(sid.clone()),
+            _ => {}
+        }
+    }
+}
+
+/// Checks the owner of the open `file` against `policy`, on the handle itself, so the answer is
+/// about the file that will be locked and not about a name that may be replaced.
+pub fn check_file_owner(file: &std::fs::File, policy: &Policy) -> Result<(), OwnerError> {
+    #[cfg(unix)]
+    {
+        let uid = unix::file_owner(file).map_err(OwnerError::Io)?;
+        if policy.uids.contains(&uid) {
+            Ok(())
+        } else {
+            Err(OwnerError::Untrusted {
+                owner: format!("uid {uid}"),
+            })
+        }
+    }
+    #[cfg(windows)]
+    {
+        let sid = windows::file_owner(file).map_err(OwnerError::Io)?;
+        if policy.sids.contains(&sid) {
+            Ok(())
+        } else {
+            Err(OwnerError::Untrusted { owner: sid })
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, policy);
+        Err(OwnerError::Io(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no owner check on this platform",
+        )))
     }
 }
 

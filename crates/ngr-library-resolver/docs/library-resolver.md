@@ -251,6 +251,14 @@ agent's installed lock directory (ADR-535): the directory itself (`Role::SharedD
 directory (`NotADirectory` otherwise) and, like its ancestors and the links on the way, follows the
 container rule.
 
+`check_file_owner(file, policy)` reads the owner of an open file (its uid on Unix, the owner SID of
+its security descriptor on Windows) and returns `OwnerError::Untrusted { owner }` when the policy
+does not trust it, or `OwnerError::Io` when the owner cannot be read. The agent's job guards use it
+on every lock file (ADR-540) with `Policy::for_lock_files(listed)`: the system owners, the account
+the process runs as (in release builds too, unlike `trusting_current_user`) and the `listed`
+`TrustedOwner`s, which `TrustedOwner::parse` reads from a decimal uid on Unix or a SID text
+(`S-1-...`, upper-cased) on Windows. `Policy::trusting(listed)` trusts the listed owners alone.
+
 `Resolved::naming_files()` is the definition file for `Source::Definition` and empty for
 `Source::Registry` (HKLM is trusted by premise, 7.2). The result is `Err(WritabilityError)` with
 every `Finding { path, role, reason }` found, one per line in its `Display`; the check does not stop

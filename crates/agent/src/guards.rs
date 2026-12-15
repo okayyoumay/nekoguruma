@@ -39,6 +39,13 @@
 //! busy device. Marked guards keep their OS locks when dropped, until the process exits or
 //! [`JobGuards::worker_gone`] clears the mark.
 //!
+//! Every lock file is checked for its owner right after it is opened and before it is locked
+//! ([`LockOwners`], design 8.8): the system's accounts, the account the process runs as and the
+//! installation's `lock_owners` may own one. In a directory that every account may add to, an
+//! unrelated account could otherwise create a lock file under a name the guards use, keep it
+//! and delete it while another agent holds it, which would end the exclusion. A file of another
+//! owner fails the take ([`GuardError::UntrustedOwner`]) and is neither waited for nor deleted.
+//!
 //! Locks are always taken in the same order (VCI, then slot when wanted, then vehicle), so two jobs
 //! that wait on each other cannot both hold what the other needs. Waiting polls `try_lock` and stops when the job
 //! is cancelled.
@@ -51,7 +58,54 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use ngr_library_resolver::{OwnerError, Policy, TrustedOwner, check_file_owner};
+
 use crate::journal::Vin;
+
+/// The accounts that may own a lock file: the system's, the one the process runs as and the ones
+/// the installation lists (`lock_owners`). The jobs of one device share the lock files, so a file
+/// of any other account is refused (design 8.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockOwners(Policy);
+
+impl LockOwners {
+    /// The system's accounts and the one the process runs as.
+    ///
+    /// # Errors
+    ///
+    /// When the process's account cannot be read (Windows).
+    pub fn process_default() -> Result<Self, GuardError> {
+        Ok(Self::with_listed(&[])?)
+    }
+
+    /// The system's accounts, the one the process runs as and the `listed` ones.
+    ///
+    /// # Errors
+    ///
+    /// When the process's account cannot be read (Windows).
+    pub fn with_listed(listed: &[TrustedOwner]) -> std::io::Result<Self> {
+        Ok(Self(Policy::for_lock_files(listed)?))
+    }
+
+    /// Exactly the `listed` accounts, for tests that need a file's owner to be refused.
+    #[cfg(all(test, unix))]
+    pub(crate) fn only(listed: &[TrustedOwner]) -> Self {
+        Self(Policy::trusting(listed))
+    }
+
+    /// Checks the owner of the open lock file `file`: `path` is its name, or `None` for a vehicle
+    /// lock file, whose name stays out of errors (ADR-262).
+    fn check(&self, file: &File, path: Option<&Path>) -> Result<(), GuardError> {
+        check_file_owner(file, &self.0).map_err(|error| match (error, path) {
+            (OwnerError::Io(error), _) => GuardError::Io(error),
+            (OwnerError::Untrusted { owner }, Some(path)) => GuardError::UntrustedOwner {
+                path: path.to_owned(),
+                owner,
+            },
+            (OwnerError::Untrusted { owner }, None) => GuardError::UntrustedVehicleOwner { owner },
+        })
+    }
+}
 
 /// Where the guards of a job live and which VCI it uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +154,13 @@ pub enum GuardError {
     /// VIN-derived bucket, which stays out of messages (ADR-262).
     #[error("a vehicle lock file is not a regular file")]
     NotAVehicleFile,
+    /// A lock file belongs to an account the installation does not trust ([`LockOwners`]).
+    #[error("the lock file {path} is owned by {owner}, an account the installation does not trust")]
+    UntrustedOwner { path: PathBuf, owner: String },
+    /// The same for a vehicle lock file, without its path: the name is the VIN-derived bucket,
+    /// which stays out of messages (ADR-262).
+    #[error("a vehicle lock file is owned by {owner}, an account the installation does not trust")]
+    UntrustedVehicleOwner { owner: String },
 }
 
 impl crate::oplog::LogSafe for GuardError {
@@ -120,6 +181,9 @@ impl crate::oplog::LogSafe for GuardError {
                 "the lock directory is not an existing directory".to_owned()
             }
             GuardError::NotAFile(_) => "a lock file is not a regular file".to_owned(),
+            GuardError::UntrustedOwner { .. } | GuardError::UntrustedVehicleOwner { .. } => {
+                "a lock file is owned by an account the installation does not trust".to_owned()
+            }
             // The I/O error's text is the operating system's, not NGR's.
             GuardError::Io(error) => format!("a guard's lock file failed: {:?}", error.kind()),
             other => other.to_string(),
@@ -133,6 +197,10 @@ impl crate::oplog::LogSafe for GuardError {
             | GuardError::UnlistableDir(path)
             | GuardError::MissingDir(path)
             | GuardError::NotAFile(path) => Some(crate::oplog::external(path.display())),
+            GuardError::UntrustedOwner { path, owner } => Some(crate::oplog::external(
+                format_args!("{} (owner {owner})", path.display()),
+            )),
+            GuardError::UntrustedVehicleOwner { owner } => Some(crate::oplog::external(owner)),
             GuardError::Io(error) => Some(crate::oplog::external(error)),
             _ => None,
         }
@@ -161,6 +229,8 @@ pub struct JobGuards {
     _slot: Option<LockFile>,
     /// The lock directory, for the vehicle lock taken later.
     dir: PathBuf,
+    /// Who may own the vehicle lock file taken later.
+    owners: LockOwners,
     /// The vehicle, its bucket and its lock (ADR-262). `Vin`'s `Debug` is redacted.
     _vehicle: Option<(Vin, u16, LockFile)>,
     link_unconfirmed: bool,
@@ -175,22 +245,35 @@ impl JobGuards {
         poll: Duration,
         cancelled: &AtomicBool,
     ) -> Result<Self, GuardError> {
-        Self::take_in(setup, DirPolicy::Make, poll, cancelled)
+        Self::take_in(
+            setup,
+            DirPolicy::Make,
+            &LockOwners::process_default()?,
+            poll,
+            cancelled,
+        )
     }
 
-    /// [`JobGuards::take`] with `policy` for the lock directory.
+    /// [`JobGuards::take`] with `policy` for the lock directory and `owners` for the lock files.
     pub(crate) fn take_in(
         setup: &GuardSetup,
         policy: DirPolicy,
+        owners: &LockOwners,
         poll: Duration,
         cancelled: &AtomicBool,
     ) -> Result<Self, GuardError> {
-        let vci = Self::take_vci(setup, policy, poll, cancelled)?;
-        let slot = LockFile::wait(&setup.dir.join("reprogramming.lock"), poll, cancelled)?;
+        let vci = Self::take_vci(setup, policy, owners, poll, cancelled)?;
+        let slot = LockFile::wait(
+            &setup.dir.join("reprogramming.lock"),
+            owners,
+            poll,
+            cancelled,
+        )?;
         Ok(Self {
             _vci: vci,
             _slot: Some(slot),
             dir: setup.dir.clone(),
+            owners: owners.clone(),
             _vehicle: None,
             link_unconfirmed: false,
         })
@@ -204,17 +287,19 @@ impl JobGuards {
     /// guards with [`JobGuards::take`].
     #[doc(hidden)]
     pub fn try_take(setup: &GuardSetup) -> Result<Option<Self>, GuardError> {
+        let owners = LockOwners::process_default()?;
         Self::prepare(setup, DirPolicy::Make)?;
-        let Some(vci) = LockFile::try_take(&vci_path(&setup.dir, &setup.vci))? else {
+        let Some(vci) = LockFile::try_take(&vci_path(&setup.dir, &setup.vci), &owners)? else {
             return Ok(None);
         };
-        let Some(slot) = LockFile::try_take(&setup.dir.join("reprogramming.lock"))? else {
+        let Some(slot) = LockFile::try_take(&setup.dir.join("reprogramming.lock"), &owners)? else {
             return Ok(None);
         };
         Ok(Some(Self {
             _vci: vci,
             _slot: Some(slot),
             dir: setup.dir.clone(),
+            owners,
             _vehicle: None,
             link_unconfirmed: false,
         }))
@@ -227,20 +312,29 @@ impl JobGuards {
         poll: Duration,
         cancelled: &AtomicBool,
     ) -> Result<Self, GuardError> {
-        Self::take_vci_only_in(setup, DirPolicy::Make, poll, cancelled)
+        Self::take_vci_only_in(
+            setup,
+            DirPolicy::Make,
+            &LockOwners::process_default()?,
+            poll,
+            cancelled,
+        )
     }
 
-    /// [`JobGuards::take_vci_only`] with `policy` for the lock directory.
+    /// [`JobGuards::take_vci_only`] with `policy` for the lock directory and `owners` for the
+    /// lock files.
     pub(crate) fn take_vci_only_in(
         setup: &GuardSetup,
         policy: DirPolicy,
+        owners: &LockOwners,
         poll: Duration,
         cancelled: &AtomicBool,
     ) -> Result<Self, GuardError> {
         Ok(Self {
-            _vci: Self::take_vci(setup, policy, poll, cancelled)?,
+            _vci: Self::take_vci(setup, policy, owners, poll, cancelled)?,
             _slot: None,
             dir: setup.dir.clone(),
+            owners: owners.clone(),
             _vehicle: None,
             link_unconfirmed: false,
         })
@@ -298,7 +392,7 @@ impl JobGuards {
         if count_vehicle_files(&self.dir)? < VEHICLE_BUCKETS as usize {
             create_vehicle_files(&self.dir)?;
         }
-        LockFile::wait_existing(&path, poll, cancelled)
+        LockFile::wait_existing(&path, &self.owners, poll, cancelled)
     }
 
     /// Whether these guards hold a vehicle's lock.
@@ -339,11 +433,12 @@ impl JobGuards {
     fn take_vci(
         setup: &GuardSetup,
         policy: DirPolicy,
+        owners: &LockOwners,
         poll: Duration,
         cancelled: &AtomicBool,
     ) -> Result<LockFile, GuardError> {
         Self::prepare(setup, policy)?;
-        LockFile::wait(&vci_path(&setup.dir, &setup.vci), poll, cancelled)
+        LockFile::wait(&vci_path(&setup.dir, &setup.vci), owners, poll, cancelled)
     }
 }
 
@@ -385,13 +480,19 @@ struct LockFile(Option<File>);
 
 impl LockFile {
     /// Locks `path`, waiting `poll` (at least 1 ms) between tries while another handle holds it.
-    fn wait(path: &Path, poll: Duration, cancelled: &AtomicBool) -> Result<Self, GuardError> {
-        Self::lock(Self::open(path)?, poll, cancelled)
+    fn wait(
+        path: &Path,
+        owners: &LockOwners,
+        poll: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, GuardError> {
+        Self::lock(Self::open(path, owners)?, poll, cancelled)
     }
 
     /// Like [`LockFile::wait`], for a file that must exist: it is never created here.
     fn wait_existing(
         path: &Path,
+        owners: &LockOwners,
         poll: Duration,
         cancelled: &AtomicBool,
     ) -> Result<Self, GuardError> {
@@ -399,6 +500,7 @@ impl LockFile {
             GuardError::NotAFile(_) => GuardError::NotAVehicleFile,
             other => other,
         })?;
+        owners.check(&file, None)?;
         Self::lock(file, poll, cancelled)
     }
 
@@ -426,8 +528,8 @@ impl LockFile {
 
     /// Opens `path` (creating it if missing) and makes one attempt to lock it: `None` when
     /// another handle holds the lock.
-    fn try_take(path: &Path) -> Result<Option<Self>, GuardError> {
-        let file = Self::open(path)?;
+    fn try_take(path: &Path, owners: &LockOwners) -> Result<Option<Self>, GuardError> {
+        let file = Self::open(path, owners)?;
         Ok(Self::attempt(&file)?.then(|| Self(Some(file))))
     }
 }
@@ -440,11 +542,19 @@ impl LockFile {
         }
     }
 
+    /// Opens the lock file as [`LockFile::open_or_create`] does and refuses one whose owner
+    /// `owners` do not trust, before anything locks it.
+    fn open(path: &Path, owners: &LockOwners) -> Result<File, GuardError> {
+        let file = Self::open_or_create(path)?;
+        owners.check(&file, Some(path))?;
+        Ok(file)
+    }
+
     /// Opens the lock file read-only, so a file another user created (with that user's default
     /// permissions) can be locked as long as it can be read: an OS lock needs no write access.
     /// Only a missing file is created, atomically: when another process creates it first, the
     /// read-only open is tried again rather than opening that file for writing.
-    fn open(path: &Path) -> Result<File, GuardError> {
+    fn open_or_create(path: &Path) -> Result<File, GuardError> {
         let mut tries = 0;
         loop {
             match open_read_only(path) {
@@ -979,7 +1089,12 @@ mod tests {
             .expect("a readable lock file locks");
         let cancelled = AtomicBool::new(true);
         assert!(matches!(
-            LockFile::wait(&path, POLL, &cancelled),
+            LockFile::wait(
+                &path,
+                &LockOwners::process_default().unwrap(),
+                POLL,
+                &cancelled
+            ),
             Err(GuardError::Cancelled)
         ));
         let other = File::open(&path).unwrap();
@@ -1556,5 +1671,151 @@ mod tests {
         other.try_lock().expect("the target was not locked");
         drop((other, guards));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Tests of the owner check (design 8.8). A policy of the account `4242` alone refuses every
+    /// file this run creates, as root or not, since none is its.
+    #[cfg(unix)]
+    mod owners {
+        use std::os::unix::fs::MetadataExt;
+
+        use super::*;
+        use crate::oplog::LogSafe;
+
+        fn elsewhere() -> LockOwners {
+            LockOwners::only(&[TrustedOwner::parse("4242").unwrap()])
+        }
+
+        /// The owner of `path`, as an installation would list it.
+        fn owner_of(path: &Path) -> TrustedOwner {
+            TrustedOwner::parse(&fs::metadata(path).unwrap().uid().to_string()).unwrap()
+        }
+
+        fn never() -> AtomicBool {
+            AtomicBool::new(false)
+        }
+
+        #[test]
+        fn a_vci_lock_file_of_an_untrusted_owner_fails_the_take_and_is_left_alone() {
+            let dir = dir("untrusted-vci");
+            make_dir(&dir);
+            let path = vci_path(&dir, "VCI-1");
+            fs::write(&path, b"kept").unwrap();
+            let setup = setup(&dir, "VCI-1");
+            let results = [
+                JobGuards::take_in(&setup, DirPolicy::Make, &elsewhere(), POLL, &never()),
+                JobGuards::take_vci_only_in(&setup, DirPolicy::Make, &elsewhere(), POLL, &never()),
+            ];
+            for result in results {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(&error, GuardError::UntrustedOwner { path: p, owner }
+                        if *p == path && owner.starts_with("uid ")),
+                    "{error:?}"
+                );
+            }
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                b"kept",
+                "the file is left as it was"
+            );
+            // Nothing was left locked.
+            let probe = File::open(&path).unwrap();
+            probe.try_lock().expect("the refused take holds no lock");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn the_slot_file_and_a_single_attempt_are_checked_too() {
+            let dir = dir("untrusted-slot");
+            make_dir(&dir);
+            let slot = dir.join("reprogramming.lock");
+            fs::write(&slot, b"").unwrap();
+            let wait = LockFile::wait(&slot, &elsewhere(), POLL, &never());
+            assert!(
+                matches!(wait, Err(GuardError::UntrustedOwner { .. })),
+                "{wait:?}"
+            );
+            let attempt = LockFile::try_take(&slot, &elsewhere());
+            assert!(
+                matches!(attempt, Err(GuardError::UntrustedOwner { .. })),
+                "{attempt:?}"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_listed_owner_passes_and_the_process_user_always_does() {
+            let dir = dir("listed-owner");
+            make_dir(&dir);
+            let path = vci_path(&dir, "VCI-1");
+            fs::write(&path, b"").unwrap();
+            let listed = LockOwners::only(&[owner_of(&path)]);
+            let held = JobGuards::take_in(
+                &setup(&dir, "VCI-1"),
+                DirPolicy::Make,
+                &listed,
+                POLL,
+                &never(),
+            )
+            .expect("the file's owner is listed");
+            drop(held);
+            // The default is the system and the process user, with no list.
+            JobGuards::take_vci_only(&setup(&dir, "VCI-1"), POLL, &never())
+                .expect("the process user owns the file");
+            let with_list =
+                LockOwners::with_listed(&[TrustedOwner::parse("4242").unwrap()]).unwrap();
+            JobGuards::take_vci_only_in(
+                &setup(&dir, "VCI-1"),
+                DirPolicy::Make,
+                &with_list,
+                POLL,
+                &never(),
+            )
+            .expect("a list adds to the process user");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_vehicle_lock_file_of_an_untrusted_owner_fails_without_naming_the_bucket() {
+            let dir = dir("untrusted-vehicle");
+            make_dir(&dir);
+            let mut guards = JobGuards::take_vci_only(&setup(&dir, "VCI-1"), POLL, &never())
+                .expect("the VCI lock");
+            guards.owners = elsewhere();
+            let error = guards
+                .take_vehicle(&vin("1HGCM82633A004352"), POLL, &never())
+                .unwrap_err();
+            assert!(
+                matches!(&error, GuardError::UntrustedVehicleOwner { owner } if owner.starts_with("uid ")),
+                "{error:?}"
+            );
+            assert!(!error.to_string().contains("vehicle-"), "{error}");
+            assert!(!guards.holds_vehicle());
+            // The bucket file is there and is not locked.
+            let file = vehicle_path(&dir, vehicle_bucket(&vin("1HGCM82633A004352")));
+            File::open(&file).unwrap().try_lock().expect("not locked");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn the_log_text_names_neither_the_path_nor_the_owner() {
+            let path = PathBuf::from("/secret/dir/vci-00.lock");
+            let error = GuardError::UntrustedOwner {
+                path,
+                owner: "uid 31337".to_owned(),
+            };
+            let text = error.log_text();
+            assert!(
+                !text.contains("secret") && !text.contains("31337"),
+                "{text}"
+            );
+            assert!(error.log_external().is_some());
+            let vehicle = GuardError::UntrustedVehicleOwner {
+                owner: "uid 31337".to_owned(),
+            };
+            assert!(!vehicle.log_text().contains("31337"));
+            assert!(vehicle.log_external().is_some());
+        }
     }
 }

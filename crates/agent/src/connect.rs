@@ -73,6 +73,8 @@ use shared_crypto::PublicKey;
 use shared_proto::{CapabilitiesReport, JobId};
 use worker_host::service::OperatingMode;
 
+use ngr_library_resolver::TrustedOwner;
+
 use crate::capabilities::{self, Reporter};
 use crate::control::{self, Collaborators, ControlError, SharedOutbox};
 use crate::deadline::{IssueMark, MarkError, SystemClock};
@@ -383,6 +385,7 @@ pub async fn run(
     mode: OperatingMode,
     installed: &ServerOrigin,
     lock_dir: Option<&Path>,
+    lock_owners: &[TrustedOwner],
     stop: impl Future<Output = ()>,
 ) -> Result<(), ConnectError> {
     // The lookup is made after the registration state is opened, where the lookup of a hardware
@@ -392,6 +395,7 @@ pub async fn run(
             mode,
             lock_dir,
             &crate::installation::trusted_owners(),
+            lock_owners,
         )?))
     };
     run_session(mode, installed, stop, Arc::new(LaunchedWorkers), vcis, None).await
@@ -405,15 +409,17 @@ fn agent_lookup(
     mode: OperatingMode,
     lock_dir: Option<&Path>,
     owners: &ngr_library_resolver::Policy,
+    lock_owners: &[TrustedOwner],
 ) -> Result<RegisteredVcis, ConnectError> {
-    let locks = resolve_lock_dir(mode, lock_dir, owners).map_err(|error| match error {
-        LockDirError::InstalledMissing | LockDirError::InstalledUntrusted(_) => {
-            fail(Exit::CannotConnect, error.to_string())
-        }
-        LockDirError::InstalledUnreadable(_) | LockDirError::Default(_) => {
-            fail(Exit::Unavailable, error.to_string())
-        }
-    })?;
+    let locks =
+        resolve_lock_dir(mode, lock_dir, owners, lock_owners).map_err(|error| match error {
+            LockDirError::InstalledMissing | LockDirError::InstalledUntrusted(_) => {
+                fail(Exit::CannotConnect, error.to_string())
+            }
+            LockDirError::InstalledUnreadable(_)
+            | LockDirError::Default(_)
+            | LockDirError::Owners(_) => fail(Exit::Unavailable, error.to_string()),
+        })?;
     RegisteredVcis::with_locks(locks).map_err(|error| {
         fail(
             Exit::Unavailable,

@@ -234,6 +234,7 @@ What the installation decides for this device (design 6.2, 6.5, 6.7; ADR-494) is
 | `profile` | Optional: `local` (the default); `standard` is refused until it exists |
 | `startup` | Optional: `explicit` or `auto`; `auto` for a device and `explicit` for a user by default; `explicit` with `device` is refused |
 | `lock_dir` | Optional: an absolute path with no `..` component. When set, `run`, `identify` and `connect` take their VCI locks and the reprogramming slot in it; it must already be a directory, which the installer creates and the agent never does, owned by the system under directories no regular user can change ("Lock directory" under "Job guards", ADR-532, ADR-535) |
+| `lock_owners` | Optional: an array of strings, each a decimal uid on Unix or a SID (`S-1-...`) on Windows. The accounts, besides the system's and the agent's own, that may own a lock file in the lock directory: list every account an agent of the device runs as. A value of another form is refused when the file is read ("Lock file owners" under "Job guards", ADR-540) |
 
 An unknown key is refused. The first problem found decides, in a fixed order: the syntax, an unknown key, then `mode`, `server_url`, `distribution_root_pem`, `profile`, `startup` and `lock_dir`.
 
@@ -502,8 +503,8 @@ printed, as `register` prints no argument value.
   11. the VCI lookup (`RegisteredVcis`, "Job guards" below): the lock directory, resolved by
      `vci_shell::resolve_lock_dir` (ADR-532), and the `workers` directory next to the executable.
      An installation file's `lock_dir` that is not an existing directory, or that fails the owner
-     check (ADR-535), is exit 1, with a fixed message; one that cannot be examined, or a default directory that cannot
-     be made, is exit 3. It comes after the steps above, so their statuses stand, and before the
+     check (ADR-535), is exit 1, with a fixed message; one that cannot be examined, a default directory that cannot
+     be made, or a lock-file owner set that cannot be built (the process's account unreadable, ADR-540), is exit 3. It comes after the steps above, so their statuses stand, and before the
      key store, any lock a job takes, any worker and any connection;
   12. the agent key through `agent::identity::agent_key` (create once). A key this run had to
      create cannot be the registered one, so it is "register again" (the key stays, and a code can
@@ -2330,7 +2331,17 @@ file's lock_dir is not owned by the system, or it or a directory above it can be
 regular user"; the findings, which name paths, go only to the operational log's `external` field.
 The owners are the installation's (`installation::trusted_owners`): a debug build with the
 installation file's location override also trusts its own user. The check runs when the directory
-is resolved, not on each take. Without a `lock_dir`, the default is `locks` in the state directory of the mode
+is resolved, not on each take.
+
+**Lock file owners (ADR-540).** Each lock file (the VCI's, the reprogramming slot's, a vehicle
+bucket's) is checked for its owner right after it is opened and before it is locked, in every lock
+directory: it must belong to a system owner, to the account the agent runs as, or to an account
+the installation file lists in `lock_owners` (a uid on Unix, a SID on Windows). A file of any
+other owner fails the job with "the lock file ... is owned by ..., an account the installation
+does not trust" (`GuardError::UntrustedOwner`; for a vehicle file `UntrustedVehicleOwner`, without
+its name); the log's text leaves out the path and the owner, which go to the `external` field.
+The guards neither wait for nor delete such a file: an administrator removes it. Agents of one
+device that run as different accounts therefore need each other listed. Without a `lock_dir`, the default is `locks` in the state directory of the mode
 (ADR-511 item 12), the account's own, made private to the account when missing, so agents of
 one mode on a device share it and a device-mode service and a user-mode run do not. A debug
 build's `--locks` replaces either for `run` and `identify`. A device whose agents run as several

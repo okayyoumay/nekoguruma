@@ -495,3 +495,85 @@ mod windows {
         assert!(r.is_ok(), "{r:?}");
     }
 }
+
+mod owners {
+    use super::*;
+
+    #[test]
+    fn a_uid_is_decimal_digits_only() {
+        parse_uid("0").unwrap();
+        parse_uid("4242").unwrap();
+        parse_uid("4294967295").unwrap();
+        for bad in ["", "-1", "+1", " 1", "1 ", "1a", "4294967296", "S-1-5-18"] {
+            assert!(parse_uid(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_sid_has_the_s_1_prefix_and_decimal_parts() {
+        assert_eq!(
+            parse_sid("s-1-5-32-544").unwrap(),
+            TrustedOwner(OwnerId::Sid("S-1-5-32-544".to_owned()))
+        );
+        parse_sid("S-1-5").unwrap();
+        for bad in [
+            "", "S-1-", "S-1", "S-2-5", "S-1-5-", "S-1--5", "S-1-5-x", "S-1-+5", " S-1-5", "1000",
+            "é-1-5",
+        ] {
+            assert!(parse_sid(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_takes_the_form_of_the_platform() {
+        assert_eq!(TrustedOwner::parse("1000").is_ok(), cfg!(not(windows)));
+        assert_eq!(TrustedOwner::parse("S-1-5-18").is_ok(), cfg!(windows));
+    }
+
+    #[test]
+    fn a_policy_trusts_the_system_and_the_listed_owners_only() {
+        let (listed, other) = if cfg!(windows) {
+            ("S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002")
+        } else {
+            ("4242", "4243")
+        };
+        let (listed, other) = (
+            TrustedOwner::parse(listed).unwrap(),
+            TrustedOwner::parse(other).unwrap(),
+        );
+        let policy = Policy::trusting(std::slice::from_ref(&listed));
+        assert!(policy.trusts(&listed));
+        assert!(!policy.trusts(&other));
+        let system = TrustedOwner::parse(if cfg!(windows) { "S-1-5-18" } else { "0" }).unwrap();
+        assert!(!policy.trusts(&system), "`trusting` adds no system owner");
+        assert!(Policy::system().trusts(&system));
+        let lock = Policy::for_lock_files(std::slice::from_ref(&listed)).unwrap();
+        assert!(lock.trusts(&system) && lock.trusts(&listed) && !lock.trusts(&other));
+    }
+
+    #[test]
+    fn the_owner_of_an_open_file_is_checked_against_the_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let file = fs::File::create(&path).unwrap();
+        // The file is the process user's (or, for an elevated Windows token, the
+        // Administrators group's), which `for_lock_files` always trusts.
+        check_file_owner(&file, &Policy::for_lock_files(&[]).unwrap()).unwrap();
+        let reopened = fs::File::open(&path).unwrap();
+        // A policy of another account only refuses it, whoever runs the test.
+        let elsewhere = if cfg!(windows) {
+            "S-1-5-21-1-2-3-4242"
+        } else {
+            "4242"
+        };
+        let policy = Policy::trusting(&[TrustedOwner::parse(elsewhere).unwrap()]);
+        let refused = check_file_owner(&reopened, &policy).unwrap_err();
+        let OwnerError::Untrusted { owner } = refused else {
+            panic!("expected an untrusted owner, got {refused:?}");
+        };
+        // Listing the file's own owner, as the refusal names it, passes.
+        let id = owner.strip_prefix("uid ").unwrap_or(&owner);
+        let listed = TrustedOwner::parse(id).unwrap();
+        check_file_owner(&reopened, &Policy::trusting(&[listed])).unwrap();
+    }
+}

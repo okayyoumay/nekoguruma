@@ -828,6 +828,7 @@ fn the_lookup_takes_its_locks_in_the_installed_lock_dir() {
         OperatingMode::User,
         Some(&dir),
         &ngr_library_resolver::Policy::system().trusting_current_user(),
+        &[],
     )
     .unwrap();
     let route = lookup.route(crate::launch::Api::J2534);
@@ -855,6 +856,7 @@ fn an_untrusted_installed_lock_dir_ends_the_lookup_with_exit_1() {
         OperatingMode::User,
         Some(&dir),
         &ngr_library_resolver::Policy::system().trusting_current_user(),
+        &[],
     )
     .unwrap_err();
     assert_eq!(error.exit(), Exit::CannotConnect);
@@ -869,6 +871,7 @@ fn a_missing_installed_lock_dir_ends_the_lookup_with_exit_1() {
         OperatingMode::User,
         Some(&dir),
         &ngr_library_resolver::Policy::system(),
+        &[],
     )
     .unwrap_err();
     assert_eq!(error.exit(), Exit::CannotConnect);

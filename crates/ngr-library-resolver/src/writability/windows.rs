@@ -113,8 +113,8 @@ pub(super) fn reasons(
 
 #[cfg(windows)]
 pub(super) use probe::WindowsProbe;
-#[cfg(all(windows, any(test, debug_assertions)))]
-pub(super) use probe::current_user_sid;
+#[cfg(windows)]
+pub(super) use probe::{current_user_sid, file_owner};
 
 #[cfg(windows)]
 #[expect(
@@ -226,6 +226,59 @@ mod probe {
         Ok(result)
     }
 
+    /// What `GetSecurityInfo` returned. `owner` and `dacl` point into the descriptor, which is
+    /// freed when this drops, so they are read only while it lives.
+    struct Security {
+        owner: PSID,
+        dacl: *mut ACL,
+        _descriptor: Descriptor,
+    }
+
+    /// Reads the parts of `handle`'s security descriptor `info` asks for; the handle must be open
+    /// with READ_CONTROL.
+    fn get_security(handle: HANDLE, info: u32) -> io::Result<Security> {
+        let mut owner: PSID = null_mut();
+        let mut dacl: *mut ACL = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: the caller gives a handle open with READ_CONTROL; the group and SACL out
+        // pointers are null because those parts are not requested; the others are valid out
+        // pointers.
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                info,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(
+                status.to_ne_bytes(),
+            )));
+        }
+        Ok(Security {
+            owner,
+            dacl,
+            _descriptor: Descriptor(descriptor),
+        })
+    }
+
+    /// The owner SID text of an open file, read through its handle (which std opens with
+    /// READ_CONTROL whenever it is opened for reading).
+    pub(in crate::writability) fn file_owner(file: &std::fs::File) -> io::Result<String> {
+        use std::os::windows::io::AsRawHandle;
+
+        let security = get_security(file.as_raw_handle(), OWNER_SECURITY_INFORMATION)?;
+        if security.owner.is_null() {
+            return Err(io::Error::other("the file has no owner SID"));
+        }
+        sid_string(security.owner)
+    }
+
     /// The owner SID text and the DACL (`None` if null) of `path`, without following a
     /// reparse point.
     fn read_security(path: &Path) -> io::Result<(String, Option<Vec<Ace>>)> {
@@ -247,35 +300,11 @@ mod probe {
             return Err(io::Error::last_os_error());
         }
         let handle = Handle(raw);
-
-        let mut owner: PSID = null_mut();
-        let mut dacl: *mut ACL = null_mut();
-        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-        // SAFETY: the handle is open with READ_CONTROL; the group and SACL out pointers are
-        // null because those parts are not requested; the others are valid out pointers.
-        let status = unsafe {
-            GetSecurityInfo(
-                handle.0,
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut owner,
-                null_mut(),
-                &mut dacl,
-                null_mut(),
-                &mut descriptor,
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(
-                status.to_ne_bytes(),
-            )));
-        }
-        // `owner` and `dacl` point into the descriptor; everything is copied out before it is
-        // freed when this guard drops.
-        let _descriptor = Descriptor(descriptor);
-        if owner.is_null() {
-            return Err(io::Error::other("the file has no owner SID"));
-        }
+        let security = get_security(
+            handle.0,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        )?;
+        let (owner, dacl) = (security.owner, security.dacl);
         let owner = sid_string(owner)?;
         if dacl.is_null() {
             return Ok((owner, None));
@@ -326,7 +355,6 @@ mod probe {
     }
 
     /// The user SID text of the current process token.
-    #[cfg(any(test, debug_assertions))]
     pub(in crate::writability) fn current_user_sid() -> io::Result<String> {
         use windows_sys::Win32::{
             Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},

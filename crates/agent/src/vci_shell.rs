@@ -18,7 +18,7 @@ use worker_host::service::{LaunchOptions, OperatingMode, ServiceError, Stopped, 
 
 use crate::client::WorkerSource;
 use crate::comm_log::{CommLogStatus, VciFacts, VciMargins};
-use crate::guards::{DirPolicy, GuardError, GuardSetup, JobGuards};
+use crate::guards::{DirPolicy, GuardError, GuardSetup, JobGuards, LockOwners};
 use crate::launch::{
     Api, LaunchError, Registered, RegisteredError, RelaunchingWorker, WorkerSlot, launch_worker,
     registered_api,
@@ -227,6 +227,10 @@ pub enum LockDirError {
          it can be changed by a regular user"
     )]
     InstalledUntrusted(#[source] ngr_library_resolver::WritabilityError),
+    /// The accounts that may own a lock file could not be determined (the process's own account
+    /// could not be read).
+    #[error("cannot determine the accounts that may own a lock file: {0}")]
+    Owners(#[source] std::io::Error),
     /// The default directory could not be made.
     #[error("cannot make the lock directory: {0}")]
     Default(#[source] crate::state::StateDirError),
@@ -241,6 +245,8 @@ pub struct LockDir {
     path: PathBuf,
     /// The directory is the installer's: it must exist, and the guards never make it.
     must_exist: bool,
+    /// Who may own the lock files in it; `None` is the system's accounts and the process's own.
+    owners: Option<LockOwners>,
 }
 
 impl LockDir {
@@ -254,6 +260,15 @@ impl LockDir {
         GuardSetup {
             dir: self.path.clone(),
             vci: vci.to_owned(),
+        }
+    }
+
+    /// Who may own the lock files in the directory: with the installation's `lock_owners` as
+    /// [`resolve_lock_dir`] was given them, else the system's accounts and the process's own.
+    pub(crate) fn owners(&self) -> Result<LockOwners, GuardError> {
+        match &self.owners {
+            Some(owners) => Ok(owners.clone()),
+            None => LockOwners::process_default(),
         }
     }
 
@@ -273,6 +288,7 @@ impl From<PathBuf> for LockDir {
         Self {
             path,
             must_exist: false,
+            owners: None,
         }
     }
 }
@@ -284,13 +300,18 @@ impl From<PathBuf> for LockDir {
 /// job takes its locks), owned by one of `owners` (the installation's,
 /// [`crate::installation::trusted_owners`]), and neither it nor a directory or link above it may
 /// let another account remove or replace what is in it (design 7.2's container rule, ADR-535).
-/// A refusal is logged with its findings.
+/// A refusal is logged with its findings. The guards refuse a lock file in the directory, either
+/// one, that belongs to an account other than the system's, the process's own and the
+/// installation's `lock_owners` (`lock_owners`, design 8.8).
 pub fn resolve_lock_dir(
     mode: OperatingMode,
     installed: Option<&Path>,
     owners: &ngr_library_resolver::Policy,
+    lock_owners: &[ngr_library_resolver::TrustedOwner],
 ) -> Result<LockDir, LockDirError> {
-    resolve_lock_dir_from(mode, installed, owners, &|name| std::env::var_os(name))
+    resolve_lock_dir_from(mode, installed, owners, lock_owners, &|name| {
+        std::env::var_os(name)
+    })
 }
 
 /// [`resolve_lock_dir`] for the environment `var` reads.
@@ -298,11 +319,20 @@ fn resolve_lock_dir_from(
     mode: OperatingMode,
     installed: Option<&Path>,
     owners: &ngr_library_resolver::Policy,
+    lock_owners: &[ngr_library_resolver::TrustedOwner],
     var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<LockDir, LockDirError> {
+    // No listed account is the default, which `LockDir::owners` builds when a job takes its locks.
+    let lock_owners = (!lock_owners.is_empty())
+        .then(|| LockOwners::with_listed(lock_owners))
+        .transpose()
+        .map_err(LockDirError::Owners)?;
     let Some(dir) = installed else {
         return lock_dir_from(mode, var)
-            .map(LockDir::from)
+            .map(|path| LockDir {
+                owners: lock_owners,
+                ..LockDir::from(path)
+            })
             .map_err(LockDirError::Default);
     };
     match std::fs::metadata(dir) {
@@ -324,6 +354,7 @@ fn resolve_lock_dir_from(
     Ok(LockDir {
         path: dir.to_owned(),
         must_exist: true,
+        owners: lock_owners,
     })
 }
 
@@ -477,6 +508,7 @@ where
     // wait polls a file lock, so it runs off the runtime's threads.
     let guard_setup = route.locks.setup(&vci);
     let policy = route.locks.policy();
+    let lock_owners = route.locks.owners().map_err(VciShellError::Guards)?;
     // A future dropped mid-wait (a `select!`, a timeout, a stop) leaves the blocking task
     // polling; the guard sets the flag so the task ends instead of taking locks nobody holds.
     let mut cancel_on_drop = CancelOnDrop {
@@ -486,9 +518,15 @@ where
     let wait_cancel = Arc::clone(&cancel);
     let waited = tokio::task::spawn_blocking(move || {
         if writes {
-            JobGuards::take_in(&guard_setup, policy, GUARD_POLL, &wait_cancel)
+            JobGuards::take_in(&guard_setup, policy, &lock_owners, GUARD_POLL, &wait_cancel)
         } else {
-            JobGuards::take_vci_only_in(&guard_setup, policy, GUARD_POLL, &wait_cancel)
+            JobGuards::take_vci_only_in(
+                &guard_setup,
+                policy,
+                &lock_owners,
+                GUARD_POLL,
+                &wait_cancel,
+            )
         }
     })
     .await;
@@ -641,6 +679,7 @@ mod tests {
         JobGuards::take_vci_only_in(
             &locks.setup(vci),
             locks.policy(),
+            &locks.owners().unwrap(),
             Duration::from_millis(10),
             &AtomicBool::new(false),
         )
@@ -648,6 +687,30 @@ mod tests {
 
     /// The installation file's `lock_dir` is used as it is, and a job's lock files are made in
     /// it (ADR-532).
+    /// The installation's `lock_owners` reach the guards of both kinds of directory, and none
+    /// listed leaves the default (the system and the process user).
+    #[cfg(unix)]
+    #[test]
+    fn the_listed_lock_owners_reach_the_directory_the_guards_take() {
+        let temp = tempfile::tempdir().unwrap();
+        let listed = [ngr_library_resolver::TrustedOwner::parse("4242").unwrap()];
+        let root = temp.path().join("root").into_os_string();
+        let var = move |name: &str| (name == crate::state::STATE_DIR_VAR).then(|| root.clone());
+        let default = LockDir::from(temp.path().join("locks"));
+        assert_eq!(
+            default.owners().unwrap(),
+            LockOwners::process_default().unwrap()
+        );
+        let resolved =
+            resolve_lock_dir_from(OperatingMode::User, None, &Policy::system(), &listed, &var)
+                .unwrap();
+        assert_eq!(
+            resolved.owners().unwrap(),
+            LockOwners::with_listed(&listed).unwrap()
+        );
+        assert_ne!(resolved.owners().unwrap(), default.owners().unwrap());
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     fn an_installed_lock_directory_that_exists_is_used_for_the_locks() {
@@ -656,7 +719,8 @@ mod tests {
         installer_dir(&dir);
         let before = std::fs::read_dir(&dir).unwrap().count();
         let resolved =
-            resolve_lock_dir_from(OperatingMode::Device, Some(&dir), &trusting(), &no_var).unwrap();
+            resolve_lock_dir_from(OperatingMode::Device, Some(&dir), &trusting(), &[], &no_var)
+                .unwrap();
         assert_eq!(resolved.path(), dir);
         let guards = take_in(&resolved, "ngr-test-installed-lock-dir");
         assert!(guards.is_ok(), "{:?}", guards.err());
@@ -675,7 +739,8 @@ mod tests {
         let dir = temp.path().join("installed-locks");
         installer_dir(&dir);
         let resolved =
-            resolve_lock_dir_from(OperatingMode::Device, Some(&dir), &trusting(), &no_var).unwrap();
+            resolve_lock_dir_from(OperatingMode::Device, Some(&dir), &trusting(), &[], &no_var)
+                .unwrap();
         std::fs::remove_dir(&dir).unwrap();
         for _ in 0..2 {
             let taken = take_in(&resolved, "ngr-test-removed-lock-dir");
@@ -731,6 +796,7 @@ mod tests {
             OperatingMode::Device,
             Some(&missing),
             &Policy::system(),
+            &[],
             &no_var,
         );
         assert!(
@@ -745,6 +811,7 @@ mod tests {
             OperatingMode::Device,
             Some(&file),
             &Policy::system(),
+            &[],
             &no_var,
         );
         assert!(
@@ -774,6 +841,7 @@ mod tests {
             OperatingMode::Device,
             Some(&dir),
             &Policy::system(),
+            &[],
             &no_var,
         );
         let searchable = std::fs::metadata(&dir).is_ok();
@@ -814,6 +882,7 @@ mod tests {
             OperatingMode::Device,
             Some(&dir),
             &Policy::system(),
+            &[],
             &no_var,
         );
         let Err(LockDirError::InstalledUntrusted(findings)) = &refused else {
@@ -844,7 +913,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o777)).unwrap();
         let refused =
-            resolve_lock_dir_from(OperatingMode::Device, Some(&dir), &trusting(), &no_var);
+            resolve_lock_dir_from(OperatingMode::Device, Some(&dir), &trusting(), &[], &no_var);
         let Err(LockDirError::InstalledUntrusted(findings)) = &refused else {
             panic!("{refused:?}");
         };
@@ -866,7 +935,7 @@ mod tests {
         let root = temp.path().join("root").into_os_string();
         let var = move |name: &str| (name == crate::state::STATE_DIR_VAR).then(|| root.clone());
         let resolved =
-            resolve_lock_dir_from(OperatingMode::User, None, &Policy::system(), &var).unwrap();
+            resolve_lock_dir_from(OperatingMode::User, None, &Policy::system(), &[], &var).unwrap();
         assert_eq!(
             resolved,
             LockDir::from(temp.path().join("root").join("locks"))

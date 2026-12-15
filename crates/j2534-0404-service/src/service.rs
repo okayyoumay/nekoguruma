@@ -3839,6 +3839,12 @@ pub(super) struct CopEntry {
     /// terminal-send `CoptStopcomm` (would recreate ADR-085's
     /// `stop_comm_pending` deadlock) -- both of which also set `transmits`.
     pub(super) is_send_recv: bool,
+    /// Whether this entry is a `PDU_COPT_STARTCOMM` that `StartComPrimitive`
+    /// admitted: set in the critical section that re-checks `comm_started`,
+    /// where a second `CoptStartcomm` on the same link is refused while any
+    /// admitted one is still live, queued or executing (ADR-539). Like
+    /// `dispatched`, it lives exactly as long as this entry.
+    pub(super) start_comm: bool,
 }
 
 /// Full logical link state.

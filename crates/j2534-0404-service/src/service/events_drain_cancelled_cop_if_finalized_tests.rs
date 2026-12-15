@@ -67,6 +67,7 @@ pub(super) fn cop_entry(cll_handle: u32) -> CopEntry {
         dispatched: true,
         transmits: false,
         is_send_recv: false,
+        start_comm: false,
         cop_tag: None,
     }
 }

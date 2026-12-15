@@ -546,6 +546,7 @@ fn primitives_with_tag(tag: Vec<u8>) -> Arc<Mutex<HashMap<u32, CopEntry>>> {
             dispatched: true,
             transmits: false,
             is_send_recv: true,
+            start_comm: false,
             cop_tag: Some(tag),
         },
     )])))

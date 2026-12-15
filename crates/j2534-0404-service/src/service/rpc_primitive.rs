@@ -3380,6 +3380,7 @@ impl J2534Service {
                 dispatched: false,
                 transmits,
                 is_send_recv: cop_type == vci_service_interface::ComOperationType::CoptSendrecv,
+                start_comm: false,
                 // ADR-204: the client's own correlation tag, if any --
                 // validated against MAX_COP_TAG_LEN above. Echoed on every
                 // COP-status event this cop_handle produces while this
@@ -4214,6 +4215,11 @@ impl J2534Service {
             vci_service_interface::ComOperationType::CoptStartcomm => {
                 // Re-check comm_started under the lock to close the TOCTOU window
                 // between the pre-flight snapshot (get_link_state above) and here.
+                // In the same critical section, refuse this start while another
+                // admitted `CoptStartcomm` of the link is still live (queued or
+                // executing) and not marked cancelled, and otherwise admit it,
+                // so of two concurrent starts exactly one is admitted (ADR-539). `primitives` nests
+                // under `logical_links` (ADR-080/ADR-118 order).
                 {
                     let links = self.logical_links.lock().await;
                     if links.get(&handle).map(|l| l.comm_started).unwrap_or(false) {
@@ -4226,6 +4232,32 @@ impl J2534Service {
                             PduError::PduErrCllConnected,
                             last_error,
                         ));
+                    }
+                    // One a cancel has marked no longer counts: it ends
+                    // Cancelled without running, even if a suspended queue
+                    // holds it until it resumes.
+                    let cancelled = links.get(&handle).map(|l| &l.cancelled_cops);
+                    let mut prims = self.primitives.lock().await;
+                    let another_in_progress = prims.iter().any(|(&other, entry)| {
+                        other != cop_handle
+                            && entry.cll_handle == handle
+                            && entry.start_comm
+                            && !cancelled.is_some_and(|marks| marks.contains(&other))
+                    });
+                    if another_in_progress {
+                        prims.remove(&cop_handle);
+                        drop(prims);
+                        let last_error = links.get(&handle).and_then(|l| l.last_error.clone());
+                        return Err(state_guard_status(
+                            Code::FailedPrecondition,
+                            "PDU_ERR_RESOURCE_BUSY: a CoptStartcomm is already in progress for \
+                             this ComLogicalLink",
+                            PduError::PduErrResourceBusy,
+                            last_error,
+                        ));
+                    }
+                    if let Some(entry) = prims.get_mut(&cop_handle) {
+                        entry.start_comm = true;
                     }
                 }
 
@@ -6507,6 +6539,7 @@ mod rollback_stop_comm_pending_tests {
                 dispatched: false,
                 transmits: false,
                 is_send_recv: false,
+                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -6967,6 +7000,7 @@ mod tp20_broadcast_periodic_api_fence_tests {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: true,
+                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -8267,6 +8301,7 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: true,
+                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -8430,6 +8465,7 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: true,
+                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -8609,6 +8645,7 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: true,
+                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -8711,6 +8748,7 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: true,
+                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -8808,6 +8846,7 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
                     dispatched: false,
                     transmits: true,
                     is_send_recv: true,
+                    start_comm: false,
                     cop_tag: None,
                 },
             );
@@ -8862,6 +8901,7 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
                     dispatched: false,
                     transmits: true,
                     is_send_recv: true,
+                    start_comm: false,
                     cop_tag: None,
                 },
             );
@@ -8926,6 +8966,7 @@ mod finalize_or_orphan_broadcast_periodic_start_tests {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: true,
+                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -9033,6 +9074,7 @@ mod rpc_cancel_com_primitive_zero_message_id_tests {
                 dispatched: true,
                 transmits: true,
                 is_send_recv: true,
+                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -9103,6 +9145,7 @@ mod rpc_cancel_com_primitive_zero_message_id_tests {
                 dispatched: true,
                 transmits: true,
                 is_send_recv: true,
+                start_comm: false,
                 cop_tag: None,
             },
         );
@@ -9360,6 +9403,7 @@ mod rpc_cancel_com_primitive_broadcast_periodic_session_gate_tests {
                 dispatched: false,
                 transmits: true,
                 is_send_recv: true,
+                start_comm: false,
                 cop_tag: None,
             },
         );

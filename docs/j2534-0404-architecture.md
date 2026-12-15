@@ -684,7 +684,7 @@ findings and loads it.
 | Type | Behaviour |
 |------|-----------|
 | `CoptSendrecv` | Transmit a request and run its receive phase; cyclic send / multi-response receive via `PDU_COP_CTRL_DATA` (ADR-053) |
-| `CoptStartcomm` | Start communication (init sequence + tester-present setup) |
+| `CoptStartcomm` | Start communication (init sequence + tester-present setup); refused with `PDU_ERR_RESOURCE_BUSY` while another start on the link is queued or executing and not cancelled (ADR-539) |
 | `CoptStopcomm` | Stop communication and tester-present; when it completes, cancel the link's other primitives, queued and executing, and stop and cancel its TP2.0 broadcast periodic (ADR-536, ADR-538) |
 | `CoptDelay` | Sleep for N milliseconds |
 | `CoptUpdateparam` | Promote Working params → Active and apply to hardware |

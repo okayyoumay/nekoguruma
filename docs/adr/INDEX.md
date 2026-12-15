@@ -528,6 +528,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-536](ADR-536-copt-stopcomm-cancels-the-links-other-primitives-when-it-completes.md) | PDU_COPT_STOPCOMM Cancels the Link's Other Primitives When It Completes | Accepted (Decision item 2's TP2.0 broadcast-periodic exception and item 4 superseded by ADR-538: the completed stop stops and cancels it too, and a start it marked is not reserved) | `j2534-0404-service` rpc_primitive, events, events_j1939_claim; amends ADR-002, ADR-085, ADR-180 Decision 24; partly supersedes ADR-528 |
 | [ADR-537](ADR-537-the-server-reads-and-discards-for-a-bounded-time-before-it-drops-an-http-connection.md) | The Server Reads and Discards for a Bounded Time Before It Drops an HTTP Connection | Accepted | `crates/server`, `crates/server/docs/ngr-server.md`, `crates/ngr-server-harness`; extends ADR-468 item 5 |
 | [ADR-538](ADR-538-a-completed-copt-stopcomm-ends-the-links-tp20-broadcast-periodic-too.md) | A Completed PDU_COPT_STOPCOMM Ends the Link's TP2.0 Broadcast Periodic Too | Accepted | `j2534-0404-service` (`events.rs`), `docs/j2534-0404-architecture.md`, `docs/rpc-api-guide.md`; amends ADR-536 Decision item 2, supersedes its item 4 |
+| [ADR-539](ADR-539-a-second-copt-startcomm-is-refused-while-one-is-in-progress.md) | A Second PDU_COPT_STARTCOMM Is Refused While One Is in Progress | Accepted | `j2534-0404-service` (`service.rs`, `rpc_primitive.rs`), `docs/rpc-api-guide.md`, `docs/j2534-0404-architecture.md` |
 
 ## Status Legend
 
@@ -578,6 +579,7 @@ the predecessor repository these ADRs came from.
 - ADR-528 (the last Consequence superseded by ADR-536, which also settles the transmit-buffer question)
 - ADR-536 (Decision item 2's TP2.0 broadcast-periodic exception and item 4 superseded by ADR-538: the completed stop stops and cancels it too, and a start it marked is not reserved)
 - ADR-538
+- ADR-539
 
 ### Response Matching & Binding
 - ADR-003

@@ -11,8 +11,9 @@
 //!   first bytes it reads, as a server that does not wait for the end of a request it cannot
 //!   parse would;
 //! - `mode`: `ok` (the default), `never-ready` (503), `garbage` (a reply that is no HTTP),
-//!   `silent` (never listens), `hang` (accepts and never answers) or `exit` (ends at once, with
-//!   the code of `code`, default 3);
+//!   `silent` (binds the port and never listens, so that every connection is refused and no
+//!   other process can take the port), `hang` (accepts and never answers) or `exit` (ends at
+//!   once, with the code of `code`, default 3);
 //! - `ready_after_ms <n>`: 503 until that long after the start;
 //! - `die_after_ms <n>` with `die_code <n>` or `die_signal 1`: ends by itself that long after
 //!   its first 200 (so after the server's readiness probe succeeded) (`die_signal`: killed by SIGKILL on Unix);
@@ -124,24 +125,35 @@ fn main() {
         eprintln!("cannot bind: the port is lost (test hook)");
         std::process::exit(98);
     }
-    match get("mode").unwrap_or("ok") {
-        "exit" => std::process::exit(status("code").unwrap_or(3)),
-        "silent" => loop {
-            std::thread::sleep(Duration::from_secs(3600));
-        },
-        _ => {}
+    if get("mode") == Some("exit") {
+        std::process::exit(status("code").unwrap_or(3));
     }
 
     let address = std::env::var("RUSTFS_ADDRESS").expect("RUSTFS_ADDRESS");
+    // The tests pick a port that was free a moment before, and tell this end (a lost port,
+    // worth another try) from any other by the status; it matches
+    // `ngr_server_harness::ports::LOST_PORT_EXIT`.
+    let lost = |error: std::io::Error| -> ! {
+        eprintln!("cannot bind {address}: {error}");
+        std::process::exit(98);
+    };
+    if get("mode") == Some("silent") {
+        // Bound and never listening: every connection is refused, and the port stays this
+        // process's, so another process cannot take it and answer the server's probes.
+        let at: std::net::SocketAddr = address.parse().expect("RUSTFS_ADDRESS is an address");
+        let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+        match socket.bind(at) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => lost(error),
+            Err(error) => panic!("bind the address: {error}"),
+        }
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    }
     let listener = match TcpListener::bind(&address) {
         Ok(listener) => listener,
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            // The tests pick a port that was free a moment before, and tell this end (a lost
-            // port, worth another try) from any other by the status; it matches
-            // `ngr_server_harness::ports::LOST_PORT_EXIT`.
-            eprintln!("cannot bind {address}: {error}");
-            std::process::exit(98);
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => lost(error),
         Err(error) => panic!("bind the address: {error}"),
     };
     println!("fake object server up on {address}");

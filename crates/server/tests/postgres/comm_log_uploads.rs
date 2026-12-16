@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use server::local_guard::pinned_origin;
 use server::local_user::Hasher;
 use tokio::sync::OnceCell;
+use tokio::task::JoinHandle;
 
 use crate::control::second_agent;
 use crate::jobs::{password, session_cookie};
@@ -420,9 +421,11 @@ async fn lock_watch(u: &Up) -> sqlx::PgPool {
 }
 
 /// Waits until a statement that begins with `prefix` waits for a lock, as the database reports it
-/// to `watch`. When none does within 10 s, the panic lists what every other session of the
-/// database was doing.
-async fn wait_for_lock(watch: &sqlx::PgPool, prefix: &str) {
+/// to `watch`. When none does within 10 s, or `holder` (the request that holds what the statement
+/// would wait for) has answered first, the panic lists what every other session of the database
+/// was doing and for how long: a request whose transaction began after the holder's had ended
+/// came too late, and one that began earlier waited unseen.
+async fn wait_for_lock(watch: &sqlx::PgPool, prefix: &str, holder: Option<&JoinHandle<Reply>>) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let waiting: i64 = sqlx::query_scalar(
@@ -436,17 +439,24 @@ async fn wait_for_lock(watch: &sqlx::PgPool, prefix: &str) {
         if waiting > 0 {
             return;
         }
-        if Instant::now() >= deadline {
+        let ended = holder.is_some_and(JoinHandle::is_finished);
+        if ended || Instant::now() >= deadline {
             let activity: Option<String> = sqlx::query_scalar(
-                "SELECT string_agg(format('%s %s/%s %s', state, wait_event_type, wait_event, \
-                 left(query, 100)), E'\\n') FROM pg_stat_activity \
+                "SELECT string_agg(format('%s %s/%s, transaction for %s, statement for %s: %s', \
+                 state, wait_event_type, wait_event, now() - xact_start, now() - query_start, \
+                 left(query, 100)), E'\\n' ORDER BY xact_start) FROM pg_stat_activity \
                  WHERE datname = current_database() AND pid <> pg_backend_pid()",
             )
             .fetch_one(watch)
             .await
             .unwrap();
+            let why = if ended {
+                "the request holding its lock has answered"
+            } else {
+                "for 10 s"
+            };
             panic!(
-                "no `{prefix}` waits for a lock; the sessions:\n{}",
+                "no `{prefix}` waits for a lock ({why}); the sessions:\n{}",
                 activity.unwrap_or_default()
             );
         }
@@ -454,7 +464,7 @@ async fn wait_for_lock(watch: &sqlx::PgPool, prefix: &str) {
     }
 }
 
-fn spawn_post(u: &Up, who: &Who, body: &str) -> tokio::task::JoinHandle<Reply> {
+fn spawn_post(u: &Up, who: &Who, body: &str) -> JoinHandle<Reply> {
     let (addr, raw) = (u.s.addr, raw_request(u, who, body));
     tokio::spawn(async move { exchange(addr, &raw).await })
 }
@@ -1641,7 +1651,7 @@ async fn a_log_stored_between_the_scope_read_and_the_write_is_left_alone() {
         .await
         .unwrap();
     let waiting = spawn_post(&u, &alice, &text);
-    wait_for_lock(&watch, "SELECT 1 FROM agents").await;
+    wait_for_lock(&watch, "SELECT 1 FROM agents", None).await;
     object(&u, &new, 1, "commLog", "finished").await;
     object(&u, &refused, 1, "commLog", "finished").await;
     hold.commit().await.unwrap();
@@ -1678,9 +1688,9 @@ async fn two_requests_at_once_for_a_job_with_no_row_make_one_row_and_one_audit_r
     let watch = lock_watch(&u).await;
     let lock = hold_audit_log(&u).await;
     let first = spawn_post(&u, &alice, &text);
-    wait_for_lock(&watch, "INSERT INTO audit_log").await;
+    wait_for_lock(&watch, "INSERT INTO audit_log", None).await;
     let second = spawn_post(&u, &alice, &text);
-    wait_for_lock(&watch, "INSERT INTO comm_log_requests").await;
+    wait_for_lock(&watch, "INSERT INTO comm_log_requests", Some(&first)).await;
     lock.rollback().await.unwrap();
     for r in [first.await.unwrap(), second.await.unwrap()] {
         assert_eq!(r.status, 202, "{}", r.body);
@@ -1702,9 +1712,9 @@ async fn two_requests_at_once_for_a_refused_row_renew_it_once_with_one_audit_row
     let watch = lock_watch(&u).await;
     let lock = hold_audit_log(&u).await;
     let first = spawn_post(&u, &alice, &text);
-    wait_for_lock(&watch, "INSERT INTO audit_log").await;
+    wait_for_lock(&watch, "INSERT INTO audit_log", None).await;
     let second = spawn_post(&u, &alice, &text);
-    wait_for_lock(&watch, "INSERT INTO comm_log_requests").await;
+    wait_for_lock(&watch, "INSERT INTO comm_log_requests", Some(&first)).await;
     lock.rollback().await.unwrap();
     for r in [first.await.unwrap(), second.await.unwrap()] {
         assert_eq!(r.status, 202, "{}", r.body);
@@ -1727,9 +1737,9 @@ async fn two_requests_for_overlapping_jobs_in_opposite_order_write_in_job_id_ord
     let watch = lock_watch(&u).await;
     let lock = hold_audit_log(&u).await;
     let first = spawn_post(&u, &alice, &body(&[&ids[0], &ids[1]], &ok));
-    wait_for_lock(&watch, "INSERT INTO audit_log").await;
+    wait_for_lock(&watch, "INSERT INTO audit_log", None).await;
     let second = spawn_post(&u, &alice, &body(&[&ids[1], &ids[0]], &ok));
-    wait_for_lock(&watch, "INSERT INTO comm_log_requests").await;
+    wait_for_lock(&watch, "INSERT INTO comm_log_requests", Some(&first)).await;
     lock.rollback().await.unwrap();
     for r in [first.await.unwrap(), second.await.unwrap()] {
         assert_eq!(r.status, 202, "{}", r.body);

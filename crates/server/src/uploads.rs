@@ -132,6 +132,9 @@ pub struct Backend {
     /// The time budget of a document store's body (ADR-500).
     document_body_timeout: Duration,
     pause: Arc<Mutex<Option<Arc<Pause>>>>,
+    /// The begin counterpart of `pause`: the next begin that reaches its task is held before the
+    /// hub is given it.
+    begin_pause: Arc<Mutex<Option<Arc<Pause>>>>,
     pass_period: Duration,
     /// The completion passes that have ended, for a test that must know a pass has run.
     passes: Arc<AtomicUsize>,
@@ -153,8 +156,8 @@ impl fmt::Debug for Completions {
     }
 }
 
-/// A request held between its read of the row and the start of its completion, until a test lets
-/// it go. Tests only.
+/// A request held just before it starts its task (a completion after its read of the row, a begin
+/// before the hub adopts its store work), until a test lets it go. Tests only.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct Pause {
@@ -190,6 +193,7 @@ impl Backend {
             complete_wait: COMPLETE_WAIT,
             document_body_timeout: crate::documents::BODY_TIMEOUT,
             pause: Arc::new(Mutex::new(None)),
+            begin_pause: Arc::new(Mutex::new(None)),
             pass_period: PASS_PERIOD,
             passes: Arc::new(AtomicUsize::new(0)),
             cleanup_period: upload_cleanup::CLEANUP_PERIOD,
@@ -220,6 +224,14 @@ impl Backend {
     #[doc(hidden)]
     pub fn with_pause(self, pause: Arc<Pause>) -> Backend {
         *self.pause.lock().unwrap_or_else(|e| e.into_inner()) = Some(pause);
+        self
+    }
+
+    /// Holds the next begin request that reaches its task just before the hub adopts it, so that a
+    /// test can begin the server's stop in between. Tests only.
+    #[doc(hidden)]
+    pub fn with_begin_pause(self, pause: Arc<Pause>) -> Backend {
+        *self.begin_pause.lock().unwrap_or_else(|e| e.into_inner()) = Some(pause);
         self
     }
 
@@ -1689,6 +1701,7 @@ async fn begin_answer(u: &Uploads, caller: &Arc<Caller>, declared: Arc<Declared>
     // upload would otherwise leave one that nothing ever sees. The hub owns the task, so a stop
     // waits for it within the grace period and cuts it after (it does not end at the stop as a
     // completion does).
+    held(&u.backend.begin_pause).await;
     let (sender, receiver) = oneshot::channel();
     let (task_u, caller) = (u.clone(), Arc::clone(caller));
     u.completer.hub.adopt(async move {
@@ -1697,14 +1710,27 @@ async fn begin_answer(u: &Uploads, caller: &Arc<Caller>, declared: Arc<Declared>
     });
     match receiver.await {
         Ok(response) => response,
-        // The hub dropped the task unrun (the stop had begun) or cut it at the end of the grace
-        // period: nothing more is known, and the agent repeats. A task that panicked is logged by
-        // the hub and is a 500.
+        // The hub dropped the task unrun: the stop had begun before this begin reached its task,
+        // so the store was not called, and the agent repeats. (A task the stop cuts at the end of
+        // the grace period never gets here: the server aborts the request's connection first, so
+        // the agent sees the connection end without an answer and repeats.) A task that panicked
+        // is logged by the hub and is a 500.
         Err(_) if *u.completer.hub.stopping().borrow() => problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "The server is stopping; repeat the request",
         ),
         Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "The request failed"),
+    }
+}
+
+/// Waits at the test's pause in `slot`, if one is set, and takes it, so it holds one request.
+async fn held(slot: &Mutex<Option<Arc<Pause>>>) {
+    let pause = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(pause) = pause {
+        pause.entered.notify_one();
+        if let Ok(permit) = pause.gate.acquire().await {
+            permit.forget();
+        }
     }
 }
 
@@ -2194,18 +2220,7 @@ async fn complete_answer(
     let Some(job) = row.completion_job() else {
         return unparsable(u);
     };
-    let pause = u
-        .backend
-        .pause
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    if let Some(pause) = pause {
-        pause.entered.notify_one();
-        if let Ok(permit) = pause.gate.acquire().await {
-            permit.forget();
-        }
-    }
+    held(&u.backend.pause).await;
     let mut outcome = u
         .completer
         .completion(Start::Request, &caller.tenant, &row.id, store, job);

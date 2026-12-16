@@ -328,6 +328,17 @@ systemctl --user restart ngr-agent.service
 
 An agent started before its user registered exits 1 (not registered) and is not restarted, hence the restart after `register`.
 
+**The lock directory.** The agent never creates the installation file's `lock_dir` ("Job guards" below, ADR-532), so on Linux the administrator creates it as part of the installation, before the agent first runs, and only when `agent.toml` names one; without the key each account uses `locks` in its own state directory and nothing is created. The directory is owned by root (ADR-535), and so is every directory above it, none of them writable by a regular user: a path of its own such as `/var/lib/nekoguruma-locks`, not one under the device state root, which belongs to the `ngr-agent` account. Its mode gives the agents' accounts what the job guards need (create, list and read files; the sticky bit, since the directory is writable by others than its owner, `agent::guards`; ADR-257):
+
+```sh
+# device mode: the one ngr-agent account, through its group
+install -d -m 1770 -o root -g ngr-agent /var/lib/nekoguruma-locks
+# user mode with several users' agents: every user
+install -d -m 1777 -o root -g root /var/lib/nekoguruma-locks
+```
+
+When the agents of several accounts share it (user mode on a shared device), `lock_owners` in `agent.toml` lists the uid of every one of them (ADR-540), since an agent trusts a lock file of another account only then; a device-mode agent runs as one account and needs none. A user added later is added to `lock_owners` too, else the other agents refuse that user's lock files and the takes that meet them fail.
+
 Each kind of state has a sub-directory of its own: `identity` holds the key's lock file and the debug store, `registration` the registration record, its lock, the issue-time mark file `<agent-id>.issue-mark.v1.json` (below) and the received-jobs ledger `<agent-id>.received-jobs.v1` ("Received-jobs ledger" below) with its lock `received-jobs.lock`, the resume-attempts file `<agent-id>.resume-attempts.v1` ("Resuming held jobs" below) with its lock `resume-attempts.lock`, `control` the control channel session's connection lock, `outbox` the outbox (below), `uploads` the upload ledger (below), `objects` the object cache ("Fetching a job's objects" below) and `journal` the write-job journal (`agent::journal::journal_dir`, and `JournalSetup::in_mode_dir` for a job's setup). The journal is linked into place with a hard link, so the first time a process resolves `journal` it also probes that its file system supports hard links (FAT and exFAT do not): the probe creates a file named after the process and a count, links it and removes both, so probes running at once never remove each other's files and a name already taken is skipped, and a directory that fails is refused with the reason (no path in the message). A sub-directory is created readable by its account only, and on Unix one that is writable by its group or others is refused. The operational log's directory (below) keeps its own rules.
 
 ## `ngr-agent provision-key`

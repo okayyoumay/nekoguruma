@@ -412,19 +412,44 @@ async fn audits(u: &Up) -> i64 {
         .unwrap()
 }
 
-/// Waits until a statement that begins with `prefix` waits for a lock, as the database reports it.
-async fn wait_for_lock(u: &Up, prefix: &str) {
+/// A session of its own on the test database, opened before a test's requests start, from which
+/// [`wait_for_lock`] reads what waits. Every check reuses it: a session opened per check would put
+/// a session's start, which on Windows starts a PostgreSQL process, between two samples.
+async fn lock_watch(u: &Up) -> sqlx::PgPool {
+    u.w.pg.pool_connected().await
+}
+
+/// Waits until a statement that begins with `prefix` waits for a lock, as the database reports it
+/// to `watch`. When none does within 10 s, the panic lists what every other session of the
+/// database was doing.
+async fn wait_for_lock(watch: &sqlx::PgPool, prefix: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while u
-        .w
-        .sql(&format!(
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
-             WHERE wait_event_type = 'Lock' AND query LIKE '{prefix}%'"
-        ))
+             WHERE wait_event_type = 'Lock' AND query LIKE $1 || '%'",
+        )
+        .bind(prefix)
+        .fetch_one(watch)
         .await
-        == "0"
-    {
-        assert!(Instant::now() < deadline, "no `{prefix}` waits for a lock");
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let activity: Option<String> = sqlx::query_scalar(
+                "SELECT string_agg(format('%s %s/%s %s', state, wait_event_type, wait_event, \
+                 left(query, 100)), E'\\n') FROM pg_stat_activity \
+                 WHERE datname = current_database() AND pid <> pg_backend_pid()",
+            )
+            .fetch_one(watch)
+            .await
+            .unwrap();
+            panic!(
+                "no `{prefix}` waits for a lock; the sessions:\n{}",
+                activity.unwrap_or_default()
+            );
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -1608,6 +1633,7 @@ async fn a_log_stored_between_the_scope_read_and_the_write_is_left_alone() {
         &[&new, &refused].map(String::as_str),
         &digest_of(&scope(&u, &alice, &[&new, &refused]).await),
     );
+    let watch = lock_watch(&u).await;
     let mut hold = u.w.pg.pool().begin().await.unwrap();
     sqlx::query("UPDATE agents SET last_seen_at = now() WHERE id = $1::uuid")
         .bind(&u.id)
@@ -1615,7 +1641,7 @@ async fn a_log_stored_between_the_scope_read_and_the_write_is_left_alone() {
         .await
         .unwrap();
     let waiting = spawn_post(&u, &alice, &text);
-    wait_for_lock(&u, "SELECT 1 FROM agents").await;
+    wait_for_lock(&watch, "SELECT 1 FROM agents").await;
     object(&u, &new, 1, "commLog", "finished").await;
     object(&u, &refused, 1, "commLog", "finished").await;
     hold.commit().await.unwrap();
@@ -1649,11 +1675,12 @@ async fn two_requests_at_once_for_a_job_with_no_row_make_one_row_and_one_audit_r
     let alice = alice(&u).await;
     let id = job(&u).await;
     let text = body(&[&id], &digest_of(&scope(&u, &alice, &[&id]).await));
+    let watch = lock_watch(&u).await;
     let lock = hold_audit_log(&u).await;
     let first = spawn_post(&u, &alice, &text);
-    wait_for_lock(&u, "INSERT INTO audit_log").await;
+    wait_for_lock(&watch, "INSERT INTO audit_log").await;
     let second = spawn_post(&u, &alice, &text);
-    wait_for_lock(&u, "INSERT INTO comm_log_requests").await;
+    wait_for_lock(&watch, "INSERT INTO comm_log_requests").await;
     lock.rollback().await.unwrap();
     for r in [first.await.unwrap(), second.await.unwrap()] {
         assert_eq!(r.status, 202, "{}", r.body);
@@ -1672,11 +1699,12 @@ async fn two_requests_at_once_for_a_refused_row_renew_it_once_with_one_audit_row
     let id = job(&u).await;
     Seed::new("refused").put(&u, &id).await;
     let text = body(&[&id], &digest_of(&scope(&u, &alice, &[&id]).await));
+    let watch = lock_watch(&u).await;
     let lock = hold_audit_log(&u).await;
     let first = spawn_post(&u, &alice, &text);
-    wait_for_lock(&u, "INSERT INTO audit_log").await;
+    wait_for_lock(&watch, "INSERT INTO audit_log").await;
     let second = spawn_post(&u, &alice, &text);
-    wait_for_lock(&u, "INSERT INTO comm_log_requests").await;
+    wait_for_lock(&watch, "INSERT INTO comm_log_requests").await;
     lock.rollback().await.unwrap();
     for r in [first.await.unwrap(), second.await.unwrap()] {
         assert_eq!(r.status, 202, "{}", r.body);
@@ -1696,11 +1724,12 @@ async fn two_requests_for_overlapping_jobs_in_opposite_order_write_in_job_id_ord
     let alice = alice(&u).await;
     let ids = jobs(&u, 2).await;
     let ok = digest_of(&scope(&u, &alice, &refs(&ids)).await);
+    let watch = lock_watch(&u).await;
     let lock = hold_audit_log(&u).await;
     let first = spawn_post(&u, &alice, &body(&[&ids[0], &ids[1]], &ok));
-    wait_for_lock(&u, "INSERT INTO audit_log").await;
+    wait_for_lock(&watch, "INSERT INTO audit_log").await;
     let second = spawn_post(&u, &alice, &body(&[&ids[1], &ids[0]], &ok));
-    wait_for_lock(&u, "INSERT INTO comm_log_requests").await;
+    wait_for_lock(&watch, "INSERT INTO comm_log_requests").await;
     lock.rollback().await.unwrap();
     for r in [first.await.unwrap(), second.await.unwrap()] {
         assert_eq!(r.status, 202, "{}", r.body);

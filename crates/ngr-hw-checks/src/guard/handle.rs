@@ -2347,8 +2347,7 @@ impl GuardedHandle {
     /// [`HandleError::NotQuiet`] when the link has not gone quiet within about 2 s.
     pub async fn raw_drain(&mut self, cll: ComLogicalLinkHandle) -> Result<(), HandleError> {
         const QUIET: Duration = Duration::from_millis(50);
-        const TRIES: usize = 40;
-        for _ in 0..TRIES {
+        drain_windows(|| async {
             self.shared.lock().raw_frames.remove(&cll.cll_handle);
             // An empty frame is never received, so the wait only buffers what arrives; a window
             // that buffered nothing is the quiet interval.
@@ -2357,15 +2356,12 @@ impl GuardedHandle {
                 Err(error) => return Err(error),
             }
             let mut state = self.shared.lock();
-            let received = state
+            Ok(state
                 .raw_frames
                 .remove(&cll.cll_handle)
-                .is_some_and(|frames| !frames.is_empty());
-            if !received {
-                return Ok(());
-            }
-        }
-        Err(HandleError::NotQuiet)
+                .is_some_and(|frames| !frames.is_empty()))
+        })
+        .await
     }
 
     /// Reads the link's events until `wait` is met or `timeout` passes: the monitor's frames go
@@ -3046,6 +3042,26 @@ impl GuardedHandle {
     }
 }
 
+/// The windows of [`Handle::raw_drain`]: `window` discards what was buffered, waits one quiet
+/// window and says whether a frame arrived in it. `Ok` at the first window in which none did,
+/// [`HandleError::NotQuiet`] after [`DRAIN_WINDOWS`] windows that each received one; an error of a
+/// window ends the drain with it.
+async fn drain_windows<F, Fut>(mut window: F) -> Result<(), HandleError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bool, HandleError>>,
+{
+    for _ in 0..DRAIN_WINDOWS {
+        if !window().await? {
+            return Ok(());
+        }
+    }
+    Err(HandleError::NotQuiet)
+}
+
+/// How many windows [`Handle::raw_drain`] waits for the link to go quiet (about 2 s).
+const DRAIN_WINDOWS: usize = 40;
+
 #[cfg(test)]
 mod tests {
     use vci_service_interface::ModuleHandle as ModuleHandle_;
@@ -3056,6 +3072,51 @@ mod tests {
     const VCI: &str = "api = \"j2534-0404\"\nlibrary = \"Vendor VCI\"\nmodule = \"VCI-1\"\n\
                        label = \"bench\"\npname = \"Vendor VCI 1\"\nfirmware_version = \"1.2.3\"\n\
                        library_version = \"4.5\"\n";
+
+    #[tokio::test]
+    async fn a_drain_whose_every_window_receives_a_frame_is_not_quiet() {
+        let mut windows = 0;
+        let result = drain_windows(|| {
+            windows += 1;
+            async { Ok(true) }
+        })
+        .await;
+        assert_eq!(result, Err(HandleError::NotQuiet));
+        assert_eq!(windows, DRAIN_WINDOWS);
+    }
+
+    #[tokio::test]
+    async fn a_drain_ends_at_the_first_window_that_receives_nothing() {
+        let mut received = [true, true, false, true].into_iter();
+        let mut windows = 0;
+        let result = drain_windows(|| {
+            windows += 1;
+            let got = received.next().unwrap();
+            async move { Ok(got) }
+        })
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(windows, 3);
+    }
+
+    #[tokio::test]
+    async fn a_drain_ends_with_the_error_of_a_window() {
+        let mut windows = 0;
+        let result = drain_windows(|| {
+            windows += 1;
+            let at = windows;
+            async move {
+                if at == 2 {
+                    Err(HandleError::EventStreamEnded)
+                } else {
+                    Ok(true)
+                }
+            }
+        })
+        .await;
+        assert_eq!(result, Err(HandleError::EventStreamEnded));
+        assert_eq!(windows, 2);
+    }
 
     fn profile(class: &str, link: &str) -> Profile {
         parse(&format!(

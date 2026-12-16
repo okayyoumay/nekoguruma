@@ -640,13 +640,20 @@ fn copy_tree(from: &Path, to: &Path, #[cfg(unix)] run_as: Option<(u32, u32)>) {
 }
 
 /// The directory that holds this account's templates: `ngr-test-pg-templates` in the temporary
-/// directory, which is the account's own on Windows. On Unix the temporary directory is usually
-/// shared, so the name carries the user id, and a directory that another account owns or can
-/// write to is refused: a template planted there would run as this account (or as `postgres`).
+/// directory ([`account_temp_dir`]).
 fn templates_dir() -> PathBuf {
+    account_temp_dir("ngr-test-pg-templates")
+}
+
+/// A directory named `name` in the temporary directory that only this account uses. On Windows
+/// the temporary directory is the account's own. On Unix it is usually shared, so the name
+/// carries the user id, the directory is made owner-only, and one that another account owns or
+/// can enter is refused: what another account planted there (a template, a link where a lock
+/// file goes) would be used as this account's.
+pub(crate) fn account_temp_dir(name: &str) -> PathBuf {
     #[cfg(not(unix))]
     {
-        let dir = std::env::temp_dir().join("ngr-test-pg-templates");
+        let dir = std::env::temp_dir().join(name);
         match std::fs::create_dir(&dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -658,7 +665,7 @@ fn templates_dir() -> PathBuf {
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
         let uid = current_uid();
-        let dir = std::env::temp_dir().join(format!("ngr-test-pg-templates-{uid}"));
+        let dir = std::env::temp_dir().join(format!("{name}-{uid}"));
         match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}

@@ -549,6 +549,8 @@ async fn serve(world: &World, store: &Arc<S3Store>, port: u16) -> (Running, serv
 /// arrives, which fails the agent's attempt, and records when it came.
 struct StandIn {
     port: u16,
+    /// When it began to listen: an attempt that came before it is refused unrecorded.
+    bound_at: Instant,
     arrivals: Arc<Mutex<Vec<Instant>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -557,6 +559,7 @@ impl StandIn {
     /// Listens on `port`; fails while the server still listens there.
     async fn bind(port: u16) -> std::io::Result<StandIn> {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+        let bound_at = Instant::now();
         let arrivals = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&arrivals);
         let task = tokio::spawn(async move {
@@ -567,6 +570,7 @@ impl StandIn {
         });
         Ok(StandIn {
             port,
+            bound_at,
             arrivals,
             task,
         })
@@ -872,6 +876,7 @@ async fn an_agent_comes_back_after_jittered_waits_and_its_jobs_cut_off_end_once(
     })
     .await;
     let mut attempts = stand_in.arrivals();
+    let bound = stand_in.bound_at;
     lab.start_server(stand_in).await;
     lab.until("the agent to connect again", &mut agent, || async {
         lab.is_connected().await
@@ -884,7 +889,7 @@ async fn an_agent_comes_back_after_jittered_waits_and_its_jobs_cut_off_end_once(
     assert!(
         first >= Duration::from_secs(1) / 2,
         "the first attempt came {first:?} after the stop; the attempts came at {attempts:?}, the \
-         stop at {stopped:?}"
+         stop at {stopped:?}, the stand-in listened from {bound:?}"
     );
     let delays = [2, 4, 8].map(Duration::from_secs);
     let mut waits = Vec::new();
@@ -893,13 +898,15 @@ async fn an_agent_comes_back_after_jittered_waits_and_its_jobs_cut_off_end_once(
         assert!(
             wait >= delay / 2 && wait <= delay + ATTEMPT_SLACK,
             "an attempt came {wait:?} after the one before it, for a delay of {delay:?}; the \
-             attempts came at {attempts:?}, the stop at {stopped:?}"
+             attempts came at {attempts:?}, the stop at {stopped:?}, the stand-in listened from \
+             {bound:?} (an attempt before that went unrecorded and shifts the delays)"
         );
         waits.push(wait);
     }
-    // Without the jitter each wait is the whole delay and more. With it, all three draws landing
-    // in the top few percent that the time an attempt takes covers is a chance of about one in
-    // a hundred thousand.
+    // Without the jitter each wait is the whole delay and more. With it, a gap reaches its delay
+    // only when its draw lands within the gap's overhead (the agent seeing the close, its timer,
+    // the next connect) of the top: for overheads of 100 ms each, all three draws doing so is a
+    // chance of about one in eight thousand, and less where the overheads are smaller.
     assert!(
         waits.iter().zip(delays).any(|(wait, delay)| *wait < delay),
         "no wait was shorter than its delay: {waits:?}"

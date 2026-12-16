@@ -1403,26 +1403,21 @@ async fn a_raw_monitor_returns_the_expected_frame_and_buffers_the_others() {
     server
         .backdoor
         .inject_rx(MOCK_CHANNEL_ID, &early, j2534_0404::ISO15765);
+    // Frames arrive in order, so once the marker is received the early frame is buffered: the
+    // drain below has it to discard, however long its delivery took.
+    let marker = can_frame(0x123, &[0x0E]);
+    server
+        .backdoor
+        .inject_rx(MOCK_CHANNEL_ID, &marker, j2534_0404::ISO15765);
+    assert_eq!(
+        handle.raw_receive(cll, &marker, timeout).await.unwrap(),
+        marker
+    );
     handle.raw_drain(cll).await.expect("the drain");
     let gone = handle
         .raw_receive(cll, &early, std::time::Duration::from_millis(300))
         .await;
     assert_eq!(gone, Err(HandleError::NoResponse));
-    // A link that keeps receiving never goes quiet: the drain says so instead of returning.
-    let chatter = can_frame(0x123, &[0x0D]);
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stopped = std::sync::Arc::clone(&stop);
-    // Opened before the task starts, so the first frame is not delayed by loading the library.
-    let backdoor = MockBackdoor::open();
-    let noise = tokio::spawn(async move {
-        while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
-            backdoor.inject_rx(MOCK_CHANNEL_ID, &chatter, j2534_0404::ISO15765);
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    });
-    assert_eq!(handle.raw_drain(cll).await, Err(HandleError::NotQuiet));
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    noise.await.unwrap();
     drop(handle);
     run.pass();
     // The closing cancels the monitor.

@@ -2355,11 +2355,7 @@ impl GuardedHandle {
                 Err(HandleError::NoResponse) | Err(HandleError::RawBufferFull { .. }) | Ok(_) => {}
                 Err(error) => return Err(error),
             }
-            let mut state = self.shared.lock();
-            Ok(state
-                .raw_frames
-                .remove(&cll.cll_handle)
-                .is_some_and(|frames| !frames.is_empty()))
+            Ok(self.shared.lock().take_raw_frames(cll.cll_handle))
         })
         .await
     }
@@ -3042,6 +3038,16 @@ impl GuardedHandle {
     }
 }
 
+impl State {
+    /// Discards the frames buffered for the link `cll_handle` and says whether there were any:
+    /// what [`GuardedHandle::raw_drain`] asks after each window.
+    fn take_raw_frames(&mut self, cll_handle: u32) -> bool {
+        self.raw_frames
+            .remove(&cll_handle)
+            .is_some_and(|frames| !frames.is_empty())
+    }
+}
+
 /// The windows of [`GuardedHandle::raw_drain`]: `window` discards what was buffered, waits one quiet
 /// window and says whether a frame arrived in it. `Ok` at the first window in which none did,
 /// [`HandleError::NotQuiet`] after [`DRAIN_WINDOWS`] windows that each received one; an error of a
@@ -3072,6 +3078,21 @@ mod tests {
     const VCI: &str = "api = \"j2534-0404\"\nlibrary = \"Vendor VCI\"\nmodule = \"VCI-1\"\n\
                        label = \"bench\"\npname = \"Vendor VCI 1\"\nfirmware_version = \"1.2.3\"\n\
                        library_version = \"4.5\"\n";
+
+    #[test]
+    fn a_window_that_buffered_a_frame_is_not_quiet_and_its_frames_are_discarded() {
+        let mut state = State::default();
+        state.raw_frames.entry(7).or_default().push_back(vec![0x0A]);
+        state.raw_frames.entry(8).or_default().push_back(vec![0x0B]);
+        assert!(state.take_raw_frames(7), "a buffered frame means not quiet");
+        assert!(!state.take_raw_frames(7), "the frames were discarded");
+        assert!(
+            state.raw_frames.contains_key(&8),
+            "another link's frames stay"
+        );
+        state.raw_frames.entry(9).or_default();
+        assert!(!state.take_raw_frames(9), "an empty buffer is quiet");
+    }
 
     #[tokio::test]
     async fn a_drain_whose_every_window_receives_a_frame_is_not_quiet() {

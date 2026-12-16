@@ -1,0 +1,24 @@
+# The user-mode agent on Linux, started at login (design 6.2, 6.5). Installed only when the
+# installation file's `startup` is `auto`. Installation and the exit statuses the restart policy
+# rests on: crates/agent/docs/ngr-agent.md ("Installation (Linux)").
+[Unit]
+Description=Nekoguruma agent (user mode)
+
+[Service]
+Type=simple
+# Runs as the logged-in user. The agent creates its own user state root
+# ($XDG_STATE_HOME/nekoguruma, else ~/.local/state/nekoguruma, 0700), so no StateDirectory=; the
+# key is in the user's Secret Service, which the agent reaches over the session bus and waits for
+# while the keyring is locked or not running yet.
+ExecStart=/usr/bin/ngr-agent connect --mode user
+# The same policy as the device-mode unit: exit 3 and a crash are worth a retry; exit 1 (no
+# installation file or one for device mode, not registered), 2 (invalid command line) and 4 (the
+# key is present and unusable) repeat until someone acts; exit 0 is a stop. The stop waits for the
+# session, the intake (up to 30 s) and the uploader (up to 30 s) in turn.
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=1 2 4
+
+[Install]
+WantedBy=default.target

@@ -9,17 +9,71 @@ pub const PORT_ATTEMPTS: usize = 5;
 /// told from a child that ends on purpose.
 pub const LOST_PORT_EXIT: u8 = 98;
 
-/// A port that was free a moment ago. Another process may take it before it is used, so a caller
-/// that hands it to a child process or to PostgreSQL retries with a new one
-/// ([`crate::postgres::TestPostgres::start`], [`crate::server::ServerBinary::start_with`]); a
-/// server started in the test's own process binds port 0 instead. A caller that needs a port
-/// nothing listens on uses it only where no one binds it.
+/// A port that was free a moment ago and that no other test process was handed. Another process
+/// may still take it before it is used, so a caller that hands it to a child process or to
+/// PostgreSQL retries with a new one ([`crate::postgres::TestPostgres::start`],
+/// [`crate::server::ServerBinary::start_with`]); a server started in the test's own process binds
+/// port 0 instead. A caller that needs a port nothing listens on uses it only where no one binds
+/// it.
+///
+/// The port is reserved until the process ends, by a lock on a file named after it in a directory
+/// all test processes share ([`reserve`]); a port another process holds is skipped. Without the
+/// reservation two tests running at once can be handed the same port, since the operating system
+/// may give out a port again once the probe that found it is closed. A child that then finds the
+/// port in use ends and is retried, but the pinned object server (RustFS) binds its listener with
+/// `SO_REUSEPORT`, so a second one on the same port starts without an error and the kernel spreads
+/// the connections over both: a request reaches the other test's server and fails.
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .expect("bind a free port")
-        .local_addr()
-        .expect("the bound address")
-        .port()
+    let dir = std::env::temp_dir().join("ngr-test-ports");
+    for _ in 0..1000 {
+        let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("bind a free port")
+            .local_addr()
+            .expect("the bound address")
+            .port();
+        if let Some(lock) = reserve(&dir, port) {
+            HELD.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(lock);
+            return port;
+        }
+    }
+    panic!(
+        "1000 free ports in a row were reserved by other test processes (in {})",
+        dir.display()
+    );
+}
+
+/// The reservations this process holds; they end with it.
+static HELD: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
+
+/// Reserves `port` in `dir`: the locked file `<port>.lock`, which the caller keeps for as long as
+/// the reservation lasts, or `None` when another holder has it locked (another process, or another
+/// reservation in this one). The operating system drops the lock when its holder ends, so a killed
+/// test leaves no reservation behind, only the empty file.
+pub(crate) fn reserve(dir: &std::path::Path, port: u16) -> Option<std::fs::File> {
+    std::fs::create_dir_all(dir).unwrap_or_else(|error| {
+        panic!(
+            "the port reservation directory {} must be creatable: {error}",
+            dir.display()
+        )
+    });
+    let path = dir.join(format!("{port}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .unwrap_or_else(|error| {
+            panic!("the port reservation {} must open: {error}", path.display())
+        });
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(std::fs::TryLockError::WouldBlock) => None,
+        Err(std::fs::TryLockError::Error(error)) => {
+            panic!("the port reservation {} must lock: {error}", path.display())
+        }
+    }
 }
 
 /// Whether the log of an `ngr-server` process shows that a port it needed was lost: its own
@@ -38,7 +92,36 @@ pub fn log_shows_lost_port(log: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::log_shows_lost_port;
+    use super::{free_port, log_shows_lost_port, reserve};
+
+    #[test]
+    fn a_reserved_port_is_refused_until_its_holder_lets_it_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = reserve(dir.path(), 40000).expect("a port nobody holds is reserved");
+        assert!(
+            reserve(dir.path(), 40000).is_none(),
+            "a held port is refused"
+        );
+        assert!(
+            reserve(dir.path(), 40001).is_some(),
+            "another port is not affected"
+        );
+        drop(held);
+        assert!(
+            reserve(dir.path(), 40000).is_some(),
+            "a port whose holder ended is reserved again"
+        );
+    }
+
+    #[test]
+    fn a_port_handed_out_stays_reserved() {
+        let port = free_port();
+        let dir = std::env::temp_dir().join("ngr-test-ports");
+        assert!(
+            reserve(&dir, port).is_none(),
+            "port {port} was handed out but another holder could reserve it"
+        );
+    }
 
     #[test]
     fn a_lost_port_in_the_log_is_told_from_other_ends() {

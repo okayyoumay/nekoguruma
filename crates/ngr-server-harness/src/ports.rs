@@ -17,7 +17,7 @@ pub const LOST_PORT_EXIT: u8 = 98;
 /// it.
 ///
 /// The port is reserved by a lock on a file named after it in a directory this account's test
-/// processes share ([`reserve`], in `ngr-test-ports`, [`crate::postgres::account_temp_dir`]); a
+/// processes share ([`reserve`], in `nekoguruma-test-ports`, [`crate::postgres::account_temp_dir`]); a
 /// port another holder has locked is skipped. Without the reservation two tests running at once
 /// can be handed the same port, since the operating system may give out a port again once the
 /// probe that found it is closed. A child that then finds the port in use ends and is retried, but
@@ -32,7 +32,7 @@ pub const LOST_PORT_EXIT: u8 = 98;
 /// A port whose reservation was dropped is still not handed out while something listens on it.
 pub fn free_port() -> u16 {
     static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    let dir = DIR.get_or_init(|| crate::postgres::account_temp_dir("ngr-test-ports"));
+    let dir = DIR.get_or_init(|| crate::postgres::account_temp_dir("nekoguruma-test-ports"));
     free_port_in(dir, || {
         std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .expect("bind a free port")
@@ -133,7 +133,7 @@ mod tests {
     #[test]
     fn a_port_handed_out_stays_reserved() {
         let port = free_port();
-        let dir = crate::postgres::account_temp_dir("ngr-test-ports");
+        let dir = crate::postgres::account_temp_dir("nekoguruma-test-ports");
         assert!(
             reserve(&dir, port).is_none(),
             "port {port} was handed out but another holder could reserve it"

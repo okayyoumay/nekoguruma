@@ -467,6 +467,9 @@ pub(crate) async fn insert_job(w: &World, id: &str, agent: &str, signed: &[u8], 
 // ---------------------------------------------------------------------------------------------
 // The fixture
 
+/// The fixture server's shutdown grace, in seconds.
+const GRACE_SECS: u64 = 2;
+
 pub(crate) struct Fx {
     pub(crate) u: Up,
     pub(crate) wrap: Arc<Wrap>,
@@ -527,12 +530,23 @@ impl Fx {
 
     /// A fixture whose backend `tune` has changed.
     pub(crate) async fn tuned(with: With, tune: impl FnOnce(Backend) -> Backend) -> Fx {
-        Fx::assemble(with, tune, false).await.0
+        Fx::assemble(with, tune, false, GRACE_SECS).await.0
+    }
+
+    /// [`Fx::tuned`] with a shutdown grace of `grace_secs`: a test that stops the server and
+    /// then acts within the grace needs more than the default, since `Running::begin_stop`
+    /// returns only once a connect is refused, which takes about 2 seconds on Windows.
+    async fn tuned_with_grace(
+        with: With,
+        grace_secs: u64,
+        tune: impl FnOnce(Backend) -> Backend,
+    ) -> Fx {
+        Fx::assemble(with, tune, false, grace_secs).await.0
     }
 
     /// A fixture whose instruction key stops signing while the returned flag is set.
     pub(crate) async fn flaky(with: With) -> (Fx, Arc<std::sync::atomic::AtomicBool>) {
-        let (fx, fail) = Fx::assemble(with, |backend| backend, true).await;
+        let (fx, fail) = Fx::assemble(with, |backend| backend, true, GRACE_SECS).await;
         (fx, fail.expect("a flaky fixture has its flag"))
     }
 
@@ -540,6 +554,7 @@ impl Fx {
         with: With,
         tune: impl FnOnce(Backend) -> Backend,
         flaky: bool,
+        grace_secs: u64,
     ) -> (Fx, Option<Arc<std::sync::atomic::AtomicBool>>) {
         let mut real = None;
         let mut wrap = Wrap::default();
@@ -574,7 +589,10 @@ impl Fx {
             let (u, fail) = Up::flaky_with(backend).await;
             (u, Some(fail))
         } else {
-            (Up::with_backend(2, None, None, backend).await, None)
+            (
+                Up::with_backend(grace_secs, None, None, backend).await,
+                None,
+            )
         };
         if with != With::Nothing {
             until_first_pass(&counted).await;
@@ -681,6 +699,17 @@ impl Fx {
             body,
         )
         .await
+    }
+
+    /// The raw text of a begin of `body` with the agent's token, for a test that sends it itself.
+    fn begin_text(&self, body: &str) -> String {
+        self.request_text(
+            "POST",
+            "/api/v1/agent/uploads",
+            Some(&self.token),
+            Some("application/json"),
+            body,
+        )
     }
 
     pub(crate) async fn begin(&self, body: &str) -> Reply {
@@ -3902,6 +3931,128 @@ async fn the_stop_ends_a_running_completion_and_the_next_servers_first_pass_fini
     let r = fx.complete_as(Some(&fresh), &id).await;
     assert_eq!(r.status, 200, "{}", r.head);
     assert_eq!(fx.wrap.completes.load(Ordering::SeqCst), 2);
+    fx.finish().await;
+}
+
+/// A begin held at the store when the stop begins is waited for: released within the grace
+/// period, its task inserts the row and the request is answered 201 with the upload the row names.
+#[tokio::test]
+async fn a_begin_held_at_the_store_when_the_stop_begins_finishes_within_the_grace() {
+    let mut fx = Fx::tuned_with_grace(With::Fake, 10, |backend| backend).await;
+    let job = fx.job().await;
+    let hold = Hold::new();
+    *fx.wrap.begin_hold.lock().unwrap() = Some(Arc::clone(&hold));
+    let (addr, raw) = (fx.addr(), fx.begin_text(&result_of(&job, 10)));
+    let pending = tokio::spawn(async move { exchange(addr, &raw).await });
+    hold.entered().await;
+    fx.u.s.begin_stop().await;
+    hold.release();
+    let r = tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .expect("the begin is answered within the grace period")
+        .unwrap();
+    assert_eq!(r.status, 201, "{}", r.head);
+    let id = upload_id(&r);
+    fx.u.s.finish().await;
+    assert_eq!(
+        fx.u.w
+            .sql(&format!("SELECT state FROM job_objects WHERE id = '{id}'"))
+            .await,
+        "open"
+    );
+    assert_eq!(fx.wrap.issued().len(), 1);
+    assert!(fx.wrap.deleted().is_empty());
+    // The fixture ends with a server; a new one on the same database stands in for the stopped one.
+    fx.u.s = restarted_counted(&fx.u.w, &fx.wrap, Duration::from_secs(3600), 2)
+        .await
+        .0;
+    fx.finish().await;
+}
+
+/// A begin still held at the store at the end of the grace period is cut with its connection:
+/// the agent sees the connection end without an answer (and repeats), and no row names the
+/// upload the store began, which the unfinished-upload cleanup aborts later (ADR-533).
+#[tokio::test]
+async fn a_begin_held_past_the_grace_ends_without_an_answer_and_without_a_row() {
+    let mut fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    let hold = Hold::new();
+    *fx.wrap.begin_hold.lock().unwrap() = Some(Arc::clone(&hold));
+    let mut stream = tokio::net::TcpStream::connect(fx.addr()).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(
+        &mut stream,
+        fx.begin_text(&result_of(&job, 10)).as_bytes(),
+    )
+    .await
+    .unwrap();
+    hold.entered().await;
+    fx.u.s.begin_stop().await;
+    // The fixture's grace is `GRACE_SECS`; the hold is never released.
+    let mut buf = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
+        .await
+        .expect("the connection ends at the end of the grace period");
+    assert!(
+        buf.is_empty(),
+        "no answer is sent: {:?} {}",
+        read,
+        String::from_utf8_lossy(&buf)
+    );
+    fx.u.s.finish().await;
+    assert_eq!(
+        fx.u.w
+            .sql(&format!(
+                "SELECT count(*) FROM job_objects WHERE job_id = '{job}'"
+            ))
+            .await,
+        "0"
+    );
+    assert_eq!(fx.wrap.issued().len(), 1, "the store began one upload");
+    *fx.wrap.begin_hold.lock().unwrap() = None;
+    // The fixture ends with a server; a new one on the same database stands in for the stopped one.
+    fx.u.s = restarted_counted(&fx.u.w, &fx.wrap, Duration::from_secs(3600), 2)
+        .await
+        .0;
+    fx.finish().await;
+}
+
+/// A begin that reaches its task after the stop began is not run: the hub drops the task, the
+/// store is never called, no row is written, and the request is answered 503 so that the agent
+/// repeats it.
+#[tokio::test]
+async fn a_begin_that_reaches_its_task_after_the_stop_began_answers_503() {
+    let pause = Pause::new();
+    let mut fx = Fx::tuned_with_grace(With::Fake, 10, |backend| {
+        backend.with_begin_pause(Arc::clone(&pause))
+    })
+    .await;
+    let job = fx.job().await;
+    let (addr, raw) = (fx.addr(), fx.begin_text(&result_of(&job, 10)));
+    let pending = tokio::spawn(async move { exchange(addr, &raw).await });
+    tokio::time::timeout(Duration::from_secs(20), pause.entered())
+        .await
+        .expect("the begin is held before its task");
+    fx.u.s.begin_stop().await;
+    pause.release();
+    let r = tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .expect("the begin is answered")
+        .unwrap();
+    problem(&r, 503, "a begin after the stop began");
+    fx.u.s.finish().await;
+    assert!(fx.wrap.issued().is_empty(), "the store was not called");
+    assert_eq!(
+        fx.u.w
+            .sql(&format!(
+                "SELECT count(*) FROM job_objects WHERE job_id = '{job}'"
+            ))
+            .await,
+        "0"
+    );
+    // The fixture ends with a server; a new one on the same database stands in for the stopped one.
+    fx.u.s = restarted_counted(&fx.u.w, &fx.wrap, Duration::from_secs(3600), 2)
+        .await
+        .0;
     fx.finish().await;
 }
 

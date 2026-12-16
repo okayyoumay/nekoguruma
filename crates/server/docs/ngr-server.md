@@ -832,8 +832,11 @@ first read only, begins the new store upload, moves the old row `open` to `faile
 delete is a warning and the answer stays 201. Everything from the store's `begin` on
 (`uploads::begin_stored`) runs as a task of the hub that the request awaits, so a request
 dropped meanwhile (a closed connection) does not leave an upload that no row names or a
-replacement half done. The stop waits for the task within the grace period and cuts it after;
-a begin that meets a stop answers 503 and a task that panics answers 500. The request rows are written by the communication-log Web API and by the communication-log task (below). Every
+replacement half done. The stop waits for the task within the grace period and cuts it after.
+A begin that reaches its task after the stop began is dropped unrun by the hub and answers 503;
+one cut at the end of the grace period gets no answer, since the server aborts the request's
+connection before the hub's tasks, and any store upload it leaves without a row is left to the
+unfinished-upload cleanup. A task that panics answers 500, or 503 once the stop has begun. The request rows are written by the communication-log Web API and by the communication-log task (below). Every
 database call is a short transaction of its own, and none is held while the store is called; the row is
 inserted with `ON CONFLICT ... DO NOTHING` on the partial unique index, and the loser of a race
 deletes the upload it began and answers the winner's row (200 for the same declaration, 409 when the winner's row of another

@@ -3042,7 +3042,7 @@ impl GuardedHandle {
     }
 }
 
-/// The windows of [`Handle::raw_drain`]: `window` discards what was buffered, waits one quiet
+/// The windows of [`GuardedHandle::raw_drain`]: `window` discards what was buffered, waits one quiet
 /// window and says whether a frame arrived in it. `Ok` at the first window in which none did,
 /// [`HandleError::NotQuiet`] after [`DRAIN_WINDOWS`] windows that each received one; an error of a
 /// window ends the drain with it.
@@ -3059,7 +3059,7 @@ where
     Err(HandleError::NotQuiet)
 }
 
-/// How many windows [`Handle::raw_drain`] waits for the link to go quiet (about 2 s).
+/// How many windows [`GuardedHandle::raw_drain`] waits for the link to go quiet (about 2 s).
 const DRAIN_WINDOWS: usize = 40;
 
 #[cfg(test)]

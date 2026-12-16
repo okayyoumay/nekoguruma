@@ -78,9 +78,9 @@ impl ServerBinary {
 
     /// The `[object_server]` table of a configuration file in `dir`: a private copy of the
     /// object server binary, a data directory `object-server` and a credentials directory
-    /// `credentials` (made here) in `dir`, and a free port other than `http_port` (two ports
-    /// picked one after the other can be the same, and the server refuses a configuration in
-    /// which they are). A literal string, since a Windows path holds backslashes.
+    /// `credentials` (made here) in `dir`, and a free port other than `http_port` (the server
+    /// refuses a configuration in which they are the same; [`free_port`]'s reservations already
+    /// keep this process from being handed a port it was handed a moment ago). A literal string, since a Windows path holds backslashes.
     pub fn object_server_table(&self, dir: &Path, http_port: Option<u16>) -> String {
         let credentials = dir.join("credentials");
         std::fs::create_dir_all(&credentials).expect("a credentials directory");
@@ -189,7 +189,13 @@ impl ServerBinary {
                     last = format!("{status}:\n{}", log_tail(&log));
                     break; // a port was lost to another process: try new ports
                 }
-                assert!(Instant::now() < deadline, "the server never answered");
+                if Instant::now() >= deadline {
+                    // Ended first, so that the ports' reservations, which end with this process,
+                    // do not outlive the test while the child still binds them.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the server never answered");
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
         }

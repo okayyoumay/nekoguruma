@@ -821,8 +821,9 @@ async fn an_acquisition_job_goes_on_from_its_journal_when_the_agent_is_killed_an
     lab.finish().await;
 }
 
-/// How much longer than its wait a reconnection attempt may come: for the attempt before it to
-/// fail, the agent's timer to fire and, for the last one, the connection to be made.
+/// How much longer than its wait a reconnection attempt may come after the refused attempt before
+/// it: for the agent to see the stand-in's close, its timer to fire and, for the last one, the
+/// connection to be made and seen by the hub.
 const ATTEMPT_SLACK: Duration = Duration::from_millis(750);
 
 /// An agent whose server is stopped comes back after the waits of its backoff with jitter, and a
@@ -830,9 +831,13 @@ const ATTEMPT_SLACK: Duration = Duration::from_millis(750);
 /// sent again (design 5.3; ADR-520). The server is stopped as a restart stops it, and while it is
 /// away a stand-in on its port closes each connection as it arrives:
 ///
-/// - With no job, the server stays away for two attempts. They come after a wait of 50 to 100
-///   percent of 1 s and then of 2 s, and the agent connects to the server started again after a
-///   wait of 50 to 100 percent of 4 s.
+/// - With no job, the server stays away for three attempts. The first comes no sooner than 50
+///   percent of 1 s after the stop, the next two after a wait of 50 to 100 percent of 2 s and then
+///   of 4 s, and the agent connects to the server started again after a wait of 50 to 100 percent
+///   of 8 s. Each of those waits is timed from the refused attempt before it, which the stand-in
+///   closes as it arrives: the agent times its wait from the end of that attempt, so the interval
+///   holds the wait and little else. The first has no upper bound, since it also holds the
+///   server's stop and the close handshake, which are not the agent's wait.
 /// - An acquisition job is cut off while the ECU keeps its VIN read pending, and the server comes
 ///   back only once the program has sent its last read. The job ends `completed`, with each of its
 ///   events stored once, one delivery and one VIN read.
@@ -855,15 +860,15 @@ async fn an_agent_comes_back_after_jittered_waits_and_its_jobs_cut_off_end_once(
         assert_eq!(reply.status / 100, 2, "{} {}", reply.head, reply.body);
     }
 
-    // The waits: two refused attempts, then the server is back for the third.
+    // The waits: three refused attempts, then the server is back for the fourth.
     let mut agent = lab.start_agent(&sim);
     lab.until("the agent to connect", &mut agent, || async {
         lab.is_connected().await
     })
     .await;
     let (stopped, stand_in) = lab.stop_server().await;
-    lab.until("two refused attempts", &mut agent, || async {
-        stand_in.arrivals().len() >= 2
+    lab.until("three refused attempts", &mut agent, || async {
+        stand_in.arrivals().len() >= 3
     })
     .await;
     let mut attempts = stand_in.arrivals();
@@ -873,19 +878,24 @@ async fn an_agent_comes_back_after_jittered_waits_and_its_jobs_cut_off_end_once(
     })
     .await;
     attempts.push(Instant::now());
-    assert_eq!(attempts.len(), 3, "the stand-in saw {attempts:?}");
-    let delays = [1, 2, 4].map(Duration::from_secs);
-    let mut previous = stopped;
+    assert_eq!(attempts.len(), 4, "the stand-in saw {attempts:?}");
+    // The first attempt's wait began when the agent saw the server's close, after the stop.
+    let first = attempts[0] - stopped;
+    assert!(
+        first >= Duration::from_secs(1) / 2,
+        "the first attempt came {first:?} after the stop; the attempts came at {attempts:?}, the \
+         stop at {stopped:?}"
+    );
+    let delays = [2, 4, 8].map(Duration::from_secs);
     let mut waits = Vec::new();
-    for (attempt, delay) in attempts.iter().zip(delays) {
-        let wait = *attempt - previous;
+    for (pair, delay) in attempts.windows(2).zip(delays) {
+        let wait = pair[1] - pair[0];
         assert!(
             wait >= delay / 2 && wait <= delay + ATTEMPT_SLACK,
             "an attempt came {wait:?} after the one before it, for a delay of {delay:?}; the \
              attempts came at {attempts:?}, the stop at {stopped:?}"
         );
         waits.push(wait);
-        previous = *attempt;
     }
     // Without the jitter each wait is the whole delay and more. With it, all three draws landing
     // in the top few percent that the time an attempt takes covers is a chance of about one in

@@ -1,6 +1,6 @@
 // Relies on the debug-only runtime overrides of the agent's state directory and key store
 // (ADR-460) and of the service's configuration (ADR-073, ADR-282).
-#![cfg(all(debug_assertions, unix))]
+#![cfg(debug_assertions)]
 //! The part of `hw_web_api_acquisition` that needs no hardware (design 13.5, ADR-514, ADR-515):
 //! the check's body (`ngr_hw_checks::checks::web_api_acquisition`) on the harness's guarded
 //! client for a T1 and a T2 profile, against the simulated ECU behind `sim-vci` in this

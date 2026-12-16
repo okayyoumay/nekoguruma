@@ -835,8 +835,8 @@ dropped meanwhile (a closed connection) does not leave an upload that no row nam
 replacement half done. The stop waits for the task within the grace period and cuts it after.
 A begin that reaches its task after the stop began is dropped unrun by the hub and answers 503;
 one cut at the end of the grace period gets no answer, since the server aborts the request's
-connection before the hub's tasks, and its store upload, which no row names, is left to the
-unfinished-upload cleanup. A task that panics answers 500. The request rows are written by the communication-log Web API and by the communication-log task (below). Every
+connection before the hub's tasks, and any store upload it leaves without a row is left to the
+unfinished-upload cleanup. A task that panics answers 500, or 503 once the stop has begun. The request rows are written by the communication-log Web API and by the communication-log task (below). Every
 database call is a short transaction of its own, and none is held while the store is called; the row is
 inserted with `ON CONFLICT ... DO NOTHING` on the partial unique index, and the loser of a race
 deletes the upload it began and answers the winner's row (200 for the same declaration, 409 when the winner's row of another

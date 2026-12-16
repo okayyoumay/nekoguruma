@@ -1710,11 +1710,12 @@ async fn begin_answer(u: &Uploads, caller: &Arc<Caller>, declared: Arc<Declared>
     });
     match receiver.await {
         Ok(response) => response,
-        // The hub dropped the task unrun: the stop had begun before this begin reached its task,
-        // so the store was not called, and the agent repeats. (A task the stop cuts at the end of
-        // the grace period never gets here: the server aborts the request's connection first, so
-        // the agent sees the connection end without an answer and repeats.) A task that panicked
-        // is logged by the hub and is a 500.
+        // Once the stop has begun: the hub dropped the task unrun (this begin reached it after the
+        // stop began, so the store was not called), or a task adopted before the stop panicked
+        // during the grace; either way the agent repeats. A task the stop cuts at the end of the
+        // grace period never gets here: the server aborts the request's connection first, so the
+        // agent sees the connection end without an answer and repeats. Before the stop, a task
+        // that panicked is a 500.
         Err(_) if *u.completer.hub.stopping().borrow() => problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "The server is stopping; repeat the request",

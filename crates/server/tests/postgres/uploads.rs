@@ -467,6 +467,9 @@ pub(crate) async fn insert_job(w: &World, id: &str, agent: &str, signed: &[u8], 
 // ---------------------------------------------------------------------------------------------
 // The fixture
 
+/// The fixture server's shutdown grace, in seconds.
+const GRACE_SECS: u64 = 2;
+
 pub(crate) struct Fx {
     pub(crate) u: Up,
     pub(crate) wrap: Arc<Wrap>,
@@ -527,12 +530,23 @@ impl Fx {
 
     /// A fixture whose backend `tune` has changed.
     pub(crate) async fn tuned(with: With, tune: impl FnOnce(Backend) -> Backend) -> Fx {
-        Fx::assemble(with, tune, false).await.0
+        Fx::assemble(with, tune, false, GRACE_SECS).await.0
+    }
+
+    /// [`Fx::tuned`] with a shutdown grace of `grace_secs`: a test that stops the server and
+    /// then acts within the grace needs more than the default, since `Running::begin_stop`
+    /// returns only once a connect is refused, which takes about 2 seconds on Windows.
+    async fn tuned_with_grace(
+        with: With,
+        grace_secs: u64,
+        tune: impl FnOnce(Backend) -> Backend,
+    ) -> Fx {
+        Fx::assemble(with, tune, false, grace_secs).await.0
     }
 
     /// A fixture whose instruction key stops signing while the returned flag is set.
     pub(crate) async fn flaky(with: With) -> (Fx, Arc<std::sync::atomic::AtomicBool>) {
-        let (fx, fail) = Fx::assemble(with, |backend| backend, true).await;
+        let (fx, fail) = Fx::assemble(with, |backend| backend, true, GRACE_SECS).await;
         (fx, fail.expect("a flaky fixture has its flag"))
     }
 
@@ -540,6 +554,7 @@ impl Fx {
         with: With,
         tune: impl FnOnce(Backend) -> Backend,
         flaky: bool,
+        grace_secs: u64,
     ) -> (Fx, Option<Arc<std::sync::atomic::AtomicBool>>) {
         let mut real = None;
         let mut wrap = Wrap::default();
@@ -574,7 +589,10 @@ impl Fx {
             let (u, fail) = Up::flaky_with(backend).await;
             (u, Some(fail))
         } else {
-            (Up::with_backend(2, None, None, backend).await, None)
+            (
+                Up::with_backend(grace_secs, None, None, backend).await,
+                None,
+            )
         };
         if with != With::Nothing {
             until_first_pass(&counted).await;
@@ -3920,7 +3938,7 @@ async fn the_stop_ends_a_running_completion_and_the_next_servers_first_pass_fini
 /// period, its task inserts the row and the request is answered 201 with the upload the row names.
 #[tokio::test]
 async fn a_begin_held_at_the_store_when_the_stop_begins_finishes_within_the_grace() {
-    let mut fx = Fx::new(With::Fake).await;
+    let mut fx = Fx::tuned_with_grace(With::Fake, 10, |backend| backend).await;
     let job = fx.job().await;
     let hold = Hold::new();
     *fx.wrap.begin_hold.lock().unwrap() = Some(Arc::clone(&hold));
@@ -3969,7 +3987,7 @@ async fn a_begin_held_past_the_grace_ends_without_an_answer_and_without_a_row() 
     .unwrap();
     hold.entered().await;
     fx.u.s.begin_stop().await;
-    // The fixture's grace is 2 seconds; the hold is never released.
+    // The fixture's grace is `GRACE_SECS`; the hold is never released.
     let mut buf = Vec::new();
     let read = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
         .await
@@ -4004,7 +4022,7 @@ async fn a_begin_held_past_the_grace_ends_without_an_answer_and_without_a_row() 
 #[tokio::test]
 async fn a_begin_that_reaches_its_task_after_the_stop_began_answers_503() {
     let pause = Pause::new();
-    let mut fx = Fx::tuned(With::Fake, |backend| {
+    let mut fx = Fx::tuned_with_grace(With::Fake, 10, |backend| {
         backend.with_begin_pause(Arc::clone(&pause))
     })
     .await;

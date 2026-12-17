@@ -1,6 +1,14 @@
 //! What the tests that create a Windows service share, included through `#[path]`
-//! (`crates/agent/tests/windows_service_connect.rs`): the gate, running a program, a service
-//! directory only the service's account and the administrators may use, and the cleanup.
+//! (`crates/agent/tests/windows_service_connect.rs` and `windows_service_register.rs`): the gate,
+//! running a program, a service directory only the service's account and the administrators may
+//! use, and the cleanup.
+
+// Not `expect`: each including test package uses a different part of this file, and an `expect`
+// would be unfulfilled in the ones that use all of it.
+#![allow(
+    dead_code,
+    reason = "each including test package uses a different part of the helper"
+)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -34,10 +34,10 @@ const USAGE: &str = "\
 usage: ngr-agent run --vci <name> --mode <device|user> --document <file> [options]
        ngr-agent identify --vci <name> --mode <device|user> --plan <file> [--document <file>]...
                           [options]
-       ngr-agent identity --mode <device|user>
+       ngr-agent identity --mode <device|user> [--service --output <file>]
        ngr-agent provision-key --mode device [--with-key <auto|host|tpm2|host+tpm2>]
        ngr-agent register --mode <device|user> [--server <origin>] --server-key <hex>
-                          [--code-file <file>] [--replace]
+                          [--code-file <file>] [--replace] [--service --output <file>]
        ngr-agent connect --mode <device|user> [--service]
 
 run: runs the procedure of a variant's document on a J2534 v04.04 or D-PDU API VCI and prints the
@@ -55,7 +55,7 @@ established.
 identity: loads the agent's key from its key store, creating it once when the store has none
 (on Linux in the user mode the store is the user's Secret Service, which must be running with
 its default collection unlocked; the agent never unlocks it), and prints public_key_pem, fingerprint and created as JSON on stdout. It takes no option
-but --mode. Exit status: 0 the key is there; 1 the installation file is absent, refused, not
+but --mode, and --service with --output (below). Exit status: 0 the key is there; 1 the installation file is absent, refused, not
 valid, not readable by the agent's account or for the other mode, this build or mode has no key store, the store cannot create the
 key, or the debug variables are wrong; 2 a usage error; 3 the installation file cannot be read
 (other than for lack of access), the store, its lock or the state directory is unavailable
@@ -126,6 +126,22 @@ error, and to the operational log. A usage error and --service in mode user or o
 exit 2; --service on a process that the manager did not start is exit 2 for a usage error and
 otherwise 1.
 
+identity --service and register --service, Windows device mode only, run the command once as
+the service the Windows service control manager started, under the service's own account: the
+installer points the service's command line at them (crates/agent/docs/ngr-agent.md). The line
+the command prints on stdout in a console goes to the --output file instead, which the command
+creates after reading the installation file and before the key, only when nothing is at the path
+(exit 1 otherwise, as when it cannot be created or written), and removes again when the command
+fails; only a run that ends with 0 vouches for the file, and a killed run can leave it empty. A
+register that stored its registration but could not write the file ends with 0 and no file.
+register --service reads the code from --code-file, which it then needs. Both paths must be
+absolute, since a service starts in the system directory. The run accepts no stop request. The
+manager sees the service stopped with no error for status 0 and with the status as its
+service-specific code otherwise, which is also written to the Application event log and, except
+for a usage error, with its reason to the operational log. --output without --service, and
+--service in mode user or off Windows, are exit 2; --service on a process that the manager did
+not start is exit 2 for a usage error and otherwise 1.
+
 options:
   --vci <name>         library name the worker service resolves: a J2534 library, or the
                        SHORT_NAME of a D-PDU API implementation
@@ -188,8 +204,8 @@ struct IdentifyArgs {
 enum Command {
     Run(RunArgs),
     Identify(IdentifyArgs),
-    /// `ngr-agent identity --mode <mode>`.
-    Identity(OperatingMode),
+    /// `ngr-agent identity --mode <mode> [--service --output <file>]`.
+    Identity(IdentityArgs),
     /// `ngr-agent register ...` (ADR-470).
     Register(RegisterArgs),
     /// `ngr-agent provision-key --mode <mode> [--with-key <k>]` (ADR-498).
@@ -202,6 +218,15 @@ enum Command {
     /// `ngr-agent debug enqueue ...`: a debug build only (ADR-493 item 10).
     #[cfg(debug_assertions)]
     DebugEnqueue(agent::upload_ledger::command::Args),
+}
+
+/// What `ngr-agent identity` takes.
+#[derive(Debug, PartialEq, Eq)]
+struct IdentityArgs {
+    mode: OperatingMode,
+    /// `--output`, given exactly with `--service`: the command runs as the Windows service the
+    /// service control manager started and writes its line to this file (design 6.7).
+    service_output: Option<PathBuf>,
 }
 
 /// What `ngr-agent connect` takes.
@@ -225,6 +250,9 @@ struct RegisterArgs {
     replace: bool,
     /// The file that holds the code; the code is read from standard input without it.
     code_file: Option<PathBuf>,
+    /// `--output`, given exactly with `--service` (which needs `code_file`): as
+    /// [`IdentityArgs::service_output`].
+    service_output: Option<PathBuf>,
 }
 
 /// What `ngr-agent provision-key` takes.
@@ -239,7 +267,7 @@ impl Command {
         match self {
             Command::Run(args) => args.mode,
             Command::Identify(args) => args.mode,
-            Command::Identity(mode) => *mode,
+            Command::Identity(args) => args.mode,
             Command::Register(args) => args.mode,
             Command::Connect(args) => args.mode,
             Command::ProvisionKey(args) => args.mode,
@@ -249,25 +277,44 @@ impl Command {
             Command::DebugEnqueue(args) => args.mode,
         }
     }
+
+    /// The command this line runs as the Windows service, if it asks for the service.
+    fn service(&self) -> Option<agent::service::ServiceCommand> {
+        use agent::service::ServiceCommand;
+        match self {
+            Command::Connect(args) if args.service => Some(ServiceCommand::Connect),
+            Command::Identity(args) if args.service_output.is_some() => {
+                Some(ServiceCommand::Identity)
+            }
+            Command::Register(args) if args.service_output.is_some() => {
+                Some(ServiceCommand::Register)
+            }
+            _ => None,
+        }
+    }
 }
 
 fn main() -> ExitCode {
     // Under the service control manager nothing that can fail runs before the dispatcher has the
     // process (design 6.5).
     #[cfg(windows)]
-    if agent::service::asks_for_service(std::env::args_os().skip(1)) {
-        return ExitCode::from(serve());
+    if let Some(command) = agent::service::asks_for_service(std::env::args_os().skip(1)) {
+        return ExitCode::from(serve(command));
     }
     ExitCode::from(run_command(std::env::args_os().skip(1), None))
 }
 
-/// `ngr-agent connect --service` as the service control manager's: the command runs in the
-/// service's thread (`agent::service`). The status is the command's, or the one of a process
-/// the manager did not start or could not dispatch.
+/// `ngr-agent connect --service`, `identity --service` or `register --service` (`command`) as
+/// the service control manager's: the command runs in the service's thread (`agent::service`).
+/// The status is the command's, or the one of a process the manager did not start or could not
+/// dispatch.
 #[cfg(windows)]
-fn serve() -> u8 {
+fn serve(command: agent::service::ServiceCommand) -> u8 {
     use agent::service::{DispatchError, dispatch};
-    let ended = dispatch(|stop| run_command(std::env::args_os().skip(1), Some(stop)));
+    let name = command.name();
+    let ended = dispatch(command, |stop| {
+        run_command(std::env::args_os().skip(1), Some(stop))
+    });
     match ended {
         Ok(status) => status,
         Err(DispatchError::OutsideManager) => {
@@ -277,7 +324,7 @@ fn serve() -> u8 {
                 eprintln!("ngr-agent: {message}\n\n{USAGE}");
                 return 2;
             }
-            eprintln!("ngr-agent: connect: --service needs the Windows service control manager");
+            eprintln!("ngr-agent: {name}: --service needs the Windows service control manager");
             1
         }
         Err(error @ DispatchError::Failed(_)) => {
@@ -286,14 +333,15 @@ fn serve() -> u8 {
                 .source()
                 .map(|cause| format!(": {cause}"))
                 .unwrap_or_default();
-            eprintln!("ngr-agent: connect: {error}{cause}");
+            eprintln!("ngr-agent: {name}: {error}{cause}");
             1
         }
     }
 }
 
 /// Runs the command `args` (without the program name) and returns its exit status. `stop` is the
-/// service's stop for `connect --service`; `connect` waits for a signal when there is none.
+/// service's stop under the service control manager; `connect` waits for a signal when there is
+/// none, and a one-shot service run never waits for it.
 fn run_command(args: impl IntoIterator<Item = OsString>, stop: Option<StopFuture>) -> u8 {
     let command = match parse_args(args) {
         Ok(args) => args,
@@ -302,7 +350,7 @@ fn run_command(args: impl IntoIterator<Item = OsString>, stop: Option<StopFuture
             return 2;
         }
     };
-    let service = matches!(&command, Command::Connect(args) if args.service);
+    let service = command.service().is_some();
     // provision-key runs before the operational log starts: it logs to stderr only (ADR-498).
     if let Command::ProvisionKey(args) = command {
         return provision_key(&args);
@@ -323,8 +371,8 @@ fn run_command(args: impl IntoIterator<Item = OsString>, stop: Option<StopFuture
     // The installation file (design 6.7, ADR-494): read once, after the log starts and before
     // the key, a lock or a connection, by every command (`run` and `identify` use its mode; they and `connect` its `lock_dir`).
     let installation = match &command {
-        Command::Identity(mode) => Some(installed("identity", *mode, false)),
-        Command::Register(args) => Some(installed("register", args.mode, false)),
+        Command::Identity(args) => Some(installed("identity", args.mode, service)),
+        Command::Register(args) => Some(installed("register", args.mode, service)),
         Command::Connect(args) => Some(installed("connect", args.mode, service)),
         Command::Run(args) => Some(installed("run", args.mode, false)),
         Command::Identify(args) => Some(installed("identify", args.mode, false)),
@@ -338,9 +386,34 @@ fn run_command(args: impl IntoIterator<Item = OsString>, stop: Option<StopFuture
         Ok(installation) => installation,
         Err(code) => return code,
     };
+    // A one-shot service run creates its result file before the key, a lock or a connection.
+    let output = match &command {
+        Command::Identity(IdentityArgs {
+            service_output: Some(path),
+            ..
+        }) => Some(("identity", path)),
+        Command::Register(RegisterArgs {
+            service_output: Some(path),
+            ..
+        }) => Some(("register", path)),
+        _ => None,
+    };
+    let output = match output {
+        Some((name, path)) => match agent::service::output::OutputFile::create(path) {
+            Ok(output) => Some(output),
+            Err(error) => {
+                return failed(
+                    service,
+                    1,
+                    &format!("ngr-agent: {name}: cannot create the --output file: {error}"),
+                );
+            }
+        },
+        None => None,
+    };
     // The identity command needs no runtime and no worker.
-    if let Command::Identity(mode) = command {
-        return identity(mode);
+    if let Command::Identity(args) = command {
+        return identity(args.mode, output, service);
     }
     // The ledger's calls block, so the debug enqueue needs no runtime either.
     #[cfg(debug_assertions)]
@@ -354,7 +427,7 @@ fn run_command(args: impl IntoIterator<Item = OsString>, stop: Option<StopFuture
         let (Some(source), Some(installation)) = (code_source, installation) else {
             unreachable!("read before the command runs")
         };
-        return register(&args, &source, &installation);
+        return register(&args, &source, &installation, output, service);
     }
     // The job's VM runs on a blocking thread that blocks on the runtime for every primitive,
     // so the runtime must be multi-threaded (ADR-235).
@@ -447,7 +520,7 @@ fn failed(service: bool, status: u8, message: &str) -> u8 {
         tracing::error!(
             status,
             external = tracing::field::display(vci_service_config::External(message)),
-            "ngr-agent connect ended"
+            "ngr-agent ended under the service control manager"
         );
     }
     status
@@ -482,26 +555,42 @@ fn installed(
     Ok(installation)
 }
 
-/// `ngr-agent identity`: prints the key as one JSON line. The exit status says why there is none
-/// (the usage text lists them): 3 asks for a retry, 4 for registering again.
-fn identity(mode: OperatingMode) -> u8 {
+/// `ngr-agent identity`: prints the key as one JSON line, or writes it to `output` under the
+/// service. The exit status says why there is none (the usage text lists them): 3 asks for a
+/// retry, 4 for registering again. `service` is [`failed`]'s.
+fn identity(
+    mode: OperatingMode,
+    output: Option<agent::service::output::OutputFile>,
+    service: bool,
+) -> u8 {
     use agent::identity::{IdentityError, agent_key};
     match agent_key(mode) {
         Ok(key) => {
             let public_key = key.public_key();
-            println!(
-                "{}",
-                serde_json::json!({
-                    "public_key_pem": public_key.to_spki_pem(),
-                    "fingerprint": public_key.fingerprint_hex(),
-                    "created": key.created(),
-                })
-            );
-            0
+            let line = serde_json::json!({
+                "public_key_pem": public_key.to_spki_pem(),
+                "fingerprint": public_key.fingerprint_hex(),
+                "created": key.created(),
+            })
+            .to_string();
+            match output {
+                // The key stays: running the command again reads the same one.
+                Some(output) => match output.finish(&line) {
+                    Ok(()) => 0,
+                    Err(error) => failed(
+                        service,
+                        1,
+                        &format!("ngr-agent: identity: cannot write the --output file: {error}"),
+                    ),
+                },
+                None => {
+                    println!("{line}");
+                    0
+                }
+            }
         }
         Err(error) => {
-            eprintln!("ngr-agent: identity: {error}");
-            match error {
+            let status = match error {
                 IdentityError::Unavailable(_)
                 | IdentityError::CreationLockBusy
                 | IdentityError::LocalFault(_) => 3,
@@ -509,7 +598,8 @@ fn identity(mode: OperatingMode) -> u8 {
                 IdentityError::NoStore(_)
                 | IdentityError::NotProvisioned
                 | IdentityError::Random(_) => 1,
-            }
+            };
+            failed(service, status, &format!("ngr-agent: identity: {error}"))
         }
     }
 }
@@ -589,13 +679,16 @@ fn code_source(args: &RegisterArgs) -> Result<agent::registration::code_input::C
     }
 }
 
-/// `ngr-agent register`: prints the registration as one JSON line. The server is the
-/// installation file's; `--server`, when given, must name it. Nothing it prints or logs holds the
-/// code, an argument or text from the server (`agent::registration`).
+/// `ngr-agent register`: prints the registration as one JSON line, or writes it to `output`
+/// under the service. The server is the installation file's; `--server`, when given, must name
+/// it. Nothing it prints or logs holds the code, an argument or text from the server
+/// (`agent::registration`). `service` is [`failed`]'s.
 fn register(
     args: &RegisterArgs,
     source: &agent::registration::code_input::CodeSource,
     installation: &agent::installation::Installation,
+    output: Option<agent::service::output::OutputFile>,
+    service: bool,
 ) -> u8 {
     use std::io::Write;
     if args
@@ -603,11 +696,11 @@ fn register(
         .as_ref()
         .is_some_and(|server| server != installation.server())
     {
-        let _ = writeln!(
-            std::io::stderr(),
-            "ngr-agent: register: --server is not the server the installation file names"
+        return failed(
+            service,
+            1,
+            "ngr-agent: register: --server is not the server the installation file names",
         );
-        return 1;
     }
     let request = agent::registration::Request {
         mode: args.mode,
@@ -624,16 +717,37 @@ fn register(
                     "ngr-agent: register: warning: the registration is stored, but syncing its \
                      directory failed"
                 );
+                if service {
+                    tracing::warn!("the registration is stored, but syncing its directory failed");
+                }
             }
-            // A closed standard output does not undo a registration that is stored.
-            let _ = writeln!(std::io::stdout(), "{}", done.output());
+            // Neither a closed standard output nor a result file that cannot be written undoes
+            // a registration that is stored: the status stays 0, and the file is not there.
+            match output {
+                Some(output) => {
+                    if let Err(error) = output.finish(&done.output().to_string()) {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "ngr-agent: register: registered and stored, but the --output file \
+                             cannot be written: {error}"
+                        );
+                        tracing::error!(
+                            %error,
+                            "the registration is stored, but the --output file cannot be written"
+                        );
+                    }
+                }
+                None => {
+                    let _ = writeln!(std::io::stdout(), "{}", done.output());
+                }
+            }
             0
         }
-        Err(error) => {
-            // A closed standard error keeps the documented exit status.
-            let _ = writeln!(std::io::stderr(), "ngr-agent: register: {error}");
-            error.exit_code()
-        }
+        Err(error) => failed(
+            service,
+            error.exit_code(),
+            &format!("ngr-agent: register: {error}"),
+        ),
     }
 }
 
@@ -997,9 +1111,30 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
     }))
 }
 
-/// The options of `ngr-agent identity`: `--mode` and nothing else.
+/// The options of `ngr-agent identity`: `--mode`, and `--service` with `--output <file>`.
 fn parse_identity(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
-    parse_mode_only(args).map(Command::Identity)
+    let (service, rest) = take_service(args)?;
+    let mut mode_args = Vec::new();
+    let mut output = None;
+    let mut rest = rest.into_iter();
+    while let Some(flag) = rest.next() {
+        if flag == "--output" {
+            let value = rest.next().ok_or("--output needs a value")?;
+            if output.is_some() {
+                return Err("give --output once".to_owned());
+            }
+            output = Some(PathBuf::from(value));
+        } else {
+            mode_args.push(flag);
+            mode_args.extend(rest.next());
+        }
+    }
+    let mode = parse_mode_only(mode_args.into_iter())?;
+    let service_output = service_output(service, mode, output)?;
+    Ok(Command::Identity(IdentityArgs {
+        mode,
+        service_output,
+    }))
 }
 
 /// The options of `ngr-agent provision-key`: `--mode`, required, and `--with-key`, each once.
@@ -1042,22 +1177,57 @@ fn parse_provision_key(mut args: impl Iterator<Item = OsString>) -> Result<Comma
 /// The options of `ngr-agent connect`: `--mode`, and `--service`, which only Windows and the
 /// device mode take (design 6.5).
 fn parse_connect(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let (service, rest) = take_service(args)?;
+    let mode = parse_mode_only(rest.into_iter())?;
+    check_service(service, mode)?;
+    Ok(Command::Connect(ConnectArgs { mode, service }))
+}
+
+/// Takes every `--service` out of `args`, which may hold it once, wherever it stands: the binary
+/// asks for the service on the same rule before it parses anything
+/// ([`agent::service::asks_for_service`]), so the two never disagree.
+fn take_service(args: impl Iterator<Item = OsString>) -> Result<(bool, Vec<OsString>), String> {
     let (service, rest): (Vec<_>, Vec<_>) = args.partition(|arg| arg == "--service");
     if service.len() > 1 {
         return Err("give --service once".to_owned());
     }
-    let service = !service.is_empty();
-    let mode = parse_mode_only(rest.into_iter())?;
+    Ok((!service.is_empty(), rest))
+}
+
+/// `--service` runs a command as the Windows service: only Windows and the device mode take it
+/// (design 6.5).
+fn check_service(service: bool, mode: OperatingMode) -> Result<(), String> {
     if service && !cfg!(windows) {
         return Err("--service is only for Windows".to_owned());
     }
     if service && mode != OperatingMode::Device {
         return Err("--service needs --mode device".to_owned());
     }
-    Ok(Command::Connect(ConnectArgs { mode, service }))
+    Ok(())
 }
 
-/// `--mode <device|user>` and nothing else, for `identity` and `connect`.
+/// The result file of a one-shot service run: `--service` and `--output` come together or not at
+/// all, under [`check_service`]'s rules.
+fn service_output(
+    service: bool,
+    mode: OperatingMode,
+    output: Option<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    check_service(service, mode)?;
+    match (service, output) {
+        // A service starts in the system directory, so a relative path would land there.
+        (true, Some(path)) if !path.is_absolute() => {
+            Err("--output must be an absolute path".to_owned())
+        }
+        (true, Some(path)) => Ok(Some(path)),
+        (true, None) => Err("--service needs --output".to_owned()),
+        (false, Some(_)) => Err("--output is only for --service".to_owned()),
+        (false, None) => Ok(None),
+    }
+}
+
+/// `--mode <device|user>` and nothing else: what `identity` and `connect` take besides
+/// `--service` (and `identity` besides `--output`).
 fn parse_mode_only(mut args: impl Iterator<Item = OsString>) -> Result<OperatingMode, String> {
     let mut mode = None;
     while let Some(flag) = args.next() {
@@ -1092,7 +1262,8 @@ fn flag_name(flag: &str) -> Option<&str> {
 }
 
 /// The options of `ngr-agent register` (ADR-470, ADR-494): `--mode` and `--server-key`, each
-/// once and in any order, the optional `--server`, `--code-file <file>` and `--replace`. No message repeats a value, and
+/// once and in any order, the optional `--server`, `--code-file <file>` and `--replace`, and
+/// `--service` with `--output <file>` (which then needs `--code-file`). No message repeats a value, and
 /// a stray argument is never echoed.
 #[expect(
     clippy::map_err_ignore,
@@ -1100,11 +1271,13 @@ fn flag_name(flag: &str) -> Option<&str> {
 )]
 fn parse_register(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     use agent::registration::origin::{ServerOrigin, parse_server_key};
-    let mut args = args;
+    let (service, rest) = take_service(args)?;
+    let mut args = rest.into_iter();
     let mut mode = None;
     let mut server = None;
     let mut server_key = None;
     let mut code_file: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
     let mut replace = false;
     while let Some(arg) = args.next() {
         let flag = arg
@@ -1112,7 +1285,7 @@ fn parse_register(args: impl Iterator<Item = OsString>) -> Result<Command, Strin
             .map_err(|_| "an argument is not valid UTF-8".to_owned())?;
         let known = matches!(
             flag.as_str(),
-            "--mode" | "--server" | "--server-key" | "--code-file" | "--replace"
+            "--mode" | "--server" | "--server-key" | "--code-file" | "--output" | "--replace"
         );
         if !known {
             return Err(match flag_name(&flag) {
@@ -1133,6 +1306,7 @@ fn parse_register(args: impl Iterator<Item = OsString>) -> Result<Command, Strin
             "--mode" => mode.is_some(),
             "--server" => server.is_some(),
             "--server-key" => server_key.is_some(),
+            "--output" => output.is_some(),
             _ => code_file.is_some(),
         };
         if slot_taken {
@@ -1140,6 +1314,10 @@ fn parse_register(args: impl Iterator<Item = OsString>) -> Result<Command, Strin
         }
         if flag == "--code-file" {
             code_file = Some(PathBuf::from(value));
+            continue;
+        }
+        if flag == "--output" {
+            output = Some(PathBuf::from(value));
             continue;
         }
         let value = value
@@ -1161,12 +1339,26 @@ fn parse_register(args: impl Iterator<Item = OsString>) -> Result<Command, Strin
             }
         }
     }
+    let mode = mode.ok_or("--mode is required")?;
+    let server_key = server_key.ok_or("--server-key is required")?;
+    let service_output = service_output(service, mode, output)?;
+    // A service has no standard input to read the code from, and starts in the system directory.
+    match &code_file {
+        None if service_output.is_some() => {
+            return Err("--service needs --code-file".to_owned());
+        }
+        Some(path) if service_output.is_some() && !path.is_absolute() => {
+            return Err("--code-file must be an absolute path under --service".to_owned());
+        }
+        _ => {}
+    }
     Ok(Command::Register(RegisterArgs {
-        mode: mode.ok_or("--mode is required")?,
+        mode,
         server,
-        server_key: server_key.ok_or("--server-key is required")?,
+        server_key,
         replace,
         code_file,
+        service_output,
     }))
 }
 
@@ -1681,7 +1873,10 @@ mod tests {
         ] {
             assert_eq!(
                 parse_command(&["identity", "--mode", mode]),
-                Ok(Command::Identity(expected))
+                Ok(Command::Identity(IdentityArgs {
+                    mode: expected,
+                    service_output: None
+                }))
             );
         }
         for bad in [
@@ -1752,7 +1947,152 @@ mod tests {
         let user = parse_command(&["connect", "--mode", "user", "--service"]);
         assert!(user.is_err(), "{user:?}");
         parse_command(&["connect", "--service"]).unwrap_err();
-        parse_command(&["identity", "--mode", "device", "--service"]).unwrap_err();
+    }
+
+    /// `identity --service` and `register --service` need `--output`, which needs `--service`;
+    /// `register --service` also needs `--code-file`. As for `connect`, `--service` is for the
+    /// device mode on Windows only.
+    #[test]
+    fn one_shot_commands_take_the_service_flag_with_an_output_file() {
+        let key = "ab".repeat(32);
+        // A service starts in the system directory, so its paths are absolute.
+        let (out, code) = if cfg!(windows) {
+            (r"C:\ngr\r.json", r"C:\ngr\code.txt")
+        } else {
+            ("/ngr/r.json", "/ngr/code.txt")
+        };
+        let identity =
+            parse_command(&["identity", "--output", out, "--mode", "device", "--service"]);
+        let register = parse_command(&[
+            "register",
+            "--service",
+            "--mode",
+            "device",
+            "--server-key",
+            &key,
+            "--code-file",
+            code,
+            "--output",
+            out,
+        ]);
+        if cfg!(windows) {
+            assert_eq!(
+                identity,
+                Ok(Command::Identity(IdentityArgs {
+                    mode: OperatingMode::Device,
+                    service_output: Some(PathBuf::from(out))
+                }))
+            );
+            assert_eq!(
+                register,
+                Ok(Command::Register(RegisterArgs {
+                    mode: OperatingMode::Device,
+                    server: None,
+                    server_key: [0xab; 32],
+                    replace: false,
+                    code_file: Some(PathBuf::from(code)),
+                    service_output: Some(PathBuf::from(out)),
+                }))
+            );
+            assert_eq!(
+                parse_command(&["identity", "--mode", "device", "--service"]),
+                Err("--service needs --output".to_owned())
+            );
+            assert_eq!(
+                parse_command(&[
+                    "register",
+                    "--mode",
+                    "device",
+                    "--server-key",
+                    &key,
+                    "--service",
+                    "--output",
+                    out,
+                ]),
+                Err("--service needs --code-file".to_owned())
+            );
+            assert_eq!(
+                parse_command(&[
+                    "identity",
+                    "--mode",
+                    "device",
+                    "--service",
+                    "--output",
+                    "a",
+                    "--output",
+                    "b",
+                ]),
+                Err("give --output once".to_owned())
+            );
+            assert_eq!(
+                parse_command(&[
+                    "identity",
+                    "--mode",
+                    "device",
+                    "--service",
+                    "--output",
+                    "r.json",
+                ]),
+                Err("--output must be an absolute path".to_owned())
+            );
+            assert_eq!(
+                parse_command(&[
+                    "register",
+                    "--mode",
+                    "device",
+                    "--server-key",
+                    &key,
+                    "--code-file",
+                    "code.txt",
+                    "--service",
+                    "--output",
+                    out,
+                ]),
+                Err("--code-file must be an absolute path under --service".to_owned())
+            );
+        } else {
+            assert_eq!(identity, Err("--service is only for Windows".to_owned()));
+            assert_eq!(register, Err("--service is only for Windows".to_owned()));
+        }
+        assert_eq!(
+            parse_command(&["identity", "--mode", "device", "--output", out]),
+            Err("--output is only for --service".to_owned())
+        );
+        assert_eq!(
+            parse_command(&[
+                "register",
+                "--mode",
+                "device",
+                "--server-key",
+                &key,
+                "--code-file",
+                code,
+                "--output",
+                out,
+            ]),
+            Err("--output is only for --service".to_owned())
+        );
+        for user in [
+            parse_command(&["identity", "--mode", "user", "--service", "--output", out]),
+            parse_command(&[
+                "register",
+                "--mode",
+                "user",
+                "--server-key",
+                &key,
+                "--code-file",
+                code,
+                "--service",
+                "--output",
+                out,
+            ]),
+        ] {
+            assert!(user.is_err(), "{user:?}");
+        }
+        assert_eq!(
+            parse_command(&["identity", "--mode", "device", "--service", "--service"]),
+            Err("give --service once".to_owned())
+        );
     }
 
     /// A1: the two required options in any order, with the optional three.
@@ -1769,6 +2109,7 @@ mod tests {
                 server_key: [0xab; 32],
                 replace,
                 code_file: file.map(PathBuf::from),
+                service_output: None,
             }))
         };
         assert_eq!(
@@ -1813,6 +2154,7 @@ mod tests {
                 server_key: [0xab; 32],
                 replace: false,
                 code_file: None,
+                service_output: None,
             }))
         );
         assert_eq!(

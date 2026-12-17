@@ -55,7 +55,7 @@ established.
 identity: loads the agent's key from its key store, creating it once when the store has none
 (on Linux in the user mode the store is the user's Secret Service, which must be running with
 its default collection unlocked; the agent never unlocks it), and prints public_key_pem, fingerprint and created as JSON on stdout. It takes no option
-but --mode, and --service with --output (below). Exit status: 0 the key is there; 1 the installation file is absent, refused, not
+but --mode, and --service with --output (below). Exit status: 0 the key is there; 1 the --output file of --service cannot be created or written, the installation file is absent, refused, not
 valid, not readable by the agent's account or for the other mode, this build or mode has no key store, the store cannot create the
 key, or the debug variables are wrong; 2 a usage error; 3 the installation file cannot be read
 (other than for lack of access), the store, its lock or the state directory is unavailable

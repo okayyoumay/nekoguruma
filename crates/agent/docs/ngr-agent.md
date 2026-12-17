@@ -257,7 +257,7 @@ Loads the agent key (design 6.4, ADR-459) from the key store of the build and mo
 
 | Exit status | Meaning | Output |
 |---|---|---|
-| 0 | The key was found or created | The JSON line |
+| 0 | The key was found or created | The JSON line (under `--service`, in the `--output` file) |
 | 1 | Under `--service`, the `--output` file cannot be created (something is at the path) or written (the key is then in place); the installation file is absent, refused, not readable by the agent's account, not valid or for the other mode ("Installation file" above); this build or mode has no key store (a build for a platform other than Linux and Windows; on Linux in device mode `CREDENTIALS_DIRECTORY` is unset, empty or relative, so start the command from its unit or with `systemd-run`, "Installation (Linux)" below), the store holds no key and cannot create one (an administrator provisions it, `ngr-agent provision-key` below), randomness is unavailable, or the debug variables are wrong | The reason on stderr |
 | 2 | Invalid command line | The error and the usage on stderr |
 | 3 | The installation file cannot be read for a reason other than a refusal of access; the store, the creation lock or the state directory is unavailable or cannot be used; nothing changed. A store that is unavailable or a creation lock held by another process may pass on a retry; a state directory or lock file that cannot be used needs its cause fixed first | The reason on stderr |
@@ -451,7 +451,7 @@ as the registration record. `registration.rs` holds the flow, the record and the
 
 | Exit status | Meaning |
 |---|---|
-| 0 | Registered and stored |
+| 0 | Registered and stored (under `--service`, also when the `--output` file cannot then be written: no file, and the reason in the operational log) |
 | 1 | Cannot register as asked: under `--service`, the `--output` file cannot be created; the installation file is absent, refused, not readable by the agent's account, not valid or for the other mode, or `--server` is not the installed server; no key store, a code that is not one, a key just created, a refusal (403, 429 and any other 4xx, a redirect, an unexpected status; a 421 adds that `--server` is not the server's own origin), or a 201 that is not a registration answer |
 | 2 | Invalid command line, including a terminal on standard input, `--service` without `--code-file`, `--output` without `--service`, and a relative path under `--service` |
 | 3 | Unavailable or the outcome is unknown, with the local record unchanged. The text says which: nothing was sent (the installation file cannot be read for a reason other than a refusal of access, no connection, the lock held by another registration or a running control channel session, the state directory unusable); the outcome is unknown (408, 5xx, no complete answer), in which case issue a new code if the same one is refused; or registered at the server but not stored, in which case a new code is needed |

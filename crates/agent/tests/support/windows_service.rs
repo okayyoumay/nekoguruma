@@ -86,6 +86,30 @@ pub fn secure_dir(dir: &Path, account: &str) {
     assert_eq!(code, Some(0), "icacls setowner: {text}");
 }
 
+/// Makes `dir` changeable by SYSTEM and the administrators only, with no inherited entries, and
+/// gives it and everything in it the administrators as owner, so that an elevated account's agent
+/// trusts the files in it. Files made in it later inherit its entries; call it again after making
+/// them to set their owner.
+pub fn admin_only_dir(dir: &Path) {
+    let dir_text = dir.to_string_lossy().into_owned();
+    let (code, text) = run(
+        "icacls.exe",
+        &[
+            &dir_text,
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+        ],
+    );
+    assert_eq!(code, Some(0), "icacls grant: {text}");
+    let (code, text) = run(
+        "icacls.exe",
+        &[&dir_text, "/setowner", "*S-1-5-32-544", "/T"],
+    );
+    assert_eq!(code, Some(0), "icacls setowner: {text}");
+}
+
 /// Prints the names and sizes under `dir`, recursively, and the tail of each file under a `logs`
 /// directory; a directory that cannot be read prints the error.
 pub fn print_tree(dir: &Path, in_logs: bool) {

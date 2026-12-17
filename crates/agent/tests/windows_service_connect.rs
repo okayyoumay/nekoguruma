@@ -39,7 +39,7 @@ mod installation_file;
 #[path = "support/windows_service.rs"]
 mod windows_service_support;
 
-use windows_service_support::{Cleanup, enabled, print_tree, run, secure_dir};
+use windows_service_support::{Cleanup, admin_only_dir, enabled, print_tree, run, secure_dir};
 
 const AGENT_ID: &str = "0194f0a2-7c3e-7d11-8a52-3f6f9b1c2d4e";
 const STOP_WAIT: Duration = Duration::from_secs(30);
@@ -113,6 +113,14 @@ impl Fixture {
         // The account exists once the service does: only now can the directory be handed to it,
         // and files made before (the installation file included) take the administrators as owner.
         secure_dir(&dir, &account);
+        // The test account's own commands read a copy of the installation file in a directory
+        // only SYSTEM and the administrators can change: the agent refuses an installation file
+        // another account can write, and for the test account the service's account is one.
+        let own = dir.join("test");
+        fs::create_dir(&own).unwrap();
+        admin_only_dir(&own);
+        fs::copy(&installation, own.join("agent.toml")).unwrap();
+        admin_only_dir(&own);
         let fixture = Fixture {
             name,
             dir,
@@ -162,7 +170,8 @@ impl Fixture {
     }
 
     /// `ngr-agent` as the account running the test, with the service's environment except for the
-    /// profile directory: the test account's own log directory must not take the service's.
+    /// installation file and the profile directory, which are the test account's own copies in
+    /// `test` (see [`Fixture::new`]): its log directory must not take the service's.
     fn agent(&self) -> Command {
         let mut command = Command::new(self.dir.join("ngr-agent.exe"));
         command
@@ -171,7 +180,10 @@ impl Fixture {
         for (name, value) in self.variables() {
             command.env(name, value);
         }
-        command.env("LOCALAPPDATA", self.dir.join("test-local"));
+        let own = self.dir.join("test");
+        command
+            .env(installation_file::VAR, own.join("agent.toml"))
+            .env("LOCALAPPDATA", own.join("local"));
         command
     }
 

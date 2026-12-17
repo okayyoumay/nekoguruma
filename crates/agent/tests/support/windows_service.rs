@@ -32,7 +32,8 @@ pub fn run(program: &str, args: &[&str]) -> (Option<i32>, String) {
 /// Deletes the service and the directory when dropped, also after a failed assertion.
 pub struct Cleanup {
     pub service: String,
-    pub dir: PathBuf,
+    /// The directories removed once the service is gone.
+    pub dirs: Vec<PathBuf>,
 }
 
 impl Drop for Cleanup {
@@ -56,7 +57,9 @@ impl Drop for Cleanup {
         let _ = Command::new("sc.exe")
             .args(["delete", &self.service])
             .output();
-        let _ = fs::remove_dir_all(&self.dir);
+        for dir in &self.dirs {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
 

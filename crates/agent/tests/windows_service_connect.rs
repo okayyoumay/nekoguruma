@@ -66,9 +66,11 @@ impl Fixture {
         let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
         let dir = PathBuf::from(format!("{drive}\\{name}"));
         fs::create_dir_all(&dir).unwrap();
+        let own = PathBuf::from(format!("{drive}\\{name}-test"));
+        fs::create_dir_all(&own).unwrap();
         let cleanup = Cleanup {
             service: name.clone(),
-            dir: dir.clone(),
+            dirs: vec![dir.clone(), own.clone()],
         };
         let executable = dir.join("ngr-agent.exe");
         fs::copy(env!("CARGO_BIN_EXE_ngr-agent"), &executable).unwrap();
@@ -114,10 +116,9 @@ impl Fixture {
         // and files made before (the installation file included) take the administrators as owner.
         secure_dir(&dir, &account);
         // The test account's own commands read a copy of the installation file in a directory
-        // only SYSTEM and the administrators can change: the agent refuses an installation file
-        // another account can write, and for the test account the service's account is one.
-        let own = dir.join("test");
-        fs::create_dir(&own).unwrap();
+        // beside the service's, which only SYSTEM and the administrators can change: the agent
+        // refuses an installation file that another account can write, or any of whose
+        // directories it can, and for the test account the service's account is one.
         admin_only_dir(&own);
         fs::copy(&installation, own.join("agent.toml")).unwrap();
         admin_only_dir(&own);
@@ -170,8 +171,8 @@ impl Fixture {
     }
 
     /// `ngr-agent` as the account running the test, with the service's environment except for the
-    /// installation file and the profile directory, which are the test account's own copies in
-    /// `test` (see [`Fixture::new`]): its log directory must not take the service's.
+    /// installation file and the profile directory, which are the test account's own, in the
+    /// directory beside the service's (see [`Fixture::new`]): its log directory must not take the service's.
     fn agent(&self) -> Command {
         let mut command = Command::new(self.dir.join("ngr-agent.exe"));
         command
@@ -180,7 +181,7 @@ impl Fixture {
         for (name, value) in self.variables() {
             command.env(name, value);
         }
-        let own = self.dir.join("test");
+        let own = PathBuf::from(format!("{}-test", self.dir.display()));
         command
             .env(installation_file::VAR, own.join("agent.toml"))
             .env("LOCALAPPDATA", own.join("local"));

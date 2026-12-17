@@ -592,8 +592,8 @@ fn restart_child_entry() {
 /// where the first attempt's transfer started. Sends
 /// nothing to the ECU afterwards: a probe's request would restart its session timer.
 fn kill_mid_transfer(env: &Env, spec: &JobSpec) -> StepRef {
-    let agent = env.spawn_agent();
-    let journal = env.wait_for_block(spec, KILL_AFTER_BLOCK, WAIT_FOR_BLOCK);
+    let mut agent = env.spawn_agent();
+    let journal = env.wait_for_block(spec, Some(&mut agent), KILL_AFTER_BLOCK, WAIT_FOR_BLOCK);
     let status = agent.kill();
     assert!(
         restart::died_of_kill(status),
@@ -1301,10 +1301,16 @@ fn kill_while_unanswered(
     parked: impl Fn(&agent::journal::JournalState) -> bool,
     request: &str,
 ) -> std::time::Instant {
-    let agent = env.spawn_agent();
+    let mut agent = env.spawn_agent();
     // The program waits right before the request, so the fault is armed before it goes out,
     // and nothing else is sent in between to take it.
-    env.wait_for(spec, "the wait before the request", WAIT_FOR_BLOCK, &parked);
+    env.wait_for(
+        spec,
+        Some(&mut agent),
+        "the wait before the request",
+        WAIT_FOR_BLOCK,
+        &parked,
+    );
     // Aimed at the request: the job's link keeps its session alive (ADR-420), so the worker's
     // tester-present may reach the ECU first, and an unaimed fault would be spent on it.
     let hex: String = request.split_whitespace().skip(1).collect();
@@ -1325,7 +1331,7 @@ fn kill_while_unanswered(
         PENDING_COUNT,
         PENDING_INTERVAL_MS
     ));
-    env.wait_for(spec, request, WAIT_FOR_BLOCK, |state| {
+    env.wait_for(spec, Some(&mut agent), request, WAIT_FOR_BLOCK, |state| {
         // A fault still waiting when the program has moved on was missed: fail on that. The
         // trace is read first: `sim-vci` applies and deletes a command before the request it
         // then sends is traced, so once the request is seen sent, the directory read after it
@@ -1423,10 +1429,11 @@ fn a_kill_before_the_transfer_exit_response_was_recorded_redoes_the_transfer() {
 fn a_kill_before_the_post_transfer_steps_completed_redoes_the_transfer() {
     let spec = spec();
     let env = Env::new("post-transfer", ENTRY, &ecu_config(S3_MS));
-    let agent = env.spawn_agent();
+    let mut agent = env.spawn_agent();
     // The program waits after the RequestTransferExit, before the integrity check.
     env.wait_for(
         &spec,
+        Some(&mut agent),
         "RequestTransferExit answered",
         WAIT_FOR_BLOCK,
         exit_answered,
@@ -1590,9 +1597,10 @@ fn an_unreadable_vin_makes_the_teardown_passive() {
 /// Runs the completed-path or the read-back job until its post-transfer steps are journaled
 /// complete and kills the agent in the `Wait` after the plan. Returns where the transfer started.
 fn kill_after_the_plan(env: &Env, spec: &JobSpec) -> StepRef {
-    let agent = env.spawn_agent();
+    let mut agent = env.spawn_agent();
     env.wait_for(
         spec,
+        Some(&mut agent),
         "the post-transfer steps complete",
         WAIT_FOR_BLOCK,
         |state| {
@@ -1865,17 +1873,23 @@ fn a_converted_starlark_procedure_killed_mid_transfer_is_restarted() {
         ),
         held, PENDING_COUNT, PENDING_INTERVAL_MS
     ));
-    let agent = env.spawn_agent();
-    env.wait_for(&spec, &held_request, WAIT_FOR_BLOCK, |state| {
-        let sent = env.trace().contains(&held_request);
-        state
-            .facts
-            .transfer
-            .as_ref()
-            .is_some_and(|transfer| transfer.last_block == Some(KILL_AFTER_BLOCK))
-            && sent
-            && env.commands_applied()
-    });
+    let mut agent = env.spawn_agent();
+    env.wait_for(
+        &spec,
+        Some(&mut agent),
+        &held_request,
+        WAIT_FOR_BLOCK,
+        |state| {
+            let sent = env.trace().contains(&held_request);
+            state
+                .facts
+                .transfer
+                .as_ref()
+                .is_some_and(|transfer| transfer.last_block == Some(KILL_AFTER_BLOCK))
+                && sent
+                && env.commands_applied()
+        },
+    );
     let sent_at = std::time::Instant::now();
     // `sim-vci` traces the block only once the ECU has handled it and saved its state, so the
     // kill cannot overtake that save; it comes well within the response-pending sequence.

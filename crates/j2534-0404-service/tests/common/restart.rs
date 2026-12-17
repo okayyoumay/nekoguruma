@@ -350,8 +350,14 @@ impl Env {
 
     /// Waits until the journal records block `block` (counted from 1, as the host's running
     /// index) and returns what it holds then, as [`Env::wait_for`].
-    pub fn wait_for_block(&self, spec: &JobSpec, block: u32, timeout: Duration) -> JournalState {
-        self.wait_for(spec, &format!("block {block}"), timeout, |state| {
+    pub fn wait_for_block(
+        &self,
+        spec: &JobSpec,
+        agent: Option<&mut AgentChild>,
+        block: u32,
+        timeout: Duration,
+    ) -> JournalState {
+        self.wait_for(spec, agent, &format!("block {block}"), timeout, |state| {
             state
                 .facts
                 .transfer
@@ -364,9 +370,13 @@ impl Env {
     /// Waits until `reached` holds for the journal and returns what the journal held then.
     /// Polls the journal without taking its lock, so it does not disturb the writer; a journal
     /// the child has not created yet is waited for. `what` names the condition in the failure.
+    /// When `agent` (the process writing the journal) has ended first, fails at once with how it
+    /// ended and the journal it left, instead of at `timeout`: its own output, above the failure,
+    /// says why.
     pub fn wait_for(
         &self,
         spec: &JobSpec,
+        mut agent: Option<&mut AgentChild>,
         what: &str,
         timeout: Duration,
         reached: impl Fn(&JournalState) -> bool,
@@ -378,6 +388,18 @@ impl Env {
                 && reached(state)
             {
                 return last.expect("matched Ok");
+            }
+            if let Some(status) = agent.as_deref_mut().and_then(AgentChild::ended) {
+                // Read again: the agent may have written the fact between the read above and its
+                // exit, and its writes are all done now.
+                let left = Journal::read(&self.journal_dir(), &spec.key);
+                let held = left.as_ref().is_ok_and(&reached);
+                panic!(
+                    "the agent ended ({status}) while the test waited for {what}, which its last \
+                     journal {}; that journal reads {:?}",
+                    if held { "holds" } else { "does not hold" },
+                    left.map(|state| state.facts)
+                );
             }
             assert!(
                 Instant::now() < deadline,
@@ -620,7 +642,8 @@ impl Env {
                 )
                 .await
             });
-            let journal = tokio::task::block_in_place(|| self.wait_for_block(spec, block, timeout));
+            let journal =
+                tokio::task::block_in_place(|| self.wait_for_block(spec, None, block, timeout));
             match interruption {
                 Interruption::KillWorker => kill_worker(pid),
                 Interruption::Inject(command) => self.inject(command),
@@ -764,6 +787,40 @@ fn kill_agent_and_worker(pid: u32) -> std::io::Result<()> {
     }
 }
 
+/// Whether `child` has ended, without reaping it: until it is reaped, its process ID and process
+/// group stay its own, so ending the group cannot reach a process that took them over.
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "libc FFI with no safe std equivalent: std's `try_wait` reaps the child, and only `waitid` with `WNOWAIT` leaves it unreaped (ADR-502)"
+)]
+fn has_ended(child: &mut Child) -> std::io::Result<bool> {
+    // SAFETY: siginfo_t is a plain C structure, for which all zero bytes are a valid value.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid, writable siginfo_t that outlives the call.
+    let waited = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id(),
+            &raw mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if waited != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // With WNOHANG, a child that has not ended leaves `info` as it was, its si_pid 0.
+    // SAFETY: si_pid reads a field `waitid` filled in, or the zero it was given.
+    Ok(unsafe { info.si_pid() } != 0)
+}
+
+/// Whether `child` has ended. Its handle, held by `child`, keeps its process ID from being
+/// reused, and the job ends the worker whatever became of the agent.
+#[cfg(windows)]
+fn has_ended(child: &mut Child) -> std::io::Result<bool> {
+    Ok(child.try_wait()?.is_some())
+}
+
 #[cfg(windows)]
 #[path = "job_object.rs"]
 mod job_object;
@@ -796,6 +853,27 @@ impl AgentChild {
 }
 
 impl AgentChild {
+    /// How the agent ended, once it has; `None` while it runs. An agent that has ended is reaped
+    /// here, after its worker is ended the way [`AgentChild::kill`] ends it, so the drop has
+    /// nothing left to end.
+    pub fn ended(&mut self) -> Option<ExitStatus> {
+        let child = self.child.as_mut()?;
+        let pid = child.id();
+        if !has_ended(child)
+            .unwrap_or_else(|error| panic!("the state of agent {pid} is unknown: {error}"))
+        {
+            return None;
+        }
+        let mut child = self.child.take().expect("the agent was there a moment ago");
+        // The worker may have ended with it, so a failure here is not reported.
+        let _ = self.end(&child);
+        Some(
+            child
+                .wait()
+                .unwrap_or_else(|error| panic!("reaping agent {pid} failed: {error}")),
+        )
+    }
+
     /// Kills the agent and its worker at once, waits for the agent and returns how it ended: the
     /// test checks that it was killed ([`died_of_kill`]), so a job that finished by itself before
     /// the kill fails the test instead of passing it unnoticed.

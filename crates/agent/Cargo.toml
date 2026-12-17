@@ -65,10 +65,15 @@ zbus = { version = "6.3", default-features = false, features = ["default-rt"] }
 # The Windows key store: DPAPI (Win32_Security_Cryptography), `LocalFree` (Win32_Foundation) and
 # `GetProfileType` (Win32_UI_Shell), ADR-507. `IsWow64Process2` (Win32_System_Threading and
 # Win32_System_SystemInformation) names the host's architecture in the capabilities report (ADR-521).
+# `windows-service` is the service control manager's dispatcher and status calls for `connect
+# --service`, and `Win32_System_EventLog` the event log record the service writes when it ends with
+# a non-zero status.
 [target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
+    "Win32_System_EventLog",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",

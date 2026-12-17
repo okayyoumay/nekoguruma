@@ -358,7 +358,7 @@ The control channel is a WebSocket that the agent opens after a proof exchange (
 
 ### 5.5 Device-Side Safeguards
 
-- Windows: `SetThreadExecutionState`, `ShutdownBlockReasonCreate` (`PRESHUTDOWN` for services)
+- Windows: `SetThreadExecutionState`, `ShutdownBlockReasonCreate` (`PRESHUTDOWN` for services: the device-mode agent service accepts the pre-shutdown notification and stops as on a service stop, 6.5, ADR-543)
 - Linux: logind inhibitor locks, `loginctl enable-linger`
 - Exclusive locks on the VCI and vehicle (8.8)
 - Preparation of all data before writing, journaling of each step, read-back verification. The journal is an append-only log per job and ownership generation, each record synced before the commit returns (ADR-244). It has one writer: whoever opens it for writing holds an exclusive OS lock on a sidecar file, which the OS releases if the process dies, so a second run of the same job cannot write it at the same time (ADR-255)
@@ -546,6 +546,8 @@ The startup method is decided at installation per device type and, like the oper
 | Unattended device | Device mode | Auto-start (service) |
 
 The method is the `startup` key of the installation file (6.7, ADR-494): `explicit` or `auto`, `auto` by default for a device and `explicit` for a user, and `explicit` with device mode is refused, since an unattended device has no user to start it. The agent validates and logs the key; the start-up artifacts that act on it (the systemd units, the Windows service and the user-mode login entries) are packaging, not agent behaviour. In device mode the method is always `auto`, so the device-mode artifacts (the systemd unit and the Windows service) start the agent without reading the key. A user-mode login entry is installed only for an installation file whose `startup` is `auto`; with `explicit` the installer installs none, and the user starts the agent. On Linux the login entry is a systemd user unit, enabled for every user of the device, which the user's service manager starts at login and stops when that manager stops: at the user's last logout, or never while lingering is enabled for the user (`loginctl enable-linger`, 5.5), when the agent stays connected after the user leaves until it is stopped; the agent has a key store only on Linux and Windows (6.4), so no other platform gets a login entry.
+
+On Windows the device-mode service runs `ngr-agent connect --mode device --service` (ADR-543): with `--service`, which is refused elsewhere and in user mode, the agent connects to the service control manager before it reads anything, reports itself running, and treats a service stop and the pre-shutdown notification (5.5) as the stop a console signal causes, reporting the stop as pending with a wait hint above the stop's bound. Its exit statuses map onto the restart policy of the Linux unit: exit 3 ends the service with a service-specific error, which the recovery actions restart, while exits 1, 2 and 4 end it as a clean stop, which restarts nothing, and their status is written to the event log; a stop that was asked for is always a clean stop.
 
 The reason for explicit start on general-use devices is that it directly addresses concerns about always-on connections, and "being running" serves as effective consent to remote operation. The following are provided as support.
 

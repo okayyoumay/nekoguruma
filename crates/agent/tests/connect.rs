@@ -239,6 +239,36 @@ fn a_bad_command_line_is_exit_2() {
     assert!(!env.identity_dir().exists());
 }
 
+/// `--service` in a process the service control manager did not start: exit 1 with a message when
+/// the command line is valid, exit 2 when it is not (device mode only), and never the console's
+/// behaviour. `run` ends a command that blocks after its limit, so a dispatcher that waits fails
+/// the test.
+#[cfg(windows)]
+#[test]
+fn service_outside_the_service_manager_is_exit_1_or_2() {
+    let env = Env::new();
+    let output = run({
+        let mut command = env.command();
+        command.args(["connect", "--mode", "device", "--service"]);
+        command
+    });
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(stderr.contains("service control manager"), "{stderr}");
+    assert!(!stderr.contains("usage: ngr-agent"), "{stderr}");
+
+    let output = run({
+        let mut command = env.command();
+        command.args(["connect", "--mode", "user", "--service"]);
+        command
+    });
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("usage: ngr-agent"), "{stderr}");
+    assert!(!env.state_root().join("control").exists());
+}
+
 /// Without a record the command ends with "not registered", before the key store is touched. A
 /// release build ignores the installation file's location, so it stops at the missing file
 /// (ADR-494) and creates no state directory at all.

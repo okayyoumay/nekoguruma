@@ -19,6 +19,7 @@ use agent::identification::{check_plan, load_plan, run_identification};
 use agent::journal::JobKey;
 use agent::launch::{Api, RelaunchingWorker};
 use agent::policy::build_ceiling;
+use agent::service::StopFuture;
 use agent::vci_shell::{JobOutcome, VciRoute, VciShell, WorkerEnd, run_on_vci};
 use agent::{
     CommLogSetup, CommLogStatus, Job, JobDocument, JobLimits, JobRun, VciFacts, VciMargins,
@@ -37,7 +38,7 @@ usage: ngr-agent run --vci <name> --mode <device|user> --document <file> [option
        ngr-agent provision-key --mode device [--with-key <auto|host|tpm2|host+tpm2>]
        ngr-agent register --mode <device|user> [--server <origin>] --server-key <hex>
                           [--code-file <file>] [--replace]
-       ngr-agent connect --mode <device|user>
+       ngr-agent connect --mode <device|user> [--service]
 
 run: runs the procedure of a variant's document on a J2534 v04.04 or D-PDU API VCI and prints the
 final VM state as JSON on stdout. The job takes its link from the protocol the variant
@@ -105,7 +106,10 @@ not the --server-key one, or its signature does not verify).
 connect: keeps the agent's control channel session to the server its registration record names
 (which must be the installation file's server), and uploads what the agent's upload ledger holds
 over a channel of its own, until SIGINT or SIGTERM (Ctrl-C or the console closing on Windows) stops it. It takes no option
-but --mode and prints nothing on stdout. Exit status: 0 stopped by a signal; 1 the agent is not
+but --mode and --service, and prints nothing on stdout. --service, Windows device mode only, runs the
+command as the service the Windows service control manager started: its stop and pre-shutdown
+requests stop it as a signal does, and the status it ends with is the service's, as below.
+Exit status: 0 stopped by a signal; 1 the agent is not
 registered, or must register again (the key was just created, is not the registered one, or the
 record is not valid, or names another server than the installation file), the installation file
 is absent, refused, not valid, not readable by the agent's account or for the other mode, its
@@ -114,7 +118,13 @@ cannot be installed, or the session ended without a stop; 2 a usage error; 3 the
 file cannot be read (other than for lack of access), another session or a registration is
 running, a lock, the state or identity directory is unusable, the upload ledger is open in another process, or the record cannot be read; 4 the
 stored key cannot be used. A key store that is unavailable, or a creation lock held too long, is retried until the
-signal.
+signal. Under --service, the manager sees the service stopped with no error for every status but
+3, and with the service-specific code 3 for a 3 that no stop request of the manager preceded
+(the installer's recovery actions restart the service on it); a status other than 0 is also
+written to the Application event log, with the status as the event ID and no text from the
+error, and to the operational log. A usage error and --service in mode user or off Windows are
+exit 2; --service on a process that the manager did not start is exit 2 for a usage error and
+otherwise 1.
 
 options:
   --vci <name>         library name the worker service resolves: a J2534 library, or the
@@ -184,14 +194,23 @@ enum Command {
     Register(RegisterArgs),
     /// `ngr-agent provision-key --mode <mode> [--with-key <k>]` (ADR-498).
     ProvisionKey(ProvisionArgs),
-    /// `ngr-agent connect --mode <mode>` (ADR-471).
-    Connect(OperatingMode),
+    /// `ngr-agent connect --mode <mode> [--service]` (ADR-471).
+    Connect(ConnectArgs),
     /// `ngr-agent debug fetch ...`: a debug build only (ADR-497).
     #[cfg(debug_assertions)]
     DebugFetch(agent::fetch::command::Args),
     /// `ngr-agent debug enqueue ...`: a debug build only (ADR-493 item 10).
     #[cfg(debug_assertions)]
     DebugEnqueue(agent::upload_ledger::command::Args),
+}
+
+/// What `ngr-agent connect` takes.
+#[derive(Debug, PartialEq, Eq)]
+struct ConnectArgs {
+    mode: OperatingMode,
+    /// `--service`: the command runs as the Windows service the service control manager started
+    /// (design 6.5). Only Windows and the device mode take it.
+    service: bool,
 }
 
 /// What `ngr-agent register` takes, checked before any file or socket is touched.
@@ -222,7 +241,7 @@ impl Command {
             Command::Identify(args) => args.mode,
             Command::Identity(mode) => *mode,
             Command::Register(args) => args.mode,
-            Command::Connect(mode) => *mode,
+            Command::Connect(args) => args.mode,
             Command::ProvisionKey(args) => args.mode,
             #[cfg(debug_assertions)]
             Command::DebugFetch(args) => args.mode,
@@ -233,13 +252,57 @@ impl Command {
 }
 
 fn main() -> ExitCode {
-    let command = match parse_args(std::env::args_os().skip(1)) {
+    // Under the service control manager nothing that can fail runs before the dispatcher has the
+    // process (design 6.5).
+    #[cfg(windows)]
+    if agent::service::asks_for_service(std::env::args_os().skip(1)) {
+        return ExitCode::from(serve());
+    }
+    ExitCode::from(run_command(std::env::args_os().skip(1), None))
+}
+
+/// `ngr-agent connect --service` as the service control manager's: the command runs in the
+/// service's thread (`agent::service`). The status is the command's, or the one of a process
+/// the manager did not start or could not dispatch.
+#[cfg(windows)]
+fn serve() -> u8 {
+    use agent::service::{DispatchError, dispatch};
+    let ended = dispatch(|stop| run_command(std::env::args_os().skip(1), Some(stop)));
+    match ended {
+        Ok(status) => status,
+        Err(DispatchError::OutsideManager) => {
+            // A line that is not valid is a usage error as anywhere else; a valid one asks for
+            // the manager, which did not start this process.
+            if let Err(message) = parse_args(std::env::args_os().skip(1)) {
+                eprintln!("ngr-agent: {message}\n\n{USAGE}");
+                return 2;
+            }
+            eprintln!("ngr-agent: connect: --service needs the Windows service control manager");
+            1
+        }
+        Err(error @ DispatchError::Failed(_)) => {
+            use std::error::Error;
+            let cause = error
+                .source()
+                .map(|cause| format!(": {cause}"))
+                .unwrap_or_default();
+            eprintln!("ngr-agent: connect: {error}{cause}");
+            1
+        }
+    }
+}
+
+/// Runs the command `args` (without the program name) and returns its exit status. `stop` is the
+/// service's stop for `connect --service`; `connect` waits for a signal when there is none.
+fn run_command(args: impl IntoIterator<Item = OsString>, stop: Option<StopFuture>) -> u8 {
+    let command = match parse_args(args) {
         Ok(args) => args,
         Err(message) => {
             eprintln!("ngr-agent: {message}\n\n{USAGE}");
-            return ExitCode::from(2);
+            return 2;
         }
     };
+    let service = matches!(&command, Command::Connect(args) if args.service);
     // provision-key runs before the operational log starts: it logs to stderr only (ADR-498).
     if let Command::ProvisionKey(args) = command {
         return provision_key(&args);
@@ -260,15 +323,15 @@ fn main() -> ExitCode {
     // The installation file (design 6.7, ADR-494): read once, after the log starts and before
     // the key, a lock or a connection, by every command (`run` and `identify` use its mode; they and `connect` its `lock_dir`).
     let installation = match &command {
-        Command::Identity(mode) => Some(installed("identity", *mode)),
-        Command::Register(args) => Some(installed("register", args.mode)),
-        Command::Connect(mode) => Some(installed("connect", *mode)),
-        Command::Run(args) => Some(installed("run", args.mode)),
-        Command::Identify(args) => Some(installed("identify", args.mode)),
+        Command::Identity(mode) => Some(installed("identity", *mode, false)),
+        Command::Register(args) => Some(installed("register", args.mode, false)),
+        Command::Connect(args) => Some(installed("connect", args.mode, service)),
+        Command::Run(args) => Some(installed("run", args.mode, false)),
+        Command::Identify(args) => Some(installed("identify", args.mode, false)),
         #[cfg(debug_assertions)]
-        Command::DebugFetch(args) => Some(installed("debug fetch", args.mode)),
+        Command::DebugFetch(args) => Some(installed("debug fetch", args.mode, false)),
         #[cfg(debug_assertions)]
-        Command::DebugEnqueue(args) => Some(installed("debug enqueue", args.mode)),
+        Command::DebugEnqueue(args) => Some(installed("debug enqueue", args.mode, false)),
         Command::ProvisionKey(_) => unreachable!("handled before the log starts"),
     };
     let installation = match installation.transpose() {
@@ -301,8 +364,11 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("ngr-agent: cannot start the runtime: {error}");
-            return ExitCode::FAILURE;
+            return failed(
+                service,
+                1,
+                &format!("ngr-agent: cannot start the runtime: {error}"),
+            );
         }
     };
     let outcome = match command {
@@ -326,19 +392,20 @@ fn main() -> ExitCode {
                 installation.lock_owners(),
             ))
         }
-        Command::Connect(mode) => {
+        Command::Connect(args) => {
             let Some(installation) = installation else {
                 unreachable!("read before the command runs")
             };
             let code = runtime.block_on(connect(
-                mode,
+                args.mode,
                 installation.server(),
                 installation.lock_dir(),
                 installation.lock_owners(),
+                stop,
             ));
             // A key load that a stop interrupted is a blocking task, which dropping the runtime
             // would wait for; give it a moment and let the process end.
-            runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+            runtime.shutdown_timeout(agent::connect::RUNTIME_SHUTDOWN_BOUND);
             return code;
         }
         #[cfg(debug_assertions)]
@@ -359,42 +426,65 @@ fn main() -> ExitCode {
     match outcome {
         Ok(state) => {
             println!("{state}");
-            ExitCode::SUCCESS
+            0
         }
         Err(message) => {
             eprintln!("ngr-agent: {message}");
-            ExitCode::FAILURE
+            1
         }
     }
 }
 
+/// Prints `message` as `ngr-agent` does for a failed command and gives `status` back. Under the
+/// service (`service`) the reason also goes to the operational log at `error`, since a service has
+/// no standard error to read; the text may name a path, so it goes in the `external` field
+/// (ADR-348 item 6).
+fn failed(service: bool, status: u8, message: &str) -> u8 {
+    use std::io::Write;
+    // A closed standard error keeps the documented exit status.
+    let _ = writeln!(std::io::stderr(), "{message}");
+    if service {
+        tracing::error!(
+            status,
+            external = tracing::field::display(vci_service_config::External(message)),
+            "ngr-agent connect ended"
+        );
+    }
+    status
+}
+
 /// Reads the installation file for `command` and checks that `mode`, the command line's, is the
 /// installed one. The message is fixed wording; the exit status is 1, or 3 for a read error that
-/// a retry may clear ([`agent::installation::InstallationError::exit_code`]).
+/// a retry may clear ([`agent::installation::InstallationError::exit_code`]). `service` is
+/// [`failed`]'s.
 fn installed(
     command: &str,
     mode: OperatingMode,
-) -> Result<agent::installation::Installation, ExitCode> {
-    use std::io::Write;
+    service: bool,
+) -> Result<agent::installation::Installation, u8> {
     let installation = agent::installation::read_installed().map_err(|error| {
-        // A closed standard error keeps the documented exit status.
-        let _ = writeln!(std::io::stderr(), "ngr-agent: {command}: {error}");
-        ExitCode::from(error.exit_code())
+        failed(
+            service,
+            error.exit_code(),
+            &format!("ngr-agent: {command}: {error}"),
+        )
     })?;
     if installation.mode() != mode {
-        let _ = writeln!(
-            std::io::stderr(),
-            "ngr-agent: {command}: --mode {mode} is not the installed mode ({})",
-            installation.mode()
-        );
-        return Err(ExitCode::from(1));
+        return Err(failed(
+            service,
+            1,
+            &format!(
+                "ngr-agent: {command}: --mode {mode} is not the installed mode ({})",
+                installation.mode()
+            ),
+        ));
     }
     Ok(installation)
 }
 
 /// `ngr-agent identity`: prints the key as one JSON line. The exit status says why there is none
 /// (the usage text lists them): 3 asks for a retry, 4 for registering again.
-fn identity(mode: OperatingMode) -> ExitCode {
+fn identity(mode: OperatingMode) -> u8 {
     use agent::identity::{IdentityError, agent_key};
     match agent_key(mode) {
         Ok(key) => {
@@ -407,11 +497,11 @@ fn identity(mode: OperatingMode) -> ExitCode {
                     "created": key.created(),
                 })
             );
-            ExitCode::SUCCESS
+            0
         }
         Err(error) => {
             eprintln!("ngr-agent: identity: {error}");
-            ExitCode::from(match error {
+            match error {
                 IdentityError::Unavailable(_)
                 | IdentityError::CreationLockBusy
                 | IdentityError::LocalFault(_) => 3,
@@ -419,29 +509,29 @@ fn identity(mode: OperatingMode) -> ExitCode {
                 IdentityError::NoStore(_)
                 | IdentityError::NotProvisioned
                 | IdentityError::Random(_) => 1,
-            })
+            }
         }
     }
 }
 
 /// `ngr-agent provision-key` off Linux: there is no device key store to provision.
 #[cfg(not(target_os = "linux"))]
-fn provision_key(args: &ProvisionArgs) -> ExitCode {
+fn provision_key(args: &ProvisionArgs) -> u8 {
     let ProvisionArgs { mode, with_key } = args;
     let _ = (mode, with_key);
     eprintln!("ngr-agent: provision-key: only Linux has a device key store to provision");
-    ExitCode::from(1)
+    1
 }
 
 /// `ngr-agent provision-key` (ADR-498): the checks that come before any directory or tool, then
 /// [`agent::identity::provision`]. Prints the public key as one JSON line; the exit status is the
 /// error's ([`agent::identity::provision::ProvisionError::exit_code`]).
 #[cfg(target_os = "linux")]
-fn provision_key(args: &ProvisionArgs) -> ExitCode {
+fn provision_key(args: &ProvisionArgs) -> u8 {
     use agent::identity::provision::{provision, require_root};
     let fail = |text: &dyn std::fmt::Display, code: u8| {
         eprintln!("ngr-agent: provision-key: {text}");
-        ExitCode::from(code)
+        code
     };
     if let Err(error) = require_root() {
         return fail(&error, error.exit_code());
@@ -453,7 +543,7 @@ fn provision_key(args: &ProvisionArgs) -> ExitCode {
         );
     }
     // The installation must be the device mode's (design 6.7): a missing or other file stops here.
-    if let Err(code) = installed("provision-key", args.mode) {
+    if let Err(code) = installed("provision-key", args.mode, false) {
         return code;
     }
     match provision(args.with_key) {
@@ -469,7 +559,7 @@ fn provision_key(args: &ProvisionArgs) -> ExitCode {
             eprintln!(
                 "ngr-agent: provision-key: created; a running ngr-agent unit must be restarted to use the key"
             );
-            ExitCode::SUCCESS
+            0
         }
         Err(error) => fail(&error, error.exit_code()),
     }
@@ -477,9 +567,7 @@ fn provision_key(args: &ProvisionArgs) -> ExitCode {
 
 /// Where `register` reads the code from: the file, or standard input when that is not a
 /// terminal (exit 2).
-fn code_source(
-    args: &RegisterArgs,
-) -> Result<agent::registration::code_input::CodeSource, ExitCode> {
+fn code_source(args: &RegisterArgs) -> Result<agent::registration::code_input::CodeSource, u8> {
     use std::io::{IsTerminal, Write};
     match &args.code_file {
         Some(path) => Ok(agent::registration::code_input::CodeSource::File(
@@ -494,7 +582,7 @@ fn code_source(
                     "ngr-agent: register: standard input is a terminal; pipe or redirect the \
                      code to it, or use --code-file\n\n{USAGE}"
                 );
-                return Err(ExitCode::from(2));
+                return Err(2);
             }
             Ok(agent::registration::code_input::CodeSource::Stdin)
         }
@@ -508,7 +596,7 @@ fn register(
     args: &RegisterArgs,
     source: &agent::registration::code_input::CodeSource,
     installation: &agent::installation::Installation,
-) -> ExitCode {
+) -> u8 {
     use std::io::Write;
     if args
         .server
@@ -519,7 +607,7 @@ fn register(
             std::io::stderr(),
             "ngr-agent: register: --server is not the server the installation file names"
         );
-        return ExitCode::from(1);
+        return 1;
     }
     let request = agent::registration::Request {
         mode: args.mode,
@@ -539,44 +627,50 @@ fn register(
             }
             // A closed standard output does not undo a registration that is stored.
             let _ = writeln!(std::io::stdout(), "{}", done.output());
-            ExitCode::SUCCESS
+            0
         }
         Err(error) => {
             // A closed standard error keeps the documented exit status.
             let _ = writeln!(std::io::stderr(), "ngr-agent: register: {error}");
-            ExitCode::from(error.exit_code())
+            error.exit_code()
         }
     }
 }
 
-/// `ngr-agent connect`: runs the control channel session until a stop signal (ADR-471), to the
-/// registration record's server, which must be the installation file's `server`. Nothing
-/// the server sent and no token is printed or logged; the status lines are the errors below.
+/// `ngr-agent connect`: runs the control channel session until a stop signal, or until `stop`,
+/// the service's (ADR-471), to the registration record's server, which must be the installation
+/// file's `server`. Nothing the server sent and no token is printed or logged; the status lines
+/// are the errors below.
 async fn connect(
     mode: OperatingMode,
     server: &agent::registration::origin::ServerOrigin,
     lock_dir: Option<&Path>,
     lock_owners: &[ngr_library_resolver::TrustedOwner],
-) -> ExitCode {
+    stop: Option<StopFuture>,
+) -> u8 {
     use std::io::Write;
-    // The handlers come first, so a signal while the session starts is a stop, not a kill.
-    let stop = match agent::connect::stop_signal() {
-        Ok(stop) => stop,
-        Err(error) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "ngr-agent: connect: cannot listen for the stop signal: {error}"
-            );
-            return ExitCode::from(1);
-        }
+    let service = stop.is_some();
+    let stop: StopFuture = match stop {
+        Some(stop) => stop,
+        // The handlers come first, so a signal while the session starts is a stop, not a kill.
+        None => match agent::connect::stop_signal() {
+            Ok(stop) => Box::pin(stop),
+            Err(error) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "ngr-agent: connect: cannot listen for the stop signal: {error}"
+                );
+                return 1;
+            }
+        },
     };
     match agent::connect::run(mode, server, lock_dir, lock_owners, stop).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            // A closed standard error keeps the documented exit status.
-            let _ = writeln!(std::io::stderr(), "ngr-agent: connect: {error}");
-            ExitCode::from(error.exit_code())
-        }
+        Ok(()) => 0,
+        Err(error) => failed(
+            service,
+            error.exit_code(),
+            &format!("ngr-agent: connect: {error}"),
+        ),
     }
 }
 
@@ -585,7 +679,7 @@ async fn connect(
 async fn debug_fetch(
     args: agent::fetch::command::Args,
     server: &agent::registration::origin::ServerOrigin,
-) -> ExitCode {
+) -> u8 {
     use std::io::Write;
     match agent::fetch::command::run(args, server).await {
         Ok(fetched) => {
@@ -594,7 +688,7 @@ async fn debug_fetch(
                 "length": fetched.length,
             });
             let _ = writeln!(std::io::stdout(), "{line}");
-            ExitCode::SUCCESS
+            0
         }
         Err(error) => {
             let _ = writeln!(
@@ -602,7 +696,7 @@ async fn debug_fetch(
                 "ngr-agent: debug fetch: {}",
                 error.message
             );
-            ExitCode::from(error.exit)
+            error.exit
         }
     }
 }
@@ -613,12 +707,12 @@ async fn debug_fetch(
 fn debug_enqueue(
     args: agent::upload_ledger::command::Args,
     server: &agent::registration::origin::ServerOrigin,
-) -> ExitCode {
+) -> u8 {
     use std::io::Write;
     match agent::upload_ledger::command::run(args, server) {
         Ok(seq) => {
             let _ = writeln!(std::io::stdout(), "{}", serde_json::json!({ "seq": seq }));
-            ExitCode::SUCCESS
+            0
         }
         Err(error) => {
             let _ = writeln!(
@@ -626,7 +720,7 @@ fn debug_enqueue(
                 "ngr-agent: debug enqueue: {}",
                 error.message
             );
-            ExitCode::from(error.exit)
+            error.exit
         }
     }
 }
@@ -778,10 +872,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
         Some(command) if command == "provision-key" => return parse_provision_key(args),
         #[cfg(debug_assertions)]
         Some(command) if command == "debug" => return parse_debug(args),
-        Some(command) if command == "connect" => {
-            return parse_mode_only(args).map(Command::Connect);
-        }
-
+        Some(command) if command == "connect" => return parse_connect(args),
         Some(command) => return Err(format!("unknown command {command:?}")),
         None => return Err("missing command".to_owned()),
     };
@@ -946,6 +1037,24 @@ fn parse_provision_key(mut args: impl Iterator<Item = OsString>) -> Result<Comma
         mode: mode.ok_or("--mode is required")?,
         with_key: with_key.unwrap_or(agent::identity::WithKey::Auto),
     }))
+}
+
+/// The options of `ngr-agent connect`: `--mode`, and `--service`, which only Windows and the
+/// device mode take (design 6.5).
+fn parse_connect(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let (service, rest): (Vec<_>, Vec<_>) = args.partition(|arg| arg == "--service");
+    if service.len() > 1 {
+        return Err("give --service once".to_owned());
+    }
+    let service = !service.is_empty();
+    let mode = parse_mode_only(rest.into_iter())?;
+    if service && !cfg!(windows) {
+        return Err("--service is only for Windows".to_owned());
+    }
+    if service && mode != OperatingMode::Device {
+        return Err("--service needs --mode device".to_owned());
+    }
+    Ok(Command::Connect(ConnectArgs { mode, service }))
 }
 
 /// `--mode <device|user>` and nothing else, for `identity` and `connect`.
@@ -1597,7 +1706,10 @@ mod tests {
         ] {
             assert_eq!(
                 parse_command(&["connect", "--mode", mode]),
-                Ok(Command::Connect(expected))
+                Ok(Command::Connect(ConnectArgs {
+                    mode: expected,
+                    service: false
+                }))
             );
         }
         for bad in [
@@ -1616,6 +1728,31 @@ mod tests {
         ] {
             assert!(parse_command(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// `--service` is for the device mode on Windows, given once, and a usage error elsewhere.
+    #[test]
+    fn connect_takes_the_service_flag_for_the_device_mode_on_windows_only() {
+        let parsed = parse_command(&["connect", "--service", "--mode", "device"]);
+        if cfg!(windows) {
+            assert_eq!(
+                parsed,
+                Ok(Command::Connect(ConnectArgs {
+                    mode: OperatingMode::Device,
+                    service: true
+                }))
+            );
+            assert_eq!(
+                parse_command(&["connect", "--mode", "device", "--service", "--service"]),
+                Err("give --service once".to_owned())
+            );
+        } else {
+            assert_eq!(parsed, Err("--service is only for Windows".to_owned()));
+        }
+        let user = parse_command(&["connect", "--mode", "user", "--service"]);
+        assert!(user.is_err(), "{user:?}");
+        parse_command(&["connect", "--service"]).unwrap_err();
+        parse_command(&["identity", "--mode", "device", "--service"]).unwrap_err();
     }
 
     /// A1: the two required options in any order, with the optional three.

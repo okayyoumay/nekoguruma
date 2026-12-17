@@ -223,12 +223,12 @@ item 5) run only with `NGR_TEST_VCAN=1` and then fail, rather than skip, without
 `vcan` and `can-isotp` and creates `vcan0`, and locally they need the same (`sudo modprobe vcan
 can-isotp`, `sudo ip link add dev vcan0 type vcan`, `sudo ip link set up vcan0`).
 The agent's Windows key store (ADR-507) has real-DPAPI tests that run in `core-windows` with no
-variable (a debug agent selects it with `NGR_AGENT_KEY_STORE=dpapi`), and one gated test,
-`crates/agent/tests/windows_service_account.rs`, that runs only with
-`NGR_TEST_WINDOWS_SERVICE_ACCOUNT=1` and then fails, rather than skips, if it cannot create a
-service under `NT SERVICE\<name>` (it needs an elevated account). A `core-windows` step runs it
-with `--success-output immediate` to keep the facts it prints; it creates and deletes a service,
-so run it locally only on a machine you can afford that on.
+variable (a debug agent selects it with `NGR_AGENT_KEY_STORE=dpapi`), and two gated tests,
+`crates/agent/tests/windows_service_account.rs` and `windows_service_connect.rs`, that run only with
+`NGR_TEST_WINDOWS_SERVICE_ACCOUNT=1` and then fail, rather than skip, if it cannot create a
+service under `NT SERVICE\<name>` (they need an elevated account). A `core-windows` step runs them
+with `--success-output immediate` to keep the facts they print; they create and delete services,
+so run them locally only on a machine you can afford that on.
 
 CI runs the tests with [cargo-nextest](https://nexte.st/) instead. The `core-linux` job runs
 `cargo nextest run --workspace --locked --profile ci`, then

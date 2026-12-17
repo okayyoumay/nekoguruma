@@ -44,6 +44,11 @@ mod gate;
 #[cfg(test)]
 mod tests;
 
+/// The longest the session's close takes when it stops: the Close frame's write, then the drain
+/// that reads until the peer's Close.
+pub(crate) const CLOSE_BOUND: Duration =
+    Duration::from_secs(channel::WRITE_TIMEOUT.as_secs() + channel::CLOSE_WAIT.as_secs());
+
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};

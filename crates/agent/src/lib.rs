@@ -14,6 +14,8 @@
 //!   judged against (design 5.3, ADR-486)
 //! - [`connect`]: the flow of `ngr-agent connect`: the record, the key and its retry, the session
 //!   until a stop signal (design 5.3, ADR-471)
+//! - [`service`]: `ngr-agent connect --service`: the service control manager's side of the command
+//!   (design 6.5)
 //! - [`link`]: the communication link a job runs on, set up through the worker's D-PDU API
 //!   before the procedure starts
 //! - [`host`]: [`diag_ir::DiagHost`] on top of the worker gRPC client
@@ -89,6 +91,7 @@ pub mod resume_attempts;
 pub mod runner;
 pub mod send_receive;
 pub mod server_http;
+pub mod service;
 pub mod state;
 pub mod upload_ledger;
 pub mod uploader;

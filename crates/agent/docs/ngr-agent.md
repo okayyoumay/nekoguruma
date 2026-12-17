@@ -462,13 +462,13 @@ registration proof covers the server key ID; exit 6 means another program answer
 ## `ngr-agent connect`
 
 ```sh
-ngr-agent connect --mode <device|user>
+ngr-agent connect --mode <device|user> [--service]
 ```
 
 Keeps the agent's control channel session ("Control channel session" below) with the server its
 registration record names, which must be the installation file's, and runs the uploader ("Data
 channel client" below) over the agent's upload ledger beside it, until a stop signal (design 5.3, 6.4; ADR-466, ADR-471). `connect.rs`
-holds the flow. It takes no option but `--mode`, prints nothing on standard output, and prints and
+holds the flow. It takes no option but `--mode` and `--service` ("Windows service" below), prints nothing on standard output, and prints and
 logs nothing the server sent and no token; its messages are fixed wording, plus the reason of a
 key store or state directory error (as `identity` and `register` print it) and the kind of a
 record read error, and the connection's entries follow "Entries with a rule of their own" in `operational-log.md`. An origin is not
@@ -562,8 +562,9 @@ printed, as `register` prints no argument value.
   command then calls `Handle::stop` on the session, the intake and the uploader; the session sends
   Close 1001 on a live connection and its task, which releases both locks, is awaited, then the
   intake and the uploader, each for `STOP_BOUND`, and the command exits 0. The intake leaves a job
-  it was serving open ("The job intake" below). There is no Windows service
-  integration. The handlers are installed before the record is read, so a signal during start is a
+  it was serving open ("The job intake" below). Under `--service` the stop is a service stop or
+  the pre-shutdown notification instead, and no signal handler is installed ("Windows service"
+  below). The handlers are installed before the record is read, so a signal during start is a
   stop too; if they cannot be installed the command exits 1. A stop during a key load does not
   wait for the load: the runtime is shut down with a short timeout (2 seconds), so the process
   ends promptly, though a load already running on a blocking thread may still finish in the
@@ -585,6 +586,45 @@ printed, as `register` prints no argument value.
 | 2 | Invalid command line |
 | 3 | The installation file cannot be read for a reason other than a refusal of access, the key store is unavailable (Linux device mode: a credential that is a symlink, a FIFO or unreadable, or a missing credential directory; the unit then restarts every 10 seconds), another session or a registration is running, a lock cannot be taken, the state directory or the identity directory is unusable, the creation lock cannot be opened, the registration record cannot be read for an I/O reason, the outbox is open elsewhere or cannot be opened, the issue-time mark is open elsewhere or cannot be read, the received-jobs ledger is open elsewhere or cannot be read, the upload ledger is open elsewhere or cannot be opened, the outcome record is open elsewhere or cannot be read, the object cache is open elsewhere or cannot be opened, the installation file's `lock_dir` cannot be examined, or the default lock directory cannot be made |
 | 4 | The agent key is present and cannot be used (it is not replaced) |
+
+Under `--service` the status reaches the service control manager instead ("Windows service"
+below), and `--service` adds two: exit 2 for `--service` with `--mode user` or on a platform other
+than Windows, and exit 1 for `--service` in a process the service manager did not start.
+
+### Windows service
+
+`ngr-agent connect --mode device --service` is the command line of the device-mode Windows
+service (design 6.5, ADR-543); `service.rs` holds the service's side. When the first argument is
+`connect` and a later one is `--service`, `main` hands the process to the service dispatcher
+before it parses the command line, opens the log or reads the installation file, so the service
+is reported running before anything that can fail runs. The service then:
+
+1. registers its control handler and reports Running, accepting Stop and Preshutdown only (no
+   start-pending report: the key's retry at start must stay stoppable);
+2. runs the command as the console runs it, with the service's stop in place of the signal
+   handlers. A Stop or Preshutdown while it runs reports StopPending (checkpoint 1, wait hint
+   120 seconds, above the stop's bound of 77: 15 for the Close, `STOP_BOUND` for the intake and
+   for the uploader, 2 for the runtime) before the handler returns, then stops the command as a
+   signal does. Only the first such control acts; later ones, and a stop that arrives before the
+   command looks for it, are seen as the one stop;
+3. writes a non-zero exit status to the Application event log, under the service's name as the
+   source and with the status as the event ID: an error for 1, 2 and 4, a warning for 3, with
+   fixed wording only. The reason goes to the operational log at `error`, except for a usage
+   error (exit 2), which is found before the log starts and is only on standard error;
+4. reports Stopped, last: with service-specific exit code 3 when the command ended with exit 3
+   and no stop was asked for, which the service's recovery actions restart (they need the
+   non-crash flag), and as a clean stop (exit code 0) for every other end, so that exits 1, 2 and
+   4 restart nothing, as on Linux.
+
+A process the service manager did not start exits 2 for an invalid command line and 1 otherwise,
+with a message that the command is for the service manager; it never falls back to the console
+behaviour. A panic is not caught: the process ends, which the manager treats as a crash. The
+service's installation sets its binary path with `--service`, recovery actions with the non-crash
+flag, and a pre-shutdown timeout above the 120-second hint. `crates/agent/tests/windows_service_connect.rs`,
+gated like `windows_service_account.rs`, creates such a service on the Windows runner and checks
+the clean stop with event 2 for an invalid command line and with event 1 for an unregistered
+agent, the service-specific code 3 for a held connection lock, and a running session's clean stop
+within 30 seconds with its connection lock released.
 
 ## Control channel session
 

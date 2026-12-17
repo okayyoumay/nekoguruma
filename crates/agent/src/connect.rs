@@ -1,5 +1,6 @@
 //! The flow of `ngr-agent connect` (design 5.3, 6.4; ADR-471; `crates/agent/docs/ngr-agent.md`):
-//! it runs the control channel session ([`crate::control`]) until a stop signal. The end of the
+//! it runs the control channel session ([`crate::control`]) until a stop: a signal, or under the
+//! service control manager a service stop or pre-shutdown ([`crate::service`], ADR-543). The end of the
 //! session task or of the job intake task without a stop ends the command too.
 //!
 //! The order, where the first step that fails decides:
@@ -111,6 +112,23 @@ const STOP_BOUND: Duration = Duration::from_secs(intake::RUN_STOP_BOUND.as_secs(
 const _: () = assert!(
     STOP_BOUND.as_secs() >= intake::RUN_STOP_BOUND.as_secs() + 10,
     "a stop must wait for the intake's run bound and the end's record syncs"
+);
+
+/// How long `ngr-agent connect` gives the runtime's blocking tasks to end once the command has
+/// returned, before the process ends without them.
+pub const RUNTIME_SHUTDOWN_BOUND: Duration = Duration::from_secs(2);
+
+/// The longest a stop takes: the session's Close, then the intake and the uploader, one after the
+/// other, each for [`STOP_BOUND`], then the runtime's shutdown.
+const STOP_TOTAL_BOUND: Duration = Duration::from_secs(
+    crate::control::CLOSE_BOUND.as_secs()
+        + 2 * STOP_BOUND.as_secs()
+        + RUNTIME_SHUTDOWN_BOUND.as_secs(),
+);
+
+const _: () = assert!(
+    crate::service::STOP_WAIT_HINT.as_secs() >= STOP_TOTAL_BOUND.as_secs(),
+    "the wait hint a service reports for its stop must cover the longest stop"
 );
 
 /// The exit status of a command that did not end by a stop signal (the usage text lists them; a

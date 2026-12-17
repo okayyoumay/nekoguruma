@@ -656,18 +656,44 @@ mod tests {
         assert_eq!(recorder.seen().len(), 2);
     }
 
-    /// The exit rule: the restart code only for status 3 with no accepted stop.
+    /// The final status a stopped service reports, for a command that ended with `status`, with
+    /// or without a stop request first.
+    fn stopped_with(status: u8, stop_first: bool) -> Status {
+        let (machine, recorder) = running();
+        if stop_first {
+            assert_eq!(machine.control(Control::Stop), Answer::NoError);
+        }
+        machine.finish(status);
+        *recorder
+            .seen()
+            .last()
+            .expect("the finish writes the stopped status")
+    }
+
+    /// The restart policy of ADR-543 item 6, as the manager sees it: an unrequested exit 3 is the
+    /// only end the recovery actions restart; exits 0, 1, 2 and 4, and every end after a stop
+    /// request, are clean stops.
     #[test]
-    fn the_exit_rule_gives_the_restart_code_only_for_an_unrequested_status_3() {
-        for status in 0..=u8::MAX {
-            for stop_accepted in [false, true] {
-                let expected = if status == 3 && !stop_accepted {
-                    StoppedExit::Specific(3)
-                } else {
-                    StoppedExit::Success
-                };
-                assert_eq!(exit_rule(status, stop_accepted), expected);
-            }
+    fn only_an_unrequested_exit_3_reports_the_restart_code() {
+        let clean = Status::Stopped(StoppedExit::Success);
+        let restart = Status::Stopped(StoppedExit::Specific(3));
+        let cases = [
+            (0, false, clean),
+            (1, false, clean),
+            (2, false, clean),
+            (3, false, restart),
+            (4, false, clean),
+            (0, true, clean),
+            (1, true, clean),
+            (3, true, clean),
+            (4, true, clean),
+        ];
+        for (status, stop_first, expected) in cases {
+            assert_eq!(
+                stopped_with(status, stop_first),
+                expected,
+                "exit {status}, stop requested first: {stop_first}"
+            );
         }
     }
 

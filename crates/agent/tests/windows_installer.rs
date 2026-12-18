@@ -34,7 +34,8 @@
 //!   state, and keeps the directory above the lock directory.
 //! - I7: `-Install` is refused before it installs anything for a `lock_dir` that holds a file
 //!   other than a lock file, a directory owned by the account running the test (not SYSTEM or
-//!   the administrators), and a `lock_dir` written in a form the installer does not read: twice,
+//!   the administrators), an administrators' directory the Users group may change, and a
+//!   `lock_dir` written in a form the installer does not read: twice,
 //!   with a `..` component, as a UNC path, with an escape other than `\\` and `\"`, or as a
 //!   multi-line string.
 
@@ -427,6 +428,25 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
         "a directory the test's account owns",
     );
     assert!(words.contains("isnotownedbySYSTEM"), "{words}");
+    let open = root.join("open");
+    fs::create_dir(&open).unwrap();
+    query(&[
+        "icacls.exe",
+        open.to_str().unwrap(),
+        "/grant",
+        "*S-1-5-32-545:(OI)(CI)F",
+    ]);
+    query(&[
+        "icacls.exe",
+        open.to_str().unwrap(),
+        "/setowner",
+        "*S-1-5-32-544",
+    ]);
+    let words = refused(
+        &installation_file::text_with_lock_dir("device", "http://127.0.0.1:1", &open),
+        "an administrators' directory the Users group may change",
+    );
+    assert!(words.contains("canbechangedbyaregularuser"), "{words}");
     let literal = |path: &str| format!("lock_dir = '{path}'\n");
     let fresh = root.join("fresh");
     let fresh = fresh.to_str().unwrap();

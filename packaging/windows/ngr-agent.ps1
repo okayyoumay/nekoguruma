@@ -66,6 +66,12 @@ $Users = '*S-1-5-32-545'
 # The names of the lock files the job guards make (agent::guards): an existing lock directory may
 # hold nothing else.
 $LockFileName = '^(vci-[0-9a-f]+|vehicle-[0-9a-f]{3}|reprogramming)\.lock$'
+# Rights that let the holder change or replace an object: DELETE, WRITE_DAC, WRITE_OWNER,
+# MAXIMUM_ALLOWED, GENERIC_ALL and GENERIC_WRITE; on a directory also deleting what is in it, on a
+# file also writing its data, attributes or extended attributes.
+$ChangeRights = 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x2000000 -bor 0x10000000 -bor 0x40000000
+$DirectoryChangeRights = $ChangeRights -bor 0x40
+$FileChangeRights = $ChangeRights -bor 0x2 -bor 0x4 -bor 0x10 -bor 0x100
 
 Add-Type -TypeDefinition @'
 using System;
@@ -419,6 +425,29 @@ function Get-OwnerSid([string] $Path) {
     return $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
 }
 
+# The first allow entry of $Path's DACL that gives an account other than SYSTEM, the
+# Administrators group or OWNER RIGHTS (which only limits the owner) any of $Mask's rights on
+# $Path itself, as text, or $null. A handle opened under such an entry keeps its access after the
+# ACL is replaced, so the installer refuses the object rather than take it over (ADR-547). A
+# missing DACL counts as such an entry.
+function Find-UnsafeAce([string] $Path, [long] $Mask) {
+    $acl = Get-Acl -LiteralPath $Path
+    if ($acl.Sddl -match 'D:NO_ACCESS_CONTROL') { return 'no DACL' }
+    $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-3-4')
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -ne 'Allow') { continue }
+        if ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) {
+            continue
+        }
+        $sid = $rule.IdentityReference.Value
+        if ($trusted -contains $sid) { continue }
+        if (([long][int]$rule.FileSystemRights) -band $Mask) {
+            return "$sid has $($rule.FileSystemRights)"
+        }
+    }
+    return $null
+}
+
 # True when $Path is $Other or lies below it, compared as Windows compares paths.
 function Test-Within([string] $Path, [string] $Other) {
     $a = $Path.TrimEnd('\') + '\'
@@ -433,8 +462,10 @@ function Test-Within([string] $Path, [string] $Other) {
 # it. An existing one must be a directory, not a link, owned by SYSTEM or the Administrators
 # group, and may hold nothing but lock files (`vci-*.lock`, `vehicle-*.lock`,
 # `reprogramming.lock`) as regular files owned by SYSTEM, the Administrators group or the
-# service's account: so a directory or file a regular user made, which that user could still
-# change, and a mistyped path whose ACL must not be replaced, are refused. Returns whether the
+# service's account; neither the directory nor a file in it may give another account a right to
+# change or replace it (Find-UnsafeAce). So a directory or file a regular user made or could
+# change, which that user could still change through a handle opened before, and a mistyped path
+# whose ACL must not be replaced, are refused. Returns whether the
 # directory exists.
 function Assert-LockDir([string] $Path) {
     foreach ($own in @($ProgramDir, $RunDir, $StateDir)) {
@@ -464,6 +495,8 @@ function Assert-LockDir([string] $Path) {
     if ($system -notcontains (Get-OwnerSid $Path)) {
         throw "lock_dir $Path is not owned by SYSTEM or the administrators; remove it first"
     }
+    $unsafe = Find-UnsafeAce $Path $DirectoryChangeRights
+    if ($unsafe) { throw "lock_dir $Path can be changed by a regular user ($unsafe); remove it first" }
     $owners = $system + @(Get-ServiceSid)
     foreach ($entry in Get-ChildItem -LiteralPath $Path -Force) {
         if ($entry.PSIsContainer -or
@@ -474,6 +507,10 @@ function Assert-LockDir([string] $Path) {
         }
         if ($owners -notcontains (Get-OwnerSid $entry.FullName)) {
             throw "lock_dir $Path holds $($entry.Name), which an account the agent does not trust owns"
+        }
+        $unsafe = Find-UnsafeAce $entry.FullName $FileChangeRights
+        if ($unsafe) {
+            throw "lock_dir $Path holds $($entry.Name), which a regular user can change ($unsafe)"
         }
     }
     return $true

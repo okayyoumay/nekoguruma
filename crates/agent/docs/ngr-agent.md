@@ -737,9 +737,10 @@ a path that is not on a local drive (`C:\...`), has a `..` component, overlaps
 `%ProgramData%\nekoguruma`. Also before any change, a missing path needs an existing directory
 above it, and an existing one must be a directory, not a link, owned by SYSTEM or the
 Administrators group, holding nothing but lock files (`vci-*.lock`, `vehicle-*.lock`,
-`reprogramming.lock`) owned by SYSTEM, the Administrators group or `NT SERVICE\ngr-agent`: an
-earlier installation's are kept, and a directory or file a regular user made (which that user
-could still change) or anything else (a mistyped path, whose ACL must not be replaced) is
+`reprogramming.lock`) owned by SYSTEM, the Administrators group or `NT SERVICE\ngr-agent`, and
+neither the directory nor a file in it may give another account a right to change or replace
+it: an earlier installation's are kept, and a directory or file a regular user made or may
+change (which that user could still change through a handle opened before) or anything else (a mistyped path, whose ACL must not be replaced) is
 refused. Each missing directory above it is made with the ACL of `%ProgramData%\nekoguruma`
 above; an existing one is left as it is, and the agent refuses the lock directory when a regular
 user can change a directory above it. A missing lock directory is created only if it is still

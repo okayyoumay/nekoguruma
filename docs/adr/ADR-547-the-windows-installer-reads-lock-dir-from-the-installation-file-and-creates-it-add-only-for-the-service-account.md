@@ -49,9 +49,12 @@ and nothing more, and what the installer does with a directory that already exis
    Before the installer changes anything, the directory must be owned by SYSTEM or the
    Administrators group, not be a link, and hold only lock files, by the names the guards create
    (`vci-*.lock`, `vehicle-*.lock`, `reprogramming.lock`), as regular files owned by SYSTEM,
-   the Administrators group or the service's account. A user who created the directory could
-   keep a handle that may change its ACL after the installer replaced it, and a user's file in it
-   would be kept with that user as owner. A mistyped path naming a directory with other content
+   the Administrators group or the service's account, and neither the directory nor a file may
+   have an entry that gives an account other than SYSTEM and the Administrators group a right to
+   change or replace it (delete, change the ACL or owner, write a file's data, delete in the
+   directory). A user who created or may change the directory or a file could keep a handle with
+   that right, which outlasts the installer's new ACL, and a user's file in it would be kept with
+   that user as owner. A mistyped path naming a directory with other content
    must not get the new ACL. Missing directories above a missing lock directory must end at an
    existing directory. The path may not overlap the directories the installer makes for other
    files (the program directory, its run directory, the service account's state) or contain the

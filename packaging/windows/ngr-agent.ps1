@@ -6,12 +6,14 @@
 #   ngr-agent.ps1 -Register -ServerKey <hex> -CodeFile <file> [-Replace]
 #   ngr-agent.ps1 -Uninstall [-Purge]
 #
-# -Install copies the binary and the installation file, creates the service (on demand start)
+# -Install copies the binary and the installation file, creates the lock directory the
+# installation file names in `lock_dir`, creates the service (on demand start)
 # and makes the service account's key with a one-shot `identity --service`, whose JSON line it
 # prints: issue the registration code for its fingerprint. -Register registers with a one-shot
 # `register --service`, prints its JSON line, then turns the recovery actions and the automatic
 # start on and starts `connect`. -Uninstall stops and deletes the service and the binary; -Purge also deletes the
-# installation file and the service account's state (its key, registration and log).
+# installation file, the lock directory it names and the service account's state (its key,
+# registration and log).
 # Runs in Windows PowerShell 5.1 and in PowerShell 7, elevated.
 
 [CmdletBinding(DefaultParameterSetName = 'Install')]
@@ -61,6 +63,9 @@ $OneShotWaitSeconds = 120
 $System = '*S-1-5-18'
 $Administrators = '*S-1-5-32-544'
 $Users = '*S-1-5-32-545'
+# The names of the lock files the job guards make (agent::guards): an existing lock directory may
+# hold nothing else.
+$LockFileName = '^(vci-[0-9a-f]+|vehicle-[0-9a-f]{3}|reprogramming)\.lock$'
 
 Add-Type -TypeDefinition @'
 using System;
@@ -351,6 +356,99 @@ function New-SystemDirectory([string] $Path) {
     Invoke-Icacls @($Path, '/setowner', $Administrators, '/T', '/C', '/Q')
 }
 
+# The installation file's `lock_dir` (design 8.8, ADR-532), or $null when it names none.
+# PowerShell has no TOML reader, so this reads the key only in the one-line forms a path is
+# written in, at the top level of the file: a literal string ('...'), or a basic string ("...")
+# whose only escapes are \\ and \". It refuses any other form of the key rather than guess at it,
+# and the agent reads the file again with its own parser. A multi-line string (the distribution
+# root's PEM) is skipped, so no line inside it is taken for the key (ADR-547).
+function Get-LockDir([string] $Path) {
+    $found = $null
+    $open = $null
+    foreach ($line in [IO.File]::ReadAllLines($Path)) {
+        if ($open) {
+            if ($line.Contains($open)) { $open = $null }
+            continue
+        }
+        # A table ends the top level; the agent refuses every table.
+        if ($line -match '^\s*\[') { break }
+        if ($line -match '^\s*(lock_dir|"lock_dir"|''lock_dir'')\s*=\s*(.*?)\s*$') {
+            if ($null -ne $found) { throw 'the installation file names lock_dir twice' }
+            $value = $Matches[2]
+            if ($value -match "^'([^']*)'\s*(#.*)?$") {
+                $found = $Matches[1]
+            } elseif ($value -match '^"((?:[^"\\]|\\[\\"])*)"\s*(#.*)?$') {
+                $found = $Matches[1] -replace '\\([\\"])', '$1'
+            } else {
+                throw ('the installer reads lock_dir only as a one-line string whose only ' +
+                    "escapes are \\ and \`"; write it as lock_dir = 'C:\path'")
+            }
+            continue
+        }
+        # A key whose value opens a multi-line string that the line does not close.
+        if ($line -match '^\s*[^#\s][^=]*=\s*("""|'''''')(.*)$' -and
+            -not $Matches[2].Contains($Matches[1])) {
+            $open = $Matches[1]
+        }
+    }
+    if ($null -eq $found) { return $null }
+    # The agent takes any absolute path with no `..`; the installer also wants a local drive, on
+    # which it can set the ACL the job guards rest on.
+    if ($found -notmatch '^[A-Za-z]:[\\/]' -or ($found -split '[\\/]') -contains '..') {
+        throw 'lock_dir must be a path on a local drive (C:\...) with no .. component'
+    }
+    return [IO.Path]::GetFullPath($found)
+}
+
+# Refuses a lock directory the installer must not take over: anything but a directory, a link,
+# or a directory that holds anything but lock files (a mistyped path), since its ACL is
+# replaced. An earlier installation's lock files are kept.
+function Assert-LockDir([string] $Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    if (-not (Get-Item -LiteralPath $Path -Force).PSIsContainer) {
+        throw "lock_dir $Path exists and is not a directory"
+    }
+    if (Test-ReparsePoint $Path) { throw "lock_dir $Path is a link; remove it first" }
+    foreach ($entry in Get-ChildItem -LiteralPath $Path -Force) {
+        if ($entry.PSIsContainer -or
+            ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $entry.Name -cnotmatch $LockFileName) {
+            throw ("lock_dir $Path holds $($entry.Name), which is not a lock file; name an " +
+                'empty or a new directory')
+        }
+    }
+}
+
+# The lock directory (design 8.8; ADR-535, ADR-540, ADR-547), once Assert-LockDir has passed it:
+# owned by the administrators, changeable by SYSTEM and the administrators only, with nothing
+# inherited. The service's account may list it, add files to it and read the files in it, but
+# not delete or replace one, nor add a subdirectory; a file it adds is its own, which the job
+# guards trust. Each missing directory above it is made as New-SystemDirectory makes one; an
+# existing one is left as it is, and the agent refuses the lock directory when a regular user
+# can change one above it. Lock files already in it take the new ACL.
+function New-LockDirectory([string] $Path) {
+    $missing = @()
+    $parent = Split-Path -Parent $Path
+    while ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        $missing = @($parent) + $missing
+        $parent = Split-Path -Parent $parent
+    }
+    foreach ($dir in $missing) { New-SystemDirectory $dir }
+    if (-not (Test-Path -LiteralPath $Path)) {
+        New-Item -ItemType Directory -Path $Path | Out-Null
+    }
+    Invoke-Icacls @($Path, '/reset', '/C', '/Q')
+    # RD list, WD add a file, RA and REA read attributes, X traverse, RC read the ACL, S wait on it.
+    Invoke-Icacls @($Path, '/inheritance:r', '/grant:r', "${System}:(OI)(CI)F",
+        "${Administrators}:(OI)(CI)F", "${Account}:(RD,WD,RA,REA,X,RC,S)")
+    # The files in it: read only.
+    Invoke-Icacls @($Path, '/grant', "${Account}:(OI)(IO)R")
+    Invoke-Icacls @($Path, '/setowner', $Administrators, '/C', '/Q')
+    if (Get-ChildItem -LiteralPath $Path -Force) {
+        Invoke-Icacls @((Join-Path $Path '*'), '/reset', '/C', '/Q')
+    }
+}
+
 # Quotes one argument for the command line the service manager passes to the agent.
 function ConvertTo-Argument([string] $Value) {
     if ($Value -match '[\s"]') { return '"' + ($Value -replace '"', '\"') + '"' }
@@ -424,6 +522,8 @@ function Install-Agent {
     }
     $source = (Resolve-Path -LiteralPath $AgentBinary).Path
     $toml = (Resolve-Path -LiteralPath $InstallationFile).Path
+    $lockDir = Get-LockDir $toml
+    if ($lockDir) { Assert-LockDir $lockDir }
     New-SystemDirectory $ProgramDir
     Copy-Item -LiteralPath $source -Destination $Binary -Force
     New-SystemDirectory $DataDir
@@ -438,6 +538,8 @@ function Install-Agent {
         New-ItemProperty -Path $key -Name 'Environment' -PropertyType MultiString `
             -Value $ServiceEnvironment -Force | Out-Null
     }
+    # The service's account resolves only once the service exists.
+    if ($lockDir) { New-LockDirectory $lockDir }
 
     New-RunDirectory
     try {
@@ -498,7 +600,20 @@ function Uninstall-Agent {
     Remove-Tree $ProgramDir
     Remove-Tree $RunDir
     if ($Purge) {
-        if (Test-Path -LiteralPath $InstalledFile) { Remove-Item -LiteralPath $InstalledFile -Force }
+        if (Test-Path -LiteralPath $InstalledFile) {
+            # The lock directory goes while it holds lock files only; the directories above it,
+            # which other files may share, stay.
+            try {
+                $lockDir = Get-LockDir $InstalledFile
+                if ($lockDir -and (Test-Path -LiteralPath $lockDir)) {
+                    Assert-LockDir $lockDir
+                    Remove-Tree $lockDir
+                }
+            } catch {
+                Write-Warning "the lock directory stays: $_"
+            }
+            Remove-Item -LiteralPath $InstalledFile -Force
+        }
         Remove-Tree $StateDir
         # The worker's config.toml may share the directory; it stays then.
         if ((Test-Path -LiteralPath $DataDir) -and

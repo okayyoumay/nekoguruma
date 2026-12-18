@@ -233,7 +233,7 @@ What the installation decides for this device (design 6.2, 6.5, 6.7; ADR-494) is
 | `distribution_root_pem` | Required: one P-256 public key in SPKI PEM form (design 11.1). Parsed only, its fingerprint is logged, and the agent holds the parsed key; nothing verifies against it before M6 |
 | `profile` | Optional: `local` (the default); `standard` is refused until it exists. Recorded and logged only, since `local` is the one profile that exists |
 | `startup` | Optional: `explicit` or `auto`; `auto` for a device and `explicit` for a user by default; `explicit` with `device` is refused. The agent only logs it: the start-up artifacts act on it (design 6.5) |
-| `lock_dir` | Optional: an absolute path with no `..` component. When set, `run`, `identify` and `connect` take their VCI locks and the reprogramming slot in it; it must already be a directory, which the installation creates and the agent never does (the Linux steps under "Installation (Linux)" do; the Windows script does not), owned by the system under directories no regular user can change ("Lock directory" under "Job guards", ADR-532, ADR-535) |
+| `lock_dir` | Optional: an absolute path with no `..` component. When set, `run`, `identify` and `connect` take their VCI locks and the reprogramming slot in it; it must already be a directory, which the installation creates and the agent never does (the Linux steps under "Installation (Linux)" and the Windows script under "Installation (Windows)" do), owned by the system under directories no regular user can change ("Lock directory" under "Job guards", ADR-532, ADR-535) |
 | `lock_owners` | Optional: an array of strings, each a decimal uid on Unix or a SID (`S-1-...`) on Windows. The accounts, besides the system's and the agent's own, that may own a lock file in the lock directory: list every account an agent of the device runs as. A value of another form is refused when the file is read ("Lock file owners" under "Job guards", ADR-540) |
 
 An unknown key is refused. The first problem found decides, in a fixed order: the syntax, an unknown key, then `mode`, `server_url`, `distribution_root_pem`, `profile`, `startup`, `lock_dir` and `lock_owners`.
@@ -685,7 +685,8 @@ ADR-545). It runs elevated, in Windows PowerShell 5.1 or PowerShell 7, and has t
 # 2. Issue the registration code for the printed fingerprint on the server, write it to a file,
 #    then register; prints the registration line, turns automatic start on and starts it.
 .\ngr-agent.ps1 -Register -ServerKey <hex> -CodeFile .\code.txt
-# 3. Later, to remove it (-Purge also removes agent.toml and the key, registration and log).
+# 3. Later, to remove it (-Purge also removes agent.toml, the lock directory and the key,
+#    registration and log).
 .\ngr-agent.ps1 -Uninstall [-Purge]
 ```
 
@@ -722,18 +723,39 @@ a `-Register` succeeds.
 `agent.toml` and the account's state in `%SystemRoot%\ServiceProfiles\ngr-agent\AppData\Local\nekoguruma`
 (the key, the registration record and the log): the account belongs to the service's name, so an
 installation under the same name reads the same key and registration again and needs no new
-code. `-Purge` also removes `agent.toml`, that state, and `%ProgramData%\nekoguruma` once it is
-empty. The script does not create the installation file's `lock_dir` and installs nothing for
-user mode.
+code. `-Purge` also removes `agent.toml`, the lock directory below while it holds lock files
+only (otherwise it warns and keeps it), that state, and `%ProgramData%\nekoguruma` once it is
+empty; the directories above the lock directory stay. The script installs nothing for user mode.
+
+**The lock directory (ADR-547).** When the installation file names a `lock_dir`, `-Install`
+creates it, since the agent never does ("Job guards" below, ADR-532). It reads the key from the
+file before it changes anything, in the forms a path is written in: a one-line literal string
+(`lock_dir = 'C:\ProgramData\nekoguruma-locks'`) or a one-line basic string whose only escapes
+are `\\` and `\"`, at the top level of the file. Any other form of the key is refused, and so is a
+path that is not on a local drive (`C:\...`) or has a `..` component. An existing path must be a
+directory, not a link, holding nothing but lock files (`vci-*.lock`, `vehicle-*.lock`,
+`reprogramming.lock`): an earlier installation's are kept, and anything else (a mistyped path) is
+refused, since the directory's ACL is replaced. Each missing directory above it is made with the
+ACL of `%ProgramData%\nekoguruma` above; an existing one is left as it is, and the agent refuses
+the lock directory when a regular user can change a directory above it. The lock directory is
+owned by the Administrators group and has no inherited entry: SYSTEM and the Administrators
+group may change it, and `NT SERVICE\ngr-agent` may list it, add files to it and read the files
+in it, but not delete or replace one or add a subdirectory, the counterpart of the Linux
+`1770` mode with the sticky bit. A file the account adds is its own, which the job guards
+trust (ADR-540), and lock files already in it take the new ACL. The device-mode service is the
+one account, so the script writes no `lock_owners`.
 
 `-ServiceEnvironment NAME=value` sets the service's environment; it is for testing a debug
 agent, which selects the DPAPI store only through `NGR_AGENT_KEY_STORE`. `crates/agent/tests/packaging.rs`
 checks the script's command lines, pre-shutdown timeout and restart delay against the agent and
 the Linux unit, and on Windows runs the agent with those command lines.
 `crates/agent/tests/windows_installer.rs`, gated like `windows_service_account.rs`, runs the
-script on the Windows runner with the debug agent: install, a second install refused, a register
-that fails, a register against a stub server, uninstall, install again with the same key, and
-purge. It uses the fixed
+script on the Windows runner with the debug agent: install with a `lock_dir` (the agent's own
+check passes the directory, and the service's account, running a batch file in place of
+`connect`, reads the administrators' lock file, adds and lists its own, and can neither delete
+the other nor add a subdirectory), a second install refused, a register that fails, a register
+against a stub server, uninstall, install again with the same key and the lock files kept,
+purge, and an install refused for a `lock_dir` that holds another file. It uses the fixed
 places above, so it refuses to start where an installation exists.
 
 ## Control channel session

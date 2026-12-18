@@ -13,24 +13,36 @@
 //! - I1: `-Install` ends with 0 and prints the key's JSON line; the service runs `connect
 //!   --mode device --service` as `NT SERVICE\ngr-agent`, starts on demand, has the pre-shutdown
 //!   timeout and no recovery action. The one-shot `identity` read the installed `agent.toml`, so
-//!   the installer's ACLs pass the agent's writability check.
+//!   the installer's ACLs pass the agent's writability check. The installation file names a
+//!   `lock_dir` (a basic string with escapes, after the multi-line PEM) under a directory that
+//!   does not exist: both are made, and the agent's own check of the lock directory
+//!   (`vci_shell::resolve_lock_dir`) passes it (ADR-547).
 //! - I2: a second `-Install` is refused.
+//! - L: the service's account, running a batch file in place of `connect`, can read a lock file
+//!   the administrators made, add one of its own and list the directory, and can neither delete
+//!   the administrators' file nor add a subdirectory.
 //! - I3: `-Register` with an empty code file fails, and the service runs `connect` again, on
 //!   demand and stopped.
 //! - I4: `-Register` ends with 0 and prints the registration's JSON line for the stub's agent and
 //!   I1's key; the service then runs `connect`, starts automatically and restarts 10 seconds
 //!   after a failure, a non-crash failure included.
-//! - I5: `-Uninstall` removes the service and the binary and keeps `agent.toml`; a new
-//!   `-Install` prints the same key, since the account and its profile are the same.
-//! - I6: `-Uninstall -Purge` also removes `agent.toml` and the account's state.
+//! - I5: `-Uninstall` removes the service and the binary and keeps `agent.toml` and the lock
+//!   directory; a new `-Install` prints the same key, since the account and its profile are the
+//!   same, and keeps L's lock files.
+//! - I6: `-Uninstall -Purge` also removes `agent.toml`, the lock directory and the account's
+//!   state, and keeps the directory above the lock directory.
+//! - I7: `-Install` with a `lock_dir` that holds a file other than a lock file is refused before
+//!   it installs anything.
 
 #![cfg(windows)]
 
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use shared_crypto::registration::RegistrationCode;
+use worker_host::service::OperatingMode;
 
 #[path = "support/installation_file.rs"]
 mod installation_file;
@@ -40,7 +52,7 @@ mod registration_stub;
 mod windows_service_support;
 
 use registration_stub::{AGENT_ID, honest, key_id, new_server};
-use windows_service_support::{enabled, run};
+use windows_service_support::{enabled, run, secure_dir};
 
 const SERVICE: &str = "ngr-agent";
 
@@ -105,13 +117,65 @@ fn query(arguments: &[&str]) -> String {
     text
 }
 
-/// Purges whatever the test installed when it ends, also after a failed assertion.
+/// The directory the test's lock directory and probe go in, which the installer makes.
+fn test_root() -> PathBuf {
+    under(
+        "ProgramData",
+        &format!("ngr-installer-test-{}", std::process::id()),
+    )
+}
+
+/// Purges whatever the test installed when it ends, also after a failed assertion, and removes
+/// the test's directory, which the purge keeps.
 struct Purge;
 
 impl Drop for Purge {
     fn drop(&mut self) {
         installer(&["-Uninstall", "-Purge"]);
+        let _ = fs::remove_dir_all(test_root());
     }
+}
+
+/// How long the probe's batch file may take to leave its marker file.
+const PROBE_WAIT: Duration = Duration::from_secs(90);
+
+/// Runs `batch` as the service's account (L): the service runs it in place of `connect` and the
+/// installed command line is put back afterwards. Returns once `done.txt` is in `probe`.
+fn run_as_service(probe: &Path, batch: &str) {
+    let file = probe.join("probe.cmd");
+    fs::write(&file, batch).unwrap();
+    let command = format!("cmd.exe /c {}", file.display());
+    query(&["sc.exe", "config", SERVICE, "binPath=", &command]);
+    let (_, started) = run("sc.exe", &["start", SERVICE]);
+    let deadline = Instant::now() + PROBE_WAIT;
+    while !probe.join("done.txt").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the probe did not finish within {PROBE_WAIT:?}: {started}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // cmd.exe never reports to the service manager, which marks the start failed once it ends.
+    let deadline = Instant::now() + PROBE_WAIT;
+    while !query(&["sc.exe", "query", SERVICE]).contains("STOPPED") {
+        assert!(
+            Instant::now() < deadline,
+            "the probe's service did not stop"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let connect = format!(
+        "\"{}\" connect --mode device --service",
+        program_dir().join("ngr-agent.exe").display()
+    );
+    query(&["sc.exe", "config", SERVICE, "binPath=", &connect]);
+}
+
+fn read_trimmed(path: &Path) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+        .trim()
+        .to_owned()
 }
 
 #[test]
@@ -126,6 +190,9 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
             && !state_dir().exists(),
         "an ngr-agent installation exists on this machine; the test does not replace it"
     );
+    let root = test_root();
+    assert!(!root.exists(), "{} exists", root.display());
+    let lock_dir = root.join("locks");
     let _purge = Purge;
     let server = new_server();
     let stub = honest(&server, |_| {});
@@ -133,7 +200,11 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
     let toml = work.path().join("agent.toml");
     fs::write(
         &toml,
-        installation_file::text("device", &format!("http://127.0.0.1:{}", stub.port)),
+        installation_file::text_with_lock_dir(
+            "device",
+            &format!("http://127.0.0.1:{}", stub.port),
+            &lock_dir,
+        ),
     )
     .unwrap();
     let binary = env!("CARGO_BIN_EXE_ngr-agent");
@@ -177,11 +248,57 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
         !failure.contains("RESTART"),
         "recovery actions before registering: {failure}"
     );
+    assert!(lock_dir.is_dir(), "no lock directory");
+    agent::vci_shell::resolve_lock_dir(
+        OperatingMode::Device,
+        Some(&lock_dir),
+        &agent::installation::trusted_owners(),
+        &[],
+    )
+    .expect("the agent takes the installer's lock directory");
 
     // I2.
     let (code, _) = install();
     assert_ne!(code, Some(0));
     assert!(service_exists());
+
+    // L. The administrators' file: made by this elevated test, so owned by the administrators.
+    fs::write(lock_dir.join("vci-41.lock"), "").unwrap();
+    let probe = root.join("probe");
+    fs::create_dir(&probe).unwrap();
+    secure_dir(&probe, r"NT SERVICE\ngr-agent");
+    let locks = lock_dir.display();
+    run_as_service(
+        &probe,
+        &format!(
+            "@echo off\r\n\
+             cd /d \"%~dp0\"\r\n\
+             type \"{locks}\\vci-41.lock\" >nul 2>nul && (>read.txt echo ok) || (>read.txt echo failed)\r\n\
+             (>\"{locks}\\vci-42.lock\" echo x) 2>nul\r\n\
+             dir /b \"{locks}\" >list.txt 2>nul\r\n\
+             del /f /q \"{locks}\\vci-41.lock\" 2>nul\r\n\
+             mkdir \"{locks}\\sub\" 2>nul\r\n\
+             >done.txt echo done\r\n"
+        ),
+    );
+    assert_eq!(read_trimmed(&probe.join("read.txt")), "ok");
+    assert!(
+        lock_dir.join("vci-42.lock").is_file(),
+        "the account added no file"
+    );
+    let listed = read_trimmed(&probe.join("list.txt"));
+    assert!(
+        listed.contains("vci-41.lock") && listed.contains("vci-42.lock"),
+        "the account's listing: {listed:?}"
+    );
+    assert!(
+        lock_dir.join("vci-41.lock").is_file(),
+        "the account deleted the administrators' file"
+    );
+    assert!(
+        !lock_dir.join("sub").exists(),
+        "the account added a subdirectory"
+    );
 
     // I3: the code is read before any connection, so the run fails without the stub.
     let code_file = work.path().join("code.txt");
@@ -239,9 +356,11 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
     assert!(!service_exists());
     assert!(!program_dir().exists());
     assert!(installed_file().exists());
+    assert!(lock_dir.join("vci-42.lock").is_file());
     let (code, text) = install();
     assert_eq!(code, Some(0));
     assert_eq!(last_json(&text)["fingerprint"], fingerprint.as_str());
+    assert!(lock_dir.join("vci-41.lock").is_file() && lock_dir.join("vci-42.lock").is_file());
 
     // I6.
     let (code, _) = installer(&["-Uninstall", "-Purge"]);
@@ -249,4 +368,18 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
     assert!(!service_exists());
     assert!(!installed_file().exists());
     assert!(!state_dir().exists());
+    assert!(!lock_dir.exists() && root.is_dir());
+
+    // I7: the probe directory holds the probe's files.
+    fs::write(
+        &toml,
+        installation_file::text_with_lock_dir("device", "http://127.0.0.1:1", &probe),
+    )
+    .unwrap();
+    let (code, text) = install();
+    assert_ne!(code, Some(0));
+    // PowerShell wraps a long error message at the console's width.
+    let words: String = text.split_whitespace().collect();
+    assert!(words.contains("notalockfile"), "{text}");
+    assert!(!service_exists() && !program_dir().exists() && !installed_file().exists());
 }

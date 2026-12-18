@@ -731,7 +731,7 @@ a `-Register` succeeds.
 
 `-Uninstall` first refuses, removing nothing, while a process other than the service's runs
 from the installed binary (a user-mode agent in a user's session, below), naming each process
-and its session. It then removes the user-mode login entry if there is one, stops and deletes
+and its session; an `ngr-agent.exe` whose path it cannot read counts as one. It then removes the user-mode login entry if there is one, stops and deletes
 the service, waits for its process to end, and removes
 `%ProgramFiles%\nekoguruma`; removing a directory never follows a link in it. It keeps
 `agent.toml` and the account's state in `%SystemRoot%\ServiceProfiles\ngr-agent\AppData\Local\nekoguruma`
@@ -779,7 +779,8 @@ registers once from their own session (`ngr-agent register --mode user --server-
 that is the user's sign that the agent runs and whose closing stops it, and the end of the
 session stops it too ("A stop" under "`ngr-agent connect`"). With `explicit` it writes none and
 the user starts the agent. A device has one mode at a time: `-Install` of either mode refuses
-while the service or the login entry exists, and switching modes takes an `-Uninstall` first.
+while the service, the login entry or the installed binary exists, and switching modes takes an
+`-Uninstall` first. `-ServiceEnvironment` is refused for a user-mode file.
 `-Register` refuses a user-mode installation, naming the user's own `register`. `-Uninstall`
 removes the login entry and the binary while no user's agent runs (above); `-Purge` removes the
 installation file, and each user's state and key under their own `%LOCALAPPDATA%\nekoguruma`
@@ -789,7 +790,8 @@ stay.
 agent, which selects the DPAPI store only through `NGR_AGENT_KEY_STORE`. `crates/agent/tests/packaging.rs`
 checks the script's command lines, pre-shutdown timeout and restart delay against the agent and
 the Linux unit, the login entry's command line against the Linux user unit's, and on Windows
-runs the agent with the service's command lines.
+runs the agent with the service's command lines and runs the script's reader of `mode`,
+`startup` and `lock_dir` on files the agent reads the same way.
 `crates/agent/tests/windows_installer.rs`, gated like `windows_service_account.rs`, runs the
 script on the Windows runner with the debug agent: install with a `lock_dir` (the agent's own
 check passes the directory, and the service's account, running a batch file in place of

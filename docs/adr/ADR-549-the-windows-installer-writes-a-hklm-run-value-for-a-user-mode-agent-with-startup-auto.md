@@ -38,10 +38,12 @@ the lock directory), and how an uninstall copes with agents running in users' se
    needs an ACL for each account and `lock_owners` the script does not write; an installation
    that names one would have agents that refuse every job. Until the script sets one up, the
    installation file must leave the key out.
-5. **One mode at a time.** `-Install` of either mode refuses while the service or the login
-   entry exists; switching modes takes an `-Uninstall` first.
+5. **One mode at a time.** `-Install` of either mode refuses while the service, the login entry
+   or the installed binary exists (a user-mode installation with `startup = "explicit"` leaves
+   only the binary and the file); switching modes takes an `-Uninstall` first.
 6. **`-Uninstall` refuses while an agent runs from the installed binary**, other than the
-   service's own process, removing nothing and naming each process and its session: its user
+   service's own process, removing nothing and naming each process and its session (an
+   `ngr-agent.exe` whose path cannot be read counts as one): its user
    stops it by closing its window, and the script does not end a user's agent without its Close.
    Otherwise it removes the login entry first, so no login starts the agent while it is removed.
    `-Purge` removes the installation file; each user's state and key stay in that user's profile.
@@ -56,5 +58,5 @@ the lock directory), and how an uninstall copes with agents running in users' se
   removal fail after its retries; the uninstall can be run again once that agent is stopped.
 - The lock directory shared by several users' agents remains separate work.
 - `crates/agent/tests/packaging.rs` checks that the login entry runs the command of the Linux
-  user unit; `crates/agent/tests/windows_installer.rs` installs and uninstalls a user-mode
+  user unit, and on Windows runs the script's reader on installation files; `crates/agent/tests/windows_installer.rs` installs and uninstalls a user-mode
   installation on the Windows runner, with the refusals above.

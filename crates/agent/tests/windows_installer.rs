@@ -47,7 +47,8 @@
 //!   binary (a copy of `cmd.exe` put in its place, since only the path is checked).
 //! - U5: `-Uninstall` removes the login entry and the binary and keeps the file; `-Purge` removes
 //!   the file.
-//! - U6: with `startup = "explicit"` no login entry is written.
+//! - U6: with `startup = "explicit"` no login entry is written, and a device-mode `-Install` is
+//!   still refused while the installed binary exists.
 //! - U7: a user-mode file that names `lock_dir`, and a device-mode file with `startup =
 //!   "explicit"`, are refused before anything is installed.
 
@@ -549,8 +550,15 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
     // U2.
     let (code, _) = install_user();
     assert_ne!(code, Some(0));
-    let (code, _) = install();
+    fs::write(
+        &toml,
+        installation_file::text("device", "http://127.0.0.1:1"),
+    )
+    .unwrap();
+    let (code, output) = install();
     assert_ne!(code, Some(0));
+    let words = output.split_whitespace().collect::<String>();
+    assert!(words.contains("loginentry"), "{words}");
     assert!(!service_exists());
     assert_eq!(run_value().as_deref(), Some(expected.as_str()));
 
@@ -606,6 +614,17 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
         run_value().is_none(),
         "a login entry for startup = \"explicit\""
     );
+    // The installed binary alone keeps the other mode out.
+    fs::write(
+        &toml,
+        installation_file::text("device", "http://127.0.0.1:1"),
+    )
+    .unwrap();
+    let (code, output) = install();
+    assert_ne!(code, Some(0));
+    assert!(!service_exists(), "a device install over a user-mode one");
+    let words = output.split_whitespace().collect::<String>();
+    assert!(words.contains("uninstallitfirst"), "{words}");
     let (code, _) = installer(&["-Uninstall", "-Purge"]);
     assert_eq!(code, Some(0));
 

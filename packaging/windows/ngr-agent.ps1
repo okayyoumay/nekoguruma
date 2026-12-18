@@ -401,7 +401,7 @@ function Get-TomlString([string] $Path, [string] $Key) {
             continue
         }
         # A key whose value opens a multi-line string that the line does not close.
-        if ($line -match '^\s*[^#\s][^=]*=\s*("""|)(.*)$' -and
+        if ($line -match '^\s*[^#\s][^=]*=\s*("""|'''''')(.*)$' -and
             -not $Matches[2].Contains($Matches[1])) {
             $open = $Matches[1]
         }
@@ -415,7 +415,7 @@ function Get-LockDir([string] $Path) {
     if ($null -eq $found) { return $null }
     # The agent takes any absolute path with no `..`; the installer also wants a local drive, on
     # which it can set the ACL the job guards rest on.
-    if ($found -notmatch '^[A-Za-z]:[\/]' -or ($found -split '[\/]') -contains '..') {
+    if ($found -notmatch '^[A-Za-z]:[\\/]' -or ($found -split '[\\/]') -contains '..') {
         throw 'lock_dir must be a path on a local drive (C:\...) with no .. component'
     }
     return [IO.Path]::GetFullPath($found)
@@ -685,6 +685,10 @@ function Install-Agent {
     if (Test-RunValue) {
         throw "the user-mode login entry ($RunKey\$RunValueName) exists; uninstall it first"
     }
+    # A user-mode installation with startup = "explicit" leaves only the binary and the file.
+    if (Test-Path -LiteralPath $Binary) {
+        throw "the agent is installed at $Binary; uninstall it first"
+    }
     $source = (Resolve-Path -LiteralPath $AgentBinary).Path
     $toml = (Resolve-Path -LiteralPath $InstallationFile).Path
     $installation = Get-Installation $toml
@@ -723,9 +727,12 @@ function Install-Agent {
 function Install-UserAgent([string] $Source, [string] $Toml, [string] $Startup) {
     # The lock directory several users' agents share needs an ACL and lock_owners the installer
     # does not make in user mode; the agent would refuse every job without them.
-    if (Get-TomlString $Toml 'lock_dir') {
+    if ($null -ne (Get-TomlString $Toml 'lock_dir')) {
         throw ('the installer sets up no lock directory for user mode, which several users'' ' +
             'agents share; remove lock_dir from the installation file')
+    }
+    if ($ServiceEnvironment.Count -gt 0) {
+        throw '-ServiceEnvironment is for the device-mode service; a user-mode installation has none'
     }
     Copy-Installation $Source $Toml
     if ($Startup -ceq 'auto') {
@@ -786,8 +793,13 @@ function Get-RunningAgents {
     if ([NgrServiceManager]::Exists($ServiceName)) {
         $service = [NgrServiceManager]::ProcessId($ServiceName)
     }
+    # A process whose path cannot be read (another account's, when the query lacks the right to
+    # open it) counts as running from the binary, so that its binary is not removed under it.
     return @(Get-CimInstance Win32_Process -Filter "Name = 'ngr-agent.exe'" |
-        Where-Object { $_.ExecutablePath -eq $Binary -and $_.ProcessId -ne $service })
+        Where-Object {
+            $_.ProcessId -ne $service -and
+            ($null -eq $_.ExecutablePath -or $_.ExecutablePath -eq $Binary)
+        })
 }
 
 function Uninstall-Agent {
@@ -795,7 +807,10 @@ function Uninstall-Agent {
     # removed while one runs.
     $running = Get-RunningAgents
     if ($running.Count -gt 0) {
-        $list = ($running | ForEach-Object { "process $($_.ProcessId) in session $($_.SessionId)" }) -join ', '
+        $list = ($running | ForEach-Object {
+            $where = if ($null -eq $_.ExecutablePath) { ', path unreadable' } else { '' }
+            "process $($_.ProcessId) in session $($_.SessionId)$where"
+        }) -join ', '
         throw "ngr-agent runs from $Binary ($list); stop it, then uninstall again"
     }
     # The login entry goes first, so that no login starts the agent while it is removed.

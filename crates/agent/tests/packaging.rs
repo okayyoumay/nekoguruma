@@ -419,3 +419,123 @@ fn the_windows_installers_command_lines_parse() {
         );
     }
 }
+
+/// The installer's reader of the installation file (`Get-TomlString`, `Get-LockDir` and
+/// `Get-Installation`, ADR-547, ADR-549), run in Windows PowerShell on files the agent reads the
+/// same way: the functions are loaded from the script's syntax tree, so nothing else of the script
+/// runs. Each case gives the mode, the startup and the lock directory, or the refusal.
+#[cfg(windows)]
+#[test]
+fn the_windows_installer_reads_mode_startup_and_lock_dir_as_the_agent_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let pem = "distribution_root_pem = \"\"\"\n-----BEGIN PUBLIC KEY-----\nmode = \"user\"\n[x]\n\"\"\"\n";
+    let cases: &[(&str, String, &str)] = &[
+        (
+            "device",
+            format!("mode = \"device\"\n{pem}"),
+            "device auto -",
+        ),
+        ("user", format!("mode = 'user'\n{pem}"), "user explicit -"),
+        (
+            "user-auto",
+            format!("{pem}mode = \"user\"\nstartup = \"auto\"\n"),
+            "user auto -",
+        ),
+        (
+            "literal-block",
+            "mode = \"device\"\nnote = '''\nmode = \"user\"\n[y]\n'''\nstartup = 'auto'\n"
+                .to_owned(),
+            "device auto -",
+        ),
+        (
+            "lock-literal",
+            "mode = \"device\"\nlock_dir = 'C:\\locks\\vci'\n".to_owned(),
+            r"device auto C:\locks\vci",
+        ),
+        (
+            "lock-basic",
+            "mode = \"device\"\nlock_dir = \"C:\\\\locks\"\n".to_owned(),
+            r"device auto C:\locks",
+        ),
+        (
+            "lock-dotdot",
+            "mode = \"device\"\nlock_dir = 'C:/a\\..\\b'\n".to_owned(),
+            "refused",
+        ),
+        (
+            "lock-unc",
+            "mode = \"device\"\nlock_dir = '\\\\server\\share'\n".to_owned(),
+            "refused",
+        ),
+        (
+            "device-explicit",
+            "mode = \"device\"\nstartup = \"explicit\"\n".to_owned(),
+            "refused",
+        ),
+        (
+            "mode-twice",
+            "mode = \"device\"\nmode = \"user\"\n".to_owned(),
+            "refused",
+        ),
+        ("no-mode", pem.to_owned(), "refused"),
+        (
+            "startup-other",
+            "mode = \"user\"\nstartup = \"login\"\n".to_owned(),
+            "refused",
+        ),
+    ];
+    for (name, text, _) in cases {
+        std::fs::write(dir.path().join(format!("{name}.toml")), text).unwrap();
+    }
+    let harness = dir.path().join("harness.ps1");
+    std::fs::write(
+        &harness,
+        "param($Script, $Dir)\n\
+         $ErrorActionPreference = 'Stop'\n\
+         $ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)\n\
+         $wanted = 'Get-TomlString', 'Get-LockDir', 'Get-Installation'\n\
+         foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {\n\
+             if ($wanted -contains $f.Name) { . ([scriptblock]::Create($f.Extent.Text)) }\n\
+         }\n\
+         foreach ($file in Get-ChildItem -LiteralPath $Dir -Filter '*.toml') {\n\
+             try {\n\
+                 $i = Get-Installation $file.FullName\n\
+                 $lock = Get-LockDir $file.FullName\n\
+                 if ($null -eq $lock) { $lock = '-' }\n\
+                 \"$($file.BaseName)|$($i.Mode) $($i.Startup) $lock\"\n\
+             } catch { \"$($file.BaseName)|refused\" }\n\
+         }\n",
+    )
+    .unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packaging")
+        .join(INSTALLER);
+    let output = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&harness)
+        .arg("-Script")
+        .arg(&script)
+        .arg("-Dir")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for (name, _, expected) in cases {
+        let line = stdout
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(&format!("{name}|")))
+            .unwrap_or_else(|| panic!("no result for {name}: {stdout}"));
+        assert_eq!(line, *expected, "{name}");
+    }
+}

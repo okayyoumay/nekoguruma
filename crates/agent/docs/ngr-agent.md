@@ -250,15 +250,15 @@ An unknown key is refused. The first problem found decides, in a fixed order: th
 ## `ngr-agent identity`
 
 ```sh
-ngr-agent identity --mode <device|user>
+ngr-agent identity --mode <device|user> [--service --output <file>]
 ```
 
-Loads the agent key (design 6.4, ADR-459) from the key store of the build and mode, creating it once when the store holds none, and prints one line of JSON on stdout: `public_key_pem` (the SPKI document as PEM), `fingerprint` (the SHA-256 of the SPKI DER as 64 lowercase hexadecimal digits) and `created` (true only for the process that created the key). `--mode` is required and the only option: the key's name, the store and the state directory depend on the mode, and it must be the mode of the installation file ("Installation file" above), which the command reads first. The command needs no worker and no VCI, and `run` and `identify` never touch the store (they read the installation file, as every command does).
+Loads the agent key (design 6.4, ADR-459) from the key store of the build and mode, creating it once when the store holds none, and prints one line of JSON on stdout: `public_key_pem` (the SPKI document as PEM), `fingerprint` (the SHA-256 of the SPKI DER as 64 lowercase hexadecimal digits) and `created` (true only for the process that created the key). `--mode` is required: the key's name, the store and the state directory depend on the mode, and it must be the mode of the installation file ("Installation file" above), which the command reads first. The only other options are `--service` and `--output`, which come together: on Windows in device mode they run the command once as the service, with the line in the file in place of stdout ("Windows service" below). The command needs no worker and no VCI, and `run` and `identify` never touch the store (they read the installation file, as every command does).
 
 | Exit status | Meaning | Output |
 |---|---|---|
-| 0 | The key was found or created | The JSON line |
-| 1 | The installation file is absent, refused, not readable by the agent's account, not valid or for the other mode ("Installation file" above); this build or mode has no key store (a build for a platform other than Linux and Windows; on Linux in device mode `CREDENTIALS_DIRECTORY` is unset, empty or relative, so start the command from its unit or with `systemd-run`, "Installation (Linux)" below), the store holds no key and cannot create one (an administrator provisions it, `ngr-agent provision-key` below), randomness is unavailable, or the debug variables are wrong | The reason on stderr |
+| 0 | The key was found or created | The JSON line (under `--service`, in the `--output` file) |
+| 1 | Under `--service`, the `--output` file cannot be created (something is at the path) or written (the key is then in place); the installation file is absent, refused, not readable by the agent's account, not valid or for the other mode ("Installation file" above); this build or mode has no key store (a build for a platform other than Linux and Windows; on Linux in device mode `CREDENTIALS_DIRECTORY` is unset, empty or relative, so start the command from its unit or with `systemd-run`, "Installation (Linux)" below), the store holds no key and cannot create one (an administrator provisions it, `ngr-agent provision-key` below), randomness is unavailable, or the debug variables are wrong | The reason on stderr |
 | 2 | Invalid command line | The error and the usage on stderr |
 | 3 | The installation file cannot be read for a reason other than a refusal of access; the store, the creation lock or the state directory is unavailable or cannot be used; nothing changed. A store that is unavailable or a creation lock held by another process may pass on a retry; a state directory or lock file that cannot be used needs its cause fixed first | The reason on stderr |
 | 4 | A key is present and cannot be used (the store cannot decrypt it, or it is not a P-256 private key); the store is untouched, and registering again needs an explicit reset | The reason on stderr |
@@ -372,7 +372,7 @@ It prints `public_key_pem`, `fingerprint` and `created` (always true) as one JSO
 
 ```sh
 ngr-agent register --mode <device|user> [--server <origin>] --server-key <hex> \
-    [--code-file <file>] [--replace] < code.txt
+    [--code-file <file>] [--replace] [--service --output <file>] < code.txt
 ```
 
 Registers the agent key with the server (design 6.4, 6.7; ADR-463, ADR-470) and stores the result
@@ -384,7 +384,8 @@ as the registration record. `registration.rs` holds the flow, the record and the
 - **The order** (ADR-470 item 1), where the first step that fails decides:
   1. the command line, and a terminal on standard input (exit 2);
   2. the installation file ("Installation file" above): the mode must be `--mode`'s, and the
-     server is the file's, which `--server`, when given, must equal (exit 1 otherwise);
+     server is the file's, which `--server`, when given, must equal (exit 1 otherwise); under
+     `--service`, then the `--output` file ("Windows service" below);
   3. the agent key (`agent::identity::agent_key`), where a key this run had to create stops the
      command with exit 1 and its fingerprint, since no code can be issued for it yet;
   4. the code;
@@ -441,6 +442,8 @@ as the registration record. `registration.rs` holds the flow, the record and the
   the answer has passed every check.
 - **Standard output** on success is one JSON line: `agent_id`, `owner_id`, `preset`,
   `allow_remote`, `server_origin`, `instruction_key_id`, `agent_key_fingerprint` and `replaced`.
+  Under `--service` the line goes to the `--output` file instead; `--service` needs
+  `--code-file`, since a service has no standard input ("Windows service" below).
 - **A release build** has no installation file at its fixed location on a test machine and no
   key store yet, so the command exits 1 there without a connection and without creating any
   registration or identity state (the operational log's directory is created at start, as for
@@ -448,9 +451,9 @@ as the registration record. `registration.rs` holds the flow, the record and the
 
 | Exit status | Meaning |
 |---|---|
-| 0 | Registered and stored |
-| 1 | Cannot register as asked: the installation file is absent, refused, not readable by the agent's account, not valid or for the other mode, or `--server` is not the installed server; no key store, a code that is not one, a key just created, a refusal (403, 429 and any other 4xx, a redirect, an unexpected status; a 421 adds that `--server` is not the server's own origin), or a 201 that is not a registration answer |
-| 2 | Invalid command line, including a terminal on standard input |
+| 0 | Registered and stored (under `--service`, also when the `--output` file cannot then be written: no file, and the reason in the operational log) |
+| 1 | Cannot register as asked: under `--service`, the `--output` file cannot be created; the installation file is absent, refused, not readable by the agent's account, not valid or for the other mode, or `--server` is not the installed server; no key store, a code that is not one, a key just created, a refusal (403, 429 and any other 4xx, a redirect, an unexpected status; a 421 adds that `--server` is not the server's own origin), or a 201 that is not a registration answer |
+| 2 | Invalid command line, including a terminal on standard input, `--service` without `--code-file`, `--output` without `--service`, and a relative path under `--service` |
 | 3 | Unavailable or the outcome is unknown, with the local record unchanged. The text says which: nothing was sent (the installation file cannot be read for a reason other than a refusal of access, no connection, the lock held by another registration or a running control channel session, the state directory unusable); the outcome is unknown (408, 5xx, no complete answer), in which case issue a new code if the same one is refused; or registered at the server but not stored, in which case a new code is needed |
 | 4 | The agent key is present and cannot be used |
 | 5 | A record exists and `--replace` was not given |
@@ -594,10 +597,13 @@ than Windows, and exit 1 for `--service` in a process the service manager did no
 ### Windows service
 
 `ngr-agent connect --mode device --service` is the command line of the device-mode Windows
-service (design 6.5, ADR-543); `service.rs` holds the service's side. When the first argument is
-`connect` and a later one is `--service`, `main` hands the process to the service dispatcher
-before it parses the command line, opens the log or reads the installation file, so the service
-is reported running before anything that can fail runs. The service then:
+service (design 6.5, ADR-543); `service.rs` holds the service's side. `identity --service` and
+`register --service` are the installer's one-shot runs of the same service ("One-shot runs"
+below). When the first argument is one of these three commands and a later one is `--service`,
+`main` hands the process to the service dispatcher before it parses the command line, opens the
+log or reads the installation file, so the service is reported running before anything that can
+fail runs. The parser takes `--service` out wherever it stands, by the same rule, so the two
+never disagree. `connect` then:
 
 1. registers its control handler and reports Running, accepting Stop and Preshutdown only (no
    start-pending report: the key's retry at start must stay stoppable);
@@ -625,6 +631,48 @@ gated like `windows_service_account.rs`, creates such a service on the Windows r
 the clean stop with event 2 for an invalid command line and with event 1 for an unregistered
 agent, the service-specific code 3 for a held connection lock, and a running session's clean stop
 within 30 seconds with its connection lock released.
+
+#### One-shot runs
+
+`identity` and `register` must run as the service's virtual account `NT SERVICE\<name>` to make
+and use its DPAPI key ("Agent key" above), and a shell cannot become that account: the account
+is derived from the service's name, so a second service would have another account and another
+key (design 6.7, ADR-544). The installer therefore points the `ngr-agent` service's own command
+line at `identity --mode device --service --output <file>`, then at `register --mode device
+--server-key <hex> --code-file <file> --service --output <file>`, starts it once for each and
+waits for it to stop, and then restores `connect --mode device --service`. Such a run:
+
+1. reports Running accepting no control: it ends by itself within its own bounds (the key store's,
+   and the registration's 30 seconds), and a registration stopped half-way could be stored at the
+   server and not here. A Stop or Preshutdown is answered as not implemented;
+2. reads the installation file as the console does, and then creates the `--output` file
+   (`service::output`) before the key, a lock or a connection: only when nothing is at the path,
+   a link included and not followed (exit 1 otherwise), so a file left by an earlier run is never
+   taken for this run's result;
+3. writes the line it prints in a console to that file and syncs it when it succeeds, and removes
+   the file when it fails (a removal that fails is logged). Only a run that ends with 0 vouches
+   for the file: a run that is killed, or that panics (the manager then sees a crash, a Win32
+   exit code), can leave it empty, and the installer deletes whatever is at the path before it
+   runs the command again. A `register` whose registration is stored but whose file cannot be
+   written still ends with 0, with no file and the reason in the operational log (as a closed
+   standard output does not undo a registration), and an `identity` whose file cannot be written
+   ends with 1 with the key in place, which a second run reads;
+4. writes a non-zero exit status to the event log and its reason to the operational log, as
+   `connect` does, with the command's name in the event text; a usage error (exit 2) is found
+   before the log starts, so only its event shows it;
+5. reports Stopped with every non-zero exit status as that service-specific exit code, and 0 as a
+   clean stop, so the installer reads the status back from the service. The installer keeps the
+   recovery actions off while it runs one: they restart the service on a non-zero code, which
+   would run the one-shot command again.
+
+`register --service` needs `--code-file`, `--output` comes only with `--service`, and under
+`--service` both paths must be absolute, since a service starts in the system directory (exit 2
+otherwise). A process the service manager did not start exits as `connect --service` does.
+`crates/agent/tests/windows_service_register.rs`, gated like `windows_service_account.rs`, runs
+the installer's flow on the Windows runner: `identity --service` with its key in the service
+account's DPAPI store, `register --service` without its code file (service-specific code 1,
+event 1, no file), and `register --service` against a stub server, whose file names the key
+`identity` wrote.
 
 ## Control channel session
 

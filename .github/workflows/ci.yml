@@ -249,14 +249,15 @@ jobs:
       # and prints what it found; `--success-output immediate` keeps that output when it passes.
       # `windows_service_connect` does the same for `ngr-agent connect --service`: it creates a
       # service for each of its scenarios, starts and stops it through the service manager and reads
-      # its status, its log and the event log.
+      # its status, its log and the event log. `windows_service_register` runs the installer's
+      # one-shot `identity --service` and `register --service` through one service (ADR-544).
       # It runs on pull requests too. `--no-tests=fail` makes a filter that matches nothing an error.
       # `--workspace $EXCLUDE`, as in the runs above, builds with the same features (`ngr-hw-checks`
       # turns on one of the agent's), so the test binary is already built; `-p agent` would rebuild
       # the workspace's crates without it.
       - name: Windows service account test
         shell: bash
-        run: NGR_TEST_WINDOWS_SERVICE_ACCOUNT=1 cargo nextest run --workspace --locked $EXCLUDE --profile ci-windows-parallel --no-tests=fail --success-output immediate -E 'package(agent) & (binary(windows_service_account) | binary(windows_service_connect))'
+        run: NGR_TEST_WINDOWS_SERVICE_ACCOUNT=1 cargo nextest run --workspace --locked $EXCLUDE --profile ci-windows-parallel --no-tests=fail --success-output immediate -E 'package(agent) & (binary(windows_service_account) | binary(windows_service_connect) | binary(windows_service_register))'
       # sim-vci is a cdylib only, which cargo runs no doc tests for.
       - shell: bash
         run: cargo test --workspace --locked --exclude sim-vci $EXCLUDE --doc

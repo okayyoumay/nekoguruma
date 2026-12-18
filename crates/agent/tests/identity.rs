@@ -636,3 +636,119 @@ fn dpapi_a_changed_blob_exits_with_4_and_is_not_replaced() {
     assert_exit(&output, 4);
     assert_eq!(std::fs::read(&file).unwrap(), bytes);
 }
+
+/// `--output` belongs to `--service` (and off Windows `--service` is itself a usage error):
+/// exit 2 for `identity` and `register`, with nothing created at the path.
+#[test]
+fn an_output_file_without_the_service_is_a_usage_error() {
+    let home = tempfile::tempdir().unwrap();
+    let result = home.path().join("result.json");
+    let result = result.to_str().unwrap();
+    let key = "ab".repeat(32);
+    let mut lines: Vec<Vec<&str>> = vec![
+        vec!["identity", "--mode", "device", "--output", result],
+        vec![
+            "register",
+            "--mode",
+            "device",
+            "--server-key",
+            &key,
+            "--code-file",
+            "code.txt",
+            "--output",
+            result,
+        ],
+    ];
+    if !cfg!(windows) {
+        lines.push(vec![
+            "identity",
+            "--mode",
+            "device",
+            "--service",
+            "--output",
+            result,
+        ]);
+    }
+    for args in lines {
+        let output = ngr_agent(home.path()).args(&args).output().unwrap();
+        assert_exit(&output, 2);
+        assert!(
+            std::fs::symlink_metadata(result).is_err(),
+            "{args:?} created the output file"
+        );
+    }
+}
+
+/// `identity --service` and `register --service` in a process the service control manager did
+/// not start: exit 1 with a message when the command line is valid, exit 2 when it is not, and
+/// in both cases no result file and no key.
+#[cfg(windows)]
+#[test]
+fn one_shot_service_commands_outside_the_service_manager_are_exit_1_or_2() {
+    let home = tempfile::tempdir().unwrap();
+    let result = home.path().join("result.json");
+    let result = result.to_str().unwrap();
+    let key = "ab".repeat(32);
+    let code = home.path().join("code.txt");
+    let code = code.to_str().unwrap();
+    let device: [&[&str]; 2] = [
+        &[
+            "identity",
+            "--mode",
+            "device",
+            "--service",
+            "--output",
+            result,
+        ],
+        &[
+            "register",
+            "--mode",
+            "device",
+            "--server-key",
+            &key,
+            "--code-file",
+            code,
+            "--service",
+            "--output",
+            result,
+        ],
+    ];
+    for args in device {
+        let output = ngr_agent(home.path()).args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_exit(&output, 1);
+        assert!(stderr.contains("service control manager"), "{stderr}");
+        assert!(!stderr.contains("usage: ngr-agent"), "{stderr}");
+    }
+    let user: [&[&str]; 2] = [
+        &[
+            "identity",
+            "--mode",
+            "user",
+            "--service",
+            "--output",
+            result,
+        ],
+        &[
+            "register",
+            "--mode",
+            "device",
+            "--server-key",
+            &key,
+            "--service",
+            "--output",
+            result,
+        ],
+    ];
+    for args in user {
+        let output = ngr_agent(home.path()).args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_exit(&output, 2);
+        assert!(stderr.contains("usage: ngr-agent"), "{stderr}");
+    }
+    assert!(std::fs::symlink_metadata(result).is_err());
+    assert!(
+        !home.path().join("local").exists(),
+        "a state directory was made"
+    );
+}

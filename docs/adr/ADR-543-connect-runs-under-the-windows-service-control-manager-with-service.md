@@ -1,7 +1,7 @@
 # ADR-543: `connect` Runs Under the Windows Service Control Manager With `--service`
 
 **Date:** 2026-12-17
-**Status:** Accepted
+**Status:** Accepted (Decision items 1 and 2 extended to `identity` and `register` by ADR-544)
 **Affects:** design 5.5, 6.5, `crates/agent` (`main.rs`, `service.rs`, `connect.rs`), `crates/agent/docs/ngr-agent.md`, `crates/agent/tests/windows_service_connect.rs`, `.github/workflows/ci.yml` (the Windows service test step)
 
 ## Context

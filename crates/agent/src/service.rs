@@ -1,9 +1,12 @@
-//! `ngr-agent connect --service`: the Windows service control manager's side of the command
-//! (design 6.5).
+//! `ngr-agent connect --service`, `identity --service` and `register --service`: the Windows
+//! service control manager's side of the commands (design 6.5, 6.7).
 //!
-//! The command's own flow ([`crate::connect`]) is the same under the manager and in a console;
-//! this module holds what the manager adds:
+//! A command's own flow ([`crate::connect`], the key, the registration) is the same under the
+//! manager and in a console; this module holds what the manager adds:
 //!
+//! - [`ServiceCommand`]: which command runs as the service. `connect` is the service's session,
+//!   which the manager stops; `identity` and `register` are one-shot runs the installer starts
+//!   under the service's own account, which accept no stop.
 //! - [`Machine`]: the phase of the service (running, stopping, stopped; forward only) and the
 //!   writers of its status, behind a [`StatusSink`] so the rules are the same on every platform.
 //!   The status goes out in three places and nowhere else: [`Machine::start`] (running),
@@ -12,6 +15,7 @@
 //!   `finish` changes the phase under the lock and writes after releasing it, so the stop-pending
 //!   write, which completes under the lock, always comes before it.
 //! - [`exit_rule`]: the exit status a stopped service reports.
+//! - [`output`]: the file a one-shot run writes its result to, in place of standard output.
 //! - [`event_record`]: the event log record of a non-zero exit status.
 //! - on Windows, [`dispatch`], which hands the thread to the manager and runs the command in the
 //!   service's own thread, with the stop future the manager's stop and pre-shutdown requests
@@ -27,6 +31,8 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+pub mod output;
+
 /// The stop a command waits for, as the service gives it.
 pub type StopFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -35,17 +41,53 @@ pub type StopFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// ([`crate::connect`] asserts that).
 pub const STOP_WAIT_HINT: Duration = Duration::from_secs(120);
 
-/// Whether the arguments (without the program name) ask for the service: the command is
-/// `connect` and a later argument is `--service`. The binary decides this before it reads
-/// anything, so that nothing that can fail runs before the manager has the process.
-pub fn asks_for_service<I>(args: I) -> bool
+/// A command that can run as the service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceCommand {
+    /// `connect`: the service's session, until the manager stops it.
+    Connect,
+    /// `identity`: one run that creates or reads the service account's key.
+    Identity,
+    /// `register`: one run that registers the service account's key.
+    Register,
+}
+
+impl ServiceCommand {
+    /// The command's name on the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            ServiceCommand::Connect => "connect",
+            ServiceCommand::Identity => "identity",
+            ServiceCommand::Register => "register",
+        }
+    }
+
+    /// Whether the service accepts the manager's stop and pre-shutdown requests while it runs.
+    /// A one-shot run accepts none: it ends by itself within its own bounds, and a registration
+    /// stopped half-way could be stored at the server and not here.
+    pub fn accepts_stop(self) -> bool {
+        self == ServiceCommand::Connect
+    }
+}
+
+/// Which command the arguments (without the program name) run as the service: the command is
+/// `connect`, `identity` or `register` and a later argument is `--service`. The binary decides
+/// this before it reads anything, so that nothing that can fail runs before the manager has the
+/// process.
+pub fn asks_for_service<I>(args: I) -> Option<ServiceCommand>
 where
     I: IntoIterator,
     I::Item: AsRef<std::ffi::OsStr>,
 {
     let mut args = args.into_iter();
-    args.next().is_some_and(|first| first.as_ref() == "connect")
-        && args.any(|arg| arg.as_ref() == "--service")
+    let command = match args.next()?.as_ref().to_str()? {
+        "connect" => ServiceCommand::Connect,
+        "identity" => ServiceCommand::Identity,
+        "register" => ServiceCommand::Register,
+        _ => return None,
+    };
+    args.any(|arg| arg.as_ref() == "--service")
+        .then_some(command)
 }
 
 /// What a stopped service reports as its exit code.
@@ -57,22 +99,30 @@ pub enum StoppedExit {
     Specific(u32),
 }
 
-/// The exit code of a stopped service for the command's exit `status`. Only a status of 3 (the
-/// agent cannot run for now, which a restart may clear) is reported as an error, and only when
-/// the manager did not ask for the stop: a requested stop never restarts the service.
-pub fn exit_rule(status: u8, stop_accepted: bool) -> StoppedExit {
-    if status == 3 && !stop_accepted {
-        StoppedExit::Specific(3)
-    } else {
-        StoppedExit::Success
+/// The exit code of a stopped service for `command`'s exit `status`.
+///
+/// For `connect` only a status of 3 (the agent cannot run for now, which a restart may clear) is
+/// reported as an error, and only when the manager did not ask for the stop: a requested stop
+/// never restarts the service, and the recovery actions restart nothing else.
+///
+/// A one-shot run reports every status other than 0 as that service-specific code, which the
+/// installer reads back; the installer keeps the recovery actions off while it runs one.
+pub fn exit_rule(command: ServiceCommand, status: u8, stop_accepted: bool) -> StoppedExit {
+    match command {
+        ServiceCommand::Connect if status == 3 && !stop_accepted => StoppedExit::Specific(3),
+        ServiceCommand::Connect => StoppedExit::Success,
+        ServiceCommand::Identity | ServiceCommand::Register if status == 0 => StoppedExit::Success,
+        ServiceCommand::Identity | ServiceCommand::Register => {
+            StoppedExit::Specific(u32::from(status))
+        }
     }
 }
 
 /// What the status sink is told to report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    /// Running, accepting the manager's stop and pre-shutdown requests.
-    Running,
+    /// Running, accepting the manager's stop and pre-shutdown requests when the flag says so.
+    Running { accepts_stop: bool },
     /// Stopping, accepting nothing more, with [`STOP_WAIT_HINT`].
     StopPending,
     /// Stopped, with the exit code.
@@ -115,14 +165,16 @@ enum Phase {
 /// The service's phase and its status writers.
 #[derive(Debug)]
 pub struct Machine<S> {
+    command: ServiceCommand,
     phase: Mutex<Phase>,
     sink: S,
     stop: watch::Sender<bool>,
 }
 
 impl<S: StatusSink> Machine<S> {
-    pub fn new(sink: S) -> Self {
+    pub fn new(command: ServiceCommand, sink: S) -> Self {
         Machine {
+            command,
             phase: Mutex::new(Phase::Starting),
             sink,
             stop: watch::Sender::new(false),
@@ -140,15 +192,21 @@ impl<S: StatusSink> Machine<S> {
             return;
         }
         *phase = Phase::Running;
-        self.write(Status::Running);
+        self.write(Status::Running {
+            accepts_stop: self.command.accepts_stop(),
+        });
     }
 
     /// Answers a control request. The first stop or pre-shutdown request while the service runs
     /// reports stop pending and then resolves the stop future; a later one, and a request before
-    /// the service runs, changes nothing.
+    /// the service runs, changes nothing. A one-shot run, which accepts no stop, answers that it
+    /// does not implement one.
     pub fn control(&self, control: Control) -> Answer {
         match control {
             Control::Interrogate => Answer::NoError,
+            Control::Stop | Control::Preshutdown if !self.command.accepts_stop() => {
+                Answer::NotImplemented
+            }
             Control::Stop | Control::Preshutdown => {
                 let mut phase = self.lock();
                 if *phase == Phase::Running {
@@ -186,7 +244,7 @@ impl<S: StatusSink> Machine<S> {
             }
             let stop_accepted = *phase == Phase::Stopping;
             *phase = Phase::Stopped;
-            Status::Stopped(exit_rule(status, stop_accepted))
+            Status::Stopped(exit_rule(self.command, status, stop_accepted))
         };
         self.write(stopped);
     }
@@ -222,9 +280,9 @@ pub struct EventRecord {
     pub text: String,
 }
 
-/// The event log record for the command's exit `status`; none for 0. A status of 3 is a warning
-/// (the service is restarted), every other status an error.
-pub fn event_record(status: u8) -> Option<EventRecord> {
+/// The event log record for `command`'s exit `status`; none for 0. A status of 3 (a retry may
+/// clear it) is a warning, every other status an error.
+pub fn event_record(command: ServiceCommand, status: u8) -> Option<EventRecord> {
     if status == 0 {
         return None;
     }
@@ -235,7 +293,10 @@ pub fn event_record(status: u8) -> Option<EventRecord> {
         } else {
             EventKind::Error
         },
-        text: format!("ngr-agent connect ended with exit status {status}; see the agent's log"),
+        text: format!(
+            "ngr-agent {} ended with exit status {status}; see the agent's log",
+            command.name()
+        ),
     })
 }
 
@@ -260,8 +321,8 @@ mod scm {
     use windows_sys::Win32::Foundation::ERROR_FAILED_SERVICE_CONTROLLER_CONNECT;
 
     use super::{
-        Answer, Control, EventKind, EventRecord, Machine, Status, StatusSink, StopFuture,
-        StoppedExit, event_record,
+        Answer, Control, EventKind, EventRecord, Machine, ServiceCommand, Status, StatusSink,
+        StopFuture, StoppedExit, event_record,
     };
 
     /// The command the service runs: it gets the stop future and returns the exit status.
@@ -291,9 +352,13 @@ mod scm {
                 .ok_or_else(|| io::Error::other("the service has no status handle"))?;
             let (current_state, controls_accepted, exit_code, checkpoint, wait_hint) = match status
             {
-                Status::Running => (
+                Status::Running { accepts_stop } => (
                     ServiceState::Running,
-                    ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN,
+                    if accepts_stop {
+                        ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN
+                    } else {
+                        ServiceControlAccept::empty()
+                    },
                     ServiceExitCode::NO_ERROR,
                     0,
                     std::time::Duration::ZERO,
@@ -333,7 +398,7 @@ mod scm {
     // The manager frees the handler after the first stop request and calls it for later requests,
     // so the handler is a function that captures nothing and reads these statics.
     static MACHINE: OnceLock<Machine<ScmSink>> = OnceLock::new();
-    static BODY: OnceLock<Body> = OnceLock::new();
+    static BODY: OnceLock<(ServiceCommand, Body)> = OnceLock::new();
     static EXIT: AtomicU8 = AtomicU8::new(1);
     /// Serializes [`dispatch`], which the statics allow once per process.
     static DISPATCHING: Mutex<()> = Mutex::new(());
@@ -348,13 +413,14 @@ mod scm {
 
     define_windows_service!(ffi_service_main, service_main);
 
-    /// Hands the process to the service control manager and runs `body` as the service's command
-    /// until it ends. Returns the command's exit status once the manager has the service stopped;
-    /// [`DispatchError::OutsideManager`] when the process was not started as a service.
-    pub fn dispatch(body: Body) -> Result<u8, DispatchError> {
+    /// Hands the process to the service control manager and runs `body`, the service's
+    /// `command`, until it ends. Returns the command's exit status once the manager has the
+    /// service stopped; [`DispatchError::OutsideManager`] when the process was not started as a
+    /// service.
+    pub fn dispatch(command: ServiceCommand, body: Body) -> Result<u8, DispatchError> {
         let _once = DISPATCHING.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
-            BODY.set(body).is_ok(),
+            BODY.set((command, body)).is_ok(),
             "the service dispatcher was started twice in one process"
         );
         match service_dispatcher::start("", ffi_service_main) {
@@ -389,10 +455,10 @@ mod scm {
     /// name.
     fn service_main(arguments: Vec<OsString>) {
         let name = arguments.into_iter().next().unwrap_or_default();
-        let body = BODY
+        let &(command, body) = BODY
             .get()
             .expect("the dispatcher sets the command before the manager calls the service");
-        let machine = MACHINE.get_or_init(|| Machine::new(ScmSink::default()));
+        let machine = MACHINE.get_or_init(|| Machine::new(command, ScmSink::default()));
         match service_control_handler::register(&name, handle_control) {
             Ok(handle) => {
                 // Only this thread sets it, once.
@@ -400,14 +466,17 @@ mod scm {
             }
             Err(error) => {
                 // No handle: no status can be reported, and the manager sees the process end.
-                eprintln!("ngr-agent: connect: cannot register the service handler: {error}");
+                eprintln!(
+                    "ngr-agent: {}: cannot register the service handler: {error}",
+                    command.name()
+                );
                 EXIT.store(1, Ordering::SeqCst);
                 return;
             }
         }
         machine.start();
         let status = body(machine.stop_future());
-        if let Some(record) = event_record(status) {
+        if let Some(record) = event_record(command, status) {
             if let Err(error) = write_event(&name, &record) {
                 tracing::error!(%error, "the event log record could not be written");
             }
@@ -495,12 +564,20 @@ mod tests {
         }
     }
 
+    /// A running `connect` service.
     fn running() -> (Machine<Recorder>, Recorder) {
+        running_as(ServiceCommand::Connect)
+    }
+
+    fn running_as(command: ServiceCommand) -> (Machine<Recorder>, Recorder) {
         let recorder = Recorder::default();
-        let machine = Machine::new(recorder.clone());
+        let machine = Machine::new(command, recorder.clone());
         machine.start();
         (machine, recorder)
     }
+
+    /// What a `connect` service reports first.
+    const SESSION_RUNNING: Status = Status::Running { accepts_stop: true };
 
     fn resolved(machine: &Machine<Recorder>) -> bool {
         use std::task::{Context, Poll, Waker};
@@ -525,7 +602,7 @@ mod tests {
         assert_eq!(
             recorder.seen(),
             [
-                Status::Running,
+                SESSION_RUNNING,
                 Status::StopPending,
                 Status::Stopped(StoppedExit::Success)
             ]
@@ -538,7 +615,7 @@ mod tests {
         let (machine, recorder) = running();
         assert_eq!(machine.control(Control::Preshutdown), Answer::NoError);
         assert!(resolved(&machine));
-        assert_eq!(recorder.seen(), [Status::Running, Status::StopPending]);
+        assert_eq!(recorder.seen(), [SESSION_RUNNING, Status::StopPending]);
     }
 
     /// Row 8: a stop made before anything waits for it is still seen by the future made later,
@@ -579,7 +656,7 @@ mod tests {
         assert_eq!(machine.control(Control::Stop), Answer::NoError);
         assert_eq!(machine.control(Control::Preshutdown), Answer::NoError);
         assert_eq!(machine.control(Control::Interrogate), Answer::NoError);
-        assert_eq!(recorder.seen(), [Status::Running, Status::StopPending]);
+        assert_eq!(recorder.seen(), [SESSION_RUNNING, Status::StopPending]);
 
         let (machine, recorder) = running();
         machine.finish(3);
@@ -594,7 +671,7 @@ mod tests {
     #[test]
     fn requests_before_running_change_nothing() {
         let recorder = Recorder::default();
-        let machine = Machine::new(recorder.clone());
+        let machine = Machine::new(ServiceCommand::Connect, recorder.clone());
         assert_eq!(machine.control(Control::Stop), Answer::NoError);
         assert_eq!(machine.control(Control::Interrogate), Answer::NoError);
         assert_eq!(machine.control(Control::Other), Answer::NotImplemented);
@@ -613,7 +690,7 @@ mod tests {
         assert_eq!(
             recorder.seen(),
             [
-                Status::Running,
+                SESSION_RUNNING,
                 Status::StopPending,
                 Status::Stopped(StoppedExit::Success)
             ]
@@ -636,9 +713,9 @@ mod tests {
             stopper.join().unwrap();
             let seen = recorder.seen();
             match seen.as_slice() {
-                [Status::Running, Status::Stopped(StoppedExit::Specific(3))]
+                [SESSION_RUNNING, Status::Stopped(StoppedExit::Specific(3))]
                 | [
-                    Status::Running,
+                    SESSION_RUNNING,
                     Status::StopPending,
                     Status::Stopped(StoppedExit::Success),
                 ] => {}
@@ -697,30 +774,77 @@ mod tests {
         }
     }
 
-    /// Only the `connect` command with a later `--service` asks for the service.
+    /// `connect`, `identity` and `register`, each with a later `--service`, ask for the service;
+    /// nothing else does.
     #[test]
-    fn only_connect_with_the_service_flag_asks_for_the_service() {
-        assert!(asks_for_service([
-            "connect",
-            "--mode",
-            "device",
-            "--service"
-        ]));
-        assert!(asks_for_service(["connect", "--service"]));
-        assert!(!asks_for_service(["connect", "--mode", "device"]));
-        assert!(!asks_for_service(["--service", "connect"]));
-        assert!(!asks_for_service(["run", "--service"]));
-        assert!(!asks_for_service(["identity", "--service"]));
-        assert!(!asks_for_service::<[&str; 0]>([]));
+    fn the_three_commands_with_the_service_flag_ask_for_the_service() {
+        assert_eq!(
+            asks_for_service(["connect", "--mode", "device", "--service"]),
+            Some(ServiceCommand::Connect)
+        );
+        assert_eq!(
+            asks_for_service(["identity", "--service", "--mode", "device"]),
+            Some(ServiceCommand::Identity)
+        );
+        assert_eq!(
+            asks_for_service(["register", "--mode", "device", "--service"]),
+            Some(ServiceCommand::Register)
+        );
+        assert_eq!(asks_for_service(["connect", "--mode", "device"]), None);
+        assert_eq!(asks_for_service(["--service", "connect"]), None);
+        assert_eq!(asks_for_service(["run", "--service"]), None);
+        assert_eq!(asks_for_service(["provision-key", "--service"]), None);
+        assert_eq!(asks_for_service::<[&str; 0]>([]), None);
+    }
+
+    /// A one-shot run reports running with no stop accepted, answers a stop or pre-shutdown
+    /// request as not implemented without writing anything or resolving the stop, and reports
+    /// every non-zero status as that service-specific code, so the installer reads it back.
+    #[test]
+    fn a_one_shot_run_accepts_no_stop_and_reports_its_status() {
+        for command in [ServiceCommand::Identity, ServiceCommand::Register] {
+            for status in [0u8, 1, 2, 3, 4, 5] {
+                let (machine, recorder) = running_as(command);
+                assert_eq!(machine.control(Control::Stop), Answer::NotImplemented);
+                assert_eq!(
+                    machine.control(Control::Preshutdown),
+                    Answer::NotImplemented
+                );
+                assert_eq!(machine.control(Control::Interrogate), Answer::NoError);
+                assert!(!resolved(&machine));
+                machine.finish(status);
+                let expected = if status == 0 {
+                    StoppedExit::Success
+                } else {
+                    StoppedExit::Specific(u32::from(status))
+                };
+                assert_eq!(
+                    recorder.seen(),
+                    [
+                        Status::Running {
+                            accepts_stop: false
+                        },
+                        Status::Stopped(expected)
+                    ],
+                    "{command:?}, exit {status}"
+                );
+            }
+        }
     }
 
     /// A non-zero status is an event with the status as its ID; 3 is a warning, the others
     /// errors; 0 has none. The text holds only the number.
     #[test]
     fn a_non_zero_status_is_an_event() {
-        assert_eq!(event_record(0), None);
+        for command in [
+            ServiceCommand::Connect,
+            ServiceCommand::Identity,
+            ServiceCommand::Register,
+        ] {
+            assert_eq!(event_record(command, 0), None);
+        }
         for status in [1u8, 2, 3, 4] {
-            let record = event_record(status).expect("a record");
+            let record = event_record(ServiceCommand::Register, status).expect("a record");
             assert_eq!(record.id, u32::from(status));
             assert_eq!(
                 record.kind,
@@ -731,6 +855,11 @@ mod tests {
                 }
             );
             assert!(record.text.contains(&status.to_string()));
+            assert!(
+                record.text.starts_with("ngr-agent register "),
+                "{}",
+                record.text
+            );
         }
     }
 }

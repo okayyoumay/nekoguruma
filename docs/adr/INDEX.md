@@ -532,7 +532,8 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-540](ADR-540-the-job-guards-check-the-owner-of-every-lock-file.md) | The Job Guards Check the Owner of Every Lock File | Accepted | design 6.7, 8.8, `ngr-library-resolver` (`writability`), `agent` (`guards`, `installation`, `vci_shell`); answers ADR-535's Consequence on lock files of another owner |
 | [ADR-541](ADR-541-start-com-primitive-queues-start-and-stop-instead-of-refusing-them.md) | StartComPrimitive Queues a Start or a Stop Instead of Refusing It for the Link's State | Accepted | `j2534-0404-service` rpc_primitive, events, events_j1939_claim, rpc_link; supersedes ADR-539 and the `stop_comm_pending` amendment of ADR-085 |
 | [ADR-542](ADR-542-the-template-cluster-is-keyed-without-running-initdb.md) | The Template Cluster Is Keyed Without Running `initdb` | Accepted | `crates/ngr-server-harness`, `crates/server/tests/postgres/`; refines ADR-529 item 1 |
-| [ADR-543](ADR-543-connect-runs-under-the-windows-service-control-manager-with-service.md) | `connect` Runs Under the Windows Service Control Manager With `--service` | Accepted | design 5.5, 6.5, `crates/agent` (`main.rs`, `service.rs`, `connect.rs`, `docs/ngr-agent.md`), `crates/agent/tests/windows_service_connect.rs`, `ci.yml` |
+| [ADR-543](ADR-543-connect-runs-under-the-windows-service-control-manager-with-service.md) | `connect` Runs Under the Windows Service Control Manager With `--service` | Accepted (Decision items 1 and 2 extended to `identity` and `register` by ADR-544) | design 5.5, 6.5, `crates/agent` (`main.rs`, `service.rs`, `connect.rs`, `docs/ngr-agent.md`), `crates/agent/tests/windows_service_connect.rs`, `ci.yml` |
+| [ADR-544](ADR-544-identity-and-register-run-once-as-the-windows-service-with-service.md) | `identity` and `register` Run Once as the Windows Service With `--service` | Accepted | design 6.5, 6.7, `crates/agent` (`main.rs`, `service.rs`, `service/output.rs`, `docs/ngr-agent.md`), `crates/agent/tests/windows_service_register.rs`, `ci.yml` |
 
 ## Status Legend
 
@@ -870,7 +871,8 @@ the predecessor repository these ADRs came from.
 - ADR-531
 - ADR-533
 - ADR-537
-- ADR-543
+- ADR-543 (Decision items 1 and 2 extended to `identity` and `register` by ADR-544)
+- ADR-544
 
 ### vci-service-manager Process Startup
 - ADR-073

@@ -19,11 +19,11 @@ Flag as P1:
   out the agent's `runner::` tests, which have no Windows-specific code and run in `core-linux`;
   main runs them on Windows too. Running them on Windows on pull requests again is a finding. So
   is the `core-windows` step that runs the agent's `windows_service_account`,
-  `windows_service_connect` and `windows_service_register` tests on pull requests (ADR-507: the
-  only test of the key store under the virtual service account; ADR-543: the only run of
-  `connect --service` under the service control manager; ADR-544: the only run of `identity
-  --service` and `register --service` under it); widening it beyond those three tests is a
-  finding. So is the `core-linux` step that loads `vcan` and
+  `windows_service_connect`, `windows_service_register` and `windows_installer` tests on pull
+  requests (ADR-507: the only test of the key store under the virtual service account; ADR-543:
+  the only run of `connect --service` under the service control manager; ADR-544: the only run of
+  `identity --service` and `register --service` under it; ADR-545: the only run of the Windows
+  installer script); widening it beyond those four tests is a finding. So is the `core-linux` step that loads `vcan` and
   `can-isotp` and runs the stand-in ECU's `vcan` test (ADR-275 item 5); widening it beyond that
   test binary is a finding. So is the `core-linux` step that runs `iso22900`'s tests again with its
   `serialized-calls` feature (ADR-517), and the `worker-check` line that type-checks that feature;

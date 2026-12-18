@@ -625,8 +625,8 @@ never disagree. `connect` then:
 A process the service manager did not start exits 2 for an invalid command line and 1 otherwise,
 with a message that the command is for the service manager; it never falls back to the console
 behaviour. A panic is not caught: the process ends, which the manager treats as a crash. The
-service's installation sets its binary path with `--service`, recovery actions with the non-crash
-flag, and a pre-shutdown timeout above the 120-second hint. `crates/agent/tests/windows_service_connect.rs`,
+service's installation ("Installation (Windows)" below) sets its binary path with `--service`,
+recovery actions with the non-crash flag, and a pre-shutdown timeout above the 120-second hint. `crates/agent/tests/windows_service_connect.rs`,
 gated like `windows_service_account.rs`, creates such a service on the Windows runner and checks
 the clean stop with event 2 for an invalid command line and with event 1 for an unregistered
 agent, the service-specific code 3 for a held connection lock, and a running session's clean stop
@@ -673,6 +673,68 @@ the installer's flow on the Windows runner: `identity --service` with its key in
 account's DPAPI store, `register --service` without its code file (service-specific code 1,
 event 1, no file), and `register --service` against a stub server, whose file names the key
 `identity` wrote.
+
+#### Installation (Windows)
+
+`packaging/windows/ngr-agent.ps1` installs the device-mode agent on Windows (design 6.7,
+ADR-545). It runs elevated, in Windows PowerShell 5.1 or PowerShell 7, and has three steps:
+
+```powershell
+# 1. Copy the agent and agent.toml, create the service and make its key; prints the identity line.
+.\ngr-agent.ps1 -Install -AgentBinary .\ngr-agent.exe -InstallationFile .\agent.toml
+# 2. Issue the registration code for the printed fingerprint on the server, write it to a file,
+#    then register; prints the registration line, turns automatic start on and starts it.
+.\ngr-agent.ps1 -Register -ServerKey <hex> -CodeFile .\code.txt
+# 3. Later, to remove it (-Purge also removes agent.toml and the key, registration and log).
+.\ngr-agent.ps1 -Uninstall [-Purge]
+```
+
+`-Install` copies the agent to `%ProgramFiles%\nekoguruma\ngr-agent.exe` and the installation
+file to `%ProgramData%\nekoguruma\agent.toml` ("Installation file" above). It gives both
+directories an ACL of their own, with nothing inherited and nothing kept from an earlier one
+(a regular user may create `%ProgramData%\nekoguruma` first; a link there is refused): SYSTEM
+and the Administrators group may change them and own them, the Users group may read them. No
+regular user can then add to either, which the binary needs and the installation file's
+directory does not need to forbid. It then creates the service `ngr-agent`: `connect --mode
+device --service` as `NT SERVICE\ngr-agent`, started on demand until it is registered, with a
+pre-shutdown timeout of 180 seconds (above the 120-second hint) and no recovery action, and runs
+`identity` once ("One-shot runs" above). It refuses when the service exists; after a failed
+`-Install`, `-Uninstall` removes what it made. The agent finds its worker builds in a `workers`
+directory beside it (`--workers` under "`ngr-agent run`"); the script installs none, and
+`-Uninstall` removes that directory with the agent.
+
+`-Register` checks the server key and the code file first, then runs `register` once with the
+code copied into a run directory only the service's account and the administrators may use,
+prints the registration line, and turns the recovery actions and the automatic start on and
+starts `connect`. A `register` that succeeds but cannot write its line (a stored registration)
+gives a warning and no line, and the script goes on. The actions restart the service 10 seconds after a failure, every time,
+with the non-crash flag set, so exit 3 restarts it and exits 1, 2 and 4 do not, as on Linux. It
+refuses while the service runs; `-Replace` stops `connect` first and registers with
+`--replace`. Each one-shot run is made with the recovery actions off and the service on demand
+start, so neither a restart nor a reboot runs the one-shot command again, and `connect` is
+restored after it, also when it fails; a failure ends the script with an error naming the exit status and
+where its reason is (the Application event log under the source `ngr-agent`, and the agent's log). After a
+failed `-Register` the service stays stopped, on demand start and with no recovery action, until
+a `-Register` succeeds.
+
+`-Uninstall` stops and deletes the service, waits for its process to end, and removes
+`%ProgramFiles%\nekoguruma`; removing a directory never follows a link in it. It keeps
+`agent.toml` and the account's state in `%SystemRoot%\ServiceProfiles\ngr-agent\AppData\Local\nekoguruma`
+(the key, the registration record and the log): the account belongs to the service's name, so an
+installation under the same name reads the same key and registration again and needs no new
+code. `-Purge` also removes `agent.toml`, that state, and `%ProgramData%\nekoguruma` once it is
+empty. The script does not create the installation file's `lock_dir` and installs nothing for
+user mode.
+
+`-ServiceEnvironment NAME=value` sets the service's environment; it is for testing a debug
+agent, which selects the DPAPI store only through `NGR_AGENT_KEY_STORE`. `crates/agent/tests/packaging.rs`
+checks the script's command lines, pre-shutdown timeout and restart delay against the agent and
+the Linux unit, and on Windows runs the agent with those command lines.
+`crates/agent/tests/windows_installer.rs`, gated like `windows_service_account.rs`, runs the
+script on the Windows runner with the debug agent: install, a second install refused, a register
+that fails, a register against a stub server, uninstall, install again with the same key, and
+purge. It uses the fixed
+places above, so it refuses to start where an installation exists.
 
 ## Control channel session
 

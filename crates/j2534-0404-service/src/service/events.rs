@@ -7212,8 +7212,8 @@ async fn cop_must_stop(ctx: &ChannelPollCtx, cll_handle: u32, cop_handle: u32) -
 }
 
 /// `true` when `cancellable` and `cop_handle`'s mark is set, without taking it
-/// (the receive-phase loop bottom stays the one place that takes it and emits
-/// the status), or the primitive is no longer in `primitives` (see
+/// (the receive-phase loop bottom stays the one place that takes it and ends
+/// the wait, ADR-546), or the primitive is no longer in `primitives` (see
 /// [`cop_must_stop`]). Locks `logical_links`, then `primitives` (ADR-118).
 async fn cop_stop_requested(ctx: &ChannelPollCtx, cll_handle: u32, cop_handle: u32) -> bool {
     let links = ctx.logical_links.lock().await;
@@ -9634,6 +9634,19 @@ async fn handle_send_recv(cycle: SendRecvCycle, ctx: &ChannelPollCtx) -> Option<
         .await;
         match wait_outcome {
             ReceivePhaseOutcome::Terminal => return None,
+            ReceivePhaseOutcome::Cancelled => {
+                emit_terminal_if_live(
+                    &ctx.primitives,
+                    &ctx.logical_links,
+                    &ctx.subscriptions,
+                    &ctx.service.terminal_cops,
+                    cll_handle,
+                    cop_handle,
+                    PduComPrimitiveStatus::PduCopstCancelled,
+                )
+                .await;
+                return None;
+            }
             ReceivePhaseOutcome::CycleComplete => {}
             ReceivePhaseOutcome::ReRequestTxFailed => {
                 // Byte-for-byte CoptSendrecv's pre-ADR-087 behavior: the
@@ -13835,16 +13848,19 @@ async fn handle_start_comm(
                             )
                             .await
                             {
-                                // `wait_for_expected_response` already emitted
-                                // every required status event for every cause
-                                // `Terminal` covers (see its own doc comment):
-                                // mid-receive cancellation, disconnect/stale,
-                                // AND hard channel error (`PollMatchResult::
+                                // For `Terminal`, `wait_for_expected_response`
+                                // already emitted every required status event
+                                // for every cause it covers (see its own doc
+                                // comment): disconnect/stale AND hard channel
+                                // error (`PollMatchResult::
                                 // HardError` / an RC21-23 re-request's own
                                 // `TxFailure::ChannelLost`) -- this call
                                 // site's only remaining obligation, which that
                                 // function knows nothing about, is the
-                                // Temp-binding hardware revert (ADR-067).
+                                // Temp-binding hardware revert (ADR-067). A
+                                // mid-receive client cancel comes back as
+                                // `Cancelled`, and this arm emits its
+                                // CANCELLED after the same cleanup (ADR-546).
                                 //
                                 // Deliberately UNCONDITIONAL, not gated by a
                                 // `handle_send_recv`-style `!channel_lost`
@@ -13904,18 +13920,20 @@ async fn handle_start_comm(
                                 // (see `j2534-0404-service/docs/
                                 // implementation-notes.md`'s A1-4/ADR-111
                                 // backlog entry).
-                                ReceivePhaseOutcome::Terminal => {
-                                    // ADR-180 Decision 9: `Terminal` folds a
-                                    // live mid-receive cancellation (this
-                                    // COP's own claim, if any, otherwise
-                                    // leaks -- the leak this Decision
-                                    // closes) together with a stale/hard-
-                                    // error cause already owned elsewhere
+                                outcome @ (ReceivePhaseOutcome::Terminal
+                                | ReceivePhaseOutcome::Cancelled) => {
+                                    // ADR-180 Decision 9: a live mid-receive
+                                    // cancellation (`Cancelled`; this COP's
+                                    // own claim, if any, otherwise leaks --
+                                    // the leak this Decision closes) and a
+                                    // stale/hard-error cause (`Terminal`)
+                                    // both cancel the claim. For `Terminal`
+                                    // the cause is already owned elsewhere
                                     // (Decision 1, or `handle_channel_hard_
-                                    // error`'s own teardown) -- the two are
-                                    // indistinguishable from here (see this
-                                    // arm's own comment above). Called
-                                    // unconditionally: in the already-owned
+                                    // error`'s own teardown), which this arm
+                                    // cannot tell apart (see its own comment
+                                    // above), so it is called for `Terminal`
+                                    // too: in the already-owned
                                     // sub-cases this is an idempotent no-op
                                     // or a best-effort native cancel against
                                     // a channel that's already gone, the
@@ -13939,6 +13957,23 @@ async fn handle_start_comm(
                                             ctx.channel_id,
                                             protocol_id,
                                             &channel_wide_restore,
+                                        )
+                                        .await;
+                                    }
+                                    // The CANCELLED of a client cancel
+                                    // follows the cleanup above, so the
+                                    // client never sees it while the claim
+                                    // or its repeat slots are still live
+                                    // (ADR-546).
+                                    if matches!(outcome, ReceivePhaseOutcome::Cancelled) {
+                                        emit_terminal_if_live(
+                                            &ctx.primitives,
+                                            &ctx.logical_links,
+                                            &ctx.subscriptions,
+                                            &ctx.service.terminal_cops,
+                                            cll_handle,
+                                            cop_handle,
+                                            PduComPrimitiveStatus::PduCopstCancelled,
                                         )
                                         .await;
                                     }
@@ -14969,6 +15004,11 @@ async fn handle_stop_comm(
                                     // Hard error or staleness -- every required
                                     // status event has already been emitted.
                                     ReceivePhaseOutcome::Terminal => return,
+                                    // This wait is `cancellable: false`.
+                                    ReceivePhaseOutcome::Cancelled => unreachable!(
+                                        "a non-cancellable CoptStopcomm receive phase returned \
+                                         Cancelled for cop {cop_handle}"
+                                    ),
                                     // Required matches arrived, the IS-MULTIPLE
                                     // window closed, or a timeout was reported
                                     // (best-effort) -- fall through to the
@@ -17300,10 +17340,24 @@ enum ReceivePhaseOutcome {
     /// caller decides whether another send cycle follows or the COP is
     /// finished; no `PduCopstFinished` has been emitted here.
     CycleComplete,
-    /// The COP was terminally handled inside the receive phase (cancelled,
-    /// or a hard channel error); every required status event has been
-    /// emitted — the caller must not emit anything further.
+    /// The COP was terminally handled inside the receive phase (a hard
+    /// channel error, or a stale link whose teardown owns the COP); every
+    /// required status event has been emitted — the caller must not emit
+    /// anything further. A client cancel is `Cancelled` instead, and so is
+    /// a teardown that a re-request's transmit sees.
     Terminal,
+    /// The COP must stop and nothing has been emitted for it yet: the
+    /// client cancelled it (`CancelComPrimitive`) during the receive phase,
+    /// or an RC21/RC23 re-request's transmit saw it cancelled or its link
+    /// torn down (`cop_must_stop`; a teardown has then already emitted the
+    /// CANCELLED, and the caller's emit below finds nothing left). The caller
+    /// first undoes what the COP set up (a J1939 claim and the repeat slots
+    /// started under it, a Temp binding) and then emits the one
+    /// `PduCopstCancelled` with `emit_terminal_if_live` (first-wins, so a
+    /// teardown that already ended the COP stays its only emitter), so a client
+    /// that sees the status sees that cleanup done (ADR-546). Only a
+    /// `cancellable` wait returns it.
+    Cancelled,
     /// An RC21/RC23 re-request's own transmit failed
     /// (`TxFailure::Event`, non-stale). The error event has already been
     /// emitted; the receive phase is over, but — unlike `Terminal` — the
@@ -18106,7 +18160,7 @@ async fn wait_for_expected_response_inner(
                                 // ADR-528: a cancel, or a teardown of this
                                 // link, ends the wait and skips the
                                 // retransmit; the loop-bottom check below
-                                // takes the mark and emits the one status.
+                                // takes the mark and ends the wait (ADR-546).
                                 if cancellable
                                     && cop_stop_requested(ctx, cll_handle, cop_handle).await
                                 {
@@ -18191,7 +18245,7 @@ async fn wait_for_expected_response_inner(
                         // chunk's tester-present dispatch, or with
                         // `request_time_ms == 0`, is not yet seen by the
                         // in-loop check; the loop bottom stays the one place
-                        // that takes the mark and emits the status.
+                        // that takes the mark and ends the wait (ADR-546).
                         if !skip_retransmit
                             && cancellable
                             && cop_stop_requested(ctx, cll_handle, cop_handle).await
@@ -18320,32 +18374,9 @@ async fn wait_for_expected_response_inner(
                                     return ReceivePhaseOutcome::Terminal;
                                 }
                                 Err(TxFailure::Cancelled) => {
-                                    // First-wins through `primitives`, the
-                                    // same discriminator every other
-                                    // CANCELLED emitter uses: CancelComPrimitive
-                                    // left the entry in place, so this remove
-                                    // normally succeeds and this retransmit
-                                    // emits the one CANCELLED. A concurrent
-                                    // teardown (`cancel_link_cops` /
-                                    // `cancel_held_tx_items`) that already
-                                    // removed the entry has already emitted
-                                    // it -- skip, never duplicate.
-                                    let queue_target =
-                                        resolve_queue_target(&ctx.logical_links, cll_handle).await;
-                                    let mut prims = ctx.primitives.lock().await;
-                                    if let Some(entry) = prims.remove(&cop_handle) {
-                                        send_cop_status(
-                                            &ctx.subscriptions,
-                                            &ctx.service.terminal_cops,
-                                            queue_target.as_ref(),
-                                            cll_handle,
-                                            cop_handle,
-                                            PduComPrimitiveStatus::PduCopstCancelled,
-                                            entry.cop_tag,
-                                        )
-                                        .await;
-                                    }
-                                    return ReceivePhaseOutcome::Terminal;
+                                    // The caller emits the CANCELLED once its
+                                    // own cleanup is done (ADR-546).
+                                    return ReceivePhaseOutcome::Cancelled;
                                 }
                             }
                         }
@@ -18418,28 +18449,9 @@ async fn wait_for_expected_response_inner(
             (cancelled, stale, uudt_channel_id)
         };
         if was_cancelled {
-            // First-wins through `primitives`, the same discriminator every
-            // other CANCELLED emitter uses: CancelComPrimitive left the
-            // entry in place, so this remove normally succeeds and this pass
-            // emits the one CANCELLED. A concurrent teardown
-            // (`cancel_link_cops` / `cancel_held_tx_items`) that already
-            // removed the entry has already emitted it -- skip, never
-            // duplicate.
-            let queue_target = resolve_queue_target(&ctx.logical_links, cll_handle).await;
-            let mut prims = ctx.primitives.lock().await;
-            if let Some(entry) = prims.remove(&cop_handle) {
-                send_cop_status(
-                    &ctx.subscriptions,
-                    &ctx.service.terminal_cops,
-                    queue_target.as_ref(),
-                    cll_handle,
-                    cop_handle,
-                    PduComPrimitiveStatus::PduCopstCancelled,
-                    entry.cop_tag,
-                )
-                .await;
-            }
-            return ReceivePhaseOutcome::Terminal;
+            // The caller emits the CANCELLED once its own cleanup is done
+            // (ADR-546).
+            return ReceivePhaseOutcome::Cancelled;
         }
         if is_stale {
             // First-wins bail-out idiom (ADR-086): `cancel_link_cops` may

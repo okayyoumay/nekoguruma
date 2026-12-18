@@ -57,7 +57,7 @@ mod registration_stub;
 mod windows_service_support;
 
 use registration_stub::{AGENT_ID, honest, key_id, new_server};
-use windows_service_support::{enabled, run, secure_dir};
+use windows_service_support::{admin_only_dir, enabled, run, secure_dir};
 
 const SERVICE: &str = "ngr-agent";
 
@@ -410,9 +410,14 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
         output.split_whitespace().collect::<String>()
     };
     let base = installation_file::text("device", "http://127.0.0.1:1");
+    // A directory only the system and the administrators may change, holding another file.
+    let other = root.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("notes.txt"), "").unwrap();
+    admin_only_dir(&other);
     let words = refused(
-        &installation_file::text_with_lock_dir("device", "http://127.0.0.1:1", &probe),
-        "the probe's files",
+        &installation_file::text_with_lock_dir("device", "http://127.0.0.1:1", &other),
+        "a directory holding another file",
     );
     assert!(words.contains("notalockfile"), "{words}");
     let foreign = root.join("foreign");

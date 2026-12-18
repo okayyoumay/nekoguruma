@@ -92,6 +92,8 @@ pub mod runner;
 pub mod send_receive;
 pub mod server_http;
 pub mod service;
+#[cfg(windows)]
+mod session_end;
 pub mod state;
 pub mod upload_ledger;
 pub mod uploader;

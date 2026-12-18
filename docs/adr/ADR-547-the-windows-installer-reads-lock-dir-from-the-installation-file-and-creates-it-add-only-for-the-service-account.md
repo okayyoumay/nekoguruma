@@ -2,9 +2,10 @@
 
 **Date:** 2026-12-18
 **Status:** Accepted
-**Affects:** design 6.7, 8.8; `packaging/windows/ngr-agent.ps1` (`Get-LockDir`, `Assert-LockDir`,
+**Affects:** design 6.7, 8.8; `packaging/windows/ngr-agent.ps1` (`Get-LockDir`, `Get-ServiceSid`, `Assert-LockDir`,
 `New-LockDirectory`, `-Install`, `-Uninstall -Purge`), `crates/agent/docs/ngr-agent.md`,
-`crates/agent/tests/windows_installer.rs`
+`crates/agent/tests/windows_installer.rs`; supersedes the Consequence of ADR-545 that the installed
+`lock_dir` is not part of the script
 
 ## Context
 
@@ -32,9 +33,11 @@ and nothing more, and what the installer does with a directory that already exis
    full control; `NT SERVICE\ngr-agent` may list the directory, add files to it, read
    attributes, traverse it and read its ACL, and gets read access to the files in it, through an
    entry that applies only to them. It has no right to delete or replace a file, add a
-   subdirectory or change the ACL. The guards need no more: they create a missing lock file,
-   and then open it read-only. A file the account creates is its own (ADR-540), and it can write
-   the file through the handle that created it. This is the Windows counterpart of the Linux
+   subdirectory or change the directory's ACL. An OWNER RIGHTS entry, also for the files only,
+   limits the owner of a file to reading it, so the account cannot change the ACL of a file it
+   created and then delete it. The guards need no more: they create a missing lock file, and
+   then open it read-only. A file the account creates is its own (ADR-540), and it can write the
+   file through the handle that created it. This is the Windows counterpart of the Linux
    device-mode `1770` mode with the sticky bit, and it passes ADR-535's container rule, which
    accepts add rights for accounts other than the system's.
 3. **Each missing directory above it is created as a system directory.** It gets the same ACL as
@@ -42,13 +45,25 @@ and nothing more, and what the installer does with a directory that already exis
    the root's entry that lets authenticated users modify subfolders, which the agent refuses. An
    existing directory above it is left as it is: the agent's own check refuses it if a regular
    user can change it.
-4. **An existing lock directory is taken only when it holds nothing but lock files.** The names
-   are those the guards create: `vci-*.lock`, `vehicle-*.lock` and `reprogramming.lock`, as
-   regular files. Its ACL is replaced, which a mistyped path naming a directory with other
-   content must not get, so the installer refuses such a directory, and a link, before it changes
-   anything. An earlier installation's lock files stay and are reset to inherit the new ACL.
-5. **`-Uninstall -Purge` removes the lock directory while it holds lock files only.** Otherwise
-   it warns and keeps the directory. The directories above it stay.
+4. **An existing lock directory is taken only when no regular user made it or anything in it.**
+   Before the installer changes anything, the directory must be owned by SYSTEM or the
+   Administrators group, not be a link, and hold only lock files, by the names the guards create
+   (`vci-*.lock`, `vehicle-*.lock`, `reprogramming.lock`), as regular files owned by SYSTEM,
+   the Administrators group or the service's account. A user who created the directory could
+   keep a handle that may change its ACL after the installer replaced it, and a user's file in it
+   would be kept with that user as owner. A mistyped path naming a directory with other content
+   must not get the new ACL. Missing directories above a missing lock directory must end at an
+   existing directory. The path may not overlap the directories the installer makes for other
+   files (the program directory, its run directory, the service account's state) or contain the
+   installation file's directory. The directory itself is checked again after the service is
+   created: a lock directory that was missing must still be missing (the installer creates it
+   without taking over an existing one), and an existing one is checked again once its new ACL
+   bars regular users. Only then are the lock files in it reset to inherit the new ACL. Every
+   `icacls` call on it acts on a link itself, not on its target. An earlier installation's lock
+   files stay.
+5. **`-Uninstall -Purge` removes the lock directory while it passes the same check.** Otherwise it
+   warns and keeps the directory. The directories above it stay. When the installed file's
+   `lock_dir` cannot be read, the file stays too, so the directory is not lost.
 6. **The script writes no `lock_owners`.** It installs only the device-mode service, which is
    one account. Agents of several accounts sharing a lock directory are a user-mode
    installation, which the script does not make.
@@ -59,6 +74,8 @@ and nothing more, and what the installer does with a directory that already exis
   other escapes, in a table or as a UNC path is refused at install time, although the agent
   would accept some of these forms; the administrator rewrites the line.
 - A lock directory on a network share cannot be installed by the script.
+- The service account's SID is computed from the service's name (S-1-5-80 and the SHA-1 of the
+  upper-case name), since the account does not resolve before the service exists.
 - The installer checks the directories above the lock directory only for existence. An unsafe
   existing one shows when the agent starts, as on Linux.
 - Only the device-mode service's account can create lock files in the directory. A user-mode

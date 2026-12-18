@@ -731,19 +731,27 @@ empty; the directories above the lock directory stay. The script installs nothin
 creates it, since the agent never does ("Job guards" below, ADR-532). It reads the key from the
 file before it changes anything, in the forms a path is written in: a one-line literal string
 (`lock_dir = 'C:\ProgramData\nekoguruma-locks'`) or a one-line basic string whose only escapes
-are `\\` and `\"`, at the top level of the file. Any other form of the key is refused, and so is a
-path that is not on a local drive (`C:\...`) or has a `..` component. An existing path must be a
-directory, not a link, holding nothing but lock files (`vci-*.lock`, `vehicle-*.lock`,
-`reprogramming.lock`): an earlier installation's are kept, and anything else (a mistyped path) is
-refused, since the directory's ACL is replaced. Each missing directory above it is made with the
-ACL of `%ProgramData%\nekoguruma` above; an existing one is left as it is, and the agent refuses
-the lock directory when a regular user can change a directory above it. The lock directory is
-owned by the Administrators group and has no inherited entry: SYSTEM and the Administrators
-group may change it, and `NT SERVICE\ngr-agent` may list it, add files to it and read the files
-in it, but not delete or replace one or add a subdirectory, the counterpart of the Linux
-`1770` mode with the sticky bit. A file the account adds is its own, which the job guards
-trust (ADR-540), and lock files already in it take the new ACL. The device-mode service is the
-one account, so the script writes no `lock_owners`.
+are `\\` and `\"`, at the top level of the file. Any other form of the key is refused, and so is
+a path that is not on a local drive (`C:\...`), has a `..` component, overlaps
+`%ProgramFiles%\nekoguruma`, the run directory or the service account's state, or contains
+`%ProgramData%\nekoguruma`. Also before any change, a missing path needs an existing directory
+above it, and an existing one must be a directory, not a link, owned by SYSTEM or the
+Administrators group, holding nothing but lock files (`vci-*.lock`, `vehicle-*.lock`,
+`reprogramming.lock`) owned by SYSTEM, the Administrators group or `NT SERVICE\ngr-agent`: an
+earlier installation's are kept, and a directory or file a regular user made (which that user
+could still change) or anything else (a mistyped path, whose ACL must not be replaced) is
+refused. Each missing directory above it is made with the ACL of `%ProgramData%\nekoguruma`
+above; an existing one is left as it is, and the agent refuses the lock directory when a regular
+user can change a directory above it. A missing lock directory is created only if it is still
+missing when the service exists; an existing one is checked again once its new ACL is set, and
+its lock files then take that ACL. The lock directory is owned by the Administrators group and
+has no inherited entry: SYSTEM and the Administrators group may change it, and
+`NT SERVICE\ngr-agent` may list it, add files to it and read the files in it, but not write or
+delete another's file, delete its own (an OWNER RIGHTS entry limits a file's owner to reading
+it) or add a subdirectory, the counterpart of the Linux `1770` mode with the sticky bit. A file
+the account adds is its own, which the job guards trust (ADR-540). The device-mode service is the
+one account, so the script writes no `lock_owners`. `-Uninstall -Purge` keeps `agent.toml` when
+its `lock_dir` can no longer be read, so the directory is not lost.
 
 `-ServiceEnvironment NAME=value` sets the service's environment; it is for testing a debug
 agent, which selects the DPAPI store only through `NGR_AGENT_KEY_STORE`. `crates/agent/tests/packaging.rs`

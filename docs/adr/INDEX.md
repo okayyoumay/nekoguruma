@@ -534,7 +534,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-542](ADR-542-the-template-cluster-is-keyed-without-running-initdb.md) | The Template Cluster Is Keyed Without Running `initdb` | Accepted | `crates/ngr-server-harness`, `crates/server/tests/postgres/`; refines ADR-529 item 1 |
 | [ADR-543](ADR-543-connect-runs-under-the-windows-service-control-manager-with-service.md) | `connect` Runs Under the Windows Service Control Manager With `--service` | Accepted (Decision items 1 and 2 extended to `identity` and `register` by ADR-544) | design 5.5, 6.5, `crates/agent` (`main.rs`, `service.rs`, `connect.rs`, `docs/ngr-agent.md`), `crates/agent/tests/windows_service_connect.rs`, `ci.yml` |
 | [ADR-544](ADR-544-identity-and-register-run-once-as-the-windows-service-with-service.md) | `identity` and `register` Run Once as the Windows Service With `--service` | Accepted | design 6.5, 6.7, `crates/agent` (`main.rs`, `service.rs`, `service/output.rs`, `docs/ngr-agent.md`), `crates/agent/tests/windows_service_register.rs`, `ci.yml` |
-| [ADR-545](ADR-545-the-windows-installer-is-a-powershell-script-that-runs-the-service-once-for-identity-and-register.md) | The Windows Installer Is a PowerShell Script That Runs the Service Once for `identity` and `register` | Accepted | design 6.7, `packaging/windows/ngr-agent.ps1`, `crates/agent/docs/ngr-agent.md`, `crates/agent/tests/packaging.rs`, `crates/agent/tests/windows_installer.rs`, `ci.yml` |
+| [ADR-545](ADR-545-the-windows-installer-is-a-powershell-script-that-runs-the-service-once-for-identity-and-register.md) | The Windows Installer Is a PowerShell Script That Runs the Service Once for `identity` and `register` | Accepted (the Consequence that the installed `lock_dir` is not part of the script superseded by ADR-547) | design 6.7, `packaging/windows/ngr-agent.ps1`, `crates/agent/docs/ngr-agent.md`, `crates/agent/tests/packaging.rs`, `crates/agent/tests/windows_installer.rs`, `ci.yml` |
 | [ADR-546](ADR-546-a-cancel-seen-in-a-receive-phase-is-reported-after-the-primitives-cleanup.md) | A Cancel Seen in a Receive Phase Is Reported After the Primitive's Cleanup | Accepted | `j2534-0404-service` events; extends ADR-528 and ADR-180 Decisions 9 and 10 |
 | [ADR-547](ADR-547-the-windows-installer-reads-lock-dir-from-the-installation-file-and-creates-it-add-only-for-the-service-account.md) | The Windows Installer Reads `lock_dir` From the Installation File and Creates It Add-Only for the Service Account | Accepted | design 6.7, 8.8, `packaging/windows/ngr-agent.ps1`, `crates/agent/docs/ngr-agent.md`, `crates/agent/tests/windows_installer.rs` |
 
@@ -877,7 +877,7 @@ the predecessor repository these ADRs came from.
 - ADR-537
 - ADR-543 (Decision items 1 and 2 extended to `identity` and `register` by ADR-544)
 - ADR-544
-- ADR-545
+- ADR-545 (the Consequence that the installed `lock_dir` is not part of the script superseded by ADR-547)
 - ADR-547
 
 ### vci-service-manager Process Startup

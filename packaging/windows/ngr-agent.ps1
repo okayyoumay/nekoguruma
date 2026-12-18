@@ -265,7 +265,8 @@ public static class NgrServiceManager {
     }
 
     // Asks a running service to stop; a service already stopped is left as it is, and one that
-    // accepts no stop now (starting, stopping, or a one-shot run) is left to end by itself.
+    // accepts no stop now (starting, stopping, or a one-shot run) is left as it is: the caller
+    // asks again while it waits (Wait-Stopped -Stop).
     public static void Stop(string name) {
         IntPtr service = Open(name);
         try {
@@ -362,11 +363,18 @@ function Get-CommandLine([string[]] $Arguments) {
 }
 
 # Waits until the service is stopped and its process has ended, so its files can be removed.
-function Wait-Stopped([int] $Seconds) {
+# With -Stop it asks for the stop whenever the service runs and accepts one, so a service that was
+# still starting is asked again once it runs; a service that is stopping, or a one-shot run that
+# accepts no stop, is only waited for.
+function Wait-Stopped([int] $Seconds, [switch] $Stop) {
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ($true) {
         $status = [NgrServiceManager]::Status($ServiceName)
         if ($status.CurrentState -eq 1) { break }
+        # SERVICE_RUNNING, SERVICE_ACCEPT_STOP
+        if ($Stop -and $status.CurrentState -eq 4 -and ($status.ControlsAccepted -band 1)) {
+            [NgrServiceManager]::Stop($ServiceName)
+        }
         if ((Get-Date) -gt $deadline) { throw "the service $ServiceName did not stop" }
         Start-Sleep -Milliseconds 200
     }
@@ -460,8 +468,7 @@ function Register-Agent {
     [NgrServiceManager]::SetRecovery($ServiceName, $false, 0, 0)
     [NgrServiceManager]::SetAutoStart($ServiceName, $false)
     if ($Replace) {
-        [NgrServiceManager]::Stop($ServiceName)
-        Wait-Stopped ($OneShotWaitSeconds + 60) | Out-Null
+        Wait-Stopped ($OneShotWaitSeconds + 60) -Stop | Out-Null
     }
     New-RunDirectory
     try {
@@ -484,8 +491,7 @@ function Register-Agent {
 function Uninstall-Agent {
     if ([NgrServiceManager]::Exists($ServiceName)) {
         [NgrServiceManager]::SetRecovery($ServiceName, $false, 0, 0)
-        [NgrServiceManager]::Stop($ServiceName)
-        Wait-Stopped ($OneShotWaitSeconds + 60) | Out-Null
+        Wait-Stopped ($OneShotWaitSeconds + 60) -Stop | Out-Null
         [NgrServiceManager]::Delete($ServiceName)
     }
     # The agent finds its workers in a `workers` directory beside it, which goes with it.

@@ -233,7 +233,7 @@ What the installation decides for this device (design 6.2, 6.5, 6.7; ADR-494) is
 | `distribution_root_pem` | Required: one P-256 public key in SPKI PEM form (design 11.1). Parsed only, its fingerprint is logged, and the agent holds the parsed key; nothing verifies against it before M6 |
 | `profile` | Optional: `local` (the default); `standard` is refused until it exists. Recorded and logged only, since `local` is the one profile that exists |
 | `startup` | Optional: `explicit` or `auto`; `auto` for a device and `explicit` for a user by default; `explicit` with `device` is refused. The agent only logs it: the start-up artifacts act on it (design 6.5) |
-| `lock_dir` | Optional: an absolute path with no `..` component. When set, `run`, `identify` and `connect` take their VCI locks and the reprogramming slot in it; it must already be a directory, which the installer creates and the agent never does, owned by the system under directories no regular user can change ("Lock directory" under "Job guards", ADR-532, ADR-535) |
+| `lock_dir` | Optional: an absolute path with no `..` component. When set, `run`, `identify` and `connect` take their VCI locks and the reprogramming slot in it; it must already be a directory, which the installation creates and the agent never does (the Linux steps under "Installation (Linux)" do; the Windows script does not), owned by the system under directories no regular user can change ("Lock directory" under "Job guards", ADR-532, ADR-535) |
 | `lock_owners` | Optional: an array of strings, each a decimal uid on Unix or a SID (`S-1-...`) on Windows. The accounts, besides the system's and the agent's own, that may own a lock file in the lock directory: list every account an agent of the device runs as. A value of another form is refused when the file is read ("Lock file owners" under "Job guards", ADR-540) |
 
 An unknown key is refused. The first problem found decides, in a fixed order: the syntax, an unknown key, then `mode`, `server_url`, `distribution_root_pem`, `profile`, `startup`, `lock_dir` and `lock_owners`.
@@ -2508,7 +2508,7 @@ is resolved, not on each take. Without a `lock_dir`, the default is `locks` in t
 (ADR-511 item 12), the account's own, made private to the account when missing, so agents of
 one mode on a device share it and a device-mode service and a user-mode run do not. A debug
 build's `--locks` replaces either for `run` and `identify`. A device whose agents run as several
-users names a directory shared by all of them in `lock_dir`, prepared by the installer: writable
+users names a directory shared by all of them in `lock_dir`, prepared by the installation: writable
 by all of them, with the sticky bit (or an equivalent ACL) so that no user can delete another's
 lock files (ADR-257), readable by every agent user (the per-vehicle lock lists it) and, on Unix,
 supporting hard links, with which the guards create their files (ADR-262). Each of

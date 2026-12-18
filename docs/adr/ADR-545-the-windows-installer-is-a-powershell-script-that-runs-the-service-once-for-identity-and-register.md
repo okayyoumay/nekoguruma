@@ -1,7 +1,7 @@
 # ADR-545: The Windows Installer Is a PowerShell Script That Runs the Service Once for `identity` and `register`
 
 **Date:** 2026-12-18
-**Status:** Accepted (the Consequence that the installed `lock_dir` is not part of the script superseded by ADR-547)
+**Status:** Accepted (the Consequence that the installed `lock_dir` is not part of the script superseded by ADR-547; the one that a user-mode installation is not, by ADR-549)
 **Affects:** design 6.7, `packaging/windows/ngr-agent.ps1`, `crates/agent/docs/ngr-agent.md`, `crates/agent/tests/packaging.rs`, `crates/agent/tests/windows_installer.rs`, `.github/workflows/ci.yml` (the Windows service test step); builds on ADR-543 and ADR-544
 
 ## Context

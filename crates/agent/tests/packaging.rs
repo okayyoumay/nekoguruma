@@ -237,13 +237,25 @@ enum Word {
 /// The elements of the array literal that starts with `@('<first>'` in `script`, which may span
 /// lines; `None` when there is none or more than one.
 fn script_array(script: &str, first: &str) -> Option<Vec<Word>> {
-    let start = format!("@('{first}'");
-    let mut found = script.match_indices(&start);
+    array_after(script, &format!("@('{first}'"), 2)
+}
+
+/// The elements of the array literal assigned by the script's `$<name> = @(...)`; `None` when
+/// there is none or more than one.
+fn script_variable_array(script: &str, name: &str) -> Option<Vec<Word>> {
+    let start = format!("${name} = @(");
+    array_after(script, &start, start.len())
+}
+
+/// The elements of the one array literal whose text starts with `start`, `skip` bytes after the
+/// start of which its first element begins.
+fn array_after(script: &str, start: &str, skip: usize) -> Option<Vec<Word>> {
+    let mut found = script.match_indices(start);
     let (at, _) = found.next()?;
     if found.next().is_some() {
         return None;
     }
-    let body = &script[at + 2..];
+    let body = &script[at + skip..];
     let body = &body[..body.find(')')?];
     body.split(',')
         .map(str::trim)
@@ -285,7 +297,7 @@ fn the_windows_installer_runs_the_agents_service_command_lines() {
     );
     // ADR-543: the device-mode service.
     assert_eq!(
-        script_array(&script, "connect"),
+        script_variable_array(&script, "ConnectArguments"),
         Some(text(&["connect", "--mode", "device", "--service"]))
     );
     // ADR-544: the one-shot runs, each with an absolute --output in the run directory.
@@ -305,6 +317,40 @@ fn the_windows_installer_runs_the_agents_service_command_lines() {
     assert!(
         script.contains("if ($Replace) { $arguments += '--replace' }"),
         "-Replace does not add --replace to the register run"
+    );
+}
+
+/// The user-mode login entry on Windows (design 6.5, ADR-549) runs the command the Linux user unit
+/// runs at login, from a `Run` value under HKLM, so it starts in every user's session.
+#[test]
+fn the_windows_login_entry_starts_the_user_mode_agent_as_the_linux_user_unit_does() {
+    let script = packaging(INSTALLER);
+    let words =
+        script_variable_array(&script, "UserConnectArguments").expect("the user-mode command line");
+    let arguments: Vec<String> = words
+        .iter()
+        .map(|word| match word {
+            Word::Text(text) => text.clone(),
+            Word::Var(name) => panic!("the user-mode command line names ${name}"),
+        })
+        .collect();
+    let unit = section(&packaging("systemd/user/ngr-agent.service"), "Service");
+    let exec_start = values_of(&unit, "ExecStart");
+    let unit_arguments: Vec<&str> = exec_start
+        .first()
+        .expect("the user unit's ExecStart=")
+        .split_whitespace()
+        .skip(1)
+        .collect();
+    assert_eq!(arguments, unit_arguments);
+    assert_eq!(
+        script_value(&script, "RunKey"),
+        Some(r"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run")
+    );
+    assert_eq!(script_value(&script, "RunValueName"), Some("ngr-agent"));
+    assert!(
+        script.contains("-Value (Get-CommandLine $UserConnectArguments)"),
+        "the Run value is not the installed binary with the user-mode command line"
     );
 }
 
@@ -347,7 +393,12 @@ fn the_windows_installers_command_lines_parse() {
         }
     };
     for first in ["connect", "identity", "register"] {
-        let words = script_array(&script, first).expect("the command's array");
+        let words = if first == "connect" {
+            script_variable_array(&script, "ConnectArguments")
+        } else {
+            script_array(&script, first)
+        }
+        .expect("the command's array");
         let arguments: Vec<String> = words
             .iter()
             .map(|word| match word {

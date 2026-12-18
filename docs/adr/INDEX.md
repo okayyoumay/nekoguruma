@@ -170,7 +170,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-177](ADR-177-j2534-2-analog-inputs-phase15.md) | SAE J2534-2 Analog Inputs — Phase 15 | Accepted (analog_sample_rate's request-field mechanism superseded by ADR-178 — re-expressed as the CP_AnalogSampleRate ComParam, staged via SetComParam, resolved at ConnectComLogicalLink time; Consequences' remaining-parameters access-path residual closed by ADR-216; every other Decision item remains in force) | `vci-service-interface` proto, `j2534-0404-service` resources/names/rpc_link/rpc_misc, `j2534-0404-mock` |
 | [ADR-178](ADR-178-freeze-j2534-2-dpdu-interface.md) | Freeze the J2534-2 D-PDU Proto Interface — Revert Additions Since ADR-105 | Accepted | `vci-service-interface` proto, `j2534-0404-service` resources/names/rpc_link/rpc_misc/rpc_primitive/comparam_support/service_params, `j2534-0404-mock` |
 | [ADR-179](ADR-179-j2534-2-j1939-phase5.md) | SAE J2534-2 SAE J1939 Protocol — Phase 5 | Accepted (Decision 3's claim-registration atomicity/timeout-cancel mechanism and optional-CoptStartcomm-message scoping superseded by ADR-180) | `j2534-0404-service` protocol/resources/names/comparam_support/comparam_defaults/comparam_id/service_params/rpc_link/rpc_primitive/events/events_rx_routing/tx_header, `j2534-0404/src/lib.rs`, `j2534-0404-mock` |
-| [ADR-180](ADR-180-j1939-claim-registration-atomicity.md) | SAE J1939 Claim Registration Atomicity, Timeout Cancellation, and Post-Claim Optional StartComm Message | Accepted (Decision 24's pending-stop check applies only to the spontaneous reclaim, ADR-536) | `j2534-0404-service` events_j1939_claim/events |
+| [ADR-180](ADR-180-j1939-claim-registration-atomicity.md) | SAE J1939 Claim Registration Atomicity, Timeout Cancellation, and Post-Claim Optional StartComm Message | Accepted (Decision 24's pending-stop check applies only to the spontaneous reclaim, ADR-536; a mid-receive cancel's CANCELLED follows Decision 9's cleanup, ADR-546) | `j2534-0404-service` events_j1939_claim/events |
 | [ADR-181](ADR-181-w-timer-comparam-min-max-collision.md) | CP_W1-W4 Min/Max ComParam Storage-Key Collision Fix | Accepted | `j2534-0404-service` service_params/names/comparam_id/comparam_defaults/comparam_support |
 | [ADR-182](ADR-182-cp-cyclic-resp-timeout-finite-receive-only-scope.md) | Widen `CP_CyclicRespTimeout` and Tier-2 Detachment to Finite-`N` Created-Receive-Only COPs | Accepted (narrowly supersedes ADR-100 Decision §4's `-1`-only scope and Stage 3 boundary) | `j2534-0404-service` service, service/events, service/service_params, docs |
 | [ADR-183](ADR-183-uart-echo-byte-numreceivecycles-gating.md) | UART Echo Byte's Legacy 5-Baud-Init Path Gains NumReceiveCycles Gating | Accepted (narrows ADR-076's legacy-path unconditional key-byte delivery for `PROTOCOL_UART_ECHO_BYTE_PS`; amends ADR-170 Decision 8) | `j2534-0404-service` rpc_primitive, service, docs |
@@ -517,7 +517,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-525](ADR-525-three-cosmetic-lints-are-adopted-after-stage-3.md) | Three Cosmetic Lints Are Adopted After Stage 3 | Accepted | `Cargo.toml` (`[workspace.lints]`); ADR-502 |
 | [ADR-526](ADR-526-begin-replaces-an-open-upload-of-another-declaration.md) | Begin Replaces an Open Upload of Another Declaration | Accepted (items 1 and 3 hold below the cap of ADR-531: a job's generation starts at most 8 uploads of a kind) | design 5.2, 14.3, `crates/server` (`uploads.rs`), `api/openapi.yaml`, `db/README.md`; amends ADR-493 items 3, 15, 17 and 30, ADR-508 item 3 |
 | [ADR-527](ADR-527-approved-codeql-dismissals-go-through-a-workflow.md) | Approved CodeQL Dismissals Go Through a Workflow, and Won't Fix Stays Manual | Accepted | `.github/workflows/codeql-alert-dismiss.yml`, `.claude/skills/codeql-alerts` |
-| [ADR-528](ADR-528-a-cancelled-executing-primitive-stops-at-its-next-wait-and-writes-nothing-more.md) | A Cancelled Executing Primitive Stops at Its Next Wait and Writes Nothing More | Accepted (the last Consequence superseded by ADR-536, which also settles the transmit-buffer question) | `j2534-0404-service` events, rpc_primitive; extends ADR-053; corrects a note of ADR-087 |
+| [ADR-528](ADR-528-a-cancelled-executing-primitive-stops-at-its-next-wait-and-writes-nothing-more.md) | A Cancelled Executing Primitive Stops at Its Next Wait and Writes Nothing More | Accepted (the last Consequence superseded by ADR-536, which also settles the transmit-buffer question; a receive phase's CANCELLED is sent by its caller after the primitive's cleanup, ADR-546) | `j2534-0404-service` events, rpc_primitive; extends ADR-053; corrects a note of ADR-087 |
 | [ADR-529](ADR-529-the-database-tests-copy-a-template-cluster-made-once-per-installation.md) | The Database Tests Copy a Template Cluster Made Once per Installation | Accepted (items 1 and 3 refined by ADR-530: the template has 1 MB WAL segments and only the `postgres` database; item 1's key refined by ADR-542) | `crates/ngr-server-harness`, `crates/server/tests/postgres/`; refines ADR-458 item 9 |
 | [ADR-530](ADR-530-the-template-cluster-holds-only-the-postgres-database-with-1-mb-wal-segments.md) | The Template Cluster Holds Only the `postgres` Database, with 1 MB WAL Segments | Accepted | `crates/ngr-server-harness`, `crates/server/tests/postgres/`; refines ADR-529 items 1 and 3 |
 | [ADR-531](ADR-531-a-job-generation-starts-at-most-8-uploads-of-a-kind.md) | A Job's Generation Starts at Most 8 Uploads of a Kind | Accepted | design 14.3, `crates/server` (`uploads.rs`), `db/`, `api/openapi.yaml`; amends ADR-526 items 1 and 3 |
@@ -535,6 +535,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-543](ADR-543-connect-runs-under-the-windows-service-control-manager-with-service.md) | `connect` Runs Under the Windows Service Control Manager With `--service` | Accepted (Decision items 1 and 2 extended to `identity` and `register` by ADR-544) | design 5.5, 6.5, `crates/agent` (`main.rs`, `service.rs`, `connect.rs`, `docs/ngr-agent.md`), `crates/agent/tests/windows_service_connect.rs`, `ci.yml` |
 | [ADR-544](ADR-544-identity-and-register-run-once-as-the-windows-service-with-service.md) | `identity` and `register` Run Once as the Windows Service With `--service` | Accepted | design 6.5, 6.7, `crates/agent` (`main.rs`, `service.rs`, `service/output.rs`, `docs/ngr-agent.md`), `crates/agent/tests/windows_service_register.rs`, `ci.yml` |
 | [ADR-545](ADR-545-the-windows-installer-is-a-powershell-script-that-runs-the-service-once-for-identity-and-register.md) | The Windows Installer Is a PowerShell Script That Runs the Service Once for `identity` and `register` | Accepted | design 6.7, `packaging/windows/ngr-agent.ps1`, `crates/agent/docs/ngr-agent.md`, `crates/agent/tests/packaging.rs`, `crates/agent/tests/windows_installer.rs`, `ci.yml` |
+| [ADR-546](ADR-546-a-cancel-seen-in-a-receive-phase-is-reported-after-the-primitives-cleanup.md) | A Cancel Seen in a Receive Phase Is Reported After the Primitive's Cleanup | Accepted | `j2534-0404-service` events; extends ADR-528 and ADR-180 Decisions 9 and 10 |
 
 ## Status Legend
 
@@ -578,15 +579,16 @@ the predecessor repository these ADRs came from.
 - ADR-128
 - ADR-140
 - ADR-143
-- ADR-180 (Decision 24's pending-stop check applies only to the spontaneous reclaim, ADR-536)
+- ADR-180 (Decision 24's pending-stop check applies only to the spontaneous reclaim, ADR-536; a mid-receive cancel's CANCELLED follows Decision 9's cleanup, ADR-546)
 - ADR-182
 - ADR-204 (`cop_tag` added to `StartComPrimitiveRequest`/`EventItem`)
 - ADR-205 (hardens ADR-204's `cop_tag` correctness invariant: capture at liveness, never look up at emission; Decision item 1's operational definition sharpened, round 5, to also cover the entry-absence-flattened-into-tag-absence idiom and checking liveness after an irreversible side effect)
-- ADR-528 (the last Consequence superseded by ADR-536, which also settles the transmit-buffer question)
+- ADR-528 (the last Consequence superseded by ADR-536, which also settles the transmit-buffer question; a receive phase's CANCELLED is sent by its caller after the primitive's cleanup, ADR-546)
 - ADR-536 (Decision item 2's TP2.0 broadcast-periodic exception and item 4 superseded by ADR-538: the completed stop stops and cancels it too, and a start it marked is not reserved)
 - ADR-538
 - ADR-539 (superseded by ADR-541)
 - ADR-541
+- ADR-546
 
 ### Response Matching & Binding
 - ADR-003

@@ -1738,6 +1738,28 @@ impl MockBackdoor {
         }
     }
 
+    /// Makes the mock's next `IOCTL_STOP_REPEAT_MESSAGE`, on any channel,
+    /// wait `hold_ms` before it removes the slot, so a test can see what a
+    /// client observes while a stop is in progress.
+    pub(crate) fn hold_next_stop_repeat_message(&self, hold_ms: u32) {
+        // SAFETY: The mock exports `__mock_hold_next_stop_repeat_message` with exactly the
+        // signature of the `Symbol` type requested here (checked against the mock's definition). It
+        // stores the hold for the next stop and returns `STATUS_NOERROR`. `self.lib` keeps the mock
+        // loaded, and the `Symbol` borrows it, so the library outlives the call; the mock keeps its
+        // state behind a mutex, so the call needs no other synchronisation.
+        unsafe {
+            let f: Symbol<unsafe extern "system" fn(u32) -> c_long> = self
+                .lib
+                .get(b"__mock_hold_next_stop_repeat_message\0")
+                .expect("__mock_hold_next_stop_repeat_message should be exported");
+            let rc = f(hold_ms);
+            assert_eq!(
+                rc, NC,
+                "__mock_hold_next_stop_repeat_message should succeed"
+            );
+        }
+    }
+
     /// Forces every subsequent `PassThruIoctl(IOCTL_STOP_REPEAT_MESSAGE)`
     /// call, on every channel, to fail with `code` instead of its normal
     /// success/`ERR_INVALID_MSG_ID` behavior -- lets tests exercise

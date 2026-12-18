@@ -151,9 +151,10 @@ All back-door functions are exported with C ABI using the `__mock_` prefix. They
 
 | Function | Description |
 |----------|-------------|
-| `__mock_reset()` | Reset all mock state: channels, counters, error string, the `__mock_set_max_channels` cap (back to unlimited), and the `__mock_set_fast_init_error` override (back to none). Call between tests. |
+| `__mock_reset()` | Reset all mock state: channels, counters, error string, the `__mock_set_max_channels` cap (back to unlimited), the `__mock_set_fast_init_error` override (back to none), and an armed `__mock_hold_next_stop_repeat_message` hold. Call between tests. |
 | `__mock_set_max_channels(limit)` | Cap the number of simultaneously open channels; `PassThruConnect` returns `ERR_EXCEEDED_LIMIT` once `limit` channels are open. `limit = 0` removes the cap. Used to simulate a device that cannot hold an `ISO15765` and a companion `CAN` channel open at once, for `j2534-0404-service`'s `can_channel_mode = "auto"` capability probing (ADR-047). |
 | `__mock_set_fast_init_error(code)` | Force every subsequent `IOCTL_FAST_INIT` call, on every channel, to fail with the raw J2534 error `code` instead of its normal behavior. `code == STATUS_NOERROR` (`0`) clears the override (the default after `__mock_reset`), mirroring `__mock_set_max_channels`'s `limit = 0` convention. Used to simulate a failing fast-init (`PduErrEvtInitError` / temp-param revert / `PduCopstFinished` in `j2534-0404-service`, ADR-077) without a real adapter. |
+| `__mock_hold_next_stop_repeat_message(hold_ms)` | Make the next `IOCTL_STOP_REPEAT_MESSAGE`, on any channel, wait `hold_ms` before it removes the slot; the slot stays live, and the mock's state readable, while it waits. `hold_ms = 0` clears an armed hold. Used by `j2534-0404-service`'s J1939 test that a cancelled CoptStartcomm's `PduCopstCancelled` follows the stop of its repeat slots (ADR-546). |
 
 ### Call Counters
 

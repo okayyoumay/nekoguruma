@@ -3370,6 +3370,11 @@ async fn cancelling_the_optional_startcomm_message_after_a_successful_claim_stop
         "sanity: the slot should be live immediately after START"
     );
 
+    // The stop of the slot takes 300 ms, as on a slow adapter: the
+    // CANCELLED below must still find the slot stopped (ADR-546), whichever
+    // runs first.
+    server.backdoor.hold_next_stop_repeat_message(300);
+
     // Cancel as soon as the transmit is observed -- see the sibling test's
     // own comment on why `CP_P2Max` cannot be extended for J1939 here.
     client

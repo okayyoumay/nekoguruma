@@ -2245,6 +2245,13 @@ struct MockState {
     /// still alive and retransmitting, mirroring `stop_filter_error`'s
     /// convention.
     stop_repeat_message_error: Option<c_long>,
+    /// Milliseconds the next `PassThruIoctl(IOCTL_STOP_REPEAT_MESSAGE)` on
+    /// any channel waits, without the mock's lock, before it removes the
+    /// slot, set via `__mock_hold_next_stop_repeat_message` and taken by that
+    /// call. `None` (the default after `__mock_reset`) means no wait. Lets a
+    /// test see what a client observes while a slot's stop is still in
+    /// progress.
+    stop_repeat_message_hold_ms: Option<u32>,
     /// SAE J2534-2 clause 7 (Additional Channels, ADR-156 Decision 4/Phase
     /// 2b) capacity override, set via `__mock_set_chx_capacity`:
     /// `Some(count)` reports `count` as the `_CHx` capacity for EVERY
@@ -5229,10 +5236,16 @@ exported_fn!(PassThruIoctl(
             if let Some(code) = guard.stop_repeat_message_error {
                 return code;
             }
-            let channel = guard
-                .channels
-                .get_mut(&channel_id)
-                .expect("channel presence just confirmed above");
+            // `__mock_hold_next_stop_repeat_message`: the slot stays live
+            // while the call waits, as on a slow adapter.
+            if let Some(hold_ms) = guard.stop_repeat_message_hold_ms.take() {
+                drop(guard);
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(hold_ms)));
+                guard = state().lock().expect("mock state poisoned");
+            }
+            let Some(channel) = guard.channels.get_mut(&channel_id) else {
+                return err_channel();
+            };
             if channel.repeat_slots.remove(&msg_id).is_some() {
                 no_error()
             } else {
@@ -5637,6 +5650,17 @@ exported_fn!(
     } else {
         Some(code)
     };
+    no_error()
+});
+
+exported_fn!(
+    /// Makes the NEXT `PassThruIoctl(IOCTL_STOP_REPEAT_MESSAGE)`, on any
+    /// channel, wait `hold_ms` before it removes the slot; the slot stays
+    /// live, and the mock's state readable, while it waits. `hold_ms == 0`
+    /// clears an armed hold. Returns STATUS_NOERROR.
+    __mock_hold_next_stop_repeat_message(hold_ms: u32) -> c_long {
+    let mut guard = state().lock().expect("mock state poisoned");
+    guard.stop_repeat_message_hold_ms = (hold_ms != 0).then_some(hold_ms);
     no_error()
 });
 

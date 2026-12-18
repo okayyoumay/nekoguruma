@@ -785,7 +785,7 @@ A ComPrimitive (COP) is a single communication operation on a CLL.
 | RPC | Request | Response | Description |
 |-----|---------|----------|-------------|
 | `StartComPrimitive` | `StartComPrimitiveRequest` | `ComPrimitiveResponse` | Start a COP and return its handle |
-| `CancelComPrimitive` | `CancelComPrimitiveRequest` | `Response` | Request cancellation of a running COP. `Ok` means the request was accepted; the COP's end is its single `PDU_COPST_CANCELLED` status. An executing `j2534-0404-service` send-receive stops at its next wait and writes nothing more (ADR-528); `CoptStopcomm` is not cancellable (ADR-087) |
+| `CancelComPrimitive` | `CancelComPrimitiveRequest` | `Response` | Request cancellation of a running COP. `Ok` means the request was accepted; the COP's end is its single `PDU_COPST_CANCELLED` status. An executing `j2534-0404-service` send-receive stops at its next wait and writes nothing more (ADR-528); the CANCELLED follows the primitive's own cleanup (for a CoptStartcomm, the cancel of its J1939 claim, the stop of the repeat slots started under it and the revert of a temporary binding), and `GetStatus` answers `PDU_COPST_EXECUTING` until it is sent (ADR-546); `CoptStopcomm` is not cancellable (ADR-087) |
 
 **COP types** (`ComOperationType`):
 

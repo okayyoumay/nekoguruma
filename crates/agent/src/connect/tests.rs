@@ -877,3 +877,60 @@ fn a_missing_installed_lock_dir_ends_the_lookup_with_exit_1() {
     assert_eq!(error.exit(), Exit::CannotConnect);
     assert!(!dir.exists());
 }
+
+/// The end of the Windows session stops `connect`, and the window holds `WM_ENDSESSION` until the
+/// stop is done: the message returns only after `run_opened` has returned, which is when the
+/// session's Close and the waits for its tasks are over (design 6.5, ADR-548). Real time, since
+/// the message is sent from a thread of its own.
+#[cfg(windows)]
+#[tokio::test]
+#[expect(
+    unsafe_code,
+    reason = "the test sends the window the session-end message through user32"
+)]
+async fn the_end_of_the_windows_session_stops_and_is_held_until_the_stop_is_done() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        ENDSESSION_LOGOFF, SendMessageW, WM_ENDSESSION,
+    };
+
+    let log = Log::default();
+    let _guard = log.capture();
+    let key = existing_key();
+    let dirs = Dirs::new(&key);
+    let opened = dirs.open().unwrap();
+    let slot = Arc::new(Mutex::new(Some(key)));
+    let ledger = uploads_in(dirs.dir.path());
+    let session_end = crate::session_end::SessionEnd::watch().unwrap();
+    let address = session_end.window() as isize;
+    let logoff = isize::try_from(ENDSESSION_LOGOFF).unwrap();
+    let stop = super::windows_stop(std::future::pending(), session_end);
+    let held = std::time::Instant::now();
+    let end = tokio::task::spawn_blocking(move || {
+        // SAFETY: a window of this process, alive until the stop future is dropped; the message
+        // carries no pointer.
+        unsafe { SendMessageW(address as _, WM_ENDSESSION, 1, logoff) };
+        std::time::Instant::now()
+    });
+    let result = run_opened(
+        opened,
+        move || Ok(slot.lock().unwrap().take().unwrap()),
+        move |record, key| uploader::start(record, key, ledger),
+        |opened, key| start_session(opened, key, dirs.dir.path()),
+        STOP_BOUND,
+        stop,
+    )
+    .await;
+    let done = std::time::Instant::now();
+    assert!(result.is_ok(), "{result:?}");
+    let text = log.text();
+    assert_eq!(text.matches("uploader stopped").count(), 1, "{text}");
+    let returned = end.await.unwrap();
+    assert!(
+        returned >= done,
+        "WM_ENDSESSION returned before the stop was done, or the stop took longer than the wait"
+    );
+    assert!(
+        returned - held < crate::session_end::END_WAIT,
+        "WM_ENDSESSION was held past the wait"
+    );
+}

@@ -2,8 +2,9 @@
 
 **Date:** 2026-12-18
 **Status:** Accepted
-**Affects:** design 6.5; `crates/agent` (`session_end.rs`, `connect.rs`'s `stop_signal`, `Cargo.toml`'s
-`windows-sys` features, `docs/ngr-agent.md`), `crates/agent/src/control/tests.rs`
+**Affects:** design 6.5, 6.7; `crates/agent` (`session_end.rs`, `connect.rs`'s `stop_signal` and `windows_stop`, `Cargo.toml`'s
+`windows-sys` features, `main.rs`'s help, `docs/ngr-agent.md`), `crates/agent/src/control/tests.rs`,
+`crates/agent/src/connect/tests.rs`
 
 ## Context
 
@@ -32,7 +33,10 @@ pre-shutdown notification as a stop; this ADR is about every other run.
    consent and starts nothing, since another application may still cancel the logoff or shutdown
    and the session would then be closed for nothing. `WM_ENDSESSION` whose wParam is TRUE starts
    the same stop a signal causes; one whose wParam is FALSE (the end was cancelled) changes
-   nothing.
+   nothing. A close the Restart Manager asks for while the session goes on (an installer
+   replacing a file the agent holds, `ENDSESSION_CLOSEAPP` in lParam) arrives the same way and is
+   treated the same: the process is to end either way, and a Close is better than a cut
+   connection. An agent started at login then stays down until the next login or a manual start.
 3. **`WM_ENDSESSION` is held at most 4 seconds.** The window procedure returns once the stop is
    done or after 4 seconds, whichever comes first, so that Close 1001 is on the wire before
    Windows may end the process, and so that a stop that hangs does not keep Windows waiting past
@@ -49,8 +53,11 @@ pre-shutdown notification as a stop; this ADR is about every other run.
   4 seconds, which a live connection's Close does.
 - A job the user-mode agent is serving at the end of the session is left open, as with any other
   stop.
-- The core-windows job checks the window in-process: it finds the window among the top-level
-  windows, sends the two messages, and sees Close 1001 arrive at the test server and the message
-  held until the stop is done. A real logoff is not exercised by CI.
+- The core-windows job checks the window in-process. One test finds the window among the
+  top-level windows, sends it the two messages, checks that neither the query nor a cancelled end
+  starts a stop or is held, and sees the session it stops on the real end send Close 1001 to the
+  test server while the message is held. Another passes the stop future `stop_signal` builds to
+  the command's own steps and sees the message return only after they have returned. A real
+  logoff is not exercised by CI.
 - Starting the agent at login in user mode (the installer's login entry) is separate work; this
   decision applies to an agent started at login as much as to one started by hand.

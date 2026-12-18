@@ -12,6 +12,9 @@
 //!   may end the process once the message returns, so the hold gives the stop time to send its
 //!   Close. A `WM_ENDSESSION` whose wParam is FALSE (the end was cancelled) changes nothing.
 //!
+//! A close the Restart Manager asks for (`ENDSESSION_CLOSEAPP`) is a `WM_ENDSESSION` with wParam
+//! TRUE too, and stops the agent the same way.
+//!
 //! The window is top-level, not message-only: Windows broadcasts the session-end messages only to
 //! top-level windows. It is never shown.
 
@@ -35,8 +38,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW, WS_OVERLAPPED,
 };
 
-/// The longest `WM_ENDSESSION` is held for the stop (the maintainer's bound, ADR-548). Windows
-/// gives an application about 5 seconds before it offers to end it, so this stays below that.
+/// The longest `WM_ENDSESSION` is held for the stop (ADR-548). Windows gives an application
+/// about 5 seconds before it offers to end it, so this stays below that.
 pub const END_WAIT: Duration = Duration::from_secs(4);
 
 /// The window class's name, NUL-terminated UTF-16.

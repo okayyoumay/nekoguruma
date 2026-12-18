@@ -7924,12 +7924,18 @@ async fn f18_the_end_of_the_windows_session_closes_with_1001() {
     .unwrap();
     assert_eq!(consent, 1, "the query was not answered with consent");
     // A cancelled end (wParam FALSE) is not held and starts no stop either.
-    tokio::task::spawn_blocking(move || {
+    let cancelled = tokio::task::spawn_blocking(move || {
+        let at = std::time::Instant::now();
         // SAFETY: as above.
-        unsafe { SendMessageW(address as _, WM_ENDSESSION, 0, logoff) }
+        unsafe { SendMessageW(address as _, WM_ENDSESSION, 0, logoff) };
+        at.elapsed()
     })
     .await
     .unwrap();
+    assert!(
+        cancelled < crate::session_end::END_WAIT,
+        "a cancelled end was held"
+    );
     let mut ended = std::pin::pin!(session_end.ended());
     let pending =
         std::future::poll_fn(|cx| Poll::Ready(ended.as_mut().poll(cx).is_pending())).await;

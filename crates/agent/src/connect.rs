@@ -794,19 +794,35 @@ pub fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
     let mut interrupt = ctrl_c()?;
     let mut brk = ctrl_break()?;
     let mut close = ctrl_close()?;
-    let mut session_end = crate::session_end::SessionEnd::watch()?;
-    let ended = session_end.ended();
-    Ok(WindowsStop {
-        signals: Box::pin(async move {
+    let session_end = crate::session_end::SessionEnd::watch()?;
+    Ok(windows_stop(
+        async move {
             tokio::select! {
                 _ = interrupt.recv() => {}
                 _ = brk.recv() => {}
                 _ = close.recv() => {}
+            }
+        },
+        session_end,
+    ))
+}
+
+/// The stop future over `signals` and the end of the session, which owns the window.
+#[cfg(windows)]
+fn windows_stop(
+    signals: impl Future<Output = ()> + Send + 'static,
+    mut session_end: crate::session_end::SessionEnd,
+) -> WindowsStop {
+    let ended = session_end.ended();
+    WindowsStop {
+        signals: Box::pin(async move {
+            tokio::select! {
+                () = signals => {}
                 () = ended => {}
             }
         }),
         _session_end: session_end,
-    })
+    }
 }
 
 /// The Windows stop future. The window lives as long as this does, not only until a signal: an

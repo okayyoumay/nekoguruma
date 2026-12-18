@@ -105,16 +105,16 @@ not the --server-key one, or its signature does not verify).
 
 connect: keeps the agent's control channel session to the server its registration record names
 (which must be the installation file's server), and uploads what the agent's upload ledger holds
-over a channel of its own, until SIGINT or SIGTERM (Ctrl-C or the console closing on Windows) stops it. It takes no option
-but --mode and --service, and prints nothing on stdout. --service, Windows device mode only, runs the
+over a channel of its own, until SIGINT or SIGTERM (Ctrl-C, Ctrl-Break, the console closing or
+the end of the user's session on Windows) stops it. It takes no option but --mode and --service, and prints nothing on stdout. --service, Windows device mode only, runs the
 command as the service the Windows service control manager started: its stop and pre-shutdown
 requests stop it as a signal does, and the status it ends with is the service's, as below.
 Exit status: 0 stopped by a signal; 1 the agent is not
 registered, or must register again (the key was just created, is not the registered one, or the
 record is not valid, or names another server than the installation file), the installation file
 is absent, refused, not valid, not readable by the agent's account or for the other mode, its
-lock_dir is not an existing directory, there is no key store, the stop handlers
-cannot be installed, or the session ended without a stop; 2 a usage error; 3 the installation
+lock_dir is not an existing directory, there is no key store, the stop handlers (or the
+Windows session-end window) cannot be made, or the session ended without a stop; 2 a usage error; 3 the installation
 file cannot be read (other than for lack of access), another session or a registration is
 running, a lock, the state or identity directory is unusable, the upload ledger is open in another process, or the record cannot be read; 4 the
 stored key cannot be used. A key store that is unavailable, or a creation lock held too long, is retried until the

@@ -561,7 +561,8 @@ printed, as `register` prints no argument value.
   process's short shutdown does not cut a ledger rewrite. An uploader that had already ended is
   not waited for or logged again. `Opened::check` (the key is the record's; the origin, audience
   and instruction key parse) runs before either task is spawned.
-- **A stop** is SIGINT or SIGTERM on Unix, and Ctrl-C, Ctrl-Break, the console closing or the end of the user's session on Windows. The
+- **A stop** is SIGINT or SIGTERM on Unix, and Ctrl-C, Ctrl-Break, the console closing or the
+  end of the user's session on Windows. The
   command then calls `Handle::stop` on the session, the intake and the uploader; the session sends
   Close 1001 on a live connection and its task, which releases both locks, is awaited, then the
   intake and the uploader, each for `STOP_BOUND`, and the command exits 0. The intake leaves a job
@@ -573,7 +574,8 @@ printed, as `register` prints no argument value.
   `user32.dll`: the window answers `WM_QUERYENDSESSION` with consent and starts nothing, and
   `WM_ENDSESSION` with wParam TRUE starts the stop and is held until the stop future is dropped,
   which the command does when the stop is done, or for at most 4 seconds; one with wParam FALSE
-  changes nothing. The handlers and the window are made before the record is read, so a signal
+  changes nothing. A close the Restart Manager asks for (`ENDSESSION_CLOSEAPP`) is a
+  `WM_ENDSESSION` with wParam TRUE too, and stops the command the same way. The handlers and the window are made before the record is read, so a signal
   during start is a stop too; if they cannot be made the command exits 1. A stop during a key load does not
   wait for the load: the runtime is shut down with a short timeout (2 seconds), so the process
   ends promptly, though a load already running on a blocking thread may still finish in the

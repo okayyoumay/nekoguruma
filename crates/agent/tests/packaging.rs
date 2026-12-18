@@ -1,6 +1,9 @@
-//! The shipped Linux packaging files (`packaging/`) agree with each other, with the agent's
-//! built-in device state root (design 6.2, ADR-460) and with the command each mode runs (design
-//! 6.5). Static: no systemd is needed, and the test runs on every platform.
+//! The shipped packaging files (`packaging/`) agree with each other, with the agent's built-in
+//! device state root (design 6.2, ADR-460) and with the command each mode runs (design 6.5): the
+//! Linux units and sysusers file, and the Windows installer script (design 6.7, ADR-543,
+//! ADR-544). Static: no systemd or service manager is needed, and the tests run on every
+//! platform, except that a Windows build also runs the agent with the installer's command lines,
+//! outside the service manager, to see that they parse.
 
 use std::path::{Path, PathBuf};
 
@@ -221,5 +224,147 @@ fn both_units_restart_on_the_same_exit_statuses() {
             d.len()
         );
         assert_eq!(d, u, "{key}= differs between the device and the user unit");
+    }
+}
+
+/// One element of a PowerShell array literal in the installer: a quoted word or a variable.
+#[derive(Debug, PartialEq)]
+enum Word {
+    Text(String),
+    Var(String),
+}
+
+/// The elements of the array literal that starts with `@('<first>'` in `script`, which may span
+/// lines; `None` when there is none or more than one.
+fn script_array(script: &str, first: &str) -> Option<Vec<Word>> {
+    let start = format!("@('{first}'");
+    let mut found = script.match_indices(&start);
+    let (at, _) = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    let body = &script[at + 2..];
+    let body = &body[..body.find(')')?];
+    body.split(',')
+        .map(str::trim)
+        .map(|item| {
+            if let Some(text) = item.strip_prefix('\'').and_then(|i| i.strip_suffix('\'')) {
+                Some(Word::Text(text.to_owned()))
+            } else {
+                item.strip_prefix('$')
+                    .map(|name| Word::Var(name.to_owned()))
+            }
+        })
+        .collect()
+}
+
+/// The value of the script's `$<name> = <value>` line, without quotes.
+fn script_value<'a>(script: &'a str, name: &str) -> Option<&'a str> {
+    let prefix = format!("${name} = ");
+    let mut values = script
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(prefix.as_str()));
+    let value = values.next()?;
+    values.next().is_none().then(|| value.trim_matches('\''))
+}
+
+fn text(words: &[&str]) -> Vec<Word> {
+    words.iter().map(|w| Word::Text((*w).to_owned())).collect()
+}
+
+const INSTALLER: &str = "windows/ngr-agent.ps1";
+
+#[test]
+fn the_windows_installer_runs_the_agents_service_command_lines() {
+    let script = packaging(INSTALLER);
+    // The service's name decides its virtual account and so the device key (ADR-507).
+    assert_eq!(script_value(&script, "ServiceName"), Some("ngr-agent"));
+    assert_eq!(
+        script_value(&script, "Account"),
+        Some("\"NT SERVICE\\$ServiceName\"")
+    );
+    // ADR-543: the device-mode service.
+    assert_eq!(
+        script_array(&script, "connect"),
+        Some(text(&["connect", "--mode", "device", "--service"]))
+    );
+    // ADR-544: the one-shot runs, each with an absolute --output in the run directory.
+    let mut identity = text(&["identity", "--mode", "device", "--service", "--output"]);
+    identity.push(Word::Var("output".to_owned()));
+    assert_eq!(script_array(&script, "identity"), Some(identity));
+    let mut register = text(&["register", "--mode", "device", "--server-key"]);
+    register.extend([
+        Word::Var("ServerKey".to_owned()),
+        Word::Text("--code-file".to_owned()),
+        Word::Var("code".to_owned()),
+        Word::Text("--service".to_owned()),
+        Word::Text("--output".to_owned()),
+        Word::Var("output".to_owned()),
+    ]);
+    assert_eq!(script_array(&script, "register"), Some(register));
+    assert!(
+        script.contains("if ($Replace) { $arguments += '--replace' }"),
+        "-Replace does not add --replace to the register run"
+    );
+}
+
+#[test]
+fn the_windows_service_stops_and_restarts_as_the_linux_unit_does() {
+    let script = packaging(INSTALLER);
+    let number = |name: &str| -> u64 {
+        script_value(&script, name)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("${name} is not set once to a number"))
+    };
+    // The manager waits this long at shutdown; the agent asks for its stop-pending hint.
+    let hint = u64::try_from(agent::service::STOP_WAIT_HINT.as_millis()).unwrap();
+    assert!(
+        number("PreshutdownTimeoutMs") > hint,
+        "the pre-shutdown timeout is not above the agent's stop-pending hint of {hint} ms"
+    );
+    // The delay before a restart is the Linux unit's RestartSec=.
+    let unit = section(&packaging("systemd/ngr-agent.service"), "Service");
+    let restart_sec: u64 = values_of(&unit, "RestartSec")
+        .first()
+        .and_then(|value| value.parse().ok())
+        .expect("the unit's RestartSec=");
+    assert_eq!(number("RestartDelayMs"), restart_sec * 1000);
+}
+
+/// The installer's command lines, with the values a run fills in, parse: outside the service
+/// manager the agent then exits 1 (not started by the manager), where a usage error is exit 2.
+#[cfg(windows)]
+#[test]
+fn the_windows_installers_command_lines_parse() {
+    let script = packaging(INSTALLER);
+    let dir = tempfile::tempdir().unwrap();
+    let value = |name: &str| -> String {
+        match name {
+            "output" => dir.path().join("result.json").display().to_string(),
+            "code" => dir.path().join("code.txt").display().to_string(),
+            "ServerKey" => "0".repeat(64),
+            other => panic!("no test value for ${other}"),
+        }
+    };
+    for first in ["connect", "identity", "register"] {
+        let words = script_array(&script, first).expect("the command's array");
+        let arguments: Vec<String> = words
+            .iter()
+            .map(|word| match word {
+                Word::Text(text) => text.clone(),
+                Word::Var(name) => value(name),
+            })
+            .collect();
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_ngr-agent"))
+            .args(&arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            status.status.code(),
+            Some(1),
+            "{arguments:?}: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
     }
 }

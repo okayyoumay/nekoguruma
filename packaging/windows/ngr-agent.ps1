@@ -1,0 +1,516 @@
+# The device-mode agent on Windows (design 6.2, 6.5, 6.7; ADR-543, ADR-544). Installation, the
+# exit statuses the recovery actions rest on, and the order of the steps:
+# crates/agent/docs/ngr-agent.md ("Installation (Windows)").
+#
+#   ngr-agent.ps1 -Install -AgentBinary <ngr-agent.exe> -InstallationFile <agent.toml>
+#   ngr-agent.ps1 -Register -ServerKey <hex> -CodeFile <file> [-Replace]
+#   ngr-agent.ps1 -Uninstall [-Purge]
+#
+# -Install copies the binary and the installation file, creates the service (on demand start)
+# and makes the service account's key with a one-shot `identity --service`, whose JSON line it
+# prints: issue the registration code for its fingerprint. -Register registers with a one-shot
+# `register --service`, prints its JSON line, then turns the recovery actions and the automatic
+# start on and starts `connect`. -Uninstall stops and deletes the service and the binary; -Purge also deletes the
+# installation file and the service account's state (its key, registration and log).
+# Runs in Windows PowerShell 5.1 and in PowerShell 7, elevated.
+
+[CmdletBinding(DefaultParameterSetName = 'Install')]
+param(
+    [Parameter(ParameterSetName = 'Install', Mandatory = $true)] [switch] $Install,
+    [Parameter(ParameterSetName = 'Install', Mandatory = $true)] [string] $AgentBinary,
+    [Parameter(ParameterSetName = 'Install', Mandatory = $true)] [string] $InstallationFile,
+    # NAME=value lines for the service's environment. Only for testing a debug build, which
+    # selects its key store by NGR_AGENT_KEY_STORE; a release agent needs none.
+    [Parameter(ParameterSetName = 'Install')] [string[]] $ServiceEnvironment = @(),
+
+    [Parameter(ParameterSetName = 'Register', Mandatory = $true)] [switch] $Register,
+    [Parameter(ParameterSetName = 'Register', Mandatory = $true)] [string] $ServerKey,
+    [Parameter(ParameterSetName = 'Register', Mandatory = $true)] [string] $CodeFile,
+    [Parameter(ParameterSetName = 'Register')] [switch] $Replace,
+
+    [Parameter(ParameterSetName = 'Uninstall', Mandatory = $true)] [switch] $Uninstall,
+    [Parameter(ParameterSetName = 'Uninstall')] [switch] $Purge
+)
+
+Set-StrictMode -Version 3
+$ErrorActionPreference = 'Stop'
+
+# The service's name decides its virtual account, NT SERVICE\ngr-agent, and so the key (ADR-507).
+$ServiceName = 'ngr-agent'
+$Account = "NT SERVICE\$ServiceName"
+$ProgramDir = Join-Path $env:ProgramFiles 'nekoguruma'
+$Binary = Join-Path $ProgramDir 'ngr-agent.exe'
+# The agent reads its installation file here (vci_service_config::agent_installation_file()).
+$DataDir = Join-Path $env:ProgramData 'nekoguruma'
+$InstalledFile = Join-Path $DataDir 'agent.toml'
+# Where a one-shot run writes its result and reads its code; made afresh for each run.
+$RunDir = Join-Path $DataDir 'installer-run'
+# The service account's state: its %LOCALAPPDATA%\nekoguruma (crates/agent/docs/ngr-agent.md).
+$StateDir = Join-Path $env:SystemRoot "ServiceProfiles\$ServiceName\AppData\Local\nekoguruma"
+
+$ConnectArguments = @('connect', '--mode', 'device', '--service')
+# Above the 120-second stop-pending hint the agent reports (agent::service::STOP_WAIT_HINT).
+$PreshutdownTimeoutMs = 180000
+# Restart 10 seconds after a non-crash failure, every time (the third action repeats), as the
+# Linux unit's RestartSec=10; the agent reports only exit 3 as a failure.
+$RestartDelayMs = 10000
+$RecoveryResetSeconds = 86400
+# A one-shot run ends within its own bounds (the key store's lock wait, the registration's 30 s).
+$OneShotWaitSeconds = 120
+
+$System = '*S-1-5-18'
+$Administrators = '*S-1-5-32-544'
+$Users = '*S-1-5-32-545'
+
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class NgrServiceManager {
+    const uint SC_MANAGER_ALL_ACCESS = 0xF003F;
+    const uint SERVICE_ALL_ACCESS = 0xF01FF;
+    const uint SERVICE_WIN32_OWN_PROCESS = 0x10;
+    const uint SERVICE_AUTO_START = 2;
+    const uint SERVICE_DEMAND_START = 3;
+    const uint SERVICE_ERROR_NORMAL = 1;
+    const uint SERVICE_NO_CHANGE = 0xFFFFFFFF;
+    const uint SERVICE_CONFIG_FAILURE_ACTIONS = 2;
+    const uint SERVICE_CONFIG_FAILURE_ACTIONS_FLAG = 4;
+    const uint SERVICE_CONFIG_PRESHUTDOWN_INFO = 7;
+    const uint SERVICE_CONTROL_STOP = 1;
+    const int ERROR_SERVICE_SPECIFIC_ERROR = 1066;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SERVICE_STATUS {
+        public uint ServiceType, CurrentState, ControlsAccepted, Win32ExitCode,
+            ServiceSpecificExitCode, CheckPoint, WaitHint;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct SC_ACTION { public uint Type; public uint Delay; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct SERVICE_FAILURE_ACTIONS {
+        public uint ResetPeriod; public string RebootMsg; public string Command;
+        public uint Actions; public IntPtr ActionArray;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct SERVICE_FAILURE_ACTIONS_FLAG { public int FailureActionsOnNonCrashFailures; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct SERVICE_PRESHUTDOWN_INFO { public uint PreshutdownTimeout; }
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr OpenSCManagerW(string machine, string database, uint access);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateServiceW(IntPtr manager, string name, string display, uint access,
+        uint type, uint start, uint error, string path, string group, IntPtr tag,
+        string dependencies, string account, string password);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr OpenServiceW(IntPtr manager, string name, uint access);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool ChangeServiceConfigW(IntPtr service, uint type, uint start, uint error,
+        string path, string group, IntPtr tag, string dependencies, string account,
+        string password, string display);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool ChangeServiceConfig2W(IntPtr service, uint level, IntPtr info);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool StartServiceW(IntPtr service, uint count, IntPtr args);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool ControlService(IntPtr service, uint control, out SERVICE_STATUS status);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool QueryServiceStatus(IntPtr service, out SERVICE_STATUS status);
+    [StructLayout(LayoutKind.Sequential)]
+    struct SERVICE_STATUS_PROCESS {
+        public uint ServiceType, CurrentState, ControlsAccepted, Win32ExitCode,
+            ServiceSpecificExitCode, CheckPoint, WaitHint, ProcessId, ServiceFlags;
+    }
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool QueryServiceStatusEx(IntPtr service, int level,
+        out SERVICE_STATUS_PROCESS status, int size, out int needed);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool DeleteService(IntPtr service);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool CloseServiceHandle(IntPtr handle);
+
+    static Exception Fail(string what) {
+        return new Win32Exception(Marshal.GetLastWin32Error(), what);
+    }
+    static IntPtr Manager() {
+        IntPtr manager = OpenSCManagerW(null, null, SC_MANAGER_ALL_ACCESS);
+        if (manager == IntPtr.Zero) throw Fail("open the service control manager");
+        return manager;
+    }
+    static IntPtr Open(string name) {
+        IntPtr manager = Manager();
+        try {
+            IntPtr service = OpenServiceW(manager, name, SERVICE_ALL_ACCESS);
+            if (service == IntPtr.Zero) throw Fail("open the service " + name);
+            return service;
+        } finally { CloseServiceHandle(manager); }
+    }
+    static void Config2(IntPtr service, uint level, object info, string what) {
+        IntPtr buffer = Marshal.AllocHGlobal(Marshal.SizeOf(info));
+        try {
+            Marshal.StructureToPtr(info, buffer, false);
+            if (!ChangeServiceConfig2W(service, level, buffer)) throw Fail(what);
+        } finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    public static bool Exists(string name) {
+        IntPtr manager = Manager();
+        try {
+            IntPtr service = OpenServiceW(manager, name, 0x0004);
+            if (service == IntPtr.Zero) {
+                if (Marshal.GetLastWin32Error() == 1060) return false; // ERROR_SERVICE_DOES_NOT_EXIST
+                throw Fail("open the service " + name);
+            }
+            CloseServiceHandle(service);
+            return true;
+        } finally { CloseServiceHandle(manager); }
+    }
+
+    // Created to start on demand: it starts automatically only once it is registered
+    // (SetAutoStart), so a one-shot command line left by an interrupted run never runs at boot.
+    public static void Create(string name, string display, string path, string account,
+            uint preshutdownMs) {
+        IntPtr manager = Manager();
+        try {
+            IntPtr service = CreateServiceW(manager, name, display, SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, path,
+                null, IntPtr.Zero, null, account, null);
+            if (service == IntPtr.Zero) throw Fail("create the service " + name);
+            try {
+                SERVICE_PRESHUTDOWN_INFO info = new SERVICE_PRESHUTDOWN_INFO();
+                info.PreshutdownTimeout = preshutdownMs;
+                Config2(service, SERVICE_CONFIG_PRESHUTDOWN_INFO, info,
+                    "set the pre-shutdown timeout");
+            } finally { CloseServiceHandle(service); }
+        } finally { CloseServiceHandle(manager); }
+    }
+
+    public static void SetCommandLine(string name, string path) {
+        IntPtr service = Open(name);
+        try {
+            if (!ChangeServiceConfigW(service, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE,
+                    SERVICE_NO_CHANGE, path, null, IntPtr.Zero, null, null, null, null))
+                throw Fail("change the command line of " + name);
+        } finally { CloseServiceHandle(service); }
+    }
+
+    public static void SetAutoStart(string name, bool auto) {
+        IntPtr service = Open(name);
+        try {
+            if (!ChangeServiceConfigW(service, SERVICE_NO_CHANGE,
+                    auto ? SERVICE_AUTO_START : SERVICE_DEMAND_START, SERVICE_NO_CHANGE, null,
+                    null, IntPtr.Zero, null, null, null, null))
+                throw Fail("change the start type of " + name);
+        } finally { CloseServiceHandle(service); }
+    }
+
+    // The process of the service, 0 when none runs.
+    public static uint ProcessId(string name) {
+        IntPtr service = Open(name);
+        try {
+            SERVICE_STATUS_PROCESS status;
+            int needed;
+            if (!QueryServiceStatusEx(service, 0, out status,
+                    Marshal.SizeOf(typeof(SERVICE_STATUS_PROCESS)), out needed))
+                throw Fail("query the process of " + name);
+            return status.ProcessId;
+        } finally { CloseServiceHandle(service); }
+    }
+
+    // On: restart after delayMs on every failure, counting from resetSeconds, also after a
+    // non-crash failure (a service-specific exit code). Off: no action, and no flag.
+    public static void SetRecovery(string name, bool on, uint delayMs, uint resetSeconds) {
+        IntPtr service = Open(name);
+        int size = Marshal.SizeOf(typeof(SC_ACTION));
+        IntPtr actions = Marshal.AllocHGlobal(size * 3);
+        try {
+            for (int i = 0; i < 3; i++) {
+                SC_ACTION action = new SC_ACTION();
+                action.Type = 1; // SC_ACTION_RESTART
+                action.Delay = delayMs;
+                Marshal.StructureToPtr(action, new IntPtr(actions.ToInt64() + i * size), false);
+            }
+            // With no actions and a non-null array the reset period and the actions are deleted.
+            SERVICE_FAILURE_ACTIONS failure = new SERVICE_FAILURE_ACTIONS();
+            failure.ResetPeriod = on ? resetSeconds : 0;
+            failure.Actions = on ? 3u : 0u;
+            failure.ActionArray = actions;
+            Config2(service, SERVICE_CONFIG_FAILURE_ACTIONS, failure, "set the recovery actions");
+            SERVICE_FAILURE_ACTIONS_FLAG flag = new SERVICE_FAILURE_ACTIONS_FLAG();
+            flag.FailureActionsOnNonCrashFailures = on ? 1 : 0;
+            Config2(service, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, flag,
+                "set the non-crash failure flag");
+        } finally {
+            Marshal.FreeHGlobal(actions);
+            CloseServiceHandle(service);
+        }
+    }
+
+    public static void Start(string name) {
+        IntPtr service = Open(name);
+        try {
+            if (!StartServiceW(service, 0, IntPtr.Zero)) throw Fail("start the service " + name);
+        } finally { CloseServiceHandle(service); }
+    }
+
+    public static SERVICE_STATUS Status(string name) {
+        IntPtr service = Open(name);
+        try {
+            SERVICE_STATUS status;
+            if (!QueryServiceStatus(service, out status)) throw Fail("query the service " + name);
+            return status;
+        } finally { CloseServiceHandle(service); }
+    }
+
+    // Asks a running service to stop; a service already stopped is left as it is, and one that
+    // accepts no stop now (starting, stopping, or a one-shot run) is left as it is: the caller
+    // asks again while it waits (Wait-Stopped -Stop).
+    public static void Stop(string name) {
+        IntPtr service = Open(name);
+        try {
+            SERVICE_STATUS status;
+            if (!QueryServiceStatus(service, out status)) throw Fail("query the service " + name);
+            if (status.CurrentState == 1) return; // SERVICE_STOPPED
+            if (!ControlService(service, SERVICE_CONTROL_STOP, out status)) {
+                int error = Marshal.GetLastWin32Error();
+                // ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_CANNOT_ACCEPT_CTRL
+                if (error != 1062 && error != 1061)
+                    throw new Win32Exception(error, "stop the service " + name);
+            }
+        } finally { CloseServiceHandle(service); }
+    }
+
+    public static void Delete(string name) {
+        IntPtr service = Open(name);
+        try {
+            if (!DeleteService(service)) throw Fail("delete the service " + name);
+        } finally { CloseServiceHandle(service); }
+    }
+
+    // The exit status of a stopped service: its service-specific code, else its Win32 code.
+    public static int ExitStatus(SERVICE_STATUS status) {
+        if (status.Win32ExitCode == ERROR_SERVICE_SPECIFIC_ERROR)
+            return (int)status.ServiceSpecificExitCode;
+        return (int)status.Win32ExitCode;
+    }
+}
+'@
+
+function Assert-Elevated {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'ngr-agent.ps1 must run elevated (as an administrator)'
+    }
+    # A 32-bit PowerShell on 64-bit Windows sees %ProgramFiles% as Program Files (x86).
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+        throw 'ngr-agent.ps1 must run in a 64-bit PowerShell'
+    }
+}
+
+function Invoke-Icacls([string[]] $Arguments) {
+    $output = & icacls.exe @Arguments 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "icacls $($Arguments -join ' ') failed: $output" }
+}
+
+function Test-ReparsePoint([string] $Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    return [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+}
+
+# Removes a directory tree without following a link in it (.NET's recursive delete removes a
+# junction or a symbolic link itself, not what it points to; Remove-Item in Windows PowerShell 5.1
+# follows a junction), retrying while a file in it is still in use.
+function Remove-Tree([string] $Path) {
+    $deadline = (Get-Date).AddSeconds(30)
+    while (Test-Path -LiteralPath $Path) {
+        try {
+            [IO.Directory]::Delete($Path, -not (Test-ReparsePoint $Path))
+            return
+        } catch {
+            if ((Get-Date) -gt $deadline) { throw "$Path cannot be removed: $_" }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+}
+
+# A directory only SYSTEM and the administrators can change, owned by the administrators, with
+# no inherited entries; everyone else may read it. An existing directory keeps nothing of its
+# earlier ACL (a regular user may have created it first) and may not be a link.
+function New-SystemDirectory([string] $Path) {
+    if (Test-Path -LiteralPath $Path) {
+        if (Test-ReparsePoint $Path) { throw "$Path is a link; remove it first" }
+        Invoke-Icacls @($Path, '/reset', '/T', '/C', '/Q')
+    } else {
+        New-Item -ItemType Directory -Path $Path | Out-Null
+    }
+    Invoke-Icacls @($Path, '/inheritance:r', '/grant:r', "${System}:(OI)(CI)F",
+        "${Administrators}:(OI)(CI)F", "${Users}:(OI)(CI)RX")
+    Invoke-Icacls @($Path, '/setowner', $Administrators, '/T', '/C', '/Q')
+}
+
+# Quotes one argument for the command line the service manager passes to the agent.
+function ConvertTo-Argument([string] $Value) {
+    if ($Value -match '[\s"]') { return '"' + ($Value -replace '"', '\"') + '"' }
+    return $Value
+}
+
+function Get-CommandLine([string[]] $Arguments) {
+    $parts = @('"' + $Binary + '"') + ($Arguments | ForEach-Object { ConvertTo-Argument $_ })
+    return $parts -join ' '
+}
+
+# Waits until the service is stopped and its process has ended, so its files can be removed.
+# With -Stop it asks for the stop whenever the service runs and accepts one, so a service that was
+# still starting is asked again once it runs; a service that is stopping, or a one-shot run that
+# accepts no stop, is only waited for.
+function Wait-Stopped([int] $Seconds, [switch] $Stop) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ($true) {
+        $status = [NgrServiceManager]::Status($ServiceName)
+        if ($status.CurrentState -eq 1) { break }
+        # SERVICE_RUNNING, SERVICE_ACCEPT_STOP
+        if ($Stop -and $status.CurrentState -eq 4 -and ($status.ControlsAccepted -band 1)) {
+            [NgrServiceManager]::Stop($ServiceName)
+        }
+        if ((Get-Date) -gt $deadline) { throw "the service $ServiceName did not stop" }
+        Start-Sleep -Milliseconds 200
+    }
+    $process = [NgrServiceManager]::ProcessId($ServiceName)
+    if ($process -ne 0) {
+        Wait-Process -Id $process -Timeout $Seconds -ErrorAction SilentlyContinue
+    }
+    return $status
+}
+
+# Runs the service once with $Arguments in place of `connect`, restores `connect` and gives the
+# result file's line. A non-zero exit status is an error. A run that ends with 0 and leaves no
+# file (a `register` stored but unable to write it) gives an empty line and a warning. The
+# caller has the recovery actions off and the service on demand start.
+function Invoke-OneShot([string] $Name, [string[]] $Arguments, [string] $OutputFile) {
+    try {
+        [NgrServiceManager]::SetCommandLine($ServiceName, (Get-CommandLine $Arguments))
+        [NgrServiceManager]::Start($ServiceName)
+        $status = Wait-Stopped $OneShotWaitSeconds
+    } finally {
+        [NgrServiceManager]::SetCommandLine($ServiceName, (Get-CommandLine $ConnectArguments))
+    }
+    $exit = [NgrServiceManager]::ExitStatus($status)
+    if ($exit -ne 0) {
+        throw "ngr-agent $Name ended with exit status $exit; see the Application event log " +
+            "(source $ServiceName) and the agent's log under $StateDir\logs"
+    }
+    if (-not (Test-Path -LiteralPath $OutputFile)) {
+        Write-Warning ("ngr-agent $Name succeeded but wrote no result; see the agent's log " +
+            "under $StateDir\logs")
+        return ''
+    }
+    return (Get-Content -LiteralPath $OutputFile -Raw).Trim()
+}
+
+# A fresh directory the service account can write its result in and read its code from.
+function New-RunDirectory {
+    Remove-Tree $RunDir
+    New-Item -ItemType Directory -Path $RunDir | Out-Null
+    Invoke-Icacls @($RunDir, '/inheritance:r', '/grant:r', "${System}:(OI)(CI)F",
+        "${Administrators}:(OI)(CI)F", "${Account}:(OI)(CI)M")
+}
+
+function Install-Agent {
+    if ([NgrServiceManager]::Exists($ServiceName)) {
+        throw "the service $ServiceName exists; uninstall it first"
+    }
+    $source = (Resolve-Path -LiteralPath $AgentBinary).Path
+    $toml = (Resolve-Path -LiteralPath $InstallationFile).Path
+    New-SystemDirectory $ProgramDir
+    Copy-Item -LiteralPath $source -Destination $Binary -Force
+    New-SystemDirectory $DataDir
+    Copy-Item -LiteralPath $toml -Destination $InstalledFile -Force
+    Invoke-Icacls @($InstalledFile, '/reset')
+    Invoke-Icacls @($InstalledFile, '/setowner', $Administrators)
+
+    [NgrServiceManager]::Create($ServiceName, 'Nekoguruma agent (device mode)',
+        (Get-CommandLine $ConnectArguments), $Account, $PreshutdownTimeoutMs)
+    if ($ServiceEnvironment.Count -gt 0) {
+        $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
+        New-ItemProperty -Path $key -Name 'Environment' -PropertyType MultiString `
+            -Value $ServiceEnvironment -Force | Out-Null
+    }
+
+    New-RunDirectory
+    try {
+        $output = Join-Path $RunDir 'identity.json'
+        $line = Invoke-OneShot 'identity' `
+            @('identity', '--mode', 'device', '--service', '--output', $output) $output
+    } finally {
+        Remove-Tree $RunDir
+    }
+    Write-Output $line
+}
+
+function Register-Agent {
+    if (-not [NgrServiceManager]::Exists($ServiceName)) {
+        throw "the service $ServiceName does not exist; install it first"
+    }
+    # Everything the run needs is checked before the service is touched.
+    if ($ServerKey -notmatch '^[0-9a-fA-F]{64}$') {
+        throw '-ServerKey must be the 64 hexadecimal digits the server prints'
+    }
+    $source = (Resolve-Path -LiteralPath $CodeFile).Path
+    if (-not $Replace -and ([NgrServiceManager]::Status($ServiceName)).CurrentState -ne 1) {
+        throw "the service $ServiceName is running, so the agent is registered; use -Replace"
+    }
+    # Until the run succeeds the service starts only on demand and is not restarted: a reboot
+    # or a restart must not run the one-shot command again, nor run `connect` while the
+    # registration changes.
+    [NgrServiceManager]::SetRecovery($ServiceName, $false, 0, 0)
+    [NgrServiceManager]::SetAutoStart($ServiceName, $false)
+    if ($Replace) {
+        Wait-Stopped ($OneShotWaitSeconds + 60) -Stop | Out-Null
+    }
+    New-RunDirectory
+    try {
+        $code = Join-Path $RunDir 'code.txt'
+        Copy-Item -LiteralPath $source -Destination $code
+        $output = Join-Path $RunDir 'register.json'
+        $arguments = @('register', '--mode', 'device', '--server-key', $ServerKey,
+            '--code-file', $code, '--service', '--output', $output)
+        if ($Replace) { $arguments += '--replace' }
+        $line = Invoke-OneShot 'register' $arguments $output
+    } finally {
+        Remove-Tree $RunDir
+    }
+    Write-Output $line
+    [NgrServiceManager]::SetRecovery($ServiceName, $true, $RestartDelayMs, $RecoveryResetSeconds)
+    [NgrServiceManager]::SetAutoStart($ServiceName, $true)
+    [NgrServiceManager]::Start($ServiceName)
+}
+
+function Uninstall-Agent {
+    if ([NgrServiceManager]::Exists($ServiceName)) {
+        [NgrServiceManager]::SetRecovery($ServiceName, $false, 0, 0)
+        Wait-Stopped ($OneShotWaitSeconds + 60) -Stop | Out-Null
+        [NgrServiceManager]::Delete($ServiceName)
+    }
+    # The agent finds its workers in a `workers` directory beside it, which goes with it.
+    Remove-Tree $ProgramDir
+    Remove-Tree $RunDir
+    if ($Purge) {
+        if (Test-Path -LiteralPath $InstalledFile) { Remove-Item -LiteralPath $InstalledFile -Force }
+        Remove-Tree $StateDir
+        # The worker's config.toml may share the directory; it stays then.
+        if ((Test-Path -LiteralPath $DataDir) -and
+            -not (Get-ChildItem -LiteralPath $DataDir -Force)) {
+            Remove-Item -LiteralPath $DataDir -Force
+        }
+    }
+}
+
+Assert-Elevated
+switch ($PSCmdlet.ParameterSetName) {
+    'Install' { Install-Agent }
+    'Register' { Register-Agent }
+    'Uninstall' { Uninstall-Agent }
+}

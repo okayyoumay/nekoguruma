@@ -12,7 +12,7 @@ grouping of the release artifacts and the place of the simulators are decided in
 | Group | Contents | Source |
 |---|---|---|
 | Product | `ngr-server`, with the reference UI embedded and served when no UI directory is configured | design 9.6, 12 |
-| Product | `ngr-agent`, with the Linux files in `packaging/` (the device-mode systemd unit and sysusers entry, the user-mode systemd user unit) | `crates/agent/docs/ngr-agent.md` |
+| Product | `ngr-agent`, with the files in `packaging/` (on Linux the device-mode systemd unit and sysusers entry and the user-mode systemd user unit; on Windows the device-mode installer script `packaging/windows/ngr-agent.ps1`) | `crates/agent/docs/ngr-agent.md` |
 | Product | The worker services `j2534-0404-service` and `iso22900-service`, one binary per worker ABI | design 7.3, `worker-crates.md` |
 | Local-profile bundle | PostgreSQL; RustFS pinned to one release, fetched and hash-checked by `scripts/fetch-rustfs.sh` | design 12, 13, ADR-491, ADR-492 |
 | SDK | The UI framework package (npm) and the types generated from `api/openapi.yaml` and `api/asyncapi.yaml` | design 9.6, 9.8 |

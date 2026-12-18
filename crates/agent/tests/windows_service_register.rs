@@ -185,7 +185,9 @@ impl Fixture {
         text
     }
 
-    /// The Application event of this service with `id`, as text; empty when there is none.
+    /// The Application event of this service with `id`, as XML; empty when there is none. XML,
+    /// since the source is not registered: the text rendering looks the event ID up as a message
+    /// and shows the system's text for that number, while the XML holds the event's own string.
     fn event(&self, id: u32) -> String {
         let query = format!(
             "/q:*[System[Provider[@Name='{}'] and (EventID={id})]]",
@@ -194,7 +196,7 @@ impl Fixture {
         for _ in 0..25 {
             let (_, text) = run(
                 "wevtutil.exe",
-                &["qe", "Application", &query, "/c:1", "/f:text"],
+                &["qe", "Application", &query, "/c:1", "/f:xml"],
             );
             if text.contains(&self.name) {
                 return text;

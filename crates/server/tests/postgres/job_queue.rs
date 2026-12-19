@@ -1182,11 +1182,13 @@ async fn an_answer_that_could_not_be_written_is_retried_and_its_job_is_not_sent_
     };
     let u = Up::with_queue(2, Some(counted)).await;
     let (log, _guard) = capture();
+    // The trigger refuses only the write of the answer (the mark leaves `delivered_at` alone), so
+    // it goes in before the job is sent, and the ack goes out as soon as the command arrives: a
+    // pass forgets a flight older than the lease, and an ack read after that matches nothing.
+    refuse_answers(&u).await;
     let job = add_job(&u.w, &u.id, 1, b"a").await;
     let mut client = open(u.s.addr, &token(&u).await).await;
     let (id, _) = command(&mut client).await;
-    until_row(&u.w, &job, SENT).await;
-    refuse_answers(&u).await;
     ack(&mut client, &id).await;
     until_logged(&log, "could not record answers").await;
     // Passes keep running for longer than the lease, the write keeps failing, and the job is

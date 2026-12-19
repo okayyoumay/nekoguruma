@@ -44,7 +44,7 @@
 //! - U2: a second `-Install`, of either mode, is refused while the login entry exists.
 //! - U3: `-Register` is refused, naming the user's own `register --mode user`.
 //! - U4: `-Uninstall` is refused, removing nothing, while a process runs from the installed
-//!   binary (a copy of `cmd.exe` put in its place, since only the path is checked).
+//!   binary (a copy of `ping.exe` put in its place, since only the path is checked).
 //! - U5: `-Uninstall` removes the login entry and the binary and keeps the file; `-Purge` removes
 //!   the file.
 //! - U6: with `startup = "explicit"` no login entry is written, and a device-mode `-Install` is
@@ -569,11 +569,13 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
     assert!(words.contains("register--modeuser"), "{words}");
 
     // U4.
-    let cmd = under("SystemRoot", r"System32\cmd.exe");
-    fs::copy(&cmd, &installed).unwrap();
+    // One process with no children, so that killing it ends everything that holds the test's
+    // inherited handles.
+    let ping = under("SystemRoot", r"System32\PING.EXE");
+    fs::copy(&ping, &installed).unwrap();
     let mut running = Kill(
         std::process::Command::new(&installed)
-            .args(["/c", "ping", "-n", "120", "127.0.0.1"])
+            .args(["-n", "120", "127.0.0.1"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

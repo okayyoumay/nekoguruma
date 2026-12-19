@@ -1,7 +1,7 @@
 # ADR-547: The Windows Installer Reads `lock_dir` From the Installation File and Creates It Add-Only for the Service Account
 
 **Date:** 2026-12-18
-**Status:** Accepted
+**Status:** Accepted (Decision item 6 refined by ADR-549: the script now makes a user-mode installation, and refuses `lock_dir` in it)
 **Affects:** design 6.7, 8.8; `packaging/windows/ngr-agent.ps1` (`Get-LockDir`, `Get-ServiceSid`, `Assert-LockDir`,
 `New-LockDirectory`, `-Install`, `-Uninstall -Purge`), `crates/agent/docs/ngr-agent.md`,
 `crates/agent/tests/windows_installer.rs`; supersedes the Consequence of ADR-545 that the installed

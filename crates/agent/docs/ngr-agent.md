@@ -684,8 +684,11 @@ event 1, no file), and `register --service` against a stub server, whose file na
 
 #### Installation (Windows)
 
-`packaging/windows/ngr-agent.ps1` installs the device-mode agent on Windows (design 6.7,
-ADR-545). It runs elevated, in Windows PowerShell 5.1 or PowerShell 7, and has three steps:
+`packaging/windows/ngr-agent.ps1` installs the agent on Windows (design 6.7, ADR-545). It runs
+elevated, in Windows PowerShell 5.1 or PowerShell 7, and reads the installation file's `mode`
+and `startup` with the narrow reader it uses for `lock_dir` (below), with `startup`'s default for
+the mode and `explicit` with `device` refused. For a device-mode file it has three steps; a
+user-mode file is installed as "User mode" below describes:
 
 ```powershell
 # 1. Copy the agent and agent.toml, create the service and make its key; prints the identity line.
@@ -726,7 +729,11 @@ where its reason is (the Application event log under the source `ngr-agent`, and
 failed `-Register` the service stays stopped, on demand start and with no recovery action, until
 a `-Register` succeeds.
 
-`-Uninstall` stops and deletes the service, waits for its process to end, and removes
+`-Uninstall` first refuses, removing nothing, while a process other than the service's runs
+from the installed binary (a user-mode agent in a user's session, below), naming each process
+and its session; an `ngr-agent.exe` whose path it cannot read counts as one. It then removes
+the user-mode login entry if there is one, stops and deletes the service, waits for its process
+to end, and removes
 `%ProgramFiles%\nekoguruma`; removing a directory never follows a link in it. It keeps
 `agent.toml` and the account's state in `%SystemRoot%\ServiceProfiles\ngr-agent\AppData\Local\nekoguruma`
 (the key, the registration record and the log): the account belongs to the service's name, so an
@@ -762,18 +769,41 @@ the account adds is its own, which the job guards trust (ADR-540). The device-mo
 one account, so the script writes no `lock_owners`. `-Uninstall -Purge` keeps `agent.toml` when
 its `lock_dir` can no longer be read, so the directory is not lost.
 
+**User mode** (design 6.5, ADR-549). For a file whose `mode` is `user`, `-Install` refuses a
+`lock_dir` (the installer sets up no lock directory several users' agents share), copies the
+binary and the file as above, creates no service and makes no key, and prints how each user
+registers once from their own session (`ngr-agent register --mode user --server-key <hex>
+--code-file <file>`, as on Linux; each user's key is their own DPAPI key). With `startup =
+"auto"` it writes the login entry, the string value `ngr-agent` under
+`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run`, holding the installed binary's
+`connect --mode user`: Windows starts it in every user's session at login, in a console window
+that is the user's sign that the agent runs and whose closing stops it, and the end of the
+session stops it too ("A stop" under "`ngr-agent connect`"). With `explicit` it writes none and
+the user starts the agent. A device has one mode at a time: `-Install` of either mode refuses
+while the service, the login entry or the installed binary exists, and switching modes takes an
+`-Uninstall` first. `-ServiceEnvironment` is refused for a user-mode file.
+`-Register` refuses a user-mode installation, naming the user's own `register`. `-Uninstall`
+removes the login entry and the binary while no user's agent runs (above); `-Purge` removes the
+installation file, and each user's state and key under their own `%LOCALAPPDATA%\nekoguruma`
+stay.
+
 `-ServiceEnvironment NAME=value` sets the service's environment; it is for testing a debug
 agent, which selects the DPAPI store only through `NGR_AGENT_KEY_STORE`. `crates/agent/tests/packaging.rs`
 checks the script's command lines, pre-shutdown timeout and restart delay against the agent and
-the Linux unit, and on Windows runs the agent with those command lines.
+the Linux unit, the login entry's command line against the Linux user unit's, and on Windows
+runs the agent with the service's command lines and runs the script's reader of `mode`,
+`startup` and `lock_dir` on files the agent reads the same way.
 `crates/agent/tests/windows_installer.rs`, gated like `windows_service_account.rs`, runs the
 script on the Windows runner with the debug agent: install with a `lock_dir` (the agent's own
 check passes the directory, and the service's account, running a batch file in place of
 `connect`, reads the administrators' lock file, adds and lists its own, and can neither delete
 the other nor add a subdirectory), a second install refused, a register that fails, a register
 against a stub server, uninstall, install again with the same key and the lock files kept,
-purge, and an install refused for a `lock_dir` that holds another file. It uses the fixed
-places above, so it refuses to start where an installation exists.
+purge, and an install refused for a `lock_dir` that holds another file; then, for user mode, an
+install with the login entry, second installs of either mode and `-Register` refused, an
+uninstall refused while a process runs from the installed binary, an uninstall that removes the
+login entry, an install with `startup = "explicit"` that writes none, and a user-mode `lock_dir`
+refused. It uses the fixed places above, so it refuses to start where an installation exists.
 
 ## Control channel session
 

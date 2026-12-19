@@ -1,4 +1,4 @@
-# The device-mode agent on Windows (design 6.2, 6.5, 6.7; ADR-543, ADR-544). Installation, the
+# The agent on Windows (design 6.2, 6.5, 6.7; ADR-543, ADR-544, ADR-549). Installation, the
 # exit statuses the recovery actions rest on, and the order of the steps:
 # crates/agent/docs/ngr-agent.md ("Installation (Windows)").
 #
@@ -6,14 +6,18 @@
 #   ngr-agent.ps1 -Register -ServerKey <hex> -CodeFile <file> [-Replace]
 #   ngr-agent.ps1 -Uninstall [-Purge]
 #
-# -Install copies the binary and the installation file, creates the lock directory the
-# installation file names in `lock_dir`, creates the service (on demand start)
-# and makes the service account's key with a one-shot `identity --service`, whose JSON line it
-# prints: issue the registration code for its fingerprint. -Register registers with a one-shot
-# `register --service`, prints its JSON line, then turns the recovery actions and the automatic
-# start on and starts `connect`. -Uninstall stops and deletes the service and the binary; -Purge also deletes the
-# installation file, the lock directory it names and the service account's state (its key,
-# registration and log).
+# -Install copies the binary and the installation file and acts on the file's `mode` and
+# `startup`. In device mode it creates the lock directory the installation file names in
+# `lock_dir`, creates the service (on demand start) and makes the service account's key with a
+# one-shot `identity --service`, whose JSON line it prints: issue the registration code for its
+# fingerprint. -Register registers with a one-shot `register --service`, prints its JSON line,
+# then turns the recovery actions and the automatic start on and starts `connect`. In user mode
+# there is no service: with `startup = "auto"` it writes the login entry, a `Run` value under
+# HKLM that starts `connect --mode user` in each user's session, and each user registers from
+# their own session; -Register is refused. -Uninstall refuses while an agent runs from the
+# installed binary, then removes the login entry, stops and deletes the service, and deletes the
+# binary; -Purge also deletes the installation file, the lock directory it names and the service
+# account's state (its key, registration and log). Each user's own state stays.
 # Runs in Windows PowerShell 5.1 and in PowerShell 7, elevated.
 
 [CmdletBinding(DefaultParameterSetName = 'Install')]
@@ -51,6 +55,10 @@ $RunDir = Join-Path $DataDir 'installer-run'
 $StateDir = Join-Path $env:SystemRoot "ServiceProfiles\$ServiceName\AppData\Local\nekoguruma"
 
 $ConnectArguments = @('connect', '--mode', 'device', '--service')
+# The user-mode agent, started at login by the login entry (ADR-549).
+$UserConnectArguments = @('connect', '--mode', 'user')
+$RunKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+$RunValueName = 'ngr-agent'
 # Above the 120-second stop-pending hint the agent reports (agent::service::STOP_WAIT_HINT).
 $PreshutdownTimeoutMs = 180000
 # Restart 10 seconds after a non-crash failure, every time (the third action repeats), as the
@@ -362,15 +370,16 @@ function New-SystemDirectory([string] $Path) {
     Invoke-Icacls @($Path, '/setowner', $Administrators, '/T', '/C', '/Q')
 }
 
-# The installation file's `lock_dir` (design 8.8, ADR-532), or $null when it names none.
-# PowerShell has no TOML reader, so this reads the key only in the one-line forms a path is
+# A top-level string key of the installation file, or $null when the file does not set it.
+# PowerShell has no TOML reader, so this reads the key only in the one-line forms a value is
 # written in, at the top level of the file: a literal string ('...'), or a basic string ("...")
 # whose only escapes are \\ and \". It refuses any other form of the key rather than guess at it,
 # and the agent reads the file again with its own parser. A multi-line string (the distribution
 # root's PEM) is skipped, so no line inside it is taken for the key (ADR-547).
-function Get-LockDir([string] $Path) {
+function Get-TomlString([string] $Path, [string] $Key) {
     $found = $null
     $open = $null
+    $name = [regex]::Escape($Key)
     foreach ($line in [IO.File]::ReadAllLines($Path)) {
         if ($open) {
             if ($line.Contains($open)) { $open = $null }
@@ -378,16 +387,16 @@ function Get-LockDir([string] $Path) {
         }
         # A table ends the top level; the agent refuses every table.
         if ($line -match '^\s*\[') { break }
-        if ($line -match '^\s*(lock_dir|"lock_dir"|''lock_dir'')\s*=\s*(.*?)\s*$') {
-            if ($null -ne $found) { throw 'the installation file names lock_dir twice' }
+        if ($line -match "^\s*($name|`"$name`"|'$name')\s*=\s*(.*?)\s*$") {
+            if ($null -ne $found) { throw "the installation file names $Key twice" }
             $value = $Matches[2]
             if ($value -match "^'([^']*)'\s*(#.*)?$") {
                 $found = $Matches[1]
             } elseif ($value -match '^"((?:[^"\\]|\\[\\"])*)"\s*(#.*)?$') {
                 $found = $Matches[1] -replace '\\([\\"])', '$1'
             } else {
-                throw ('the installer reads lock_dir only as a one-line string whose only ' +
-                    "escapes are \\ and \`"; write it as lock_dir = 'C:\path'")
+                throw ("the installer reads $Key only as a one-line string whose only " +
+                    "escapes are \\ and \`"; write it as $Key = '...'")
             }
             continue
         }
@@ -397,6 +406,12 @@ function Get-LockDir([string] $Path) {
             $open = $Matches[1]
         }
     }
+    return $found
+}
+
+# The installation file's `lock_dir` (design 8.8, ADR-532), or $null when it names none.
+function Get-LockDir([string] $Path) {
+    $found = Get-TomlString $Path 'lock_dir'
     if ($null -eq $found) { return $null }
     # The agent takes any absolute path with no `..`; the installer also wants a local drive, on
     # which it can set the ACL the job guards rest on.
@@ -404,6 +419,37 @@ function Get-LockDir([string] $Path) {
         throw 'lock_dir must be a path on a local drive (C:\...) with no .. component'
     }
     return [IO.Path]::GetFullPath($found)
+}
+
+# The installation file's `mode` and `startup` (design 6.2, 6.5), with `startup`'s default for
+# the mode; refused as the agent refuses them.
+function Get-Installation([string] $Path) {
+    $mode = Get-TomlString $Path 'mode'
+    if ($mode -cne 'device' -and $mode -cne 'user') {
+        throw 'the installation file''s mode must be "device" or "user"'
+    }
+    $startup = Get-TomlString $Path 'startup'
+    if ($null -eq $startup) {
+        $startup = if ($mode -ceq 'device') { 'auto' } else { 'explicit' }
+    } elseif ($startup -cne 'auto' -and $startup -cne 'explicit') {
+        throw 'the installation file''s startup must be "auto" or "explicit"'
+    }
+    if ($mode -ceq 'device' -and $startup -ceq 'explicit') {
+        throw 'startup = "explicit" is refused with mode = "device": a device starts on its own'
+    }
+    return @{ Mode = $mode; Startup = $startup }
+}
+
+# Whether the login entry of the user-mode agent exists.
+function Test-RunValue {
+    $key = Get-Item -LiteralPath $RunKey -ErrorAction SilentlyContinue
+    return $null -ne $key -and $null -ne $key.GetValue($RunValueName)
+}
+
+# The installation file's mode, or $null when no file is installed.
+function Get-InstalledMode {
+    if (-not (Test-Path -LiteralPath $InstalledFile)) { return $null }
+    return (Get-Installation $InstalledFile).Mode
 }
 
 # The service's virtual account's SID, NT SERVICE\<name>: S-1-5-80 followed by the SHA-1 of the
@@ -620,20 +666,39 @@ function New-RunDirectory {
         "${Administrators}:(OI)(CI)F", "${Account}:(OI)(CI)M")
 }
 
+# Copies the binary and the installation file to the places the agent uses, both changeable only
+# by SYSTEM and the administrators.
+function Copy-Installation([string] $Source, [string] $Toml) {
+    New-SystemDirectory $ProgramDir
+    Copy-Item -LiteralPath $Source -Destination $Binary -Force
+    New-SystemDirectory $DataDir
+    Copy-Item -LiteralPath $Toml -Destination $InstalledFile -Force
+    Invoke-Icacls @($InstalledFile, '/reset')
+    Invoke-Icacls @($InstalledFile, '/setowner', $Administrators)
+}
+
 function Install-Agent {
+    # One device, one mode: either installation is uninstalled before the other is installed.
     if ([NgrServiceManager]::Exists($ServiceName)) {
         throw "the service $ServiceName exists; uninstall it first"
     }
+    if (Test-RunValue) {
+        throw "the user-mode login entry ($RunKey\$RunValueName) exists; uninstall it first"
+    }
+    # A user-mode installation with startup = "explicit" leaves only the binary and the file.
+    if (Test-Path -LiteralPath $Binary) {
+        throw "the agent is installed at $Binary; uninstall it first"
+    }
     $source = (Resolve-Path -LiteralPath $AgentBinary).Path
     $toml = (Resolve-Path -LiteralPath $InstallationFile).Path
+    $installation = Get-Installation $toml
+    if ($installation.Mode -ceq 'user') {
+        Install-UserAgent $source $toml $installation.Startup
+        return
+    }
     $lockDir = Get-LockDir $toml
     if ($lockDir) { $lockDirExisted = Assert-LockDir $lockDir }
-    New-SystemDirectory $ProgramDir
-    Copy-Item -LiteralPath $source -Destination $Binary -Force
-    New-SystemDirectory $DataDir
-    Copy-Item -LiteralPath $toml -Destination $InstalledFile -Force
-    Invoke-Icacls @($InstalledFile, '/reset')
-    Invoke-Icacls @($InstalledFile, '/setowner', $Administrators)
+    Copy-Installation $source $toml
 
     [NgrServiceManager]::Create($ServiceName, 'Nekoguruma agent (device mode)',
         (Get-CommandLine $ConnectArguments), $Account, $PreshutdownTimeoutMs)
@@ -656,7 +721,34 @@ function Install-Agent {
     Write-Output $line
 }
 
+# User mode: no service and no key of the installer's. With `startup = "auto"` the login entry
+# starts `connect --mode user` in each user's session, with its console window, the user's sign
+# of the running agent and its stop (ADR-549); with `explicit` the user starts the agent.
+function Install-UserAgent([string] $Source, [string] $Toml, [string] $Startup) {
+    # The lock directory several users' agents share needs an ACL and lock_owners the installer
+    # does not make in user mode; the agent would refuse every job without them.
+    if ($null -ne (Get-TomlString $Toml 'lock_dir')) {
+        throw ('the installer sets up no lock directory for user mode, which several users'' ' +
+            'agents share; remove lock_dir from the installation file')
+    }
+    if ($ServiceEnvironment.Count -gt 0) {
+        throw '-ServiceEnvironment is for the device-mode service; a user-mode installation has none'
+    }
+    Copy-Installation $Source $Toml
+    if ($Startup -ceq 'auto') {
+        if (-not (Test-Path -LiteralPath $RunKey)) { New-Item -Path $RunKey -Force | Out-Null }
+        New-ItemProperty -Path $RunKey -Name $RunValueName -PropertyType String `
+            -Value (Get-CommandLine $UserConnectArguments) -Force | Out-Null
+    }
+    Write-Host ('Installed for user mode. Each user registers once from their own session: ' +
+        "`"$Binary`" register --mode user --server-key <hex> --code-file <file>")
+}
+
 function Register-Agent {
+    if ((Get-InstalledMode) -ceq 'user') {
+        throw ('a user-mode installation has no service to register: each user registers from ' +
+            "their own session with `"$Binary`" register --mode user")
+    }
     if (-not [NgrServiceManager]::Exists($ServiceName)) {
         throw "the service $ServiceName does not exist; install it first"
     }
@@ -694,7 +786,37 @@ function Register-Agent {
     [NgrServiceManager]::Start($ServiceName)
 }
 
+# The agents that run from the installed binary, other than the service's own process: the
+# user-mode agents in the users' sessions.
+function Get-RunningAgents {
+    $service = 0
+    if ([NgrServiceManager]::Exists($ServiceName)) {
+        $service = [NgrServiceManager]::ProcessId($ServiceName)
+    }
+    # A process whose path cannot be read (another account's, when the query lacks the right to
+    # open it) counts as running from the binary, so that its binary is not removed under it.
+    return @(Get-CimInstance Win32_Process -Filter "Name = 'ngr-agent.exe'" |
+        Where-Object {
+            $_.ProcessId -ne $service -and
+            ($null -eq $_.ExecutablePath -or $_.ExecutablePath -eq $Binary)
+        })
+}
+
 function Uninstall-Agent {
+    # A user's agent keeps its binary in use; its user stops it by closing its window. Nothing is
+    # removed while one runs.
+    $running = @(Get-RunningAgents)
+    if ($running.Count -gt 0) {
+        $list = ($running | ForEach-Object {
+            $where = if ($null -eq $_.ExecutablePath) { ', path unreadable' } else { '' }
+            "process $($_.ProcessId) in session $($_.SessionId)$where"
+        }) -join ', '
+        throw "ngr-agent runs from $Binary ($list); stop it, then uninstall again"
+    }
+    # The login entry goes first, so that no login starts the agent while it is removed.
+    if (Test-RunValue) {
+        Remove-ItemProperty -LiteralPath $RunKey -Name $RunValueName
+    }
     if ([NgrServiceManager]::Exists($ServiceName)) {
         [NgrServiceManager]::SetRecovery($ServiceName, $false, 0, 0)
         Wait-Stopped ($OneShotWaitSeconds + 60) -Stop | Out-Null

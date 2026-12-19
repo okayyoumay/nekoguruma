@@ -38,6 +38,19 @@
 //!   `lock_dir` written in a form the installer does not read: twice,
 //!   with a `..` component, as a UNC path, with an escape other than `\\` and `\"`, or as a
 //!   multi-line string.
+//! - U1: `-Install` of a user-mode file with `startup = "auto"` installs the binary and the file,
+//!   no service, and the login entry: the `Run` value `ngr-agent` under HKLM holds the installed
+//!   binary's `connect --mode user`; its output tells each user to register (ADR-549).
+//! - U2: a second `-Install`, of either mode, is refused while the login entry exists.
+//! - U3: `-Register` is refused, naming the user's own `register --mode user`.
+//! - U4: `-Uninstall` is refused, removing nothing, while a process runs from the installed
+//!   binary (a copy of `ping.exe` put in its place, since only the path is checked).
+//! - U5: `-Uninstall` removes the login entry and the binary and keeps the file; `-Purge` removes
+//!   the file.
+//! - U6: with `startup = "explicit"` no login entry is written, and a device-mode `-Install` is
+//!   still refused while the installed binary exists.
+//! - U7: a user-mode file that names `lock_dir`, and a device-mode file with `startup =
+//!   "explicit"`, are refused before anything is installed.
 
 #![cfg(windows)]
 
@@ -110,6 +123,35 @@ fn last_json(text: &str) -> serde_json::Value {
         .rfind(|line| !line.is_empty())
         .unwrap_or_default();
     serde_json::from_str(line).unwrap_or_else(|error| panic!("not JSON ({error}): {line:?}"))
+}
+
+/// The login entry's command line: the `ngr-agent` value under HKLM's `Run` key, if any.
+fn run_value() -> Option<String> {
+    let (code, text) = run(
+        "reg.exe",
+        &[
+            "query",
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "ngr-agent",
+        ],
+    );
+    if code != Some(0) {
+        return None;
+    }
+    text.lines()
+        .find_map(|line| line.split_once("REG_SZ"))
+        .map(|(_, value)| value.trim().to_owned())
+}
+
+/// Kills a process the test started when the test ends, also after a failed assertion.
+struct Kill(std::process::Child);
+
+impl Drop for Kill {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 fn service_exists() -> bool {
@@ -190,6 +232,7 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
     }
     assert!(
         !service_exists()
+            && run_value().is_none()
             && !program_dir().exists()
             && !installed_file().exists()
             && !state_dir().exists(),
@@ -474,4 +517,135 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
         refused(&format!("{base}{line}"), reason);
     }
     assert!(!root.join("fresh").exists());
+
+    // U1.
+    let user_file = |startup: &str| {
+        format!(
+            "{}startup = \"{startup}\"\n",
+            installation_file::text("user", "http://127.0.0.1:1")
+        )
+    };
+    fs::write(&toml, user_file("auto")).unwrap();
+    let install_user = || {
+        installer(&[
+            "-Install",
+            "-AgentBinary",
+            binary,
+            "-InstallationFile",
+            toml.to_str().unwrap(),
+        ])
+    };
+    let (code, text) = install_user();
+    assert_eq!(code, Some(0));
+    let installed = program_dir().join("ngr-agent.exe");
+    assert!(
+        !service_exists(),
+        "a user-mode installation made the service"
+    );
+    assert!(installed.is_file() && installed_file().is_file());
+    let expected = format!("\"{}\" connect --mode user", installed.display());
+    assert_eq!(run_value().as_deref(), Some(expected.as_str()));
+    assert!(text.contains("register --mode user"), "{text}");
+
+    // U2.
+    let (code, _) = install_user();
+    assert_ne!(code, Some(0));
+    fs::write(
+        &toml,
+        installation_file::text("device", "http://127.0.0.1:1"),
+    )
+    .unwrap();
+    let (code, output) = install();
+    assert_ne!(code, Some(0));
+    let words = output.split_whitespace().collect::<String>();
+    assert!(words.contains("loginentry"), "{words}");
+    assert!(!service_exists());
+    assert_eq!(run_value().as_deref(), Some(expected.as_str()));
+
+    // U3.
+    let (code, output) = register();
+    assert_ne!(code, Some(0));
+    let words = output.split_whitespace().collect::<String>();
+    assert!(words.contains("register--modeuser"), "{words}");
+
+    // U4.
+    // One process with no children, so that killing it ends everything that holds the test's
+    // inherited handles.
+    let ping = under("SystemRoot", r"System32\PING.EXE");
+    fs::copy(&ping, &installed).unwrap();
+    let mut running = Kill(
+        std::process::Command::new(&installed)
+            .args(["-n", "120", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(
+        running.0.try_wait().unwrap().is_none(),
+        "the stand-in for a user's agent ended at once"
+    );
+    let (code, output) = installer(&["-Uninstall"]);
+    assert_ne!(code, Some(0));
+    let words = output.split_whitespace().collect::<String>();
+    assert!(
+        words.contains(&format!("process{}", running.0.id())),
+        "{words}"
+    );
+    assert!(installed.is_file() && installed_file().is_file());
+    assert_eq!(run_value().as_deref(), Some(expected.as_str()));
+    drop(running);
+
+    // U5.
+    let (code, _) = installer(&["-Uninstall"]);
+    assert_eq!(code, Some(0));
+    assert!(run_value().is_none());
+    assert!(!program_dir().exists());
+    assert!(installed_file().exists());
+    let (code, _) = installer(&["-Uninstall", "-Purge"]);
+    assert_eq!(code, Some(0));
+    assert!(!installed_file().exists());
+
+    // U6.
+    fs::write(&toml, user_file("explicit")).unwrap();
+    let (code, _) = install_user();
+    assert_eq!(code, Some(0));
+    assert!(installed.is_file() && installed_file().is_file());
+    assert!(
+        run_value().is_none(),
+        "a login entry for startup = \"explicit\""
+    );
+    // The installed binary alone keeps the other mode out.
+    fs::write(
+        &toml,
+        installation_file::text("device", "http://127.0.0.1:1"),
+    )
+    .unwrap();
+    let (code, output) = install();
+    assert_ne!(code, Some(0));
+    assert!(!service_exists(), "a device install over a user-mode one");
+    let words = output.split_whitespace().collect::<String>();
+    assert!(words.contains("uninstallitfirst"), "{words}");
+    let (code, _) = installer(&["-Uninstall", "-Purge"]);
+    assert_eq!(code, Some(0));
+
+    // U7.
+    let words = refused(
+        &format!(
+            "{}lock_dir = '{}'\n",
+            user_file("auto"),
+            root.join("user-locks").display()
+        ),
+        "a user-mode file that names lock_dir",
+    );
+    assert!(words.contains("nolockdirectoryforusermode"), "{words}");
+    assert!(run_value().is_none());
+    refused(
+        &format!(
+            "{}startup = \"explicit\"\n",
+            installation_file::text("device", "http://127.0.0.1:1")
+        ),
+        "a device-mode file with startup = \"explicit\"",
+    );
 }

@@ -237,13 +237,25 @@ enum Word {
 /// The elements of the array literal that starts with `@('<first>'` in `script`, which may span
 /// lines; `None` when there is none or more than one.
 fn script_array(script: &str, first: &str) -> Option<Vec<Word>> {
-    let start = format!("@('{first}'");
-    let mut found = script.match_indices(&start);
+    array_after(script, &format!("@('{first}'"), 2)
+}
+
+/// The elements of the array literal assigned by the script's `$<name> = @(...)`; `None` when
+/// there is none or more than one.
+fn script_variable_array(script: &str, name: &str) -> Option<Vec<Word>> {
+    let start = format!("${name} = @(");
+    array_after(script, &start, start.len())
+}
+
+/// The elements of the one array literal whose text starts with `start`, `skip` bytes after the
+/// start of which its first element begins.
+fn array_after(script: &str, start: &str, skip: usize) -> Option<Vec<Word>> {
+    let mut found = script.match_indices(start);
     let (at, _) = found.next()?;
     if found.next().is_some() {
         return None;
     }
-    let body = &script[at + 2..];
+    let body = &script[at + skip..];
     let body = &body[..body.find(')')?];
     body.split(',')
         .map(str::trim)
@@ -285,7 +297,7 @@ fn the_windows_installer_runs_the_agents_service_command_lines() {
     );
     // ADR-543: the device-mode service.
     assert_eq!(
-        script_array(&script, "connect"),
+        script_variable_array(&script, "ConnectArguments"),
         Some(text(&["connect", "--mode", "device", "--service"]))
     );
     // ADR-544: the one-shot runs, each with an absolute --output in the run directory.
@@ -305,6 +317,40 @@ fn the_windows_installer_runs_the_agents_service_command_lines() {
     assert!(
         script.contains("if ($Replace) { $arguments += '--replace' }"),
         "-Replace does not add --replace to the register run"
+    );
+}
+
+/// The user-mode login entry on Windows (design 6.5, ADR-549) runs the command the Linux user unit
+/// runs at login, from a `Run` value under HKLM, so it starts in every user's session.
+#[test]
+fn the_windows_login_entry_starts_the_user_mode_agent_as_the_linux_user_unit_does() {
+    let script = packaging(INSTALLER);
+    let words =
+        script_variable_array(&script, "UserConnectArguments").expect("the user-mode command line");
+    let arguments: Vec<String> = words
+        .iter()
+        .map(|word| match word {
+            Word::Text(text) => text.clone(),
+            Word::Var(name) => panic!("the user-mode command line names ${name}"),
+        })
+        .collect();
+    let unit = section(&packaging("systemd/user/ngr-agent.service"), "Service");
+    let exec_start = values_of(&unit, "ExecStart");
+    let unit_arguments: Vec<&str> = exec_start
+        .first()
+        .expect("the user unit's ExecStart=")
+        .split_whitespace()
+        .skip(1)
+        .collect();
+    assert_eq!(arguments, unit_arguments);
+    assert_eq!(
+        script_value(&script, "RunKey"),
+        Some(r"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run")
+    );
+    assert_eq!(script_value(&script, "RunValueName"), Some("ngr-agent"));
+    assert!(
+        script.contains("-Value (Get-CommandLine $UserConnectArguments)"),
+        "the Run value is not the installed binary with the user-mode command line"
     );
 }
 
@@ -347,7 +393,12 @@ fn the_windows_installers_command_lines_parse() {
         }
     };
     for first in ["connect", "identity", "register"] {
-        let words = script_array(&script, first).expect("the command's array");
+        let words = if first == "connect" {
+            script_variable_array(&script, "ConnectArguments")
+        } else {
+            script_array(&script, first)
+        }
+        .expect("the command's array");
         let arguments: Vec<String> = words
             .iter()
             .map(|word| match word {
@@ -366,5 +417,125 @@ fn the_windows_installers_command_lines_parse() {
             "{arguments:?}: {}",
             String::from_utf8_lossy(&status.stderr)
         );
+    }
+}
+
+/// The installer's reader of the installation file (`Get-TomlString`, `Get-LockDir` and
+/// `Get-Installation`, ADR-547, ADR-549), run in Windows PowerShell on files the agent reads the
+/// same way: the functions are loaded from the script's syntax tree, so nothing else of the script
+/// runs. Each case gives the mode, the startup and the lock directory, or the refusal.
+#[cfg(windows)]
+#[test]
+fn the_windows_installer_reads_mode_startup_and_lock_dir_as_the_agent_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let pem = "distribution_root_pem = \"\"\"\n-----BEGIN PUBLIC KEY-----\nmode = \"user\"\n[x]\n\"\"\"\n";
+    let cases: &[(&str, String, &str)] = &[
+        (
+            "device",
+            format!("mode = \"device\"\n{pem}"),
+            "device auto -",
+        ),
+        ("user", format!("mode = 'user'\n{pem}"), "user explicit -"),
+        (
+            "user-auto",
+            format!("{pem}mode = \"user\"\nstartup = \"auto\"\n"),
+            "user auto -",
+        ),
+        (
+            "literal-block",
+            "mode = \"device\"\nnote = '''\nmode = \"user\"\n[y]\n'''\nstartup = 'auto'\n"
+                .to_owned(),
+            "device auto -",
+        ),
+        (
+            "lock-literal",
+            "mode = \"device\"\nlock_dir = 'C:\\locks\\vci'\n".to_owned(),
+            r"device auto C:\locks\vci",
+        ),
+        (
+            "lock-basic",
+            "mode = \"device\"\nlock_dir = \"C:\\\\locks\"\n".to_owned(),
+            r"device auto C:\locks",
+        ),
+        (
+            "lock-dotdot",
+            "mode = \"device\"\nlock_dir = 'C:/a\\..\\b'\n".to_owned(),
+            "refused",
+        ),
+        (
+            "lock-unc",
+            "mode = \"device\"\nlock_dir = '\\\\server\\share'\n".to_owned(),
+            "refused",
+        ),
+        (
+            "device-explicit",
+            "mode = \"device\"\nstartup = \"explicit\"\n".to_owned(),
+            "refused",
+        ),
+        (
+            "mode-twice",
+            "mode = \"device\"\nmode = \"user\"\n".to_owned(),
+            "refused",
+        ),
+        ("no-mode", pem.to_owned(), "refused"),
+        (
+            "startup-other",
+            "mode = \"user\"\nstartup = \"login\"\n".to_owned(),
+            "refused",
+        ),
+    ];
+    for (name, text, _) in cases {
+        std::fs::write(dir.path().join(format!("{name}.toml")), text).unwrap();
+    }
+    let harness = dir.path().join("harness.ps1");
+    std::fs::write(
+        &harness,
+        "param($Script, $Dir)\n\
+         $ErrorActionPreference = 'Stop'\n\
+         $ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)\n\
+         $wanted = 'Get-TomlString', 'Get-LockDir', 'Get-Installation'\n\
+         foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {\n\
+             if ($wanted -contains $f.Name) { . ([scriptblock]::Create($f.Extent.Text)) }\n\
+         }\n\
+         foreach ($file in Get-ChildItem -LiteralPath $Dir -Filter '*.toml') {\n\
+             try {\n\
+                 $i = Get-Installation $file.FullName\n\
+                 $lock = Get-LockDir $file.FullName\n\
+                 if ($null -eq $lock) { $lock = '-' }\n\
+                 \"$($file.BaseName)|$($i.Mode) $($i.Startup) $lock\"\n\
+             } catch { \"$($file.BaseName)|refused\" }\n\
+         }\n",
+    )
+    .unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packaging")
+        .join(INSTALLER);
+    let output = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&harness)
+        .arg("-Script")
+        .arg(&script)
+        .arg("-Dir")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for (name, _, expected) in cases {
+        let line = stdout
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(&format!("{name}|")))
+            .unwrap_or_else(|| panic!("no result for {name}: {stdout}"));
+        assert_eq!(line, *expected, "{name}");
     }
 }

@@ -1837,8 +1837,9 @@ async fn hold_in_a_write(u: &Up, agent: &AgentId) {
 
 /// Whether the connection's task gave up its write: true once the hub answers `NotConnected`
 /// (the task has ended and let go of its queue), false once the queue takes a frame again (the
-/// write went on). The task may still be stamping the row, so a full queue is waited out, for
-/// at most 10 seconds of real time.
+/// write went on). A full queue means the task has not yet been polled since its deadline
+/// passed (the hub lets go of the connection before the row is stamped), so it is waited out,
+/// for at most 10 seconds of real time.
 async fn write_gave_up(u: &Up, agent: &AgentId) -> bool {
     for _ in 0..400 {
         match u.hub.send_job_command(agent, "x".to_owned()) {
@@ -1863,7 +1864,9 @@ async fn a_command_the_agent_does_not_take_ends_the_connection_with_no_close_and
     // itself (on Windows the receiving side's buffer grows without a read), and a write that
     // completes in the same poll as its jumped deadline succeeds, so the test checks that the
     // connection ended before it reads, and holds the queue again when the write went on. Three
-    // rounds take 30 s of the clock, short of the 60 s idle close.
+    // rounds take 30 s of the clock plus the real time they spend, short of the 60 s idle close
+    // unless a round's waits run long; an idle close would then come as a Close frame, which the
+    // read below refuses, not as a pass.
     let mut ended = false;
     for _ in 0..3 {
         hold_in_a_write(&u, &agent).await;

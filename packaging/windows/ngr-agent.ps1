@@ -388,6 +388,10 @@ function Get-TomlValue([string] $Path, [string] $Key) {
         }
         # A table ends the top level; the agent refuses every table.
         if ($line -match '^\s*\[') { break }
+        # A quoted key with an escape may spell any key, so the installer cannot tell which.
+        if ($line -match '^\s*"(?:[^"\\]|\\.)*\\') {
+            throw "the installer reads no quoted key with an escape: $($line.Trim())"
+        }
         if ($line -match "^\s*($name|`"$name`"|'$name')\s*=\s*(.*?)\s*$") {
             if ($null -ne $found) { throw "the installation file names $Key twice" }
             $found = $Matches[2]
@@ -405,9 +409,9 @@ function Get-TomlValue([string] $Path, [string] $Key) {
 # A literal string ('...') or a basic string ("...") whose only escapes are \\ and \", in a
 # one-line value: its text and the rest of the value after it, or $null when $Value does not
 # start with one.
-$TomlStringPattern = "^(?:'([^']*)'|`"((?:[^`"\\]|\\[\\`"])*)`")\s*(.*)$"
 function Split-TomlString([string] $Value) {
-    if ($Value -notmatch $TomlStringPattern) { return $null }
+    $pattern = "^(?:'([^']*)'|`"((?:[^`"\\]|\\[\\`"])*)`")\s*(.*)$"
+    if ($Value -notmatch $pattern) { return $null }
     # A group that took no part in the match is not in $Matches.
     $text = if ($Matches.ContainsKey(1)) {
         $Matches[1]
@@ -468,7 +472,7 @@ function Get-LockOwners([string] $Path) {
     if ($null -eq $found) { return ,@() }
     $owners = @()
     foreach ($item in $found) {
-        $parts = @(if ($item.Length -ge 4 -and $item.Substring(0, 4) -ieq 'S-1-') {
+        $parts = @(if ($item -cmatch '^[Ss]-1-') {
             $item.Substring(4).Split('-')
         })
         $valid = $parts.Count -ge 1 -and $parts.Count -le 16
@@ -492,7 +496,7 @@ function Get-LockOwners([string] $Path) {
 # installation in $Mode trust (ADR-540): the file's `lock_owners`, and in device mode the
 # service's account.
 function Get-LockFileOwners([string] $Path, [string] $Mode) {
-    $owners = @(Get-LockOwners $Path)
+    $owners = Get-LockOwners $Path
     if ($Mode -ceq 'device') { $owners += Get-ServiceSid }
     return ,$owners
 }
@@ -825,9 +829,13 @@ function Install-UserAgent([string] $Source, [string] $Toml, [string] $Startup) 
     # trusts another user's only when lock_owners lists that user (ADR-550).
     $lockDir = Get-LockDir $Toml
     $owners = Get-LockFileOwners $Toml 'user'
-    if ($lockDir) { $lockDirExisted = Assert-LockDir $lockDir $owners }
+    # The Users group needs no service, so the directory is made, and checked again, before
+    # anything is installed.
+    if ($lockDir) {
+        $lockDirExisted = Assert-LockDir $lockDir $owners
+        New-LockDirectory $lockDir $lockDirExisted $Users $owners
+    }
     Copy-Installation $Source $Toml
-    if ($lockDir) { New-LockDirectory $lockDir $lockDirExisted $Users $owners }
     if ($Startup -ceq 'auto') {
         if (-not (Test-Path -LiteralPath $RunKey)) { New-Item -Path $RunKey -Force | Out-Null }
         New-ItemProperty -Path $RunKey -Name $RunValueName -PropertyType String `
@@ -929,9 +937,13 @@ function Uninstall-Agent {
             $owners = $null
             try {
                 $lockDir = Get-LockDir $InstalledFile
-                $owners = Get-LockFileOwners $InstalledFile (Get-Installation $InstalledFile).Mode
+                if ($lockDir) {
+                    $mode = (Get-Installation $InstalledFile).Mode
+                    $owners = Get-LockFileOwners $InstalledFile $mode
+                }
             } catch {
-                Write-Warning "$InstalledFile stays, since its lock_dir cannot be read: $_"
+                Write-Warning ("$InstalledFile stays, since its lock_dir, mode or lock_owners " +
+                    "cannot be read: $_")
                 $keep = $true
                 $lockDir = $null
             }

@@ -789,7 +789,7 @@ while the service, the login entry or the installed binary exists, and switching
 `-Uninstall` first. `-ServiceEnvironment` is refused for a user-mode file. A `lock_dir` is the
 directory the users' agents share: it is made and checked as above, with the Users group
 (`BUILTIN\Users`) in place of the service's account, so every user may add a lock file and read
-the others' but delete none, the counterpart of the Linux `1777` directory. An agent trusts
+the others' but delete none made with the directory's inherited ACL, the counterpart of the Linux `1777` directory. An agent trusts
 another user's lock file only when `lock_owners` lists that user's SID, so a device with several
 users lists every one of them; a device with one user may leave the key out. A user added later
 is added to `lock_owners` in the installed `agent.toml`; the ACL already covers them, and the

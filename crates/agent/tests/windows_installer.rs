@@ -780,9 +780,16 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
          (>>\"{locks}\\vci-51.lock\" echo b) 2>nul\r\n\
          del /f /q \"{locks}\\vci-51.lock\" 2>nul\r\n\
          (>\"{locks}\\vci-52.lock\" echo b) 2>nul\r\n\
+         icacls.exe \"{locks}\\vci-52.lock\" /grant *{sid}:F >nul 2>nul\r\n\
          del /f /q \"{locks}\\vci-52.lock\" 2>nul\r\n\
-         mkdir \"{locks}\\sub\" 2>nul\r\n"
+         mkdir \"{locks}\\sub\" 2>nul\r\n",
+        sid = second.sid,
     ));
+    let groups = second.read("groups.txt");
+    assert!(
+        groups.contains("S-1-5-32-545"),
+        "the second stand-in is not in the Users group: {groups}"
+    );
     assert_eq!(
         second.read("read.txt"),
         "a",
@@ -796,7 +803,7 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
     assert_eq!(
         read_trimmed(&user_locks.join("vci-52.lock")),
         "b",
-        "the second account's own file, which it may not delete"
+        "the second account's own file, whose ACL it may not change and which it may not delete"
     );
     assert!(
         !user_locks.join("sub").exists(),

@@ -65,5 +65,9 @@ names, where the installer learns the agents' accounts, and what adding a user l
   user's lock files, and that user's agent refuses theirs.
 - A device-mode installation also has the lock files of the accounts in `lock_owners` trusted
   when an existing directory is taken; the script still writes no `lock_owners` (ADR-547 item 6).
+- The ACL holds for the files the directory's inherited entries cover. A user who creates a lock
+  file with an explicit security descriptor of their own may keep the right to delete or change
+  it, and a listed user's agent may then delete a lock it holds; the trust in a listed account is
+  that of the Linux sticky-bit directory, which lets the owner of a file delete it.
 - The gated Windows test stands in for two users with two services' virtual accounts, which
   are members of the Users group as a user is.

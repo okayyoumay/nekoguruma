@@ -420,42 +420,43 @@ fn the_windows_installers_command_lines_parse() {
     }
 }
 
-/// The installer's reader of the installation file (`Get-TomlString`, `Get-LockDir` and
-/// `Get-Installation`, ADR-547, ADR-549), run in Windows PowerShell on files the agent reads the
-/// same way: the functions are loaded from the script's syntax tree, so nothing else of the script
-/// runs. Each case gives the mode, the startup and the lock directory, or the refusal.
+/// The installer's reader of the installation file (`Get-Installation`, `Get-LockDir` and
+/// `Get-LockOwners` with the readers they use, ADR-547, ADR-549, ADR-550), run in Windows
+/// PowerShell on files the agent reads the same way: the functions are loaded from the script's
+/// syntax tree, so nothing else of the script runs. Each case gives the mode, the startup, the
+/// lock directory and the lock owners, or the refusal.
 #[cfg(windows)]
 #[test]
-fn the_windows_installer_reads_mode_startup_and_lock_dir_as_the_agent_does() {
+fn the_windows_installer_reads_mode_startup_lock_dir_and_lock_owners_as_the_agent_does() {
     let dir = tempfile::tempdir().unwrap();
     let pem = "distribution_root_pem = \"\"\"\n-----BEGIN PUBLIC KEY-----\nmode = \"user\"\n[x]\n\"\"\"\n";
     let cases: &[(&str, String, &str)] = &[
         (
             "device",
             format!("mode = \"device\"\n{pem}"),
-            "device auto -",
+            "device auto - -",
         ),
-        ("user", format!("mode = 'user'\n{pem}"), "user explicit -"),
+        ("user", format!("mode = 'user'\n{pem}"), "user explicit - -"),
         (
             "user-auto",
             format!("{pem}mode = \"user\"\nstartup = \"auto\"\n"),
-            "user auto -",
+            "user auto - -",
         ),
         (
             "literal-block",
             "mode = \"device\"\nnote = '''\nmode = \"user\"\n[y]\n'''\nstartup = 'auto'\n"
                 .to_owned(),
-            "device auto -",
+            "device auto - -",
         ),
         (
             "lock-literal",
             "mode = \"device\"\nlock_dir = 'C:\\locks\\vci'\n".to_owned(),
-            r"device auto C:\locks\vci",
+            r"device auto C:\locks\vci -",
         ),
         (
             "lock-basic",
             "mode = \"device\"\nlock_dir = \"C:\\\\locks\"\n".to_owned(),
-            r"device auto C:\locks",
+            r"device auto C:\locks -",
         ),
         (
             "lock-dotdot",
@@ -483,6 +484,68 @@ fn the_windows_installer_reads_mode_startup_and_lock_dir_as_the_agent_does() {
             "mode = \"user\"\nstartup = \"login\"\n".to_owned(),
             "refused",
         ),
+        (
+            "owners-two",
+            "mode = 'user'\nlock_owners = ['S-1-5-21-1-1001', \"s-1-5-21-1-1002\",] # two\n"
+                .to_owned(),
+            "user explicit - S-1-5-21-1-1001,S-1-5-21-1-1002",
+        ),
+        (
+            "owners-empty",
+            "mode = 'user'\nlock_owners = [ ]\n".to_owned(),
+            "user explicit - -",
+        ),
+        (
+            "owners-16-parts",
+            format!(
+                "mode = 'user'\nlock_owners = ['S-1-{}']\n",
+                ["0"; 16].join("-")
+            ),
+            "user explicit - S-1-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0",
+        ),
+        (
+            "owners-17-parts",
+            format!(
+                "mode = 'user'\nlock_owners = ['S-1-{}']\n",
+                ["0"; 17].join("-")
+            ),
+            "refused",
+        ),
+        (
+            "owners-leading-zero",
+            "mode = 'user'\nlock_owners = ['S-1-5-021']\n".to_owned(),
+            "refused",
+        ),
+        (
+            "owners-too-big",
+            "mode = 'user'\nlock_owners = ['S-1-5-4294967296']\n".to_owned(),
+            "refused",
+        ),
+        (
+            "owners-uid",
+            "mode = 'user'\nlock_owners = ['1000']\n".to_owned(),
+            "refused",
+        ),
+        (
+            "owners-empty-item",
+            "mode = 'user'\nlock_owners = [,]\n".to_owned(),
+            "refused",
+        ),
+        (
+            "owners-two-commas",
+            "mode = 'user'\nlock_owners = ['S-1-5-18',,]\n".to_owned(),
+            "refused",
+        ),
+        (
+            "owners-multi-line",
+            "mode = 'user'\nlock_owners = [\n  'S-1-5-18',\n]\n".to_owned(),
+            "refused",
+        ),
+        (
+            "quoted-key-escape",
+            "mode = 'user'\n\"lock\\u005Fdir\" = 'C:\\locks'\n".to_owned(),
+            "refused",
+        ),
     ];
     for (name, text, _) in cases {
         std::fs::write(dir.path().join(format!("{name}.toml")), text).unwrap();
@@ -493,7 +556,7 @@ fn the_windows_installer_reads_mode_startup_and_lock_dir_as_the_agent_does() {
         "param($Script, $Dir)\n\
          $ErrorActionPreference = 'Stop'\n\
          $ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)\n\
-         $wanted = 'Get-TomlString', 'Get-LockDir', 'Get-Installation'\n\
+         $wanted = 'Get-TomlValue', 'Split-TomlString', 'Get-TomlString', 'Get-TomlStringArray', 'Get-LockOwners', 'Get-LockDir', 'Get-Installation'\n\
          foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {\n\
              if ($wanted -contains $f.Name) { . ([scriptblock]::Create($f.Extent.Text)) }\n\
          }\n\
@@ -502,7 +565,9 @@ fn the_windows_installer_reads_mode_startup_and_lock_dir_as_the_agent_does() {
                  $i = Get-Installation $file.FullName\n\
                  $lock = Get-LockDir $file.FullName\n\
                  if ($null -eq $lock) { $lock = '-' }\n\
-                 \"$($file.BaseName)|$($i.Mode) $($i.Startup) $lock\"\n\
+                 $owners = (Get-LockOwners $file.FullName) -join ','\n\
+                 if (-not $owners) { $owners = '-' }\n\
+                 \"$($file.BaseName)|$($i.Mode) $($i.Startup) $lock $owners\"\n\
              } catch { \"$($file.BaseName)|refused\" }\n\
          }\n",
     )

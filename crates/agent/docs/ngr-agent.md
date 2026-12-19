@@ -764,8 +764,9 @@ missing when the service exists; an existing one is checked again once its new A
 its lock files then take that ACL. The lock directory is owned by the Administrators group and
 has no inherited entry: SYSTEM and the Administrators group may change it, and
 `NT SERVICE\ngr-agent` may list it, add files to it and read the files in it, but not write or
-delete another's file, delete its own (an OWNER RIGHTS entry limits a file's owner to reading
-it) or add a subdirectory, the counterpart of the Linux `1770` mode with the sticky bit. A file
+delete another's file or add a subdirectory, the counterpart of the Linux `1770` mode with the
+sticky bit, which also lets an account delete its own file (the OWNER RIGHTS entry for the files
+does not stop their owner, ADR-550). A file
 the account adds is its own, which the job guards trust (ADR-540). The device-mode service is the
 one account, so the script writes no `lock_owners`. The script reads `lock_owners` in either mode,
 only as a one-line array (`lock_owners = ['S-1-5-21-...-1001', 'S-1-5-21-...-1002']`) of the
@@ -817,7 +818,7 @@ uninstall refused while a process runs from the installed binary, an uninstall t
 login entry, an install with `startup = "explicit"` that writes none, installs refused for a
 `lock_owners` the script does not read, and a user-mode `lock_dir` shared by two services'
 virtual accounts standing in for two users (the second reads the first's lock file but can
-neither write nor delete it, adds its own and cannot delete it, and adds no subdirectory), an
+neither write nor delete it, adds its own, and adds no subdirectory), an
 install refused while the directory holds a lock file of an account `lock_owners` leaves out,
 and a purge that removes the directory. It uses the fixed places above, so it refuses to start
 where an installation exists.

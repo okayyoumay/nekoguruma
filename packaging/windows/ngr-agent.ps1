@@ -659,9 +659,10 @@ function Assert-LockDir([string] $Path, [string[]] $Owners) {
 # The lock directory (design 8.8; ADR-535, ADR-540, ADR-547, ADR-550), once Assert-LockDir has
 # passed it: owned by the administrators, changeable by SYSTEM and the administrators only, with
 # nothing inherited. $Grantee (the service's account in device mode, the Users group in user
-# mode) may list it, add files to it and read the files in it; it cannot delete or replace a
-# file, its own included (the OWNER RIGHTS entry takes away the owner's implicit right to change
-# a file's ACL), nor add a subdirectory. A file an account adds is its own, which the job guards
+# mode) may list it, add files to it and read the files in it; it cannot delete or replace
+# another's file, nor add a subdirectory. The OWNER RIGHTS entry for the files does not stop a
+# file's owner from changing the file's ACL and deleting it, as the Linux sticky bit lets the
+# owner (ADR-550). A file an account adds is its own, which the job guards
 # trust for the agent's own account and the accounts in $Owners. Each missing directory above it
 # is made as New-SystemDirectory makes one; an existing one is left as it is, and the agent
 # refuses the lock directory when a regular user can change one above it. A directory that was

@@ -28,9 +28,14 @@ names, where the installer learns the agents' accounts, and what adding a user l
 1. **In user mode the installer creates the installation file's `lock_dir` with ADR-547's
    add-only ACL for the Users group** (`BUILTIN\Users`, S-1-5-32-545) in place of the service's
    account. Users may list the directory, add a file, read attributes, traverse it and read its
-   ACL, and read the files in it; they may not delete or replace a file, add a subdirectory or
-   change the ACL, and the OWNER RIGHTS entry keeps a file's owner to reading it. This is the
-   Windows counterpart of the Linux `1777` directory. Naming each account instead was rejected:
+   ACL, and read the files in it; they may not delete or replace another's file, add a subdirectory or
+   change the directory's ACL. This is the Windows counterpart of the Linux `1777` directory,
+   which also lets a file's owner delete it: the OWNER RIGHTS entry of ADR-547 item 2 does not
+   keep an owner to reading its own file. On the Windows runner the account that created a lock
+   file changed its ACL with `icacls /grant` and then deleted it, and a creator may in any case
+   give its file an explicit security descriptor of its own. This corrects ADR-547 item 2's
+   statement for both modes; what the job guards rest on, that no account can change or delete
+   another account's lock file, holds and is tested. Naming each account instead was rejected:
    the trust a job rests on is the owner check, which is the same either way, and an ACL per
    account would need changing for every user added. (Decision by the maintainer, 2026-12-19.)
 2. **The accounts come from the installation file's own `lock_owners`**, which the administrator
@@ -65,9 +70,9 @@ names, where the installer learns the agents' accounts, and what adding a user l
   user's lock files, and that user's agent refuses theirs.
 - A device-mode installation also has the lock files of the accounts in `lock_owners` trusted
   when an existing directory is taken; the script still writes no `lock_owners` (ADR-547 item 6).
-- The ACL holds for the files the directory's inherited entries cover. A user who creates a lock
-  file with an explicit security descriptor of their own may keep the right to delete or change
-  it, and a listed user's agent may then delete a lock it holds; the trust in a listed account is
-  that of the Linux sticky-bit directory, which lets the owner of a file delete it.
+- An account can delete its own lock files, so a listed user's agent may delete a lock it holds;
+  the trust in a listed account is that of the Linux sticky-bit directory, which lets the owner
+  of a file delete it. In device mode the one account is the service's, whose own files these
+  are.
 - The gated Windows test stands in for two users with two services' virtual accounts, which
   are members of the Users group as a user is.

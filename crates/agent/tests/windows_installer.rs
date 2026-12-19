@@ -55,7 +55,7 @@
 //!   installs, and the agent's own check passes the directory (ADR-550). Two services' virtual
 //!   accounts stand in for two users, members of the Users group as a user is: the first adds a
 //!   lock file; the second reads it but can neither write nor delete it, adds one of its own and
-//!   cannot delete that one either nor add a subdirectory.
+//!   cannot add a subdirectory.
 //! - U9: after `-Uninstall`, which keeps the lock directory, an `-Install` whose `lock_owners`
 //!   leaves out the second account is refused before anything is installed, since its lock file
 //!   stays; `-Uninstall -Purge` then removes the directory, whose files the installed file's
@@ -788,11 +788,7 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
          del /f /q \"{locks}\\vci-51.lock\" 2>nul\r\n\
          (>\"{locks}\\vci-52.lock\" echo b) 2>nul\r\n\
          dir /b \"{locks}\" >list.txt 2>&1\r\n\
-         icacls.exe \"{locks}\\vci-52.lock\" /grant *{sid}:F >grant.txt 2>&1\r\n\
-         >>grant.txt echo exit %errorlevel%\r\n\
-         del /f /q \"{locks}\\vci-52.lock\" 2>nul\r\n\
-         mkdir \"{locks}\\sub\" 2>nul\r\n",
-        sid = second.sid,
+         mkdir \"{locks}\\sub\" 2>nul\r\n"
     ));
     assert_eq!(
         second.read("read.txt"),
@@ -811,16 +807,7 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
          add; it listed {listed:?}; its groups: {}",
         second.read("groups.txt")
     );
-    let grant = second.read("grant.txt");
-    assert!(
-        !grant.ends_with("exit 0"),
-        "the second account changed the ACL of its own file: {grant}"
-    );
-    assert_eq!(
-        read_if_any(&user_locks.join("vci-52.lock")).as_deref(),
-        Some("b"),
-        "the second account deleted its own file"
-    );
+    // An account may delete its own file (ADR-550), so the probe leaves it, for U9.
     assert!(
         !user_locks.join("sub").exists(),
         "the second account added a subdirectory"

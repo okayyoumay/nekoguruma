@@ -49,8 +49,17 @@
 //!   the file.
 //! - U6: with `startup = "explicit"` no login entry is written, and a device-mode `-Install` is
 //!   still refused while the installed binary exists.
-//! - U7: a user-mode file that names `lock_dir`, and a device-mode file with `startup =
-//!   "explicit"`, are refused before anything is installed.
+//! - U7: a device-mode file with `startup = "explicit"`, and a file whose `lock_owners` is not a
+//!   SID or is a multi-line array, are refused before anything is installed.
+//! - U8: a user-mode file that names a missing `lock_dir` in the data directory, whose ACL the
+//!   installation's copy resets beneath it, and lists two accounts in `lock_owners` installs, and the agent's own check passes the directory (ADR-550). Two services' virtual
+//!   accounts stand in for two users, members of the Users group as a user is: the first adds a
+//!   lock file; the second reads it but can neither write nor delete it, adds one of its own and
+//!   cannot add a subdirectory.
+//! - U9: after `-Uninstall`, which keeps the lock directory, an `-Install` whose `lock_owners`
+//!   leaves out the second account is refused before anything is installed, since its lock file
+//!   stays; `-Uninstall -Purge` then removes the directory, whose files the installed file's
+//!   `lock_owners` trusts.
 
 #![cfg(windows)]
 
@@ -186,14 +195,8 @@ impl Drop for Purge {
 /// How long the probe's batch file may take to leave its marker file.
 const PROBE_WAIT: Duration = Duration::from_secs(90);
 
-/// Runs `batch` as the service's account (L): the service runs it in place of `connect` and the
-/// installed command line is put back afterwards. Returns once `done.txt` is in `probe`.
-fn run_as_service(probe: &Path, batch: &str) {
-    let file = probe.join("probe.cmd");
-    fs::write(&file, batch).unwrap();
-    let command = format!("cmd.exe /c \"{}\"", file.display());
-    query(&["sc.exe", "config", SERVICE, "binPath=", &command]);
-    let (_, started) = run("sc.exe", &["start", SERVICE]);
+/// Waits until `probe` holds `done.txt`, then until `service` has stopped.
+fn wait_for_probe(probe: &Path, service: &str, started: &str) {
     let deadline = Instant::now() + PROBE_WAIT;
     while !probe.join("done.txt").exists() {
         assert!(
@@ -204,18 +207,101 @@ fn run_as_service(probe: &Path, batch: &str) {
     }
     // cmd.exe never reports to the service manager, which marks the start failed once it ends.
     let deadline = Instant::now() + PROBE_WAIT;
-    while !query(&["sc.exe", "query", SERVICE]).contains("STOPPED") {
+    while !query(&["sc.exe", "query", service]).contains("STOPPED") {
         assert!(
             Instant::now() < deadline,
             "the probe's service did not stop"
         );
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// A service of the test's own whose virtual account, `NT SERVICE\<name>`, stands in for a user
+/// (U8): a member of the Users group, as a user is, with an account of its own. It runs a batch
+/// file in a directory of its own under `root`, and is deleted when dropped.
+struct ProbeAccount {
+    service: String,
+    probe: PathBuf,
+    sid: String,
+    _cleanup: windows_service_support::Cleanup,
+}
+
+impl ProbeAccount {
+    fn new(root: &Path, name: &str) -> ProbeAccount {
+        let service = format!("ngr-installer-test-{name}");
+        let probe = root.join(format!("probe-{name}"));
+        let cleanup = windows_service_support::Cleanup {
+            service: service.clone(),
+            dirs: vec![probe.clone()],
+        };
+        let account = format!(r"NT SERVICE\{service}");
+        let file = probe.join("probe.cmd");
+        let command = format!("cmd.exe /c \"{}\"", file.display());
+        query(&[
+            "sc.exe", "create", &service, "binPath=", &command, "obj=", &account, "start=",
+            "demand",
+        ]);
+        fs::create_dir(&probe).unwrap();
+        secure_dir(&probe, &account);
+        let shown = query(&["sc.exe", "showsid", &service]);
+        let sid = shown
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("SERVICE SID:"))
+            .map(|sid| sid.trim().to_owned())
+            .unwrap_or_else(|| panic!("no SID in {shown}"));
+        ProbeAccount {
+            service,
+            probe,
+            sid,
+            _cleanup: cleanup,
+        }
+    }
+
+    /// Runs `batch` as the account, which also writes what `whoami /groups` prints, or its error,
+    /// to `groups.txt` for a failure's message, and returns once it has ended.
+    fn run(&self, batch: &str) {
+        for leftover in ["done.txt", "groups.txt"] {
+            let _ = fs::remove_file(self.probe.join(leftover));
+        }
+        fs::write(
+            self.probe.join("probe.cmd"),
+            format!(
+                "@echo off\r\ncd /d \"%~dp0\"\r\nwhoami /groups >groups.txt 2>&1\r\n\
+                 {batch}>done.txt echo done\r\n"
+            ),
+        )
+        .unwrap();
+        let (_, started) = run("sc.exe", &["start", &self.service]);
+        wait_for_probe(&self.probe, &self.service, &started);
+    }
+
+    fn read(&self, name: &str) -> String {
+        read_trimmed(&self.probe.join(name))
+    }
+}
+
+/// Runs `batch` as the service's account (L): the service runs it in place of `connect` and the
+/// installed command line is put back afterwards. Returns once `done.txt` is in `probe`.
+fn run_as_service(probe: &Path, batch: &str) {
+    let file = probe.join("probe.cmd");
+    fs::write(&file, batch).unwrap();
+    let command = format!("cmd.exe /c \"{}\"", file.display());
+    query(&["sc.exe", "config", SERVICE, "binPath=", &command]);
+    let (_, started) = run("sc.exe", &["start", SERVICE]);
+    wait_for_probe(probe, SERVICE, &started);
     let connect = format!(
         "\"{}\" connect --mode device --service",
         program_dir().join("ngr-agent.exe").display()
     );
     query(&["sc.exe", "config", SERVICE, "binPath=", &connect]);
+}
+
+/// The file's text, trimmed, or `None` when it cannot be read (for an assertion whose message
+/// should still be shown).
+fn read_if_any(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|text| text.trim().to_owned())
 }
 
 fn read_trimmed(path: &Path) -> String {
@@ -631,16 +717,6 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
     assert_eq!(code, Some(0));
 
     // U7.
-    let words = refused(
-        &format!(
-            "{}lock_dir = '{}'\n",
-            user_file("auto"),
-            root.join("user-locks").display()
-        ),
-        "a user-mode file that names lock_dir",
-    );
-    assert!(words.contains("nolockdirectoryforusermode"), "{words}");
-    assert!(run_value().is_none());
     refused(
         &format!(
             "{}startup = \"explicit\"\n",
@@ -648,4 +724,114 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
         ),
         "a device-mode file with startup = \"explicit\"",
     );
+    for (line, reason) in [
+        (
+            "lock_owners = ['S-1-5-21-01']\n",
+            "a SID part with a leading zero",
+        ),
+        ("lock_owners = ['1000']\n", "a uid"),
+        ("lock_owners = [\n  'S-1-5-18',\n]\n", "a multi-line array"),
+    ] {
+        fs::write(&toml, format!("{}{line}", user_file("explicit"))).unwrap();
+        let (code, output) = install_user();
+        assert_ne!(code, Some(0), "{reason}");
+        assert!(
+            !program_dir().exists() && !installed_file().exists() && run_value().is_none(),
+            "{reason}: something was installed"
+        );
+        let words = output.split_whitespace().collect::<String>();
+        assert!(words.contains("lock_owners"), "{reason}: {words}");
+    }
+
+    // U8.
+    let first = ProbeAccount::new(&root, "a");
+    let second = ProbeAccount::new(&root, "b");
+    // In the data directory, whose ACL the installation's copy resets beneath it.
+    let user_locks = installed_file().with_file_name("user-locks");
+    let shared = |owners: &[&str]| {
+        let listed = owners
+            .iter()
+            .map(|sid| format!("'{sid}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{}lock_dir = {}\nlock_owners = [{listed}]\n",
+            user_file("explicit"),
+            installation_file::toml_string(user_locks.to_str().unwrap())
+        )
+    };
+    fs::write(&toml, shared(&[&first.sid, &second.sid])).unwrap();
+    let (code, _) = install_user();
+    assert_eq!(code, Some(0));
+    assert!(user_locks.is_dir(), "no user-mode lock directory");
+    assert!(run_value().is_none());
+    agent::vci_shell::resolve_lock_dir(
+        OperatingMode::User,
+        Some(&user_locks),
+        &agent::installation::trusted_owners(),
+        &[],
+    )
+    .expect("the agent takes the installer's user-mode lock directory");
+    let locks = user_locks.display();
+    first.run(&format!("(>\"{locks}\\vci-51.lock\" echo a) 2>nul\r\n"));
+    // Only the Users group's entry lets an account that is neither the system nor an
+    // administrator add a file, so the file shows that the stand-in is in the group.
+    assert_eq!(
+        read_if_any(&user_locks.join("vci-51.lock")).as_deref(),
+        Some("a"),
+        "the first account's own file, which only the Users group's entry lets it add; its \
+         groups: {}",
+        first.read("groups.txt")
+    );
+    second.run(&format!(
+        "type \"{locks}\\vci-51.lock\" >read.txt 2>nul || (>read.txt echo failed)\r\n\
+         (>>\"{locks}\\vci-51.lock\" echo b) 2>nul\r\n\
+         del /f /q \"{locks}\\vci-51.lock\" 2>nul\r\n\
+         (>\"{locks}\\vci-52.lock\" echo b) 2>nul\r\n\
+         dir /b \"{locks}\" >list.txt 2>&1\r\n\
+         mkdir \"{locks}\\sub\" 2>nul\r\n"
+    ));
+    assert_eq!(
+        second.read("read.txt"),
+        "a",
+        "the second account read the first's file"
+    );
+    assert_eq!(
+        read_trimmed(&user_locks.join("vci-51.lock")),
+        "a",
+        "the second account wrote or deleted the first's file"
+    );
+    let listed = second.read("list.txt");
+    assert!(
+        listed.contains("vci-52.lock"),
+        "the second account did not add its own file, which only the Users group's entry lets it \
+         add; it listed {listed:?}; its groups: {}",
+        second.read("groups.txt")
+    );
+    // An account may delete its own file (ADR-550), so the probe leaves it, for U9.
+    assert!(
+        !user_locks.join("sub").exists(),
+        "the second account added a subdirectory"
+    );
+
+    // U9.
+    let (code, _) = installer(&["-Uninstall"]);
+    assert_eq!(code, Some(0));
+    assert!(user_locks.join("vci-52.lock").is_file());
+    let kept = fs::read_to_string(installed_file()).unwrap();
+    fs::write(&toml, shared(&[&first.sid])).unwrap();
+    let (code, output) = install_user();
+    assert_ne!(code, Some(0));
+    let words = output.split_whitespace().collect::<String>();
+    assert!(words.contains("vci-52.lock"), "{words}");
+    assert!(!program_dir().exists(), "something was installed");
+    assert_eq!(
+        fs::read_to_string(installed_file()).unwrap(),
+        kept,
+        "the refused install replaced the installed file"
+    );
+    let (code, _) = installer(&["-Uninstall", "-Purge"]);
+    assert_eq!(code, Some(0));
+    assert!(!user_locks.exists());
+    assert!(!installed_file().exists());
 }

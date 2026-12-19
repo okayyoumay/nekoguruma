@@ -731,8 +731,9 @@ a `-Register` succeeds.
 
 `-Uninstall` first refuses, removing nothing, while a process other than the service's runs
 from the installed binary (a user-mode agent in a user's session, below), naming each process
-and its session; an `ngr-agent.exe` whose path it cannot read counts as one. It then removes the user-mode login entry if there is one, stops and deletes
-the service, waits for its process to end, and removes
+and its session; an `ngr-agent.exe` whose path it cannot read counts as one. It then removes
+the user-mode login entry if there is one, stops and deletes the service, waits for its process
+to end, and removes
 `%ProgramFiles%\nekoguruma`; removing a directory never follows a link in it. It keeps
 `agent.toml` and the account's state in `%SystemRoot%\ServiceProfiles\ngr-agent\AppData\Local\nekoguruma`
 (the key, the registration record and the log): the account belongs to the service's name, so an

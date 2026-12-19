@@ -58,5 +58,6 @@ the lock directory), and how an uninstall copes with agents running in users' se
   removal fail after its retries; the uninstall can be run again once that agent is stopped.
 - The lock directory shared by several users' agents remains separate work.
 - `crates/agent/tests/packaging.rs` checks that the login entry runs the command of the Linux
-  user unit, and on Windows runs the script's reader on installation files; `crates/agent/tests/windows_installer.rs` installs and uninstalls a user-mode
-  installation on the Windows runner, with the refusals above.
+  user unit, and on Windows runs the script's reader on installation files;
+  `crates/agent/tests/windows_installer.rs` installs and uninstalls a user-mode installation on
+  the Windows runner, with the refusals above.

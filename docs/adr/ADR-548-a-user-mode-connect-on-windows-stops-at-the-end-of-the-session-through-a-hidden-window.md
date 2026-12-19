@@ -1,7 +1,7 @@
 # ADR-548: A User-Mode `connect` on Windows Stops at the End of the Session Through a Hidden Window
 
 **Date:** 2026-12-18
-**Status:** Accepted
+**Status:** Accepted (the Consequence that the installer's login entry is separate work is done by ADR-549)
 **Affects:** design 6.5, 6.7; `crates/agent` (`session_end.rs`, `connect.rs`'s `stop_signal` and `windows_stop`, `Cargo.toml`'s
 `windows-sys` features, `main.rs`'s help, `docs/ngr-agent.md`), `crates/agent/src/control/tests.rs`,
 `crates/agent/src/connect/tests.rs`

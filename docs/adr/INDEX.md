@@ -536,8 +536,8 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-544](ADR-544-identity-and-register-run-once-as-the-windows-service-with-service.md) | `identity` and `register` Run Once as the Windows Service With `--service` | Accepted | design 6.5, 6.7, `crates/agent` (`main.rs`, `service.rs`, `service/output.rs`, `docs/ngr-agent.md`), `crates/agent/tests/windows_service_register.rs`, `ci.yml` |
 | [ADR-545](ADR-545-the-windows-installer-is-a-powershell-script-that-runs-the-service-once-for-identity-and-register.md) | The Windows Installer Is a PowerShell Script That Runs the Service Once for `identity` and `register` | Accepted (the Consequence that the installed `lock_dir` is not part of the script superseded by ADR-547; the one that a user-mode installation is not, by ADR-549) | design 6.7, `packaging/windows/ngr-agent.ps1`, `crates/agent/docs/ngr-agent.md`, `crates/agent/tests/packaging.rs`, `crates/agent/tests/windows_installer.rs`, `ci.yml` |
 | [ADR-546](ADR-546-a-cancel-seen-in-a-receive-phase-is-reported-after-the-primitives-cleanup.md) | A Cancel Seen in a Receive Phase Is Reported After the Primitive's Cleanup | Accepted | `j2534-0404-service` events; extends ADR-528 and ADR-180 Decisions 9 and 10 |
-| [ADR-547](ADR-547-the-windows-installer-reads-lock-dir-from-the-installation-file-and-creates-it-add-only-for-the-service-account.md) | The Windows Installer Reads `lock_dir` From the Installation File and Creates It Add-Only for the Service Account | Accepted | design 6.7, 8.8, `packaging/windows/ngr-agent.ps1`, `crates/agent/docs/ngr-agent.md`, `crates/agent/tests/windows_installer.rs` |
-| [ADR-548](ADR-548-a-user-mode-connect-on-windows-stops-at-the-end-of-the-session-through-a-hidden-window.md) | A User-Mode `connect` on Windows Stops at the End of the Session Through a Hidden Window | Accepted | design 6.5, 6.7, `crates/agent` (`session_end.rs`, `connect.rs`, `main.rs`, `docs/ngr-agent.md`), `crates/agent/src/control/tests.rs`, `crates/agent/src/connect/tests.rs` |
+| [ADR-547](ADR-547-the-windows-installer-reads-lock-dir-from-the-installation-file-and-creates-it-add-only-for-the-service-account.md) | The Windows Installer Reads `lock_dir` From the Installation File and Creates It Add-Only for the Service Account | Accepted (Decision item 6 refined by ADR-549: the script now makes a user-mode installation, and refuses `lock_dir` in it) | design 6.7, 8.8, `packaging/windows/ngr-agent.ps1`, `crates/agent/docs/ngr-agent.md`, `crates/agent/tests/windows_installer.rs` |
+| [ADR-548](ADR-548-a-user-mode-connect-on-windows-stops-at-the-end-of-the-session-through-a-hidden-window.md) | A User-Mode `connect` on Windows Stops at the End of the Session Through a Hidden Window | Accepted (the Consequence that the installer's login entry is separate work is done by ADR-549) | design 6.5, 6.7, `crates/agent` (`session_end.rs`, `connect.rs`, `main.rs`, `docs/ngr-agent.md`), `crates/agent/src/control/tests.rs`, `crates/agent/src/connect/tests.rs` |
 | [ADR-549](ADR-549-the-windows-installer-writes-a-hklm-run-value-for-a-user-mode-agent-with-startup-auto.md) | The Windows Installer Writes an HKLM `Run` Value for a User-Mode Agent With `startup = "auto"` | Accepted | design 6.5, 6.7, `packaging/windows/ngr-agent.ps1`, `crates/agent/docs/ngr-agent.md`, `crates/agent/tests/packaging.rs`, `crates/agent/tests/windows_installer.rs` |
 
 ## Status Legend
@@ -880,8 +880,8 @@ the predecessor repository these ADRs came from.
 - ADR-543 (Decision items 1 and 2 extended to `identity` and `register` by ADR-544)
 - ADR-544
 - ADR-545 (the Consequence that the installed `lock_dir` is not part of the script superseded by ADR-547; the one that a user-mode installation is not, by ADR-549)
-- ADR-547
-- ADR-548
+- ADR-547 (Decision item 6 refined by ADR-549: the script now makes a user-mode installation, and refuses `lock_dir` in it)
+- ADR-548 (the Consequence that the installer's login entry is separate work is done by ADR-549)
 - ADR-549
 
 ### vci-service-manager Process Startup

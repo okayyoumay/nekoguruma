@@ -178,6 +178,33 @@ pub struct ObjectServerConfig {
     /// default is `nekoguruma`.
     #[serde(default = "default_bucket")]
     pub bucket: String,
+    /// What the object server writes to its standard output, which the server forwards into its
+    /// own log: nothing when absent; with a level, the object server's own log lines of that
+    /// level and above. Its messages name buckets, objects and uploads, so a debug build only
+    /// takes the key, for the tests (ADR-551); a release build refuses it.
+    #[serde(default)]
+    pub log: Option<ObjectServerLog>,
+}
+
+/// The level of `object_server.log`: the least severe of the object server's log lines that the
+/// server forwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ObjectServerLog {
+    Error,
+    Warn,
+    Info,
+}
+
+impl ObjectServerLog {
+    /// The object server's name of the level (`RUSTFS_OBS_LOGGER_LEVEL`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ObjectServerLog::Error => "error",
+            ObjectServerLog::Warn => "warn",
+            ObjectServerLog::Info => "info",
+        }
+    }
 }
 
 fn default_bucket() -> String {
@@ -209,6 +236,16 @@ impl ObjectServerConfig {
             credentials_dir: credentials_dir.into(),
             port: None,
             bucket: default_bucket(),
+            log: None,
+        }
+    }
+
+    /// Refuses `log` in a release build (ADR-551).
+    pub fn check_log(&self) -> Result<(), ConfigError> {
+        if cfg!(debug_assertions) || self.log.is_none() {
+            Ok(())
+        } else {
+            Err(ConfigError::ObjectServerLog)
         }
     }
 
@@ -313,6 +350,8 @@ pub enum ConfigError {
          instruction_key.path"
     )]
     ObjectServerShared,
+    #[error("invalid configuration: object_server.log is taken by a debug build only")]
+    ObjectServerLog,
 }
 
 fn at(line: Option<usize>, column: Option<usize>) -> String {
@@ -415,6 +454,7 @@ impl Config {
         if !is_valid_bucket(&object.bucket) {
             return Err(ConfigError::ObjectServerBucket);
         }
+        object.check_log()?;
         // The object server's credential files never sit in the instruction key's directory
         // (ADR-491 item 1).
         if self.instruction_key.path.parent() == Some(object.credentials_dir.as_path()) {
@@ -765,6 +805,26 @@ mod tests {
         ));
         std::fs::write(&long, with_db("[http]\nshutdown_grace_secs = 300\n")).unwrap();
         Config::load(&long).unwrap();
+    }
+
+    #[test]
+    fn object_server_log_takes_a_level_and_only_a_debug_build_takes_it() {
+        let with =
+            |line: &str| load(&DB.replace("credentials_dir", &format!("{line}credentials_dir")));
+        assert_eq!(with("").unwrap().object_server.unwrap().log, None);
+        assert!(matches!(
+            with("log = \"loud\"\n"),
+            Err(ConfigError::Parse { .. })
+        ));
+        let warn = with("log = \"warn\"\n");
+        if cfg!(debug_assertions) {
+            assert_eq!(
+                warn.unwrap().object_server.unwrap().log,
+                Some(ObjectServerLog::Warn)
+            );
+        } else {
+            assert!(matches!(warn, Err(ConfigError::ObjectServerLog)));
+        }
     }
 
     #[test]

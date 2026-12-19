@@ -65,6 +65,7 @@ impl Fixture {
                 credentials_dir: credentials,
                 port: Some(free_port()),
                 bucket: "nekoguruma".to_owned(),
+                log: None,
             },
             dir,
             log: None,
@@ -410,6 +411,24 @@ async fn the_data_directory_is_created_owner_only_or_refused() {
             ObjectServerError::DataDirWritable
         ));
     }
+}
+
+/// ADR-551: a release build refuses `log` in a configuration built in code too, which never
+/// went through the file's checks, before anything is spawned.
+#[cfg(not(debug_assertions))]
+#[tokio::test]
+async fn a_release_build_refuses_the_object_servers_log_at_the_start() {
+    let mut fx = Fixture::new("");
+    fx.config.log = Some(server::config::ObjectServerLog::Warn);
+    let error = refused(ObjectServer::start(&fx.config, 1, &tuning(2000, 500)).await);
+    assert!(
+        matches!(
+            error,
+            ObjectServerError::Config(server::config::ConfigError::ObjectServerLog)
+        ),
+        "{error}"
+    );
+    assert_eq!(fx.pid(), None);
 }
 
 /// C10: a port that is taken is found by the server's own bind check, which names the key; no

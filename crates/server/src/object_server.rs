@@ -57,7 +57,7 @@ use tokio::process::Child;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::config::{ConfigError, ObjectServerConfig};
+use crate::config::{ConfigError, ObjectServerConfig, ObjectServerLog};
 use crate::fs_guard::sync_directory;
 use crate::storage::StoreError;
 use crate::storage::local::{ProcessLock, ensure_area, open_locked_dir};
@@ -213,6 +213,7 @@ impl ObjectServer {
         tuning: &Tuning,
     ) -> Result<ObjectServer, ObjectServerError> {
         let port = config.resolved_port(http_port)?;
+        config.check_log()?;
         let binary = check_binary(&config.binary)?;
         let (lock, volume) = prepare_data_dir(&config.data_dir)?;
         let credentials = Credentials::load_or_create(&config.credentials_dir)?;
@@ -236,6 +237,7 @@ impl ObjectServer {
             port,
             &credentials,
             &config.credentials_dir,
+            config.log,
         );
         let (child, spawner) = spawn(command).await?;
         let group = child.id();
@@ -588,6 +590,7 @@ fn command(
     port: u16,
     credentials: &Credentials,
     tls_dir: &Path,
+    log: Option<ObjectServerLog>,
 ) -> std::process::Command {
     let mut command = std::process::Command::new(binary);
     command
@@ -607,6 +610,12 @@ fn command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // RustFS 1.0.6 writes only some of its errors to its output unless told to; with a level it
+    // writes its log lines of that level and above, one JSON object a line, which the forwarder
+    // logs.
+    if let Some(level) = log {
+        command.env("RUSTFS_OBS_LOGGER_LEVEL", level.as_str());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

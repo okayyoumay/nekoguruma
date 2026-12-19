@@ -58,6 +58,7 @@ data_dir = "/var/lib/nekoguruma-server/object-server"   # absolute; created when
 credentials_dir = "/etc/nekoguruma-server/object-server"   # absolute; must exist; not the key's directory
 port = 8081                  # default: http.port + 1
 bucket = "nekoguruma"        # default; the object store's bucket
+# log = "warn"              # debug builds only: error, warn or info
 ```
 
 - The `[database]` table is required, and the file holds the database password: make it readable
@@ -86,7 +87,11 @@ bucket = "nekoguruma"        # default; the object store's bucket
   object store keeps its objects in ("The object store" below, ADR-492): 3 to 63 characters of
   lower-case letters, digits and hyphens, not starting or ending with a hyphen, not starting with
   `xn--` (RustFS refuses it), and not `health`, `minio` or `rustfs`; the default is `nekoguruma`. The server creates the bucket when it is
-  absent. The size limit of an object (4 GiB) is a constant of the code, not a key.
+  absent. The size limit of an object (4 GiB) is a constant of the code, not a key. `log` (`error`,
+  `warn` or `info`) asks the object server for its own log lines of that level and above, which
+  the server forwards like the rest of its output ("The child" below); it is absent by default,
+  and a release build refuses it, since those lines can name object keys and upload IDs (ADR-551).
+  The server's tests against the real object server set `warn`.
 - There is no `[storage]` table any more (ADR-492): a file that still has one is refused as an
   unknown key. **Migration:** delete the `[storage]` table from existing files. Objects that
   `LocalStore` wrote into its directory are not moved; nothing in this build wrote any (no route
@@ -209,7 +214,7 @@ readiness probe.
 - **The child.** The binary's `server` subcommand, with a cleared environment holding
   `RUSTFS_ADDRESS=127.0.0.1:<port>`, `RUSTFS_VOLUMES`, the two `_FILE` variables,
   `RUSTFS_TLS_PATH=<credentials_dir>`, `RUSTFS_CONSOLE_ENABLE=false` (RustFS 1.0.6 otherwise opens its console on `0.0.0.0:9001`) and the
-  minimum a process needs (`HOME` and `PATH` on Unix, `SystemRoot` on Windows); standard input
+  minimum a process needs (`HOME` and `PATH` on Unix, `SystemRoot` on Windows), and with `log` (debug builds) `RUSTFS_OBS_LOGGER_LEVEL=<level>`, without which RustFS 1.0.6 writes only some of its errors; standard input
   null; the data directory as working directory; its own process group on Unix and no console on
   Windows, so a Ctrl-C at a terminal reaches the server alone, which orders the stop; no
   inherited descriptor. Its standard output and error are drained and forwarded to the log, one

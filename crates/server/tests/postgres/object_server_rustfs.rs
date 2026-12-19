@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use ngr_server_harness::ports::free_port;
 use ngr_server_harness::server::rustfs_bin;
-use server::config::ObjectServerConfig;
+use server::config::{ObjectServerConfig, ObjectServerLog};
 use server::object_server::credentials::{ACCESS_KEY_FILE, SECRET_KEY_FILE};
 use server::object_server::tls::{CERTIFICATE_FILE, KEY_FILE};
 use server::object_server::{ObjectServer, Tuning};
@@ -26,7 +26,12 @@ pub(crate) struct Real {
 }
 
 impl Real {
+    /// A real object server whose log lines reach the test's captured output
+    /// (`support::process_log`), so that a failing test shows what the object server said: in a
+    /// debug build its warnings and errors, in a release build, which refuses `log`, only the
+    /// errors it writes without the key (ADR-551).
     pub(crate) fn new() -> Real {
+        crate::support::process_log();
         let dir = tempfile::tempdir().unwrap();
         let credentials = dir.path().join("credentials");
         std::fs::create_dir(&credentials).unwrap();
@@ -42,6 +47,7 @@ impl Real {
                 credentials_dir: credentials,
                 port: Some(free_port()),
                 bucket: "nekoguruma".to_owned(),
+                log: cfg!(debug_assertions).then_some(ObjectServerLog::Warn),
             },
             _dir: dir,
         }
@@ -109,6 +115,28 @@ async fn the_real_server_is_ready_and_refuses_an_anonymous_request() {
             .is_err(),
         "the listener must be closed after the stop"
     );
+}
+
+/// `object_server.log` (ADR-551): with `info` the real object server's own info lines reach the
+/// server's log as its forwarded output (it writes one at every start), and without the key it
+/// writes no line below an error. Without the key it still writes its errors, such as the 503 it
+/// may answer a readiness probe that comes too early, so the test looks at the levels.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn the_real_servers_log_is_forwarded_only_when_asked_for() {
+    for (level, below_error) in [(Some(ObjectServerLog::Info), true), (None, false)] {
+        let (log, _guard) = capture();
+        let mut real = Real::new();
+        real.config.log = level;
+        let server = real.start().await;
+        server.stop(std::future::pending()).await;
+        let text = log.text();
+        let forwarded = text
+            .lines()
+            .filter(|line| line.contains("object server output"))
+            .any(|line| line.contains(r#""level":"INFO""#) || line.contains(r#""level":"WARN""#));
+        assert_eq!(forwarded, below_error, "log = {level:?}: {text}");
+    }
 }
 
 /// The host's non-loopback IPv4 address, or `None` when it has none.

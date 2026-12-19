@@ -805,7 +805,7 @@ function Get-RunningAgents {
 function Uninstall-Agent {
     # A user's agent keeps its binary in use; its user stops it by closing its window. Nothing is
     # removed while one runs.
-    $running = Get-RunningAgents
+    $running = @(Get-RunningAgents)
     if ($running.Count -gt 0) {
         $list = ($running | ForEach-Object {
             $where = if ($null -eq $_.ExecutablePath) { ', path unreadable' } else { '' }

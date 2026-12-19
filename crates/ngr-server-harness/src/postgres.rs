@@ -270,7 +270,10 @@ impl Drop for TestPostgres {
 
 /// Settings go into the file and not into `pg_ctl -o`, which is quoted differently on
 /// Windows. The listener is TCP on 127.0.0.1 only: an empty `unix_socket_directories` (the
-/// default directory is not writable by an ordinary user).
+/// default directory is not writable by an ordinary user). Every connection is logged when it
+/// arrives and when it is authorized, so the log a failing test prints shows how far a
+/// connection that timed out got: not seen by the server, received but not authorized, or
+/// authorized.
 fn write_settings(data: &Path, port: u16) {
     let conf = data.join("postgresql.conf");
     let base = std::fs::read_to_string(&conf).expect("read postgresql.conf");
@@ -282,7 +285,7 @@ fn write_settings(data: &Path, port: u16) {
     let settings = format!(
         "{base}\n# ngr-test\nlisten_addresses = '127.0.0.1'\nport = {port}\n\
          unix_socket_directories = ''\nfsync = off\nshared_buffers = 16MB\n\
-         max_connections = 30\n"
+         max_connections = 30\nlog_connections = on\n"
     );
     std::fs::write(&conf, settings).expect("write postgresql.conf");
 }

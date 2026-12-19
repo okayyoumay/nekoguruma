@@ -919,14 +919,7 @@ async fn a_new_code_for_the_same_key_revokes_the_old_rows_in_every_tenant_and_ot
 async fn one_code_sent_twice_at_once_redeems_exactly_once() {
     // The server's tasks run on other threads, so the log is captured process-wide; only this
     // test's own code is looked for in it.
-    let logs = Captured::default();
-    let _ = tracing::subscriber::set_global_default(
-        tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .finish(),
-    );
+    let logs = crate::support::process_log();
     let w = World::new().await;
     w.add_operator("alice").await;
     for round in 0..20 {

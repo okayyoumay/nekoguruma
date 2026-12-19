@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use ngr_server_harness::ports::free_port;
 use ngr_server_harness::server::rustfs_bin;
-use server::config::ObjectServerConfig;
+use server::config::{ObjectServerConfig, ObjectServerLog};
 use server::object_server::credentials::{ACCESS_KEY_FILE, SECRET_KEY_FILE};
 use server::object_server::tls::{CERTIFICATE_FILE, KEY_FILE};
 use server::object_server::{ObjectServer, Tuning};
@@ -26,7 +26,11 @@ pub(crate) struct Real {
 }
 
 impl Real {
+    /// A real object server whose warnings and errors reach the test's standard error
+    /// (`support::process_log`), so that a failing test shows what the object server said
+    /// (ADR-551).
     pub(crate) fn new() -> Real {
+        crate::support::process_log();
         let dir = tempfile::tempdir().unwrap();
         let credentials = dir.path().join("credentials");
         std::fs::create_dir(&credentials).unwrap();
@@ -42,6 +46,7 @@ impl Real {
                 credentials_dir: credentials,
                 port: Some(free_port()),
                 bucket: "nekoguruma".to_owned(),
+                log: Some(ObjectServerLog::Warn),
             },
             _dir: dir,
         }
@@ -109,6 +114,25 @@ async fn the_real_server_is_ready_and_refuses_an_anonymous_request() {
             .is_err(),
         "the listener must be closed after the stop"
     );
+}
+
+/// `object_server.log` (ADR-551): with a level the real object server's log lines reach the
+/// server's log as its forwarded output, and without the key it writes none.
+#[tokio::test]
+async fn the_real_servers_log_is_forwarded_only_when_asked_for() {
+    for (level, forwarded) in [(Some(ObjectServerLog::Info), true), (None, false)] {
+        let (log, _guard) = capture();
+        let mut real = Real::new();
+        real.config.log = level;
+        let server = real.start().await;
+        server.stop(std::future::pending()).await;
+        assert_eq!(
+            log.text().contains("object server output"),
+            forwarded,
+            "log = {level:?}: {}",
+            log.text()
+        );
+    }
 }
 
 /// The host's non-loopback IPv4 address, or `None` when it has none.

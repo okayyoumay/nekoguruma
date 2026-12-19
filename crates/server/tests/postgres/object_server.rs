@@ -65,6 +65,7 @@ impl Fixture {
                 credentials_dir: credentials,
                 port: Some(free_port()),
                 bucket: "nekoguruma".to_owned(),
+                log: None,
             },
             dir,
             log: None,

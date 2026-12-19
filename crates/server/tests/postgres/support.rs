@@ -258,6 +258,45 @@ pub(crate) async fn tls_request(
     (status, etag, body.to_vec())
 }
 
+/// The log of the whole test process, for a test whose server logs on other threads: the one
+/// process-wide subscriber, set on the first call. It keeps every event at `info` and above in the
+/// returned buffer, which every test that calls this shares (so a test looks only for its own
+/// values in it), and writes the object server's forwarded lines (target `object_server`) to
+/// standard error, which the test runner shows for a failing test (ADR-551). A test that set a
+/// process-wide subscriber of its own would take the place of the other's, under `cargo test`,
+/// which runs the tests in one process; every one goes through here instead. On a thread where a
+/// test has set its own subscriber (`capture()`), events go to that one alone, so such a test
+/// finds the forwarded lines in its own capture.
+pub(crate) fn process_log() -> crate::redeem::Captured {
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::SubscriberExt;
+    static LOG: std::sync::OnceLock<crate::redeem::Captured> = std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        pin_dispatchers();
+        let captured = crate::redeem::Captured::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(captured.clone())
+                    .with_ansi(false)
+                    .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
+            )
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .with_ansi(false)
+                    .with_filter(
+                        tracing_subscriber::filter::Targets::new()
+                            .with_target("object_server", tracing::Level::INFO),
+                    ),
+            );
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("only process_log sets the process-wide subscriber");
+        captured
+    })
+    .clone()
+}
+
 /// Keeps one dispatcher registered for the life of the test process, so that a tracing callsite's
 /// interest is never decided by the thread that happens to reach it first. With exactly one
 /// dispatcher in existence, tracing takes a new callsite's interest from the default dispatcher

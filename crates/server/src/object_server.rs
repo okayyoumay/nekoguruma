@@ -610,12 +610,11 @@ fn command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // RustFS 1.0.6 writes nothing to its output unless told to; with these it writes its log
-    // lines of the level and above, one JSON object a line, which the forwarder logs.
+    // RustFS 1.0.6 writes only some of its errors to its output unless told to; with a level it
+    // writes its log lines of that level and above, one JSON object a line, which the forwarder
+    // logs.
     if let Some(level) = log {
-        command
-            .env("RUSTFS_OBS_LOG_STDOUT_ENABLED", "true")
-            .env("RUSTFS_OBS_LOGGER_LEVEL", level.as_str());
+        command.env("RUSTFS_OBS_LOGGER_LEVEL", level.as_str());
     }
     #[cfg(unix)]
     {

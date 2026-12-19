@@ -261,8 +261,10 @@ pub(crate) async fn tls_request(
 /// The log of the whole test process, for a test whose server logs on other threads: the one
 /// process-wide subscriber, set on the first call. It keeps every event at `info` and above in the
 /// returned buffer, which every test that calls this shares (so a test looks only for its own
-/// values in it), and writes the object server's forwarded lines (target `object_server`) to
-/// standard error, which the test runner shows for a failing test (ADR-551). A test that set a
+/// values in it), and writes the object server's forwarded lines (target `object_server`) through
+/// the test runner's output capture, which shows them for a failing test only (ADR-551): libtest
+/// captures the test's thread and the threads it starts (a runtime's workers), nextest the whole
+/// process. A test that set a
 /// process-wide subscriber of its own would take the place of the other's, under `cargo test`,
 /// which runs the tests in one process; every one goes through here instead. On a thread where a
 /// test has set its own subscriber (`capture()`), events go to that one alone, so such a test
@@ -283,7 +285,7 @@ pub(crate) fn process_log() -> crate::redeem::Captured {
             )
             .with(
                 tracing_subscriber::fmt::layer()
-                    .with_writer(std::io::stderr)
+                    .with_test_writer()
                     .with_ansi(false)
                     .with_filter(
                         tracing_subscriber::filter::Targets::new()

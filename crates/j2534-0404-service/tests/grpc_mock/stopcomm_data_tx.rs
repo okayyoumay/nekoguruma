@@ -1392,7 +1392,7 @@ async fn stopcomm_disconnect_racing_the_p3_gap_wait_suppresses_the_final_transmi
     let cll_a = create_and_connect_cll(
         &mut client,
         j2534_0404::CAN,
-        &[(j2534_0404::DATA_RATE, 500_000), (CP_P3_PHYS, 300_000)],
+        &[(j2534_0404::DATA_RATE, 500_000), (CP_P3_PHYS, 800_000)],
     )
     .await;
     set_can_phys_req_id_and_promote(&mut client, cll_a, 0x7E0).await;
@@ -1424,9 +1424,10 @@ async fn stopcomm_disconnect_racing_the_p3_gap_wait_suppresses_the_final_transmi
 
     // Seed the shared CP_P3Phys gap bucket: a physically-addressed,
     // no-response CoptSendrecv from cll_a. This is what makes the upcoming
-    // CoptStopcomm's own final transmit have to wait ~300ms inside
+    // CoptStopcomm's own final transmit have to wait ~800ms inside
     // wait_for_p3_gap before it can run.
     send_data(&mut client, cll_a, vec![0x3E, 0x00], vec![]).await;
+    let seed_sent = tokio::time::Instant::now();
     assert_eq!(server.backdoor.written_count(MOCK_CHANNEL_ID), 1);
 
     let final_payload = vec![0x82, 0xF1, 0x01];
@@ -1445,10 +1446,25 @@ async fn stopcomm_disconnect_racing_the_p3_gap_wait_suppresses_the_final_transmi
         .expect("cop_handle should be present")
         .cop_handle;
 
-    // Comfortably inside the ~300ms CP_P3Phys wait: the poll task should be
-    // asleep inside handle_stop_comm's own (non-cancellable) wait_for_p3_gap
-    // call for cll_a's final transmit right now.
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    // The poll task reports the StopComm as executing as it enters
+    // handle_stop_comm, just before the link check and its own
+    // (non-cancellable) wait_for_p3_gap call for cll_a's final transmit. The
+    // disconnect follows at once. The gap runs from the seed's write, about
+    // 100ms before send_data returns (its settle sleep), so the start, the
+    // executing event and the disconnect (three round trips, ADR-149) share
+    // the ~700ms left of the 800ms CP_P3Phys window.
+    assert!(
+        wait_for_event(&mut events, 2000, |item| matches!(
+            item.data,
+            Some(event_item::Data::CopStatus(status))
+                if status == vci_service_interface::PduComPrimitiveStatus::PduCopstExecuting as i32
+        ) && item
+            .cop_handle
+            .as_ref()
+            .is_some_and(|h| h.cop_handle == stop_cop_handle))
+        .await,
+        "the StopComm COP should have been reported as executing"
+    );
 
     // A genuinely concurrent disconnect: this runs on a different tokio task
     // than the channel poll task, and DisconnectComLogicalLink mutates
@@ -1460,11 +1476,11 @@ async fn stopcomm_disconnect_racing_the_p3_gap_wait_suppresses_the_final_transmi
         .await
         .expect("disconnect_com_logical_link should succeed");
 
-    // Past the full 300ms CP_P3Phys deadline (measured from the seed send)
-    // with margin: wait_for_p3_gap has returned Ready by now, giving the
+    // Past the full 800ms CP_P3Phys deadline, anchored to the seed send, with
+    // margin: wait_for_p3_gap has returned Ready by now, giving the
     // pre-transmit re-check a chance to run (and, pre-fix, giving a stale
     // final transmit a chance to go out).
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    tokio::time::sleep_until(seed_sent + std::time::Duration::from_millis(800 + 250)).await;
 
     assert_eq!(
         server.backdoor.written_count(MOCK_CHANNEL_ID),

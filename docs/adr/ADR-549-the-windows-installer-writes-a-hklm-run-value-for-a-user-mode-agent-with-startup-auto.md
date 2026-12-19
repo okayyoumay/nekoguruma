@@ -1,7 +1,7 @@
 # ADR-549: The Windows Installer Writes an HKLM `Run` Value for a User-Mode Agent With `startup = "auto"`
 
 **Date:** 2026-12-18
-**Status:** Accepted
+**Status:** Accepted (Decision item 4 superseded by ADR-550: the script makes a user-mode `lock_dir`)
 **Affects:** design 6.5, 6.7; `packaging/windows/ngr-agent.ps1` (`Get-TomlString`, `Get-Installation`,
 `Install-UserAgent`, `-Register`, `-Uninstall`), `crates/agent/docs/ngr-agent.md`,
 `crates/agent/tests/packaging.rs`, `crates/agent/tests/windows_installer.rs`; supersedes the

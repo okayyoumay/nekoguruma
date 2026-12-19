@@ -1,4 +1,4 @@
-# The agent on Windows (design 6.2, 6.5, 6.7; ADR-543, ADR-544, ADR-549). Installation, the
+# The agent on Windows (design 6.2, 6.5, 6.7; ADR-543, ADR-544, ADR-549, ADR-550). Installation, the
 # exit statuses the recovery actions rest on, and the order of the steps:
 # crates/agent/docs/ngr-agent.md ("Installation (Windows)").
 #
@@ -6,15 +6,17 @@
 #   ngr-agent.ps1 -Register -ServerKey <hex> -CodeFile <file> [-Replace]
 #   ngr-agent.ps1 -Uninstall [-Purge]
 #
-# -Install copies the binary and the installation file and acts on the file's `mode` and
-# `startup`. In device mode it creates the lock directory the installation file names in
-# `lock_dir`, creates the service (on demand start) and makes the service account's key with a
-# one-shot `identity --service`, whose JSON line it prints: issue the registration code for its
-# fingerprint. -Register registers with a one-shot `register --service`, prints its JSON line,
-# then turns the recovery actions and the automatic start on and starts `connect`. In user mode
-# there is no service: with `startup = "auto"` it writes the login entry, a `Run` value under
-# HKLM that starts `connect --mode user` in each user's session, and each user registers from
-# their own session; -Register is refused. -Uninstall refuses while an agent runs from the
+# -Install copies the binary and the installation file, acts on the file's `mode` and
+# `startup`, and creates the lock directory the file names in `lock_dir`: in device mode for the
+# service's account, in user mode for every user, whose lock files the agents trust when the
+# file lists their accounts in `lock_owners`. In device mode it creates the service (on demand
+# start) and makes the service account's key with a one-shot `identity --service`, whose JSON
+# line it prints: issue the registration code for its fingerprint. -Register registers with a
+# one-shot `register --service`, prints its JSON line, then turns the recovery actions and the
+# automatic start on and starts `connect`. In user mode there is no service: with `startup =
+# "auto"` it writes the login entry, a `Run` value under HKLM that starts `connect --mode user`
+# in each user's session, and each user registers from their own session; -Register is
+# refused. -Uninstall refuses while an agent runs from the
 # installed binary, then removes the login entry, stops and deletes the service, and deletes the
 # binary; -Purge also deletes the installation file, the lock directory it names and the service
 # account's state (its key, registration and log). Each user's own state stays.
@@ -370,13 +372,12 @@ function New-SystemDirectory([string] $Path) {
     Invoke-Icacls @($Path, '/setowner', $Administrators, '/T', '/C', '/Q')
 }
 
-# A top-level string key of the installation file, or $null when the file does not set it.
-# PowerShell has no TOML reader, so this reads the key only in the one-line forms a value is
-# written in, at the top level of the file: a literal string ('...'), or a basic string ("...")
-# whose only escapes are \\ and \". It refuses any other form of the key rather than guess at it,
-# and the agent reads the file again with its own parser. A multi-line string (the distribution
-# root's PEM) is skipped, so no line inside it is taken for the key (ADR-547).
-function Get-TomlString([string] $Path, [string] $Key) {
+# The text after `=` of a top-level key of the installation file, trimmed, or $null when the
+# file does not set it. PowerShell has no TOML reader, so this finds the key only on a line of
+# its own at the top level of the file, and the agent reads the file again with its own parser. A
+# multi-line string (the distribution root's PEM) is skipped, so no line inside it is taken for
+# the key (ADR-547).
+function Get-TomlValue([string] $Path, [string] $Key) {
     $found = $null
     $open = $null
     $name = [regex]::Escape($Key)
@@ -389,15 +390,7 @@ function Get-TomlString([string] $Path, [string] $Key) {
         if ($line -match '^\s*\[') { break }
         if ($line -match "^\s*($name|`"$name`"|'$name')\s*=\s*(.*?)\s*$") {
             if ($null -ne $found) { throw "the installation file names $Key twice" }
-            $value = $Matches[2]
-            if ($value -match "^'([^']*)'\s*(#.*)?$") {
-                $found = $Matches[1]
-            } elseif ($value -match '^"((?:[^"\\]|\\[\\"])*)"\s*(#.*)?$') {
-                $found = $Matches[1] -replace '\\([\\"])', '$1'
-            } else {
-                throw ("the installer reads $Key only as a one-line string whose only " +
-                    "escapes are \\ and \`"; write it as $Key = '...'")
-            }
+            $found = $Matches[2]
             continue
         }
         # A key whose value opens a multi-line string that the line does not close.
@@ -407,6 +400,101 @@ function Get-TomlString([string] $Path, [string] $Key) {
         }
     }
     return $found
+}
+
+# A literal string ('...') or a basic string ("...") whose only escapes are \\ and \", in a
+# one-line value: its text and the rest of the value after it, or $null when $Value does not
+# start with one.
+$TomlStringPattern = "^(?:'([^']*)'|`"((?:[^`"\\]|\\[\\`"])*)`")\s*(.*)$"
+function Split-TomlString([string] $Value) {
+    if ($Value -notmatch $TomlStringPattern) { return $null }
+    # A group that took no part in the match is not in $Matches.
+    $text = if ($Matches.ContainsKey(1)) {
+        $Matches[1]
+    } else {
+        $Matches[2] -replace '\\([\\"])', '$1'
+    }
+    return @{ Text = $text; Rest = $Matches[3] }
+}
+
+# A top-level string key of the installation file, or $null when the file does not set it: a
+# one-line literal string, or a one-line basic string whose only escapes are \\ and \". Any
+# other form of the key is refused rather than guessed at.
+function Get-TomlString([string] $Path, [string] $Key) {
+    $value = Get-TomlValue $Path $Key
+    if ($null -eq $value) { return $null }
+    $string = Split-TomlString $value
+    if ($null -eq $string -or $string.Rest -notmatch '^(#.*)?$') {
+        throw ("the installer reads $Key only as a one-line string whose only " +
+            "escapes are \\ and \`"; write it as $Key = '...'")
+    }
+    return $string.Text
+}
+
+# A top-level array of strings of the installation file, or $null when the file does not set it:
+# a one-line array (`[...]`) of the strings Get-TomlString reads, separated by commas, with an
+# optional comma after the last one. Any other form of the key is refused.
+function Get-TomlStringArray([string] $Path, [string] $Key) {
+    $value = Get-TomlValue $Path $Key
+    if ($null -eq $value) { return $null }
+    $refused = ("the installer reads $Key only as a one-line array of one-line strings whose " +
+        "only escapes are \\ and \`"; write it as $Key = ['...', '...']")
+    if (-not $value.StartsWith('[')) { throw $refused }
+    $rest = $value.Substring(1).TrimStart()
+    $items = @()
+    while ($true) {
+        if ($rest.StartsWith(']')) { break }
+        $string = Split-TomlString $rest
+        if ($null -eq $string) { throw $refused }
+        $items += $string.Text
+        $rest = $string.Rest
+        if ($rest.StartsWith(',')) {
+            $rest = $rest.Substring(1).TrimStart()
+        } elseif (-not $rest.StartsWith(']')) {
+            throw $refused
+        }
+    }
+    if ($rest.Substring(1).Trim() -notmatch '^(#.*)?$') { throw $refused }
+    return ,$items
+}
+
+# The installation file's `lock_owners` (design 8.8, ADR-540): the SIDs, in the form Windows
+# prints them, of the accounts besides the system's and the agent's own whose lock files the
+# agents trust; empty when the file lists none. A value the agent would refuse is refused: S-1-,
+# then up to 16 decimal parts below 2^32 without leading zeros. The prefix may be lower case, as
+# for the agent; the installer compares owners in upper case.
+function Get-LockOwners([string] $Path) {
+    $found = Get-TomlStringArray $Path 'lock_owners'
+    if ($null -eq $found) { return ,@() }
+    $owners = @()
+    foreach ($item in $found) {
+        $parts = @(if ($item.Length -ge 4 -and $item.Substring(0, 4) -ieq 'S-1-') {
+            $item.Substring(4).Split('-')
+        })
+        $valid = $parts.Count -ge 1 -and $parts.Count -le 16
+        foreach ($part in $parts) {
+            $number = [uint32]0
+            if ($part -cnotmatch '^(0|[1-9][0-9]*)$' -or
+                -not [uint32]::TryParse($part, [ref]$number)) {
+                $valid = $false
+            }
+        }
+        if (-not $valid) {
+            throw ("lock_owners must list SIDs (S-1-...) in the form Windows prints them: " +
+                "$item is not one")
+        }
+        $owners += 'S-1-' + ($parts -join '-')
+    }
+    return ,$owners
+}
+
+# The owners, besides SYSTEM and the administrators, of the lock files the agents of an
+# installation in $Mode trust (ADR-540): the file's `lock_owners`, and in device mode the
+# service's account.
+function Get-LockFileOwners([string] $Path, [string] $Mode) {
+    $owners = @(Get-LockOwners $Path)
+    if ($Mode -ceq 'device') { $owners += Get-ServiceSid }
+    return ,$owners
 }
 
 # The installation file's `lock_dir` (design 8.8, ADR-532), or $null when it names none.
@@ -507,13 +595,14 @@ function Test-Within([string] $Path, [string] $Other) {
 # installation file's directory may contain it. A missing path needs an existing directory above
 # it. An existing one must be a directory, not a link, owned by SYSTEM or the Administrators
 # group, and may hold nothing but lock files (`vci-*.lock`, `vehicle-*.lock`,
-# `reprogramming.lock`) as regular files owned by SYSTEM, the Administrators group or the
-# service's account; neither the directory nor a file in it may give another account a right to
-# change or replace it (Find-UnsafeAce). So a directory or file a regular user made or could
-# change, which that user could still change through a handle opened before, and a mistyped path
-# whose ACL must not be replaced, are refused. Returns whether the
+# `reprogramming.lock`) as regular files owned by SYSTEM, the Administrators group or an
+# account in $Owners (the accounts the agents trust besides the system's: the service's account
+# and the file's `lock_owners`; ADR-540, ADR-550); neither the directory nor a file in it may
+# give another account a right to change or replace it (Find-UnsafeAce). So a directory or file a
+# regular user made or could change, which that user could still change through a handle opened
+# before, and a mistyped path whose ACL must not be replaced, are refused. Returns whether the
 # directory exists.
-function Assert-LockDir([string] $Path) {
+function Assert-LockDir([string] $Path, [string[]] $Owners) {
     foreach ($own in @($ProgramDir, $RunDir, $StateDir)) {
         if ((Test-Within $Path $own) -or (Test-Within $own $Path)) {
             throw "lock_dir $Path overlaps $own, which the installer makes for other files"
@@ -543,7 +632,7 @@ function Assert-LockDir([string] $Path) {
     }
     $unsafe = Find-UnsafeAce $Path $DirectoryChangeRights
     if ($unsafe) { throw "lock_dir $Path can be changed by a regular user ($unsafe); remove it first" }
-    $owners = $system + @(Get-ServiceSid)
+    $owners = $system + @($Owners)
     foreach ($entry in Get-ChildItem -LiteralPath $Path -Force) {
         if ($entry.PSIsContainer -or
             ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
@@ -552,7 +641,8 @@ function Assert-LockDir([string] $Path) {
                 'empty or a new directory')
         }
         if ($owners -notcontains (Get-OwnerSid $entry.FullName)) {
-            throw "lock_dir $Path holds $($entry.Name), which an account the agent does not trust owns"
+            throw ("lock_dir $Path holds $($entry.Name), which an account the agent does not " +
+                'trust owns; list the account in lock_owners or remove the file')
         }
         $unsafe = Find-UnsafeAce $entry.FullName $FileChangeRights
         if ($unsafe) {
@@ -562,18 +652,20 @@ function Assert-LockDir([string] $Path) {
     return $true
 }
 
-# The lock directory (design 8.8; ADR-535, ADR-540, ADR-547), once Assert-LockDir has passed it:
-# owned by the administrators, changeable by SYSTEM and the administrators only, with nothing
-# inherited. The service's account may list it, add files to it and read the files in it; it
-# cannot delete or replace a file, its own included (the OWNER RIGHTS entry takes away the
-# owner's implicit right to change a file's ACL), nor add a subdirectory. A file it adds is its
-# own, which the job guards trust. Each missing directory above it is made as
-# New-SystemDirectory makes one; an existing one is left as it is, and the agent refuses the lock
-# directory when a regular user can change one above it. A directory that was missing is created
-# here and must still be missing, so nothing made in its place since the check is taken over;
-# an existing one is checked again once no regular user can add to it, and the lock files in it
-# then take the new ACL. icacls acts on a link itself (/L), never on its target.
-function New-LockDirectory([string] $Path, [bool] $Existed) {
+# The lock directory (design 8.8; ADR-535, ADR-540, ADR-547, ADR-550), once Assert-LockDir has
+# passed it: owned by the administrators, changeable by SYSTEM and the administrators only, with
+# nothing inherited. $Grantee (the service's account in device mode, the Users group in user
+# mode) may list it, add files to it and read the files in it; it cannot delete or replace a
+# file, its own included (the OWNER RIGHTS entry takes away the owner's implicit right to change
+# a file's ACL), nor add a subdirectory. A file an account adds is its own, which the job guards
+# trust for the agent's own account and the accounts in $Owners. Each missing directory above it
+# is made as New-SystemDirectory makes one; an existing one is left as it is, and the agent
+# refuses the lock directory when a regular user can change one above it. A directory that was
+# missing is created here and must still be missing, so nothing made in its place since the
+# check is taken over; an existing one is checked again once its new ACL is set, and the lock
+# files in it then take the new ACL. icacls acts on a link itself (/L), never on its target.
+function New-LockDirectory([string] $Path, [bool] $Existed, [string] $Grantee,
+        [string[]] $Owners) {
     if (-not $Existed) {
         $missing = @()
         $parent = Split-Path -Parent $Path
@@ -588,12 +680,12 @@ function New-LockDirectory([string] $Path, [bool] $Existed) {
     Invoke-Icacls @($Path, '/reset', '/L', '/C', '/Q')
     # RD list, WD add a file, RA and REA read attributes, X traverse, RC read the ACL, S wait on it.
     Invoke-Icacls @($Path, '/inheritance:r', '/grant:r', "${System}:(OI)(CI)F",
-        "${Administrators}:(OI)(CI)F", "${Account}:(RD,WD,RA,REA,X,RC,S)", '/L')
-    # The files in it: read only, for the account and for whoever owns one.
-    Invoke-Icacls @($Path, '/grant', "${Account}:(OI)(IO)R", '*S-1-3-4:(OI)(IO)R', '/L')
+        "${Administrators}:(OI)(CI)F", "${Grantee}:(RD,WD,RA,REA,X,RC,S)", '/L')
+    # The files in it: read only, for the grantee and for whoever owns one.
+    Invoke-Icacls @($Path, '/grant', "${Grantee}:(OI)(IO)R", '*S-1-3-4:(OI)(IO)R', '/L')
     Invoke-Icacls @($Path, '/setowner', $Administrators, '/L', '/C', '/Q')
     # Anything added before the entries above took the Users group's inherited rights away.
-    [void](Assert-LockDir $Path)
+    [void](Assert-LockDir $Path $Owners)
     foreach ($entry in Get-ChildItem -LiteralPath $Path -Force) {
         Invoke-Icacls @($entry.FullName, '/reset', '/L', '/C', '/Q')
     }
@@ -697,7 +789,8 @@ function Install-Agent {
         return
     }
     $lockDir = Get-LockDir $toml
-    if ($lockDir) { $lockDirExisted = Assert-LockDir $lockDir }
+    $owners = Get-LockFileOwners $toml 'device'
+    if ($lockDir) { $lockDirExisted = Assert-LockDir $lockDir $owners }
     Copy-Installation $source $toml
 
     [NgrServiceManager]::Create($ServiceName, 'Nekoguruma agent (device mode)',
@@ -708,7 +801,7 @@ function Install-Agent {
             -Value $ServiceEnvironment -Force | Out-Null
     }
     # The service's account resolves only once the service exists.
-    if ($lockDir) { New-LockDirectory $lockDir $lockDirExisted }
+    if ($lockDir) { New-LockDirectory $lockDir $lockDirExisted $Account $owners }
 
     New-RunDirectory
     try {
@@ -725,16 +818,16 @@ function Install-Agent {
 # starts `connect --mode user` in each user's session, with its console window, the user's sign
 # of the running agent and its stop (ADR-549); with `explicit` the user starts the agent.
 function Install-UserAgent([string] $Source, [string] $Toml, [string] $Startup) {
-    # The lock directory several users' agents share needs an ACL and lock_owners the installer
-    # does not make in user mode; the agent would refuse every job without them.
-    if ($null -ne (Get-TomlString $Toml 'lock_dir')) {
-        throw ('the installer sets up no lock directory for user mode, which several users'' ' +
-            'agents share; remove lock_dir from the installation file')
-    }
     if ($ServiceEnvironment.Count -gt 0) {
         throw '-ServiceEnvironment is for the device-mode service; a user-mode installation has none'
     }
+    # The users' agents share the lock directory: every user may add a lock file, and an agent
+    # trusts another user's only when lock_owners lists that user (ADR-550).
+    $lockDir = Get-LockDir $Toml
+    $owners = Get-LockFileOwners $Toml 'user'
+    if ($lockDir) { $lockDirExisted = Assert-LockDir $lockDir $owners }
     Copy-Installation $Source $Toml
+    if ($lockDir) { New-LockDirectory $lockDir $lockDirExisted $Users $owners }
     if ($Startup -ceq 'auto') {
         if (-not (Test-Path -LiteralPath $RunKey)) { New-Item -Path $RunKey -Force | Out-Null }
         New-ItemProperty -Path $RunKey -Name $RunValueName -PropertyType String `
@@ -828,22 +921,26 @@ function Uninstall-Agent {
     if ($Purge) {
         if (Test-Path -LiteralPath $InstalledFile) {
             # The lock directory goes while it holds lock files only; the directories above it,
-            # which other files may share, stay. When the file's lock_dir cannot be read, the file
-            # stays too, so that the directory is not lost.
+            # which other files may share, stay. When the file's lock_dir, or what tells whose
+            # lock files it may hold, cannot be read, the file stays too, so that the directory is
+            # not lost.
             $keep = $false
             $lockDir = $null
+            $owners = $null
             try {
                 $lockDir = Get-LockDir $InstalledFile
-                if ($lockDir -and (Test-Path -LiteralPath $lockDir)) {
-                    [void](Assert-LockDir $lockDir)
-                    Remove-Tree $lockDir
-                }
+                $owners = Get-LockFileOwners $InstalledFile (Get-Installation $InstalledFile).Mode
             } catch {
-                if ($lockDir) {
+                Write-Warning "$InstalledFile stays, since its lock_dir cannot be read: $_"
+                $keep = $true
+                $lockDir = $null
+            }
+            if ($lockDir -and (Test-Path -LiteralPath $lockDir)) {
+                try {
+                    [void](Assert-LockDir $lockDir $owners)
+                    Remove-Tree $lockDir
+                } catch {
                     Write-Warning "the lock directory $lockDir stays: $_"
-                } else {
-                    Write-Warning "$InstalledFile stays, since its lock_dir cannot be read: $_"
-                    $keep = $true
                 }
             }
             if (-not $keep) { Remove-Item -LiteralPath $InstalledFile -Force }

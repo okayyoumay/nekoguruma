@@ -740,9 +740,9 @@ to end, and removes
 installation under the same name reads the same key and registration again and needs no new
 code. `-Purge` also removes `agent.toml`, the lock directory below while it holds lock files
 only (otherwise it warns and keeps it), that state, and `%ProgramData%\nekoguruma` once it is
-empty; the directories above the lock directory stay. The script installs nothing for user mode.
+empty; the directories above the lock directory stay.
 
-**The lock directory (ADR-547).** When the installation file names a `lock_dir`, `-Install`
+**The lock directory (ADR-547, ADR-550).** When the installation file names a `lock_dir`, `-Install`
 creates it, since the agent never does ("Job guards" below, ADR-532). It reads the key from the
 file before it changes anything, in the forms a path is written in: a one-line literal string
 (`lock_dir = 'C:\ProgramData\nekoguruma-locks'`) or a one-line basic string whose only escapes
@@ -752,7 +752,8 @@ a path that is not on a local drive (`C:\...`), has a `..` component, overlaps
 `%ProgramData%\nekoguruma`. Also before any change, a missing path needs an existing directory
 above it, and an existing one must be a directory, not a link, owned by SYSTEM or the
 Administrators group, holding nothing but lock files (`vci-*.lock`, `vehicle-*.lock`,
-`reprogramming.lock`) owned by SYSTEM, the Administrators group or `NT SERVICE\ngr-agent`, and
+`reprogramming.lock`) owned by SYSTEM, the Administrators group, an account in `lock_owners` or,
+in device mode, `NT SERVICE\ngr-agent`, and
 neither the directory nor a file in it may give another account a right to change or replace
 it: an earlier installation's are kept, and a directory or file a regular user made or may
 change (which that user could still change through a handle opened before) or anything else (a mistyped path, whose ACL must not be replaced) is
@@ -766,12 +767,16 @@ has no inherited entry: SYSTEM and the Administrators group may change it, and
 delete another's file, delete its own (an OWNER RIGHTS entry limits a file's owner to reading
 it) or add a subdirectory, the counterpart of the Linux `1770` mode with the sticky bit. A file
 the account adds is its own, which the job guards trust (ADR-540). The device-mode service is the
-one account, so the script writes no `lock_owners`. `-Uninstall -Purge` keeps `agent.toml` when
-its `lock_dir` can no longer be read, so the directory is not lost.
+one account, so the script writes no `lock_owners`. The script reads `lock_owners` in either mode,
+only as a one-line array (`lock_owners = ['S-1-5-21-...-1001', 'S-1-5-21-...-1002']`) of the
+strings it reads `lock_dir` as, and refuses any other form and any value that is not a SID in
+the form the agent accepts (S-1-, then 1 to 16 decimal parts below 2^32 without leading zeros);
+it resolves nothing, so an account that does not exist yet may be listed. `-Uninstall -Purge`
+keeps `agent.toml` when its `lock_dir`, its `lock_owners` or its mode can no longer be read, so
+the directory is not lost.
 
-**User mode** (design 6.5, ADR-549). For a file whose `mode` is `user`, `-Install` refuses a
-`lock_dir` (the installer sets up no lock directory several users' agents share), copies the
-binary and the file as above, creates no service and makes no key, and prints how each user
+**User mode** (design 6.5, ADR-549, ADR-550). For a file whose `mode` is `user`, `-Install`
+copies the binary and the file as above, creates no service and makes no key, and prints how each user
 registers once from their own session (`ngr-agent register --mode user --server-key <hex>
 --code-file <file>`, as on Linux; each user's key is their own DPAPI key). With `startup =
 "auto"` it writes the login entry, the string value `ngr-agent` under
@@ -781,7 +786,14 @@ that is the user's sign that the agent runs and whose closing stops it, and the 
 session stops it too ("A stop" under "`ngr-agent connect`"). With `explicit` it writes none and
 the user starts the agent. A device has one mode at a time: `-Install` of either mode refuses
 while the service, the login entry or the installed binary exists, and switching modes takes an
-`-Uninstall` first. `-ServiceEnvironment` is refused for a user-mode file.
+`-Uninstall` first. `-ServiceEnvironment` is refused for a user-mode file. A `lock_dir` is the
+directory the users' agents share: it is made and checked as above, with the Users group
+(`BUILTIN\Users`) in place of the service's account, so every user may add a lock file and read
+the others' but delete none, the counterpart of the Linux `1777` directory. An agent trusts
+another user's lock file only when `lock_owners` lists that user's SID, so a device with several
+users lists every one of them; a device with one user may leave the key out. A user added later
+is added to `lock_owners` in the installed `agent.toml`; the ACL already covers them, and the
+script need not run again.
 `-Register` refuses a user-mode installation, naming the user's own `register`. `-Uninstall`
 removes the login entry and the binary while no user's agent runs (above); `-Purge` removes the
 installation file, and each user's state and key under their own `%LOCALAPPDATA%\nekoguruma`
@@ -802,8 +814,13 @@ against a stub server, uninstall, install again with the same key and the lock f
 purge, and an install refused for a `lock_dir` that holds another file; then, for user mode, an
 install with the login entry, second installs of either mode and `-Register` refused, an
 uninstall refused while a process runs from the installed binary, an uninstall that removes the
-login entry, an install with `startup = "explicit"` that writes none, and a user-mode `lock_dir`
-refused. It uses the fixed places above, so it refuses to start where an installation exists.
+login entry, an install with `startup = "explicit"` that writes none, installs refused for a
+`lock_owners` the script does not read, and a user-mode `lock_dir` shared by two services'
+virtual accounts standing in for two users (the second reads the first's lock file but can
+neither write nor delete it, adds its own and cannot delete it, and adds no subdirectory), an
+install refused while the directory holds a lock file of an account `lock_owners` leaves out,
+and a purge that removes the directory. It uses the fixed places above, so it refuses to start
+where an installation exists.
 
 ## Control channel session
 

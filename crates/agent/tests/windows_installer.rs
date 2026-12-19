@@ -787,7 +787,9 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
          (>>\"{locks}\\vci-51.lock\" echo b) 2>nul\r\n\
          del /f /q \"{locks}\\vci-51.lock\" 2>nul\r\n\
          (>\"{locks}\\vci-52.lock\" echo b) 2>nul\r\n\
-         icacls.exe \"{locks}\\vci-52.lock\" /grant *{sid}:F >nul 2>nul\r\n\
+         dir /b \"{locks}\" >list.txt 2>&1\r\n\
+         icacls.exe \"{locks}\\vci-52.lock\" /grant *{sid}:F >grant.txt 2>&1\r\n\
+         >>grant.txt echo exit %errorlevel%\r\n\
          del /f /q \"{locks}\\vci-52.lock\" 2>nul\r\n\
          mkdir \"{locks}\\sub\" 2>nul\r\n",
         sid = second.sid,
@@ -802,12 +804,22 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
         "a",
         "the second account wrote or deleted the first's file"
     );
+    let listed = second.read("list.txt");
+    assert!(
+        listed.contains("vci-52.lock"),
+        "the second account did not add its own file, which only the Users group's entry lets it \
+         add; it listed {listed:?}; its groups: {}",
+        second.read("groups.txt")
+    );
+    let grant = second.read("grant.txt");
+    assert!(
+        !grant.ends_with("exit 0"),
+        "the second account changed the ACL of its own file: {grant}"
+    );
     assert_eq!(
         read_if_any(&user_locks.join("vci-52.lock")).as_deref(),
         Some("b"),
-        "the second account's own file, which only the Users group's entry lets it add, whose ACL it \
-         may not change and which it may not delete; its groups: {}",
-        second.read("groups.txt")
+        "the second account deleted its own file"
     );
     assert!(
         !user_locks.join("sub").exists(),

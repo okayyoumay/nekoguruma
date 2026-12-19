@@ -2595,8 +2595,8 @@ is resolved, not on each take. Without a `lock_dir`, the default is `locks` in t
 one mode on a device share it and a device-mode service and a user-mode run do not. A debug
 build's `--locks` replaces either for `run` and `identify`. A device whose agents run as several
 users names a directory shared by all of them in `lock_dir`, prepared by the installation: writable
-by all of them, with the sticky bit (or an equivalent ACL) so that no user can delete another's
-lock files (ADR-257), readable by every agent user (the per-vehicle lock lists it) and, on Unix,
+by all of them, with the sticky bit (or an equivalent ACL, on Windows the installer's add-only ACL for the
+Users group, ADR-550) so that no user can delete another's lock files (ADR-257), readable by every agent user (the per-vehicle lock lists it) and, on Unix,
 supporting hard links, with which the guards create their files (ADR-262). Each of
 them must be able to create files in it, list it (the per-vehicle lock counts its bucket files,
 ADR-262) and read the lock files there (lock files are opened read-only), and every one of them

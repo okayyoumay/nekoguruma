@@ -784,20 +784,66 @@ pub fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
     })
 }
 
-/// The stop signal (see the Unix variant).
+/// The stop signal (see the Unix variant), and the end of the user's session: a hidden window
+/// learns of a logoff or shutdown, and holds Windows back until the returned future is dropped,
+/// for at most `session_end::END_WAIT` (design 6.5, ADR-548). The owner drops it once the stop
+/// is done.
 #[cfg(windows)]
 pub fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
     use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
     let mut interrupt = ctrl_c()?;
     let mut brk = ctrl_break()?;
     let mut close = ctrl_close()?;
-    Ok(async move {
-        tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = brk.recv() => {}
-            _ = close.recv() => {}
-        }
-    })
+    let session_end = crate::session_end::SessionEnd::watch()?;
+    Ok(windows_stop(
+        async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = brk.recv() => {}
+                _ = close.recv() => {}
+            }
+        },
+        session_end,
+    ))
+}
+
+/// The stop future over `signals` and the end of the session, which owns the window.
+#[cfg(windows)]
+fn windows_stop(
+    signals: impl Future<Output = ()> + Send + 'static,
+    mut session_end: crate::session_end::SessionEnd,
+) -> WindowsStop {
+    let ended = session_end.ended();
+    WindowsStop {
+        signals: Box::pin(async move {
+            tokio::select! {
+                () = signals => {}
+                () = ended => {}
+            }
+        }),
+        _session_end: session_end,
+    }
+}
+
+/// The Windows stop future. The window lives as long as this does, not only until a signal: an
+/// async block would drop it as soon as it resolved, and the held `WM_ENDSESSION` would return
+/// before the Close was sent.
+#[cfg(windows)]
+struct WindowsStop {
+    signals: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
+    _session_end: crate::session_end::SessionEnd,
+}
+
+#[cfg(windows)]
+impl Future for WindowsStop {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        self.signals.as_mut().poll(cx)
+    }
 }
 
 #[cfg(test)]

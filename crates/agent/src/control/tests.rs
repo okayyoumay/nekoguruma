@@ -7861,3 +7861,111 @@ async fn s2_a_report_is_sent_again_only_when_it_changes() {
     drop(tx);
     silent(&mut ws, 5).await;
 }
+
+/// The end of the user's Windows session stops the session with Close 1001 (design 6.5,
+/// ADR-548): the hidden window is a top-level one, so the session-end broadcast reaches it; it
+/// consents to the query and starts nothing then; and `WM_ENDSESSION` with wParam TRUE starts the
+/// stop and is held until the stop is done, which the owner says by dropping the window's guard.
+#[cfg(windows)]
+#[tokio::test(start_paused = true)]
+#[expect(
+    unsafe_code,
+    reason = "the test finds the window and sends it the session-end messages through user32"
+)]
+async fn f18_the_end_of_the_windows_session_closes_with_1001() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        ENDSESSION_LOGOFF, FindWindowExW, GetWindowThreadProcessId, SendMessageW, WM_ENDSESSION,
+        WM_QUERYENDSESSION,
+    };
+
+    let mut env = Env::new();
+    let (_, mut ws) = env.connected(10).await;
+    let mut session_end = crate::session_end::SessionEnd::watch().unwrap();
+    let window = session_end.window();
+    let address = window as isize;
+    let logoff = isize::try_from(ENDSESSION_LOGOFF).unwrap();
+
+    // Found among the top-level windows (a message-only window is not), and this process's.
+    let class: Vec<u16> = "NekoGurumaAgentSessionEnd\0".encode_utf16().collect();
+    let mut found = std::ptr::null_mut();
+    loop {
+        // SAFETY: a valid class name; a null parent searches the top-level windows.
+        found = unsafe {
+            FindWindowExW(
+                std::ptr::null_mut(),
+                found,
+                class.as_ptr(),
+                std::ptr::null(),
+            )
+        };
+        assert!(
+            !found.is_null(),
+            "the session-end window is not a top-level window"
+        );
+        if found == window {
+            break;
+        }
+    }
+    let mut pid = 0;
+    // SAFETY: `window` exists until `session_end` is dropped.
+    unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    assert_eq!(
+        pid,
+        std::process::id(),
+        "the window belongs to another process"
+    );
+
+    // The query alone consents and starts no stop.
+    let consent = tokio::task::spawn_blocking(move || {
+        // SAFETY: a window of this process; the message carries no pointer.
+        unsafe { SendMessageW(address as _, WM_QUERYENDSESSION, 0, logoff) }
+    })
+    .await
+    .unwrap();
+    assert_eq!(consent, 1, "the query was not answered with consent");
+    // A cancelled end (wParam FALSE) is not held and starts no stop either.
+    let cancelled = tokio::task::spawn_blocking(move || {
+        let at = std::time::Instant::now();
+        // SAFETY: as above.
+        unsafe { SendMessageW(address as _, WM_ENDSESSION, 0, logoff) };
+        at.elapsed()
+    })
+    .await
+    .unwrap();
+    assert!(
+        cancelled < crate::session_end::END_WAIT,
+        "a cancelled end was held"
+    );
+    let mut ended = std::pin::pin!(session_end.ended());
+    let pending =
+        std::future::poll_fn(|cx| Poll::Ready(ended.as_mut().poll(cx).is_pending())).await;
+    assert!(pending, "a query or a cancelled end started the stop");
+
+    // The real end starts the stop, and is held until the guard is dropped.
+    let held = std::time::Instant::now();
+    let end = tokio::task::spawn_blocking(move || {
+        // SAFETY: as above.
+        unsafe { SendMessageW(address as _, WM_ENDSESSION, 1, logoff) };
+        std::time::Instant::now()
+    });
+    ended.await;
+    env.handle.stop();
+    close_of(&mut ws, 1001, true).await;
+    env.handle.stopped().await;
+    assert_eq!(env.status().phase, Phase::Stopped);
+    let stopped = std::time::Instant::now();
+    assert!(
+        !end.is_finished(),
+        "WM_ENDSESSION returned before the stop was done"
+    );
+    drop(session_end);
+    let returned = end.await.unwrap();
+    assert!(
+        returned >= stopped,
+        "WM_ENDSESSION returned before the guard was dropped"
+    );
+    assert!(
+        returned - held < crate::session_end::END_WAIT,
+        "WM_ENDSESSION was held past the wait"
+    );
+}

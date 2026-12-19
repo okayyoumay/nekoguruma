@@ -561,14 +561,22 @@ printed, as `register` prints no argument value.
   process's short shutdown does not cut a ledger rewrite. An uploader that had already ended is
   not waited for or logged again. `Opened::check` (the key is the record's; the origin, audience
   and instruction key parse) runs before either task is spawned.
-- **A stop** is SIGINT or SIGTERM on Unix, and Ctrl-C, Ctrl-Break or the console closing on Windows. The
+- **A stop** is SIGINT or SIGTERM on Unix, and Ctrl-C, Ctrl-Break, the console closing or the
+  end of the user's session on Windows. The
   command then calls `Handle::stop` on the session, the intake and the uploader; the session sends
   Close 1001 on a live connection and its task, which releases both locks, is awaited, then the
   intake and the uploader, each for `STOP_BOUND`, and the command exits 0. The intake leaves a job
   it was serving open ("The job intake" below). Under `--service` the stop is a service stop or
   the pre-shutdown notification instead, and no signal handler is installed ("Windows service"
-  below). The handlers are installed before the record is read, so a signal during start is a
-  stop too; if they cannot be installed the command exits 1. A stop during a key load does not
+  below). The end of the session (a logoff or a shutdown) reaches the command through a hidden
+  top-level window that `stop_signal` makes on a thread of its own (`session_end.rs`, design 6.5,
+  ADR-548), since Windows sends no console event for it to a process that has loaded
+  `user32.dll`: the window answers `WM_QUERYENDSESSION` with consent and starts nothing, and
+  `WM_ENDSESSION` with wParam TRUE starts the stop and is held until the stop future is dropped,
+  which the command does when the stop is done, or for at most 4 seconds; one with wParam FALSE
+  changes nothing. A close the Restart Manager asks for (`ENDSESSION_CLOSEAPP`) is a
+  `WM_ENDSESSION` with wParam TRUE too, and stops the command the same way. The handlers and the window are made before the record is read, so a signal
+  during start is a stop too; if they cannot be made the command exits 1. A stop during a key load does not
   wait for the load: the runtime is shut down with a short timeout (2 seconds), so the process
   ends promptly, though a load already running on a blocking thread may still finish in the
   background (or be cut off by the exit) before the process ends. A session task that ends
@@ -585,7 +593,7 @@ printed, as `register` prints no argument value.
 | Exit status | Meaning |
 |---|---|
 | 0 | Stopped by a signal |
-| 1 | The installation file is absent, refused, not readable by the agent's account, not valid or for the other mode; not registered; register again (a record for another server than the installation file's, a key just created, a key that is not the record's, a record that reads but is not valid, an outbox file, an issue-time mark file, a received-jobs ledger, an upload ledger or an outcome record that is corrupt at start, or an outbox or received-jobs ledger that is corrupt when a poisoned one is opened again); the installation file's `lock_dir` is not an existing directory, or is not owned by the system or lies under a directory a regular user can change; no key store (a release build, a build or mode without one, wrong debug variables); the stop handlers cannot be installed; the session ended without a stop |
+| 1 | The installation file is absent, refused, not readable by the agent's account, not valid or for the other mode; not registered; register again (a record for another server than the installation file's, a key just created, a key that is not the record's, a record that reads but is not valid, an outbox file, an issue-time mark file, a received-jobs ledger, an upload ledger or an outcome record that is corrupt at start, or an outbox or received-jobs ledger that is corrupt when a poisoned one is opened again); the installation file's `lock_dir` is not an existing directory, or is not owned by the system or lies under a directory a regular user can change; no key store (a release build, a build or mode without one, wrong debug variables); the stop handlers or the Windows session-end window cannot be made; the session ended without a stop |
 | 2 | Invalid command line |
 | 3 | The installation file cannot be read for a reason other than a refusal of access, the key store is unavailable (Linux device mode: a credential that is a symlink, a FIFO or unreadable, or a missing credential directory; the unit then restarts every 10 seconds), another session or a registration is running, a lock cannot be taken, the state directory or the identity directory is unusable, the creation lock cannot be opened, the registration record cannot be read for an I/O reason, the outbox is open elsewhere or cannot be opened, the issue-time mark is open elsewhere or cannot be read, the received-jobs ledger is open elsewhere or cannot be read, the upload ledger is open elsewhere or cannot be opened, the outcome record is open elsewhere or cannot be read, the object cache is open elsewhere or cannot be opened, the installation file's `lock_dir` cannot be examined, or the default lock directory cannot be made |
 | 4 | The agent key is present and cannot be used (it is not replaced) |

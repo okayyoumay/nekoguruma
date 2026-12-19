@@ -51,8 +51,8 @@
 //!   still refused while the installed binary exists.
 //! - U7: a device-mode file with `startup = "explicit"`, and a file whose `lock_owners` is not a
 //!   SID or is a multi-line array, are refused before anything is installed.
-//! - U8: a user-mode file that names a missing `lock_dir` and lists two accounts in `lock_owners`
-//!   installs, and the agent's own check passes the directory (ADR-550). Two services' virtual
+//! - U8: a user-mode file that names a missing `lock_dir` in the data directory, whose ACL the
+//!   installation's copy resets beneath it, and lists two accounts in `lock_owners` installs, and the agent's own check passes the directory (ADR-550). Two services' virtual
 //!   accounts stand in for two users, members of the Users group as a user is: the first adds a
 //!   lock file; the second reads it but can neither write nor delete it, adds one of its own and
 //!   cannot add a subdirectory.
@@ -746,7 +746,8 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
     // U8.
     let first = ProbeAccount::new(&root, "a");
     let second = ProbeAccount::new(&root, "b");
-    let user_locks = root.join("user-locks");
+    // In the data directory, whose ACL the installation's copy resets beneath it.
+    let user_locks = installed_file().with_file_name("user-locks");
     let shared = |owners: &[&str]| {
         let listed = owners
             .iter()
@@ -831,6 +832,6 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
     );
     let (code, _) = installer(&["-Uninstall", "-Purge"]);
     assert_eq!(code, Some(0));
-    assert!(!user_locks.exists() && root.is_dir());
+    assert!(!user_locks.exists());
     assert!(!installed_file().exists());
 }

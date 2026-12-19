@@ -837,6 +837,11 @@ function Install-UserAgent([string] $Source, [string] $Toml, [string] $Startup) 
         New-LockDirectory $lockDir $lockDirExisted $Users $owners
     }
     Copy-Installation $Source $Toml
+    # Copy-Installation resets everything under the data directory to that directory's ACL, so
+    # a lock directory in it gets its own again.
+    if ($lockDir -and (Test-Within $lockDir $DataDir)) {
+        New-LockDirectory $lockDir $true $Users $owners
+    }
     if ($Startup -ceq 'auto') {
         if (-not (Test-Path -LiteralPath $RunKey)) { New-Item -Path $RunKey -Force | Out-Null }
         New-ItemProperty -Path $RunKey -Name $RunValueName -PropertyType String `

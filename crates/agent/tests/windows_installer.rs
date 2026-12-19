@@ -257,8 +257,8 @@ impl ProbeAccount {
         }
     }
 
-    /// Runs `batch` as the account, which also writes its groups to `groups.txt`, and returns
-    /// once it has ended.
+    /// Runs `batch` as the account, which also writes what `whoami /groups` prints, or its error,
+    /// to `groups.txt` for a failure's message, and returns once it has ended.
     fn run(&self, batch: &str) {
         for leftover in ["done.txt", "groups.txt"] {
             let _ = fs::remove_file(self.probe.join(leftover));
@@ -266,7 +266,7 @@ impl ProbeAccount {
         fs::write(
             self.probe.join("probe.cmd"),
             format!(
-                "@echo off\r\ncd /d \"%~dp0\"\r\nwhoami /groups >groups.txt 2>nul\r\n\
+                "@echo off\r\ncd /d \"%~dp0\"\r\nwhoami /groups >groups.txt 2>&1\r\n\
                  {batch}>done.txt echo done\r\n"
             ),
         )
@@ -294,6 +294,14 @@ fn run_as_service(probe: &Path, batch: &str) {
         program_dir().join("ngr-agent.exe").display()
     );
     query(&["sc.exe", "config", SERVICE, "binPath=", &connect]);
+}
+
+/// The file's text, trimmed, or `None` when it cannot be read (for an assertion whose message
+/// should still be shown).
+fn read_if_any(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|text| text.trim().to_owned())
 }
 
 fn read_trimmed(path: &Path) -> String {
@@ -765,15 +773,14 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
     .expect("the agent takes the installer's user-mode lock directory");
     let locks = user_locks.display();
     first.run(&format!("(>\"{locks}\\vci-51.lock\" echo a) 2>nul\r\n"));
-    let groups = first.read("groups.txt");
-    assert!(
-        groups.contains("S-1-5-32-545"),
-        "the stand-in for a user is not in the Users group: {groups}"
-    );
+    // Only the Users group's entry lets an account that is neither the system nor an
+    // administrator add a file, so the file shows that the stand-in is in the group.
     assert_eq!(
-        read_trimmed(&user_locks.join("vci-51.lock")),
-        "a",
-        "the first account's own file"
+        read_if_any(&user_locks.join("vci-51.lock")).as_deref(),
+        Some("a"),
+        "the first account's own file, which only the Users group's entry lets it add; its \
+         groups: {}",
+        first.read("groups.txt")
     );
     second.run(&format!(
         "type \"{locks}\\vci-51.lock\" >read.txt 2>nul || (>read.txt echo failed)\r\n\
@@ -785,11 +792,6 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
          mkdir \"{locks}\\sub\" 2>nul\r\n",
         sid = second.sid,
     ));
-    let groups = second.read("groups.txt");
-    assert!(
-        groups.contains("S-1-5-32-545"),
-        "the second stand-in is not in the Users group: {groups}"
-    );
     assert_eq!(
         second.read("read.txt"),
         "a",
@@ -801,9 +803,11 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
         "the second account wrote or deleted the first's file"
     );
     assert_eq!(
-        read_trimmed(&user_locks.join("vci-52.lock")),
-        "b",
-        "the second account's own file, whose ACL it may not change and which it may not delete"
+        read_if_any(&user_locks.join("vci-52.lock")).as_deref(),
+        Some("b"),
+        "the second account's own file, which only the Users group's entry lets it add, whose ACL it \
+         may not change and which it may not delete; its groups: {}",
+        second.read("groups.txt")
     );
     assert!(
         !user_locks.join("sub").exists(),

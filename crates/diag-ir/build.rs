@@ -14,7 +14,7 @@ fn generate() {}
 // The generated code calls the `flatbuffers` runtime, so the compiler must be the release the
 // workspace pins (`schema/README.md`).
 #[cfg(feature = "flatc")]
-const FLATC_VERSION: &str = "25.12.19";
+const FLATC_VERSION: &str = "26.12.11";
 
 #[cfg(feature = "flatc")]
 fn generate() {
@@ -72,20 +72,20 @@ mod download {
             // The g++ build is statically linked, so it runs on any x86_64 Linux.
             Some((
                 "Linux.flatc.binary.g++-13.zip",
-                "9f87066dc5dfa7fe02090b55bab5f3e55df03e32c9b0cdf229004ade7d091039",
+                "97dc397fd2ea57241a2419030299b66dc880ba0016abe6070dce3754b6ac44f9",
                 "flatc",
             ))
         } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
             Some((
                 "Windows.flatc.binary.zip",
-                "fff9445c9db907227bc64b54cc98743084c4949282aa4e576cff6a955724ddc8",
+                "941472ec6cddf8c08ffca6ad93d7b2894bfa58c57bac658ac3f059ecd148bb2f",
                 "flatc.exe",
             ))
         } else if cfg!(target_os = "macos") {
             // A universal binary (x86_64 and arm64).
             Some((
                 "Mac.flatc.binary.zip",
-                "9340a5f9900b95e34ccadcb06bceec91180cc8b83098d5e966ed6d8d590cbba2",
+                "ab257bb0afb60c92548e725a3a70f7005bc78aff64d3e94f6687a0b10370b61c",
                 "flatc",
             ))
         } else {

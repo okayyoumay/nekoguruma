@@ -778,6 +778,15 @@ async fn run(wiring: Wiring, stop: Stop, status: StatusTx, ended: Arc<OnceLock<E
                 let wait = backoff.wait_jittered(retry_after, (wiring.jitter)());
                 // The wait itself, with its jitter, which a longer Retry-After lengthens.
                 status.waiting(wait);
+                // With the attempt's own line below, this times the wait against the attempts a
+                // peer sees; the wait runs from the decision, which may be earlier than the line
+                // (a close handshake runs between them).
+                let since_decided = decided_at.elapsed();
+                tracing::debug!(
+                    ?wait,
+                    ?since_decided,
+                    "waiting before the next control channel attempt"
+                );
                 // Never before the close handshake ended: the attempt returns after it.
                 tokio::select! {
                     biased;
@@ -809,6 +818,7 @@ async fn attempt(w: &Wiring, stop: &Stop, status: &StatusTx, warnings: &mut Warn
         how,
         lived: false,
     };
+    tracing::debug!("control channel attempt begins");
     status.phase(Phase::Exchange);
     let seams = exchange::Seams {
         dial: &*w.dial,

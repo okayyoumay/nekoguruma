@@ -163,7 +163,8 @@ throughout.
   too. The held job's span carries the VCI (`external`) from the verified instruction on.
 
 - **The control channel session** (`agent::control`, ADR-471): the entries hold a failure
-  class, an HTTP status, a close code and the heartbeat interval. They never hold the token, the
+  class, an HTTP status, a close code, the heartbeat interval and, at `debug`, the start of each
+  attempt and the wait before the next one, with its jitter. They never hold the token, the
   challenge, the nonce or the proof, an HTTP body, a message's text, a `commandId`, or the reason
   text of a Close the server sent. A failure class warns once until the next `hello` and is logged
   at `debug` after that; a refusal (403, a 429 on the session route, Close 4002) warns once until

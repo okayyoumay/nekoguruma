@@ -39,7 +39,7 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use diag_ir::{Value, VmState};
 use ngr_server_harness::http::{document_name, post_job, put_document};
@@ -122,6 +122,16 @@ impl Sim {
 
     fn control_dir(&self) -> PathBuf {
         self.root.path().join("control")
+    }
+
+    /// Has the agent log when each control channel attempt begins and how long it waits after a
+    /// failed one, which its default level leaves out.
+    fn log_attempts(&self) {
+        std::fs::write(
+            &self.config,
+            "[config.agent.logging]\nlevel = \"info,agent::control=debug\"\n",
+        )
+        .unwrap();
     }
 
     /// The agent's fault file (ADR-522); until a test writes it, there is no fault.
@@ -550,7 +560,7 @@ async fn serve(world: &World, store: &Arc<S3Store>, port: u16) -> (Running, serv
 struct StandIn {
     port: u16,
     /// When it began to listen: an attempt that came before it is refused unrecorded.
-    bound_at: Instant,
+    bound_at: Clock,
     arrivals: Arc<Mutex<Vec<Instant>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -559,7 +569,7 @@ impl StandIn {
     /// Listens on `port`; fails while the server still listens there.
     async fn bind(port: u16) -> std::io::Result<StandIn> {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
-        let bound_at = Instant::now();
+        let bound_at = Clock::now();
         let arrivals = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&arrivals);
         let task = tokio::spawn(async move {
@@ -584,6 +594,77 @@ impl StandIn {
     async fn close(self) {
         self.task.abort();
         let _ = self.task.await;
+    }
+}
+
+/// One moment on both the test's clock and the clock the agent's log lines are stamped with, so
+/// that the test's times can be set beside the agent's lines.
+#[derive(Debug, Clone, Copy)]
+struct Clock {
+    at: Instant,
+    wall: SystemTime,
+}
+
+impl Clock {
+    /// Reads the wall clock on each side of the test's clock and takes their midpoint, so that a
+    /// pause between the reads shifts the pair by at most half of it.
+    fn now() -> Clock {
+        let before = SystemTime::now();
+        let at = Instant::now();
+        let after = SystemTime::now();
+        Clock {
+            at,
+            wall: before + after.duration_since(before).unwrap_or_default() / 2,
+        }
+    }
+
+    /// Where `at` falls on the clock the agent's log lines are stamped with.
+    fn on_the_wall(&self, at: Instant) -> jiff::Timestamp {
+        let wall = if at >= self.at {
+            self.wall + (at - self.at)
+        } else {
+            self.wall - (self.at - at)
+        };
+        jiff::Timestamp::try_from(wall).unwrap()
+    }
+
+    /// [`Clock::on_the_wall`] written as the agent writes its lines' times, to sort with them.
+    fn stamp(&self, at: Instant) -> String {
+        self.on_the_wall(at)
+            .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+            .to_string()
+    }
+
+    /// The stop, the attempts the stand-in saw and the moment the hub saw the agent connected
+    /// again, on the agent's clock and sorted with the agent's own lines about its attempts and
+    /// waits from `log`: whether a late attempt was late at the agent (its decision, its wait or
+    /// the attempt's start) or only in the stand-in's record.
+    fn timeline(
+        &self,
+        stopped: Instant,
+        arrivals: &[Instant],
+        connected: Instant,
+        log: &str,
+    ) -> String {
+        let mut lines = vec![format!("{} [test] the stop began", self.stamp(stopped))];
+        for (n, at) in arrivals.iter().enumerate() {
+            lines.push(format!(
+                "{} [test] the stand-in saw attempt {n}",
+                self.stamp(*at)
+            ));
+        }
+        lines.push(format!(
+            "{} [test] the hub saw the agent connected again",
+            self.stamp(connected)
+        ));
+        lines.extend(
+            log.lines()
+                .filter(|line| line.contains("control channel"))
+                .map(str::to_owned),
+        );
+        // Both start with a timestamp of the same fixed width.
+        lines.sort();
+        lines.join("\n")
     }
 }
 
@@ -865,6 +946,7 @@ async fn an_agent_comes_back_after_jittered_waits_and_its_jobs_cut_off_end_once(
     }
 
     // The waits: three refused attempts, then the server is back for the fourth.
+    sim.log_attempts();
     let mut agent = lab.start_agent(&sim);
     lab.until("the agent to connect", &mut agent, || async {
         lab.is_connected().await
@@ -882,14 +964,21 @@ async fn an_agent_comes_back_after_jittered_waits_and_its_jobs_cut_off_end_once(
         lab.is_connected().await
     })
     .await;
-    attempts.push(Instant::now());
-    assert_eq!(attempts.len(), 4, "the stand-in saw {attempts:?}");
+    let connected = Instant::now();
+    let timeline = bound.timeline(stopped, &attempts, connected, &agent.log_text());
+    attempts.push(connected);
+    assert_eq!(
+        attempts.len(),
+        4,
+        "the stand-in saw {attempts:?}\n{timeline}"
+    );
     // The first attempt's wait began when the agent saw the server's close, after the stop.
     let first = attempts[0] - stopped;
     assert!(
         first >= Duration::from_secs(1) / 2,
-        "the first attempt came {first:?} after the stop; the attempts came at {attempts:?}, the \
-         stop at {stopped:?}, the stand-in listened from {bound:?}"
+        "the first attempt came {first:?} after the stop; the stand-in listened from {}\n\
+         {timeline}",
+        bound.stamp(bound.at),
     );
     let delays = [2, 4, 8].map(Duration::from_secs);
     let mut waits = Vec::new();
@@ -898,8 +987,9 @@ async fn an_agent_comes_back_after_jittered_waits_and_its_jobs_cut_off_end_once(
         assert!(
             wait >= delay / 2 && wait <= delay + ATTEMPT_SLACK,
             "an attempt came {wait:?} after the one before it, for a delay of {delay:?}; the \
-             attempts came at {attempts:?}, the stop at {stopped:?}, the stand-in listened from \
-             {bound:?} (an attempt before that went unrecorded and shifts the delays)"
+             stand-in listened from {} (an attempt before that went unrecorded and shifts the \
+             delays)\n{timeline}",
+            bound.stamp(bound.at),
         );
         waits.push(wait);
     }
@@ -909,7 +999,7 @@ async fn an_agent_comes_back_after_jittered_waits_and_its_jobs_cut_off_end_once(
     // chance of about one in eight thousand, and less where the overheads are smaller.
     assert!(
         waits.iter().zip(delays).any(|(wait, delay)| *wait < delay),
-        "no wait was shorter than its delay: {waits:?}"
+        "no wait was shorter than its delay: {waits:?}\n{timeline}"
     );
     assert_eq!(agent.stop().await, Some(0), "{}", agent.log_text());
 

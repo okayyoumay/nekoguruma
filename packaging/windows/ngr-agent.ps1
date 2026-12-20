@@ -1,4 +1,4 @@
-# The agent on Windows (design 6.2, 6.5, 6.7, 7.3; ADR-543, ADR-544, ADR-549, ADR-550, ADR-552).
+# The agent on Windows (design 6.2, 6.5, 6.7, 7.3; ADR-543, ADR-544, ADR-549, ADR-550, ADR-552, ADR-553).
 # Installation, the exit statuses the recovery actions rest on, and the order of the steps:
 # crates/agent/docs/ngr-agent.md ("Installation (Windows)").
 #
@@ -967,15 +967,24 @@ function Get-RunningAgents {
 
 # The processes that run a worker build from the installation, other than the workers the
 # service's process (-Service, 0 for none) started: a user's agent's workers, and a worker that
-# outlived its agent, as one stuck in a vendor library does. A running worker keeps its file, so
-# the installation cannot be removed under it. A worker's path that cannot be read counts as the
-# installation's, as an agent's does.
+# outlived its agent, as one stuck in a vendor library does (ADR-553). A running worker keeps its
+# file, so the installation cannot be removed under it. A worker's path that cannot be read
+# counts as the installation's, as an agent's does. A worker counts as the service's only when
+# its parent is the service's process and it started after that process did, so a worker left by
+# an earlier process whose ID the service's now reuses still counts.
 function Get-RunningWorkers([int] $Service) {
+    $serviceStart = $null
+    if ($Service -ne 0) {
+        $process = Get-CimInstance Win32_Process -Filter "ProcessId = $Service"
+        if ($null -ne $process) { $serviceStart = $process.CreationDate }
+    }
     $filter = ($WorkerFiles | ForEach-Object { "Name = '$_'" }) -join ' OR '
     $prefix = $WorkersDir + '\'
     return @(Get-CimInstance Win32_Process -Filter $filter |
         Where-Object {
-            ($Service -eq 0 -or $_.ParentProcessId -ne $Service) -and
+            $theServices = $null -ne $serviceStart -and $_.ParentProcessId -eq $Service -and
+                $_.CreationDate -ge $serviceStart
+            (-not $theServices) -and
             ($null -eq $_.ExecutablePath -or
                 $_.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase))
         })
@@ -1018,7 +1027,9 @@ function Uninstall-Agent {
         if ($workers.Count -eq 0) { break }
         if ((Get-Date) -ge $deadline) {
             throw ("a worker still runs from $WorkersDir after the service stopped " +
-                "($(Format-Processes $workers)); end it, then uninstall again")
+                "($(Format-Processes $workers)); the service and the login entry are removed and " +
+                'every file stays: end the worker, then run -Uninstall again (with -Purge if it ' +
+                'was given)')
         }
         Start-Sleep -Milliseconds 500
     }

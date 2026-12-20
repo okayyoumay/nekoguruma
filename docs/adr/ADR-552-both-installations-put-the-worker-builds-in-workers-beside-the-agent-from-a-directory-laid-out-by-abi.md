@@ -1,7 +1,7 @@
 # ADR-552: Both Installations Put the Worker Builds in `workers` Beside the Agent, From a Directory Laid Out by ABI
 
 **Date:** 2026-12-20
-**Status:** Accepted
+**Status:** Accepted (Decision item 2's unchanged `-Uninstall` refined by ADR-553: it refuses while a worker the service did not start runs, and waits for the service's workers)
 **Affects:** design 6.7, 7.3, `packaging/windows/ngr-agent.ps1`, `crates/agent/docs/ngr-agent.md` ("Installation (Linux)", "Installation (Windows)"), `crates/agent/tests/packaging.rs`, `crates/agent/tests/windows_installer.rs`; supersedes in part ADR-545
 
 ## Context

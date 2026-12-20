@@ -735,10 +735,12 @@ one copied from read-only media would stay read-only and `-Uninstall` could not 
 A running worker keeps its file in use too, so `-Uninstall` refuses, removing nothing, while a
 process runs from the installed `workers` directory that the service's own process did not start
 (a user's agent's worker, or one that outlived its agent, as a worker stuck in a vendor library
-does), and names it. The service's own workers end with the service, each within its stop bound
-(design 7.4); after stopping and deleting the service it waits up to 10 seconds for them, and
-when one still runs it stops before deleting any file, naming it, so that a later `-Uninstall`
-removes the rest.
+does), and names it (ADR-553). A worker counts as the service's only when its parent is the
+service's process and it started after that process did. The service's own workers end with the
+service, each within its stop bound (design 7.4); after stopping and deleting the service it
+waits up to 10 seconds for them, and when one still runs it stops before deleting any file,
+naming it: the service and the login entry are gone, every file stays, and `-Uninstall` (with
+`-Purge` if it was given) is run again once the worker has ended.
 
 `-Register` checks the server key and the code file first, then runs `register` once with the
 code copied into a run directory only the service's account and the administrators may use,

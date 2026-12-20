@@ -19,8 +19,9 @@
 # service: with `startup = "auto"` it writes the login entry, a `Run` value under HKLM that
 # starts `connect --mode user` in each user's session, and each user registers from their own
 # session; -Register is refused. -Uninstall refuses while an agent runs from the installed
-# binary, then removes the login entry, stops and deletes the service, and deletes the binary and
-# the worker builds; -Purge also deletes the installation file, the lock directory it names and
+# binary or a worker the service did not start runs from the installed workers, then removes the
+# login entry, stops and deletes the service, waits for its workers to end, and deletes the
+# binary and the worker builds; -Purge also deletes the installation file, the lock directory it names and
 # the service account's state (its key, registration and log). Each user's own state stays.
 # Runs in Windows PowerShell 5.1 and in PowerShell 7, elevated.
 
@@ -76,6 +77,9 @@ $PreshutdownTimeoutMs = 180000
 # Linux unit's RestartSec=10; the agent reports only exit 3 as a failure.
 $RestartDelayMs = 10000
 $RecoveryResetSeconds = 86400
+# How long -Uninstall waits for the stopped service's workers to end: above a worker's 3-second
+# stop bound (design 7.4).
+$WorkerExitSeconds = 10
 # A one-shot run ends within its own bounds (the key store's lock wait, the registration's 30 s).
 $OneShotWaitSeconds = 120
 
@@ -940,13 +944,18 @@ function Register-Agent {
     [NgrServiceManager]::Start($ServiceName)
 }
 
+# The service's process ID, or 0 when the service does not exist or does not run.
+function Get-ServiceProcessId {
+    if ([NgrServiceManager]::Exists($ServiceName)) {
+        return [NgrServiceManager]::ProcessId($ServiceName)
+    }
+    return 0
+}
+
 # The agents that run from the installed binary, other than the service's own process: the
 # user-mode agents in the users' sessions.
 function Get-RunningAgents {
-    $service = 0
-    if ([NgrServiceManager]::Exists($ServiceName)) {
-        $service = [NgrServiceManager]::ProcessId($ServiceName)
-    }
+    $service = Get-ServiceProcessId
     # A process whose path cannot be read (another account's, when the query lacks the right to
     # open it) counts as running from the binary, so that its binary is not removed under it.
     return @(Get-CimInstance Win32_Process -Filter "Name = 'ngr-agent.exe'" |
@@ -956,16 +965,41 @@ function Get-RunningAgents {
         })
 }
 
+# The processes that run a worker build from the installation, other than the workers the
+# service's process (-Service, 0 for none) started: a user's agent's workers, and a worker that
+# outlived its agent, as one stuck in a vendor library does. A running worker keeps its file, so
+# the installation cannot be removed under it. A worker's path that cannot be read counts as the
+# installation's, as an agent's does.
+function Get-RunningWorkers([int] $Service) {
+    $filter = ($WorkerFiles | ForEach-Object { "Name = '$_'" }) -join ' OR '
+    $prefix = $WorkersDir + '\'
+    return @(Get-CimInstance Win32_Process -Filter $filter |
+        Where-Object {
+            ($Service -eq 0 -or $_.ParentProcessId -ne $Service) -and
+            ($null -eq $_.ExecutablePath -or
+                $_.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase))
+        })
+}
+
+function Format-Processes([object[]] $Processes) {
+    return ($Processes | ForEach-Object {
+        $where = if ($null -eq $_.ExecutablePath) { ', path unreadable' } else { '' }
+        "process $($_.ProcessId) in session $($_.SessionId)$where"
+    }) -join ', '
+}
+
 function Uninstall-Agent {
-    # A user's agent keeps its binary in use; its user stops it by closing its window. Nothing is
-    # removed while one runs.
+    # A user's agent keeps its binary in use; its user stops it by closing its window. A worker
+    # that runs from the installation keeps its file in use too. Nothing is removed while one runs.
     $running = @(Get-RunningAgents)
     if ($running.Count -gt 0) {
-        $list = ($running | ForEach-Object {
-            $where = if ($null -eq $_.ExecutablePath) { ', path unreadable' } else { '' }
-            "process $($_.ProcessId) in session $($_.SessionId)$where"
-        }) -join ', '
-        throw "ngr-agent runs from $Binary ($list); stop it, then uninstall again"
+        throw ("ngr-agent runs from $Binary ($(Format-Processes $running)); stop it, then " +
+            'uninstall again')
+    }
+    $workers = @(Get-RunningWorkers (Get-ServiceProcessId))
+    if ($workers.Count -gt 0) {
+        throw ("a worker runs from $WorkersDir ($(Format-Processes $workers)); end it, then " +
+            'uninstall again')
     }
     # The login entry goes first, so that no login starts the agent while it is removed.
     if (Test-RunValue) {
@@ -975,6 +1009,18 @@ function Uninstall-Agent {
         [NgrServiceManager]::SetRecovery($ServiceName, $false, 0, 0)
         Wait-Stopped ($OneShotWaitSeconds + 60) -Stop | Out-Null
         [NgrServiceManager]::Delete($ServiceName)
+    }
+    # The service's workers end with it, each within its own stop bound (design 7.4); one that
+    # has not ended by then keeps its file, and the installation stays for a later -Uninstall.
+    $deadline = (Get-Date).AddSeconds($WorkerExitSeconds)
+    while ($true) {
+        $workers = @(Get-RunningWorkers 0)
+        if ($workers.Count -eq 0) { break }
+        if ((Get-Date) -ge $deadline) {
+            throw ("a worker still runs from $WorkersDir after the service stopped " +
+                "($(Format-Processes $workers)); end it, then uninstall again")
+        }
+        Start-Sleep -Milliseconds 500
     }
     # The agent finds its workers in a `workers` directory beside it, which goes with it.
     Remove-Tree $ProgramDir

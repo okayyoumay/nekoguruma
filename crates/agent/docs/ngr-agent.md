@@ -732,6 +732,13 @@ without them reports the VCIs of that ABI unusable. The workers' directories inh
 program directory's ACL, so they are as safe from regular users as the agent's binary, and
 `-Uninstall` removes them with it. Each copy, the agent's included, is made a plain file, since
 one copied from read-only media would stay read-only and `-Uninstall` could not delete it.
+A running worker keeps its file in use too, so `-Uninstall` refuses, removing nothing, while a
+process runs from the installed `workers` directory that the service's own process did not start
+(a user's agent's worker, or one that outlived its agent, as a worker stuck in a vendor library
+does), and names it. The service's own workers end with the service, each within its stop bound
+(design 7.4); after stopping and deleting the service it waits up to 10 seconds for them, and
+when one still runs it stops before deleting any file, naming it, so that a later `-Uninstall`
+removes the rest.
 
 `-Register` checks the server key and the code file first, then runs `register` once with the
 code copied into a run directory only the service's account and the administrators may use,
@@ -834,7 +841,8 @@ against a stub server, uninstall, install again with the same key and the lock f
 purge, an install refused for a `lock_dir` that holds another file, and installs of either mode
 refused, with nothing made, for a `-Workers` that lacks one build; then, for user mode, an
 install with the login entry, second installs of either mode and `-Register` refused, an
-uninstall refused while a process runs from the installed binary, an uninstall that removes the
+uninstall refused while a process runs from the installed binary or from an installed worker
+build, an uninstall that removes the
 login entry, an install with `startup = "explicit"` that writes none, installs refused for a
 `lock_owners` the script does not read, and a user-mode `lock_dir` shared by two services'
 virtual accounts standing in for two users (the second reads the first's lock file but can

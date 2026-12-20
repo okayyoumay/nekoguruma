@@ -49,7 +49,9 @@
 //! - U2: a second `-Install`, of either mode, is refused while the login entry exists.
 //! - U3: `-Register` is refused, naming the user's own `register --mode user`.
 //! - U4: `-Uninstall` is refused, removing nothing, while a process runs from the installed
-//!   binary (a copy of `ping.exe` put in its place, since only the path is checked).
+//!   binary (a copy of `ping.exe` put in its place, since only the path is checked), and while
+//!   one runs from an installed worker build that no service started (a copy of `ping.exe` put in
+//!   the worker's place: a worker that outlived its agent), naming the process (ADR-552).
 //! - U5: `-Uninstall` removes the login entry and the binary and keeps the file; `-Purge` removes
 //!   the file.
 //! - U6: with `startup = "explicit"` no login entry is written, and a device-mode `-Install` is
@@ -763,6 +765,31 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
         "{words}"
     );
     assert!(installed.is_file() && installed_file().is_file());
+    assert_eq!(run_value().as_deref(), Some(expected.as_str()));
+    drop(running);
+    let worker = program_dir().join(r"workers\win-x64\j2534-0404-service.exe");
+    fs::copy(&ping, &worker).unwrap();
+    let mut running = Kill(
+        std::process::Command::new(&worker)
+            .args(["-n", "120", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(
+        running.0.try_wait().unwrap().is_none(),
+        "the stand-in for a worker ended at once"
+    );
+    let (code, output) = installer(&["-Uninstall"]);
+    assert_ne!(code, Some(0));
+    let words = output.split_whitespace().collect::<String>();
+    assert!(
+        words.contains(&format!("process{}", running.0.id())) && words.contains("aworkerruns"),
+        "{words}"
+    );
+    assert!(worker.is_file() && installed.is_file() && installed_file().is_file());
     assert_eq!(run_value().as_deref(), Some(expected.as_str()));
     drop(running);
 

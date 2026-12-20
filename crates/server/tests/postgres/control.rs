@@ -1813,6 +1813,45 @@ async fn a_message_read_while_a_replaced_connection_drains_is_discarded() {
 // ---------------------------------------------------------------------------------------------
 // A write that does not finish (ADR-472 item 2, ADR-468 items 11 and 12; the clock, ADR-467 item 4)
 
+/// Queues commands to `agent`, whose client reads nothing, until the outbound queue stays full:
+/// the connection's task takes a frame off it only to write it, so a full queue that does not
+/// move for 250 ms means the task is held in a write, whatever the size of the socket buffers.
+async fn hold_in_a_write(u: &Up, agent: &AgentId) {
+    for _ in 0..2000 {
+        match u.hub.send_job_command(agent, "x".repeat(120 * 1024)) {
+            Ok(_) => tokio::time::sleep(Duration::from_millis(2)).await,
+            Err(SendError::Busy) => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if matches!(
+                    u.hub.send_job_command(agent, "x".to_owned()),
+                    Err(SendError::Busy)
+                ) {
+                    return;
+                }
+            }
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    panic!("the queue never stayed full");
+}
+
+/// Whether the connection's task gave up its write: true once the hub answers `NotConnected`
+/// (the task has ended and let go of its queue), false once the queue takes a frame again (the
+/// write went on). A full queue means the task has not yet been polled since its deadline
+/// passed (the hub lets go of the connection before the row is stamped), so it is waited out,
+/// for at most 10 seconds of real time.
+async fn write_gave_up(u: &Up, agent: &AgentId) -> bool {
+    for _ in 0..400 {
+        match u.hub.send_job_command(agent, "x".to_owned()) {
+            Err(SendError::NotConnected) => return true,
+            Ok(_) => return false,
+            Err(SendError::Busy) => tokio::time::sleep(Duration::from_millis(25)).await,
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    panic!("the queue was still full 10 seconds after the jump");
+}
+
 // D14
 #[tokio::test]
 async fn a_command_the_agent_does_not_take_ends_the_connection_with_no_close_and_stamps_the_row() {
@@ -1821,29 +1860,27 @@ async fn a_command_the_agent_does_not_take_ends_the_connection_with_no_close_and
     let agent = agent_id(&u);
     let mut client = open(u.s.addr, &t).await;
     let connected = last_seen(&u, &u.id).await;
-    // The client reads nothing. Commands are queued until the outbound queue stays full: the
-    // task takes a frame off it only to write it, so a full queue that does not move means the
-    // task is held in a write, whatever the size of the socket buffers.
-    let mut held = false;
-    for _ in 0..2000 {
-        match u.hub.send_job_command(&agent, "x".repeat(120 * 1024)) {
-            Ok(_) => tokio::time::sleep(Duration::from_millis(2)).await,
-            Err(SendError::Busy) => {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                if matches!(
-                    u.hub.send_job_command(&agent, "x".to_owned()),
-                    Err(SendError::Busy)
-                ) {
-                    held = true;
-                    break;
-                }
-            }
-            Err(other) => panic!("{other:?}"),
+    // The client reads nothing until the server has given up. A held write can still go on by
+    // itself (on Windows the receiving side's buffer grows without a read), and a write that
+    // completes in the same poll as its jumped deadline succeeds, so the test checks that the
+    // connection ended before it reads, and holds the queue again when the write went on. Three
+    // rounds take 30 s of the clock plus the real time they spend, short of the 60 s idle close
+    // unless a round's waits run long; an idle close would then come as a Close frame, which the
+    // read below refuses, not as a pass.
+    let mut ended = false;
+    for _ in 0..3 {
+        hold_in_a_write(&u, &agent).await;
+        // Nothing is in flight but the write (ADR-467 item 4).
+        jump(10).await;
+        if write_gave_up(&u, &agent).await {
+            ended = true;
+            break;
         }
     }
-    assert!(held, "the queue never stayed full");
-    // Nothing is in flight but the write (ADR-467 item 4).
-    jump(10).await;
+    assert!(
+        ended,
+        "the write went on after each of three jumps past its deadline"
+    );
     // What the server wrote before it gave up is read, then the stream ends with no Close.
     let mut frames = 0;
     loop {

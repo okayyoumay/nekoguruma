@@ -28,7 +28,10 @@
 //!   demand and stopped.
 //! - I4: `-Register` ends with 0 and prints the registration's JSON line for the stub's agent and
 //!   I1's key; the service then runs `connect`, starts automatically and restarts 10 seconds
-//!   after a failure, a non-crash failure included.
+//!   after a failure, a non-crash failure included. While it runs, `-Uninstall` is refused,
+//!   removing nothing and keeping the service, while a process the service did not start runs
+//!   from an installed worker build (a copy of `ping.exe` put in the worker's place, since only
+//!   the path is checked), naming the process (ADR-553).
 //! - I5: `-Uninstall` removes the service, the binary and the worker builds (one copied from a
 //!   read-only file) and keeps `agent.toml` and the lock
 //!   directory; a new `-Install` prints the same key, since the account and its profile are the
@@ -49,7 +52,11 @@
 //! - U2: a second `-Install`, of either mode, is refused while the login entry exists.
 //! - U3: `-Register` is refused, naming the user's own `register --mode user`.
 //! - U4: `-Uninstall` is refused, removing nothing, while a process runs from the installed
-//!   binary (a copy of `ping.exe` put in its place, since only the path is checked).
+//!   binary (a copy of `ping.exe` put in its place, since only the path is checked), and while
+//!   one runs from an installed worker build that no service started (a copy of `ping.exe` put in
+//!   the worker's place: a worker that outlived its agent), naming the process (ADR-553). The
+//!   service's own workers, which `-Uninstall` lets through and waits for after the service
+//!   stops, are not exercised: the installed service would have to run a job on a VCI.
 //! - U5: `-Uninstall` removes the login entry and the binary and keeps the file; `-Purge` removes
 //!   the file.
 //! - U6: with `startup = "explicit"` no login entry is written, and a device-mode `-Install` is
@@ -534,6 +541,35 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
     );
     let flag = query(&["sc.exe", "qfailureflag", SERVICE]);
     assert!(flag.contains("TRUE"), "no non-crash failure flag: {flag}");
+    // A worker build the running service did not start runs from the installation: one that
+    // outlived its agent. `ping.exe` stands in for it, since only the path is checked; the
+    // read-only build I5 checks is left alone.
+    let worker = program_dir().join(r"workers\win-x86\iso22900-service.exe");
+    fs::copy(under("SystemRoot", r"System32\PING.EXE"), &worker).unwrap();
+    let mut running = Kill(
+        std::process::Command::new(&worker)
+            .args(["-n", "120", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(
+        running.0.try_wait().unwrap().is_none(),
+        "the stand-in for a worker ended at once"
+    );
+    let (code, output) = installer(&["-Uninstall"]);
+    assert_ne!(code, Some(0));
+    let words = output.split_whitespace().collect::<String>();
+    assert!(
+        words.contains(&format!("process{}", running.0.id())) && words.contains("aworkerruns"),
+        "{words}"
+    );
+    assert!(service_exists());
+    assert!(worker.is_file() && program_dir().join("ngr-agent.exe").is_file());
+    assert!(installed_file().is_file());
+    drop(running);
 
     // I5.
     let (code, _) = installer(&["-Uninstall"]);
@@ -763,6 +799,31 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
         "{words}"
     );
     assert!(installed.is_file() && installed_file().is_file());
+    assert_eq!(run_value().as_deref(), Some(expected.as_str()));
+    drop(running);
+    let worker = program_dir().join(r"workers\win-x64\j2534-0404-service.exe");
+    fs::copy(&ping, &worker).unwrap();
+    let mut running = Kill(
+        std::process::Command::new(&worker)
+            .args(["-n", "120", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(
+        running.0.try_wait().unwrap().is_none(),
+        "the stand-in for a worker ended at once"
+    );
+    let (code, output) = installer(&["-Uninstall"]);
+    assert_ne!(code, Some(0));
+    let words = output.split_whitespace().collect::<String>();
+    assert!(
+        words.contains(&format!("process{}", running.0.id())) && words.contains("aworkerruns"),
+        "{words}"
+    );
+    assert!(worker.is_file() && installed.is_file() && installed_file().is_file());
     assert_eq!(run_value().as_deref(), Some(expected.as_str()));
     drop(running);
 

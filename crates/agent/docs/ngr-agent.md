@@ -758,9 +758,10 @@ a `-Register` succeeds.
 
 `-Uninstall` first refuses, removing nothing, while a process other than the service's runs
 from the installed binary (a user-mode agent in a user's session, below), naming each process
-and its session; an `ngr-agent.exe` whose path it cannot read counts as one. It then removes
-the user-mode login entry if there is one, stops and deletes the service, waits for its process
-to end, and removes
+and its session; an `ngr-agent.exe` whose path it cannot read counts as one. It refuses in the
+same way while a worker the service did not start runs from the installed `workers` directory
+(above). It then removes the user-mode login entry if there is one, stops and deletes the
+service, waits for its process to end and then for its workers (above), and removes
 `%ProgramFiles%\nekoguruma`; removing a directory never follows a link in it. It keeps
 `agent.toml` and the account's state in `%SystemRoot%\ServiceProfiles\ngr-agent\AppData\Local\nekoguruma`
 (the key, the registration record and the log): the account belongs to the service's name, so an
@@ -823,7 +824,7 @@ users lists every one of them; a device with one user may leave the key out. A u
 is added to `lock_owners` in the installed `agent.toml`; the ACL already covers them, and the
 script need not run again.
 `-Register` refuses a user-mode installation, naming the user's own `register`. `-Uninstall`
-removes the login entry and the binary while no user's agent runs (above); `-Purge` removes the
+removes the login entry and the binary while no user's agent or worker runs (above); `-Purge` removes the
 installation file, and each user's state and key under their own `%LOCALAPPDATA%\nekoguruma`
 stay.
 
@@ -839,13 +840,12 @@ builds, which the agent's layout then finds for every ABI it runs (the agent's o
 check passes the directory, and the service's account, running a batch file in place of
 `connect`, reads the administrators' lock file, adds and lists its own, and can neither delete
 the other nor add a subdirectory), a second install refused, a register that fails, a register
-against a stub server, uninstall, install again with the same key and the lock files kept,
+against a stub server, an uninstall refused, with the service kept, while a process the service
+did not start runs from an installed worker build, uninstall, install again with the same key and the lock files kept,
 purge, an install refused for a `lock_dir` that holds another file, and installs of either mode
-refused, with nothing made, for a `-Workers` that lacks one build; then, for user mode, an
-install with the login entry, second installs of either mode and `-Register` refused, an
-uninstall refused while a process runs from the installed binary or from an installed worker
-build, an uninstall that removes the
-login entry, an install with `startup = "explicit"` that writes none, installs refused for a
+refused, with nothing made, for a `-Workers` that lacks one build; then, for user mode, an install with the login entry, second installs of either mode and
+`-Register` refused, an uninstall refused while a process runs from the installed binary or from
+an installed worker build, an uninstall that removes the login entry, an install with `startup = "explicit"` that writes none, installs refused for a
 `lock_owners` the script does not read, and a user-mode `lock_dir` shared by two services'
 virtual accounts standing in for two users (the second reads the first's lock file but can
 neither write nor delete it, adds its own, and adds no subdirectory), an

@@ -228,6 +228,16 @@ jobs:
         run: |
           bin=$(scripts/fetch-rustfs.sh)
           echo "NGR_TEST_RUSTFS_BIN=$(cygpath -w "$bin")" >> "$GITHUB_ENV"
+      # As in core-linux: the artifacts the tests build in a target directory of their own
+      # (`build_artifact_isolated`), built here with the same commands so that compile stays out
+      # of the test runs. The server's job end to end and the D-PDU API Web API acquisition check
+      # need them on pull requests too, where j2534-0404-service's own tests are left out.
+      - name: Build the isolated test artifacts
+        shell: bash
+        run: |
+          cargo build --locked -p j2534-0404-service --bin j2534-0404-service --target-dir target/nested-artifacts
+          cargo build --locked -p sim-vci --lib --target-dir target/nested-artifacts
+          cargo build --locked -p server --bin ngr-server --target-dir target/nested-artifacts
       - shell: bash
         run: cargo nextest run --workspace --locked $EXCLUDE --profile ci-windows-parallel -E "$AGENT_TESTS"
       # The server's database tests run eight at a time, more than the rest, since much of their

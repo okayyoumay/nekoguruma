@@ -41,8 +41,9 @@ Hard rules (these override anything else in your brief):
   `Running target/...` lines, kill them before
   re-running, and say so.
 - **Check the known flaky tests before calling a failure a regression.** The
-  worker-crate backlog in `work/` has a "Known Flaky Tests" section per
-  crate (`work/README.md` lists the files). If the failing test is listed,
+  backlog files in `work/` have "Known Flaky Tests" sections: one per
+  worker crate, and one for the server's tests (`work/README.md` lists the
+  files). If the failing test is listed,
   re-run it alone (`cargo test -p <crate> <exact test name>`) three times in
   a row; report it as a known flake only if it passes in isolation.
 - **Check free disk space before a workspace-wide run.** Before a build,

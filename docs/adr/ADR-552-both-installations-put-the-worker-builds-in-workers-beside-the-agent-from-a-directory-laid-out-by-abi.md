@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-20
 **Status:** Accepted
-**Affects:** design 7.3, `packaging/windows/ngr-agent.ps1`, `crates/agent/docs/ngr-agent.md` ("Installation (Linux)", "Installation (Windows)"), `crates/agent/tests/packaging.rs`, `crates/agent/tests/windows_installer.rs`; supersedes in part ADR-545
+**Affects:** design 6.7, 7.3, `packaging/windows/ngr-agent.ps1`, `crates/agent/docs/ngr-agent.md` ("Installation (Linux)", "Installation (Windows)"), `crates/agent/tests/packaging.rs`, `crates/agent/tests/windows_installer.rs`; supersedes in part ADR-545
 
 ## Context
 
@@ -34,7 +34,9 @@ installation takes them.
    `j2534-0404-service.exe` and `iso22900-service.exe`, to
    `%ProgramFiles%\nekoguruma\workers\<ABI>\`, in both modes. The directories inherit the
    program directory's ACL, so the workers are as safe from regular users as the agent's
-   binary. `-Uninstall` already removed the whole program directory and is unchanged.
+   binary. Each copy is made a plain file, since a copy from read-only media would stay
+   read-only and `-Uninstall` could not delete it. `-Uninstall` already removed the whole
+   program directory and is unchanged.
 3. **All or nothing.** The Windows installer checks that every bundled ABI has both services
    before it changes anything, and refuses otherwise, naming each missing file. An installation
    without a build would leave VCIs of that ABI unusable with nothing at install time saying

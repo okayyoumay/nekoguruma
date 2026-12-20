@@ -29,7 +29,8 @@
 //! - I4: `-Register` ends with 0 and prints the registration's JSON line for the stub's agent and
 //!   I1's key; the service then runs `connect`, starts automatically and restarts 10 seconds
 //!   after a failure, a non-crash failure included.
-//! - I5: `-Uninstall` removes the service and the binary and keeps `agent.toml` and the lock
+//! - I5: `-Uninstall` removes the service, the binary and the worker builds (one copied from a
+//!   read-only file) and keeps `agent.toml` and the lock
 //!   directory; a new `-Install` prints the same key, since the account and its profile are the
 //!   same, keeps L's lock files, and the agent's check still passes the directory.
 //! - I6: `-Uninstall -Purge` also removes `agent.toml`, the lock directory and the account's
@@ -40,7 +41,8 @@
 //!   `lock_dir` written in a form the installer does not read: twice,
 //!   with a `..` component, as a UNC path, with an escape other than `\\` and `\"`, or as a
 //!   multi-line string. A `-Workers` directory that lacks one ABI's build of one service is
-//!   refused too, naming the missing file.
+//!   refused too, naming the missing file, for a device-mode file and for a user-mode one whose
+//!   `lock_dir` is not created.
 //! - U1: `-Install` of a user-mode file with `startup = "auto"` installs the binary and the file,
 //!   no service, and the login entry: the `Run` value `ngr-agent` under HKLM holds the installed
 //!   binary's `connect --mode user`; its output tells each user to register (ADR-549).
@@ -111,7 +113,8 @@ fn state_dir() -> PathBuf {
 }
 
 /// Stand-ins for the worker builds in the layout `-Workers` takes: both services for both
-/// Windows ABIs. The installer only copies them.
+/// Windows ABIs. The installer only copies them. One is read-only, as a file on read-only media
+/// is, which the installed copy must not stay, or `-Uninstall` could not delete it (I5).
 fn worker_builds(root: &Path) {
     for abi in ["win-x64", "win-x86"] {
         let dir = root.join(abi);
@@ -120,6 +123,10 @@ fn worker_builds(root: &Path) {
             fs::write(dir.join(file), "").unwrap();
         }
     }
+    let read_only = root.join(r"win-x64\j2534-0404-service.exe");
+    let mut permissions = fs::metadata(&read_only).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&read_only, permissions).unwrap();
 }
 
 /// Runs the installer in Windows PowerShell 5.1 and returns its exit code and output.
@@ -650,6 +657,31 @@ fn the_installer_installs_registers_and_uninstalls_the_device_service() {
         !service_exists() && !program_dir().exists() && !installed_file().exists(),
         "an incomplete -Workers installed something"
     );
+    let words = output.split_whitespace().collect::<String>();
+    assert!(words.contains(r"win-x86\iso22900-service.exe"), "{words}");
+    // In user mode the lock directory is made before anything is copied; the workers are
+    // checked before that.
+    let user_lock_dir = root.join("user-locks");
+    fs::write(
+        &toml,
+        installation_file::text_with_lock_dir("user", "http://127.0.0.1:1", &user_lock_dir),
+    )
+    .unwrap();
+    let (code, output) = installer(&[
+        "-Install",
+        "-AgentBinary",
+        binary,
+        "-Workers",
+        partial.to_str().unwrap(),
+        "-InstallationFile",
+        toml.to_str().unwrap(),
+    ]);
+    assert_ne!(code, Some(0));
+    assert!(
+        !user_lock_dir.exists() && !program_dir().exists() && !installed_file().exists(),
+        "an incomplete -Workers installed something for a user-mode file"
+    );
+    assert!(run_value().is_none());
     let words = output.split_whitespace().collect::<String>();
     assert!(words.contains(r"win-x86\iso22900-service.exe"), "{words}");
 

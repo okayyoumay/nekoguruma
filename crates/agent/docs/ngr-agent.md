@@ -730,7 +730,8 @@ host bundles, each with `j2534-0404-service.exe` and `iso22900-service.exe`. A m
 service is refused before anything is installed, naming each missing file, since an agent
 without them reports the VCIs of that ABI unusable. The workers' directories inherit the
 program directory's ACL, so they are as safe from regular users as the agent's binary, and
-`-Uninstall` removes them with it.
+`-Uninstall` removes them with it. Each copy, the agent's included, is made a plain file, since
+one copied from read-only media would stay read-only and `-Uninstall` could not delete it.
 
 `-Register` checks the server key and the code file first, then runs `register` once with the
 code copied into a run directory only the service's account and the administrators may use,
@@ -824,12 +825,14 @@ the Linux unit, the login entry's command line against the Linux user unit's, an
 runs the agent with the service's command lines and runs the script's reader of `mode`,
 `startup` and `lock_dir` on files the agent reads the same way.
 `crates/agent/tests/windows_installer.rs`, gated like `windows_service_account.rs`, runs the
-script on the Windows runner with the debug agent: install with a `lock_dir` (the agent's own
+script on the Windows runner with the debug agent: install with a `lock_dir` and the worker
+builds, which the agent's layout then finds for every ABI it runs (the agent's own
 check passes the directory, and the service's account, running a batch file in place of
 `connect`, reads the administrators' lock file, adds and lists its own, and can neither delete
 the other nor add a subdirectory), a second install refused, a register that fails, a register
 against a stub server, uninstall, install again with the same key and the lock files kept,
-purge, and an install refused for a `lock_dir` that holds another file; then, for user mode, an
+purge, an install refused for a `lock_dir` that holds another file, and installs of either mode
+refused, with nothing made, for a `-Workers` that lacks one build; then, for user mode, an
 install with the login entry, second installs of either mode and `-Register` refused, an
 uninstall refused while a process runs from the installed binary, an uninstall that removes the
 login entry, an install with `startup = "explicit"` that writes none, installs refused for a

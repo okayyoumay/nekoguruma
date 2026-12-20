@@ -793,22 +793,28 @@ function Get-WorkerSource([string] $Dir) {
     return $root
 }
 
+# Copies a file without its attributes: a copy from read-only media would stay read-only, and
+# -Uninstall could then not delete it.
+function Copy-PlainFile([string] $From, [string] $To) {
+    Copy-Item -LiteralPath $From -Destination $To -Force
+    (Get-Item -LiteralPath $To).Attributes = 'Normal'
+}
+
 # Copies the binary, the worker builds and the installation file to the places the agent uses,
 # all changeable only by SYSTEM and the administrators: the workers' directories inherit the
 # program directory's ACL.
 function Copy-Installation([string] $Source, [string] $WorkerSource, [string] $Toml) {
     New-SystemDirectory $ProgramDir
-    Copy-Item -LiteralPath $Source -Destination $Binary -Force
+    Copy-PlainFile $Source $Binary
     foreach ($abi in $WorkerAbis) {
         $target = Join-Path $WorkersDir $abi
         New-Item -ItemType Directory -Path $target -Force | Out-Null
         foreach ($file in $WorkerFiles) {
-            Copy-Item -LiteralPath (Join-Path (Join-Path $WorkerSource $abi) $file) `
-                -Destination (Join-Path $target $file) -Force
+            Copy-PlainFile (Join-Path (Join-Path $WorkerSource $abi) $file) (Join-Path $target $file)
         }
     }
     New-SystemDirectory $DataDir
-    Copy-Item -LiteralPath $Toml -Destination $InstalledFile -Force
+    Copy-PlainFile $Toml $InstalledFile
     Invoke-Icacls @($InstalledFile, '/reset')
     Invoke-Icacls @($InstalledFile, '/setowner', $Administrators)
 }

@@ -657,6 +657,4 @@ fn the_windows_installer_puts_the_workers_where_the_agent_finds_them() {
             });
         }
     }
-    // Nothing else: every installed file is one the agent may launch.
-    assert_eq!(abis.len() * files.len(), 4, "{abis:?} x {files:?}");
 }

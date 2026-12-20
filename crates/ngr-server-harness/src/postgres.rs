@@ -120,10 +120,12 @@ impl TestPostgres {
         self.dir.path().join("postgres.log")
     }
 
+    /// The cluster's log for a failure's message: the last [`LOG_REPORT_LINES`] of the lines
+    /// [`report_lines`] keeps.
     fn log_tail(&self) -> String {
         let text = std::fs::read_to_string(self.log_path()).unwrap_or_default();
-        let lines: Vec<&str> = text.lines().collect();
-        let from = lines.len().saturating_sub(30);
+        let lines = report_lines(&text);
+        let from = lines.len().saturating_sub(LOG_REPORT_LINES);
         format!("postgres.log:\n{}", lines[from..].join("\n"))
     }
 
@@ -211,12 +213,74 @@ impl TestPostgres {
     /// pool is when it starts (`server::db::connect`). A pool handed to a server that a client
     /// then calls uses this, so the first request does not pay for a new session within the
     /// acquire timeout.
+    ///
+    /// When the first connection does not come, the message also says what a connection made right
+    /// after that does ([`TestPostgres::probe`]).
     pub async fn pool_connected(&self) -> sqlx::PgPool {
-        PgPoolOptions::new()
+        match PgPoolOptions::new()
             .acquire_timeout(std::time::Duration::from_secs(5))
             .connect_with(self.options())
             .await
-            .expect("connect to the test database")
+        {
+            Ok(pool) => pool,
+            Err(error) => panic!(
+                "connect to the test database: {error}\n{}",
+                self.probe().await
+            ),
+        }
+    }
+
+    /// What a TCP connect to the cluster, and then a whole connection, do right after a pool's
+    /// first connection failed (a timeout, or any other error), each timed and given at most
+    /// [`PROBE_LIMIT`]. The pool reports a connect that hung and connects refused until its
+    /// deadline alike, as `PoolTimedOut`; the probe tells them apart while the cause lasts: a
+    /// refused TCP connect points at the listener, and a TCP connect that comes at once followed
+    /// by a slow connection points at what the postmaster does once the connection is in its
+    /// queue (accepting it and starting its backend). Each step's start, in seconds since the Unix
+    /// epoch, matches the `%n` time of its lines in the cluster's log (see [`write_settings`]),
+    /// and the TCP connect's local port matches the `port=` of its `connection received` line.
+    /// The postmaster starts a backend for the TCP connect too, which on Windows is a whole
+    /// process: under a slow backend start the whole connection that follows waits for that one
+    /// as well.
+    async fn probe(&self) -> String {
+        let mut text = format!("probe: at {} ", epoch_seconds());
+        let began = std::time::Instant::now();
+        let tcp = tokio::time::timeout(
+            PROBE_LIMIT,
+            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, self.port)),
+        )
+        .await;
+        match tcp {
+            Err(_) => text.push_str(&format!("a TCP connect did not finish in {PROBE_LIMIT:?}")),
+            Ok(Err(error)) => text.push_str(&format!(
+                "a TCP connect failed after {:?}: {:?} ({error})",
+                began.elapsed(),
+                error.kind()
+            )),
+            Ok(Ok(stream)) => text.push_str(&format!(
+                "a TCP connect from port {} took {:?}",
+                stream
+                    .local_addr()
+                    .map_or_else(|error| error.to_string(), |addr| addr.port().to_string()),
+                began.elapsed()
+            )),
+        }
+        text.push_str(&format!("; at {} ", epoch_seconds()));
+        let began = std::time::Instant::now();
+        let connection =
+            tokio::time::timeout(PROBE_LIMIT, PgConnection::connect_with(&self.options())).await;
+        match connection {
+            Err(_) => text.push_str(&format!("a connection did not open in {PROBE_LIMIT:?}")),
+            Ok(Err(error)) => text.push_str(&format!(
+                "a connection failed after {:?}: {error}",
+                began.elapsed()
+            )),
+            Ok(Ok(connection)) => {
+                text.push_str(&format!("a connection opened in {:?}", began.elapsed()));
+                let _ = connection.close().await;
+            }
+        }
+        text
     }
 
     /// Runs `sql` (a fixed statement without parameters) on a new connection, as the superuser.
@@ -268,12 +332,62 @@ impl Drop for TestPostgres {
     }
 }
 
+/// How long [`TestPostgres::probe`] gives each of its connects.
+const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How many of the cluster's log lines a failure's message shows at most.
+const LOG_REPORT_LINES: usize = 200;
+
+/// The start of the postmaster's `DEBUG2` line for each backend it starts: "forked new backend"
+/// up to PostgreSQL 17, "forked new client backend" (the backend's type) from 18.
+const FORKED: &str = "] DEBUG:  forked new ";
+
+/// The `DEBUG2` line of a backend that ended (an abnormal end is logged at `LOG` as well).
+const EXITED: &str = "] DEBUG:  server process (PID ";
+
+/// The levels of the lines that belong to the entry before them, which has the same prefix.
+const ENTRY_PARTS: [&str; 4] = ["] DETAIL:  ", "] HINT:  ", "] CONTEXT:  ", "] STATEMENT:  "];
+
+/// The lines of the cluster's log `text` a failure's message shows: every entry of level `LOG` and
+/// above, and of the `DEBUG` entries only those for the backends the postmaster started and
+/// ended, so that every line about a connection (see [`write_settings`]) is there without the
+/// debug lines of the cluster's own work. An entry goes with its `DETAIL`, `HINT`, `CONTEXT` and
+/// `STATEMENT` lines and with its indented continuation lines; a line without the prefix (one the
+/// postmaster writes before its log starts) is kept.
+fn report_lines(text: &str) -> Vec<&str> {
+    let mut kept = true;
+    text.lines()
+        .filter(|line| {
+            let part = line.starts_with(char::is_whitespace)
+                || ENTRY_PARTS.iter().any(|level| line.contains(level));
+            if !part {
+                kept =
+                    !line.contains("] DEBUG:  ") || line.contains(FORKED) || line.contains(EXITED);
+            }
+            kept
+        })
+        .collect()
+}
+
+/// The time now as seconds since the Unix epoch, to the millisecond, as the `%n` of the cluster's
+/// log lines gives it.
+fn epoch_seconds() -> String {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{}.{:03}", since.as_secs(), since.subsec_millis())
+}
+
 /// Settings go into the file and not into `pg_ctl -o`, which is quoted differently on
 /// Windows. The listener is TCP on 127.0.0.1 only: an empty `unix_socket_directories` (the
 /// default directory is not writable by an ordinary user). Every connection is logged when it
-/// arrives and when it is authorized, so the log a failing test prints shows how far a
-/// connection that timed out got: not seen by the server, received but not authorized, or
-/// authorized.
+/// arrives and when it is authorized, and the postmaster logs at `DEBUG2` each backend it starts
+/// for one, once the backend's process exists and before the backend writes anything: so the log
+/// a failing test prints shows how far a connection that timed out got (no backend process yet,
+/// which is a late accept or, on Windows, where a backend is a new process, a slow process
+/// creation; a backend slow to start; received but not authorized; or authorized). Each line
+/// starts with its time both as a date and as seconds since the Unix epoch (`%n`), which
+/// [`TestPostgres::probe`] gives too.
 fn write_settings(data: &Path, port: u16) {
     let conf = data.join("postgresql.conf");
     let base = std::fs::read_to_string(&conf).expect("read postgresql.conf");
@@ -285,7 +399,8 @@ fn write_settings(data: &Path, port: u16) {
     let settings = format!(
         "{base}\n# ngr-test\nlisten_addresses = '127.0.0.1'\nport = {port}\n\
          unix_socket_directories = ''\nfsync = off\nshared_buffers = 16MB\n\
-         max_connections = 30\nlog_connections = on\n"
+         max_connections = 30\nlog_connections = on\nlog_min_messages = debug2\n\
+         log_line_prefix = '%m %n [%p] '\n"
     );
     std::fs::write(&conf, settings).expect("write postgresql.conf");
 }
@@ -777,5 +892,54 @@ fn root_identity() -> Option<(u32, u32)> {
             "the tests run as root, which PostgreSQL refuses, and there is no `postgres` account \
              to run it as: run the tests as an ordinary user"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::report_lines;
+
+    #[test]
+    fn the_report_keeps_the_connection_lines_and_drops_the_other_debug_entries_whole() {
+        let log = "\
+waiting for server to start
+2026-12-20 07:25:45.935 UTC 1797751545.935 [1187] LOG:  starting PostgreSQL
+2026-12-20 07:25:46.018 UTC 1797751546.018 [1187] DEBUG:  forked new backend, pid=1194 socket=8
+2026-12-20 07:25:46.018 UTC 1797751546.018 [1187] DEBUG:  forked new client backend, pid=1195 socket=9
+2026-12-20 07:25:46.019 UTC 1797751546.019 [1194] LOG:  connection received: host=127.0.0.1 port=57084
+2026-12-20 07:25:47.000 UTC 1797751547.000 [1201] DEBUG:  index now contains 0 row versions
+2026-12-20 07:25:47.000 UTC 1797751547.000 [1201] DETAIL:  0 index row versions were removed.
+\t0 index pages were newly deleted.
+2026-12-20 07:25:47.000 UTC 1797751547.000 [1201] CONTEXT:  while vacuuming index
+2026-12-20 07:25:47.100 UTC 1797751547.100 [1194] LOG:  could not receive data from client
+2026-12-20 07:25:47.100 UTC 1797751547.100 [1194] DETAIL:  connection reset
+2026-12-20 07:25:47.200 UTC 1797751547.200 [1187] DEBUG:  server process (PID 1194) exited with exit code 0
+2026-12-20 07:25:47.300 UTC 1797751547.300 [1187] DEBUG:  checkpoint starting: time
+\tmore of the checkpoint
+";
+        let kept = report_lines(log);
+        let has = |text: &str| kept.iter().any(|line| line.contains(text));
+        for line in [
+            "waiting for server to start",
+            "starting PostgreSQL",
+            "forked new backend, pid=1194",
+            "forked new client backend, pid=1195",
+            "connection received",
+            "could not receive data from client",
+            "DETAIL:  connection reset",
+            "server process (PID 1194) exited",
+        ] {
+            assert!(has(line), "{line:?} is not in {kept:#?}");
+        }
+        for line in [
+            "index now contains",
+            "index row versions were removed",
+            "newly deleted",
+            "while vacuuming index",
+            "checkpoint starting",
+            "more of the checkpoint",
+        ] {
+            assert!(!has(line), "{line:?} is in {kept:#?}");
+        }
     }
 }

@@ -507,6 +507,77 @@ fn long_size_passed_to_the_worker(name: &str, extra: &str) -> String {
         .unwrap_or_else(|error| panic!("the stand-in worker should have run ({error}): {output:?}"))
 }
 
+/// The Linux installation (design 7.3, ADR-552) puts the agent at `<lib>/ngr-agent`, starts it
+/// through a symbolic link `<bin>/ngr-agent`, and its workers at `<lib>/workers`: an agent
+/// started through the link and given no `--workers` runs the worker beside the binary the link
+/// names, not one beside the link.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn an_agent_started_through_a_symbolic_link_runs_the_workers_beside_its_binary() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new("symlink-workers");
+    let built = Path::new(env!("CARGO_BIN_EXE_ngr-agent"));
+    let lib = temp.0.join("lib");
+    let bin = temp.0.join("bin");
+    for dir in [&lib, &bin] {
+        std::fs::create_dir(dir).expect("directory should be writable");
+    }
+    // A hard link where the file system allows one, since the debug agent is large.
+    let agent = lib.join("ngr-agent");
+    if std::fs::hard_link(built, &agent).is_err() {
+        std::fs::copy(built, &agent).expect("the agent should be copied");
+    }
+    let link = bin.join("ngr-agent");
+    std::os::unix::fs::symlink(&agent, &link).expect("the link should be made");
+
+    // A stand-in worker for the agent's own ABI beside each, recording where it ran from.
+    let abi = worker_host::abi::detect_file(built).expect("the agent's header should be readable");
+    let record = temp.0.join("ran");
+    for dir in [&lib, &bin] {
+        let workers = dir.join("workers").join(abi.name());
+        std::fs::create_dir_all(&workers).expect("workers directory should be writable");
+        let worker = workers.join("j2534-0404-service");
+        std::fs::write(
+            &worker,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$0\" > '{}'\nexit 1\n",
+                record.display()
+            ),
+        )
+        .expect("stand-in worker should be writable");
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755))
+            .expect("stand-in worker should be executable");
+    }
+
+    let definitions = write_definitions(&temp.0, Some(built));
+    let mut command = Command::new(&link);
+    installation_file::point(&mut command, installation());
+    let output = command
+        .args(["run", "--vci", "test-vci", "--mode", "user", "--document"])
+        .arg(read_vin(&temp.0))
+        .arg("--locks")
+        .arg(temp.0.join("locks"))
+        .arg("--comm-log")
+        .arg(temp.0.join("commlog"))
+        .env("NGR_J2534_DEFINITION_DIR", &definitions)
+        .output()
+        .expect("ngr-agent should run through the link");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let ran = std::fs::read_to_string(&record)
+        .unwrap_or_else(|error| panic!("no stand-in worker ran ({error}): {output:?}"));
+    // The kernel gives the agent its path with every link resolved, the temporary directory's
+    // own included.
+    let beside_binary = lib
+        .join("workers")
+        .join(abi.name())
+        .join("j2534-0404-service");
+    assert_eq!(
+        std::fs::canonicalize(&ran).expect("the recorded worker should exist"),
+        std::fs::canonicalize(&beside_binary).expect("the stand-in should exist"),
+        "the agent ran {ran}, not the worker beside its binary"
+    );
+}
+
 /// A definition's `LongSize` reaches the worker even where it differs from the ABI's default
 /// (7.1.1, 7.1.2). The host's default is 8, so 4 is the non-default width.
 #[cfg(all(debug_assertions, unix, target_pointer_width = "64"))]

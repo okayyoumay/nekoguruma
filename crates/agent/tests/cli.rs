@@ -1,4 +1,5 @@
-//! `ngr-agent` failures that end the run before a worker starts. A run against a worker is
+//! `ngr-agent` failures that end the run before a worker starts, and which worker build the agent
+//! starts (a stand-in that records how it was started). A run against a worker is
 //! tested end to end in `crates/j2534-0404-service/tests/ngr_agent_end_to_end.rs`, which also
 //! relies on this file: cargo builds the `ngr-agent` binary for a package's integration tests.
 //!

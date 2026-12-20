@@ -22,7 +22,7 @@ Backlog files are named `*backlog.md`; only they are checked against the backlog
 
 ## Backlog format
 
-A backlog file has `##` sections per area (a crate, a folder or a topic). Worker-crate sections have `### Prioritized Backlog` and `### Known Flaky Tests` subsections.
+A backlog file has `##` sections per area (a crate, a folder or a topic). Worker-crate sections have `### Prioritized Backlog` and `### Known Flaky Tests` subsections; another section may end with a `### Known Flaky Tests` subsection of its own (the Server section does).
 
 Each open item is one top-level bullet that starts with its priority:
 

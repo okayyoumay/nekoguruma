@@ -16,8 +16,9 @@ format" section first. Permanent files never name a backlog file or item.
    `vci-service-*`): the crate's `### Prioritized Backlog` in the worker-crate
    backlog file. Everything else: the matching `##` area in the project-wide
    backlog file. Create a section only when no existing one fits.
-   A test that fails intermittently goes under the crate's `### Known Flaky
-   Tests` instead (test, symptom, how to confirm in isolation, known cause);
+   A test that fails intermittently goes under the `### Known Flaky Tests`
+   at the end of its crate's section instead (test, symptom, how to confirm
+   in isolation, known cause; add the subsection if the section has none);
    those entries count as P1.
 2. **Check for duplicates.** Search both backlog files for the identifiers
    involved (function, file, ComParam, design section, ADR). If an item

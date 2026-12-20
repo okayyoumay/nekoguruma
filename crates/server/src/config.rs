@@ -242,7 +242,13 @@ impl ObjectServerConfig {
 
     /// Refuses `log` in a release build (ADR-551).
     pub fn check_log(&self) -> Result<(), ConfigError> {
-        if cfg!(debug_assertions) || self.log.is_none() {
+        self.check_log_in(cfg!(debug_assertions))
+    }
+
+    /// `check_log` for a debug build (`debug_build`) or a release one, so that a debug build's
+    /// tests also show what a release build refuses.
+    fn check_log_in(&self, debug_build: bool) -> Result<(), ConfigError> {
+        if debug_build || self.log.is_none() {
             Ok(())
         } else {
             Err(ConfigError::ObjectServerLog)
@@ -825,6 +831,20 @@ mod tests {
         } else {
             assert!(matches!(warn, Err(ConfigError::ObjectServerLog)));
         }
+    }
+
+    #[test]
+    fn a_release_build_refuses_the_object_server_log_and_a_debug_build_takes_it() {
+        let mut object = ObjectServerConfig::new("rustfs", "data", "credentials");
+        object.check_log_in(false).expect("no log asked for");
+        object.log = Some(ObjectServerLog::Warn);
+        assert!(matches!(
+            object.check_log_in(false),
+            Err(ConfigError::ObjectServerLog)
+        ));
+        object
+            .check_log_in(true)
+            .expect("a debug build takes the log");
     }
 
     #[test]

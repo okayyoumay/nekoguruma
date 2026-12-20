@@ -261,14 +261,16 @@ pub(crate) async fn tls_request(
 /// The log of the whole test process, for a test whose server logs on other threads: the one
 /// process-wide subscriber, set on the first call. It keeps every event at `info` and above in the
 /// returned buffer, which every test that calls this shares (so a test looks only for its own
-/// values in it), and writes the object server's forwarded lines (target `object_server`) through
-/// the test runner's output capture, which shows them for a failing test only (ADR-551): libtest
-/// captures the test's thread and the threads it starts (a runtime's workers), nextest the whole
-/// process. A test that set a
-/// process-wide subscriber of its own would take the place of the other's, under `cargo test`,
-/// which runs the tests in one process; every one goes through here instead. On a thread where a
-/// test has set its own subscriber (`capture()`), events go to that one alone, so such a test
-/// finds the forwarded lines in its own capture.
+/// values in it), and writes the object server's forwarded lines (target `object_server`, ADR-551)
+/// and every other event at `warn` and above (the server's own word on a step that failed, such as
+/// which object-store request answered what, and sqlx's warning for a statement that took a second
+/// or more, which shows a slow database) through the test runner's output capture, which shows them
+/// for a failing test only: libtest captures the test's thread and the threads it starts (a
+/// runtime's workers), nextest the whole process. A test that set a process-wide subscriber of its
+/// own would take the place of the other's, under `cargo test`, which runs the tests in one
+/// process; every one goes through here instead. On a thread where a test has set its own
+/// subscriber (`capture()`), events go to that one alone, so such a test finds the forwarded lines
+/// in its own capture.
 pub(crate) fn process_log() -> crate::redeem::Captured {
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::SubscriberExt;
@@ -289,7 +291,8 @@ pub(crate) fn process_log() -> crate::redeem::Captured {
                     .with_ansi(false)
                     .with_filter(
                         tracing_subscriber::filter::Targets::new()
-                            .with_target("object_server", tracing::Level::INFO),
+                            .with_target("object_server", tracing::Level::INFO)
+                            .with_default(tracing::Level::WARN),
                     ),
             );
         tracing::subscriber::set_global_default(subscriber)

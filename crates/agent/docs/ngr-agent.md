@@ -296,9 +296,17 @@ A release build on Linux selects the Secret Service store in user mode (below) a
 
 #### Installation (Linux)
 
-Two files in `packaging/` install the device-mode agent on Linux: `systemd/ngr-agent.service` (runs `/usr/bin/ngr-agent connect --mode device` as `ngr-agent`, with `StateDirectory=nekoguruma` and `StateDirectoryMode=0700`, so systemd creates the device root above) and `sysusers.d/ngr-agent.conf` (creates that system account without a login shell). The unit has no `DynamicUser=`: the state directory and the agent key must belong to one account across restarts. The unit restarts the agent after exit 3 and after a crash, and not after exit 1, 2 or 4 (see "`ngr-agent connect`" for the statuses), since a restart cannot repair those. `crates/agent/tests/packaging.rs` checks that the unit, the sysusers file and `agent::state::DEVICE_ROOT` agree. The installation file ("Installation file" above) is part of the installation: `/etc/nekoguruma/agent.toml`, owned by root and not writable by anyone else, in a directory owned by root, with `mode = "device"`, the server's origin and the distribution root key. The unit's `connect --mode device` exits 1 without it, and the unit does not restart after exit 1. To install, with the agent binary at `/usr/bin/ngr-agent` and an `agent.toml` written for this device (the order is files, provision the key, issue the code, register, enable):
+Two files in `packaging/` install the device-mode agent on Linux: `systemd/ngr-agent.service` (runs `/usr/bin/ngr-agent connect --mode device` as `ngr-agent`, with `StateDirectory=nekoguruma` and `StateDirectoryMode=0700`, so systemd creates the device root above) and `sysusers.d/ngr-agent.conf` (creates that system account without a login shell). The unit has no `DynamicUser=`: the state directory and the agent key must belong to one account across restarts. The unit restarts the agent after exit 3 and after a crash, and not after exit 1, 2 or 4 (see "`ngr-agent connect`" for the statuses), since a restart cannot repair those. `crates/agent/tests/packaging.rs` checks that the unit, the sysusers file and `agent::state::DEVICE_ROOT` agree. The installation file ("Installation file" above) is part of the installation: `/etc/nekoguruma/agent.toml`, owned by root and not writable by anyone else, in a directory owned by root, with `mode = "device"`, the server's origin and the distribution root key. The unit's `connect --mode device` exits 1 without it, and the unit does not restart after exit 1. The agent and its worker builds go under `/usr/lib/nekoguruma`, owned by root and writable by no one else (design 7.3, ADR-552): the agent as `/usr/lib/nekoguruma/ngr-agent`, with `/usr/bin/ngr-agent` a symbolic link to it, and the workers as `/usr/lib/nekoguruma/workers/<ABI>/j2534-0404-service` and `iso22900-service` for each ABI the host bundles (`linux-x86_64` and `linux-x86` on x86_64, `linux-arm64` and `linux-armhf` on aarch64). The agent looks for its workers in the `workers` directory beside its executable (`--workers` under "`ngr-agent run`"), and Linux gives the executable's path with symbolic links resolved, so the agent started as `/usr/bin/ngr-agent`, as the units start it, finds `/usr/lib/nekoguruma/workers`. A host without the 32-bit runtime still takes the 32-bit builds: the capabilities report ("Capabilities report" below) then names the runtime, `runtimeMissing`, as what is missing, not the worker. To install, with the agent binary `ngr-agent`, the worker builds in `workers/<ABI>/` and an `agent.toml` written for this device in the current directory (the order is files, provision the key, issue the code, register, enable):
 
 ```sh
+install -d -m 0755 -o root -g root /usr/lib/nekoguruma /usr/lib/nekoguruma/workers
+install -m 0755 -o root -g root ngr-agent /usr/lib/nekoguruma/ngr-agent
+ln -sfn /usr/lib/nekoguruma/ngr-agent /usr/bin/ngr-agent
+for abi in linux-x86_64 linux-x86; do   # linux-arm64 linux-armhf on aarch64
+  install -d -m 0755 -o root -g root /usr/lib/nekoguruma/workers/$abi
+  install -m 0755 -o root -g root workers/$abi/j2534-0404-service workers/$abi/iso22900-service \
+    /usr/lib/nekoguruma/workers/$abi/
+done
 install -d -m 0755 -o root -g root /etc/nekoguruma
 install -m 0644 -o root -g root agent.toml /etc/nekoguruma/agent.toml
 install -m 0644 packaging/sysusers.d/ngr-agent.conf /usr/lib/sysusers.d/ngr-agent.conf
@@ -691,8 +699,9 @@ the mode and `explicit` with `device` refused. For a device-mode file it has thr
 user-mode file is installed as "User mode" below describes:
 
 ```powershell
-# 1. Copy the agent and agent.toml, create the service and make its key; prints the identity line.
-.\ngr-agent.ps1 -Install -AgentBinary .\ngr-agent.exe -InstallationFile .\agent.toml
+# 1. Copy the agent, its worker builds and agent.toml, create the service and make its key;
+#    prints the identity line.
+.\ngr-agent.ps1 -Install -AgentBinary .\ngr-agent.exe -Workers .\workers -InstallationFile .\agent.toml
 # 2. Issue the registration code for the printed fingerprint on the server, write it to a file,
 #    then register; prints the registration line, turns automatic start on and starts it.
 .\ngr-agent.ps1 -Register -ServerKey <hex> -CodeFile .\code.txt
@@ -711,9 +720,17 @@ directory does not need to forbid. It then creates the service `ngr-agent`: `con
 device --service` as `NT SERVICE\ngr-agent`, started on demand until it is registered, with a
 pre-shutdown timeout of 180 seconds (above the 120-second hint) and no recovery action, and runs
 `identity` once ("One-shot runs" above). It refuses when the service exists; after a failed
-`-Install`, `-Uninstall` removes what it made. The agent finds its worker builds in a `workers`
-directory beside it (`--workers` under "`ngr-agent run`"); the script installs none, and
-`-Uninstall` removes that directory with the agent.
+`-Install`, `-Uninstall` removes what it made.
+
+The agent finds its worker builds in a `workers` directory beside it (`--workers` under
+"`ngr-agent run`"), so `-Install` also copies them, from the directory `-Workers` names, to
+`%ProgramFiles%\nekoguruma\workers\<ABI>\` (design 7.3, ADR-552). `-Workers` is required and
+takes the layout `--workers` reads: `win-x64` and `win-x86`, the two ABIs an x86_64 Windows
+host bundles, each with `j2534-0404-service.exe` and `iso22900-service.exe`. A missing ABI or
+service is refused before anything is installed, naming each missing file, since an agent
+without them reports the VCIs of that ABI unusable. The workers' directories inherit the
+program directory's ACL, so they are as safe from regular users as the agent's binary, and
+`-Uninstall` removes them with it.
 
 `-Register` checks the server key and the code file first, then runs `register` once with the
 code copied into a run directory only the service's account and the administrators may use,
@@ -777,7 +794,7 @@ keeps `agent.toml` when its `lock_dir`, its `lock_owners` or its mode can no lon
 the directory is not lost.
 
 **User mode** (design 6.5, ADR-549, ADR-550). For a file whose `mode` is `user`, `-Install`
-copies the binary and the file as above, creates no service and makes no key, and prints how each user
+copies the binary, the worker builds and the file as above, creates no service and makes no key, and prints how each user
 registers once from their own session (`ngr-agent register --mode user --server-key <hex>
 --code-file <file>`, as on Linux; each user's key is their own DPAPI key). With `startup =
 "auto"` it writes the login entry, the string value `ngr-agent` under

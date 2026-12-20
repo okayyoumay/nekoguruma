@@ -1,7 +1,7 @@
 //! The shipped packaging files (`packaging/`) agree with each other, with the agent's built-in
 //! device state root (design 6.2, ADR-460) and with the command each mode runs (design 6.5): the
 //! Linux units and sysusers file, and the Windows installer script (design 6.7, ADR-543,
-//! ADR-544). Static: no systemd or service manager is needed, and the tests run on every
+//! ADR-544), whose worker layout agrees with the agent's lookup (design 7.3, ADR-552). Static: no systemd or service manager is needed, and the tests run on every
 //! platform, except that a Windows build also runs the agent with the installer's command lines,
 //! outside the service manager, to see that they parse.
 
@@ -603,4 +603,60 @@ fn the_windows_installer_reads_mode_startup_lock_dir_and_lock_owners_as_the_agen
             .unwrap_or_else(|| panic!("no result for {name}: {stdout}"));
         assert_eq!(line, *expected, "{name}");
     }
+}
+
+/// The Windows installer puts the worker builds where the agent looks for them (design 7.3,
+/// ADR-552): `workers` beside the installed binary, which is where `--workers` defaults to, and
+/// in it each ABI an x86_64 Windows host bundles (x64 and x86) with both services, named as
+/// `WorkerLayout` finds them.
+#[test]
+fn the_windows_installer_puts_the_workers_where_the_agent_finds_them() {
+    use worker_host::abi::Abi;
+    use worker_host::service::{ServiceKind, WorkerLayout};
+
+    let script = packaging(INSTALLER);
+    // `script_value` drops the closing quote with the quotes around the whole value.
+    let in_program_dir = |name: &str| {
+        script_value(&script, name).and_then(|value| value.strip_prefix("Join-Path $ProgramDir '"))
+    };
+    assert_eq!(in_program_dir("Binary"), Some("ngr-agent.exe"));
+    assert_eq!(
+        in_program_dir("WorkersDir"),
+        Some("workers"),
+        "the workers are not beside the installed binary"
+    );
+    let words = |name: &str| -> Vec<String> {
+        script_variable_array(&script, name)
+            .unwrap_or_else(|| panic!("no ${name} array"))
+            .into_iter()
+            .map(|word| match word {
+                Word::Text(text) => text,
+                Word::Var(var) => panic!("${name} holds the variable ${var}"),
+            })
+            .collect()
+    };
+    let abis = words("WorkerAbis");
+    let files = words("WorkerFiles");
+
+    // The tree the installer copies: workers\<abi>\<file> for each pair.
+    let root = tempfile::tempdir().unwrap();
+    for abi in &abis {
+        let dir = root.path().join(abi);
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in &files {
+            std::fs::write(dir.join(file), b"").unwrap();
+        }
+    }
+    let layout = WorkerLayout {
+        root: root.path().to_path_buf(),
+    };
+    for abi in [Abi::WinX64, Abi::WinX86] {
+        for kind in [ServiceKind::J2534V0404, ServiceKind::Iso22900] {
+            layout.find(kind, abi).unwrap_or_else(|error| {
+                panic!("the installer's {abis:?} x {files:?} lack {kind:?} for {abi:?}: {error}")
+            });
+        }
+    }
+    // Nothing else: every installed file is one the agent may launch.
+    assert_eq!(abis.len() * files.len(), 4, "{abis:?} x {files:?}");
 }

@@ -1,31 +1,35 @@
-# The agent on Windows (design 6.2, 6.5, 6.7; ADR-543, ADR-544, ADR-549, ADR-550). Installation, the
-# exit statuses the recovery actions rest on, and the order of the steps:
+# The agent on Windows (design 6.2, 6.5, 6.7, 7.3; ADR-543, ADR-544, ADR-549, ADR-550, ADR-552).
+# Installation, the exit statuses the recovery actions rest on, and the order of the steps:
 # crates/agent/docs/ngr-agent.md ("Installation (Windows)").
 #
-#   ngr-agent.ps1 -Install -AgentBinary <ngr-agent.exe> -InstallationFile <agent.toml>
+#   ngr-agent.ps1 -Install -AgentBinary <ngr-agent.exe> -Workers <dir>
+#                 -InstallationFile <agent.toml>
 #   ngr-agent.ps1 -Register -ServerKey <hex> -CodeFile <file> [-Replace]
 #   ngr-agent.ps1 -Uninstall [-Purge]
 #
-# -Install copies the binary and the installation file, acts on the file's `mode` and
-# `startup`, and creates the lock directory the file names in `lock_dir`: in device mode for the
-# service's account, in user mode for every user, whose lock files the agents trust when the
-# file lists their accounts in `lock_owners`. In device mode it creates the service (on demand
-# start) and makes the service account's key with a one-shot `identity --service`, whose JSON
-# line it prints: issue the registration code for its fingerprint. -Register registers with a
-# one-shot `register --service`, prints its JSON line, then turns the recovery actions and the
-# automatic start on and starts `connect`. In user mode there is no service: with `startup =
-# "auto"` it writes the login entry, a `Run` value under HKLM that starts `connect --mode user`
-# in each user's session, and each user registers from their own session; -Register is
-# refused. -Uninstall refuses while an agent runs from the
-# installed binary, then removes the login entry, stops and deletes the service, and deletes the
-# binary; -Purge also deletes the installation file, the lock directory it names and the service
-# account's state (its key, registration and log). Each user's own state stays.
+# -Install copies the binary, the worker builds (refusing, with nothing changed, unless -Workers
+# holds both services for every ABI a Windows agent bundles) and the installation file, acts on
+# the file's `mode` and `startup`, and creates the lock directory the file names in `lock_dir`: in
+# device mode for the service's account, in user mode for every user, whose lock files the agents
+# trust when the file lists their accounts in `lock_owners`. In device mode it creates the
+# service (on demand start) and makes the service account's key with a one-shot `identity
+# --service`, whose JSON line it prints: issue the registration code for its fingerprint.
+# -Register registers with a one-shot `register --service`, prints its JSON line, then turns the
+# recovery actions and the automatic start on and starts `connect`. In user mode there is no
+# service: with `startup = "auto"` it writes the login entry, a `Run` value under HKLM that
+# starts `connect --mode user` in each user's session, and each user registers from their own
+# session; -Register is refused. -Uninstall refuses while an agent runs from the installed
+# binary, then removes the login entry, stops and deletes the service, and deletes the binary and
+# the worker builds; -Purge also deletes the installation file, the lock directory it names and
+# the service account's state (its key, registration and log). Each user's own state stays.
 # Runs in Windows PowerShell 5.1 and in PowerShell 7, elevated.
 
 [CmdletBinding(DefaultParameterSetName = 'Install')]
 param(
     [Parameter(ParameterSetName = 'Install', Mandatory = $true)] [switch] $Install,
     [Parameter(ParameterSetName = 'Install', Mandatory = $true)] [string] $AgentBinary,
+    # The worker builds, as `<dir>\<ABI>\<service>.exe` (the layout of the agent's --workers).
+    [Parameter(ParameterSetName = 'Install', Mandatory = $true)] [string] $Workers,
     [Parameter(ParameterSetName = 'Install', Mandatory = $true)] [string] $InstallationFile,
     # NAME=value lines for the service's environment. Only for testing a debug build, which
     # selects its key store by NGR_AGENT_KEY_STORE; a release agent needs none.
@@ -48,6 +52,11 @@ $ServiceName = 'ngr-agent'
 $Account = "NT SERVICE\$ServiceName"
 $ProgramDir = Join-Path $env:ProgramFiles 'nekoguruma'
 $Binary = Join-Path $ProgramDir 'ngr-agent.exe'
+# The agent finds its worker builds in `workers\<ABI>` beside its binary. A Windows agent bundles
+# both Windows ABIs' builds of both services (design 7.3, ADR-552).
+$WorkersDir = Join-Path $ProgramDir 'workers'
+$WorkerAbis = @('win-x64', 'win-x86')
+$WorkerFiles = @('j2534-0404-service.exe', 'iso22900-service.exe')
 # The agent reads its installation file here (vci_service_config::agent_installation_file()).
 $DataDir = Join-Path $env:ProgramData 'nekoguruma'
 $InstalledFile = Join-Path $DataDir 'agent.toml'
@@ -763,11 +772,41 @@ function New-RunDirectory {
         "${Administrators}:(OI)(CI)F", "${Account}:(OI)(CI)M")
 }
 
-# Copies the binary and the installation file to the places the agent uses, both changeable only
-# by SYSTEM and the administrators.
-function Copy-Installation([string] $Source, [string] $Toml) {
+# The directory -Workers names, resolved, once it holds every bundled ABI's build of both
+# services as regular files. Checked before anything is installed, so a refusal changes nothing.
+function Get-WorkerSource([string] $Dir) {
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) {
+        throw "-Workers $Dir is not a directory"
+    }
+    $root = (Resolve-Path -LiteralPath $Dir).Path
+    $missing = @()
+    foreach ($abi in $WorkerAbis) {
+        foreach ($file in $WorkerFiles) {
+            $path = Join-Path (Join-Path $root $abi) $file
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $missing += "$abi\$file" }
+        }
+    }
+    if ($missing.Count -gt 0) {
+        throw ("-Workers $root lacks $($missing -join ', '); a Windows agent bundles the " +
+            "$($WorkerAbis -join ' and ') builds of both services")
+    }
+    return $root
+}
+
+# Copies the binary, the worker builds and the installation file to the places the agent uses,
+# all changeable only by SYSTEM and the administrators: the workers' directories inherit the
+# program directory's ACL.
+function Copy-Installation([string] $Source, [string] $WorkerSource, [string] $Toml) {
     New-SystemDirectory $ProgramDir
     Copy-Item -LiteralPath $Source -Destination $Binary -Force
+    foreach ($abi in $WorkerAbis) {
+        $target = Join-Path $WorkersDir $abi
+        New-Item -ItemType Directory -Path $target -Force | Out-Null
+        foreach ($file in $WorkerFiles) {
+            Copy-Item -LiteralPath (Join-Path (Join-Path $WorkerSource $abi) $file) `
+                -Destination (Join-Path $target $file) -Force
+        }
+    }
     New-SystemDirectory $DataDir
     Copy-Item -LiteralPath $Toml -Destination $InstalledFile -Force
     Invoke-Icacls @($InstalledFile, '/reset')
@@ -787,16 +826,17 @@ function Install-Agent {
         throw "the agent is installed at $Binary; uninstall it first"
     }
     $source = (Resolve-Path -LiteralPath $AgentBinary).Path
+    $workerSource = Get-WorkerSource $Workers
     $toml = (Resolve-Path -LiteralPath $InstallationFile).Path
     $installation = Get-Installation $toml
     if ($installation.Mode -ceq 'user') {
-        Install-UserAgent $source $toml $installation.Startup
+        Install-UserAgent $source $workerSource $toml $installation.Startup
         return
     }
     $lockDir = Get-LockDir $toml
     $owners = Get-LockFileOwners $toml 'device'
     if ($lockDir) { $lockDirExisted = Assert-LockDir $lockDir $owners }
-    Copy-Installation $source $toml
+    Copy-Installation $source $workerSource $toml
 
     [NgrServiceManager]::Create($ServiceName, 'Nekoguruma agent (device mode)',
         (Get-CommandLine $ConnectArguments), $Account, $PreshutdownTimeoutMs)
@@ -822,7 +862,8 @@ function Install-Agent {
 # User mode: no service and no key of the installer's. With `startup = "auto"` the login entry
 # starts `connect --mode user` in each user's session, with its console window, the user's sign
 # of the running agent and its stop (ADR-549); with `explicit` the user starts the agent.
-function Install-UserAgent([string] $Source, [string] $Toml, [string] $Startup) {
+function Install-UserAgent([string] $Source, [string] $WorkerSource, [string] $Toml,
+        [string] $Startup) {
     if ($ServiceEnvironment.Count -gt 0) {
         throw '-ServiceEnvironment is for the device-mode service; a user-mode installation has none'
     }
@@ -836,7 +877,7 @@ function Install-UserAgent([string] $Source, [string] $Toml, [string] $Startup) 
         $lockDirExisted = Assert-LockDir $lockDir $owners
         New-LockDirectory $lockDir $lockDirExisted $Users $owners
     }
-    Copy-Installation $Source $Toml
+    Copy-Installation $Source $WorkerSource $Toml
     # Copy-Installation resets everything under the data directory to that directory's ACL, so
     # a lock directory in it gets its own again.
     if ($lockDir -and (Test-Within $lockDir $DataDir)) {

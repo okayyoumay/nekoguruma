@@ -62,7 +62,7 @@ either feature the build runs no `flatc`.
 
 The output, `src/generated/ir_generated.rs`, is committed to the repository (so the build environment does not require flatc) and is never edited by hand: change
 `ir.fbs` and regenerate in the same commit. The `flatc` version must equal the
-`flatbuffers` crate's version in the workspace `Cargo.toml` (25.12.19), since the generated code
+`flatbuffers` crate's version in the workspace `Cargo.toml` (26.12.11), since the generated code
 calls that runtime: the build script refuses another version, and when the runtime is updated,
 the script's version and its release-asset hashes move with it. `rustfmt` skips the file (`#[rustfmt::skip]` on its module in
 `src/declaration.rs`).

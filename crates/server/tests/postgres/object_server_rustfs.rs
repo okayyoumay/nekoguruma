@@ -28,7 +28,7 @@ pub(crate) struct Real {
 impl Real {
     /// A real object server whose log lines reach the test's captured output
     /// (`support::process_log`), so that a failing test shows what the object server said: in a
-    /// debug build its warnings and errors, in a release build, which refuses `log`, only the
+    /// debug build its lines at `info` and above, in a release build, which refuses `log`, only the
     /// errors it writes without the key (ADR-551).
     pub(crate) fn new() -> Real {
         crate::support::process_log();
@@ -47,7 +47,7 @@ impl Real {
                 credentials_dir: credentials,
                 port: Some(free_port()),
                 bucket: "nekoguruma".to_owned(),
-                log: cfg!(debug_assertions).then_some(ObjectServerLog::Warn),
+                log: cfg!(debug_assertions).then_some(ObjectServerLog::Info),
             },
             _dir: dir,
         }

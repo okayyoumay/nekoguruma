@@ -64,7 +64,10 @@ The output, `src/generated/ir_generated.rs`, is committed to the repository (so 
 `ir.fbs` and regenerate in the same commit. The `flatc` version must equal the
 `flatbuffers` crate's version in the workspace `Cargo.toml` (26.12.11), since the generated code
 calls that runtime: the build script refuses another version, and when the runtime is updated,
-the script's version and its release-asset hashes move with it. `rustfmt` skips the file (`#[rustfmt::skip]` on its module in
+the script's version and its release-asset hashes move with it. `tests/flatc_pin.rs` fails while
+the version that `Cargo.lock` resolves for `flatbuffers` differs from the build script's, and
+Dependabot proposes `flatbuffers` updates outside its automatically merged group, so an update of
+the runtime alone cannot merge (ADR-554). `rustfmt` skips the file (`#[rustfmt::skip]` on its module in
 `src/declaration.rs`).
 
 `declaration::load_ecu_document` is the only way a buffer is read: it checks the `DIR1` file

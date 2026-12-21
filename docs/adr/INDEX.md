@@ -237,7 +237,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-245](ADR-245-ir-restart-declaration-in-the-procedure-part.md) | The IR's Restart Declaration Lives in the Procedure Part | Accepted (items 4 and 6 amended by ADR-250; the restart declaration's sources and plans name their target and `Program::validate` refuses cross-target flash steps since ADR-325 item 4; its sources and plans get their CSV and Starlark syntax, with the boundaries derived by the lowering, by ADR-336; the agent builds its source table from the job's document for a job with one, by ADR-345; the target index on its sources and plans and the rules over it given their IR form by ADR-410) | `diag-ir` `Program` restart declaration, `ir.fbs` `FlashSession` |
 | [ADR-246](ADR-246-codeql-hand-off-carries-private-alert-details.md) | The CodeQL Hand-Off Carries High and Critical Alert Details Privately | Accepted | `.github/workflows/codeql-alert-handoff.yml`, `.claude/skills/codeql-alerts` |
 | [ADR-247](ADR-247-debug-builds-may-write-to-sim-vci.md) | Debug Builds May Send Write Requests to `sim-vci` | Accepted (Decision item 4's refusal of `FlashTransfer` superseded by ADR-250; its reason for refusing `SecurityAccess` replaced by ADR-259; item 1's read-only ceiling widened inside access programs by ADR-325 item 10; items 1 and 2 extended to `iso22900-mock` by ADR-331) | `agent` policy, link, host, runner |
-| [ADR-248](ADR-248-dependabot-auto-merge-trust-boundary.md) | Dependabot's Cargo Minor/Patch Group Merges Itself | Accepted (the group leaves out the agent key's signature crate `p256`, ADR-459 Decision item 6, and the Secret Service client `zbus`, ADR-496 item 1, and the FlatBuffers runtime `flatbuffers`, ADR-554 item 2) | `.github/workflows/dependabot-auto-merge.yml`, `.github/dependabot.yml` |
+| [ADR-248](ADR-248-dependabot-auto-merge-trust-boundary.md) | Dependabot's Cargo Minor/Patch Group Merges Itself | Accepted (the group leaves out the agent key's signature crate `p256`, ADR-459 Decision item 6, and the Secret Service client `zbus`, ADR-496 item 1, and the FlatBuffers runtime `flatbuffers`, ADR-554 item 2; item 3's trigger and its premise revised by ADR-556: the workflow runs on `pull_request` with raised permissions) | `.github/workflows/dependabot-auto-merge.yml`, `.github/dependabot.yml` |
 | [ADR-249](ADR-249-backlog-loop-iterations-start-from-a-fresh-branch.md) | Backlog Loop Iterations Start from a Fresh Branch at `origin/main` | Accepted | `.claude/skills/backlog-loop` (step 1), `codeql-alerts` |
 | [ADR-250](ADR-250-agent-host-flash-transfer.md) | The Agent Host Implements FlashTransfer with Its Own Block Count | Accepted (items 1 to 3 amended by ADR-336: the transfer's block bytes come from `FlashBlock`, and the host checks the ECU's maxNumberOfBlockLength) | `agent` host, policy; `diag-ir` plan validation |
 | [ADR-251](ADR-251-copilot-re-review-only-after-fixes-that-need-it.md) | Copilot Re-Review Only After Fixes That Need It | Accepted (applies to Codex and Copilot alike, ADR-312; Decision item 1 amended: a sweep fix of a kind no finding of the round named also re-requests, while a sibling of a fixed finding keeps its rating; a re-request it allows can be withheld for the maintainer's choice, on a specification pull request by ADR-349 and on any pull request by ADR-381) | `.claude/skills/pr-review-loop` (Steps 0, 4-5), `.github/copilot-instructions.md`, `CLAUDE.md` |
@@ -545,6 +545,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-553](ADR-553-the-windows-uninstall-refuses-while-a-worker-the-service-did-not-start-runs-and-waits-for-the-services-workers.md) | The Windows Uninstall Refuses While a Worker the Service Did Not Start Runs, and Waits for the Service's Workers | Accepted | design 6.7, `packaging/windows/ngr-agent.ps1`, `crates/agent/docs/ngr-agent.md`, `crates/agent/tests/windows_installer.rs`; extends ADR-549 Decision item 6, refines ADR-552 Decision item 2 |
 | [ADR-554](ADR-554-flatbuffers-updates-leave-the-auto-merged-group-and-a-test-ties-the-flatc-pin-to-the-locked-runtime.md) | `flatbuffers` Updates Leave the Auto-Merged Group, and a Test Ties the `flatc` Pin to the Locked Runtime | Accepted | `.github/dependabot.yml`, `crates/diag-ir` (`build.rs`, `tests/flatc_pin.rs`, `schema/README.md`); annotates ADR-248 |
 | [ADR-555](ADR-555-the-servers-tests-run-the-real-object-server-at-info.md) | The Server's Tests Run the Real Object Server at `info` | Accepted | `crates/server/tests/postgres/object_server_rustfs.rs` (`Real`), `crates/server/docs/ngr-server.md`; refines ADR-551 item 3 |
+| [ADR-556](ADR-556-dependabot-auto-merge-runs-on-pull-request-with-raised-permissions.md) | Dependabot Auto-Merge Runs on `pull_request` With Raised Permissions | Accepted | `.github/workflows/dependabot-auto-merge.yml`, `.github/instructions/ci.instructions.md`; revises ADR-248 item 3 |
 
 ## Status Legend
 
@@ -933,7 +934,7 @@ the predecessor repository these ADRs came from.
 - ADR-241 (item 2 detailed by ADR-482)
 - ADR-243 (Decision item 3's skipping of high and critical alerts and item 4's number-only hand-off of them superseded by ADR-246; item 4's trigger follows the CodeQL workflow instead of default setup, ADR-283)
 - ADR-246
-- ADR-248 (the auto-merged group leaves out the agent key's signature crate `p256`, ADR-459, `zbus`, ADR-496, and `flatbuffers`, ADR-554)
+- ADR-248 (the auto-merged group leaves out the agent key's signature crate `p256`, ADR-459, `zbus`, ADR-496, and `flatbuffers`, ADR-554; item 3's trigger is `pull_request`, ADR-556)
 - ADR-249
 - ADR-251 (applies to Codex and Copilot alike, ADR-312; Decision item 1 amended: a sweep fix of a kind no finding of the round named also re-requests, while a sibling of a fixed finding keeps its rating; a re-request it allows can be withheld for the maintainer's choice, on a specification pull request by ADR-349 and on any pull request by ADR-381)
 - ADR-260
@@ -980,6 +981,7 @@ the predecessor repository these ADRs came from.
 - ADR-530
 - ADR-542
 - ADR-554
+- ADR-556
 
 ### Timestamps / Clock
 - ADR-057 (amended by ADR-102)

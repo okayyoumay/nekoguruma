@@ -1,7 +1,7 @@
 # ADR-248: Dependabot's Cargo Minor/Patch Group Merges Itself
 
 **Date:** 2026-10-08
-**Status:** Accepted (the group leaves out the agent key's signature crate `p256`, ADR-459 Decision item 6, and the Secret Service client `zbus`, ADR-496 item 1, and the FlatBuffers runtime `flatbuffers`, ADR-554 item 2)
+**Status:** Accepted (the group leaves out the agent key's signature crate `p256`, ADR-459 Decision item 6, and the Secret Service client `zbus`, ADR-496 item 1, and the FlatBuffers runtime `flatbuffers`, ADR-554 item 2; item 3's trigger and its premise revised by ADR-556: the workflow runs on `pull_request` with raised permissions)
 **Affects:** `.github/workflows/dependabot-auto-merge.yml`, `.github/dependabot.yml`,
 `.github/instructions/ci.instructions.md`
 

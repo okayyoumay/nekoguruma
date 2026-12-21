@@ -7,11 +7,13 @@ name: Dependabot auto-merge
 # left for the maintainer to merge. ADR-248 records the trust boundary.
 # Needs "Allow auto-merge" turned on in the repository settings.
 #
-# pull_request_target, not pull_request: GitHub runs a Dependabot-triggered pull_request workflow
-# like one from a fork, with a read-only token that `permissions` cannot raise, so it cannot turn
-# on auto-merge. pull_request_target runs this file as it is on main with a write token; the job is
-# limited to Dependabot's own pull requests and must never check out or run code from them.
-on: pull_request_target
+# pull_request, not pull_request_target: GitHub blocks pull_request_target on public repositories
+# by default. A pull_request run that Dependabot starts gets a read-only token by default, which the
+# job's `permissions` raise to what turning auto-merge on needs; a fork's pull request still gets a
+# read-only token and no secrets. The run uses this file as it is on the pull request's branch. The
+# job is limited to Dependabot's own pull requests and must never check out or run code from them,
+# since its token can write (ADR-556).
+on: pull_request
 
 permissions: {}
 

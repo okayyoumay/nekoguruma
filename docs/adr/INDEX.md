@@ -540,10 +540,11 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-548](ADR-548-a-user-mode-connect-on-windows-stops-at-the-end-of-the-session-through-a-hidden-window.md) | A User-Mode `connect` on Windows Stops at the End of the Session Through a Hidden Window | Accepted (the Consequence that the installer's login entry is separate work is done by ADR-549) | design 6.5, 6.7, `crates/agent` (`session_end.rs`, `connect.rs`, `main.rs`, `docs/ngr-agent.md`), `crates/agent/src/control/tests.rs`, `crates/agent/src/connect/tests.rs` |
 | [ADR-549](ADR-549-the-windows-installer-writes-a-hklm-run-value-for-a-user-mode-agent-with-startup-auto.md) | The Windows Installer Writes an HKLM `Run` Value for a User-Mode Agent With `startup = "auto"` | Accepted (Decision item 4 superseded by ADR-550: the script makes a user-mode `lock_dir`; Decision item 6 extended by ADR-553: `-Uninstall` also refuses while a worker the service did not start runs) | design 6.5, 6.7, `packaging/windows/ngr-agent.ps1`, `crates/agent/docs/ngr-agent.md`, `crates/agent/tests/packaging.rs`, `crates/agent/tests/windows_installer.rs` |
 | [ADR-550](ADR-550-the-windows-installer-creates-a-user-mode-lock-dir-add-only-for-the-users-group-and-reads-lock-owners.md) | The Windows Installer Creates a User-Mode `lock_dir` Add-Only for the Users Group and Reads `lock_owners` | Accepted | design 6.7, 8.8, `packaging/windows/ngr-agent.ps1`, `crates/agent/docs/ngr-agent.md`, `crates/agent/tests/windows_installer.rs` |
-| [ADR-551](ADR-551-a-debug-build-may-ask-the-object-server-for-its-log-so-a-failing-test-shows-it.md) | A Debug Build May Ask the Object Server for Its Log, So a Failing Test Shows It | Accepted | `crates/server` (`config`, `object_server`, `tests/postgres/object_server_rustfs.rs`), `crates/server/docs/ngr-server.md` |
+| [ADR-551](ADR-551-a-debug-build-may-ask-the-object-server-for-its-log-so-a-failing-test-shows-it.md) | A Debug Build May Ask the Object Server for Its Log, So a Failing Test Shows It | Accepted (item 3's level for the tests is `info` since ADR-555) | `crates/server` (`config`, `object_server`, `tests/postgres/object_server_rustfs.rs`), `crates/server/docs/ngr-server.md` |
 | [ADR-552](ADR-552-both-installations-put-the-worker-builds-in-workers-beside-the-agent-from-a-directory-laid-out-by-abi.md) | Both Installations Put the Worker Builds in `workers` Beside the Agent, From a Directory Laid Out by ABI | Accepted (Decision item 2's unchanged `-Uninstall` refined by ADR-553: it refuses while a worker the service did not start runs, and waits for the service's workers) | design 6.7, 7.3, `packaging/windows/ngr-agent.ps1`, `crates/agent/docs/ngr-agent.md`, `crates/agent/tests/packaging.rs`, `crates/agent/tests/windows_installer.rs`; supersedes in part ADR-545 |
 | [ADR-553](ADR-553-the-windows-uninstall-refuses-while-a-worker-the-service-did-not-start-runs-and-waits-for-the-services-workers.md) | The Windows Uninstall Refuses While a Worker the Service Did Not Start Runs, and Waits for the Service's Workers | Accepted | design 6.7, `packaging/windows/ngr-agent.ps1`, `crates/agent/docs/ngr-agent.md`, `crates/agent/tests/windows_installer.rs`; extends ADR-549 Decision item 6, refines ADR-552 Decision item 2 |
 | [ADR-554](ADR-554-flatbuffers-updates-leave-the-auto-merged-group-and-a-test-ties-the-flatc-pin-to-the-locked-runtime.md) | `flatbuffers` Updates Leave the Auto-Merged Group, and a Test Ties the `flatc` Pin to the Locked Runtime | Accepted | `.github/dependabot.yml`, `crates/diag-ir` (`build.rs`, `tests/flatc_pin.rs`, `schema/README.md`); annotates ADR-248 |
+| [ADR-555](ADR-555-the-servers-tests-run-the-real-object-server-at-info.md) | The Server's Tests Run the Real Object Server at `info` | Accepted | `crates/server/tests/postgres/object_server_rustfs.rs` (`Real`), `crates/server/docs/ngr-server.md`; refines ADR-551 item 3 |
 
 ## Status Legend
 
@@ -889,9 +890,10 @@ the predecessor repository these ADRs came from.
 - ADR-548 (the Consequence that the installer's login entry is separate work is done by ADR-549)
 - ADR-549 (Decision item 4 superseded by ADR-550: the script makes a user-mode `lock_dir`; Decision item 6 extended by ADR-553: `-Uninstall` also refuses while a worker the service did not start runs)
 - ADR-550
-- ADR-551
+- ADR-551 (item 3's level for the tests is `info`, ADR-555)
 - ADR-552 (Decision item 2's unchanged `-Uninstall` refined by ADR-553: it refuses while a worker the service did not start runs, and waits for the service's workers)
 - ADR-553
+- ADR-555
 
 ### vci-service-manager Process Startup
 - ADR-073

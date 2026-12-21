@@ -91,7 +91,7 @@ bucket = "nekoguruma"        # default; the object store's bucket
   `warn` or `info`) asks the object server for its own log lines of that level and above, which
   the server forwards like the rest of its output ("The child" below); it is absent by default,
   and a release build refuses it, since those lines can name object keys and upload IDs (ADR-551).
-  The server's tests against the real object server set `warn`.
+  The server's tests against the real object server set `info` (ADR-555).
 - There is no `[storage]` table any more (ADR-492): a file that still has one is refused as an
   unknown key. **Migration:** delete the `[storage]` table from existing files. Objects that
   `LocalStore` wrote into its directory are not moved; nothing in this build wrote any (no route

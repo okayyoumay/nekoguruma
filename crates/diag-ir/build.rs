@@ -5,6 +5,8 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // `tests/flatc_pin.rs` compares the pin with the `flatbuffers` version in `Cargo.lock`.
+    println!("cargo:rustc-env=NGR_FLATC_VERSION={FLATC_VERSION}");
     generate();
 }
 
@@ -13,7 +15,6 @@ fn generate() {}
 
 // The generated code calls the `flatbuffers` runtime, so the compiler must be the release the
 // workspace pins (`schema/README.md`).
-#[cfg(feature = "flatc")]
 const FLATC_VERSION: &str = "26.12.11";
 
 #[cfg(feature = "flatc")]

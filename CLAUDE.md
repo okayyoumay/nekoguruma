@@ -332,7 +332,7 @@ job and the maintainer decides; an `ignore` in `deny.toml` carries a reason and 
 `dependabot-auto-merge.yml` turns on GitHub auto-merge (squash) for Dependabot's grouped Cargo
 minor/patch pull request only, so it merges once the required checks pass (ADR-248). Dependabot's
 other pull requests (Cargo updates Cargo treats as breaking, such as 0.22 to 0.23, updates of
-`p256` and `zbus`, which the group leaves out (ADR-459, ADR-496), and GitHub Actions) wait for the maintainer like
+`p256`, `zbus` and `flatbuffers`, which the group leaves out (ADR-459, ADR-496, ADR-554), and GitHub Actions) wait for the maintainer like
 any other.
 
 Compiler warnings fail CI: `core-linux`, `core-windows` and `worker-check` build with

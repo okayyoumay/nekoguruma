@@ -7,8 +7,11 @@
 # (.github/workflows/dependabot-auto-merge.yml); every other update waits for the maintainer.
 # The agent key's signature crate (p256) and the Secret Service client that holds the key on Linux
 # (zbus) are kept out of that group, so their updates get pull requests of their own that the
-# maintainer merges (ADR-459, ADR-496). Only direct dependencies are listed: Dependabot
-# updates the manifest's own entries, so naming transitive crates would do nothing.
+# maintainer merges (ADR-459, ADR-496). So is the FlatBuffers runtime (flatbuffers): the IR's
+# committed bindings must come from the flatc of the same release, so an update of it also moves
+# the flatc pin, its hashes and the bindings, and a diag-ir test fails until it does (ADR-554).
+# Only direct dependencies are listed: Dependabot updates the manifest's own entries, so naming
+# transitive crates would do nothing.
 # Security updates are separate: they follow the repository's Dependabot alert settings and
 # ignore the schedule, grouping and cooldown below.
 version: 2
@@ -31,6 +34,7 @@ updates:
         exclude-patterns:
           - p256
           - zbus
+          - flatbuffers
 
   - package-ecosystem: github-actions
     directory: /

@@ -388,7 +388,10 @@ The vehicle definition of ADR-326 (design 8.8.2), which has no supply format yet
 grade body controller), with a few stored DTCs; the ECUs behind the gateway set
 `require_gateway_auth`. `sim-ecu` answers what all of them have in common: the sessions, ECUReset,
 the DTC services, `F186`, `F187`, `F189`, `F190`, `FD00`, security access with the ECM's mask,
-and the reprogramming of section 8 with the routines `FF00` and `FF01`.
+and the reprogramming of section 8 with the routines `FF00` and `FF01`. None of these files
+configures an IO control item, so `sim-ecu` answers InputOutputControlByIdentifier (0x2F)
+with NRC 0x7F outside the extended session and 0x31 in it (0x34 first behind the locked
+gateway), not with the 0x11 of section 4.
 
 `sim/ecm.json` also declares the engine controller's own DIDs of section 6.3 as configured data
 identifiers (`crates/sim-ecu/docs/simulated-ecu.md`): `1000` to `1006` with the readings of a

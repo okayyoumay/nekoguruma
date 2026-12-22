@@ -884,7 +884,7 @@ and `Program.flash`.
   a section covering the whole plan (`Program::validate` refuses a contradiction); `# @recoveryRequired`
   and `recovery=never` are refused in it (`STAR_PLAN_SHAPE`).
 - **`# @preconditions <name> ...`** stands directly before `def main()`, alone at the start of its
-  line, with only comments, blank lines and other annotations of `main` (`@section`,
+  line, with only comments, blank lines and other annotations of `main` (such as `@section` or
   `@actuatorTest`) between, and names preconditions
   among `voltage`, `externalSupply`, `ignition`, `engine` and `vehicleSpeed`. A name outside
   those (the table's `external_supply` is not one), a name given twice, none, a second

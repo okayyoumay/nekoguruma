@@ -2101,22 +2101,9 @@ impl Checker<'_> {
                 })
                 .map(|at| top_defs[at].clone())
         };
-        // Whether the comment on `line` stands alone at the start of its line, with only comments
-        // and blank lines between it and `def main()`.
-        let directly_before_main = |line: u32| {
-            let standalone = source_lines
-                .get(line as usize - 1)
-                .is_some_and(|text| text.starts_with('#'));
-            next_code
-                .get(line as usize + 1)
-                .filter(|_| standalone)
-                .and_then(|next| {
-                    top_defs
-                        .binary_search_by_key(next, |(def_line, _)| *def_line)
-                        .ok()
-                })
-                .is_some_and(|at| top_defs[at].1 == "main")
-        };
+        // Whether the comment on `line` directly precedes `def main()`, by the rule of `def_after`.
+        let directly_before_main =
+            |line: u32| def_after(line).is_some_and(|(_, name)| name == "main");
         'comments: for &span in module.comments() {
             let file_span = module.file_span(span);
             // One comment marker: after `##` the text starts with `#`, an ordinary comment.

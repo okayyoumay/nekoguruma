@@ -78,6 +78,20 @@ fn the_declaration_and_the_preconditions_stand_before_main_in_either_order() {
 }
 
 #[test]
+fn a_section_of_main_may_stand_between_the_declaration_and_main() {
+    for header in [
+        "# @actuatorTest\n# @section uninterruptible\n",
+        "# @section uninterruptible\n# @actuatorTest\n",
+    ] {
+        let source = format!("{header}def main():\n    diag.request(0x2F, {{}})\n");
+        for program in programs_of(&source) {
+            assert!(program.actuator_test, "{header}");
+            assert!(!program.sections.is_empty(), "{header}");
+        }
+    }
+}
+
+#[test]
 fn a_misused_declaration_is_refused_at_its_line() {
     let cases = [
         // An argument.
@@ -96,6 +110,8 @@ fn a_misused_declaration_is_refused_at_its_line() {
         ("def main():\n    # @actuatorTest\n    pass\n", 2),
         // After code on the same line.
         ("LIMIT = 1  # @actuatorTest\ndef main():\n    pass\n", 1),
+        // A trailing comment reads as arguments.
+        ("# @actuatorTest # the pump\ndef main():\n    pass\n", 1),
     ];
     for (source, line) in cases {
         let found = refused(source);

@@ -406,6 +406,44 @@ impl Lab {
         .await;
     }
 
+    /// Waits until the job has ended in a state other than `completed` and its vehicle's lock is
+    /// freed, then answers its state, failure code and procedure code; a job that completes fails
+    /// the test at once, with what the agent says.
+    async fn until_failed(&self, job: &str, agent: &mut Agent) -> (String, String, String) {
+        let log = agent.log.clone();
+        let read = || async {
+            let (state, code, procedure, finished): (String, Option<String>, Option<String>, bool) =
+                sqlx::query_as(
+                    "SELECT state, failure_code, procedure_code, finished_at IS NOT NULL FROM jobs \
+                 WHERE id = $1::uuid",
+                )
+                .bind(job)
+                .fetch_one(&self.world.pool)
+                .await
+                .unwrap();
+            (
+                (
+                    state,
+                    code.unwrap_or_default(),
+                    procedure.unwrap_or_default(),
+                ),
+                finished,
+            )
+        };
+        self.until(&format!("job {job} to fail"), agent, || async {
+            let ((state, ..), finished) = read().await;
+            assert_ne!(
+                state,
+                "completed",
+                "job {job} completed; the agent says:\n{}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            );
+            finished && self.locks(VIN).await == 0
+        })
+        .await;
+        read().await.0
+    }
+
     /// Stops the server as a restart does: it stops listening and closes the agent's connection
     /// (1001), and a [`StandIn`] takes its port as soon as it is free. Answers when the stop
     /// began. The port is claimed by binding it, not by probing it with a connect, which on
@@ -789,6 +827,90 @@ async fn an_acquisition_job_and_a_write_job_created_through_the_web_api_run_on_t
         ]
     );
     assert_eq!(sim.coding(), CODING_AFTER);
+
+    let status = agent.stop().await;
+    assert_eq!(status, Some(0), "{}", agent.log_text());
+    lab.finish().await;
+}
+
+/// A configuration write job created through the Web API whose read-back of the new coding the
+/// ECU refuses rolls back (design 8.2.5): `write-coding.star` writes the coding it saved before
+/// the write back, reads it again, and ends the job failed with its procedure code
+/// `CODING_ROLLED_BACK`; the ECU keeps its old coding, the job stores no result and keeps its one
+/// audit row, and its vehicle's lock is freed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_job_created_through_the_web_api_rolls_back_when_its_read_back_is_refused() {
+    let sim = Sim::new().await;
+    let lab = Lab::new().await;
+    let addr = lab.addr();
+    let cookie = login(addr, "alice").await;
+    let coding = fictional_ecm::coding_document();
+    let reply = put_document(addr, &cookie, &coding).await;
+    assert_eq!(reply.status / 100, 2, "{} {}", reply.head, reply.body);
+    // The write needs the gateway's authentication, and the second read of the coding from now
+    // on, the read-back after the write (the job's first read is the first), is refused. The
+    // worker reads both from the control directory at its first J2534 call.
+    fictional_ecm::send(
+        &sim.control_dir(),
+        "001",
+        r#"{"command": "set_gateway_authentication", "authenticated": true}"#,
+    );
+    fictional_ecm::send(
+        &sim.control_dir(),
+        "002",
+        r#"{"command": "inject_fault", "fault": {"negative_response": {"nrc": "conditions_not_correct"}}, "request": [34, 1, 32], "occurrence": 2}"#,
+    );
+    let mut agent = lab.start_agent(&sim);
+    lab.until("the agent to connect", &mut agent, || async {
+        lab.is_connected().await
+    })
+    .await;
+
+    let job = create(
+        &lab,
+        &cookie,
+        "write",
+        &request("writeSettings", &lab.agent_id, &coding),
+    )
+    .await;
+    assert_eq!(
+        lab.until_failed(&job, &mut agent).await,
+        (
+            "failed".to_owned(),
+            "procedure".to_owned(),
+            "CODING_ROLLED_BACK".to_owned()
+        )
+    );
+    assert_eq!(
+        lab.event_states(&job).await,
+        ["received", "running", "failed"]
+    );
+    // It read the coding, opened the extended session, took the seed, sent the key, wrote the
+    // new coding, had its read-back refused, wrote the saved coding back and read it again.
+    assert_eq!(
+        sim.requests(),
+        [
+            "uds 22 0120",
+            "uds 10 03",
+            "uds 27",
+            "uds 27",
+            "uds 2E 0120",
+            "uds 22 0120",
+            "uds 2E 0120",
+            "uds 22 0120"
+        ]
+    );
+    assert_eq!(sim.coding(), CODING_BEFORE);
+    // Only a completed run uploads its result (`crates/agent/src/intake.rs`).
+    let results: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM job_objects WHERE job_id = $1::uuid AND kind = 'result'",
+    )
+    .bind(&job)
+    .fetch_one(&lab.world.pool)
+    .await
+    .unwrap();
+    assert_eq!(results, 0);
+    assert_eq!(lab.created_rows(&job).await, "1");
 
     let status = agent.stop().await;
     assert_eq!(status, Some(0), "{}", agent.log_text());

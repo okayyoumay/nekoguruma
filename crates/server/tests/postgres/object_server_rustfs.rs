@@ -34,8 +34,8 @@ impl Real {
         Real::logging(ObjectServerLog::Debug)
     }
 
-    /// [`Real::new`] with `info` as the level, for a test that asserts what the log does not
-    /// hold: below `info` the object server logs each request, with object keys, upload IDs and
+    /// [`Real::new`] with `info` as the level, for a test that asserts the log holds no object
+    /// key, upload ID, URL or presigned query: below `info` the object server logs each request, with object keys, upload IDs and
     /// presigned queries (ADR-561).
     pub(crate) fn at_info() -> Real {
         Real::logging(ObjectServerLog::Info)

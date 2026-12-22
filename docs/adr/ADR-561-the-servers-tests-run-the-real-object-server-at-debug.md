@@ -17,7 +17,8 @@ line saying why.
 1. **`object_server.log` takes `debug`** besides `error`, `warn` and `info`. It stays a key that
    only a debug build takes (ADR-551 item 2).
 2. **The tests ask for `debug`** (`Real::new`); a release build of the tests leaves the key out.
-3. **A test that asserts what the log does not hold asks for `info`** (`Real::at_info`): the
+3. **A test that asserts the log holds no object key, upload ID, URL or presigned query asks
+   for `info`** (`Real::at_info`): the
    two-part upload's check that no presigned query is logged, and the upload routes' check that no
    key, upload ID or URL is. At `debug` RustFS's own request lines name them, so those assertions
    are about the server's lines only at a level where RustFS writes no request line for a success.

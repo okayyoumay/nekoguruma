@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-22
 **Status:** Accepted
-**Affects:** design 4.3; `crates/server` (a retention pass and VIN-deletion handling for `job_objects` and `comm_log_requests`), `db/README.md`; details ADR-237 and ADR-508 item 6
+**Affects:** design 4.3; `crates/server` (a retention pass and VIN-deletion handling for `job_objects` and `comm_log_requests`), `db/README.md`; details ADR-237, ADR-455 item 3 and ADR-508 item 6
 
 ## Context
 
@@ -11,7 +11,7 @@ ADR-508 item 6 makes a job's stored communication log its `commLog` object, kept
 ## Decision
 
 1. **A job's result is a record kind of design 4.3.** Its retention period is the operator's setting for that kind and tenant, in the same setting as the maintenance records' periods. The job's `result` object, its `commLog` object (ADR-508 item 6) and its `comm_log_requests` rows share that one period. No period of their own and no default are added.
-2. **Two things start a removal, and both remove the same set.** A periodic retention pass removes the job's objects (the stored objects and their `job_objects` rows) and its request rows once the period has run out. A VIN-deletion request does the same at once for the jobs of that VIN. The job's audit rows stay in both cases, with only their VIN redacted (ADR-484, design 4.3), as do the job's own row and its nulled failure detail (ADR-481).
+2. **Two things start a removal, and both remove the same set.** A periodic retention pass removes the job's objects (the stored objects and their `job_objects` rows) and its request rows once the period has run out. A VIN-deletion request does the same at once for the jobs of that VIN. Each is the pass ADR-481 already gives the job's failure detail and stored events: the retention pass nulls `jobs.failure_detail` and deletes the events in the same step, and the VIN deletion does so before it redacts the VIN in the job's row and its audit rows (ADR-484). The job's audit rows are not removed by either; their own retention is a separate setting (design 4.3, 16.2).
 3. **The route that accepts a VIN-deletion request is decided when the handling is built.** It is part of the Web API and is designed with it.
 
 Rejected:
@@ -21,5 +21,5 @@ Rejected:
 
 ## Consequences
 
-- The removal waits for the retention setting per tenant and record kind, which the maintenance-record work of the next milestone builds. The milestone plan therefore checks the removal with that setting, not with the job and its log.
+- The removal waits for the retention setting per tenant and record kind, and is checked with it, not with the storage of the job's log.
 - The agent is unaffected: it still deletes nothing locally before the server acknowledges an upload (ADR-455).

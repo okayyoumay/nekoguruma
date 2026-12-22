@@ -165,6 +165,7 @@ fn waiting_program(idempotency: Idempotency) -> Program {
         preconditions: Default::default(),
         flash: Vec::new(),
         targets: Vec::new(),
+        actuator_test: false,
     }
 }
 
@@ -187,6 +188,7 @@ fn unsafe_read_program() -> Program {
         preconditions: Default::default(),
         flash: Vec::new(),
         targets: Vec::new(),
+        actuator_test: false,
     }
 }
 

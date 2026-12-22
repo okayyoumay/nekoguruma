@@ -104,6 +104,7 @@ fn main() {
             preconditions: Default::default(),
             flash: Vec::new(),
             targets: Vec::new(),
+            actuator_test: false,
         };
         let state = Vm::new(&program).state;
         let bytes = postcard::to_allocvec(&(&program, &state)).expect("a program encodes");

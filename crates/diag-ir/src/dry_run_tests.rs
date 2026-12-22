@@ -102,6 +102,7 @@ fn program(code: Vec<Op>, constants: Vec<Vec<u8>>) -> Program {
         preconditions: Default::default(),
         flash: Vec::new(),
         targets: Vec::new(),
+        actuator_test: false,
     }
 }
 

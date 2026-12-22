@@ -67,6 +67,7 @@ fn session_program() -> Program {
         preconditions: Default::default(),
         flash: Vec::new(),
         targets: Vec::new(),
+        actuator_test: false,
     }
 }
 

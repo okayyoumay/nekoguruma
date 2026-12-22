@@ -101,6 +101,7 @@ pub fn identification_document(document: &[u8]) -> Result<(Vec<u8>, Vec<u32>), I
         preconditions: Default::default(),
         flash: Vec::new(),
         targets: Vec::new(),
+        actuator_test: false,
     };
     let mut services = Vec::with_capacity(requests.len());
     for (id, message) in requests {

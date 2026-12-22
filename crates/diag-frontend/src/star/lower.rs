@@ -7167,6 +7167,11 @@ impl<'a> Lowerer<'a> {
             preconditions: self.preconditions.clone(),
             flash,
             targets: Vec::new(),
+            actuator_test: self
+                .checked
+                .annotations
+                .iter()
+                .any(|a| matches!(a, Annotation::ActuatorTest { .. })),
         };
         (program, spans, origins)
     }

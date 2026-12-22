@@ -5696,6 +5696,7 @@ mod tests {
             preconditions: Default::default(),
             flash: Vec::new(),
             targets: Vec::new(),
+            actuator_test: false,
         };
         let at = at_of(&program, 2, 9);
         assert_eq!((at.pc, at.steps), (2, 9));

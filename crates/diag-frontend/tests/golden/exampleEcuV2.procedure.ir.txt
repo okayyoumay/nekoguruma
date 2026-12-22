@@ -1,5 +1,5 @@
 EcuDocumentT {
-    schema_version: 22,
+    schema_version: 23,
     source_format: Some(
         "csv-starlark",
     ),
@@ -2612,7 +2612,7 @@ EcuDocumentT {
     ),
 }
 Program {
-    schema_version: 22,
+    schema_version: 23,
     code: [
         PushBytes(
             0,
@@ -5961,4 +5961,5 @@ Program {
         },
     ],
     targets: [],
+    actuator_test: false,
 }

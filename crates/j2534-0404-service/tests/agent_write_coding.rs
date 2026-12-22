@@ -80,6 +80,7 @@ fn read_coding() -> Program {
         preconditions: Default::default(),
         flash: Vec::new(),
         targets: Vec::new(),
+        actuator_test: false,
     }
 }
 

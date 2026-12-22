@@ -82,7 +82,10 @@ impl Running {
     }
 
     async fn start_with(bucket: &str) -> Running {
-        let mut real = Real::new();
+        Running::start_on(Real::new(), bucket).await
+    }
+
+    async fn start_on(mut real: Real, bucket: &str) -> Running {
         let server = real.start().await;
         let store = open(&server, bucket).await;
         Running {
@@ -152,7 +155,8 @@ pub(crate) async fn read_all(store: &S3Store, key: &ObjectKey) -> Result<Vec<u8>
 #[tokio::test]
 async fn an_upload_in_two_parts_completes_and_reads_back() {
     let (log, _guard) = capture();
-    let run = Running::start().await;
+    // At `info`: the test asserts that the log holds no presigned query (ADR-561).
+    let run = Running::start_on(Real::at_info(), "nekoguruma").await;
     let store = &run.store;
     let upload = store.begin().await.unwrap();
     let first = content(1, 5 * MIB);

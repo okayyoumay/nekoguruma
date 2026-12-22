@@ -1,7 +1,7 @@
 # ADR-551: A Debug Build May Ask the Object Server for Its Log, So a Failing Test Shows It
 
 **Date:** 2026-12-19
-**Status:** Accepted (item 3's level for the tests is `info` since ADR-555)
+**Status:** Accepted (item 1 takes `debug` too, and item 3's level for the tests is `debug`, since ADR-561)
 **Affects:** `crates/server` (`config`, `object_server`, `tests/postgres/object_server_rustfs.rs`), `crates/server/docs/ngr-server.md`; refines ADR-491 and ADR-492 item 9
 
 ## Context

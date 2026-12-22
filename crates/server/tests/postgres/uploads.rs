@@ -486,6 +486,10 @@ pub(crate) enum With {
     Fake,
     /// The wrapper over the real object server.
     Real,
+    /// [`With::Real`] with the object server at `info` ([`Real::at_info`]).
+    ///
+    /// [`Real::at_info`]: crate::object_server_rustfs::Real::at_info
+    RealAtInfo,
 }
 
 impl Fx {
@@ -558,8 +562,11 @@ impl Fx {
     ) -> (Fx, Option<Arc<std::sync::atomic::AtomicBool>>) {
         let mut real = None;
         let mut wrap = Wrap::default();
-        if with == With::Real {
-            let mut r = crate::object_server_rustfs::Real::new();
+        if matches!(with, With::Real | With::RealAtInfo) {
+            let mut r = match with {
+                With::RealAtInfo => crate::object_server_rustfs::Real::at_info(),
+                _ => crate::object_server_rustfs::Real::new(),
+            };
             let server = r.start().await;
             let store = tokio::time::timeout(
                 Duration::from_secs(60),
@@ -3097,7 +3104,9 @@ async fn the_routes_take_their_methods_only() {
 #[tokio::test]
 async fn the_log_holds_no_token_digest_key_upload_id_url_or_database_text() {
     let (log, _guard) = capture();
-    let fx = Fx::sized(With::Real, Some(SMALL)).await;
+    // At `info`: at `debug` the object server's own request lines name keys and upload IDs
+    // (ADR-561).
+    let fx = Fx::sized(With::RealAtInfo, Some(SMALL)).await;
     let job = fx.job().await;
     let sha = "9f".repeat(32);
     let r = fx.begin(&decl(&job, 1, "result", SMALL + 5, &sha)).await;

@@ -1,7 +1,7 @@
 # ADR-555: The Server's Tests Run the Real Object Server at `info`
 
 **Date:** 2026-12-21
-**Status:** Accepted
+**Status:** Accepted (item 2 superseded by ADR-561, which also raises item 1's level to `debug`)
 **Affects:** `crates/server/tests/postgres/object_server_rustfs.rs` (`Real`), `crates/server/docs/ngr-server.md`; refines ADR-551 item 3
 
 ## Context

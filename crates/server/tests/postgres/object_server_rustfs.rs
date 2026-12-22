@@ -28,9 +28,20 @@ pub(crate) struct Real {
 impl Real {
     /// A real object server whose log lines reach the test's captured output
     /// (`support::process_log`), so that a failing test shows what the object server said: in a
-    /// debug build its lines at `info` and above, in a release build, which refuses `log`, only the
-    /// errors it writes without the key (ADR-551).
+    /// debug build its lines at `debug` and above, in a release build, which refuses `log`, only
+    /// the errors it writes without the key (ADR-551).
     pub(crate) fn new() -> Real {
+        Real::logging(ObjectServerLog::Debug)
+    }
+
+    /// [`Real::new`] with `info` as the level, for a test that asserts what the log does not
+    /// hold: below `info` the object server logs each request, with object keys, upload IDs and
+    /// presigned queries (ADR-561).
+    pub(crate) fn at_info() -> Real {
+        Real::logging(ObjectServerLog::Info)
+    }
+
+    fn logging(level: ObjectServerLog) -> Real {
         crate::support::process_log();
         let dir = tempfile::tempdir().unwrap();
         let credentials = dir.path().join("credentials");
@@ -47,7 +58,7 @@ impl Real {
                 credentials_dir: credentials,
                 port: Some(free_port()),
                 bucket: "nekoguruma".to_owned(),
-                log: cfg!(debug_assertions).then_some(ObjectServerLog::Info),
+                log: cfg!(debug_assertions).then_some(level),
             },
             _dir: dir,
         }
@@ -117,14 +128,19 @@ async fn the_real_server_is_ready_and_refuses_an_anonymous_request() {
     );
 }
 
-/// `object_server.log` (ADR-551): with `info` the real object server's own info lines reach the
-/// server's log as its forwarded output (it writes one at every start), and without the key it
-/// writes no line below an error. Without the key it still writes its errors, such as the 503 it
+/// `object_server.log` (ADR-551): with a level the real object server's own lines of that level
+/// and above reach the server's log as its forwarded output (it writes info lines at every start,
+/// and debug lines too when asked for `debug`), and without the key it writes no line below an
+/// error. Without the key it still writes its errors, such as the 503 it
 /// may answer a readiness probe that comes too early, so the test looks at the levels.
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn the_real_servers_log_is_forwarded_only_when_asked_for() {
-    for (level, below_error) in [(Some(ObjectServerLog::Info), true), (None, false)] {
+    for (level, below_error, debug) in [
+        (Some(ObjectServerLog::Debug), true, true),
+        (Some(ObjectServerLog::Info), true, false),
+        (None, false, false),
+    ] {
         let (log, _guard) = capture();
         let mut real = Real::new();
         real.config.log = level;
@@ -136,6 +152,11 @@ async fn the_real_servers_log_is_forwarded_only_when_asked_for() {
             .filter(|line| line.contains("object server output"))
             .any(|line| line.contains(r#""level":"INFO""#) || line.contains(r#""level":"WARN""#));
         assert_eq!(forwarded, below_error, "log = {level:?}: {text}");
+        let debug_forwarded = text
+            .lines()
+            .filter(|line| line.contains("object server output"))
+            .any(|line| line.contains(r#""level":"DEBUG""#));
+        assert_eq!(debug_forwarded, debug, "log = {level:?}: {text}");
     }
 }
 

@@ -303,6 +303,7 @@ Monitoring frames before capture are not treated as records and are not synchron
 | Monitoring session | Operator | Notification only | Yes | Safe |
 | Capture of a monitoring interval | Operator | Notification only | Yes | Safe |
 | Procedure execution (inspection, routines) | Operator | With grace period | Yes (to the extent preconditions are met) | Depends on procedure attributes |
+| Actuator test (a procedure its author declares as one: IO control, routines that move a part) | Operator + Actuator Tester | On-site approval | No | No automatic re-execution; the IO controls the job started are returned to the ECU (ADR-558) |
 | Configuration value write | Operator | With grace period | Conditionally (5.7) | Use caution |
 | ECU reprogramming | Reprogrammer | On-site approval | Conditionally (not when seed-key / OEM authentication is required; 5.7) | Decide after checking state |
 
@@ -512,6 +513,7 @@ Unattended devices use device mode. Each device is fixed to one mode, eliminatin
 |---|---|
 | Acquisition | Notification only |
 | Configuration value write | Auto-start with grace period |
+| Actuator test | On-site approval (ADR-558) |
 | FW write | On-site approval |
 | FW write to an unattended device | Two-person approval + execution time window |
 
@@ -619,6 +621,7 @@ Permissions consist of three axes, **evaluated in the order role -> agent accept
 | Viewer | View acquired data |
 | Operator | Acquisition, configuration value writes, editing work records |
 | Reprogrammer | ECU firmware writes |
+| Actuator Tester | Actuator tests, held in addition to Operator (ADR-558) |
 | Remote Operator | Execution while not on site |
 | Approver | Approving side of two-person approval |
 | Administrator | Publishing artifacts, policy settings, agent registration, fetching agents' operational logs and raising an agent's log level for a while (12.2), reading the SOVD `logs` resource (8.7) |

@@ -477,7 +477,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-485](ADR-485-the-write-job-journal-binds-the-jobs-document-or-program.md) | The Write-Job Journal Binds the Job's Document or Program | Accepted | `agent` journal (`Record::JobContent`), runner restart order, restart (`OnSiteReason::JobContentDiffers`), design 8.2.4, 8.2.5 and 11.3; ADR-244, ADR-261, ADR-268, ADR-318, ADR-327, ADR-344 |
 | [ADR-486](ADR-486-the-agent-judges-a-jobs-start-deadline-against-the-later-of-its-clock-and-a-persisted-highest-issue-time.md) | The Agent Judges a Job's Start Deadline Against the Later of Its Clock and a Persisted Highest Issue Time | Accepted (the first Consequence, that the duplicate check must come before the deadline check, done by ADR-489; the resume Consequence fulfilled by ADR-513) | design 5.3, 6.7, `docs/glossary.md`, `api/asyncapi.yaml`, `crates/agent`; details ADR-461 item 6 and reuses ADR-483's path |
 | [ADR-487](ADR-487-the-server-ends-a-received-job-past-its-start-deadline-as-expired-and-frees-its-vehicle-lock.md) | The Server Ends a Received Job Past Its Start Deadline as Expired and Frees Its Vehicle Lock | Accepted (item 7's order gains the store check between the bounds and the key, ADR-501; item 3's end of an acknowledged job deferred to its lock's expiry by ADR-520 item 5) | design 5.3, 8.8, 12, `api/openapi.yaml`, `crates/server`; annotates ADR-476 item 3, ADR-477 items 2 and 6 and ADR-480 item 4 |
-| [ADR-488](ADR-488-confirmation-defaults-are-a-product-wide-table-and-roles-stay-a-check-list.md) | Confirmation Defaults Are a Product-Wide Table and Roles Stay a CHECK List | Accepted | design 5.1, 6.3, 6.8, `db/migrations`, `db/README.md`, `crates/server`; details ADR-477 item 7 |
+| [ADR-488](ADR-488-confirmation-defaults-are-a-product-wide-table-and-roles-stay-a-check-list.md) | Confirmation Defaults Are a Product-Wide Table and Roles Stay a CHECK List | Accepted (its role list and confirmation defaults gain the actuator test, ADR-558) | design 5.1, 6.3, 6.8, `db/migrations`, `db/README.md`, `crates/server`; details ADR-477 item 7 |
 | [ADR-489](ADR-489-the-agent-records-every-job-it-takes-in-a-received-jobs-ledger-and-acknowledges-a-redelivery-without-taking-it-again.md) | The Agent Records Every Job It Takes in a Received-Jobs Ledger and Acknowledges a Redelivery Without Taking It Again | Accepted (the Consequences on the missing `received` and on the unrun recorded job amended by ADR-513) | design 5.3, 6.7, `docs/glossary.md`, `api/asyncapi.yaml`, `crates/agent`; details ADR-229, ADR-461 item 9; annotates ADR-473 item 4, ADR-478 item 5 and ADR-486 |
 | [ADR-490](ADR-490-consult-modern-web-guidance-for-browser-code.md) | Consult Modern Web Guidance for Browser Code | Accepted | `.claude/rules/web-ui.md`, `CLAUDE.md`; design 9.6 |
 | [ADR-491](ADR-491-the-server-starts-the-pinned-rustfs-as-its-child-stops-it-with-itself-and-holds-it-to-loopback.md) | The Server Starts the Pinned RustFS as Its Child, Stops It With Itself and Holds It to Loopback | Accepted (item 1 loses the `storage.dir` rule; item 2's signed check is ADR-492's HeadBucket; items 2, 3, 6 and 8 and the port residual gain TLS, a certificate and key beside the credentials, `RUSTFS_TLS_PATH` and a pinned probe, and the listener is no longer relied on to be unshared, ADR-505) | design 13, 13.3, `crates/server`, `scripts/fetch-rustfs.sh`, `.github/workflows/ci.yml`; extends ADR-458's start order and ADR-462's file rule; details ADR-456 item 7 |
@@ -547,6 +547,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-555](ADR-555-the-servers-tests-run-the-real-object-server-at-info.md) | The Server's Tests Run the Real Object Server at `info` | Accepted | `crates/server/tests/postgres/object_server_rustfs.rs` (`Real`), `crates/server/docs/ngr-server.md`; refines ADR-551 item 3 |
 | [ADR-556](ADR-556-dependabot-auto-merge-runs-on-pull-request-with-raised-permissions.md) | Dependabot Auto-Merge Runs on `pull_request` With Raised Permissions | Accepted | `.github/workflows/dependabot-auto-merge.yml`, `.github/instructions/ci.instructions.md`; revises ADR-248 item 3 |
 | [ADR-557](ADR-557-a-jobs-result-is-a-record-kind-and-its-objects-go-with-it-by-retention-or-vin-deletion.md) | A Job's Result Is a Record Kind, and Its Objects Go With It by Retention or VIN Deletion | Accepted | design 4.3, `crates/server`, `db/README.md` |
+| [ADR-558](ADR-558-an-actuator-test-is-a-job-kind-of-its-own-with-on-site-approval-and-a-role-of-its-own.md) | An Actuator Test Is a Job Kind of Its Own, With On-Site Approval and a Role of Its Own | Accepted | design 5.1, 6.3, 6.8, `db/migrations`, `crates/server`, `crates/agent`, `crates/diag-frontend`, `crates/diag-ir` |
 
 ## Status Legend
 
@@ -1207,7 +1208,7 @@ the predecessor repository these ADRs came from.
 - ADR-484
 - ADR-486 (the first Consequence, that the duplicate check must come before the deadline check, done by ADR-489; the resume Consequence fulfilled by ADR-513)
 - ADR-487 (item 7's order gains the store check between the bounds and the key, ADR-501; item 3's end of an acknowledged job deferred to its lock's expiry by ADR-520 item 5)
-- ADR-488
+- ADR-488 (its role list and confirmation defaults gain the actuator test, ADR-558)
 - ADR-489 (the Consequences on the missing `received` and on the unrun recorded job amended by ADR-513)
 - ADR-494 (`lock_dir` is the agent's lock directory, ADR-532; it must be system-owned, ADR-535)
 - ADR-496
@@ -1224,3 +1225,4 @@ the predecessor repository these ADRs came from.
 - ADR-532 (the Consequence that the owner is not checked superseded by ADR-535)
 - ADR-535 (its Consequence on lock files of another owner answered by ADR-540)
 - ADR-540
+- ADR-558

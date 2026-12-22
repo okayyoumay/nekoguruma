@@ -49,6 +49,7 @@ General behaviour (clause 7.7):
 | 22 | ReadDataByIdentifier | all | up to 8 DIDs per request (DIDs below) |
 | 27 | SecurityAccess | extended, programming | 01 requestSeed, 02 sendKey |
 | 2E | WriteDataByIdentifier | all (VIN: extended, programming) | F190 and the configured DIDs that declare a write (below) |
+| 2F | InputOutputControlByIdentifier | extended | the configured IO control items; inputOutputControlParameter 00 to 03 (below) |
 | 31 | RoutineControl | all (routines: programming) | 01 startRoutine on FF00, FF01 |
 | 34 | RequestDownload | programming | no compression or encryption |
 | 36 | TransferData | programming | |
@@ -72,21 +73,22 @@ response goes out (after its delay), also when that response is then lost (`Faul
 or from the request when no response is sent; when responses overtake each other, it runs from
 the last one to go out. A request lost on the bus does not restart it.
 Timers keep running while the ECU is powered off or silent. When it expires, the ECU falls back to the default session as
-for a change to it: security is relocked and a running download is interrupted. The default
+for a change to it: security is relocked, IO control returns to the ECU and a running download is
+interrupted. The default
 session has no timer. An ECU reset or `reconnect()` also ends a non-default session. `hold_session()` stops the timer of a non-default session that has not timed out until the
 next request reaches the ECU, which is handled in that session and restarts the timer as usual;
 the hold is kept in the state file, so a test harness can hold the session between the runs of
 two processes. A power cycle ends a hold.
 
 Every DiagnosticSessionControl request relocks security, including a restart of the active
-session. A running download is interrupted (see below) by any session other than programming,
+session, and ends IO control as described under "IO control" below. A running download is interrupted (see below) by any session other than programming,
 and also by a restart of the programming session when the download was opened (or resumed)
 with `EcuConfig::require_security_access` set, since it then depends on the security access the
 relock takes away. A download opened with the flag unset keeps running across a restart of the
 programming session, with its blockSequenceCounter and block numbering continuing.
 A rejected DiagnosticSessionControl request changes nothing.
 
-Services 2E, 31, 34, 36 and 37 need gateway authentication when `EcuConfig::require_gateway_auth`
+Services 2E, 2F, 31, 34, 36 and 37 need gateway authentication when `EcuConfig::require_gateway_auth`
 is set; NRC 34 is returned until `SimEcu::gateway_authenticated` is set (there is no
 Authentication service in the simulator; `sim-vci`'s `set_gateway_authentication` control
 command sets it). The check is a service-level one at the position of the general behaviour
@@ -165,6 +167,80 @@ FD00 phase codes: 00 idle, 01 erased, 02 transferring (next block), 03 transfer 
 download is open. It is the state check a resume starts with (design 8.2.5): the resume address
 is the download start plus the received count.
 
+## IO control
+
+`EcuConfig::io_controls` declares the data identifiers that InputOutputControlByIdentifier
+(clause 12.2) controls. There are none by default, and then every 2F request in the extended
+session gets NRC 31. Each entry has:
+
+| Field | Meaning |
+|---|---|
+| `did` | the DID, written as in `dids` |
+| `value` | the state the ECU itself gives the item whenever no tester controls it; its length is the size of the item's state |
+| `default_state` | optional: the state resetToDefault sets, as long as `value`; absent means `value` |
+| `parameters` | optional: the width in bits of each parameter of the state, from the most significant bit of the first byte on, adding up to the state's size |
+| `security_level` | optional: the level that must be unlocked (only 1 exists), whatever `require_security_access` says |
+| `time_limit_ms` | optional: how long control lasts; absent means no limit |
+
+```json
+{"io_controls": [{"did": "0x2000", "value": "0010", "default_state": "0000",
+                  "parameters": [8, 4, 4], "security_level": 1, "time_limit_ms": 30000}]}
+```
+
+(Only the field shown is new; a configuration file holds the rest of `EcuConfig` as well.)
+
+`EcuConfig::validate` refuses an item that is a built-in DID, is declared twice or also in
+`dids`, has an empty value or one too long for a response or request (4091 bytes, the mask
+included), a `default_state` of another length, a `parameters` entry of zero or widths that do
+not cover the state, a `security_level` other than 1, or a `time_limit_ms` of 0. In a `SimEcu`
+built from an unvalidated configuration a built-in DID wins, and an IO control item wins over a
+configured DID of the same number.
+
+**Reading the state.** ReadDataByIdentifier of an item's DID, in any session and without
+security access, reports its current state: `value`, with the parameters under tester control
+replaced by what the tester holds them at. The DID cannot be written with 2E. A test that needs
+the ECU's own state to differ from a held one changes `value` in `SimEcu::config`.
+
+**Request.** `2F DID parameter [controlState] [controlEnableMaskRecord]`; the positive response
+is `6F DID parameter` followed by the whole current state.
+
+| inputOutputControlParameter | controlState | Effect on the selected parameters |
+|---|---|---|
+| 00 returnControlToECU | none | returned to the ECU; succeeds also when nothing is controlled |
+| 01 resetToDefault | none | held at `default_state` |
+| 02 freezeCurrentState | none | held at what they are now |
+| 03 shortTermAdjustment | as long as `value` | held at the given bits; the bits of unselected parameters are ignored |
+
+resetToDefault and freezeCurrentState take control as shortTermAdjustment does: the parameters
+stay held until control ends. Any controlState of the right length is accepted.
+
+**controlEnableMaskRecord.** An item with two or more `parameters` requires it on every request,
+one bit per parameter, the first parameter in the most significant bit of the first mask byte,
+in as many bytes as that takes. Bits past the last parameter select nothing, so all ones selects
+everything. A mask that selects no parameter gets NRC 31. An item with fewer than two parameters
+takes no mask, and a request that carries one has the wrong length.
+
+The checks run in the order of clause 12.2's figure: gateway authentication (NRC 34) and the
+extended session (NRC 7F) as for any service; a request shorter than 4 bytes (NRC 13); a DID that
+is not an IO control item, or an inputOutputControlParameter above 03 (NRC 31); the total length
+(NRC 13); the mask (NRC 31); and security, for every parameter value including
+returnControlToECU (NRC 33).
+
+**Control ends**, and the parameters return to the ECU:
+
+- on returnControlToECU, for the parameters it selects;
+- on a session without the service (default or programming), whether by DiagnosticSessionControl
+  or by the S3 timeout, for every item (clause 9.2.1);
+- on a relock of security, for the items with a `security_level`: that includes a restart of the
+  extended session, which keeps the control of the other items (clause 9.2.1);
+- on a power cycle (ECU reset, power loss or `reconnect()`), for every item;
+- when the item's `time_limit_ms` has passed since the last request that took control of any of
+  its parameters (resetToDefault, freezeCurrentState or shortTermAdjustment), for the whole
+  item. The time runs on the ECU's `Clock` from the request, not from a delayed response, and
+  neither TesterPresent nor a partial returnControlToECU restarts it.
+
+A snapshot keeps the control in force and the time left of each limit.
+
 ## Security access
 
 One level (01/02). The seed is 4 bytes, deterministic per `SimEcu` instance and never zero; the
@@ -220,7 +296,7 @@ directly.
 `SimEcu::restore(snapshot, clock, elapsed)` rebuilds it on another clock, as it was `elapsed`
 after the snapshot: running timers have that much less to go, and one that has run out takes
 effect at once. It refuses (`InvalidSnapshot`) a snapshot whose download, image and block
-numbers contradict each other or exceed the flash window, which the ECU itself never produces. The snapshot holds the configuration, so a value written to a configured DID and the key mask survive with it. `sim-vci` uses this to keep the ECU across worker processes (ADR-241). The `persist` module holds the files that start an ECU, shared by `sim-vci` and `ngr-stand-in-ecu`: `read_ecu_config` reads and checks a JSON `EcuConfig`, `default_ecu_config` is the configuration used when none is given, and `load_ecu_state` and `save_ecu_state` read and write the state file (postcard, a version number first, the snapshot, and the wall-clock time of the write, which counts against the ECU's timers when the next process reads it). A state file is written through a temporary file renamed over it, and one of another version is refused.
+numbers contradict each other or exceed the flash window, which the ECU itself never produces. The snapshot holds the configuration, so a value written to a configured DID and the key mask survive with it, and the IO control in force (above), so it goes on as the session does. `sim-vci` uses this to keep the ECU across worker processes (ADR-241). The `persist` module holds the files that start an ECU, shared by `sim-vci` and `ngr-stand-in-ecu`: `read_ecu_config` reads and checks a JSON `EcuConfig`, `default_ecu_config` is the configuration used when none is given, and `load_ecu_state` and `save_ecu_state` read and write the state file (postcard, a version number first, the snapshot, and the wall-clock time of the write, which counts against the ECU's timers when the next process reads it). A state file is written through a temporary file renamed over it, and one of another version is refused.
 
 ## Fault injection
 
@@ -331,7 +407,7 @@ Faults come from the configuration only: the process has no runtime control chan
 `--state`, the process continues from the file if it exists (and then reads no `--config`), and
 writes it at start, after every exchange before the response goes out (a write that fails ends the
 process without sending the response), and when SIGTERM or SIGINT stops it. A new process
-counts as the ECU's power-up: its session and security state are gone and an ECU that went
+counts as the ECU's power-up: its session, security and IO control state are gone and an ECU that went
 silent (`drop_at_block`, `Fault::PowerLoss`) answers again, with its flash progress kept, so a
 restart with the same file continues an interrupted download as described under "Interruption
 and resume". The process prints `ngr-stand-in-ecu: serving on <ifname>` once its sockets are

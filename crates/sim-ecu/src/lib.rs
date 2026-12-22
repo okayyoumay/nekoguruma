@@ -184,6 +184,78 @@ pub struct EcuConfig {
     /// state kept across restarts holds it (ADR-241 item 2).
     #[serde(default)]
     pub dids: Vec<DidConfig>,
+    /// Data identifiers that InputOutputControlByIdentifier (clause 12.2) controls in the
+    /// extended session. ReadDataByIdentifier reads each one's current state.
+    #[serde(default)]
+    pub io_controls: Vec<IoControlConfig>,
+}
+
+/// An IO control item (clause 12.2): the signals behind one data identifier, which a tester can
+/// take control of and which the ECU takes back when the control ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IoControlConfig {
+    /// The DID, written as [`DidConfig::did`] is.
+    #[serde(deserialize_with = "number_form::u16")]
+    pub did: u16,
+    /// The state the ECU itself gives the item, which it has whenever no tester controls it.
+    /// Its length is the size of the item's state.
+    #[serde(deserialize_with = "number_form::bytes")]
+    pub value: Vec<u8>,
+    /// The state resetToDefault sets, as long as `value`. Absent: `value`.
+    #[serde(default, deserialize_with = "number_form::opt_bytes")]
+    pub default_state: Option<Vec<u8>>,
+    /// The width in bits of each parameter of the state, from the most significant bit of its
+    /// first byte on; together they cover the state. With two or more parameters, every request
+    /// carries a controlEnableMaskRecord with one bit per parameter. Empty: one parameter and
+    /// no mask.
+    #[serde(default)]
+    pub parameters: Vec<u16>,
+    /// The security level that must be unlocked to control the item. Only 1 is valid. Such
+    /// control ends when security is relocked. Absent: no security check.
+    #[serde(default)]
+    pub security_level: Option<u8>,
+    /// How long control lasts, in ms from the last request that took control of a parameter of
+    /// the item. Absent: no limit.
+    #[serde(default)]
+    pub time_limit_ms: Option<u32>,
+}
+
+impl IoControlConfig {
+    /// Length in bytes of the controlEnableMaskRecord a request for this item carries.
+    pub(crate) fn mask_length(&self) -> usize {
+        if self.parameters.len() < 2 {
+            0
+        } else {
+            self.parameters.len().div_ceil(8)
+        }
+    }
+
+    /// The bits of the state that `mask` (of [`Self::mask_length`] bytes) selects, as a byte
+    /// mask over the state: every bit for an item without a mask. Mask bits past the last
+    /// parameter select nothing. `None` when no parameter is selected.
+    pub(crate) fn selected_bits(&self, mask: &[u8]) -> Option<Vec<u8>> {
+        if mask.is_empty() {
+            return Some(vec![0xFF; self.value.len()]);
+        }
+        let mut bits = vec![0; self.value.len()];
+        let mut start = 0;
+        let mut any = false;
+        for (i, &width) in self.parameters.iter().enumerate() {
+            let end = start + usize::from(width);
+            if mask
+                .get(i / 8)
+                .is_some_and(|byte| byte & (0x80 >> (i % 8)) != 0)
+            {
+                any = true;
+                for bit in start..end.min(bits.len() * 8) {
+                    bits[bit / 8] |= 0x80 >> (bit % 8);
+                }
+            }
+            start = end;
+        }
+        any.then_some(bits)
+    }
 }
 
 /// A configured data identifier (clauses 10.2 and 10.7): its record is `value`, whose length is
@@ -309,6 +381,22 @@ mod number_form {
         }
     }
 
+    struct Bytes(Vec<u8>);
+
+    impl<'de> Deserialize<'de> for Bytes {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            bytes(deserializer).map(Bytes)
+        }
+    }
+
+    pub fn opt_bytes<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+        if d.is_human_readable() {
+            Ok(Option::<Bytes>::deserialize(d)?.map(|bytes| bytes.0))
+        } else {
+            Option::<Vec<u8>>::deserialize(d)
+        }
+    }
+
     pub fn bytes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         if d.is_human_readable() {
             d.deserialize_any(BytesVisitor)
@@ -372,6 +460,49 @@ impl EcuConfig {
                         "{name} needs a non-default session for its security level"
                     ));
                 }
+            }
+        }
+        for (i, item) in self.io_controls.iter().enumerate() {
+            let name = format!("io_controls[{i}] ({:#06X})", item.did);
+            if is_builtin_did(item.did) {
+                return Err(format!("{name} is a built-in DID"));
+            }
+            if self.dids.iter().any(|other| other.did == item.did)
+                || self.io_controls[..i]
+                    .iter()
+                    .any(|other| other.did == item.did)
+            {
+                return Err(format!("{name} is declared more than once"));
+            }
+            // The positive response and the longest request both carry four bytes beside the
+            // state; the request carries the mask too.
+            let longest = MAX_RESPONSE_LENGTH - 4;
+            let length = item.value.len();
+            if length == 0 || length.saturating_add(item.mask_length()) > longest {
+                return Err(format!(
+                    "{name} value and its mask must be 1 to {longest} bytes"
+                ));
+            }
+            if item
+                .default_state
+                .as_ref()
+                .is_some_and(|d| d.len() != length)
+            {
+                return Err(format!("{name} default_state must be as long as its value"));
+            }
+            let width: usize = item.parameters.iter().map(|&w| usize::from(w)).sum();
+            if !item.parameters.is_empty() && (item.parameters.contains(&0) || width != length * 8)
+            {
+                return Err(format!(
+                    "{name} parameters must be non-zero widths adding up to {} bits",
+                    length * 8
+                ));
+            }
+            if item.security_level.is_some_and(|level| level != 1) {
+                return Err(format!("{name} security_level must be 1"));
+            }
+            if item.time_limit_ms == Some(0) {
+                return Err(format!("{name} time_limit_ms must not be 0"));
             }
         }
         Ok(())
@@ -534,6 +665,25 @@ struct Download {
     secured: bool,
 }
 
+/// What a tester controls of one IO control item.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HeldIo {
+    did: u16,
+    /// The bits of the state under tester control.
+    controlled: Vec<u8>,
+    /// The values of those bits.
+    state: Vec<u8>,
+    /// Whether the item needs security access, so that a relock ends the control.
+    secured: bool,
+}
+
+#[derive(Debug)]
+struct IoControl {
+    held: HeldIo,
+    /// When the item's time limit ends the control, on the ECU clock's time line.
+    until: Option<Duration>,
+}
+
 pub struct SimEcu {
     pub config: EcuConfig,
     pub session: Session,
@@ -565,6 +715,8 @@ pub struct SimEcu {
     clock: Box<dyn Clock>,
     download: Option<Download>,
     image: Vec<u8>,
+    /// The IO control items a tester controls now, one entry per DID.
+    io_controls: Vec<IoControl>,
     /// Set by `drop_at_block` and [`Fault::PowerLoss`]: the ECU answers nothing until
     /// [`SimEcu::reconnect`].
     silent: bool,
@@ -610,6 +762,9 @@ pub struct EcuSnapshot {
     startup_left: Option<Duration>,
     download: Option<Download>,
     image: Vec<u8>,
+    /// The IO controls in force, each with the time left of its limit.
+    #[serde(default)]
+    io_controls: Vec<(HeldIo, Option<Duration>)>,
     silent: bool,
     armed: Vec<Fault>,
     #[serde(default)]
@@ -817,6 +972,7 @@ impl SimEcu {
             clock: Box::new(clock),
             download: None,
             image: Vec::new(),
+            io_controls: Vec::new(),
             silent: false,
             armed: Vec::new(),
             armed_for_request: Vec::new(),
@@ -836,7 +992,7 @@ impl SimEcu {
     }
 
     /// Simulates reconnection after a power loss or communication loss.
-    /// The session and unlock state are lost, but flash progress is retained. Gateway
+    /// The session, the unlock state and IO control are lost, but flash progress is retained. Gateway
     /// authentication is the gateway's state and is kept.
     pub fn reconnect(&mut self) {
         self.silent = false;
@@ -863,7 +1019,8 @@ impl SimEcu {
     }
 
     /// Applies the timers that have run out by now: a non-default session whose tS3_Server
-    /// expired falls back to the default session, and an expired security delay ends.
+    /// expired falls back to the default session, an IO control past its time limit returns to
+    /// the ECU, and an expired security delay ends.
     /// [`SimEcu::exchange`] does this before it handles a request; a test that reads the state
     /// directly after advancing its clock calls it first.
     pub fn check_timers(&mut self) {
@@ -871,13 +1028,11 @@ impl SimEcu {
         if !self.session_held && self.s3_deadline.is_some_and(|deadline| now >= deadline) {
             self.s3_deadline = None;
             if self.session != Session::Default {
-                // The same as a change to the default session: security is relocked and a
-                // running download stops (clause 9.2.1).
-                self.lock_security();
-                self.interrupt_transfer();
-                self.session = Session::Default;
+                self.enter_session(Session::Default);
             }
         }
+        self.io_controls
+            .retain(|control| control.until.is_none_or(|until| now < until));
         if self.security_delay_until.is_some_and(|until| now >= until) {
             self.expire_security_delay();
         }
@@ -938,6 +1093,11 @@ impl SimEcu {
             startup_left: self.startup_until.map(left),
             download: self.download,
             image: self.image.clone(),
+            io_controls: self
+                .io_controls
+                .iter()
+                .map(|control| (control.held.clone(), control.until.map(left)))
+                .collect(),
             silent: self.silent,
             armed: self.armed.clone(),
             armed_for_request: self.armed_for_request.clone(),
@@ -978,6 +1138,14 @@ impl SimEcu {
         ecu.startup_until = snapshot.startup_left.map(at);
         ecu.download = snapshot.download;
         ecu.image = snapshot.image;
+        ecu.io_controls = snapshot
+            .io_controls
+            .into_iter()
+            .map(|(held, left)| IoControl {
+                held,
+                until: left.map(at),
+            })
+            .collect();
         ecu.silent = snapshot.silent;
         ecu.armed = snapshot.armed;
         ecu.armed_for_request = snapshot.armed_for_request;
@@ -1290,7 +1458,7 @@ impl SimEcu {
         }
     }
 
-    /// Session, security and transfer state after a power cycle or ECU reset.
+    /// Session, security, IO control and transfer state after a power cycle or ECU reset.
     /// The false-attempt counter starts again at zero (Annex I, transition 1); an active
     /// security delay starts again for its full length, as on power-up. A verified download
     /// becomes the running software.
@@ -1299,25 +1467,51 @@ impl SimEcu {
         // arrived in the meantime to notice it.
         self.check_timers();
         self.power_cycles += 1;
-        self.session = Session::Default;
+        self.enter_session(Session::Default);
         self.s3_deadline = None;
         self.session_held = false;
         // Responses still being delayed are never sent (the VCI side discards them).
         self.last_response_at = self.clock.now();
-        self.lock_security();
         self.failed_attempts = 0;
         if self.security_delay_until.is_some() {
             self.start_security_delay();
         }
-        self.interrupt_transfer();
         if let Some(version) = self.pending_sw_version.take() {
             self.running_sw_version = version;
         }
     }
 
-    fn lock_security(&mut self) {
+    /// What every start of a session does, a restart of the active one included (clause 9.2.1):
+    /// security is relocked, which ends the IO controls that needed it; the other IO controls
+    /// go on only in the extended session, the one that has the service; and a running download
+    /// stops when the new session does not support it, or when it was opened behind the
+    /// security access the relock takes away.
+    fn enter_session(&mut self, target: Session) {
         self.security_unlocked = false;
         self.pending_seed = None;
+        if target == Session::Extended {
+            self.io_controls.retain(|control| !control.held.secured);
+        } else {
+            self.io_controls.clear();
+        }
+        let secured = self.download.is_some_and(|dl| dl.secured);
+        if target != Session::Programming || secured {
+            self.interrupt_transfer();
+        }
+        self.session = target;
+    }
+
+    /// The current state of an IO control item: the ECU's own, with the parameters a tester
+    /// controls replaced by what it holds them at.
+    fn io_state(&self, item: &IoControlConfig) -> Vec<u8> {
+        let mut state = item.value.clone();
+        if let Some(control) = self.io_controls.iter().find(|c| c.held.did == item.did) {
+            let held = control.held.controlled.iter().zip(&control.held.state);
+            for (byte, (&mask, &value)) in state.iter_mut().zip(held) {
+                *byte = (*byte & !mask) | (value & mask);
+            }
+        }
+        state
     }
 
     /// A running transfer stops; the data received so far is kept so the transfer can resume.

@@ -4,7 +4,7 @@
 
 Milestones from the current skeleton to a deployable product. Each milestone has a goal, its scope (by design-document section) and exit criteria a reviewer can check. The individual work items live in `backlog.md` and `worker-crates-backlog.md`; this file says which milestone they belong to through each milestone's exit criteria, written as goals that cover a group of items, not item by item. When a milestone finishes, delete its section, move any lasting decision into `docs/system-architecture.md` or an ADR, and name the next milestone in `backlog.md`'s Status section (that is what P1 means).
 
-Order of work: the device side first (M1, finished 2026-10-14, then M2, finished 2026-11-11), because interruption safety (R5) and the IR runtime are the riskiest parts and can be verified without a server. The server and UI follow on the local deployment profile (M3, M4), which needs no cloud. Trust, approval and reprogramming (M6) come before real-time monitoring (M5), so the highest-risk job type continues directly from the M1/M2 interrupted-write work and signing is in place before M7 ingests extension packages. The ODX converter and the SOVD endpoints of M7 can be developed alongside M5/M6, since those standards are held, but the server does not ingest ODX-derived IR as extension packages (9.4) until M6's package signing (11.1) exists; the OTX and ExVe parts come last, once ISO 13209 and ISO 20077/20078 are obtained.
+Order of work: the device side first (M1, finished 2026-10-14, then M2, finished 2026-11-11), because interruption safety (R5) and the IR runtime are the riskiest parts and can be verified without a server. The server and UI follow on the local deployment profile (M3, finished 2026-12-22, then M4), which needs no cloud. Trust, approval and reprogramming (M6) come before real-time monitoring (M5), so the highest-risk job type continues directly from the M1/M2 interrupted-write work and signing is in place before M7 ingests extension packages. The ODX converter and the SOVD endpoints of M7 can be developed alongside M5/M6, since those standards are held, but the server does not ingest ODX-derived IR as extension packages (9.4) until M6's package signing (11.1) exists; the OTX and ExVe parts come last, once ISO 13209 and ISO 20077/20078 are obtained.
 
 Standards: `vehicle-comm-specs` holds SAE J2534-1 (v04.04), SAE J2534-2 (DEC2020), ISO 22900-2 (2009 and 2022), ISO 14229-1 (2026 edition), ISO 14229-2 (2021 edition), ISO 15765-2 (2024 edition), ISO 22901-1 (2008 edition) and ISO 17978-1/-2/-3 (2026 edition). Clause numbers below for ISO 14229-1 refer to the 2026 edition. Standards marked "not held" still have to be obtained.
 
@@ -12,7 +12,6 @@ Standards: `vehicle-comm-specs` holds SAE J2534-1 (v04.04), SAE J2534-2 (DEC2020
 
 | Milestone | Goal | Main crates | Standards needed |
 |---|---|---|---|
-| M3 Server and job control (local profile) | A job created through the Web API is executed by the agent over the control channel and its result is stored | `server`, `agent`, `shared-proto`, `shared-crypto`, `db/` | none (RFC/IT specs only) |
 | M4 Web UI and acquired data | Operators run jobs and view/edit acquired data in the browser; offline start and the offline kit work | UI framework, reference UI, `server` | none |
 | M6 Trust, approval and reprogramming | Signed packages and artifacts, approval levels, ECU reprogramming with preconditions | `shared-crypto`, `vendor-manifest`, `agent`, `server` | ISO 14229-1 clause 16 (held); SAE J3138 (not held) |
 | M5 Real-time monitoring | Monitoring at the 10 ms target, interval capture, multiple subscribers; a SocketCAN worker on Linux | `agent`, worker, `ngr-socketcan-service`, `server`, UI | none |
@@ -23,35 +22,7 @@ Each milestone also implements real-hardware checks (design 13.5, ADR-275) by ta
 
 M5 and M6 do not depend on each other; M6 comes first (maintainer's decision, 2026-10-06). M7's ODX converter and SOVD endpoints can be developed in parallel with M5/M6; ingesting ODX-derived IR as extension packages waits on M6's package signing, and the OTX and ExVe parts wait on those standards.
 
-## M3 Server and job control (local deployment profile, current milestone)
-
-**Goal.** The server and agent work together on the local deployment profile (design 13): a job created through the Web API reaches the agent, runs, and its result and events are stored.
-
-**Scope.**
-
-- `server`: axum, PostgreSQL via sqlx with the `db/migrations` schema, local users (13.3), job queue with `FOR UPDATE SKIP LOCKED` (12), object storage trait with an S3-compatible implementation, served on the local profile by a bundled S3-compatible server that the agent uploads to directly through pre-signed URLs (decided by the maintainer, 2026-11-17).
-- Control channel WSS and data channel HTTPS with resumable chunks (5.2); idempotent commands, start deadlines, sequence-numbered outbox and reconnection reconciliation (5.3).
-- Agent identity, installation and initial registration (6.1, 6.4, 6.7); job instruction signing and verification in `shared-crypto` (11.1).
-- `api/openapi.yaml` and `api/asyncapi.yaml` kept in sync with the implementation.
-- The agent's communication log (8.11) uploaded only by explicit operator action, with the scope shown, over the data channel, and kept on the server beside the job's result (8.11, 16.2, ADR-455; its removal with the result is M4 work, ADR-557; the agent deletes nothing locally before the server acknowledges the upload).
-
-**Exit criteria.**
-
-1. In CI, a local-profile server and an agent with the simulators run an acquisition job and a configuration write job end to end, created through the Web API, on a server whose database holds its seed data (roles, the default confirmation level, presets) and gives each per-vehicle lock an expiry derived from the job kind's expected duration (the seed data and lock expiry added at the maintainer's request, 2026-11-12), and that writes an audit row for each job it creates (the audit row added at the maintainer's request, 2026-11-17)
-2. A network fault test (disconnect, slow link; design 13.4) shows no duplicate execution, no automatic reissue of a write job, and complete event delivery after reconnection (5.3). A restart of an interrupted job runs only the program and documents its instruction names, and is refused before anything is sent when they differ (added at the maintainer's request, 2026-11-12).
-3. An agent rejects a job instruction with a bad signature, and one whose operator is not the owner the agent is registered to where the connection restriction requires it (design 6.6). It also refuses a listener on its server's port that is not its own server, and the unsigned commands such a listener sends (cancel, HMI response, seed-key response; design 14.4, 11.1) (the operator and listener checks added at the maintainer's request, 2026-11-12).
-4. The hardware checks listed below are implemented: the harness lists each one for a profile of its class, a check run without `NGR_HW_PROFILE` fails, and their parts that need no hardware are tested in CI (design 13.5). Running them on hardware is optional.
-5. The fictional test vehicle ("Mikeneko", a gateway and six ECUs) is the vehicle of the end to end: its ECU definitions and its vehicle definition convert, and a configuration write job created through the Web API changes the engine controller's coding on the simulators, saving the current value, writing, reading it back, and writing the saved value back when the read-back check fails (added at the maintainer's request, 2026-11-12).
-6. An operator's explicit upload sends a job's communication log over the data channel, showing its scope first; the server stores it beside the job's result as the job's `commLog` object, with no retention period of its own (ADR-508 item 6; its removal with the result is checked in M4, exit criterion 4, moved there at the maintainer's request, 2026-12-22), and the agent deletes nothing locally before the server acknowledges the upload (design 8.11, 16.2, ADR-455) (added at the maintainer's request, 2026-11-12).
-
-**Hardware checks to implement (design 13.5; running them on hardware is optional).**
-
-- T1 (carried over from M1 and M2): the local end-to-end read of M1 with a real J2534 VCI against the stand-in ECU, and M2's session timing measured the same way, to separate the VCI's own delays from the ECU's.
-- T1: an acquisition created through the Web API runs on a real VCI on the local profile.
-- Writes through a real VCI wait for M6: the agent lets only the simulated VCIs, `sim-vci` and `iso22900-mock`, receive state-changing requests until the authorization layer replaces that rule (ADR-247, ADR-331).
-- T2: the same acquisition against a bench ECU (read only; T2 writes wait for M6, design 13.5).
-
-## M4 Web UI and acquired data
+## M4 Web UI and acquired data (current milestone)
 
 **Goal.** Operators use the system from an ordinary browser (R4): run jobs, view and edit acquired data, start pre-fetched jobs offline, and run read-only diagnosis offline from an offline kit.
 
@@ -69,7 +40,9 @@ M5 and M6 do not depend on each other; M6 comes first (maintainer's decision, 20
 
 **Hardware checks to implement (design 13.5; running them on hardware is optional).**
 
-- None new. The browser and the offline local connection change nothing between the agent and the VCI, so M3's acquisition checks cover the hardware side of this milestone.
+- None new. The browser and the offline local connection change nothing between the agent and the VCI.
+- Carried over from M3, M2 and M1, all implemented, running them stays optional (maintainer's decision at the M3 close, 2026-12-22): T1, the local end-to-end read of M1 with a real J2534 VCI against the stand-in ECU, and M2's session timing measured the same way, to separate the VCI's own delays from the ECU's; T1 and T2, an acquisition created through the Web API on a real VCI on the local profile, the T2 one against a bench ECU (read only).
+- Writes through a real VCI wait for M6: the agent lets only the simulated VCIs, `sim-vci` and `iso22900-mock`, receive state-changing requests until the authorization layer replaces that rule (ADR-247, ADR-331); T2 writes wait for M6 too (design 13.5).
 
 ## M6 Trust, approval and reprogramming
 

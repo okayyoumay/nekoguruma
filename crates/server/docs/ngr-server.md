@@ -1519,7 +1519,11 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   `writeSettings` job, both created through the route, on the real agent, the real worker and the
   simulators with the bundled object server: each job's stored events and result object, one
   `jobCreated` audit row each, the second job created only after the first's lock is freed, and
-  the coding the write job changed in the simulated ECU. It also kills the agent and its worker
+  the coding the write job changed in the simulated ECU. A second `writeSettings` job, whose
+  read-back of the new coding the ECU refuses, rolls back: the procedure writes the saved coding
+  back and reads it again, the ECU keeps its old coding, and the job ends `failed` with the
+  procedure code `CODING_ROLLED_BACK`, no result object, its one `jobCreated` row and its lock
+  freed. It also kills the agent and its worker
   (SIGKILL to their process group on Unix, the termination of their job object on Windows) while
   an `acquire` job waits for a response-pending VIN read, with the run started and
   journaled, and starts `connect` again: the agent finds the job in its received-jobs ledger, goes

@@ -386,8 +386,8 @@ pub struct Program {
     #[serde(default)]
     pub targets: Vec<Target>,
     /// The author's declaration that the procedure is an actuator test (ADR-558, design 5.1),
-    /// which the server and the agent read. Nothing in the IR judges it from the services the
-    /// program sends.
+    /// set by the conversion from `# @actuatorTest`. Nothing in the IR judges it from the services
+    /// the program sends.
     #[serde(default)]
     pub actuator_test: bool,
 }

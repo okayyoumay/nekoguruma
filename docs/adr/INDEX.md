@@ -547,7 +547,8 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-555](ADR-555-the-servers-tests-run-the-real-object-server-at-info.md) | The Server's Tests Run the Real Object Server at `info` | Accepted | `crates/server/tests/postgres/object_server_rustfs.rs` (`Real`), `crates/server/docs/ngr-server.md`; refines ADR-551 item 3 |
 | [ADR-556](ADR-556-dependabot-auto-merge-runs-on-pull-request-with-raised-permissions.md) | Dependabot Auto-Merge Runs on `pull_request` With Raised Permissions | Accepted | `.github/workflows/dependabot-auto-merge.yml`, `.github/instructions/ci.instructions.md`; revises ADR-248 item 3 |
 | [ADR-557](ADR-557-a-jobs-result-is-a-record-kind-and-its-objects-go-with-it-by-retention-or-vin-deletion.md) | A Job's Result Is a Record Kind, and Its Objects Go With It by Retention or VIN Deletion | Accepted | design 4.3, `crates/server`, `db/README.md` |
-| [ADR-558](ADR-558-an-actuator-test-is-a-job-kind-of-its-own-with-on-site-approval-and-a-role-of-its-own.md) | An Actuator Test Is a Job Kind of Its Own, With On-Site Approval and a Role of Its Own | Accepted | design 5.1, 6.3, 6.8, `db/migrations`, `crates/server`, `crates/agent`, `crates/diag-frontend`, `crates/diag-ir` |
+| [ADR-558](ADR-558-an-actuator-test-is-a-job-kind-of-its-own-with-on-site-approval-and-a-role-of-its-own.md) | An Actuator Test Is a Job Kind of Its Own, With On-Site Approval and a Role of Its Own | Accepted (its on-site approval reaches the agent over loopback, ADR-559) | design 5.1, 6.3, 6.8, `db/migrations`, `crates/server`, `crates/agent`, `crates/diag-frontend`, `crates/diag-ir` |
+| [ADR-559](ADR-559-on-site-approval-reaches-the-agent-over-a-loopback-listener-open-only-while-a-job-waits-for-it.md) | On-Site Approval Reaches the Agent Over a Loopback Listener Open Only While a Job Waits for It | Accepted | design principle 2, 5.7.1, 6.3, 6.8, `crates/agent`, `crates/server`, Web UI |
 
 ## Status Legend
 
@@ -1225,4 +1226,5 @@ the predecessor repository these ADRs came from.
 - ADR-532 (the Consequence that the owner is not checked superseded by ADR-535)
 - ADR-535 (its Consequence on lock files of another owner answered by ADR-540)
 - ADR-540
-- ADR-558
+- ADR-558 (its on-site approval reaches the agent over loopback, ADR-559)
+- ADR-559

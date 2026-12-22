@@ -108,7 +108,7 @@ flowchart TB
 ### Design Principles
 
 1. **Minimize the responsibilities of the dedicated application.** Leave in the agent only what can run only locally, and what cannot survive interruption unless it is local.
-2. **Direct browser-agent interfaces are exceptions.** To avoid the attack surface of listening on localhost and the browser's local network access permission prompt, the server path is the default. There are two exceptions: WebRTC direct connection for monitoring (read-only, Chapter 10) and local connection when offline (5.7). Each requires that "the server path cannot substitute for it," and the accepted operations are restricted.
+2. **Direct browser-agent interfaces are exceptions.** To avoid the attack surface of listening on localhost and the browser's local network access permission prompt, the server path is the default. There are three exceptions: WebRTC direct connection for monitoring (read-only, Chapter 10), local connection when offline (5.7), and the on-site approval of a job that waits for it (6.3, ADR-559). Each requires that "the server path cannot substitute for it," and the accepted operations are restricted.
 3. **Layer trust by what is signed (11.1).** ECU flash data is protected by the supplier signature verified by the ECU, extension packages by the operator's distribution key, and job instructions by the server's instruction key. The server is treated as "a path that only carries, and is not trusted."
 4. **Confine scale- and environment-dependent decisions to replaceable points.**
 5. **The core holds only standards and interruption countermeasures; individual facts are moved out as extensions.** Extensions are expressed as data, and code-based extensions are limited to the server side (Chapter 9).
@@ -464,6 +464,8 @@ Because the UI is a web app served by the server, the screen itself cannot be op
 - **Permission prompt**: Granting permission once for the PWA's origin is sufficient. This is covered as part of the installation instructions
 - **Result sync**: Execution results remain in the agent's journal and are synced via the Outbox once connectivity is restored. The browser is responsible only for display
 
+**On-site approval while online** uses the same loopback listener and the same checks, opened only while a job waits for on-site approval and accepting only its approval or refusal (6.3, ADR-559).
+
 **Rationale for this exception**: The purpose of design principle 2 is to avoid the attack surface of a localhost listener and the permission prompt, and while offline there is no server-mediated alternative. The risk is contained by restricting accepted operations and limiting listening to disconnected periods only.
 
 If the decision is made to drop offline work from the requirements, this exception becomes unnecessary and is replaced operationally by providing mobile connectivity on site.
@@ -520,7 +522,7 @@ Unattended devices use device mode. Each device is fixed to one mode, eliminatin
 | FW write | On-site approval |
 | FW write to an unattended device | Two-person approval + execution time window |
 
-The defaults of this table and of 5.1 live in the table `confirmation_defaults` (product-wide, one level per job kind; ADR-488), which a created job's level is read from; the table has no row for a firmware write to an unattended device, whose two-person approval and time window are a condition of the agent. Policies are set per "job type x agent" and cannot be looser than the organization defaults. Remote operation requires both the operator's remote operation role and remote permission on the agent side.
+The defaults of this table and of 5.1 live in the table `confirmation_defaults` (product-wide, one level per job kind; ADR-488), which a created job's level is read from; the table has no row for a firmware write to an unattended device, whose two-person approval and time window are a condition of the agent. Policies are set per "job type x agent" and cannot be looser than the organization defaults. Remote operation requires both the operator's remote operation role and remote permission on the agent side. On-site approval is given by a person at the vehicle, in the browser on the agent's device, and reaches the agent over loopback (6.8 axis 3, ADR-559).
 
 ### 6.4 Credentials
 
@@ -639,7 +641,7 @@ Allowed-user list, remote permission, operator ID matching, connection restricti
 
 **Axis 3: Per-job confirmation requirements (decided by both)**
 
-Confirmation level (6.3) and two-person approval. The server decides the requirements, and the agent determines whether on-site approval has been given.
+Confirmation level (6.3) and two-person approval. The server decides the requirements, and the agent determines whether on-site approval has been given. The approval comes from the browser on the agent's device over loopback, never through the server: the agent listens only while a job waits for on-site approval and accepts only that job's approval or refusal, with an approval token the server signed for the operator, the agent and the job; any operator on the agent's allowed-user list may give it, and the agent holds the job until then (ADR-559).
 
 ---
 

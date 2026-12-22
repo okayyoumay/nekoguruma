@@ -604,7 +604,7 @@ Interruptibility (8.10.1) is specified with comment annotations. Code outside ev
 `interruptible: yes`.
 
 Every comment whose text starts with `@` is an annotation. An annotation that is not one of the
-forms in 4.2, 4.5, 4.6 and 4.9 (the last are the contract of ADR-336), has an unknown or misspelled keyword or attribute, or stands where its
+forms in 4.2, 4.5, 4.6 and 4.9 (of the last, `@actuatorTest` is ADR-558's and the rest are the contract of ADR-336), has an unknown or misspelled keyword or attribute, or stands where its
 form does not allow it is rejected at ingestion (`STAR_BAD_ANNOTATION`), so a typo such as
 `# @section uninteruptible` cannot silently leave a range interruptible.
 
@@ -884,7 +884,8 @@ and `Program.flash`.
   a section covering the whole plan (`Program::validate` refuses a contradiction); `# @recoveryRequired`
   and `recovery=never` are refused in it (`STAR_PLAN_SHAPE`).
 - **`# @preconditions <name> ...`** stands directly before `def main()`, alone at the start of its
-  line, with only comments and blank lines (and a `@section`) between, and names preconditions
+  line, with only comments, blank lines and other annotations of `main` (such as `@section` or
+  `@actuatorTest`) between, and names preconditions
   among `voltage`, `externalSupply`, `ignition`, `engine` and `vehicleSpeed`. A name outside
   those (the table's `external_supply` is not one), a name given twice, none, a second
   annotation, or one that is not directly before `main` is `STAR_BAD_ANNOTATION`. Each name needs
@@ -896,6 +897,13 @@ and `Program.flash`.
   precondition. A procedure with a flash plan must carry the annotation and name at least
   `voltage`, `externalSupply` and `ignition`, the checks design 8.9.1 makes mandatory before
   reprogramming (`STAR_PLAN_SHAPE`).
+- **`# @actuatorTest`** declares the procedure an actuator test (ADR-558), the job kind
+  `actuatorTest` of design 5.1. It stands directly before `def main()` under the placement rule
+  of `# @preconditions`, so the two may come in either order, and takes no argument. An argument,
+  a second `@actuatorTest`, or one that is not directly before `main` is `STAR_BAD_ANNOTATION`.
+  The program carries the declaration as `Program.actuator_test`. Only the annotation sets it: the
+  conversion does not look at the services a procedure sends, so a procedure without the
+  annotation is procedure execution even if it sends an IO control request (UDS 0x2F).
 - **Targets.** A plan's target is the target of the handle `diag.flash_transfer` is called on.
   Its identity sources come from that target's `identity.csv`, the VIN source from the first
   access target's table when the procedure has access targets and else from the primary's, and
@@ -1013,7 +1021,8 @@ The conversion reports this code after lowering (6, ADR-391):
   `@maxIterations` takes an integer from 1 to 2^32 - 1 and must precede a `for` in the same
   function; `@idempotency` takes `safe`, `checkState` or `unsafe`, must start its own line and precede a
   statement in the same function; `@section` belongs to no function, starts its line, and must have a
-  top-level `def` as the next line of code (4.5); `@preconditions` the same with `def main()` (4.9).
+  top-level `def` as the next line of code (4.5); `@preconditions` and `@actuatorTest` the same
+  with `def main()` (4.9).
   An integer, negative ones included, outside its range is `STAR_ARGUMENT_OUT_OF_RANGE`, any
   other fault `STAR_BAD_ANNOTATION`
 - Section nesting (4.5) is found on the call graph the recursion check builds, in one pass: the

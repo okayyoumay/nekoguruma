@@ -338,6 +338,9 @@ pub enum Annotation {
         /// The preconditions the procedure requires, in the order written.
         kinds: Vec<PreconditionKind>,
     },
+    /// `@actuatorTest`, directly before `def main()`: the author declares the procedure an
+    /// actuator test (4.9, ADR-558).
+    ActuatorTest { line: u32 },
     /// `@flashPlan session=<int> [maxResumes=<int>] [recovery=never]`, which makes the whole
     /// top-level `def` that follows it a flash plan (4.9, ADR-336 item 2).
     FlashPlan {
@@ -2059,6 +2062,8 @@ impl Checker<'_> {
         let mut idempotent: HashSet<u32> = HashSet::new();
         // Whether `main` has its `@preconditions`.
         let mut preconditioned = false;
+        // Whether `main` has its `@actuatorTest`.
+        let mut actuator_test = false;
         // The plan functions, by the line of their `def`, and the statements that have an
         // `@erase` or a `@recoveryRequired`, by where they begin (4.9).
         let mut planned: HashSet<u32> = HashSet::new();
@@ -2096,6 +2101,9 @@ impl Checker<'_> {
                 })
                 .map(|at| top_defs[at].clone())
         };
+        // Whether the comment on `line` directly precedes `def main()`, by the rule of `def_after`.
+        let directly_before_main =
+            |line: u32| def_after(line).is_some_and(|(_, name)| name == "main");
         'comments: for &span in module.comments() {
             let file_span = module.file_span(span);
             // One comment marker: after `##` the text starts with `#`, an ordinary comment.
@@ -2306,21 +2314,7 @@ impl Checker<'_> {
                         );
                         continue;
                     }
-                    // Alone at the start of its line, with only comments and blank lines
-                    // between it and `def main()`.
-                    let standalone = source_lines
-                        .get(line as usize - 1)
-                        .is_some_and(|text| text.starts_with('#'));
-                    let before_main = next_code
-                        .get(line as usize + 1)
-                        .filter(|_| standalone)
-                        .and_then(|next| {
-                            top_defs
-                                .binary_search_by_key(next, |(def_line, _)| *def_line)
-                                .ok()
-                        })
-                        .is_some_and(|at| top_defs[at].1 == "main");
-                    if !before_main {
+                    if !directly_before_main(line) {
                         bad(
                             self,
                             "`@preconditions` must directly precede `def main()` (4.9)".to_owned(),
@@ -2336,6 +2330,28 @@ impl Checker<'_> {
                     }
                     preconditioned = true;
                     annotations.push(Annotation::Preconditions { line, span, kinds });
+                }
+                "actuatorTest" => {
+                    if !args.is_empty() {
+                        bad(self, "`@actuatorTest` takes no argument (4.9)".to_owned());
+                        continue;
+                    }
+                    if !directly_before_main(line) {
+                        bad(
+                            self,
+                            "`@actuatorTest` must directly precede `def main()` (4.9)".to_owned(),
+                        );
+                        continue;
+                    }
+                    if actuator_test {
+                        bad(
+                            self,
+                            "`main` already has a `@actuatorTest`; it takes one (4.9)".to_owned(),
+                        );
+                        continue;
+                    }
+                    actuator_test = true;
+                    annotations.push(Annotation::ActuatorTest { line });
                 }
                 "flashPlan" => {
                     // Even a malformed one makes its `def` a plan for `@erase` and

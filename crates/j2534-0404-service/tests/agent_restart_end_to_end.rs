@@ -276,6 +276,7 @@ fn program_parking_after_kill_block(park_ms: u32) -> Program {
         preconditions: Default::default(),
         flash: Vec::new(),
         targets: Vec::new(),
+        actuator_test: false,
     };
     program.preconditions.voltage_mv = Some(Precondition {
         satisfied: Satisfied {

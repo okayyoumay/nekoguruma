@@ -211,6 +211,7 @@ fn refused_document(dir: &Path) -> std::path::PathBuf {
         preconditions: Default::default(),
         flash: Vec::new(),
         targets: Vec::new(),
+        actuator_test: false,
     };
     let mut protocol = ProtocolT::default();
     protocol.short_name = Some("ISO15765".into());

@@ -5,6 +5,7 @@ use diag_ir::declaration::{EcuDocumentT, load_ecu_document};
 use super::*;
 use crate::tables::{read_directory, read_files, resolve};
 
+mod actuator_test;
 mod dry_run;
 mod dtcs_and_flash;
 mod flash_plan;

@@ -66,7 +66,8 @@ use crate::declaration::{EcuVariant, Shape};
 /// not decode.
 /// 22: `Source::EcuService` and `FlashRecovery` gained `target`, the index into the program's
 /// target list (ADR-325 items 3 and 4, ADR-410); a program of version 21 does not decode.
-pub const IR_SCHEMA_VERSION: u32 = 22;
+/// 23: `Program` gained `actuator_test` (ADR-558); a program of version 22 does not decode.
+pub const IR_SCHEMA_VERSION: u32 = 23;
 
 /// The step budget of one run of a procedure, shared by the agent's default job limit and the
 /// conversion's dry run (ADR-391), so a procedure the conversion accepts does not run out of
@@ -384,6 +385,11 @@ pub struct Program {
     /// target does. `SelectTarget` indexes this list.
     #[serde(default)]
     pub targets: Vec<Target>,
+    /// The author's declaration that the procedure is an actuator test (ADR-558, design 5.1),
+    /// set by the conversion from `# @actuatorTest`. Nothing in the IR judges it from the services
+    /// the program sends.
+    #[serde(default)]
+    pub actuator_test: bool,
 }
 
 /// One ECU a program addresses (ADR-325 item 3), in declaration order, the primary first.

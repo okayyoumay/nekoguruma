@@ -119,6 +119,7 @@ fn waiting_program(idempotency: Idempotency) -> Program {
         preconditions: Default::default(),
         flash: Vec::new(),
         targets: Vec::new(),
+        actuator_test: false,
     }
 }
 

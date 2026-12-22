@@ -786,8 +786,8 @@ impl std::fmt::Display for InvalidSnapshot {
 impl std::error::Error for InvalidSnapshot {}
 
 impl EcuSnapshot {
-    /// The invariants the services rely on: what TransferData and RequestDownload index or add
-    /// up must hold, as it does in a snapshot the ECU itself took.
+    /// What the ECU keeps true of its own state: the values TransferData and RequestDownload
+    /// index or add up agree, and each IO control is one the ECU could be holding.
     fn check(&self) -> Result<(), InvalidSnapshot> {
         let invalid = |reason| Err(InvalidSnapshot(reason));
         let image_len = self.image.len() as u64;
@@ -824,6 +824,18 @@ impl EcuSnapshot {
             | FlashPhase::Erased
             | FlashPhase::TransferComplete
             | FlashPhase::Verified => {}
+        }
+        if self.session != Session::Extended && !self.io_controls.is_empty() {
+            return invalid("IO control outside the extended session");
+        }
+        for (held, _) in &self.io_controls {
+            let Some(item) = self.config.io_controls.iter().find(|i| i.did == held.did) else {
+                return invalid("IO control of a DID that is no IO control item");
+            };
+            let length = item.value.len();
+            if held.controlled.len() != length || held.state.len() != length {
+                return invalid("IO control of another length than its item");
+            }
         }
         Ok(())
     }

@@ -2,7 +2,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use super::*;
-use crate::{DidConfig, DidWrite, Fault, Session, SimResponse};
+use crate::{DidConfig, DidWrite, Fault, IoControlConfig, ManualClock, Session, SimResponse};
 
 /// A state file path in a fresh temporary directory, removed when dropped.
 struct StateDir(tempfile::TempDir);
@@ -195,4 +195,46 @@ fn a_configuration_file_is_read_and_checked() {
     )
     .expect("file should be writable");
     assert!(read_ecu_config(&file).unwrap_err().contains("invalid"));
+}
+
+#[test]
+fn the_state_file_keeps_io_control_and_the_time_left_of_its_limit() {
+    let dir = StateDir::new();
+    let clock = ManualClock::default();
+    let config = EcuConfig {
+        s3_server_ms: Some(600_000),
+        io_controls: vec![IoControlConfig {
+            did: 0x2000,
+            value: vec![0x10, 0x20],
+            default_state: Some(vec![0xAA, 0xBB]),
+            parameters: Vec::new(),
+            security_level: None,
+            time_limit_ms: Some(300_000),
+        }],
+        ..default_ecu_config()
+    };
+    let mut ecu = SimEcu::with_clock(config, clock.clone());
+    ecu.request(&[0x10, 0x03]);
+    assert_eq!(
+        ecu.request(&[0x2F, 0x20, 0x00, 0x01]),
+        SimResponse::Positive(vec![0x6F, 0x20, 0x00, 0x01, 0xAA, 0xBB])
+    );
+    clock.advance(Duration::from_secs(100));
+    save_ecu_state(&dir.file(), &mut ecu).expect("the state should be written");
+    let mut loaded = load_ecu_state(&dir.file())
+        .expect("the state should load")
+        .expect("the file exists");
+    assert_eq!(loaded.config.io_controls, ecu.config.io_controls);
+    assert_eq!(
+        loaded.request(&[0x22, 0x20, 0x00]),
+        SimResponse::Positive(vec![0x62, 0x20, 0x00, 0xAA, 0xBB])
+    );
+    // 200 s were left at the write; the wall-clock time since then counts against them.
+    let left = loaded.snapshot().io_controls[0]
+        .1
+        .expect("the item has a time limit");
+    assert!(
+        left <= Duration::from_secs(200) && left > Duration::from_secs(140),
+        "{left:?}"
+    );
 }

@@ -55,8 +55,8 @@ pub struct Station {
 impl Station {
     /// Creates the ECU. If `state` names an existing file, the ECU continues from it and `config`
     /// is not read; the ECU is then powered up again, as a restarted process stands for a power
-    /// cycle: its session and security state are gone, and an ECU that went silent (an
-    /// interrupted transfer, a power loss fault) answers again, with its flash progress kept.
+    /// cycle: its session, security state and IO control are gone, and an ECU that went silent
+    /// (an interrupted transfer, a power loss fault) answers again, with its flash progress kept.
     /// Otherwise the ECU is built from the JSON `EcuConfig` in `config`, or from the built-in
     /// configuration `sim-vci` also uses. The state file, if any, is written at once.
     pub fn start(config: Option<&Path>, state: Option<&Path>) -> Result<Self, StartError> {

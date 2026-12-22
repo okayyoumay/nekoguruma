@@ -295,7 +295,7 @@ directly.
 `SimEcu::snapshot()` records the whole ECU as an `EcuSnapshot` (serde), and
 `SimEcu::restore(snapshot, clock, elapsed)` rebuilds it on another clock, as it was `elapsed`
 after the snapshot: running timers have that much less to go, and one that has run out takes
-effect at once. It refuses (`InvalidSnapshot`) a snapshot whose download, image and block
+effect at once. It refuses (`InvalidSnapshot`) a snapshot that holds IO control outside the extended session, of a DID the configuration does not declare as an IO control item, or of another length than its item, and one whose download, image and block
 numbers contradict each other or exceed the flash window, which the ECU itself never produces. The snapshot holds the configuration, so a value written to a configured DID and the key mask survive with it, and the IO control in force (above), so it goes on as the session does. `sim-vci` uses this to keep the ECU across worker processes (ADR-241). The `persist` module holds the files that start an ECU, shared by `sim-vci` and `ngr-stand-in-ecu`: `read_ecu_config` reads and checks a JSON `EcuConfig`, `default_ecu_config` is the configuration used when none is given, and `load_ecu_state` and `save_ecu_state` read and write the state file (postcard, a version number first, the snapshot, and the wall-clock time of the write, which counts against the ECU's timers when the next process reads it). A state file is written through a temporary file renamed over it, and one of another version is refused.
 
 ## Fault injection

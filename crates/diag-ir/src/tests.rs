@@ -172,6 +172,28 @@ fn prog(code: Vec<Op>, constants: Vec<Vec<u8>>) -> Program {
     }
 }
 
+#[test]
+fn a_procedure_is_exactly_one_encoded_program() {
+    let mut program = prog(vec![Op::PushI64(7)], Vec::new());
+    program.actuator_test = true;
+    let mut bytes = postcard::to_allocvec(&program).expect("encodes");
+    let decoded = Program::from_procedure(&bytes).expect("one program");
+    assert_eq!(decoded.code, program.code);
+    assert!(decoded.actuator_test);
+
+    bytes.push(0);
+    assert!(matches!(
+        Program::from_procedure(&bytes),
+        Err(ProcedureDecodeError::TrailingBytes(1))
+    ));
+    for cut in [&bytes[..0], &bytes[..bytes.len() - 2]] {
+        assert!(matches!(
+            Program::from_procedure(cut),
+            Err(ProcedureDecodeError::Decode(_))
+        ));
+    }
+}
+
 /// An encoded HMI form template with no parameters (ADR-340).
 fn form(id: &str) -> Vec<u8> {
     crate::hmi::encode_template(&crate::hmi::HmiTemplate {

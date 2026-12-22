@@ -74,7 +74,7 @@ pub enum RequestError {
     Username,
     #[error("--name must be 1 to 128 characters without control characters")]
     Name,
-    #[error("--role must be one of viewer, worker, reprogrammer, remote, approver, admin")]
+    #[error("--role must be one of {}", ROLES.join(", "))]
     Role,
     #[error("--role given twice with the same role")]
     DuplicateRole,
@@ -591,6 +591,18 @@ mod tests {
         let (x, y) = tokio::join!(c.dummy_hash(), c.dummy_hash());
         assert_eq!(x.unwrap(), y.unwrap());
         c.verify_dummy(secret()).await.unwrap();
+    }
+
+    #[test]
+    fn the_refusal_of_a_role_names_every_accepted_role() {
+        let message = RequestError::Role.to_string();
+        let named: Vec<&str> = message
+            .split([' ', ','])
+            .filter(|word| !word.is_empty())
+            .collect();
+        for role in ROLES {
+            assert!(named.contains(&role), "{role}: {message}");
+        }
     }
 
     #[test]

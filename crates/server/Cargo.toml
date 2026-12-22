@@ -34,8 +34,6 @@ shared-crypto.workspace = true
 # The key and certificate of the bundled object server and the pin of its certificate (ADR-505).
 ngr-pinned-tls = { workspace = true, features = ["identity"] }
 diag-ir.workspace = true
-# Decodes a stored document's procedure program for its actuator-test mark (ADR-558).
-postcard.workspace = true
 tokio.workspace = true
 axum.workspace = true
 serde.workspace = true
@@ -119,6 +117,7 @@ ngr-server-harness.workspace = true
 # starts, and reads the simulated ECU's state file afterwards.
 diag-frontend = { path = "../diag-frontend" }
 j2534-0404-mock = { workspace = true }
+postcard = { workspace = true }
 sim-ecu = { workspace = true }
 worker-host = { workspace = true }
 

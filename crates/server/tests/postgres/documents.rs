@@ -999,9 +999,18 @@ async fn a_stored_document_records_its_programs_actuator_test_mark() {
     let lab = Lab::new(With::Fake).await;
     let mut variant = EcuVariantT::default();
     variant.short_name = Some("Opaque".to_owned());
+    // A marked program with one byte after it, which the agent would refuse to run.
+    let trailing = {
+        let marked = procedure_doc("trailing", true);
+        let document = diag_ir::declaration::load_ecu_document(&marked).expect("loads");
+        let mut procedure = document.procedure().expect("a procedure").bytes().to_vec();
+        procedure.push(0);
+        encoded(variant.clone(), procedure)
+    };
     for (what, bytes, marked) in [
         ("marked", procedure_doc("marked", true), "true"),
         ("unmarked", procedure_doc("unmarked", false), "false"),
+        ("marked, then a trailing byte", trailing, "false"),
         ("an empty procedure", doc("empty"), "false"),
         (
             "bytes that are no program",

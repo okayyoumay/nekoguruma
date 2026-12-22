@@ -2742,6 +2742,15 @@ async fn a_job_whose_kind_disagrees_with_a_documents_actuator_test_mark_is_a_422
         lab.assert_jobs(0, what).await;
         lab.assert_audits(0, what).await;
     }
+    // The marks are judged before the artifact.
+    let body = lab.body(&json!({
+        "kind": "writeSettings",
+        "irDigests": [marked],
+        "artifactDigest": DIGEST_C,
+    }));
+    let r = lab.post(&cookie, "k", &body).await;
+    assert_problem(&r, 422, "before the artifact");
+    assert_eq!(json(&r)["code"], "ACTUATOR_TEST_MISMATCH");
     // A document that is not stored is reported as that, whatever the others' marks.
     let body = lab.body(&json!({ "irDigests": [marked, DIGEST_C] }));
     let r = lab.post(&cookie, "k", &body).await;

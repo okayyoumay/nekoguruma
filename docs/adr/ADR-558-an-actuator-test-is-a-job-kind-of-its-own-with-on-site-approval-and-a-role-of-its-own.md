@@ -1,7 +1,7 @@
 # ADR-558: An Actuator Test Is a Job Kind of Its Own, With On-Site Approval and a Role of Its Own
 
 **Date:** 2026-12-22
-**Status:** Accepted (its on-site approval reaches the agent over loopback, ADR-559)
+**Status:** Accepted (its on-site approval reaches the agent over loopback, ADR-559; detailed by ADR-560)
 **Affects:** design 5.1, 5.7, 6.3, 6.8, `docs/glossary.md`; `db/migrations` (the `jobs.kind` and `operator_roles.role` checks, a `confirmation_defaults` row), `db/README.md`, `crates/server` (job creation), `crates/agent` (the check before a run), `crates/diag-frontend` and `crates/diag-ir` (the procedure's declaration and its mark in the IR), `api/openapi.yaml`; amends ADR-488's role list and confirmation defaults
 
 ## Context

@@ -127,12 +127,12 @@ fn strings<'a>(len: usize, values: impl Iterator<Item = &'a str>) -> Option<Vec<
 }
 
 /// Whether the document's procedure program is marked as an actuator test (ADR-558). The loader
-/// treats the procedure as opaque bytes, so a document with no procedure, or with bytes that do
-/// not decode as a program, is stored all the same, without the mark.
+/// treats the procedure as opaque bytes, so a document with no procedure, or with bytes that are
+/// not exactly one program, is stored all the same, without the mark.
 fn actuator_test(document: &EcuDocument<'_>) -> bool {
     document
         .procedure()
-        .and_then(|bytes| postcard::from_bytes::<diag_ir::Program>(bytes.bytes()).ok())
+        .and_then(|bytes| diag_ir::Program::from_procedure(bytes.bytes()).ok())
         .is_some_and(|program| program.actuator_test)
 }
 

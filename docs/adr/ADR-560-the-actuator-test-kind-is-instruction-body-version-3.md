@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-22
 **Status:** Accepted
-**Affects:** design 5.1, 11.1; `crates/shared-proto` (`JobKind`, `JobInstruction` layout version 3), `crates/server` (`jobs`, `documents`, migration 0021), `crates/agent` (`intake`), `api/`; details ADR-558, replaces the body version of ADR-534 (ADR-461)
+**Affects:** design 5.1, 5.3, 5.6, 8.8, 11.1; `db/README.md`, `crates/diag-ir` (`Program::from_procedure`), `crates/shared-proto` (`JobKind`, `JobInstruction` layout version 3), `crates/server` (`jobs`, `documents`, migration 0021), `crates/agent` (`intake`), `api/`; details ADR-558, replaces the body version of ADR-534 (ADR-461)
 
 ## Context
 
@@ -24,8 +24,8 @@ such a job while it cannot hold one for on-site approval (ADR-559).
    document of the variant it identifies: with one that disagreed, what the job does would depend
    on the vehicle.
 3. **The mark is recorded when a document is stored**, in `ir_documents.actuator_test`. A document
-   with no program, or with procedure bytes that do not decode as one, is recorded as unmarked and
-   stored, since the store accepts the procedure as opaque bytes.
+   with no program, or with procedure bytes that do not decode as exactly one (the agent's own
+   decoding, so bytes after the program count), is recorded as unmarked and stored, since the store accepts the procedure as opaque bytes.
 4. **The agent refuses every `actuatorTest` job** with `instructionRejected` before it fetches
    anything, since it cannot hold a job for on-site approval.
 5. **The vehicle lock's allowance** for the kind is 1800 seconds after the start deadline.
@@ -39,11 +39,13 @@ that does not know the kind would answer `malformed`, which does not say that it
   the reverse; server and agent are updated together.
 - The server decodes the instructions it stored when an agent begins an upload, downloads an
   object or an operator requests a communication log. A `jobs` row signed with version 2 no longer
-  decodes, so those routes answer such a job with 500. No migration rewrites the rows: their
-  signatures cover the old bytes.
+  decodes, so those routes answer 500 for such a job; a request for the communication logs of
+  several jobs fails as a whole when any one of them is such a row. No migration rewrites the
+  rows: their signatures cover the old bytes.
 - A job an agent holds across this change keeps its version 2 instruction in the agent's ledger.
   Its resume refuses the recorded instruction and ends with the code `instructionNoLongerVerifies`,
   by the journal's standing (ADR-513).
 - A document stored before migration 0021 is unmarked, and storing it again changes nothing, so a
   marked document stored earlier cannot be named by an `actuatorTest` job and is not refused to
-  another kind.
+  another kind, such as `writeSettings`. The server alone refuses such a mismatch, so nothing
+  stops that job.

@@ -972,7 +972,7 @@ store set after the router is built does not reach it; its slots and log gates a
   text at most 256 bytes without a control character, at most 1024 part numbers and 1024 software
   versions. The row also records whether the procedure program declares itself an actuator test
   (`actuator_test`, ADR-558); the loader treats the procedure as opaque bytes, so a document
-  whose procedure is absent or does not decode as a program is stored without the mark. Then, with
+  whose procedure is absent or is not exactly one program is stored without the mark. Then, with
   no transaction open, `begin`, `put_part` (part 1) and `complete`, which
   reads the object back. A store failure up to there is 503 (500 for `Random`) and deletes the
   object, best effort. Last, one transaction inserts the row (`extension_id` NULL) with

@@ -406,7 +406,26 @@ pub struct Target {
 /// The most targets a program may list (ADR-325 item 1's limit, applied to the IR as well).
 pub const MAX_TARGETS: usize = 8;
 
+/// Why the bytes of a document's procedure are not one program.
+#[derive(Debug, thiserror::Error)]
+pub enum ProcedureDecodeError {
+    #[error("not an IR program: {0}")]
+    Decode(#[from] postcard::Error),
+    #[error("{0} bytes follow the program")]
+    TrailingBytes(usize),
+}
+
 impl Program {
+    /// Decodes a document's procedure (design 8.2.6): the postcard encoding of exactly one
+    /// program. [`Program::validate`] and the schema version are not checked here.
+    pub fn from_procedure(bytes: &[u8]) -> Result<Program, ProcedureDecodeError> {
+        let (program, rest) = postcard::take_from_bytes(bytes)?;
+        if !rest.is_empty() {
+            return Err(ProcedureDecodeError::TrailingBytes(rest.len()));
+        }
+        Ok(program)
+    }
+
     /// How many targets `SelectTarget` may name: the list's length, or one for an empty list.
     pub fn target_count(&self) -> usize {
         self.targets.len().max(1)

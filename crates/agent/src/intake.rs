@@ -16,8 +16,10 @@
 //!
 //! 1. the start deadline, judged as the channel judges it ([`IssueMark::judge`]): a job past it
 //!    ends `expired`;
-//! 2. the instruction's shape: a kind other than identification names exactly one document, an
-//!    identification instruction names a plan whose source ([`PlanSource`]) has it;
+//! 2. the instruction's shape: an actuator test is a rejected instruction, since the agent cannot
+//!    hold a job for on-site approval (design 6.3, ADR-558); any other kind but identification
+//!    names exactly one document, an identification instruction names a plan whose source
+//!    ([`PlanSource`]) has it;
 //! 3. the fetch of what the instruction names ([`Objects`], the [`Fetcher`] in production): a
 //!    refusal the server proved ends the job as a rejected instruction, a fault of the agent's own
 //!    as `preconditionFailed` with `internal`, and a server that cannot be reached, with the
@@ -1575,6 +1577,13 @@ fn shape(
     plans: &dyn PlanSource,
 ) -> Result<Option<Vec<u8>>, Ending> {
     let named = instruction.instruction();
+    // An actuator test waits for a person at the vehicle to approve it (design 6.3), and the
+    // agent has no way to hold a job for that, so it refuses the job (ADR-558).
+    if named.kind == JobKind::ActuatorTest {
+        return Err(Ending::rejected(
+            "the agent cannot hold an actuator test for on-site approval",
+        ));
+    }
     if named.kind != JobKind::Identify {
         return match named.document_hashes.len() {
             1 => Ok(None),

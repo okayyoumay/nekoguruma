@@ -92,6 +92,7 @@ struct Meta {
     sw_versions: Vec<String>,
     source_format: String,
     source_digest: String,
+    actuator_test: bool,
 }
 
 /// A character a name shown to an operator may not hold: a control character, or one that changes
@@ -125,6 +126,16 @@ fn strings<'a>(len: usize, values: impl Iterator<Item = &'a str>) -> Option<Vec<
     values.map(text).collect()
 }
 
+/// Whether the document's procedure program is marked as an actuator test (ADR-558). The loader
+/// treats the procedure as opaque bytes, so a document with no procedure, or with bytes that are
+/// not exactly one program, is stored all the same, without the mark.
+fn actuator_test(document: &EcuDocument<'_>) -> bool {
+    document
+        .procedure()
+        .and_then(|bytes| diag_ir::Program::from_procedure(bytes.bytes()).ok())
+        .is_some_and(|program| program.actuator_test)
+}
+
 /// The metadata of a loaded document, or `None` when any of it is out of bounds: a variant with
 /// no name, a string that is too long or holds a control character, more than [`MAX_LIST`] part
 /// numbers or software versions.
@@ -142,6 +153,7 @@ fn meta(document: &EcuDocument<'_>) -> Option<Meta> {
             .map_or(Some(Vec::new()), |v| strings(v.len(), v.iter()))?,
         source_format: text(document.source_format()?)?,
         source_digest: text(document.source_digest()?)?,
+        actuator_test: actuator_test(document),
     })
 }
 
@@ -387,8 +399,8 @@ async fn record(
     db::statement_timeouts(&mut tx).await?;
     let inserted = sqlx::query(
         "INSERT INTO ir_documents (tenant_id, digest, extension_id, schema_version, variant_name, \
-             part_numbers, sw_versions, source_format, source_digest, storage_key) \
-         SELECT $1::uuid, $2, NULL::text, $3, $4, $5, $6, $7, $8, $9 \
+             part_numbers, sw_versions, source_format, source_digest, storage_key, actuator_test) \
+         SELECT $1::uuid, $2, NULL::text, $3, $4, $5, $6, $7, $8, $9, $10 \
          WHERE NOT EXISTS (SELECT 1 FROM artifacts WHERE storage_key = $9) \
            AND NOT EXISTS (SELECT 1 FROM job_objects WHERE storage_key = $9) \
            AND NOT EXISTS (SELECT 1 FROM ir_documents WHERE storage_key = $9) \
@@ -403,6 +415,7 @@ async fn record(
     .bind(&meta.source_format)
     .bind(&meta.source_digest)
     .bind(key.as_str())
+    .bind(meta.actuator_test)
     .execute(&mut *tx)
     .await;
     let inserted = match inserted {

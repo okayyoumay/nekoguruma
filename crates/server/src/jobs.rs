@@ -7,8 +7,9 @@
 //! the idempotency key and the shape of the JSON (400, with no database access), then one
 //! transaction: the key's row (a replay or a conflict answers here, before any permission is
 //! judged), the caller's permission (403), the bounds of a `startDeadline` against the issue time
-//! (422, ADR-487), whether the named IR documents and then the named artifact are stored for the
-//! tenant (422, ADR-501), the active instruction key (503), the kind's confirmation level from
+//! (422, ADR-487), whether the named IR documents are stored for the tenant (422, ADR-501),
+//! whether their actuator-test marks agree with the kind (422, ADR-558), whether the named
+//! artifact is stored for the tenant (422, ADR-501), the active instruction key (503), the kind's confirmation level from
 //! `confirmation_defaults` (500 without a row, ADR-488), the signing of the instruction and the
 //! insert, which loses to a concurrent insert of the same key and then answers like the first
 //! read. A 400 means the request can never be valid, a 422 that the key belongs to another
@@ -116,6 +117,7 @@ impl ShapeError {
 pub enum Kind {
     Acquire,
     WriteSettings,
+    ActuatorTest,
 }
 
 impl Kind {
@@ -123,6 +125,7 @@ impl Kind {
         match self {
             Kind::Acquire => "acquire",
             Kind::WriteSettings => "writeSettings",
+            Kind::ActuatorTest => "actuatorTest",
         }
     }
 
@@ -130,6 +133,7 @@ impl Kind {
         match self {
             Kind::Acquire => JobKind::Acquire,
             Kind::WriteSettings => JobKind::WriteSettings,
+            Kind::ActuatorTest => JobKind::ActuatorTest,
         }
     }
 
@@ -138,7 +142,7 @@ impl Kind {
     fn lock_secs(self) -> u64 {
         match self {
             Kind::Acquire => 600,
-            Kind::WriteSettings => 1800,
+            Kind::WriteSettings | Kind::ActuatorTest => 1800,
         }
     }
 }
@@ -328,6 +332,7 @@ fn judge(raw: Raw) -> Result<Spec, ShapeError> {
     let kind = match raw.kind.as_deref() {
         Some("acquire") => Kind::Acquire,
         Some("writeSettings") => Kind::WriteSettings,
+        Some("actuatorTest") => Kind::ActuatorTest,
         Some("monitorSession" | "monitorCapture" | "runSequence" | "reprogram" | "identify") => {
             return Err(ShapeError::KindUnsupported);
         }
@@ -563,6 +568,8 @@ fn replays(row_operator: &str, row_hash: Option<&[u8]>, caller: &str, hash: &[u8
 struct Facts {
     /// The caller holds the role `worker` with an empty scope.
     worker: bool,
+    /// The caller holds the role `actuatorTester` with an empty scope.
+    actuator_tester: bool,
     /// An agent of the caller's tenant has the ID.
     agent_found: bool,
     agent_unrevoked: bool,
@@ -574,6 +581,7 @@ struct Facts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Denial {
     NotWorker,
+    NotActuatorTester,
     AgentUnknown,
     AgentRevoked,
     NotAllowed,
@@ -583,6 +591,7 @@ impl Denial {
     fn word(self) -> &'static str {
         match self {
             Denial::NotWorker => "not_worker",
+            Denial::NotActuatorTester => "not_actuator_tester",
             Denial::AgentUnknown => "agent_unknown",
             Denial::AgentRevoked => "agent_revoked",
             Denial::NotAllowed => "not_allowed",
@@ -590,10 +599,13 @@ impl Denial {
     }
 }
 
-/// The role, then the agent, then the allow-list: the first that fails is the reason.
-fn authorize(facts: Facts) -> Result<(), Denial> {
+/// The roles, then the agent, then the allow-list: the first that fails is the reason. Every kind
+/// needs `worker`; an actuator test needs `actuatorTester` as well (design 6.8).
+fn authorize(kind: Kind, facts: Facts) -> Result<(), Denial> {
     if !facts.worker {
         Err(Denial::NotWorker)
+    } else if kind == Kind::ActuatorTest && !facts.actuator_tester {
+        Err(Denial::NotActuatorTester)
     } else if !facts.agent_found {
         Err(Denial::AgentUnknown)
     } else if !facts.agent_unrevoked {
@@ -612,13 +624,13 @@ fn authorize(facts: Facts) -> Result<(), Denial> {
 /// the active one, one each for the unavailable (503) and the internal (500) failure, and one
 /// for a refusal because the vehicle is locked (409).
 struct Gates {
-    slots: [Mutex<Option<Instant>>; 8],
+    slots: [Mutex<Option<Instant>>; 9],
 }
 
-const SLOT_KEY_INACTIVE: usize = 4;
-const SLOT_UNAVAILABLE: usize = 5;
-const SLOT_INTERNAL: usize = 6;
-const SLOT_LOCKED: usize = 7;
+const SLOT_KEY_INACTIVE: usize = 5;
+const SLOT_UNAVAILABLE: usize = 6;
+const SLOT_INTERNAL: usize = 7;
+const SLOT_LOCKED: usize = 8;
 
 impl Gates {
     fn allow(&self, slot: usize, now: Instant) -> bool {
@@ -671,6 +683,9 @@ enum Outcome {
     /// A named IR document has no `ir_documents` row for the tenant (ADR-501); nothing was
     /// written.
     DocumentNotStored,
+    /// A named IR document's actuator-test mark disagrees with the kind (ADR-558); nothing was
+    /// written.
+    ActuatorTestMismatch,
     /// The named artifact has no `artifacts` row for the tenant (ADR-501); nothing was written.
     ArtifactNotStored,
     /// The named artifact's row records no software version, which the instruction must carry
@@ -761,6 +776,12 @@ pub async fn create(
             "DOCUMENT_NOT_STORED",
         )
         .into_response(),
+        Ok(Outcome::ActuatorTestMismatch) => Problem::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "The kind and a named IR document's actuator-test mark disagree",
+            "ACTUATOR_TEST_MISMATCH",
+        )
+        .into_response(),
         Ok(Outcome::ArtifactNotStored) => Problem::with_code(
             StatusCode::UNPROCESSABLE_ENTITY,
             "The named artifact is not stored",
@@ -831,7 +852,7 @@ impl Inner {
         let key_id = self.key.key_id();
         let (facts, key_active, now_ms): (Facts, bool, i64) =
             self.permission(&mut tx, operator, spec, &key_id).await?;
-        if let Err(reason) = authorize(facts) {
+        if let Err(reason) = authorize(spec.kind, facts) {
             return Ok(Outcome::Denied(reason));
         }
         // The deadline's bounds are judged against the database's time of the permission read,
@@ -851,24 +872,41 @@ impl Inner {
         // either table.
         let digests: Vec<String> = spec.hashes.iter().map(|h| hex(h)).collect();
         let artifact = spec.artifact.map(|h| hex(&h));
-        let (documents, artifact_stored, software_version): (i64, bool, Option<Vec<u8>>) =
-            sqlx::query_as(
-                "SELECT (SELECT count(*) FROM ir_documents \
+        let (documents, marked, artifact_stored, software_version): (
+            i64,
+            i64,
+            bool,
+            Option<Vec<u8>>,
+        ) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM ir_documents \
                            WHERE tenant_id = $1::uuid AND digest = ANY($2)), \
+                        (SELECT count(*) FROM ir_documents \
+                           WHERE tenant_id = $1::uuid AND digest = ANY($2) AND actuator_test), \
                         $3::text IS NULL OR EXISTS (SELECT 1 FROM artifacts \
                            WHERE tenant_id = $1::uuid AND digest = $3), \
                         (SELECT software_version FROM artifacts \
                            WHERE tenant_id = $1::uuid AND digest = $3)",
-            )
-            .bind(&operator.tenant_id)
-            .bind(&digests)
-            .bind(&artifact)
-            .fetch_one(&mut *tx)
-            .await?;
+        )
+        .bind(&operator.tenant_id)
+        .bind(&digests)
+        .bind(&artifact)
+        .fetch_one(&mut *tx)
+        .await?;
         // The digests are unique (`shape` sorts and dedups them) and the table's key is the
         // tenant and the digest, so the count is the number of named documents stored.
         if usize::try_from(documents).ok() != Some(digests.len()) {
             return Ok(Outcome::DocumentNotStored);
+        }
+        // Every named document of an actuator test is marked, and none of another kind's: the
+        // agent runs the document of the variant it identifies, so one that disagreed would
+        // make the job's fate depend on the vehicle (ADR-558).
+        let expected_marked = if spec.kind == Kind::ActuatorTest {
+            documents
+        } else {
+            0
+        };
+        if marked != expected_marked {
+            return Ok(Outcome::ActuatorTestMismatch);
         }
         if !artifact_stored {
             return Ok(Outcome::ArtifactNotStored);
@@ -1020,7 +1058,8 @@ impl Inner {
         spec: &Spec,
         key_id: &str,
     ) -> Result<(Facts, bool, i64), sqlx::Error> {
-        let (worker, found, unrevoked, allowed, active, now_ms): (
+        let (worker, actuator_tester, found, unrevoked, allowed, active, now_ms): (
+            bool,
             bool,
             bool,
             bool,
@@ -1031,6 +1070,9 @@ impl Inner {
             "SELECT ",
             db::worker_unscoped!(),
             ", \
+               EXISTS (SELECT 1 FROM operator_roles r WHERE r.tenant_id = $1::uuid \
+                       AND r.operator_id = $2::uuid AND r.role = 'actuatorTester' \
+                       AND r.scope = '{}'::jsonb), \
                EXISTS (SELECT 1 FROM agents a WHERE a.id = $3::uuid AND a.tenant_id = $1::uuid), \
                EXISTS (SELECT 1 FROM agents a WHERE a.id = $3::uuid AND a.tenant_id = $1::uuid \
                        AND a.revoked_at IS NULL), \
@@ -1049,6 +1091,7 @@ impl Inner {
         Ok((
             Facts {
                 worker,
+                actuator_tester,
                 agent_found: found,
                 agent_unrevoked: unrevoked,
                 allowed,
@@ -1260,7 +1303,7 @@ mod tests {
 
     // R5
     #[test]
-    fn only_acquire_and_write_settings_are_created_and_the_others_are_not_supported() {
+    fn the_three_kinds_the_route_creates_are_read_and_the_others_are_not_supported() {
         assert_eq!(
             shaped(&serde_json::json!({"kind": "acquire"}))
                 .unwrap()
@@ -1272,6 +1315,12 @@ mod tests {
                 .unwrap()
                 .kind,
             Kind::WriteSettings
+        );
+        assert_eq!(
+            shaped(&serde_json::json!({"kind": "actuatorTest"}))
+                .unwrap()
+                .kind,
+            Kind::ActuatorTest
         );
         for kind in [
             "monitorSession",
@@ -1659,8 +1708,10 @@ mod tests {
 
     #[test]
     fn permission_fails_on_the_first_missing_fact_in_the_order_role_agent_allow_list() {
+        let authorize = |facts| authorize(Kind::Acquire, facts);
         let all = Facts {
             worker: true,
+            actuator_tester: false,
             agent_found: true,
             agent_unrevoked: true,
             allowed: true,
@@ -1668,6 +1719,7 @@ mod tests {
         assert_eq!(authorize(all), Ok(()));
         let none = Facts {
             worker: false,
+            actuator_tester: false,
             agent_found: false,
             agent_unrevoked: false,
             allowed: false,
@@ -1694,6 +1746,37 @@ mod tests {
                 ..all
             }),
             Err(Denial::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn an_actuator_test_needs_both_roles_and_the_other_kinds_only_worker() {
+        let facts = Facts {
+            worker: true,
+            actuator_tester: false,
+            agent_found: true,
+            agent_unrevoked: true,
+            allowed: true,
+        };
+        assert_eq!(
+            authorize(Kind::ActuatorTest, facts),
+            Err(Denial::NotActuatorTester)
+        );
+        assert_eq!(authorize(Kind::WriteSettings, facts), Ok(()));
+        let both = Facts {
+            actuator_tester: true,
+            ..facts
+        };
+        assert_eq!(authorize(Kind::ActuatorTest, both), Ok(()));
+        assert_eq!(
+            authorize(
+                Kind::ActuatorTest,
+                Facts {
+                    worker: false,
+                    ..both
+                }
+            ),
+            Err(Denial::NotWorker)
         );
     }
 
@@ -1762,5 +1845,6 @@ mod tests {
     fn each_kind_has_its_lock_allowance() {
         assert_eq!(Kind::Acquire.lock_secs(), 600);
         assert_eq!(Kind::WriteSettings.lock_secs(), 1800);
+        assert_eq!(Kind::ActuatorTest.lock_secs(), 1800);
     }
 }

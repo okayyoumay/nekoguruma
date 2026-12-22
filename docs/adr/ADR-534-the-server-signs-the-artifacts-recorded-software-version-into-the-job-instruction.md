@@ -1,7 +1,7 @@
 # ADR-534: The Server Signs the Artifact's Recorded Software Version into the Job Instruction
 
 **Date:** 2026-12-12
-**Status:** Accepted
+**Status:** Accepted (its layout version 2 replaced by version 3, which adds the kind actuatorTest, ADR-560)
 **Affects:** `shared-proto` (`instruction.rs`), `server` (`jobs.rs`, migration 0020), `agent`
 (`intake.rs`), `api/openapi.yaml`, `api/asyncapi.yaml`, `db/README.md`, design 11.1 and 11.2;
 details ADR-268's consequence on the instruction's form; replaces ADR-461 items 2 and 4's body

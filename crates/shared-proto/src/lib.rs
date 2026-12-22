@@ -74,6 +74,8 @@ pub enum JobKind {
     Reprogram,
     /// Vehicle identification (design 16.3, ADR-327).
     Identify,
+    /// A procedure its author declares an actuator test (design 5.1, ADR-558).
+    ActuatorTest,
 }
 
 // ---------------------------------------------------------------- Events

@@ -10,8 +10,8 @@
 
 use std::sync::Arc;
 
-use diag_ir::Program;
 use diag_ir::declaration::{EcuVariant, LoadError, load_ecu_document};
+use diag_ir::{ProcedureDecodeError, Program};
 use sha2::Digest;
 
 /// A variant's document, checked once by [`load_ecu_document`] and shared by the runs of a
@@ -29,7 +29,7 @@ pub enum DocumentError {
     #[error("the document carries no procedure")]
     NoProcedure,
     #[error("the document's procedure is not an IR program: {0}")]
-    Procedure(#[from] postcard::Error),
+    Procedure(#[source] postcard::Error),
     #[error("the document's procedure has {0} bytes after its program")]
     TrailingBytes(usize),
 }
@@ -49,11 +49,10 @@ impl JobDocument {
             .document()
             .procedure()
             .ok_or(DocumentError::NoProcedure)?;
-        let (program, rest) = postcard::take_from_bytes(procedure.bytes())?;
-        if !rest.is_empty() {
-            return Err(DocumentError::TrailingBytes(rest.len()));
-        }
-        Ok(program)
+        Program::from_procedure(procedure.bytes()).map_err(|error| match error {
+            ProcedureDecodeError::Decode(cause) => DocumentError::Procedure(cause),
+            ProcedureDecodeError::TrailingBytes(extra) => DocumentError::TrailingBytes(extra),
+        })
     }
 
     /// The SHA-256 of the document's bytes, which the communication log's header names it by

@@ -690,6 +690,24 @@ async fn a_program_instruction_naming_other_than_one_document_is_refused_before_
     assert_eq!(rig.vcis.found.load(Ordering::SeqCst), 0);
 }
 
+/// An actuator test is refused before anything is fetched: no VCI is looked up and no lock is
+/// taken, so nothing reaches the vehicle, also with a document that loads and only reads.
+#[tokio::test(start_paused = true)]
+async fn an_actuator_test_is_refused_and_nothing_is_sent() {
+    let rig = Rig::new();
+    let read = reading_document();
+    rig.objects.has(&read);
+    rig.deliver(&Spec::new(1, JobKind::ActuatorTest, &[&read]))
+        .await;
+    assert_eq!(
+        rig.ended(1).await,
+        state("failed", Some("instructionRejected"))
+    );
+    assert!(rig.objects.fetches().is_empty());
+    assert_eq!(rig.vcis.found.load(Ordering::SeqCst), 0);
+    assert!(!rig.locks_taken());
+}
+
 /// Without a plan hash, or with a plan source that has no plan (the production agent's), an
 /// identification instruction is refused before anything is fetched.
 #[tokio::test(start_paused = true)]

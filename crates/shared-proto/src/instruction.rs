@@ -16,7 +16,7 @@ use crate::{AgentId, JobId, JobKind, VciId, Vin};
 use serde::{Deserialize, Serialize};
 
 /// The layout version this crate writes and the only one it reads.
-pub const INSTRUCTION_VERSION: u32 = 2;
+pub const INSTRUCTION_VERSION: u32 = 3;
 
 /// Longest instruction payload, in bytes (64 KiB), the same bound as the envelope's.
 pub const MAX_INSTRUCTION_LEN: usize = 64 * 1024;
@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn the_body_has_the_documented_layout() {
         let i = JobInstruction {
-            version: 2,
+            version: 3,
             job_id: JobId(JOB.to_owned()),
             ownership_generation: 300,
             agent_id: AgentId("a".to_owned()),
@@ -263,7 +263,7 @@ mod tests {
             issued_at: 5,
             start_deadline: 6,
         };
-        let mut want = vec![0x02, 36];
+        let mut want = vec![0x03, 36];
         want.extend(JOB.as_bytes());
         want.extend([0xac, 0x02]); // 300 as a varint
         want.extend([1, b'a', 1, b'o']);
@@ -297,13 +297,17 @@ mod tests {
     }
 
     #[test]
-    fn a_version_1_instruction_is_refused_as_unsupported() {
-        let mut bytes = base().encode().unwrap();
-        bytes[0] = 1;
-        assert_eq!(
-            JobInstruction::decode(&bytes),
-            Err(InstructionError::UnsupportedVersion { found: 1 })
-        );
+    fn an_earlier_version_instruction_is_refused_as_unsupported() {
+        for earlier in [1, 2] {
+            let mut bytes = base().encode().unwrap();
+            bytes[0] = earlier;
+            assert_eq!(
+                JobInstruction::decode(&bytes),
+                Err(InstructionError::UnsupportedVersion {
+                    found: u32::from(earlier)
+                })
+            );
+        }
     }
 
     #[test]
@@ -413,18 +417,18 @@ mod tests {
     #[test]
     fn an_unknown_version_is_refused_before_the_rest_is_read() {
         let mut bytes = base().encode().unwrap();
-        bytes[0] = 3;
+        bytes[0] = 4;
         assert_eq!(
             JobInstruction::decode(&bytes),
-            Err(InstructionError::UnsupportedVersion { found: 3 })
+            Err(InstructionError::UnsupportedVersion { found: 4 })
         );
         // Even when what follows the version is not an instruction at all.
         assert_eq!(
-            JobInstruction::decode(&[3, 0xff]),
-            Err(InstructionError::UnsupportedVersion { found: 3 })
+            JobInstruction::decode(&[4, 0xff]),
+            Err(InstructionError::UnsupportedVersion { found: 4 })
         );
         let mut v = base();
-        v.version = 3;
+        v.version = 4;
         v.encode().unwrap_err();
     }
 
@@ -535,7 +539,7 @@ mod tests {
         // The kind follows the version, the job ID, the generation and two strings.
         let at = 1 + 1 + JOB_ID_LEN + 1 + (1 + 7) + (1 + 2);
         assert_eq!(bytes[at], 3, "RunSequence");
-        bytes[at] = 7;
+        bytes[at] = 8;
         assert!(matches!(
             JobInstruction::decode(&bytes),
             Err(InstructionError::Format(_))
@@ -552,6 +556,7 @@ mod tests {
             JobKind::WriteSettings,
             JobKind::Reprogram,
             JobKind::Identify,
+            JobKind::ActuatorTest,
         ] {
             let mut i = base();
             i.kind = kind;

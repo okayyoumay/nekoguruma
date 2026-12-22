@@ -51,6 +51,28 @@ fn encoded(variant: EcuVariantT, procedure: Vec<u8>) -> Vec<u8> {
     encode_ecu_document(&document)
 }
 
+/// A valid document whose procedure program is, or is not, marked as an actuator test.
+pub(crate) fn procedure_doc(tag: &str, actuator_test: bool) -> Vec<u8> {
+    let program = diag_ir::Program {
+        schema_version: IR_SCHEMA_VERSION,
+        code: Vec::new(),
+        constants: Vec::new(),
+        sections: Vec::new(),
+        source_map: Vec::new(),
+        identity: Default::default(),
+        preconditions: Default::default(),
+        flash: Vec::new(),
+        targets: Vec::new(),
+        actuator_test,
+    };
+    let mut variant = EcuVariantT::default();
+    variant.short_name = Some(format!("Procedure {tag}"));
+    encoded(
+        variant,
+        postcard::to_allocvec(&program).expect("an empty program encodes"),
+    )
+}
+
 /// A valid document of exactly `total` bytes: its procedure part is padded until it fits.
 pub(crate) fn document_of(total: usize) -> Vec<u8> {
     let mut variant = EcuVariantT::default();
@@ -969,6 +991,36 @@ async fn no_row_without_a_read_back() {
 
 // ---------------------------------------------------------------------------------------------
 // The record (R17 to R22)
+
+// ADR-558: the row holds the program's actuator-test mark. A document whose procedure is not a
+// program is stored as before, without the mark.
+#[tokio::test]
+async fn a_stored_document_records_its_programs_actuator_test_mark() {
+    let lab = Lab::new(With::Fake).await;
+    let mut variant = EcuVariantT::default();
+    variant.short_name = Some("Opaque".to_owned());
+    for (what, bytes, marked) in [
+        ("marked", procedure_doc("marked", true), "true"),
+        ("unmarked", procedure_doc("unmarked", false), "false"),
+        ("an empty procedure", doc("empty"), "false"),
+        (
+            "bytes that are no program",
+            encoded(variant, vec![7; 32]),
+            "false",
+        ),
+    ] {
+        let name = document_name(&bytes);
+        stored(&lab.store(&bytes).await, 201, &name, what);
+        let recorded = lab
+            .fx
+            .sql(&format!(
+                "SELECT actuator_test FROM ir_documents WHERE digest = '{name}'"
+            ))
+            .await;
+        assert_eq!(recorded, marked, "{what}");
+    }
+    lab.finish().await;
+}
 
 // R17
 #[tokio::test]

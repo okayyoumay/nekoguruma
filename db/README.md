@@ -23,6 +23,9 @@ failed job (design 5.6, ADR-475, ADR-481).
 `migrations/0011_default_partitions.sql` gives `change_feed` and `audit_log` a default partition, so
 their first insert no longer fails for want of a partition.
 `migrations/0012_confirmation_defaults.sql` adds `confirmation_defaults` and seeds it (design 6.3, ADR-488).
+`migrations/0021_actuator_test.sql` adds the job kind `actuatorTest`, the role `actuatorTester`,
+the kind's row of `confirmation_defaults` and `ir_documents.actuator_test` (design 5.1, 6.3, 6.8,
+ADR-558).
 
 ## How migrations are applied
 
@@ -173,6 +176,12 @@ guard is the one-directional check across the three (the upload route's insert d
 `ir_documents`). An insert writes a `documentStored` row of `audit_log` in the same transaction;
 `ir_documents` records no importer.
 
+**IR documents: `ir_documents.actuator_test` (migration 0021, ADR-558)**
+Whether the document's procedure program declares itself an actuator test, read when the document
+is stored. It is false for a document with no program that reads, and for the rows stored before
+the column. Job creation refuses (422, `ACTUATOR_TEST_MISMATCH`) an `actuatorTest` job that names
+a document without the mark, and a job of another kind that names one with it.
+
 **Do not store raw data bodies in the DB**
 `dataset_chunks` holds only object storage keys and hashes.
 A `storage_key` column holds the key the object store issued (`begin()`), a lowercase version 4
@@ -253,6 +262,7 @@ the kind (the column has no default; no migration is needed):
 |---|---|
 | `acquire` | 600 seconds |
 | `writeSettings` | 1800 seconds |
+| `actuatorTest` | 1800 seconds |
 
 The job row keeps the same time as `run_until` (migration 0017), for a job without a VIN too: the
 expiry task ends a `received` job whose delivery was acknowledged only once `run_until` has
@@ -322,13 +332,14 @@ in that range, so those rows are moved out of it before the range partition is a
 - Seed data (ADR-488). `confirmation_defaults (kind, level)` is product-wide (no tenant ID) and
   holds the default confirmation level of each job kind (design 6.3, 5.1): `acquire`,
   `monitorSession` and `monitorCapture` are `notifyOnly`, `runSequence` and `writeSettings`
-  are `gracePeriod`, `reprogram` is `onSiteApproval`. `identify` has no row, since no route creates
+  are `gracePeriod`, `reprogram` and `actuatorTest` are `onSiteApproval`. `identify` has no row, since no route creates
   it. A job creation reads its level here and fails without a row. The design's row for a firmware
   write to an unattended device is an agent-side condition and not a kind, so it is not seeded.
   Organization and per-agent policies may only tighten these defaults (a later item).
 - Roles stay the `CHECK` list on `operator_roles.role` and are not a table (ADR-488). Their
   meaning (design 6.8, axis 1): `viewer` views acquired data; `worker` is the Operator role
   (acquisition, configuration value writes, work records); `reprogrammer` writes ECU firmware;
+  `actuatorTester` runs actuator tests, held in addition to `worker` (ADR-558);
   `remote` executes while not on site (with the agent's own remote permission); `approver` is the
   approving side of two-person approval; `admin` publishes artifacts, sets policy, registers
   agents, fetches agents' operational logs, raises an agent's log level for a while and reads

@@ -2649,3 +2649,106 @@ async fn a_document_stored_through_the_route_can_be_named_by_a_job() {
     );
     lab.finish().await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Actuator tests (ADR-558)
+
+/// Stores a procedure document through the route, marked as an actuator test or not; its digest.
+async fn store_procedure(lab: &Lab, cookie: &str, tag: &str, marked: bool) -> String {
+    let bytes = crate::documents::procedure_doc(tag, marked);
+    let r = ngr_server_harness::http::put_document(lab.addr(), cookie, &bytes).await;
+    assert_eq!(r.status, 201, "{} {}", r.head, r.body);
+    ngr_server_harness::http::document_name(&bytes)
+}
+
+/// Gives the user `name` of the local tenant the role, with the scope.
+async fn grant(lab: &Lab, name: &str, role: &str, scope: &str) {
+    lab.exec(&format!(
+        "INSERT INTO operator_roles (tenant_id, operator_id, role, scope) \
+         SELECT tenant_id, id, '{role}', '{scope}'::jsonb FROM operators WHERE subject = '{name}'"
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn an_actuator_test_needs_the_actuator_tester_role_beside_the_worker_role() {
+    let (logs, _guard) = capture();
+    let lab = Lab::new().await;
+    let cookie = lab.login("alice").await;
+    let marked = store_procedure(&lab, &cookie, "marked", true).await;
+    let body = lab.body(&json!({ "kind": "actuatorTest", "vin": VIN, "irDigests": [marked] }));
+
+    let r = lab.post(&cookie, "k", &body).await;
+    assert_problem(&r, 403, "a worker only");
+    // The role is judged before what the job names.
+    let unstored = lab.body(&json!({ "kind": "actuatorTest", "irDigests": [DIGEST_C] }));
+    let other = lab.post(&cookie, "k-unstored", &unstored).await;
+    assert_eq!(normalized(&other), normalized(&r), "one 403");
+    assert!(
+        logs.text().contains("not_actuator_tester"),
+        "{}",
+        logs.text()
+    );
+    // A scoped grant is not enough, as for the worker role.
+    grant(&lab, "alice", "actuatorTester", r#"{"oem":["X"]}"#).await;
+    assert_problem(&lab.post(&cookie, "k", &body).await, 403, "scoped");
+    // The role does not replace the worker role.
+    lab.user("tester", &["actuatorTester"]).await;
+    let tester = lab.login("tester").await;
+    assert_problem(
+        &lab.post(&tester, "k-t", &body).await,
+        403,
+        "no worker role",
+    );
+    lab.assert_jobs(0, "refusals").await;
+
+    lab.exec("UPDATE operator_roles SET scope = '{}'::jsonb WHERE role = 'actuatorTester'")
+        .await;
+    let r = lab.post(&cookie, "k", &body).await;
+    let id = job_id(&r);
+    assert_eq!(json(&r)["kind"], "actuatorTest");
+    assert_eq!(json(&r)["confirmation"]["level"], "onSiteApproval");
+    assert_eq!(
+        lab.field(&id, "concat_ws('|', kind, confirmation_level)")
+            .await,
+        "actuatorTest|onSiteApproval"
+    );
+    assert_eq!(lab.instruction(&id).await.kind, JobKind::ActuatorTest);
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn a_job_whose_kind_disagrees_with_a_documents_actuator_test_mark_is_a_422() {
+    let lab = Lab::new().await;
+    let cookie = lab.login("alice").await;
+    grant(&lab, "alice", "actuatorTester", "{}").await;
+    let marked = store_procedure(&lab, &cookie, "marked", true).await;
+    let unmarked = store_procedure(&lab, &cookie, "unmarked", false).await;
+    for (what, kind, digests) in [
+        ("an unmarked document", "actuatorTest", vec![&unmarked]),
+        (
+            "one of two unmarked",
+            "actuatorTest",
+            vec![&marked, &unmarked],
+        ),
+        ("a marked document to acquire", "acquire", vec![&marked]),
+        ("a marked document to write", "writeSettings", vec![&marked]),
+        ("one of two marked", "acquire", vec![&unmarked, &marked]),
+    ] {
+        let body = lab.body(&json!({ "kind": kind, "vin": VIN, "irDigests": digests }));
+        let r = lab.post(&cookie, "k", &body).await;
+        assert_problem(&r, 422, what);
+        assert_eq!(json(&r)["code"], "ACTUATOR_TEST_MISMATCH", "{what}");
+        lab.assert_jobs(0, what).await;
+        lab.assert_audits(0, what).await;
+    }
+    // A document that is not stored is reported as that, whatever the others' marks.
+    let body = lab.body(&json!({ "irDigests": [marked, DIGEST_C] }));
+    let r = lab.post(&cookie, "k", &body).await;
+    assert_problem(&r, 422, "not stored");
+    assert_eq!(json(&r)["code"], "DOCUMENT_NOT_STORED");
+    // The key stays unbound.
+    let body = lab.body(&json!({ "kind": "actuatorTest", "irDigests": [marked] }));
+    job_id(&lab.post(&cookie, "k", &body).await);
+    lab.finish().await;
+}

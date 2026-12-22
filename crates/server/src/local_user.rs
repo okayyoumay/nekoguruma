@@ -30,13 +30,14 @@ pub const LOCAL_TENANT_ID: &str = "4e475200-0000-4000-8000-000000000001";
 pub const LOCAL_TENANT_NAME: &str = "local";
 
 /// The roles `operator_roles.role` accepts. A test pins this list to the migration's CHECK.
-pub const ROLES: [&str; 6] = [
+pub const ROLES: [&str; 7] = [
     "viewer",
     "worker",
     "reprogrammer",
     "remote",
     "approver",
     "admin",
+    "actuatorTester",
 ];
 
 /// The shortest password `user add` and `user set-password` accept, in Unicode scalar values.

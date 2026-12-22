@@ -595,8 +595,8 @@ ngr-server user disable --config <file> --username alice
 
 - The flags come in any order, each at most once except `--role`. The username is 1 to 64 of
   `a-z`, `0-9`, `.`, `_`, `@` and `-`; the display name is 1 to 128 characters without control
-  characters; a role is one of `viewer`, `worker`, `reprogrammer`, `remote`, `approver` and
-  `admin`, each at most once, and no role is given implicitly. Anything else is exit 2 with the
+  characters; a role is one of `viewer`, `worker`, `reprogrammer`, `remote`, `approver`, `admin` and
+  `actuatorTester`, each at most once, and no role is given implicitly. Anything else is exit 2 with the
   usage text, before standard input or the database is touched. The configuration path is taken
   as given, as for `registration-code`: a path need not be UTF-8.
 - `add` and `set-password` read the password from standard input, never from an argument. A
@@ -670,7 +670,7 @@ ngr-server user disable --config <file> --username alice
   exactly one `Idempotency-Key` of 1 to 128 bytes, each a visible ASCII character, compared as
   bytes (400); the JSON (one object of the eleven `JobRequest` names, each at most once, none
   null, of the right type, nothing after it: 400); the values (400); then one transaction.
-- **The values.** `kind` is `acquire` or `writeSettings` (the other five kinds are 400 "not
+- **The values.** `kind` is `acquire`, `writeSettings` or `actuatorTest` (the other five kinds are 400 "not
   supported"); `agentId` a lowercase hyphenated UUID; `vciId` 1 to 1024 bytes without a control
   character; `vin`, when present, well-formed (the agent's rule, `shared_proto::is_well_formed_vin`);
   `irDigests` 1 to 128 entries of 64 lowercase hex digits, in any order and with repeats (stored
@@ -687,22 +687,26 @@ ngr-server user disable --config <file> --username alice
   `(tenant, key)`: when it exists, the same operator with an equal request hash is answered with
   the stored job (202), any other request with 422 and no data of the job, whatever the
   caller's permission (the key is judged before the permission). (b) One read of the permission:
-  the role `worker` with an empty scope, an agent row of the session's tenant that is unrevoked,
+  the role `worker` with an empty scope (and, for an `actuatorTest` job, the role
+  `actuatorTester` with an empty scope, ADR-558), an agent row of the session's tenant that is unrevoked,
   an allow-list row, and whether the process's key is the active `instruction_keys` row, with
-  the database's clock (the second is rounded down). A refusal is one 403 document; the reason (`not_worker`, `agent_unknown`,
+  the database's clock (the second is rounded down). A refusal is one 403 document; the reason (`not_worker`, `not_actuator_tester`,
+  `agent_unknown`,
   `agent_revoked`, `not_allowed`) goes to the log through its own gate. Then the deadline's
   bounds, when the request names one, against the issue time (the floor of this read's second):
   60 to 86400 seconds after it, both inclusive, else 422 with the Problem `code`
   `START_DEADLINE_OUT_OF_BOUNDS` (nothing written, the key unbound, no audit row, no lock). Then
   one read of what the job names (ADR-501): every named IR digest must have an `ir_documents` row
-  of the session's tenant, else 422 with the `code` `DOCUMENT_NOT_STORED`, and the artifact digest,
+  of the session's tenant, else 422 with the `code` `DOCUMENT_NOT_STORED`, then each row's `actuator_test` mark must
+  agree with the kind (every document marked for `actuatorTest`, none for another kind), else
+  422 with `ACTUATOR_TEST_MISMATCH` (ADR-558), and the artifact digest,
   when present, an `artifacts` row of the tenant, else 422 with `ARTIFACT_NOT_STORED`, and that
   row's `software_version`, else 422 with `ARTIFACT_VERSION_NOT_RECORDED` (ADR-534); the
   documents are judged first, then the artifact's row, then its version, the problem names no
   digest, nothing is written and the key stays unbound. The read takes no row lock, since nothing deletes those rows. A key that is not the
   active one is 503 and one logged error, judged after these. (c) The kind's confirmation level is read from
   `confirmation_defaults` (ADR-488); a kind without a row is 500 and nothing is signed or
-  written. The ID (UUIDv7 from the database's milliseconds and ten random bytes) and the instruction (layout version 2, generation 1, the session's operator, the
+  written. The ID (UUIDv7 from the database's milliseconds and ten random bytes) and the instruction (layout version 3, generation 1, the session's operator, the
   sorted unique hashes, the artifact's recorded software version as its bytes when the job names
   an artifact, no plan, issued at the database's second, start deadline the request's
   second or, with none, 900 seconds later) are sealed; a signer's failure is 500 and nothing is written. (d) `INSERT ... ON
@@ -720,7 +724,7 @@ ngr-server user disable --config <file> --username alice
 - **The row and the answer.** The row holds the signed bytes, the key's ID, the sorted hashes as
   hex (`ir_digests`), the confirmation level (read in the same transaction from
   `confirmation_defaults` for the kind, step (c), ADR-488: `notifyOnly` for `acquire`,
-  `gracePeriod` for `writeSettings` as seeded, recorded and not enforced) and `request_hash`: SHA-256 over a tagged, length-prefixed
+  `gracePeriod` for `writeSettings` and `onSiteApproval` for `actuatorTest` as seeded, recorded and not enforced) and `request_hash`: SHA-256 over a tagged, length-prefixed
   encoding of the normalized request (kind, agent, VCI, VIN, hashes, artifact, and, only when the
   request names one, the name `startDeadline` and its normalized seconds, so that a request
   without it hashes as before and another deadline, or the field added or dropped, is another
@@ -736,7 +740,7 @@ ngr-server user disable --config <file> --username alice
   live lock of another job, and the transaction rolls back (no job row, the key unbound) and
   answers 409 with a Problem whose `code` is `VEHICLE_LOCKED` and which names no holder, expiry
   or VIN. The row's `expires_at` is the instruction's start deadline (at most 24 hours after the
-  issue time) plus `Kind::lock_secs` (acquire 600 s, writeSettings 1800 s). The replace condition reads only the lock row, so a
+  issue time) plus `Kind::lock_secs` (acquire 600 s, writeSettings and actuatorTest 1800 s). The replace condition reads only the lock row, so a
   concurrent take of the same VIN waits for the other transaction and re-checks the row it left;
   a wait past the 5 second lock timeout is 503. A replay answers 202 before any lock is read,
   and a job with no VIN takes no lock. The take comes before the agent and key locks, so its wait
@@ -966,7 +970,10 @@ store set after the router is built does not reach it; its slots and log gates a
   with no parse, no store call and no write. Otherwise `load_ecu_document` must accept the body
   and its metadata must be within bounds (`INVALID_IR_DOCUMENT`, 400): a variant with a name, every
   text at most 256 bytes without a control character, at most 1024 part numbers and 1024 software
-  versions. Then, with no transaction open, `begin`, `put_part` (part 1) and `complete`, which
+  versions. The row also records whether the procedure program declares itself an actuator test
+  (`actuator_test`, ADR-558); the loader treats the procedure as opaque bytes, so a document
+  whose procedure is absent or does not decode as a program is stored without the mark. Then, with
+  no transaction open, `begin`, `put_part` (part 1) and `complete`, which
   reads the object back. A store failure up to there is 503 (500 for `Random`) and deletes the
   object, best effort. Last, one transaction inserts the row (`extension_id` NULL) with
   `ON CONFLICT (tenant_id, digest) DO NOTHING`, guarded by `NOT EXISTS` on the key in `artifacts`,

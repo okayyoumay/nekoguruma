@@ -600,6 +600,7 @@ async fn job_creation_columns_replace_the_digest_and_the_kind_check_allows_ident
         "writeSettings",
         "reprogram",
         "identify",
+        "actuatorTest",
     ] {
         sqlx::query(sqlx::AssertSqlSafe(job_insert(kind, "", "")))
             .execute(&pool)
@@ -746,10 +747,10 @@ async fn audit_log_and_change_feed_take_rows_of_any_time_in_their_default_partit
     db::close(&pool).await;
 }
 
-// Migration 0012: a fresh database holds exactly the six seeded defaults, and the CHECKs refuse a
+// Migrations 0012 and 0021: a fresh database holds exactly the seeded defaults, and the CHECKs refuse a
 // kind or level outside the lists.
 #[tokio::test]
-async fn confirmation_defaults_hold_the_six_seeded_rows_and_refuse_an_unknown_kind_or_level() {
+async fn confirmation_defaults_hold_the_seeded_rows_and_refuse_an_unknown_kind_or_level() {
     let pg = TestPostgres::start();
     let pool = pg.pool();
     db::migrate_with(&pool, &db::MIGRATOR, Duration::from_secs(30))
@@ -761,7 +762,7 @@ async fn confirmation_defaults_hold_the_six_seeded_rows_and_refuse_an_unknown_ki
              FROM confirmation_defaults"
         )
         .await,
-        "acquire=notifyOnly,monitorCapture=notifyOnly,monitorSession=notifyOnly,\
+        "acquire=notifyOnly,actuatorTest=onSiteApproval,monitorCapture=notifyOnly,monitorSession=notifyOnly,\
          reprogram=onSiteApproval,runSequence=gracePeriod,writeSettings=gracePeriod"
     );
     for (sql, what) in [
@@ -788,7 +789,7 @@ async fn confirmation_defaults_hold_the_six_seeded_rows_and_refuse_an_unknown_ki
     assert_eq!(
         pg.scalar("SELECT count(*) FROM confirmation_defaults")
             .await,
-        "6"
+        "7"
     );
     db::close(&pool).await;
 }

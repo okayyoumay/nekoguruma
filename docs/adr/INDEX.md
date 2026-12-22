@@ -548,7 +548,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-556](ADR-556-dependabot-auto-merge-runs-on-pull-request-with-raised-permissions.md) | Dependabot Auto-Merge Runs on `pull_request` With Raised Permissions | Accepted | `.github/workflows/dependabot-auto-merge.yml`, `.github/instructions/ci.instructions.md`; revises ADR-248 item 3 |
 | [ADR-557](ADR-557-a-jobs-result-is-a-record-kind-and-its-objects-go-with-it-by-retention-or-vin-deletion.md) | A Job's Result Is a Record Kind, and Its Objects Go With It by Retention or VIN Deletion | Accepted | design 4.3, `crates/server`, `db/README.md` |
 | [ADR-558](ADR-558-an-actuator-test-is-a-job-kind-of-its-own-with-on-site-approval-and-a-role-of-its-own.md) | An Actuator Test Is a Job Kind of Its Own, With On-Site Approval and a Role of Its Own | Accepted (its on-site approval reaches the agent over loopback, ADR-559) | design 5.1, 6.3, 6.8, `db/migrations`, `crates/server`, `crates/agent`, `crates/diag-frontend`, `crates/diag-ir` |
-| [ADR-559](ADR-559-on-site-approval-reaches-the-agent-over-a-loopback-listener-open-only-while-a-job-waits-for-it.md) | On-Site Approval Reaches the Agent Over a Loopback Listener Open Only While a Job Waits for It | Accepted | design principle 2, 5.7.1, 6.3, 6.8, `crates/agent`, `crates/server`, Web UI |
+| [ADR-559](ADR-559-on-site-approval-reaches-the-agent-over-a-loopback-listener-open-only-while-a-job-waits-for-it.md) | On-Site Approval Reaches the Agent Over a Loopback Listener Open Only While a Job Waits for It | Accepted | design 2, 3.1, 3.3, 5.2, 5.7.1, 6.3, 6.6, 6.8, 11.1, 16.3, `docs/glossary.md`, `api/asyncapi.yaml`, `crates/agent`, `crates/server`, Web UI |
 
 ## Status Legend
 

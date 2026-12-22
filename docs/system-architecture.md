@@ -44,7 +44,7 @@ D-PDU API and J2534 terms used by the worker crates are defined in `glossary.md`
 | R14 | Support ODX / OTX. The supply format must be replaceable, and proprietary formats (CSV tables + scripts, etc.) must also be supported. D-Server (MCD-3D) is out of scope |
 | R15 | Implement as a framework. VCI-specific items and target vehicle/ECU definitions can be added freely without redistributing the core |
 | R16 | Pre-fetched jobs can be started offline, and read-only diagnosis runs offline from a signed kit on any vehicle (5.7.2). However, operations requiring seed/key need to be online |
-| R17 | The UI is usable offline (PWA caching, plus a local connection allowed only when offline) |
+| R17 | The UI is usable offline (PWA caching, plus a local connection allowed only when offline, and for on-site approval, ADR-559) |
 | R18 | Any interval during monitoring can be committed as acquired data by an after-the-fact operation |
 | R19 | A single monitoring session can be subscribed to from multiple browsers |
 | R20 | The UI provides a framework part and a reference implementation; business-specific screens and supported screen sizes are defined by the user |
@@ -67,7 +67,7 @@ D-PDU API and J2534 terms used by the worker crates are defined in `glossary.md`
 
 ## 2. Overall Architecture
 
-A **server-relay architecture** is adopted. Operations are performed in a web app (PWA) in an ordinary browser, and a resident agent with almost no UI is deployed on the device to which the VCI is connected. The agent maintains a persistent outbound connection to the server, and receives and executes jobs. Only when offline does the browser connect locally to the agent from cached screens (5.7.1).
+A **server-relay architecture** is adopted. Operations are performed in a web app (PWA) in an ordinary browser, and a resident agent with almost no UI is deployed on the device to which the VCI is connected. The agent maintains a persistent outbound connection to the server, and receives and executes jobs. The browser connects locally to the agent only when offline, from cached screens (5.7.1), and to give the on-site approval of a job that waits for it (6.3, ADR-559).
 
 ```mermaid
 flowchart TB
@@ -101,7 +101,7 @@ flowchart TB
     GW <-->|"WSS control"| AG
     OBJ <-->|"HTTPS data"| AG
     U <-.->|"WebRTC direct, monitor display only"| AG
-    U <-.->|"Offline only<br/>local connection"| AG
+    U <-.->|"Local connection: offline,<br/>or on-site approval"| AG
     AG --> WK --> LIB --> DEV
 ```
 
@@ -128,6 +128,7 @@ This framework provides a UI framework and a reference implementation; business-
 - Storing received monitoring data in a ring buffer and drawing it to Canvas / WebGL with `requestAnimationFrame`. A capture operation turns any interval into acquired data (4.6)
 - Responding to HMI requests (confirmation, value input)
 - Caching app assets, job packages and the offline kit's procedure list as a PWA, and switching to a local connection to the agent by itself when offline (5.7.1, 5.7.2)
+- Giving the on-site approval of a waiting job from the browser on the agent's device, over the local connection (6.3, ADR-559)
 - Admin functions: ingesting and publishing artifacts and extension packages, policies, and managing who may use each agent
 
 ### 3.2 Server
@@ -149,8 +150,8 @@ This framework provides a UI framework and a reference implementation; business-
 - Resumable upload of acquired data
 - Write jobs: signature verification -> pre-check -> write -> read-back verification -> resume via journal
 - Monitoring: negotiating update intervals based on measurements and delivering frames, holding the ring buffer and capture (4.6)
-- Holding offline job packages and the offline kit, and listening locally when offline (5.7.1, 5.7.2)
-- Reporting status and `capabilities`, approvals and notifications in the system tray, self-update (on hold while a job is running)
+- Holding offline job packages and the offline kit, and listening locally when offline (5.7.1, 5.7.2) or while a job waits for on-site approval (6.3, ADR-559)
+- Reporting status and `capabilities`, notifications in the system tray (on-site approval is given in the browser, 6.8 axis 3, ADR-559), self-update (on hold while a job is running)
 
 Each device's operating mode is fixed to exactly one of "user mode" or "device mode."
 
@@ -320,7 +321,7 @@ Section 6.3 is authoritative for confirmation level definitions and defaults; th
 | Control | WSS (outbound, 443) at `/api/v1/agent/control` | Commands and events only. One connection per agent (below) |
 | Data | HTTPS, four routes under `/api/v1/agent/uploads` (ADR-493; the server serves all four; `ngr-agent connect` runs the agent's uploader over its upload ledger), and `POST /api/v1/agent/downloads` (ADR-497; the agent's `fetch` module uses it, not yet started by a job) | Resumable multipart upload of an object straight to the object store through presigned part URLs (ADR-493); a presigned GET of a job's IR document or artifact (ADR-497, 14.3) |
 | Monitoring | WebRTC DataChannel | No ordering guarantee, no retransmission. Second and later subscriptions go through the server (10.4) |
-| Offline operation | Loopback (HTTP / WebSocket) | Listens only while disconnected. Limited to starting pre-fetched jobs and offline-kit procedures and retrieving progress (5.7.1, 5.7.2) |
+| Offline operation and on-site approval | Loopback (HTTP / WebSocket) | Listens only while disconnected, limited to starting pre-fetched jobs and offline-kit procedures and retrieving progress (5.7.1, 5.7.2), or while a job waits for on-site approval, limited to that approval or refusal (6.3, ADR-559) |
 
 Channels are separated so that bulk transfers do not clog the control channel. Fallbacks such as long polling are provided for proxy environments; they are not part of the first control channel, and reuse its session token and messages when added (ADR-466).
 
@@ -452,10 +453,10 @@ The web UI shows in advance whether the target vehicle and operation can be star
 
 #### 5.7.1 UI Path While Offline
 
-Because the UI is a web app served by the server, the screen itself cannot be opened offline. The screen is made available through **PWA conversion (caching via Service Worker)**, and **only while offline does the browser connect locally to the agent**.
+Because the UI is a web app served by the server, the screen itself cannot be opened offline. The screen is made available through **PWA conversion (caching via Service Worker)**, and **only while offline does the browser connect locally to the agent**, apart from giving an on-site approval (below, ADR-559).
 
 - **Service Worker cache contents**: app assets, fetched job packages, IR, vehicle and ECU definitions
-- **Listener control**: The agent listens on loopback only while its connection to the server is down. When the connection is restored, it stops listening and returns to the normal server-mediated path
+- **Listener control**: For offline work, the agent listens on loopback only while its connection to the server is down. When the connection is restored, it stops listening for offline work and returns to the normal server-mediated path. The one other time it listens is while a job waits for on-site approval (below)
 - **Restricted operations**: Only starting pre-fetched jobs and offline-kit procedures (5.7.2) and retrieving progress. Creating new jobs, changing settings and adding extensions are not accepted
 - **Authentication**: An offline token is fetched together with the job package or the offline kit while online. Its validity period is kept short; a kit's token expires with the kit, at most 24 hours after its issue (5.7.2)
 - **Automatic switch**: The cached UI switches to the local connection on its own when the server cannot be reached and the agent's listener answers, shows that it is offline, and switches back when the server returns. A run started offline goes on to its end after the connection returns; the listener then accepts no new start (ADR-523 item 9)
@@ -464,9 +465,9 @@ Because the UI is a web app served by the server, the screen itself cannot be op
 - **Permission prompt**: Granting permission once for the PWA's origin is sufficient. This is covered as part of the installation instructions
 - **Result sync**: Execution results remain in the agent's journal and are synced via the Outbox once connectivity is restored. The browser is responsible only for display
 
-**On-site approval while online** uses the same loopback listener and the same checks, opened only while a job waits for on-site approval and accepting only its approval or refusal (6.3, ADR-559).
+**On-site approval while online** uses the same loopback listener and the same Origin, Host and CSRF checks, with an approval token (11.1) instead of the offline token. The listener opens only while a job waits for on-site approval and accepts only its approval or refusal (6.3, ADR-559).
 
-**Rationale for this exception**: The purpose of design principle 2 is to avoid the attack surface of a localhost listener and the permission prompt, and while offline there is no server-mediated alternative. The risk is contained by restricting accepted operations and limiting listening to disconnected periods only.
+**Rationale for this exception**: The purpose of design principle 2 is to avoid the attack surface of a localhost listener and the permission prompt, and while offline there is no server-mediated alternative. The risk is contained by restricting accepted operations and limiting listening to disconnected periods only. The same listener also opens for on-site approval (ADR-559), where the server path cannot substitute because it cannot show that the person is at the vehicle.
 
 If the decision is made to drop offline work from the requirements, this exception becomes unnecessary and is replaced operationally by providing mobile connectivity on site.
 
@@ -581,7 +582,7 @@ Restrictions are layered, separating those that depend on the server from those 
 |---|---|---|
 | Limiting the allowed-user list to the owner | Server | Can be bypassed |
 | Disabling remote permission | Agent | Effective |
-| Requiring on-site approval | Agent | Effective |
+| Requiring on-site approval | Agent | Effective, except that in M4 the compromised server's page can still give the approval from the device's browser while the listener is open (16.3, ADR-559) |
 | Explicit start | User | Effective |
 | Operator ID matching | Agent | Effective against a wrong allowed list or authorization; not against a holder of the instruction key, who chooses the operator field |
 
@@ -641,7 +642,7 @@ Allowed-user list, remote permission, operator ID matching, connection restricti
 
 **Axis 3: Per-job confirmation requirements (decided by both)**
 
-Confirmation level (6.3) and two-person approval. The server decides the requirements, and the agent determines whether on-site approval has been given. The approval comes from the browser on the agent's device over loopback, never through the server: the agent listens only while a job waits for on-site approval and accepts only that job's approval or refusal, with an approval token the server signed for the operator, the agent and the job; any operator on the agent's allowed-user list may give it, and the agent holds the job until then (ADR-559).
+Confirmation level (6.3) and two-person approval. The server decides the requirements, and the agent determines whether on-site approval has been given. The approval comes from the browser on the agent's device over loopback, never through the server: the agent listens only while a job waits for on-site approval and accepts only that job's approval or refusal, with an approval token the server signed for the operator, the agent and the job. The server issues the token only to an operator on the agent's allowed-user list (axis 2); the agent holds no such list (ADR-483) and checks the token's signature, operator, agent, job and expiry, and on the `personal` preset also that the operator is the registered owner, relying on the server's choice on `shared`. The agent holds the job until then (ADR-559).
 
 ---
 
@@ -1554,8 +1555,9 @@ Each signed object differs in what is guaranteed, the basis of trust and the rev
 | Extension packages (IR, screen definitions, message text) | System operator's distribution key | Root key installed with the agent, in the installation file (6.7) | Provenance (ingested under the operator's control and not tampered with) | Agent update |
 | Server answers to the agent (6.4, 14.4) | Server's instruction key | The same key, and the audience pinned at registration | That this answer, to this request, came from the server the agent registered with | Re-registration |
 | Job instructions | Server's instruction key | Key received at registration, checked against the server key ID the operator passed out of band (6.7, ADR-463) | Target VCI, vehicle, documents, expiry; the approval record from a later body version (body version 2 carries none, below) | Re-registration |
+| Approval tokens (on-site approval, 6.8) | Server's instruction key, under a domain tag of its own | The same key | The server's choice of operator for one job on one agent, for a short time (ADR-559) | Re-registration |
 
-**Job instruction format** (ADR-461): the server signs the exact bytes of the instruction's payload and the agent verifies them before it parses them. The delivered blob is a format byte (1), the SHA-256 fingerprint of the signing key's SPKI (32 bytes), the signature (64 bytes, low-S) and the payload; the signature is made under the tag `nekoguruma job instruction`, never the connection proof's. The format byte fixes the algorithm (ECDSA P-256 with SHA-256, ADR-459). The fingerprint only selects the key: the agent trusts the one key pinned at registration and compares the fingerprint with it. The payload is a postcard struct, `JobInstruction` in `shared-proto`, at most 64 KiB, whose first field is its version. Version 2, the only one the agent reads, holds the job ID (a canonical UUID), the ownership generation, the agent ID, the operator ID, the job kind, the VCI the agent reported, the optional VIN, the document hashes (sorted, without duplicates), the optional artifact hash, the artifact's intended software version (the raw bytes of the ECU's software-version field, named only with an artifact, 1 to 1024 bytes; 11.2, ADR-534), the optional plan hash, the issue time and the start deadline; version 1 lacked the software version. It carries no approval record: that arrives by a version bump with the M4 confirmation levels and M6 approvals. Anything the agent acts on is a field of the body, never a field beside it. The instruction names an identification job's documents through the plan hash, which is also the plan's signature (ADR-395). A server key that rotates means re-registration; there is no in-band key update. The private key is a PKCS#8 file at a path the server's configuration names, readable by the server's account only, created by the server once and pinned by one `instruction_keys` row so that a deployment has one key (ADR-462).
+**Job instruction format** (ADR-461): the server signs the exact bytes of the instruction's payload and the agent verifies them before it parses them. The delivered blob is a format byte (1), the SHA-256 fingerprint of the signing key's SPKI (32 bytes), the signature (64 bytes, low-S) and the payload; the signature is made under the tag `nekoguruma job instruction`, never the connection proof's. The format byte fixes the algorithm (ECDSA P-256 with SHA-256, ADR-459). The fingerprint only selects the key: the agent trusts the one key pinned at registration and compares the fingerprint with it. The payload is a postcard struct, `JobInstruction` in `shared-proto`, at most 64 KiB, whose first field is its version. Version 2, the only one the agent reads, holds the job ID (a canonical UUID), the ownership generation, the agent ID, the operator ID, the job kind, the VCI the agent reported, the optional VIN, the document hashes (sorted, without duplicates), the optional artifact hash, the artifact's intended software version (the raw bytes of the ECU's software-version field, named only with an artifact, 1 to 1024 bytes; 11.2, ADR-534), the optional plan hash, the issue time and the start deadline; version 1 lacked the software version. It carries no approval record: that arrives by a version bump with the M4 confirmation levels and M6 approvals. On-site approval does not arrive in the instruction: it reaches the agent over loopback, with an approval token (ADR-559). Anything the agent acts on is a field of the body, never a field beside it. The instruction names an identification job's documents through the plan hash, which is also the plan's signature (ADR-395). A server key that rotates means re-registration; there is no in-band key update. The private key is a PKCS#8 file at a path the server's configuration names, readable by the server's account only, created by the server once and pinned by one `instruction_keys` row so that a deployment has one key (ADR-462).
 
 **Ingestion signature**: having extension authors (VCI vendors, OEMs, organizations) sign with their own keys would make the set of keys to register on agents grow without bound, breaking the key distribution principle. Therefore, extensions received from authors are verified on the server side and then **re-signed with the operator's distribution key**.
 
@@ -1620,7 +1622,7 @@ Signature verification is needed on both server and agent, and is consolidated i
 | Object storage | S3-compatible storage abstracted behind a trait; the local deployment uses the bundled S3-compatible server (ADR-492) |
 | Authentication | OIDC (`openidconnect`). Personal deployments use bundled simple authentication |
 | WebRTC | `webrtc-rs` (agent side) |
-| Agent local listener | axum (enabled only when offline; 5.7.1) |
+| Agent local listener | axum (enabled when offline, 5.7.1, and while a job waits for on-site approval, ADR-559) |
 | Web assets | Serves the static directory specified in configuration. If none is specified, serves the reference implementation bundled via `rust-embed` (9.6) |
 | Frontend | TypeScript + React/Svelte; waveforms with uPlot / WebGL-Plot. The UI framework and the reference implementation are distributed separately (9.6) |
 | PWA | Service Worker (Workbox, etc.). Caches app assets, job packages and the offline kit's procedure list, and switches to the local connection by itself when offline (5.7.1, 5.7.2) |
@@ -1692,7 +1694,7 @@ Such operations are hidden in the UI from the outset and are also stated explici
 - Both the page and the agent are on loopback, so the browser's local network access permission prompt does not apply
 - `127.0.0.1` / `localhost` are treated as secure contexts, so no certificate is needed
 - Monitoring stays within the PC, making the 10ms target easier to achieve
-- Since everything is always local, the offline path of 5.7.1 (PWA + listening only while disconnected) and the offline kit of 5.7.2 are not needed. This is where it differs from the standard deployment
+- Since everything is always local, the offline path of 5.7.1 (PWA + listening only while disconnected) and the offline kit of 5.7.2 are not needed. This is where it differs from the standard deployment; the loopback listener still opens while a job waits for on-site approval (6.8 axis 3, ADR-559)
 
 ### 13.3 Caveats for the Local Deployment
 
@@ -1940,6 +1942,7 @@ Vehicle regulations place their obligations on vehicle makers and on repair and 
 ### 16.3 Security Issues
 
 - **Server compromise is the greatest risk**: it would allow instructions to be issued to all devices. Because the root of trust is the provider's signature, unsigned malicious data cannot be written. Separating the job instruction signing key from the server and keeping it in an HSM or a dedicated signing service makes this stronger still. The server signs through the `Signer` seam of `shared-crypto` (`server::InstructionKey`, whose `seal` is asynchronous), which is where an HSM or a signing service plugs in (ADR-462)
+- **On-site approval under a compromised server** (accepted in M4, ADR-559): the server serves the UI and signs approval tokens, so its page could approve a waiting job from the browser on the agent's device. The listener's short opening and its single operation limit this but do not prevent it. A check that does not pass through the server is to be added before ECU firmware writes rely on on-site approval
 - **Auto-update is the largest attack vector**: signing of update packages is mandatory, and the signing key is kept separate from the job instruction key
 - **Agent privileges**: running with least privilege, worker isolation and ACL verification before loading prevent privilege escalation
 - **Agent key protection**: make it non-exportable with the TPM and individually revocable

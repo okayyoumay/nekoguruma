@@ -194,6 +194,7 @@ pub enum ObjectServerLog {
     Error,
     Warn,
     Info,
+    Debug,
 }
 
 impl ObjectServerLog {
@@ -203,6 +204,7 @@ impl ObjectServerLog {
             ObjectServerLog::Error => "error",
             ObjectServerLog::Warn => "warn",
             ObjectServerLog::Info => "info",
+            ObjectServerLog::Debug => "debug",
         }
     }
 }
@@ -830,6 +832,15 @@ mod tests {
             );
         } else {
             assert!(matches!(warn, Err(ConfigError::ObjectServerLog)));
+        }
+        let debug = with("log = \"debug\"\n");
+        if cfg!(debug_assertions) {
+            assert_eq!(
+                debug.unwrap().object_server.unwrap().log,
+                Some(ObjectServerLog::Debug)
+            );
+        } else {
+            assert!(matches!(debug, Err(ConfigError::ObjectServerLog)));
         }
     }
 

@@ -506,8 +506,7 @@ name and the owner are never logged, and a database error is logged as its SQLST
 
 `local_guard.rs` is one middleware that wraps the whole route table as a service (`router()` in
 `lib.rs`), so that it runs before routing for every request, unknown paths included. The decision
-is `ngr-local-guard`'s, which the agent's loopback listener is to share (design 5.7.1); the server
-gives it the listener's port and the pinned origin, lets a missing Origin pass, and answers its
+is `ngr-local-guard`'s; the server gives it the listener's port and the pinned origin, lets a missing Origin pass, and answers its
 rejections as problem documents. With P the listener's port, the first row that matches decides:
 
 | # | Request | Answer |
@@ -1045,7 +1044,7 @@ store set after the router is built does not reach it; its slots and log gates a
   is the route's own (`register::Limiter::default()`), counts only 403, and answers 429 with
   `Retry-After` for the eleventh; a valid proof is never limited. Last the token: 200 `{"token",
   "expiresInSecs": 300}`.
-- **The audience** is `local_guard::pinned_origin(port)` of the bound port, parsed once as a
+- **The audience** is `ngr_local_guard::pinned_origin(port)` of the bound port, parsed once as a
   canonical `shared_crypto::proof::Audience`; nothing from a request is used.
 - **Tokens.** `Sessions` (`Server::sessions()`, `AppState.sessions`) maps the SHA-256 of a
   token's 32 bytes to its agent and an expiry. A token is a multi-use bearer for 300 seconds;

@@ -4,7 +4,7 @@
 //! [`decide`] in its own middleware and answers a rejection in its own format.
 //!
 //! With P the listener's port ([`Rules::port`]) and O the one allowed origin ([`Rules::origin`]),
-//! a Host or Origin port may be omitted only when P is 80. The rows are checked in order and the
+//! a Host port may be omitted only when P is 80, and an Origin is compared with O as written. The rows are checked in order and the
 //! first that matches decides:
 //!
 //! 1. A request target that is not in origin form: 400.
@@ -28,7 +28,8 @@ pub struct Rules<'a> {
     /// The one origin whose pages may send requests.
     pub origin: &'a str,
     /// Whether a request without an Origin header is refused. A listener that only a page of
-    /// another origin calls sets it: a browser sends Origin on every cross-origin request.
+    /// another origin calls sets it: a browser sends Origin on every cross-origin CORS request
+    /// and on every request that is not a GET or a HEAD.
     pub require_origin: bool,
 }
 
@@ -309,8 +310,7 @@ mod tests {
         );
     }
 
-    /// A listener on one port that only a page of another origin calls (the agent's loopback
-    /// listener, whose pages the server serves).
+    /// A listener on one port that only a page of another origin calls.
     #[test]
     fn a_listener_may_allow_another_origin_and_require_it() {
         let rules = Rules {

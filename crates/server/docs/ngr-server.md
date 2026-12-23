@@ -216,7 +216,7 @@ readiness probe.
 - **The child.** The binary's `server` subcommand, with a cleared environment holding
   `RUSTFS_ADDRESS=127.0.0.1:<port>`, `RUSTFS_VOLUMES`, the two `_FILE` variables,
   `RUSTFS_TLS_PATH=<credentials_dir>`, `RUSTFS_CONSOLE_ENABLE=false` (RustFS 1.0.6 otherwise opens its console on `0.0.0.0:9001`) and the
-  minimum a process needs (`HOME` and `PATH` on Unix, `SystemRoot` on Windows), and with `log` (debug builds) `RUSTFS_OBS_LOGGER_LEVEL=<level>`, without which RustFS 1.0.6 writes only some of its errors; standard input
+  minimum a process needs (`HOME` and `PATH` on Unix, `SystemRoot` on Windows), and with `log` (debug builds) `RUSTFS_OBS_LOGGER_LEVEL=<level>`, without which RustFS 1.0.6 writes only some of its errors, plus, at `debug`, `RUSTFS_ISSUE3031_DIAG_ENABLE=true`, with which it logs each drive's error of a failed commit that it otherwise answers as a bare `InternalError`; standard input
   null; the data directory as working directory; its own process group on Unix and no console on
   Windows, so a Ctrl-C at a terminal reaches the server alone, which orders the stop; no
   inherited descriptor. Its standard output and error are drained and forwarded to the log, one

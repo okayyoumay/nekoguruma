@@ -1,7 +1,7 @@
 # ADR-561: The Server's Tests Run the Real Object Server at `debug`
 
 **Date:** 2026-12-22
-**Status:** Accepted
+**Status:** Accepted (at `debug` the object server also gets `RUSTFS_ISSUE3031_DIAG_ENABLE=true`, so a failed commit's drive errors are logged; maintainer's decision, 2026-12-23)
 **Affects:** `crates/server` (`config`, `tests/postgres/object_server_rustfs.rs`, `storage.rs`, `uploads.rs`), `crates/server/docs/ngr-server.md`; supersedes ADR-555 item 2 and revises its item 1; adds a level to ADR-551 item 1
 
 ## Context

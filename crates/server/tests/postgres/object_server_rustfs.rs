@@ -316,6 +316,12 @@ async fn the_real_servers_command_line_and_environment_hold_no_secret() {
             .all(|k| k == "HOME" || k == "PATH" || k.starts_with("RUSTFS_")),
         "{keys:?}"
     );
+    // `Real::new` asks for `debug`, which also turns on the drive errors of a failed commit.
+    assert_eq!(
+        keys.iter().any(|k| k == "RUSTFS_ISSUE3031_DIAG_ENABLE"),
+        cfg!(debug_assertions),
+        "{keys:?}"
+    );
     server.stop(std::future::pending()).await;
 }
 

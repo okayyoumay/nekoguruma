@@ -215,8 +215,8 @@ readiness probe.
   exists, and checks it as it checked the local store's directory.
 - **The child.** The binary's `server` subcommand, with a cleared environment holding
   `RUSTFS_ADDRESS=127.0.0.1:<port>`, `RUSTFS_VOLUMES`, the two `_FILE` variables,
-  `RUSTFS_TLS_PATH=<credentials_dir>`, `RUSTFS_CONSOLE_ENABLE=false` (RustFS 1.0.6 otherwise opens its console on `0.0.0.0:9001`) and the
-  minimum a process needs (`HOME` and `PATH` on Unix, `SystemRoot` on Windows), and with `log` (debug builds) `RUSTFS_OBS_LOGGER_LEVEL=<level>`, without which RustFS 1.0.6 writes only some of its errors, plus, at `debug`, `RUSTFS_ISSUE3031_DIAG_ENABLE=true`, with which it logs each drive's error of a failed commit that it otherwise answers as a bare `InternalError`; standard input
+  `RUSTFS_TLS_PATH=<credentials_dir>`, `RUSTFS_CONSOLE_ENABLE=false` (the pinned RustFS otherwise opens its console on `0.0.0.0:9001`) and the
+  minimum a process needs (`HOME` and `PATH` on Unix, `SystemRoot` on Windows), and with `log` (debug builds) `RUSTFS_OBS_LOGGER_LEVEL=<level>`, without which the pinned RustFS writes only some of its errors, plus, at `debug`, `RUSTFS_ISSUE3031_DIAG_ENABLE=true`, with which it logs each drive's error of a failed commit that it otherwise answers as a bare `InternalError`; standard input
   null; the data directory as working directory; its own process group on Unix and no console on
   Windows, so a Ctrl-C at a terminal reaches the server alone, which orders the stop; no
   inherited descriptor. Its standard output and error are drained and forwarded to the log, one
@@ -394,7 +394,7 @@ The rules the implementation keeps:
   error code (1 to 64 ASCII letters, from an error body) and its `x-amz-request-id` (1 to 64 ASCII
   letters, digits and `-`), drops either if it has another form, and shows them in its text, so a
   warning reads `the object server answered 500 to complete the upload (code InternalError,
-  request <id>)`. The object server's log names the request by the same ID: RustFS 1.0.6 puts it on
+  request <id>)`. The object server's log names the request by the same ID: the pinned RustFS puts it on
   its request-completed line for a 500 at every level, its default included, but its error line
   that holds the answer, and its lines about the steps of the request, carry it when it logs at
   `debug` (the tests run it there, ADR-561); at the default and at `info` that error line has no

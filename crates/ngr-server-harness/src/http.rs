@@ -5,6 +5,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use ngr_local_guard::pinned_origin;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -46,16 +47,6 @@ impl Reply {
 /// The `Host` header line of a request to the server at `addr`.
 pub fn host_header(addr: SocketAddr) -> String {
     format!("Host: 127.0.0.1:{}", addr.port())
-}
-
-/// The origin the local profile pins for the server on `port`: `http://127.0.0.1:<port>`, without
-/// the port when it is 80 (the server's `local_guard::pinned_origin`).
-pub fn pinned_origin(port: u16) -> String {
-    if port == 80 {
-        "http://127.0.0.1".to_owned()
-    } else {
-        format!("http://127.0.0.1:{port}")
-    }
 }
 
 /// Sends `raw` (a full request head ending in a blank line, plus any body) and reads the answer

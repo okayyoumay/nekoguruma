@@ -16,19 +16,6 @@ pub fn binaries() -> ServerBinary {
     )
 }
 
-/// The harness's client writes the origin the server pins, so its requests pass the local
-/// profile's guard (design 14.4).
-#[test]
-fn the_harness_writes_the_origin_the_server_pins() {
-    for port in [80, 443, 8080, 65535] {
-        assert_eq!(
-            ngr_server_harness::http::pinned_origin(port),
-            server::local_guard::pinned_origin(port),
-            "port {port}"
-        );
-    }
-}
-
 /// A loopback port that nothing listens on. The socket is bound and never listens, and it holds
 /// the port for as long as the value lives, so no other test process can take it and every
 /// connection to it is refused. A port bound and then released could be taken meanwhile. Keep

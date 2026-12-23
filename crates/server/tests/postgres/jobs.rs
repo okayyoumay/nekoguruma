@@ -15,11 +15,11 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ngr_local_guard::pinned_origin;
 use ngr_server_harness::http::{Reply, exchange, job_headers, job_request, post_job, request};
 use serde_json::{Value, json};
 use server::config::Http;
 use server::jobs::body_hash;
-use server::local_guard::pinned_origin;
 use server::local_user::{self, Hasher, NewUser};
 use server::{InstructionKey, Server};
 use sha2::Digest;

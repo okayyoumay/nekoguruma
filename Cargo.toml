@@ -19,6 +19,7 @@ members = [
     "crates/j2534-0404-registry",
     "crates/j2534-0404-service",
     "crates/ngr-library-resolver",
+    "crates/ngr-local-guard",
     "crates/ngr-oplog",
     "crates/ngr-pinned-tls",
     "crates/vci-service-config",
@@ -94,6 +95,7 @@ j2534-0404-sys = { path = "crates/j2534-0404-sys" }
 j2534-0404-mock = { path = "crates/j2534-0404-mock" }
 j2534-0404-registry = { path = "crates/j2534-0404-registry" }
 ngr-library-resolver = { path = "crates/ngr-library-resolver" }
+ngr-local-guard = { path = "crates/ngr-local-guard" }
 ngr-oplog = { path = "crates/ngr-oplog" }
 ngr-pinned-tls = { path = "crates/ngr-pinned-tls" }
 vci-service-config = { path = "crates/vci-service-config" }

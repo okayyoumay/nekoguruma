@@ -10,6 +10,7 @@ publish = false
 # `server` crate.
 [dependencies]
 getrandom.workspace = true
+ngr-local-guard.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true

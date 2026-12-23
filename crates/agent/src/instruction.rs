@@ -119,12 +119,13 @@ fn check(
 ) -> Result<JobInstruction, Refusal> {
     use InstructionRejectReason as Reason;
     let payload = envelope::open(trusted_key, bytes).map_err(|error| match error {
-        envelope::OpenError::Envelope(envelope::EnvelopeError::UnknownFormat(_)) => {
-            Reason::UnsupportedVersion.into()
+        envelope::OpenError::Envelope(error @ envelope::EnvelopeError::UnknownFormat(_)) => {
+            Refusal::caused_by(Reason::UnsupportedVersion, error)
         }
         envelope::OpenError::Envelope(
-            envelope::EnvelopeError::TooShort(_) | envelope::EnvelopeError::PayloadTooLong(_),
-        ) => Reason::Malformed.into(),
+            error @ (envelope::EnvelopeError::TooShort(_)
+            | envelope::EnvelopeError::PayloadTooLong(_)),
+        ) => Refusal::caused_by(Reason::Malformed, error),
         envelope::OpenError::UnknownKey { offered } => Refusal {
             reason: Reason::UnknownKey,
             offered: Some(offered),

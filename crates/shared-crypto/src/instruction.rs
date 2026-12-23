@@ -419,6 +419,20 @@ mod tests {
                 }
             }
         }
+        // The public verify functions keep the two tags apart as well.
+        let body = payload(32);
+        let instruction_signature = sign(&key, &body).unwrap();
+        assert!(crate::approval::verify(&key.public_key(), &body, &instruction_signature).is_err());
+        let token = crate::approval::seal(&key, &body).unwrap();
+        let token = Envelope::split(&token).unwrap();
+        assert!(
+            verify(
+                &key.public_key(),
+                token.payload(),
+                &token.signature().unwrap()
+            )
+            .is_err()
+        );
     }
 
     #[test]

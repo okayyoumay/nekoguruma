@@ -78,6 +78,7 @@ pub mod launch;
 pub mod link;
 pub mod log_upload;
 pub mod logging;
+pub mod on_site_decisions;
 mod operator_policy;
 mod oplog;
 pub mod outbox;

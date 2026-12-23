@@ -12,11 +12,11 @@
 //! [`INSTRUCTION_VERSION`] first. Anything the agent acts on is a field of this struct, so a
 //! new thing to act on is a new version, never a sibling of the signed bytes.
 
-use crate::{AgentId, JobId, JobKind, VciId, Vin};
+use crate::{AgentId, ConfirmationLevel, JobId, JobKind, VciId, Vin};
 use serde::{Deserialize, Serialize};
 
 /// The layout version this crate writes and the only one it reads.
-pub const INSTRUCTION_VERSION: u32 = 3;
+pub const INSTRUCTION_VERSION: u32 = 4;
 
 /// Longest instruction payload, in bytes (64 KiB), the same bound as the envelope's.
 pub const MAX_INSTRUCTION_LEN: usize = 64 * 1024;
@@ -52,6 +52,8 @@ pub struct JobInstruction {
     /// The operator who created the job (design 6.6).
     pub operator_id: String,
     pub kind: JobKind,
+    /// How the job is confirmed before it starts (design 6.3).
+    pub confirmation_level: ConfirmationLevel,
     /// The VCI to use: the opaque identifier the agent itself reported.
     pub vci: VciId,
     /// Target vehicle. None before it is known (two-stage locking, design 8.8).
@@ -259,6 +261,7 @@ mod tests {
             agent_id: AgentId("agent-1".to_owned()),
             operator_id: "op".to_owned(),
             kind: JobKind::RunSequence,
+            confirmation_level: ConfirmationLevel::GracePeriod,
             vci: VciId("vci-a".to_owned()),
             vin: Some(Vin("V1".to_owned())),
             document_hashes: vec![[1; 32], [2; 32]],
@@ -279,12 +282,13 @@ mod tests {
     #[test]
     fn the_body_has_the_documented_layout() {
         let i = JobInstruction {
-            version: 3,
+            version: 4,
             job_id: JobId(JOB.to_owned()),
             ownership_generation: 300,
             agent_id: AgentId("a".to_owned()),
             operator_id: "o".to_owned(),
             kind: JobKind::Identify,
+            confirmation_level: ConfirmationLevel::OnSiteApproval,
             vci: VciId("v".to_owned()),
             vin: None,
             document_hashes: vec![[7; 32]],
@@ -294,11 +298,12 @@ mod tests {
             issued_at: 5,
             start_deadline: 6,
         };
-        let mut want = vec![0x03, 36];
+        let mut want = vec![0x04, 36];
         want.extend(JOB.as_bytes());
         want.extend([0xac, 0x02]); // 300 as a varint
         want.extend([1, b'a', 1, b'o']);
         want.push(6); // Identify, the seventh kind
+        want.push(2); // onSiteApproval, the third level
         want.extend([1, b'v']);
         want.push(0); // no VIN
         want.push(1); // one document hash
@@ -329,7 +334,7 @@ mod tests {
 
     #[test]
     fn an_earlier_version_instruction_is_refused_as_unsupported() {
-        for earlier in [1, 2] {
+        for earlier in [1, 2, 3] {
             let mut bytes = base().encode().unwrap();
             bytes[0] = earlier;
             assert_eq!(
@@ -425,8 +430,9 @@ mod tests {
         let mut i = base();
         i.vin = None;
         let mut bytes = i.encode().unwrap();
-        // The VIN tag follows the version, the job ID, the generation, three strings and the kind.
-        let at = 1 + 1 + JOB_ID_LEN + 1 + (1 + 7) + (1 + 2) + 1 + (1 + 5);
+        // The VIN tag follows the version, the job ID, the generation, three strings, the kind
+        // and the level.
+        let at = 1 + 1 + JOB_ID_LEN + 1 + (1 + 7) + (1 + 2) + 1 + 1 + (1 + 5);
         assert_eq!(bytes[at], 0);
         bytes[at] = 2;
         assert!(matches!(
@@ -448,18 +454,18 @@ mod tests {
     #[test]
     fn an_unknown_version_is_refused_before_the_rest_is_read() {
         let mut bytes = base().encode().unwrap();
-        bytes[0] = 4;
+        bytes[0] = 5;
         assert_eq!(
             JobInstruction::decode(&bytes),
-            Err(InstructionError::UnsupportedVersion { found: 4 })
+            Err(InstructionError::UnsupportedVersion { found: 5 })
         );
         // Even when what follows the version is not an instruction at all.
         assert_eq!(
-            JobInstruction::decode(&[4, 0xff]),
-            Err(InstructionError::UnsupportedVersion { found: 4 })
+            JobInstruction::decode(&[5, 0xff]),
+            Err(InstructionError::UnsupportedVersion { found: 5 })
         );
         let mut v = base();
-        v.version = 4;
+        v.version = 5;
         v.encode().unwrap_err();
     }
 
@@ -575,6 +581,35 @@ mod tests {
             JobInstruction::decode(&bytes),
             Err(InstructionError::Format(_))
         ));
+    }
+
+    #[test]
+    fn an_unknown_confirmation_level_is_refused() {
+        let i = base();
+        let mut bytes = i.encode().unwrap();
+        // The level follows the version, the job ID, the generation, two strings and the kind.
+        let at = 1 + 1 + JOB_ID_LEN + 1 + (1 + 7) + (1 + 2) + 1;
+        assert_eq!(bytes[at], 1, "GracePeriod");
+        bytes[at] = 4;
+        assert!(matches!(
+            JobInstruction::decode(&bytes),
+            Err(InstructionError::Format(_))
+        ));
+    }
+
+    #[test]
+    fn every_level_round_trips_and_has_its_own_name() {
+        for level in ConfirmationLevel::ALL {
+            let mut i = base();
+            i.confirmation_level = level;
+            assert_eq!(JobInstruction::decode(&i.encode().unwrap()).unwrap(), i);
+            assert_eq!(ConfirmationLevel::from_name(level.name()), Some(level));
+            assert_eq!(
+                serde_json::to_value(level).unwrap(),
+                serde_json::Value::from(level.name())
+            );
+        }
+        assert_eq!(ConfirmationLevel::from_name("onsiteapproval"), None);
     }
 
     #[test]

@@ -141,6 +141,16 @@ throughout.
     count cut and nothing of the content. The file's open at the start is otherwise not logged:
     a corrupt one ends `ngr-agent connect` with its message and exit 1.
 
+- **On-site approval** (`agent::intake`, ADR-564): a job that starts to wait is one `info`, "the job
+  waits for on-site approval", under the job's span, and a decision taken is one `info` with whether
+  it approved, under the job's span. An approval token that does not open or read is one `warn` with
+  the reason, and one that does not allow the decision one `warn` with which check refused; neither
+  carries a job ID, an operator or a byte of the token. A decision that cannot be written is one
+  `warn`, "the decision was not recorded", with the error's own text. A decision whose event was not
+  appended or recorded is one `warn` when it is taken, then one `warn` per job and start at the
+  retry and `debug` after that. A job that has begun and holds no record of its approval is one
+  `warn` before it ends.
+
 - **The jobs a restarted agent holds** (`agent::intake`, ADR-513): the entries are under the job's
   span, so they carry the job ID and the generation, and nothing else of the instruction: never an
   operator ID, an owner ID, a VIN or a byte of the envelope. A job that is not held any more at its

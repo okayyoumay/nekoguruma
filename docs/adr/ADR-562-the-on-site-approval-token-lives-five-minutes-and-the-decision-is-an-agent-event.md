@@ -1,7 +1,7 @@
 # ADR-562: The On-Site Approval Token Lives Five Minutes, and the Decision Is Reported as an Agent Event
 
 **Date:** 2026-12-23
-**Status:** Accepted
+**Status:** Accepted (detailed by ADR-564)
 **Affects:** design 5.3, 6.3, 6.8, 11.1; `docs/glossary.md`, `db/README.md`, `api/openapi.yaml`, `api/asyncapi.yaml`; `crates/shared-crypto` (`approval`), `crates/shared-proto` (`ApprovalToken`, `AgentEventKind::OnSiteDecision`), `crates/server` (`approval_tokens`, `agent_events`, `audit`); details ADR-559
 
 ## Context

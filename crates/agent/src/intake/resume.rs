@@ -8,16 +8,20 @@
 //! journal's standing without the program ([`JournalStanding::without_program`]); the start
 //! deadline, where the program starts from its first instruction; the bound on attempts without
 //! progress ([`crate::resume_attempts`]); the `received` event, for a job that has not begun; the
-//! attempt record. Then the checks of the intake's own order and the run follow, with the run's way
+//! attempt record. A job refused at the vehicle ends `cancelled` right after the first check, and a
+//! job that waits for on-site approval is counted no attempt (ADR-564). Then the checks of the
+//! intake's own order and the run follow, with the run's way
 //! to start ([`RunMode`]). A refusal ends by the journal's standing ([`ended_by_standing`]).
 
 use std::path::PathBuf;
 
 use shared_crypto::PublicKey;
 
+use super::approval::needs_on_site_approval;
 use super::*;
 use crate::job_report::ended_by_standing;
 use crate::journal::{Journal, JournalError};
+use crate::on_site_decisions::OnSiteDecisions;
 use crate::operator_policy::OperatorPolicy;
 use crate::outbox::Kind;
 use crate::received_jobs::ReceivedJobs;
@@ -51,7 +55,9 @@ pub struct Resume {
     /// The ledger, which says whether a held job is still the highest generation.
     pub ledger: ReceivedJobs,
     pub attempts: ResumeAttempts,
-    pub trust: Trust,
+    /// The decisions taken at the vehicle (ADR-564).
+    pub decisions: OnSiteDecisions,
+    pub trust: Arc<Trust>,
 }
 
 #[cfg(test)]
@@ -68,12 +74,13 @@ impl Resume {
             held,
             ledger,
             attempts: ResumeAttempts::open_in(dir, agent_id).unwrap(),
-            trust: Trust {
+            decisions: OnSiteDecisions::open_in(dir, agent_id).unwrap(),
+            trust: Arc::new(Trust {
                 instruction_key: key,
                 agent_id: agent_id.to_owned(),
                 owner_id: "operator".to_owned(),
                 preset: "personal".to_owned(),
-            },
+            }),
         }
     }
 }
@@ -103,7 +110,7 @@ pub(super) struct RunMode {
     /// The run goes on from a journal that exists (`resume_program_journaled`).
     pub(super) resume: bool,
     begun: bool,
-    standing: Option<JournalStanding>,
+    pub(super) standing: Option<JournalStanding>,
     /// The start deadline, `None` where the run continues from the journal (ADR-513 item 9).
     pub(super) deadline: Option<u64>,
 }
@@ -167,6 +174,15 @@ impl<S: WorkerSupply> Worker<S> {
             tracing::debug!("the job is not held any more; it is dropped");
             return Ending::Dropped;
         }
+        // A job refused at the vehicle never began, and ends before it is checked again.
+        if self
+            .approvals
+            .decisions
+            .get(&key.job_id.0, key.generation)
+            .is_some_and(|decision| !decision.approved)
+        {
+            return Ending::state(JobState::Cancelled);
+        }
         // The standing is read before the checks that can refuse the job, which end by it.
         let dir = match self.journal_dir().await {
             Ok(dir) => dir,
@@ -225,6 +241,15 @@ impl<S: WorkerSupply> Worker<S> {
             return Ending::expired();
         }
         let attempts = &self.parts.resume.attempts;
+        // A dequeue that only puts a job back to wait for its approval is no attempt, so that
+        // restarts do not end a job nobody has decided (ADR-564).
+        let waits = !mode.begun
+            && needs_on_site_approval(named.confirmation_level, named.kind)
+            && self
+                .approvals
+                .decisions
+                .get(&key.job_id.0, key.generation)
+                .is_none();
         // A dequeue that goes on with an attempt already recorded (a queue-again after one of the
         // waits of item 13) is that attempt, not a further one: the bound does not end it.
         let continues = self
@@ -232,7 +257,8 @@ impl<S: WorkerSupply> Worker<S> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&(key.job_id.0.clone(), key.generation));
-        if !continues
+        if !waits
+            && !continues
             && attempts.count(&key.job_id.0, key.generation, probe.baseline) >= MAX_ATTEMPTS
         {
             tracing::warn!("a held job made no progress in its attempts; it ends");
@@ -260,7 +286,7 @@ impl<S: WorkerSupply> Worker<S> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&(key.job_id.0.clone(), key.generation));
-        if !reused && !self.record_attempt(key, probe.baseline).await {
+        if !waits && !reused && !self.record_attempt(key, probe.baseline).await {
             return Ending::Open;
         }
         self.handle(&instruction, key, &mode).await

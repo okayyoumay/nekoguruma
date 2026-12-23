@@ -33,6 +33,7 @@ use agent::intake::{self, ObjectFuture, Objects, Parts, Resume, Trust};
 use agent::journal::{JobContent, JobKey, Journal};
 use agent::launch::Api;
 use agent::log_upload::{LogUploader, LogUploads};
+use agent::on_site_decisions::OnSiteDecisions;
 use agent::outbox::Outbox;
 use agent::outcome_record::OutcomeRecord;
 use agent::received_jobs::{HeldJob, ReceivedJobs};
@@ -153,6 +154,7 @@ fn instruction_for(
         agent_id: AgentId(AGENT_ID.to_owned()),
         operator_id: "operator".to_owned(),
         kind: JobKind::Acquire,
+        confirmation_level: shared_proto::ConfirmationLevel::GracePeriod,
         vci: VciId(LIBRARY_NAME.to_owned()),
         vin: None,
         document_hashes: vec![document],
@@ -286,12 +288,14 @@ async fn flow(root: &Path) {
             held: vec![held],
             ledger: received.clone(),
             attempts: ResumeAttempts::open_in(&registration, AGENT_ID).expect("resume attempts"),
-            trust: Trust {
+            decisions: OnSiteDecisions::open_in(&registration, AGENT_ID)
+                .expect("on-site decisions"),
+            trust: Arc::new(Trust {
                 instruction_key: key.public_key(),
                 agent_id: AGENT_ID.to_owned(),
                 owner_id: "operator".to_owned(),
                 preset: "personal".to_owned(),
-            },
+            }),
         },
     });
 

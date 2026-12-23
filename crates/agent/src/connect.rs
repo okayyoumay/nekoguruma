@@ -26,7 +26,8 @@
 //!    that does not read back is corrupt and the owner registers again (exit 1); another process
 //!    holding it, an unusable directory or a read that fails is exit 3. The same holds for the
 //!    resume-attempts file ([`crate::resume_attempts::ResumeAttempts::open`], ADR-513 item 14),
-//!    opened next.
+//!    opened next, and then for the on-site decisions file
+//!    ([`crate::on_site_decisions::OnSiteDecisions::open`], ADR-564).
 //! 5. The upload ledger ([`crate::upload_ledger::UploadLedger::open`], ADR-493 item 11): the
 //!    file of the record's agent ID in `<state>/uploads/`, created when missing, an entry a
 //!    crash tore cut off. One that does not read back is corrupt and the owner registers again
@@ -86,6 +87,7 @@ use crate::identity::{AgentKey, IdentityError, agent_key};
 use crate::intake;
 use crate::journal::{JobKey, dir_source};
 use crate::log_upload::LogUploader;
+use crate::on_site_decisions::{DecisionFileError, OnSiteDecisions};
 use crate::outbox::{Outbox, OutboxError};
 use crate::outcome_record::{OutcomeRecord, RecordError as OutcomeError};
 use crate::received_jobs::{LedgerError, ReceivedJobs};
@@ -363,6 +365,20 @@ fn attempts_error(error: &AttemptError) -> ConnectError {
     )
 }
 
+/// The exit and the text of an error that ends the open of the on-site decisions file, as the
+/// received-jobs ledger's.
+fn decisions_error(error: &DecisionFileError) -> ConnectError {
+    store_error(
+        "on-site decisions file",
+        match error {
+            DecisionFileError::Corrupt(..) => StoreFault::Corrupt,
+            DecisionFileError::BadAgentId => StoreFault::BadAgentId,
+            DecisionFileError::InUse => StoreFault::InUse,
+            other => StoreFault::Other(other),
+        },
+    )
+}
+
 /// The exit and the text of an error that ends the open of the object cache. The texts are NGR's
 /// own.
 fn object_store_error(error: &StoreError) -> ConnectError {
@@ -506,6 +522,8 @@ async fn run_session<S: WorkerSupply>(
         .map_err(|error| ledger_error(&error))?;
     let attempts = ResumeAttempts::open(mode, &opened.record().agent_id)
         .map_err(|error| attempts_error(&error))?;
+    let decisions = OnSiteDecisions::open(mode, &opened.record().agent_id)
+        .map_err(|error| decisions_error(&error))?;
     let uploads = UploadLedger::open(mode, &opened.record().agent_id)
         .map_err(|error| upload_ledger_error(&error))?;
     let uploads = SharedLedger::new(uploads);
@@ -549,7 +567,8 @@ async fn run_session<S: WorkerSupply>(
                     held,
                     ledger: intake_ledger,
                     attempts,
-                    trust,
+                    decisions,
+                    trust: Arc::new(trust),
                 },
                 objects: Arc::new(fetcher),
                 plans: Arc::new(NoPlans),

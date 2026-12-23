@@ -25,6 +25,14 @@ impl OperatorPolicy {
         }
     }
 
+    /// The operator a decision must come from when only the registered owner may give it.
+    pub(crate) fn required_operator(self, owner_id: &str) -> Option<&str> {
+        match self {
+            OperatorPolicy::OwnerOnly => Some(owner_id),
+            OperatorPolicy::Anyone => None,
+        }
+    }
+
     /// Whether an instruction signed for `operator_id` is accepted by an agent whose registered
     /// owner is `owner_id`: exact bytes, with no case folding or trimming.
     pub(crate) fn allows(self, operator_id: &str, owner_id: &str) -> bool {

@@ -425,6 +425,7 @@ pub(crate) async fn signed_job(
         agent_id: AgentId(agent.to_owned()),
         operator_id: "operator".to_owned(),
         kind: JobKind::Acquire,
+        confirmation_level: shared_proto::ConfirmationLevel::GracePeriod,
         vci: VciId("vci".to_owned()),
         vin: None,
         document_hashes,

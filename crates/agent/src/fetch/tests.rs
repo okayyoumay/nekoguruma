@@ -539,6 +539,7 @@ fn sign(documents: Vec<[u8; 32]>, artifact: Option<[u8; 32]>) -> (VerifiedInstru
         agent_id: AgentId(AGENT_ID.to_owned()),
         operator_id: "operator".to_owned(),
         kind: JobKind::RunSequence,
+        confirmation_level: shared_proto::ConfirmationLevel::GracePeriod,
         vci: VciId("vci".to_owned()),
         vin: Some(Vin("VIN".to_owned())),
         document_hashes: documents,

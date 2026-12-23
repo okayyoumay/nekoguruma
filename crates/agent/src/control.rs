@@ -72,7 +72,7 @@ use crate::registration::origin::ServerOrigin;
 use crate::registration::record::{self, Record, RecordError};
 use backoff::Backoff;
 use dial::{Dial, Loopback};
-pub use events::{JobStateError, SharedOutbox};
+pub use events::{EventError, SharedOutbox};
 use exchange::Fail;
 pub use gate::{Intake, IntakeError, LogIntake, Taken};
 

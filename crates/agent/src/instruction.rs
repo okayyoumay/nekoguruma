@@ -230,6 +230,7 @@ mod tests {
             agent_id: AgentId(agent.to_owned()),
             operator_id: "operator-1".to_owned(),
             kind: JobKind::RunSequence,
+            confirmation_level: shared_proto::ConfirmationLevel::GracePeriod,
             vci: VciId("vci-a".to_owned()),
             vin: Some(Vin("VIN-UNDER-TEST".to_owned())),
             document_hashes: vec![random_32().unwrap(), random_32().unwrap()],

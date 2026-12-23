@@ -6,15 +6,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// device clock is not trusted anyway (ADR-348 item 7).
 pub(crate) fn utc_timestamp(time: SystemTime) -> String {
     let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = since.as_secs();
+    format!(
+        "{}.{:06}Z",
+        date_and_time(since.as_secs()),
+        since.subsec_micros()
+    )
+}
+
+/// `secs`, seconds since the Unix epoch, as `YYYY-MM-DDThh:mm:ssZ`.
+pub fn utc_seconds(secs: u64) -> String {
+    format!("{}Z", date_and_time(secs))
+}
+
+/// The UTC date and time of `secs` as `YYYY-MM-DDThh:mm:ss`, with no zone.
+fn date_and_time(secs: u64) -> String {
     let (days, rest) = (secs / 86_400, secs % 86_400);
     let (year, month, day) = civil_from_days(days);
     format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:06}Z",
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
         rest / 3600,
         rest % 3600 / 60,
-        rest % 60,
-        since.subsec_micros()
+        rest % 60
     )
 }
 
@@ -50,6 +62,12 @@ mod tests {
         assert_eq!(utc_timestamp(time), "2026-10-24T06:40:07.000000Z");
         let time = UNIX_EPOCH + Duration::from_secs(1_735_689_599);
         assert_eq!(utc_timestamp(time), "2024-12-31T23:59:59.000000Z");
+    }
+
+    #[test]
+    fn whole_seconds_are_utc_with_no_fraction() {
+        assert_eq!(utc_seconds(0), "1970-01-01T00:00:00Z");
+        assert_eq!(utc_seconds(951_827_696), "2000-02-29T12:34:56Z");
     }
 
     #[test]

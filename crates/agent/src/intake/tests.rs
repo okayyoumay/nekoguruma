@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicUsize;
 
 use diag_ir::Op;
 use shared_crypto::{Signer, SigningKey, instruction as envelope};
-use shared_proto::{AgentId, INSTRUCTION_VERSION, JobInstruction, VciId};
+use shared_proto::{INSTRUCTION_VERSION, JobInstruction, VciId};
 use tokio::time::Instant;
 
 use super::*;
@@ -23,6 +23,7 @@ use crate::identification::{NoPlans, PlanSourceError};
 use crate::instruction;
 use crate::journal::{JobContent, Journal, StageId, StepRef};
 use crate::launch::Api;
+use crate::on_site_decisions::{OnSiteDecisions, RecordedDecision};
 use crate::outbox::Outbox;
 use crate::received_jobs::ReceivedJobs;
 use crate::resume_attempts::ResumeAttempts;
@@ -87,6 +88,7 @@ struct Spec {
     job: u32,
     generation: u64,
     kind: JobKind,
+    level: ConfirmationLevel,
     documents: Vec<[u8; 32]>,
     plan: Option<[u8; 32]>,
     artifact: Option<[u8; 32]>,
@@ -104,6 +106,7 @@ impl Spec {
             job,
             generation: 1,
             kind,
+            level: ConfirmationLevel::NotifyOnly,
             documents: hashes,
             plan: None,
             artifact: None,
@@ -127,6 +130,7 @@ impl Spec {
             agent_id: AgentId(AGENT_ID.to_owned()),
             operator_id: self.operator.to_owned(),
             kind: self.kind,
+            confirmation_level: self.level,
             vci: VciId(self.vci.to_owned()),
             vin: None,
             document_hashes: self.documents.clone(),
@@ -341,7 +345,8 @@ impl PlanSource for FakePlans {
     }
 }
 
-struct Rig {
+/// What an intake is started over.
+struct Stores {
     dir: tempfile::TempDir,
     objects: Arc<FakeObjects>,
     vcis: Arc<FakeVcis>,
@@ -354,11 +359,61 @@ struct Rig {
     signer: SigningKey,
     ledger: ReceivedJobs,
     attempts: ResumeAttempts,
+    decisions: OnSiteDecisions,
+    plans: Arc<dyn PlanSource + Send + Sync>,
+    preset: &'static str,
+    /// While set, the outbox's writes fail.
+    outbox_fails: Arc<AtomicBool>,
+    /// The step of a write of the on-site decisions that fails, when one does.
+    decisions_fail: Arc<StdMutex<Option<crate::outbox::Step>>>,
     journal: PathBuf,
+}
+
+impl Stores {
+    fn parts(&self, held: Vec<HeldJob>) -> Parts {
+        let journal = self.journal.clone();
+        Parts {
+            resume: Resume {
+                held,
+                ledger: self.ledger.clone(),
+                attempts: self.attempts.clone(),
+                decisions: self.decisions.clone(),
+                trust: Arc::new(Trust {
+                    instruction_key: self.signer.public_key(),
+                    agent_id: AGENT_ID.to_owned(),
+                    owner_id: "operator".to_owned(),
+                    preset: self.preset.to_owned(),
+                }),
+            },
+            objects: Arc::<FakeObjects>::clone(&self.objects),
+            plans: Arc::clone(&self.plans),
+            vcis: Arc::<FakeVcis>::clone(&self.vcis),
+            workers: Arc::new(crate::vci_shell::LaunchedWorkers),
+            mode: OperatingMode::User,
+            journal_dir: Arc::new(move || Ok(journal.clone())),
+            outbox: self.outbox.clone(),
+            uploads: self.uploads.clone(),
+            marks: self.marks.clone(),
+            clock: Arc::clone(&self.clock),
+            outcomes: self.outcomes.clone(),
+        }
+    }
+}
+
+struct Rig {
+    stores: Stores,
     intake: Arc<JobIntake>,
     handle: Handle,
     /// How many ends the outcome record held unreported at each write the outbox made.
     owed_at_append: Arc<StdMutex<Vec<usize>>>,
+}
+
+impl std::ops::Deref for Rig {
+    type Target = Stores;
+
+    fn deref(&self) -> &Stores {
+        &self.stores
+    }
 }
 
 impl Rig {
@@ -402,6 +457,15 @@ impl Rig {
         clock: Arc<dyn Clock>,
         prepare: impl FnOnce(&Held<'_>) -> Vec<HeldJob>,
     ) -> Rig {
+        Rig::build(plans, clock, "personal", prepare)
+    }
+
+    fn build(
+        plans: Arc<dyn PlanSource + Send + Sync>,
+        clock: Arc<dyn Clock>,
+        preset: &'static str,
+        prepare: impl FnOnce(&Held<'_>) -> Vec<HeldJob>,
+    ) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let registration = dir.path().join("registration");
         std::fs::create_dir_all(&registration).unwrap();
@@ -410,11 +474,16 @@ impl Rig {
         std::fs::create_dir_all(&outbox_dir).unwrap();
         // The outbox looks at the record each time it is about to write an event.
         let owed_at_append = Arc::new(StdMutex::new(Vec::new()));
+        let outbox_fails = Arc::new(AtomicBool::new(false));
         let probe: crate::outbox::Probe = {
             let (outcomes, seen) = (outcomes.clone(), Arc::clone(&owed_at_append));
+            let fails = Arc::clone(&outbox_fails);
             Box::new(move |step| {
                 if step == crate::outbox::Step::BeforeWrite {
                     seen.lock().unwrap().push(outcomes.owed().len());
+                    if fails.load(Ordering::SeqCst) {
+                        return Err(std::io::Error::other("scripted"));
+                    }
                 }
                 Ok(())
             })
@@ -433,38 +502,27 @@ impl Rig {
         std::fs::create_dir_all(&journal).unwrap();
         let ledger = ReceivedJobs::open_in(&registration, AGENT_ID).unwrap();
         let signer = SigningKey::generate().unwrap();
-        let resume = Resume::for_test(
-            ledger.clone(),
-            &registration,
-            AGENT_ID,
-            signer.public_key(),
-            Vec::new(),
-        );
-        let attempts = resume.attempts.clone();
+        let attempts = ResumeAttempts::open_in(&registration, AGENT_ID).unwrap();
+        let decisions_fail = Arc::new(StdMutex::new(None));
+        let probe: crate::outbox::Probe = {
+            let fails = Arc::clone(&decisions_fail);
+            Box::new(move |step| {
+                if *fails.lock().unwrap() == Some(step) {
+                    return Err(std::io::Error::other("scripted"));
+                }
+                Ok(())
+            })
+        };
+        let decisions = OnSiteDecisions::open_with(&registration, AGENT_ID, probe).unwrap();
         let held = prepare(&Held {
             signer: &signer,
             ledger: &ledger,
             outcomes: &outcomes,
             attempts: &attempts,
+            decisions: &decisions,
             journal: &journal,
         });
-        let resume = Resume { held, ..resume };
-        let journal_dir = journal.clone();
-        let (intake, handle) = start(Parts {
-            resume,
-            objects: Arc::<FakeObjects>::clone(&objects),
-            plans,
-            vcis: Arc::<FakeVcis>::clone(&vcis),
-            workers: Arc::new(crate::vci_shell::LaunchedWorkers),
-            mode: OperatingMode::User,
-            journal_dir: Arc::new(move || Ok(journal_dir.clone())),
-            outbox: outbox.clone(),
-            uploads: uploads.clone(),
-            marks: marks.clone(),
-            clock: Arc::clone(&clock),
-            outcomes: outcomes.clone(),
-        });
-        Rig {
+        let stores = Stores {
             dir,
             objects,
             vcis,
@@ -476,11 +534,29 @@ impl Rig {
             signer,
             ledger,
             attempts,
+            decisions,
+            plans,
+            preset,
+            outbox_fails,
+            decisions_fail,
             journal,
+        };
+        let (intake, handle) = start(stores.parts(held));
+        Rig {
+            stores,
             intake,
             handle,
             owed_at_append,
         }
+    }
+
+    /// Stops the intake and starts another over the same stores, as a restarted agent does.
+    async fn restart(&mut self, held: Vec<HeldJob>) {
+        self.handle.stop();
+        self.handle.stopped().await;
+        let (intake, handle) = start(self.stores.parts(held));
+        self.intake = intake;
+        self.handle = handle;
     }
 
     /// A worker over the rig's stores, which the test drives itself, and its stop.
@@ -491,36 +567,15 @@ impl Rig {
         watch::Sender<bool>,
     ) {
         let (stop_tx, stop_rx) = watch::channel(false);
+        let parts = self.parts(Vec::new());
+        let queue = Arc::new(Queue::default());
+        let stop = Stop(stop_rx);
+        let approvals = Approvals::new(&parts, Arc::clone(&queue), stop.clone());
         let worker = Worker {
-            parts: Parts {
-                objects: Arc::<FakeObjects>::clone(&self.objects),
-                plans: Arc::new(NoPlans),
-                vcis: Arc::<FakeVcis>::clone(&self.vcis),
-                workers: Arc::new(crate::vci_shell::LaunchedWorkers),
-                mode: OperatingMode::User,
-                journal_dir: {
-                    let journal = self.journal.clone();
-                    Arc::new(move || Ok(journal.clone()))
-                },
-                outbox: self.outbox.clone(),
-                uploads: self.uploads.clone(),
-                marks: self.marks.clone(),
-                clock: Arc::clone(&self.clock),
-                outcomes: self.outcomes.clone(),
-                resume: Resume {
-                    held: Vec::new(),
-                    ledger: self.ledger.clone(),
-                    attempts: self.attempts.clone(),
-                    trust: Trust {
-                        instruction_key: self.signer.public_key(),
-                        agent_id: AGENT_ID.to_owned(),
-                        owner_id: "operator".to_owned(),
-                        preset: "personal".to_owned(),
-                    },
-                },
-            },
-            queue: Arc::new(Queue::default()),
-            stop: Stop(stop_rx),
+            parts,
+            queue,
+            approvals,
+            stop,
             appended: StdMutex::default(),
             warned: StdMutex::default(),
             in_memory: StdMutex::default(),
@@ -549,10 +604,11 @@ impl Rig {
                 let value: serde_json::Value = serde_json::from_str(text).unwrap();
                 let event = &value;
                 (event["jobId"] == wanted.as_str()).then(|| {
-                    (
-                        event["state"].as_str().unwrap().to_owned(),
-                        event["failureCode"].as_str().map(str::to_owned),
-                    )
+                    let state = event["state"].as_str().map_or_else(
+                        || format!("onSiteDecision:{}", event["approved"]),
+                        str::to_owned,
+                    );
+                    (state, event["failureCode"].as_str().map(str::to_owned))
                 })
             })
             .collect()
@@ -563,6 +619,7 @@ impl Rig {
         for _ in 0..20_000 {
             if let Some(event) = self.events(job).await.pop()
                 && event.0 != "running"
+                && !event.0.starts_with("onSiteDecision")
             {
                 return event;
             }
@@ -585,6 +642,7 @@ struct Held<'a> {
     ledger: &'a ReceivedJobs,
     outcomes: &'a OutcomeRecord,
     attempts: &'a ResumeAttempts,
+    decisions: &'a OnSiteDecisions,
     journal: &'a std::path::Path,
 }
 
@@ -688,24 +746,6 @@ async fn a_program_instruction_naming_other_than_one_document_is_refused_before_
     }
     assert!(rig.objects.fetches().is_empty());
     assert_eq!(rig.vcis.found.load(Ordering::SeqCst), 0);
-}
-
-/// An actuator test is refused before anything is fetched: no VCI is looked up and no lock is
-/// taken, so nothing reaches the vehicle, also with a document that loads and only reads.
-#[tokio::test(start_paused = true)]
-async fn an_actuator_test_is_refused_and_nothing_is_sent() {
-    let rig = Rig::new();
-    let read = reading_document();
-    rig.objects.has(&read);
-    rig.deliver(&Spec::new(1, JobKind::ActuatorTest, &[&read]))
-        .await;
-    assert_eq!(
-        rig.ended(1).await,
-        state("failed", Some("instructionRejected"))
-    );
-    assert!(rig.objects.fetches().is_empty());
-    assert_eq!(rig.vcis.found.load(Ordering::SeqCst), 0);
-    assert!(!rig.locks_taken());
 }
 
 /// Without a plan hash, or with a plan source that has no plan (the production agent's), an
@@ -2108,6 +2148,7 @@ async fn a_journal_that_never_reads_is_counted_and_ends_the_job_after_five_attem
         ledger: &rig.ledger,
         outcomes: &rig.outcomes,
         attempts: &rig.attempts,
+        decisions: &rig.decisions,
         journal: &rig.journal,
     };
     journal.run_started(1);
@@ -2309,6 +2350,7 @@ async fn a_generation_superseded_while_waiting_is_dropped_at_its_requeued_dequeu
         ledger: &rig.ledger,
         outcomes: &rig.outcomes,
         attempts: &rig.attempts,
+        decisions: &rig.decisions,
         journal: &rig.journal,
     }
     .unconfirmed(1);
@@ -2402,3 +2444,5 @@ async fn the_wait_for_the_locks_of_a_job_no_deadline_judges_is_bounded_and_not_c
     assert!(rig.events(1).await.is_empty());
     drop(locks);
 }
+
+mod on_site;

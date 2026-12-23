@@ -375,8 +375,9 @@ mod tests {
 
     #[test]
     fn the_tags_are_pairwise_distinct_and_signatures_do_not_cross() {
-        let tags: [&[u8]; 5] = [
+        let tags: [&[u8]; 6] = [
             DOMAIN_TAG,
+            crate::approval::DOMAIN_TAG,
             proof::DOMAIN_TAG,
             instruction::DOMAIN_TAG,
             registration::DOMAIN_TAG,

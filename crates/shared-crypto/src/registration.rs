@@ -763,9 +763,10 @@ mod tests {
     // --------------------------------------------------------- cross-tag
 
     #[test]
-    fn the_five_tags_are_distinct_and_signatures_do_not_cross() {
-        let tags: [&[u8]; 5] = [
+    fn the_tags_are_distinct_and_signatures_do_not_cross() {
+        let tags: [&[u8]; 6] = [
             DOMAIN_TAG,
+            crate::approval::DOMAIN_TAG,
             RESPONSE_DOMAIN_TAG,
             proof::DOMAIN_TAG,
             instruction::DOMAIN_TAG,
@@ -787,9 +788,10 @@ mod tests {
         assert!(verify_response(&pk, &resp, &req_sig).is_err());
         assert!(verify_tagged(&pk, RESPONSE_DOMAIN_TAG, &req.encode(), &req_sig).is_err());
         assert!(verify_tagged(&pk, DOMAIN_TAG, &resp.encode(), &resp_sig).is_err());
-        // Nor under the proof's, the instruction's or the answer proof's tag, and theirs are not
-        // accepted here.
+        // Nor under the proof's, the instruction's, the answer proof's or the approval token's tag,
+        // and theirs are not accepted here.
         for tag in [
+            crate::approval::DOMAIN_TAG,
             proof::DOMAIN_TAG,
             instruction::DOMAIN_TAG,
             answer::DOMAIN_TAG,

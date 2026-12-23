@@ -199,7 +199,7 @@ operations:
     channel: { $ref: '#/channels/agentControl' }
     summary: Agent → server. Sequence-numbered outbox
     description: |
-      Must-deliver events (`jobState`, `hmiRequest`) carry a `seq` and are retained until
+      Must-deliver events (`jobState`, `hmiRequest`, `onSiteDecision`) carry a `seq` and are retained until
       acknowledged. `progress` carries none: it is never stored, acknowledged or resent, and
       may be thinned (5.4). The server deduplicates by "agent ID + sequence number", the agent
       ID being the session's (5.3, ADR-478).
@@ -421,6 +421,14 @@ components:
         needsOnSiteRecovery, with U+0000 replaced and cut to 1024 bytes. A report that changes
         nothing (another agent's or an unknown job, a job already ended, an unknown state name) is
         still stored and acknowledged. The job's times are the server's; occurredAtAgent is not used.
+
+        A stored onSiteDecision about the sender's own job writes an audit record in the same
+        transaction (6.3, ADR-562): `onSiteApproved` or `onSiteRefused`, with the operator, the
+        job's confirmation level and decidedAt as the device time; an approval also stamps the
+        job's approval time with the server's. The server records what the agent reports and
+        judges neither the operator nor the job's state. A decision about another agent's or an
+        unknown job, or with an operatorId that is not a lowercase hyphenated UUID, is stored and
+        acknowledged and records nothing.
       payload:
         type: object
         required: [type, kind]
@@ -430,10 +438,10 @@ components:
             type: integer
             minimum: 1
             description: |
-              Present on jobState and hmiRequest, absent on progress. The number is at least 1 and
+              Present on jobState, hmiRequest and onSiteDecision, absent on progress. The number is at least 1 and
               contiguous per agent ID: the first event of an agent ID is 1 and each later one is
               the previous number plus one, so a gap means an event was lost (5.3, ADR-478).
-          kind: { type: string, enum: [jobState, progress, hmiRequest] }
+          kind: { type: string, enum: [jobState, progress, hmiRequest, onSiteDecision] }
           occurredAtAgent:
             type: string
             format: date-time
@@ -512,12 +520,31 @@ components:
                 properties:
                   requestId: { type: string }
                   templateId: { type: string, description: Record template or HMI form }
+          - type: object
+            required: [kind, jobId, operatorId, approved, decidedAt, seq]
+            additionalProperties: false
+            properties:
+              type: true
+              seq: true
+              occurredAtAgent: true
+              kind: { const: onSiteDecision }
+              jobId: { type: string }
+              operatorId: { type: string, description: The operator the approval token named }
+              approved: { type: boolean, description: False for a refusal }
+              decidedAt:
+                type: string
+                format: date-time
+                description: |
+                  The device time of the decision, for reference only (16.3). The server records
+                  it when it is `YYYY-MM-DDTHH:MM:SS`, optionally a fraction, and `Z` or an
+                  offset, and records none otherwise.
       examples:
         - payload: {"type": "agentEvent", "seq": 7, "kind": "jobState", "jobId": "j-1", "state": "running"}
         - payload: {"type": "agentEvent", "seq": 9, "kind": "jobState", "jobId": "j-1", "state": "failed", "failureCode": "procedure", "procedureCode": "flash.verify", "detail": "image check failed"}
         - payload: {"type": "agentEvent", "seq": 10, "kind": "jobState", "jobId": "j-2", "state": "preconditionFailed", "failureCode": "jobRefused", "detail": "the job names no artifact"}
         - payload: {"type": "agentEvent", "kind": "progress", "jobId": "j-1", "progressPermille": 250, "phase": "download"}
         - payload: {"type": "agentEvent", "seq": 8, "kind": "hmiRequest", "jobId": "j-1", "hmiRequest": {"requestId": "r-1", "templateId": "confirm"}}
+        - payload: {"type": "agentEvent", "seq": 11, "kind": "onSiteDecision", "jobId": "j-3", "operatorId": "0194f0a2-7c3e-7d11-8a52-3f6f9b1c2d4f", "approved": true, "decidedAt": "2026-11-14T10:20:30Z"}
 
     EventAck:
       name: eventAck

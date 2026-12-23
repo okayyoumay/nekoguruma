@@ -221,6 +221,70 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Job' }
 
+  /v1/jobs/{jobId}/on-site-approval-token:
+    post:
+      tags: [jobs]
+      summary: Get the token for the on-site approval of a job (6.3, ADR-559, ADR-562)
+      description: |
+        Answers a token with which the operator approves or refuses the job on the agent's
+        device: the browser there hands it to the agent over loopback (6.8 axis 3). The token is
+        one signed envelope (a format byte, the instruction key's fingerprint, the signature and a
+        postcard payload that names the tenant, the operator, the agent, the job and the times of
+        issue and expiry), signed under a domain tag of its own (11.1). It is accepted for 5
+        minutes; the browser asks again when it has expired.
+
+        The first rule that applies answers: **404** when the caller's tenant has no job of this
+        ID (a malformed ID and another tenant's job are the same answer); **403** unless the job's
+        agent is not revoked and lists the caller among its allowed operators (no role is needed,
+        and the caller need not be the job's creator); **409** unless the job's confirmation level
+        is `onSiteApproval`, its state is `received`, `precheck` or `ready`, its start deadline
+        has not been reached and no approval is recorded for it; **503** when the
+        server's instruction key is not the active one. The request has no body. Issuing a token
+        writes no audit record; the decision the agent reports does.
+
+        Like every operator route the request needs a live session and, as a POST, the pinned
+        Origin (**403**) before the cookie is read (**401**).
+      security:
+        - operatorSession: []
+      parameters:
+        - $ref: '#/components/parameters/JobId'
+      responses:
+        '200':
+          description: The token and its expiry; not cached
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnSiteApprovalToken' }
+        '401':
+          description: No live session; a presented `ngr_session` is cleared
+          headers:
+            WWW-Authenticate: { schema: { type: string }, description: '`Ngr-Session`' }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '403':
+          description: The Origin is not the pinned one, or the caller may not approve this job
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: The caller's tenant has no such job
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '405':
+          description: A method other than POST
+          headers:
+            Allow: { schema: { type: string }, description: '`POST`' }
+        '409':
+          description: The job does not wait for on-site approval (`code` `NOT_AWAITING_APPROVAL`)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+
   /v1/jobs/{jobId}/cancel:
     post:
       x-ngr-status: planned
@@ -1990,6 +2054,13 @@ components:
             procedureCode: { type: string, description: With code procedure only, the code the procedure gave (1 to 128 bytes) }
         datasetId: { type: string }
         lastSeenAt: { type: string, format: date-time, description: Treated as running while disconnected }
+
+    OnSiteApprovalToken:
+      type: object
+      required: [token, expiresAt]
+      properties:
+        token: { type: string, description: 'base64 of the signed token envelope (11.1, ADR-562)' }
+        expiresAt: { type: string, format: date-time, description: The token is not accepted from this time on }
 
     OfflinePackage:
       type: object

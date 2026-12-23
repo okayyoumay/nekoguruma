@@ -1,0 +1,285 @@
+//! The body of an on-site approval token (ADR-559, ADR-562).
+//!
+//! Design document sections: 6.3 confirmation levels / 6.8 authorization / 11.1 signatures
+//!
+//! The server signs the exact bytes of [`ApprovalToken::encode`] (the envelope and the signature
+//! are in `shared_crypto::approval`). A verifier checks those bytes, then calls `decode` and
+//! `check` ([`ApprovalToken::decode`], [`ApprovalToken::check`]). The layout is the postcard
+//! encoding of the struct, fields in declaration order, with [`APPROVAL_TOKEN_VERSION`] first.
+
+use crate::instruction::{LayoutError, decode_versioned};
+use crate::{AgentId, JobId, MAX_STRING_LEN, is_canonical_uuid};
+use serde::{Deserialize, Serialize};
+
+/// The layout version this crate writes and the only one it reads.
+pub const APPROVAL_TOKEN_VERSION: u32 = 1;
+
+/// Longest token payload, in bytes.
+pub const MAX_APPROVAL_TOKEN_LEN: usize = 4 * 1024;
+
+/// Which operator may approve which job on which agent, and until when. Times are Unix seconds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalToken {
+    /// [`APPROVAL_TOKEN_VERSION`].
+    pub version: u32,
+    /// The tenant of the job.
+    pub tenant_id: String,
+    /// The operator the token was issued to.
+    pub operator_id: String,
+    /// The agent the job is for.
+    pub agent_id: AgentId,
+    /// The job, as a canonical UUID text.
+    pub job_id: JobId,
+    /// When the server issued the token.
+    pub issued_at: u64,
+    /// The token is not accepted from this time on.
+    pub expires_at: u64,
+}
+
+/// Why a token payload was refused.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ApprovalTokenError {
+    /// Longer than [`MAX_APPROVAL_TOKEN_LEN`].
+    #[error("approval token is {0} bytes, over the {MAX_APPROVAL_TOKEN_LEN}-byte limit")]
+    TooLong(usize),
+    /// The layout version is not [`APPROVAL_TOKEN_VERSION`].
+    #[error("unsupported approval token version {found}, expected {APPROVAL_TOKEN_VERSION}")]
+    UnsupportedVersion { found: u32 },
+    /// The bytes are not the encoding of a token.
+    #[error("approval token does not decode: {0}")]
+    Format(postcard::Error),
+    /// Bytes remain after the token.
+    #[error("{0} bytes follow the approval token")]
+    TrailingBytes(usize),
+    /// A field is outside what the layout allows.
+    #[error("approval token field {field}: {why}")]
+    Invalid {
+        field: &'static str,
+        why: &'static str,
+    },
+}
+
+impl From<LayoutError> for ApprovalTokenError {
+    fn from(error: LayoutError) -> Self {
+        match error {
+            LayoutError::TooLong(len) => ApprovalTokenError::TooLong(len),
+            LayoutError::UnsupportedVersion { found } => {
+                ApprovalTokenError::UnsupportedVersion { found }
+            }
+            LayoutError::Format(source) => ApprovalTokenError::Format(source),
+            LayoutError::TrailingBytes(len) => ApprovalTokenError::TrailingBytes(len),
+        }
+    }
+}
+
+/// Why a well-formed token does not allow an approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ApprovalRefusal {
+    /// The token's `expires_at` has been reached.
+    #[error("the approval token has expired")]
+    Expired,
+    #[error("the approval token names another agent")]
+    OtherAgent,
+    #[error("the approval token names another job")]
+    OtherJob,
+    #[error("the approval token names another operator than the agent's owner")]
+    OtherOperator,
+}
+
+impl ApprovalToken {
+    /// The bytes to sign. Refuses a token that [`decode`](Self::decode) would refuse.
+    pub fn encode(&self) -> Result<Vec<u8>, ApprovalTokenError> {
+        self.validate()?;
+        let bytes = postcard::to_allocvec(self).map_err(ApprovalTokenError::Format)?;
+        if bytes.len() > MAX_APPROVAL_TOKEN_LEN {
+            return Err(ApprovalTokenError::TooLong(bytes.len()));
+        }
+        Ok(bytes)
+    }
+
+    /// Reads the payload of a verified envelope.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ApprovalTokenError> {
+        let token: Self = decode_versioned(bytes, MAX_APPROVAL_TOKEN_LEN, APPROVAL_TOKEN_VERSION)?;
+        token.validate()?;
+        Ok(token)
+    }
+
+    /// The checks the layout cannot express: the version, the canonical job ID, the string bounds
+    /// and that the token expires after it was issued.
+    pub fn validate(&self) -> Result<(), ApprovalTokenError> {
+        let invalid = |field, why| ApprovalTokenError::Invalid { field, why };
+        if self.version != APPROVAL_TOKEN_VERSION {
+            return Err(ApprovalTokenError::UnsupportedVersion {
+                found: self.version,
+            });
+        }
+        if !is_canonical_uuid(&self.job_id.0) {
+            return Err(invalid(
+                "job_id",
+                "not a lowercase hyphenated UUID of 36 characters",
+            ));
+        }
+        for (field, value) in [
+            ("tenant_id", &self.tenant_id),
+            ("operator_id", &self.operator_id),
+            ("agent_id", &self.agent_id.0),
+        ] {
+            if value.is_empty() || value.len() > MAX_STRING_LEN {
+                return Err(invalid(field, "must be 1 to 1024 bytes"));
+            }
+        }
+        if self.expires_at <= self.issued_at {
+            return Err(invalid("expires_at", "must be after issued_at"));
+        }
+        Ok(())
+    }
+
+    /// Whether the token allows deciding `job` on `agent` at `now`. `owner` is the agent's
+    /// registered owner where only the owner may approve (the `personal` preset), and `None`
+    /// where the server's choice of operator stands (design 6.8, ADR-559).
+    pub fn check(
+        &self,
+        agent: &AgentId,
+        job: &JobId,
+        owner: Option<&str>,
+        now: u64,
+    ) -> Result<(), ApprovalRefusal> {
+        if now >= self.expires_at {
+            Err(ApprovalRefusal::Expired)
+        } else if self.agent_id != *agent {
+            Err(ApprovalRefusal::OtherAgent)
+        } else if self.job_id != *job {
+            Err(ApprovalRefusal::OtherJob)
+        } else if owner.is_some_and(|owner| owner != self.operator_id) {
+            Err(ApprovalRefusal::OtherOperator)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared_crypto::instruction::Envelope;
+    use shared_crypto::{Signer, SigningKey, approval as envelope};
+
+    const JOB: &str = "0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a90";
+
+    fn token() -> ApprovalToken {
+        ApprovalToken {
+            version: APPROVAL_TOKEN_VERSION,
+            tenant_id: "tenant".to_owned(),
+            operator_id: "operator".to_owned(),
+            agent_id: AgentId("agent".to_owned()),
+            job_id: JobId(JOB.to_owned()),
+            issued_at: 1_000,
+            expires_at: 1_300,
+        }
+    }
+
+    fn agent() -> AgentId {
+        AgentId("agent".to_owned())
+    }
+
+    fn job() -> JobId {
+        JobId(JOB.to_owned())
+    }
+
+    #[test]
+    fn a_sealed_token_reads_back_after_its_signature_is_verified() {
+        let key = SigningKey::generate().unwrap();
+        let blob = envelope::seal(&key, &token().encode().unwrap()).unwrap();
+        let env = Envelope::split(&blob).unwrap();
+        envelope::verify(&key.public_key(), env.payload(), &env.signature().unwrap()).unwrap();
+        let read = ApprovalToken::decode(env.payload()).unwrap();
+        assert_eq!(read, token());
+        read.check(&agent(), &job(), Some("operator"), 1_000)
+            .unwrap();
+        read.check(&agent(), &job(), None, 1_299).unwrap();
+    }
+
+    #[test]
+    fn an_expired_token_or_one_for_another_agent_job_or_owner_is_refused() {
+        let token = token();
+        let other_job = JobId("0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a91".to_owned());
+        for (refused, expected) in [
+            (
+                token.check(&agent(), &job(), None, 1_300),
+                ApprovalRefusal::Expired,
+            ),
+            (
+                token.check(&AgentId("other".to_owned()), &job(), None, 1_000),
+                ApprovalRefusal::OtherAgent,
+            ),
+            (
+                token.check(&agent(), &other_job, None, 1_000),
+                ApprovalRefusal::OtherJob,
+            ),
+            (
+                token.check(&agent(), &job(), Some("owner"), 1_000),
+                ApprovalRefusal::OtherOperator,
+            ),
+        ] {
+            assert_eq!(refused, Err(expected));
+        }
+    }
+
+    #[test]
+    fn a_token_that_does_not_outlive_its_issue_or_names_no_canonical_job_is_refused() {
+        let never_valid = [1_000, 999].map(|expires_at| ApprovalToken {
+            expires_at,
+            ..token()
+        });
+        let other_job = ApprovalToken {
+            job_id: JobId(JOB.to_uppercase()),
+            ..token()
+        };
+        for (bad, field) in never_valid
+            .into_iter()
+            .map(|token| (token, "expires_at"))
+            .chain([(other_job, "job_id")])
+        {
+            let bytes = postcard::to_allocvec(&bad).unwrap();
+            for refused in [
+                ApprovalToken::decode(&bytes).map(|_| ()),
+                bad.encode().map(|_| ()),
+            ] {
+                assert!(
+                    matches!(
+                        refused,
+                        Err(ApprovalTokenError::Invalid { field: named, .. }) if named == field
+                    ),
+                    "{field}: {refused:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_payload_that_is_not_a_token_of_this_version_is_refused() {
+        let mut bytes = token().encode().unwrap();
+        bytes.push(0);
+        assert_eq!(
+            ApprovalToken::decode(&bytes),
+            Err(ApprovalTokenError::TrailingBytes(1))
+        );
+        bytes[0] = 2;
+        assert_eq!(
+            ApprovalToken::decode(&bytes),
+            Err(ApprovalTokenError::UnsupportedVersion { found: 2 })
+        );
+        let unbounded = ApprovalToken {
+            operator_id: String::new(),
+            ..token()
+        };
+        assert!(matches!(
+            ApprovalToken::decode(&postcard::to_allocvec(&unbounded).unwrap()),
+            Err(ApprovalTokenError::Invalid {
+                field: "operator_id",
+                ..
+            })
+        ));
+        unbounded.encode().unwrap_err();
+    }
+}

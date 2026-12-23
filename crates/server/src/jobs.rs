@@ -1076,10 +1076,11 @@ impl Inner {
                EXISTS (SELECT 1 FROM agents a WHERE a.id = $3::uuid AND a.tenant_id = $1::uuid), \
                EXISTS (SELECT 1 FROM agents a WHERE a.id = $3::uuid AND a.tenant_id = $1::uuid \
                        AND a.revoked_at IS NULL), \
-               EXISTS (SELECT 1 FROM agent_allowed_operators l WHERE l.tenant_id = $1::uuid \
-                       AND l.agent_id = $3::uuid AND l.operator_id = $2::uuid), \
-               EXISTS (SELECT 1 FROM instruction_keys k WHERE k.key_id = $4 \
-                       AND k.retired_at IS NULL), \
+               ",
+            db::on_allow_list!("$1::uuid", "$3::uuid", "$2::uuid"),
+            ", ",
+            db::active_key!("$4"),
+            ", \
                floor(extract(epoch FROM now()) * 1000)::bigint"
         ))
         .bind(&operator.tenant_id)

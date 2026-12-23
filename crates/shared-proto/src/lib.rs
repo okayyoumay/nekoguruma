@@ -9,9 +9,14 @@
 use serde::{Deserialize, Serialize};
 
 mod answer_proof;
+mod approval;
 pub use answer_proof::{
     BEGIN_RESULTS, COMPLETE_RESULTS, DOWNLOAD_RESULTS, NONCE_HEADER, PART_URL_RESULTS,
     PROOF_HEADER, SESSION_RESULTS, STATUS_RESULTS, UPGRADE_RESULTS,
+};
+pub use approval::{
+    APPROVAL_TOKEN_VERSION, ApprovalRefusal, ApprovalToken, ApprovalTokenError,
+    MAX_APPROVAL_TOKEN_LEN,
 };
 mod control;
 pub use control::{

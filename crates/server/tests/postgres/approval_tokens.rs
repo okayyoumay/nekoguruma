@@ -1,0 +1,241 @@
+//! `POST /api/v1/jobs/{jobId}/on-site-approval-token` over real TCP against a throwaway PostgreSQL
+//! (design 6.3, 6.8, ADR-559, ADR-562). The token's layout and its checks are unit tests in
+//! `shared-proto`; the audit row of the reported decision is in `agent_events.rs`.
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use ngr_server_harness::http::{Reply, exchange, host_header};
+use server::local_guard::pinned_origin;
+use shared_crypto::instruction::Envelope;
+use shared_crypto::{approval, instruction};
+use shared_proto::{AgentId, ApprovalToken, JobId};
+
+use crate::agent_events::own_job;
+use crate::comm_log_uploads::{Who, alice, set, who};
+use crate::control::second_agent;
+use crate::redeem::json;
+use crate::session::Up;
+
+async fn waiting_job(u: &Up) -> String {
+    let job = own_job(u, &u.id, true).await;
+    set(u, &job, "confirmation_level = 'onSiteApproval'").await;
+    job
+}
+
+async fn post(u: &Up, who: Option<&Who>, job: &str) -> Reply {
+    let addr = u.s.addr;
+    let cookie = who.map_or_else(String::new, |who| format!("Cookie: {}\r\n", who.cookie));
+    let raw = format!(
+        "POST /api/v1/jobs/{job}/on-site-approval-token HTTP/1.1\r\n{}\r\nOrigin: {}\r\n{cookie}\
+         Connection: close\r\nContent-Length: 0\r\n\r\n",
+        host_header(addr),
+        pinned_origin(addr.port()),
+    );
+    exchange(addr, &raw).await
+}
+
+fn assert_refused(r: &Reply, status: u16, code: Option<&str>, what: &str) {
+    assert_eq!(r.status, status, "{what}: {} {}", r.head, r.body);
+    assert_eq!(
+        r.header("content-type"),
+        Some("application/problem+json"),
+        "{what}"
+    );
+    assert_eq!(json(r)["code"].as_str(), code, "{what}: {}", r.body);
+    assert_eq!(json(r)["token"].as_str(), None, "{what}");
+}
+
+async fn now(u: &Up) -> u64 {
+    u.w.sql("SELECT floor(extract(epoch FROM now()))::bigint::text")
+        .await
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_allowed_operator_gets_a_signed_token_for_the_job_that_expires_in_five_minutes() {
+    let u = Up::with_queue(2, None).await;
+    let job = waiting_job(&u).await;
+    // Not the job's creator alone and no role: the allow-list decides.
+    let bob = who(&u, "bob", &[]).await;
+    sqlx::query(
+        "INSERT INTO agent_allowed_operators (tenant_id, agent_id, operator_id) \
+         SELECT tenant_id, id, $2::uuid FROM agents WHERE id = $1::uuid",
+    )
+    .bind(&u.id)
+    .bind(&bob.id)
+    .execute(&u.w.pool)
+    .await
+    .unwrap();
+    let tenant =
+        u.w.sql(&format!(
+            "SELECT tenant_id::text FROM jobs WHERE id = '{job}'"
+        ))
+        .await;
+    for state in ["received", "precheck", "ready"] {
+        set(&u, &job, &format!("state = '{state}'")).await;
+        let before = now(&u).await;
+        let r = post(&u, Some(&bob), &job).await;
+        let after = now(&u).await;
+        assert_eq!(r.status, 200, "{state}: {} {}", r.head, r.body);
+        assert_eq!(r.header("cache-control"), Some("no-store"));
+        let body = json(&r);
+
+        let blob = STANDARD.decode(body["token"].as_str().unwrap()).unwrap();
+        let envelope = Envelope::split(&blob).unwrap();
+        let key = u.w.key.public_key();
+        assert_eq!(envelope.fingerprint(), &key.fingerprint());
+        let signature = envelope.signature().unwrap();
+        approval::verify(&key, envelope.payload(), &signature).unwrap();
+        assert!(instruction::verify(&key, envelope.payload(), &signature).is_err());
+        let token = ApprovalToken::decode(envelope.payload()).unwrap();
+        assert_eq!(token.tenant_id, tenant);
+        assert_eq!(token.operator_id, bob.id);
+        assert_eq!(token.agent_id, AgentId(u.id.clone()));
+        assert_eq!(token.job_id, JobId(job.clone()));
+        assert!((before..=after).contains(&token.issued_at), "{token:?}");
+        assert_eq!(token.expires_at, token.issued_at + 300);
+        let expires_at =
+            u.w.sql(&format!(
+                "SELECT to_char(to_timestamp({}) AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+                token.expires_at
+            ))
+            .await;
+        assert_eq!(body["expiresAt"].as_str(), Some(expires_at.as_str()));
+    }
+    // Issuing is not recorded (ADR-562).
+    assert_eq!(u.w.sql("SELECT count(*) FROM audit_log").await, "0");
+    u.finish().await;
+}
+
+#[tokio::test]
+async fn an_unknown_job_a_malformed_id_and_another_tenants_job_are_the_same_404() {
+    let u = Up::with_queue(2, None).await;
+    let caller = alice(&u).await;
+    let (other, _) = second_agent(&u).await;
+    let theirs = own_job(&u, &other, true).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO tenants (id, name) VALUES ('0194f0a2-0000-7000-8000-000000000001', 'other'); \
+         UPDATE jobs SET tenant_id = '0194f0a2-0000-7000-8000-000000000001', \
+             confirmation_level = 'onSiteApproval' WHERE id = '{theirs}'"
+    )))
+    .execute(&u.w.pool)
+    .await
+    .unwrap();
+    for job in [
+        theirs.as_str(),
+        "0194f0a2-7c3e-7d11-8a52-3f6f9b1c2d4f",
+        "not-a-job",
+    ] {
+        let r = post(&u, Some(&caller), job).await;
+        assert_refused(&r, 404, None, job);
+        assert_eq!(json(&r)["title"].as_str(), Some("No such job"));
+    }
+    u.finish().await;
+}
+
+#[tokio::test]
+async fn an_operator_not_allowed_on_the_agent_and_a_revoked_agent_are_403() {
+    let u = Up::with_queue(2, None).await;
+    let job = waiting_job(&u).await;
+    let mallory = who(&u, "mallory", &["worker", "actuatorTester"]).await;
+    assert_refused(&post(&u, Some(&mallory), &job).await, 403, None, "mallory");
+    // Permission is judged before the job's state.
+    set(&u, &job, "state = 'running'").await;
+    assert_refused(&post(&u, Some(&mallory), &job).await, 403, None, "running");
+    set(&u, &job, "state = 'received'").await;
+    let caller = alice(&u).await;
+    assert_eq!(post(&u, Some(&caller), &job).await.status, 200);
+    sqlx::query("UPDATE agents SET revoked_at = now() WHERE id = $1::uuid")
+        .bind(&u.id)
+        .execute(&u.w.pool)
+        .await
+        .unwrap();
+    assert_refused(&post(&u, Some(&caller), &job).await, 403, None, "revoked");
+    u.finish().await;
+}
+
+#[tokio::test]
+async fn a_job_of_another_level_or_one_that_has_started_or_ended_is_409() {
+    let u = Up::with_queue(2, None).await;
+    let job = waiting_job(&u).await;
+    let caller = alice(&u).await;
+    for level in ["notifyOnly", "gracePeriod", "twoPerson"] {
+        set(&u, &job, &format!("confirmation_level = '{level}'")).await;
+        let r = post(&u, Some(&caller), &job).await;
+        assert_refused(&r, 409, Some("NOT_AWAITING_APPROVAL"), level);
+    }
+    set(&u, &job, "confirmation_level = 'onSiteApproval'").await;
+    for state in [
+        "running",
+        "verifying",
+        "awaitingHmi",
+        "cancelRequested",
+        "completed",
+        "failed",
+        "cancelled",
+        "expired",
+        "preconditionFailed",
+        "needsOnSiteRecovery",
+    ] {
+        set(&u, &job, &format!("state = '{state}'")).await;
+        let r = post(&u, Some(&caller), &job).await;
+        assert_refused(&r, 409, Some("NOT_AWAITING_APPROVAL"), state);
+    }
+    u.finish().await;
+}
+
+#[tokio::test]
+async fn a_job_past_its_start_deadline_is_409() {
+    let u = Up::with_queue(2, None).await;
+    let job = waiting_job(&u).await;
+    let caller = alice(&u).await;
+    set(&u, &job, "start_deadline = now() - interval '1 second'").await;
+    let r = post(&u, Some(&caller), &job).await;
+    assert_refused(&r, 409, Some("NOT_AWAITING_APPROVAL"), "past deadline");
+    u.finish().await;
+}
+
+#[tokio::test]
+async fn a_job_whose_approval_is_recorded_is_409() {
+    let u = Up::with_queue(2, None).await;
+    let job = waiting_job(&u).await;
+    let caller = alice(&u).await;
+    set(&u, &job, "on_site_approved_at = now()").await;
+    let r = post(&u, Some(&caller), &job).await;
+    assert_refused(&r, 409, Some("NOT_AWAITING_APPROVAL"), "approved");
+    u.finish().await;
+}
+
+#[tokio::test]
+async fn a_request_without_a_session_is_401() {
+    let u = Up::with_queue(2, None).await;
+    let job = waiting_job(&u).await;
+    assert_refused(&post(&u, None, &job).await, 401, None, "no cookie");
+    u.finish().await;
+}
+
+#[tokio::test]
+async fn no_token_is_signed_with_a_key_that_is_no_longer_active() {
+    let u = Up::with_queue(2, None).await;
+    let job = waiting_job(&u).await;
+    let caller = alice(&u).await;
+    sqlx::query("UPDATE instruction_keys SET retired_at = now() WHERE key_id = $1")
+        .bind(u.w.key.key_id())
+        .execute(&u.w.pool)
+        .await
+        .unwrap();
+    let r = post(&u, Some(&caller), &job).await;
+    assert_refused(&r, 503, None, "retired key");
+    // A job that does not wait is told so whatever the key.
+    set(&u, &job, "state = 'running'").await;
+    let r = post(&u, Some(&caller), &job).await;
+    assert_refused(
+        &r,
+        409,
+        Some("NOT_AWAITING_APPROVAL"),
+        "retired key, running",
+    );
+    u.finish().await;
+}

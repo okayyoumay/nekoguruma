@@ -548,9 +548,10 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-556](ADR-556-dependabot-auto-merge-runs-on-pull-request-with-raised-permissions.md) | Dependabot Auto-Merge Runs on `pull_request` With Raised Permissions | Accepted | `.github/workflows/dependabot-auto-merge.yml`, `.github/instructions/ci.instructions.md`; revises ADR-248 item 3 |
 | [ADR-557](ADR-557-a-jobs-result-is-a-record-kind-and-its-objects-go-with-it-by-retention-or-vin-deletion.md) | A Job's Result Is a Record Kind, and Its Objects Go With It by Retention or VIN Deletion | Accepted | design 4.3, `crates/server`, `db/README.md` |
 | [ADR-558](ADR-558-an-actuator-test-is-a-job-kind-of-its-own-with-on-site-approval-and-a-role-of-its-own.md) | An Actuator Test Is a Job Kind of Its Own, With On-Site Approval and a Role of Its Own | Accepted (its on-site approval reaches the agent over loopback, ADR-559; detailed by ADR-560) | design 5.1, 6.3, 6.8, `db/migrations`, `crates/server`, `crates/agent`, `crates/diag-frontend`, `crates/diag-ir` |
-| [ADR-559](ADR-559-on-site-approval-reaches-the-agent-over-a-loopback-listener-open-only-while-a-job-waits-for-it.md) | On-Site Approval Reaches the Agent Over a Loopback Listener Open Only While a Job Waits for It | Accepted | design 2, 3.1, 3.3, 5.2, 5.7.1, 6.3, 6.6, 6.8, 11.1, 16.3, `docs/glossary.md`, `api/asyncapi.yaml`, `crates/agent`, `crates/server`, Web UI |
+| [ADR-559](ADR-559-on-site-approval-reaches-the-agent-over-a-loopback-listener-open-only-while-a-job-waits-for-it.md) | On-Site Approval Reaches the Agent Over a Loopback Listener Open Only While a Job Waits for It | Accepted (detailed by ADR-562) | design 2, 3.1, 3.3, 5.2, 5.7.1, 6.3, 6.6, 6.8, 11.1, 16.3, `docs/glossary.md`, `api/asyncapi.yaml`, `crates/agent`, `crates/server`, Web UI |
 | [ADR-560](ADR-560-the-actuator-test-kind-is-instruction-body-version-3.md) | The Actuator-Test Kind Is Instruction Body Version 3, and the Server Checks the Named Documents' Marks Against It | Accepted | design 5.1, 5.3, 5.6, 8.8, 11.1, `db/README.md`, `crates/diag-ir`, `crates/shared-proto` (`JobInstruction` layout version 3), `crates/server` (`jobs`, `documents`, migration 0021), `crates/agent` (`intake`), `api/`; details ADR-558, replaces ADR-534's body version 2 |
 | [ADR-561](ADR-561-the-servers-tests-run-the-real-object-server-at-debug.md) | The Server's Tests Run the Real Object Server at `debug` | Accepted | `crates/server` (`config`, `tests/postgres/object_server_rustfs.rs`, `storage.rs`, `uploads.rs`), `crates/server/docs/ngr-server.md`; supersedes ADR-555 item 2 |
+| [ADR-562](ADR-562-the-on-site-approval-token-lives-five-minutes-and-the-decision-is-an-agent-event.md) | The On-Site Approval Token Lives Five Minutes, and the Decision Is Reported as an Agent Event | Accepted | design 5.3, 6.3, 6.8, 11.1, `db/README.md`, `api/`, `crates/shared-crypto`, `crates/shared-proto`, `crates/server`; details ADR-559 |
 
 ## Status Legend
 
@@ -1230,5 +1231,6 @@ the predecessor repository these ADRs came from.
 - ADR-535 (its Consequence on lock files of another owner answered by ADR-540)
 - ADR-540
 - ADR-558 (its on-site approval reaches the agent over loopback, ADR-559; detailed by ADR-560)
-- ADR-559
+- ADR-559 (detailed by ADR-562)
 - ADR-560
+- ADR-562

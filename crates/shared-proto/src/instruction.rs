@@ -98,6 +98,49 @@ pub enum InstructionError {
     },
 }
 
+/// Why [`decode_versioned`] refused a signed payload.
+#[derive(Debug)]
+pub(crate) enum LayoutError {
+    TooLong(usize),
+    UnsupportedVersion { found: u32 },
+    Format(postcard::Error),
+    TrailingBytes(usize),
+}
+
+impl From<LayoutError> for InstructionError {
+    fn from(error: LayoutError) -> Self {
+        match error {
+            LayoutError::TooLong(len) => InstructionError::TooLong(len),
+            LayoutError::UnsupportedVersion { found } => {
+                InstructionError::UnsupportedVersion { found }
+            }
+            LayoutError::Format(source) => InstructionError::Format(source),
+            LayoutError::TrailingBytes(len) => InstructionError::TrailingBytes(len),
+        }
+    }
+}
+
+/// Reads a signed payload whose first field is its layout version: the size bound, then the
+/// version alone, then the whole struct with no bytes left over.
+pub(crate) fn decode_versioned<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    max_len: usize,
+    version: u32,
+) -> Result<T, LayoutError> {
+    if bytes.len() > max_len {
+        return Err(LayoutError::TooLong(bytes.len()));
+    }
+    let (found, _) = postcard::take_from_bytes::<u32>(bytes).map_err(LayoutError::Format)?;
+    if found != version {
+        return Err(LayoutError::UnsupportedVersion { found });
+    }
+    let (value, rest) = postcard::take_from_bytes::<T>(bytes).map_err(LayoutError::Format)?;
+    if !rest.is_empty() {
+        return Err(LayoutError::TrailingBytes(rest.len()));
+    }
+    Ok(value)
+}
+
 impl JobInstruction {
     /// The bytes to sign. Refuses an instruction that [`decode`](Self::decode) would refuse.
     pub fn encode(&self) -> Result<Vec<u8>, InstructionError> {
@@ -112,19 +155,7 @@ impl JobInstruction {
     /// Reads the payload of a verified envelope: the size bound, then the version alone, then
     /// the whole struct with no bytes left over, then [`validate`](Self::validate).
     pub fn decode(bytes: &[u8]) -> Result<Self, InstructionError> {
-        if bytes.len() > MAX_INSTRUCTION_LEN {
-            return Err(InstructionError::TooLong(bytes.len()));
-        }
-        let (found, _) =
-            postcard::take_from_bytes::<u32>(bytes).map_err(InstructionError::Format)?;
-        if found != INSTRUCTION_VERSION {
-            return Err(InstructionError::UnsupportedVersion { found });
-        }
-        let (instruction, rest) =
-            postcard::take_from_bytes::<Self>(bytes).map_err(InstructionError::Format)?;
-        if !rest.is_empty() {
-            return Err(InstructionError::TrailingBytes(rest.len()));
-        }
+        let instruction: Self = decode_versioned(bytes, MAX_INSTRUCTION_LEN, INSTRUCTION_VERSION)?;
         instruction.validate()?;
         Ok(instruction)
     }

@@ -4,7 +4,8 @@
 //! transaction, so that it cannot differ from the job and is never written for a creation that
 //! rolls back. The document store writes one for a document it stored (ADR-500), in the
 //! transaction of the row's insert. A job reopened without its vehicle lock gets one in the
-//! transaction that stores the report (ADR-520 item 6).
+//! transaction that stores the report (ADR-520 item 6). An agent's report of an on-site approval or
+//! refusal writes one in that same transaction (ADR-562).
 
 use sqlx::PgConnection;
 
@@ -133,4 +134,43 @@ pub(crate) async fn job_reopened_without_lock(
     .execute(tx)
     .await?;
     Ok(())
+}
+
+/// Writes the `onSiteApproved` or `onSiteRefused` row of a decision that `agent_id` reported about
+/// its own job (design 6.3, ADR-559, ADR-562), in the transaction that stores the report. The
+/// operator, the decision and the device time are the report's; the agent, the job, the VIN and
+/// the confirmation level are copied from the job's row. `false` when the tenant has no such job
+/// of that agent: nothing is written.
+pub(crate) async fn on_site_decision(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    agent_id: &str,
+    job_id: &str,
+    operator_id: &str,
+    approved: bool,
+    decided_at: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    let action = if approved {
+        "onSiteApproved"
+    } else {
+        "onSiteRefused"
+    };
+    let written = sqlx::query(
+        "INSERT INTO audit_log (tenant_id, operator_id, agent_id, job_id, vin, action, \
+             confirmation_level, on_site_approved, agent_reported_at) \
+         SELECT tenant_id, $4::uuid, agent_id, id, vin, $5, confirmation_level, $6, \
+             $7::timestamptz \
+         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid AND agent_id = $3::uuid",
+    )
+    .bind(tenant_id)
+    .bind(job_id)
+    .bind(agent_id)
+    .bind(operator_id)
+    .bind(action)
+    .bind(approved)
+    .bind(decided_at)
+    .execute(tx)
+    .await?
+    .rows_affected();
+    Ok(written > 0)
 }

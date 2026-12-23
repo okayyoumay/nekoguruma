@@ -301,7 +301,9 @@ deployment, or a restart with another file, from signing under two identities.
   agents' re-registration, not data.
 - `server::InstructionKey` is `AppState.instruction_key`: `public_key()`, `key_id()` and the
   asynchronous `seal(&JobInstruction)`, which encodes the instruction and joins the envelope of
-  `shared_crypto::instruction`. It holds a `Signer`, so a signing service or an HSM can replace
+  `shared_crypto::instruction`, and `seal_approval(&ApprovalToken)`, which does the same for an
+  approval token with `shared_crypto::approval` (ADR-562). It holds a `Signer`, so a signing
+  service or an HSM can replace
   the file; such a signer must cache its public key, because `seal` asks for it on every call.
 
 **Resetting the key** (a new key; every agent must then register again, and jobs signed under the
@@ -789,6 +791,14 @@ also refuses a route mounted any other way.
   in" above.
 - `POST /api/v1/jobs` (`api/openapi.yaml`; `jobs.rs`; ADR-477): creates an acquisition or a
   configuration write job behind the operator session. See "Creating a job" above.
+- `POST /api/v1/jobs/{jobId}/on-site-approval-token` (`api/openapi.yaml`; `approval_tokens.rs`;
+  ADR-559, ADR-562): gives an operator on the agent's allow-list the token for a job that waits
+  for on-site approval (level `onSiteApproval`, not started, start deadline not reached, no
+  approval recorded), behind the operator session. One read judges 404 (no such job in the
+  tenant), 403 (agent revoked or caller not listed; logged once a minute), 409
+  `NOT_AWAITING_APPROVAL` and 503 (the instruction key is not the active one), in that order.
+  Nothing is written. The `onSiteApproved` or `onSiteRefused` audit row is written when the
+  agent's `onSiteDecision` event is stored ("The control channel" below, `agent_events.rs`).
 - `PUT /api/v1/documents/{sha256}` (`api/openapi.yaml`; `documents.rs`; ADR-500): stores an IR
   document for the caller's tenant behind the operator session. See "Storing a document" below.
 - `GET /api/v1/comm-log-uploads/scope` and `POST /api/v1/comm-log-uploads` (`api/openapi.yaml`;
@@ -1239,7 +1249,12 @@ connection with hyper's `with_upgrades()`.
   (the state, the failure
   columns, `finished_at` and the stamps, in one statement with the deletion of the job's own
   vehicle lock, `WITH ended AS (UPDATE ... RETURNING) DELETE FROM vehicle_locks ... WHERE job_id
-  = ended.id`, ADR-480). Every time is the transaction's `now()`. A report that wrote nothing
+  = ended.id`, ADR-480). An `onSiteDecision` event writes, in the same transaction, the audit
+  row `onSiteApproved` or `onSiteRefused` for the sender's own job (ADR-562), and an approval
+  stamps `jobs.on_site_approved_at`, the first stamp kept; a decision about another agent's or an
+  unknown job, or with an operator ID that is not a canonical UUID, records nothing and is
+  counted and logged as ignored. Every time is the transaction's `now()`, except the audit row's
+  `agent_reported_at`, the device's time of the decision. A report that wrote nothing
   because the job is not the sender's or does not exist, is final, or the state name is unknown
   (not a late `received` on a finished job) is stored and acknowledged and counted as ignored;
   after the commit the queue logs one line per answer under a gate of its own (not the 1002
@@ -1560,7 +1575,10 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   another agent's, another tenant's, an unknown and a non-canonical job, a job the server ended,
   the delivery settled by `received` beside a late `commandAck`, a report and an answer in one
   round in both orders, a refused commit retried), `progress` and `reconcile` not stored, and
-  a re-registered agent's own cursor.
+  a re-registered agent's own cursor, and an on-site decision's audit row (an approval, a
+  refusal, a repeat, a report about no job of the sender's).
+  `approval_tokens.rs` covers the approval token route: the signed token and its expiry, each
+  refusal, and no audit row for the issue.
   `jobs.rs` (unit tests in `src/jobs.rs` for the shape rules, the request hash, the job ID, the
   largest request, the deadline's bounds and the pure decisions; the parser's are in
   `src/agent_events.rs`) covers `POST /api/v1/jobs` over PostgreSQL: the layer

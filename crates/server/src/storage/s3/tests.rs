@@ -90,6 +90,12 @@ impl Seen {
 enum Step {
     /// A complete answer.
     Reply { status: u16, body: Vec<u8> },
+    /// A complete answer with an `x-amz-request-id` header.
+    Named {
+        status: u16,
+        request_id: String,
+        body: Vec<u8>,
+    },
     /// An answer whose body is `length` bytes long, of which `send` is sent; then the connection is
     /// held open (`hold`) or closed.
     Stream {
@@ -110,6 +116,14 @@ enum Step {
 fn reply(status: u16, body: impl Into<Vec<u8>>) -> Step {
     Step::Reply {
         status,
+        body: body.into(),
+    }
+}
+
+fn named(status: u16, request_id: &str, body: impl Into<Vec<u8>>) -> Step {
+    Step::Named {
+        status,
+        request_id: request_id.to_owned(),
         body: body.into(),
     }
 }
@@ -324,16 +338,15 @@ async fn serve(
                 step = *next;
             }
             Step::Reply { status, body } => {
-                let head = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                    body.len()
-                );
-                stream.write_all(head.as_bytes()).await?;
-                if seen.method != "HEAD" {
-                    stream.write_all(&body).await?;
-                }
-                stream.shutdown().await?;
-                return Ok(());
+                return answer(stream, &seen.method, status, "", &body).await;
+            }
+            Step::Named {
+                status,
+                request_id,
+                body,
+            } => {
+                let header = format!("x-amz-request-id: {request_id}\r\n");
+                return answer(stream, &seen.method, status, &header, &body).await;
             }
             Step::Stream {
                 status,
@@ -365,6 +378,25 @@ async fn serve(
             }
         }
     }
+}
+
+/// Writes a complete answer, with `headers` (whole lines) in its head; a HEAD gets no body.
+async fn answer(
+    mut stream: impl AsyncWrite + Unpin,
+    method: &str,
+    status: u16,
+    headers: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} X\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    if method != "HEAD" {
+        stream.write_all(body).await?;
+    }
+    stream.shutdown().await
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -812,6 +844,130 @@ async fn a_garbled_answer_is_a_server_error_not_a_panic() {
     // An upload ID that is not printable ASCII is not taken.
     let fake = Fake::start(|_, _| reply(200, create_xml("has space"))).await;
     store(&fake).begin().await.unwrap_err();
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a failed answer keeps
+
+/// The code and request ID of a [`StoreError::Server`].
+fn answer_of(error: &StoreError) -> (Option<&str>, Option<&str>) {
+    match error {
+        StoreError::Server {
+            code, request_id, ..
+        } => (code.as_deref(), request_id.as_deref()),
+        other => panic!("not a server error: {other}"),
+    }
+}
+
+/// What `begin` answers when the object server gives `step`.
+async fn begin_error(step: impl Fn() -> Step + Send + Sync + 'static) -> StoreError {
+    let fake = Fake::start(move |_, _| step()).await;
+    store(&fake).begin().await.unwrap_err()
+}
+
+#[tokio::test]
+async fn a_failed_answer_keeps_its_code_and_request_id_and_no_other_text() {
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InternalError</Code>\
+                <Message>secret key text</Message></Error>";
+    let error = begin_error(move || named(500, "18A1B2C3-D4", body)).await;
+    assert_eq!(
+        answer_of(&error),
+        (Some("InternalError"), Some("18A1B2C3-D4"))
+    );
+    assert_eq!(
+        error.to_string(),
+        "the object server answered 500 to start an upload \
+         (code InternalError, request 18A1B2C3-D4)"
+    );
+    let debug = format!("{error:?}");
+    assert!(!debug.contains("secret key text"), "{debug}");
+}
+
+/// Each way the store comes to a server error names the answer that caused it.
+#[tokio::test]
+async fn every_operation_names_the_answer_it_did_not_accept() {
+    let upload = upload();
+
+    // A completion that fails by its status, and one that answers 200 with an error in the body.
+    for status in [500, 200] {
+        let fake = Fake::start(move |seen, _| match seen.op() {
+            "list-parts" => reply(200, parts_xml(&[(1, 3)], None)),
+            _ => named(status, "COMPLETE-1", error_body("InternalError")),
+        })
+        .await;
+        let error = store(&fake)
+            .complete(&upload, [0; 32], 3)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            answer_of(&error),
+            (Some("InternalError"), Some("COMPLETE-1")),
+            "{status}"
+        );
+    }
+
+    // A get, by a status and by a 404 that does not say the object is missing.
+    for (status, code) in [(500, "InternalError"), (404, "NoSuchBucket")] {
+        let fake = Fake::start(move |_, _| named(status, "GET-1", error_body(code))).await;
+        let error = store(&fake).get(&upload.key).await.unwrap_err();
+        assert_eq!(answer_of(&error), (Some(code), Some("GET-1")), "{status}");
+    }
+
+    // A HEAD has no body, and an unreadable success has no error body.
+    let fake = Fake::start(|seen, _| match seen.op() {
+        "head-object" => named(500, "HEAD-1", error_body("InternalError")),
+        _ => reply(404, error_body("NoSuchUpload")),
+    })
+    .await;
+    let error = store(&fake).list_parts(&upload).await.unwrap_err();
+    assert_eq!(answer_of(&error), (None, Some("HEAD-1")));
+    let error = begin_error(|| named(200, "BEGIN-1", "not xml")).await;
+    assert_eq!(answer_of(&error), (None, Some("BEGIN-1")));
+}
+
+#[tokio::test]
+async fn a_code_or_request_id_of_another_form_is_dropped() {
+    let longest = "a".repeat(64);
+    let too_long = "a".repeat(65);
+    let kept = longest.clone();
+    let error = begin_error(move || named(500, &kept, error_body(&kept))).await;
+    assert_eq!(
+        answer_of(&error),
+        (Some(longest.as_str()), Some(longest.as_str()))
+    );
+
+    for bad in ["", "Has Space", "Code1", "a_b", "a/b", too_long.as_str()] {
+        let code = bad.to_owned();
+        let error = begin_error(move || named(500, "ID-1", error_body(&code))).await;
+        assert_eq!(answer_of(&error), (None, Some("ID-1")), "code {bad:?}");
+    }
+    for bad in ["", "has space", "a_b", "a/b", "a=b", too_long.as_str()] {
+        let id = bad.to_owned();
+        let error = begin_error(move || named(500, &id, error_body("InternalError"))).await;
+        assert_eq!(
+            answer_of(&error),
+            (Some("InternalError"), None),
+            "id {bad:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_code_is_taken_only_from_an_error_body() {
+    for body in [
+        "",
+        "secret key text",
+        "<Code>InternalError</Code>",
+        "<Errors><Code>InternalError</Code></Errors>",
+        "<Error><Code>InternalError",
+    ] {
+        let error = begin_error(move || reply(500, body)).await;
+        assert_eq!(answer_of(&error), (None, None), "{body:?}");
+        assert_eq!(
+            error.to_string(),
+            "the object server answered 500 to start an upload"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

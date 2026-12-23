@@ -390,7 +390,11 @@ The rules the implementation keeps:
   4 MiB and an error body up to 64 KiB (the rest is not read).
 - Nothing logs or puts into an error a URL (it carries a signature), an object key, an upload ID
   or text the object server sent. An error is a fixed message, an operation name and an HTTP
-  status or an `ErrorKind`. A 401 or 403 is `Refused`; any other status the operation does not
+  status or an `ErrorKind`. The one exception (ADR-563): a `StoreError::Server` keeps the answer's
+  error code (1 to 64 ASCII letters, from an error body) and its `x-amz-request-id` (1 to 64 ASCII
+  letters, digits and `-`), drops either if it has another form, and shows them in its text, so a
+  warning reads `the object server answered 500 to complete the upload (code InternalError,
+  request <id>)`. The object server's log lines for that request carry the same ID. A 401 or 403 is `Refused`; any other status the operation does not
   expect is `Server`. A 404 means gone only with the code that says so (`NoSuchKey`, `NoSuchUpload`, or an
   empty answer to a HEAD); `NoSuchBucket` or any other code is `Server`. An error answer is read
   up to the error bound whatever the operation's XML bound.

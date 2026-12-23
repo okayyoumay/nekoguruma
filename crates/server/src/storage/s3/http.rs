@@ -156,6 +156,9 @@ fn hyper_kind(error: &hyper::Error) -> io::ErrorKind {
     }
 }
 
+/// The longest request ID kept.
+const MAX_REQUEST_ID_LEN: usize = 64;
+
 /// A response whose head has arrived.
 pub(super) struct Response {
     op: &'static str,
@@ -174,6 +177,15 @@ impl Response {
             .ok()?
             .parse::<u64>()
             .ok()
+    }
+
+    /// The head's `x-amz-request-id`, if it is 1 to 64 ASCII letters, digits and `-`
+    /// (ADR-563).
+    pub(super) fn request_id(&self) -> Option<String> {
+        let id = self.headers.get("x-amz-request-id")?.to_str().ok()?;
+        let valid = (1..=MAX_REQUEST_ID_LEN).contains(&id.len())
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        valid.then(|| id.to_owned())
     }
 
     /// Reads the body up to `limit` bytes. The flag says that more followed, which was not read;

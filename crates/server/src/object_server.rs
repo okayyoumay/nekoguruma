@@ -616,6 +616,11 @@ fn command(
     if let Some(level) = log {
         command.env("RUSTFS_OBS_LOGGER_LEVEL", level.as_str());
     }
+    // At `debug`, RustFS 1.0.6 also logs each drive's error of a failed commit, which it
+    // otherwise answers as a bare `InternalError` without a line of its own (ADR-561).
+    if log == Some(ObjectServerLog::Debug) {
+        command.env("RUSTFS_ISSUE3031_DIAG_ENABLE", "true");
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

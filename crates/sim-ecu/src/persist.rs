@@ -15,8 +15,9 @@ use crate::{EcuConfig, EcuSnapshot, SimEcu, SystemClock};
 /// `SimEcu::inject_for_request`; version 4: `EcuConfig::p2_server_max_ms` and
 /// `p2_star_server_max_ms`; version 5: a held session, `SimEcu::hold_session`; version 6:
 /// `EcuConfig::security_key_mask` and `EcuConfig::dids`; version 7: the matches a fault for a
-/// request still waits for, `SimEcu::inject_for_nth_request`) needs a new version.
-pub(crate) const STATE_FILE_VERSION: u32 = 7;
+/// request still waits for, `SimEcu::inject_for_nth_request`; version 8:
+/// `EcuConfig::io_controls` and the IO controls in force) needs a new version.
+pub(crate) const STATE_FILE_VERSION: u32 = 8;
 
 /// The contents of a state file (postcard).
 #[derive(Serialize, Deserialize)]

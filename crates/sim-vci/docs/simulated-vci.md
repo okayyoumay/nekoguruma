@@ -76,7 +76,7 @@ a vehicle outlives a crashed worker (ADR-241):
   `NGR_SIM_ECU_CONFIG` is then not read, since the file holds the configuration as it stands.
   Otherwise the ECU starts from the configuration, and the file is written.
 - The whole ECU is kept (`sim_ecu::EcuSnapshot`): session, security, flash phase, download and
-  image, software versions, DTCs, armed faults and the power-cycle count. Its timers keep
+  image, software versions, DTCs, armed faults, the IO controls in force and the power-cycle count. Its timers keep
   running while no process has the library loaded: the file records the wall-clock time of the
   write, and the time since then counts against tS3_Server and the security delay.
 - The file is rewritten after every change to the ECU (each request it handles, each control
@@ -87,7 +87,7 @@ a vehicle outlives a crashed worker (ADR-241):
   not created, and every call that needs it fails until it can be. Only a file that does not
   exist starts a fresh ECU: a path that cannot be read for any other reason, a file of another
   format version (the version is checked before the rest is decoded; any change to the encoded
-  ECU state, such as `startup_ms`, the faults waiting for a request and the matches each still waits for, the reported P2 and P2*, a held session or the configured DIDs and key mask, gets a new version, so a file written by an older build is
+  ECU state, such as `startup_ms`, the faults waiting for a request and the matches each still waits for, the reported P2 and P2*, a held session, the configured DIDs and key mask or the IO control items, gets a new version, so a file written by an older build is
   refused rather than misread), or one whose state contradicts itself (`SimEcu::restore` refuses it) makes the
   call that first needs the ECU (`PassThruOpen` or a control command) fail with `ERR_FAILED`.
 - Replacing the file is retried briefly when Windows reports it in use.
@@ -182,7 +182,7 @@ A control command is a JSON object tagged by `command`:
 |---|---|
 | `{"command": "inject_fault", "fault": F}` | `SimEcu::inject(F)`; `F` is a `sim_ecu::Fault` in snake case: `"power_loss"`, `"drop_response"`, `"bus_error"`, `{"delay_response": {"ms": 500}}`, `{"corrupt_block": {"block": 3}}`, `{"response_pending": {"count": 2, "interval_ms": 300}}`, `{"negative_response": {"nrc": "conditions_not_correct"}}` (the response code by its snake-case name, not its number), `{"truncate_response": {"len": 2}}`, `{"repeat_response": {"interval_ms": 40}}` (the final response is queued a second time after the interval). With `"service": N` (the service identifier, a JSON number from 0 to 255 such as 17 for ECUReset; anything else rejects the command), `SimEcu::inject_for_service(N, F)` instead: the fault waits for the next request of that service. With `"request": [B, ...]` (bytes as JSON numbers, such as `[34, 241, 134]` for a read of DID F186), `SimEcu::inject_for_request` instead: the fault waits for the next request that starts with those bytes (at least one). A command with both is rejected. With `"occurrence": N` (an integer of at least 1, together with `service` or `request`; 0, `null`, a non-integer or `occurrence` alone rejects the command), `SimEcu::inject_for_nth_request`: the fault waits for the N-th such request, and each armed fault counts the matching requests that reach the ECU on its own, so an earlier match is answered as it would be without this fault (it may still get another armed fault; 1 is the next request, as without `occurrence`). The count is kept in the state file |
 | `{"command": "reconnect_ecu"}` | `SimEcu::reconnect`, which ends a power loss |
-| `{"command": "set_gateway_authentication", "authenticated": B}` | sets `SimEcu::gateway_authenticated` (`true` or `false`), which an ECU configured with `require_gateway_auth` checks before it accepts services 2E, 31, 34, 36 and 37 (NRC 0x34 until it is set). Creates the ECU if needed and saves it in the state file, if there is one (`NGR_SIM_ECU_STATE`), so that the setting survives a restart; a power cycle of the ECU leaves it as it is |
+| `{"command": "set_gateway_authentication", "authenticated": B}` | sets `SimEcu::gateway_authenticated` (`true` or `false`), which an ECU configured with `require_gateway_auth` checks before it accepts services 2E, 2F, 31, 34, 36 and 37 (NRC 0x34 until it is set). Creates the ECU if needed and saves it in the state file, if there is one (`NGR_SIM_ECU_STATE`), so that the setting survives a restart; a power cycle of the ECU leaves it as it is |
 | `{"command": "disconnect_vci"}` | unplugs the VCI |
 | `{"command": "connect_vci"}` | plugs it back in |
 | `{"command": "set_battery_voltage", "millivolts": N}` | sets the battery voltage `READ_VBATT` reports (default 12000) |

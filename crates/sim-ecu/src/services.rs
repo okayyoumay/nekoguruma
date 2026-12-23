@@ -1,13 +1,15 @@
 //! UDS service handlers. Each handler checks in the order of the NRC evaluation figure of its
 //! clause in ISO 14229-1 (2026 edition) and returns the first NRC that applies.
 
+use std::time::Duration;
+
 use crate::{
     BATTERY_VOLTAGE_RAW, BOOT_TIME_RAW, DEFAULT_P2_SERVER_MAX_MS, DEFAULT_P2_STAR_SERVER_MAX_MS,
     DID_ACTIVE_DIAGNOSTIC_SESSION, DID_BATTERY_VOLTAGE, DID_BOOT_TIME, DID_EXTERNAL_SUPPLY,
     DID_FLASH_STATE, DID_IGNITION, DID_POWER_CYCLES, DID_SOFTWARE_VERSION, DID_SPARE_PART_NUMBER,
     DID_VIN, DTC_STATUS_AFTER_CLEAR, DTC_STATUS_AVAILABILITY_MASK, Download, FLASH_SIZE,
-    FLASH_START, Fault, FlashPhase, MAX_BLOCK_LENGTH, MAX_DIDS_PER_READ, MAX_RESPONSE_LENGTH,
-    MAX_SECURITY_ATTEMPTS, Nrc, PART_NUMBER_LENGTH, POSITIVE_RESPONSE_OFFSET,
+    FLASH_START, Fault, FlashPhase, HeldIo, IoControl, MAX_BLOCK_LENGTH, MAX_DIDS_PER_READ,
+    MAX_RESPONSE_LENGTH, MAX_SECURITY_ATTEMPTS, Nrc, PART_NUMBER_LENGTH, POSITIVE_RESPONSE_OFFSET,
     RID_CHECK_PROGRAMMING_DEPENDENCIES, RID_ERASE_MEMORY, SUPPRESS_POS_RSP, SW_VERSION_LENGTH,
     ServiceResult, Session, SimEcu, fixed_width, is_builtin_did,
 };
@@ -19,11 +21,18 @@ const SID_READ_DTC_INFORMATION: u8 = 0x19;
 const SID_READ_DATA_BY_IDENTIFIER: u8 = 0x22;
 const SID_SECURITY_ACCESS: u8 = 0x27;
 const SID_WRITE_DATA_BY_IDENTIFIER: u8 = 0x2E;
+const SID_INPUT_OUTPUT_CONTROL_BY_IDENTIFIER: u8 = 0x2F;
 const SID_ROUTINE_CONTROL: u8 = 0x31;
 const SID_REQUEST_DOWNLOAD: u8 = 0x34;
 const SID_TRANSFER_DATA: u8 = 0x36;
 const SID_REQUEST_TRANSFER_EXIT: u8 = 0x37;
 const SID_TESTER_PRESENT: u8 = 0x3E;
+
+// inputOutputControlParameter values (Annex E).
+const RETURN_CONTROL_TO_ECU: u8 = 0x00;
+const RESET_TO_DEFAULT: u8 = 0x01;
+const FREEZE_CURRENT_STATE: u8 = 0x02;
+const SHORT_TERM_ADJUSTMENT: u8 = 0x03;
 
 const ALL_DTC_GROUPS: u32 = 0x00FF_FFFF;
 const DTC_FORMAT_ISO_14229_1: u8 = 0x01;
@@ -107,6 +116,7 @@ impl SimEcu {
             | SID_ROUTINE_CONTROL
             | SID_TESTER_PRESENT => true,
             SID_SECURITY_ACCESS => self.session != Session::Default,
+            SID_INPUT_OUTPUT_CONTROL_BY_IDENTIFIER => self.session == Session::Extended,
             SID_REQUEST_DOWNLOAD | SID_TRANSFER_DATA | SID_REQUEST_TRANSFER_EXIT => {
                 self.session == Session::Programming
             }
@@ -115,6 +125,7 @@ impl SimEcu {
         let needs_authentication = matches!(
             sid,
             SID_WRITE_DATA_BY_IDENTIFIER
+                | SID_INPUT_OUTPUT_CONTROL_BY_IDENTIFIER
                 | SID_ROUTINE_CONTROL
                 | SID_REQUEST_DOWNLOAD
                 | SID_TRANSFER_DATA
@@ -134,6 +145,7 @@ impl SimEcu {
             SID_READ_DATA_BY_IDENTIFIER => self.read_data_by_identifier(message),
             SID_SECURITY_ACCESS => self.security_access(message),
             SID_WRITE_DATA_BY_IDENTIFIER => self.write_data_by_identifier(message),
+            SID_INPUT_OUTPUT_CONTROL_BY_IDENTIFIER => self.input_output_control(message),
             SID_ROUTINE_CONTROL => self.routine_control(message),
             SID_REQUEST_DOWNLOAD => self.request_download(message),
             SID_TRANSFER_DATA => self.transfer_data(message),
@@ -155,16 +167,7 @@ impl SimEcu {
             return Err(Nrc::IncorrectMessageLengthOrInvalidFormat);
         }
         let target = Session::from_code(sf.value).expect("checked by sub_function");
-        // Every session start, including a restart of the active one, relocks security
-        // (clause 9.2.1, transitions c and d). A running download stops when the new session
-        // does not support it, or when it was opened behind security access, which the relock
-        // takes away; otherwise it carries on.
-        self.lock_security();
-        let secured = self.download.is_some_and(|dl| dl.secured);
-        if target != Session::Programming || secured {
-            self.interrupt_transfer();
-        }
-        self.session = target;
+        self.enter_session(target);
         // The response reports P2 in 1 ms and P2* in 10 ms units (clause 9.2).
         let p2 = self
             .config
@@ -323,12 +326,15 @@ impl SimEcu {
             DID_BATTERY_VOLTAGE => Some(BATTERY_VOLTAGE_RAW.to_be_bytes().to_vec()),
             DID_BOOT_TIME => Some(BOOT_TIME_RAW.to_be_bytes().to_vec()),
             DID_EXTERNAL_SUPPLY | DID_IGNITION => Some(vec![1]),
-            _ => self
-                .config
-                .dids
-                .iter()
-                .find(|d| d.did == did)
-                .map(|d| d.value.clone()),
+            _ => match self.config.io_controls.iter().find(|i| i.did == did) {
+                Some(item) => Some(self.io_state(item)),
+                None => self
+                    .config
+                    .dids
+                    .iter()
+                    .find(|d| d.did == did)
+                    .map(|d| d.value.clone()),
+            },
         }
     }
 
@@ -389,6 +395,96 @@ impl SimEcu {
         Ok(Some(positive(
             SID_WRITE_DATA_BY_IDENTIFIER,
             &did.to_be_bytes(),
+        )))
+    }
+
+    // ------------------------------------------------------------ 0x2F (clause 12.2)
+
+    /// Checks in the order of clause 12.2's figure: minimum length, DID and
+    /// inputOutputControlParameter, total length, controlEnableMaskRecord, security. Any
+    /// controlState of the right length is accepted.
+    fn input_output_control(&mut self, message: &[u8]) -> ServiceResult {
+        if message.len() < 4 {
+            return Err(Nrc::IncorrectMessageLengthOrInvalidFormat);
+        }
+        let did = u16::from_be_bytes([message[1], message[2]]);
+        let parameter = message[3];
+        let item = self
+            .config
+            .io_controls
+            .iter()
+            .find(|i| i.did == did && !is_builtin_did(did))
+            .ok_or(Nrc::RequestOutOfRange)?;
+        if parameter > SHORT_TERM_ADJUSTMENT {
+            return Err(Nrc::RequestOutOfRange);
+        }
+        let state_length = if parameter == SHORT_TERM_ADJUSTMENT {
+            item.value.len()
+        } else {
+            0
+        };
+        if message.len() != 4 + state_length + item.mask_length() {
+            return Err(Nrc::IncorrectMessageLengthOrInvalidFormat);
+        }
+        let (requested, mask) = message[4..].split_at(state_length);
+        let selected = item.selected_bits(mask).ok_or(Nrc::RequestOutOfRange)?;
+        if item.security_level.is_some() && !self.security_unlocked {
+            return Err(Nrc::SecurityAccessDenied);
+        }
+
+        let index = self.io_controls.iter().position(|c| c.held.did == did);
+        if parameter == RETURN_CONTROL_TO_ECU {
+            if let Some(index) = index {
+                let controlled = &mut self.io_controls[index].held.controlled;
+                for (byte, &bits) in controlled.iter_mut().zip(&selected) {
+                    *byte &= !bits;
+                }
+                if controlled.iter().all(|&byte| byte == 0) {
+                    self.io_controls.remove(index);
+                }
+            }
+        } else {
+            let current = self.io_state(item);
+            let source = match parameter {
+                RESET_TO_DEFAULT => item.default_state.as_deref().unwrap_or(&item.value),
+                FREEZE_CURRENT_STATE => &current,
+                _ => requested,
+            };
+            let until = item.time_limit_ms.map(|ms| {
+                self.clock
+                    .now()
+                    .saturating_add(Duration::from_millis(ms.into()))
+            });
+            let mut held = current.clone();
+            for ((byte, &value), &bits) in held.iter_mut().zip(source).zip(&selected) {
+                *byte = (*byte & !bits) | (value & bits);
+            }
+            match index {
+                Some(index) => {
+                    let control = &mut self.io_controls[index];
+                    for (byte, &bits) in control.held.controlled.iter_mut().zip(&selected) {
+                        *byte |= bits;
+                    }
+                    control.held.state = held;
+                    control.until = until;
+                }
+                None => self.io_controls.push(IoControl {
+                    held: HeldIo {
+                        did,
+                        controlled: selected,
+                        state: held,
+                        secured: item.security_level.is_some(),
+                    },
+                    until,
+                }),
+            }
+        }
+        let mut data = did.to_be_bytes().to_vec();
+        data.push(parameter);
+        data.extend(self.io_state(item));
+        Ok(Some(positive(
+            SID_INPUT_OUTPUT_CONTROL_BY_IDENTIFIER,
+            &data,
         )))
     }
 

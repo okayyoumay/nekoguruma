@@ -3494,3 +3494,432 @@ fn faults_act_on_a_configured_write_as_on_any_request() {
     );
     assert_eq!(read(&mut ecu, 0x1201), pos(&[0x62, 0x12, 0x01, 7, 8, 9]));
 }
+
+// ---------------------------------------------------------------- 0x2F (12.2)
+
+const IO_JSON: &str = r#"{
+    "vin": "NGRSIMECU00000001", "part_number": "P", "sw_version": "S",
+    "response_delay_ms": 0, "require_security_access": false,
+    "require_gateway_auth": false, "fail_checksum": false,
+    "io_controls": [
+        {"did": "0x2000", "value": "1020", "default_state": "AABB"},
+        {"did": "0x2001", "value": "00", "security_level": 1},
+        {"did": "0x2002", "value": [1, 2, 3], "default_state": "F0F1F2",
+         "parameters": [8, 4, 12]},
+        {"did": "0x2003", "value": "05", "time_limit_ms": 1000}
+    ]
+}"#;
+
+fn io_config() -> EcuConfig {
+    serde_json::from_str(IO_JSON).unwrap()
+}
+
+/// An ECU with the IO control items of [`IO_JSON`], in the extended session.
+fn io_ecu() -> (SimEcu, ManualClock) {
+    let (mut ecu, clock) = ecu_with_clock(io_config());
+    enter(&mut ecu, Session::Extended);
+    (ecu, clock)
+}
+
+/// An InputOutputControlByIdentifier request; `rest` is the controlState and the mask.
+fn io(did: u16, parameter: u8, rest: &[u8]) -> Vec<u8> {
+    let [hi, lo] = did.to_be_bytes();
+    let mut m = vec![0x2F, hi, lo, parameter];
+    m.extend_from_slice(rest);
+    m
+}
+
+fn io_done(did: u16, parameter: u8, state: &[u8]) -> SimResponse {
+    let [hi, lo] = did.to_be_bytes();
+    let mut m = vec![0x6F, hi, lo, parameter];
+    m.extend_from_slice(state);
+    SimResponse::Positive(m)
+}
+
+/// Asserts the state ReadDataByIdentifier reports for `did`.
+#[track_caller]
+fn assert_state(ecu: &mut SimEcu, did: u16, state: &[u8]) {
+    let [hi, lo] = did.to_be_bytes();
+    let mut expected = vec![0x62, hi, lo];
+    expected.extend_from_slice(state);
+    assert_eq!(read(ecu, did), SimResponse::Positive(expected));
+}
+
+/// Takes control of the unsecured item 0x2000 and, after unlocking, the secured 0x2001.
+fn control_an_unsecured_and_a_secured_item(ecu: &mut SimEcu) {
+    unlock(ecu);
+    assert_eq!(
+        ecu.request(&io(0x2000, 0x03, &[0x55, 0x66])),
+        io_done(0x2000, 0x03, &[0x55, 0x66])
+    );
+    assert_eq!(
+        ecu.request(&io(0x2001, 0x03, &[0x77])),
+        io_done(0x2001, 0x03, &[0x77])
+    );
+}
+
+#[test]
+fn each_control_parameter_sets_the_state_and_return_control_ends_it() {
+    let (mut ecu, _clock) = io_ecu();
+    assert_state(&mut ecu, 0x2000, &[0x10, 0x20]);
+    assert_eq!(
+        ecu.request(&io(0x2000, 0x01, &[])),
+        io_done(0x2000, 0x01, &[0xAA, 0xBB])
+    );
+    assert_state(&mut ecu, 0x2000, &[0xAA, 0xBB]);
+    assert_eq!(
+        ecu.request(&io(0x2000, 0x03, &[0x55, 0x66])),
+        io_done(0x2000, 0x03, &[0x55, 0x66])
+    );
+    assert_state(&mut ecu, 0x2000, &[0x55, 0x66]);
+    assert_eq!(
+        ecu.request(&io(0x2000, 0x00, &[])),
+        io_done(0x2000, 0x00, &[0x10, 0x20])
+    );
+    assert_state(&mut ecu, 0x2000, &[0x10, 0x20]);
+    // Returning control that no tester holds succeeds too.
+    assert_eq!(
+        ecu.request(&io(0x2000, 0x00, &[])),
+        io_done(0x2000, 0x00, &[0x10, 0x20])
+    );
+}
+
+#[test]
+fn a_frozen_state_stays_when_the_ecus_own_state_changes() {
+    let (mut ecu, _clock) = io_ecu();
+    assert_eq!(
+        ecu.request(&io(0x2000, 0x02, &[])),
+        io_done(0x2000, 0x02, &[0x10, 0x20])
+    );
+    ecu.config.io_controls[0].value = vec![0x11, 0x21];
+    assert_state(&mut ecu, 0x2000, &[0x10, 0x20]);
+    assert_eq!(
+        ecu.request(&io(0x2000, 0x00, &[])),
+        io_done(0x2000, 0x00, &[0x11, 0x21])
+    );
+}
+
+#[test]
+fn reset_to_default_without_a_default_state_uses_the_ecus_value() {
+    let (mut ecu, _clock) = io_ecu();
+    assert_eq!(
+        ecu.request(&io(0x2003, 0x03, &[0x09])),
+        io_done(0x2003, 0x03, &[0x09])
+    );
+    assert_eq!(
+        ecu.request(&io(0x2003, 0x01, &[])),
+        io_done(0x2003, 0x01, &[0x05])
+    );
+}
+
+#[test]
+fn the_control_enable_mask_selects_parameters() {
+    // 0x2002 has parameters of 8, 4 and 12 bits: mask bits 80, 40 and 20.
+    let (mut ecu, _clock) = io_ecu();
+    // Only the middle parameter, the upper half of the second byte.
+    assert_eq!(
+        ecu.request(&io(0x2002, 0x03, &[0xFF, 0xFF, 0xFF, 0x40])),
+        io_done(0x2002, 0x03, &[0x01, 0xF2, 0x03])
+    );
+    // The first parameter as well; the middle one stays controlled.
+    assert_eq!(
+        ecu.request(&io(0x2002, 0x01, &[0x80])),
+        io_done(0x2002, 0x01, &[0xF0, 0xF2, 0x03])
+    );
+    // The last one is still the ECU's.
+    ecu.config.io_controls[2].value = vec![0x0A, 0x0B, 0x0C];
+    assert_state(&mut ecu, 0x2002, &[0xF0, 0xFB, 0x0C]);
+    // Freezing it keeps what the ECU gives now and leaves the others as held.
+    assert_eq!(
+        ecu.request(&io(0x2002, 0x02, &[0x20])),
+        io_done(0x2002, 0x02, &[0xF0, 0xFB, 0x0C])
+    );
+    ecu.config.io_controls[2].value = vec![1, 2, 3];
+    assert_state(&mut ecu, 0x2002, &[0xF0, 0xFB, 0x0C]);
+    // Returning one parameter leaves the others controlled.
+    assert_eq!(
+        ecu.request(&io(0x2002, 0x00, &[0x40])),
+        io_done(0x2002, 0x00, &[0xF0, 0x0B, 0x0C])
+    );
+    // All ones returns everything, the bits with no parameter included.
+    assert_eq!(
+        ecu.request(&io(0x2002, 0x00, &[0xFF])),
+        io_done(0x2002, 0x00, &[1, 2, 3])
+    );
+}
+
+#[test]
+fn io_control_is_refused_outside_the_extended_session() {
+    let (mut ecu, _clock) = ecu_with_clock(io_config());
+    for session in [Session::Default, Session::Programming] {
+        enter(&mut ecu, session);
+        assert_eq!(
+            ecu.request(&io(0x2000, 0x03, &[0, 0])),
+            neg(0x2F, Nrc::ServiceNotSupportedInActiveSession)
+        );
+        assert_state(&mut ecu, 0x2000, &[0x10, 0x20]);
+    }
+}
+
+#[test]
+fn io_control_checks_run_in_the_order_of_clause_12_2() {
+    let (mut ecu, _clock) = io_ecu();
+    let length = neg(0x2F, Nrc::IncorrectMessageLengthOrInvalidFormat);
+    let range = neg(0x2F, Nrc::RequestOutOfRange);
+    let security = neg(0x2F, Nrc::SecurityAccessDenied);
+    for (request, expected) in [
+        // Too short, whatever the DID.
+        (vec![0x2F, 0x99, 0x99], &length),
+        // An unknown, a built-in DID and a reserved parameter come before the total length.
+        (io(0x9999, 0x03, &[]), &range),
+        (io(DID_VIN, 0x00, &[]), &range),
+        (io(0x2000, 0x04, &[1, 2, 3]), &range),
+        // controlState missing, one too many, and one where none belongs.
+        (io(0x2000, 0x03, &[1]), &length),
+        (io(0x2000, 0x03, &[1, 2, 3]), &length),
+        (io(0x2000, 0x01, &[1]), &length),
+        // An item with parameters needs its mask.
+        (io(0x2002, 0x00, &[]), &length),
+        (io(0x2002, 0x03, &[1, 2, 3]), &length),
+        // A mask that selects no parameter.
+        (io(0x2002, 0x00, &[0x1F]), &range),
+        // Length comes before security, security applies to every parameter.
+        (io(0x2001, 0x03, &[]), &length),
+        (io(0x2001, 0x03, &[1]), &security),
+        (io(0x2001, 0x00, &[]), &security),
+    ] {
+        assert_eq!(&ecu.request(&request), expected, "{request:02X?}");
+    }
+    assert_state(&mut ecu, 0x2001, &[0x00]);
+}
+
+#[test]
+fn gateway_authentication_is_judged_before_the_session_for_io_control() {
+    let mut ecu = SimEcu::new(EcuConfig {
+        require_gateway_auth: true,
+        ..io_config()
+    });
+    assert_eq!(
+        ecu.request(&io(0x2000, 0x00, &[])),
+        neg(0x2F, Nrc::AuthenticationRequired)
+    );
+}
+
+#[test]
+fn a_change_to_a_session_without_io_control_returns_every_item() {
+    for session in [Session::Default, Session::Programming] {
+        let (mut ecu, _clock) = io_ecu();
+        control_an_unsecured_and_a_secured_item(&mut ecu);
+        enter(&mut ecu, session);
+        assert_state(&mut ecu, 0x2000, &[0x10, 0x20]);
+        assert_state(&mut ecu, 0x2001, &[0x00]);
+        // It does not come back with the session.
+        enter(&mut ecu, Session::Extended);
+        assert_state(&mut ecu, 0x2000, &[0x10, 0x20]);
+    }
+}
+
+#[test]
+fn a_restart_of_the_extended_session_returns_only_the_secured_items() {
+    let (mut ecu, _clock) = io_ecu();
+    control_an_unsecured_and_a_secured_item(&mut ecu);
+    enter(&mut ecu, Session::Extended);
+    assert_state(&mut ecu, 0x2000, &[0x55, 0x66]);
+    assert_state(&mut ecu, 0x2001, &[0x00]);
+}
+
+#[test]
+fn an_s3_timeout_returns_every_item() {
+    let (mut ecu, clock) = io_ecu();
+    control_an_unsecured_and_a_secured_item(&mut ecu);
+    clock.advance(ms(u64::from(DEFAULT_S3_SERVER_MS)));
+    assert_state(&mut ecu, 0x2000, &[0x10, 0x20]);
+    assert_state(&mut ecu, 0x2001, &[0x00]);
+}
+
+#[test]
+fn a_power_cycle_returns_every_item() {
+    for end in [
+        |ecu: &mut SimEcu| assert_eq!(ecu.request(&[0x11, 0x01]), pos(&[0x51, 0x01])),
+        |ecu: &mut SimEcu| {
+            ecu.inject(Fault::PowerLoss);
+            ecu.reconnect();
+        },
+        SimEcu::reconnect,
+    ] {
+        let (mut ecu, _clock) = io_ecu();
+        control_an_unsecured_and_a_secured_item(&mut ecu);
+        end(&mut ecu);
+        assert_state(&mut ecu, 0x2000, &[0x10, 0x20]);
+        assert_state(&mut ecu, 0x2001, &[0x00]);
+    }
+}
+
+#[test]
+fn an_items_time_limit_returns_it_although_the_session_is_kept() {
+    let (mut ecu, clock) = io_ecu();
+    assert_eq!(
+        ecu.request(&io(0x2000, 0x03, &[0x55, 0x66])),
+        io_done(0x2000, 0x03, &[0x55, 0x66])
+    );
+    assert_eq!(
+        ecu.request(&io(0x2003, 0x03, &[0x09])),
+        io_done(0x2003, 0x03, &[0x09])
+    );
+    clock.advance(ms(800));
+    // A new control request starts the limit again; TesterPresent does not.
+    assert_eq!(
+        ecu.request(&io(0x2003, 0x02, &[])),
+        io_done(0x2003, 0x02, &[0x09])
+    );
+    clock.advance(ms(999));
+    assert_eq!(ecu.request(&[0x3E, 0x00]), pos(&[0x7E, 0x00]));
+    assert_state(&mut ecu, 0x2003, &[0x09]);
+    clock.advance(ms(1));
+    assert_state(&mut ecu, 0x2003, &[0x05]);
+    // The item without a limit is still controlled, and the session goes on.
+    assert_state(&mut ecu, 0x2000, &[0x55, 0x66]);
+    assert_eq!(ecu.session, Session::Extended);
+}
+
+#[test]
+fn a_snapshot_keeps_the_controlled_state_and_its_time_left() {
+    let (mut ecu, clock) = io_ecu();
+    assert_eq!(
+        ecu.request(&io(0x2003, 0x03, &[0x09])),
+        io_done(0x2003, 0x03, &[0x09])
+    );
+    clock.advance(ms(400));
+    let snapshot = reread(&ecu.snapshot());
+    let later = ManualClock::default();
+    let mut restored = SimEcu::restore(snapshot, later.clone(), ms(100)).expect("valid snapshot");
+    assert_state(&mut restored, 0x2003, &[0x09]);
+    later.advance(ms(499));
+    assert_state(&mut restored, 0x2003, &[0x09]);
+    later.advance(ms(1));
+    assert_state(&mut restored, 0x2003, &[0x05]);
+}
+
+#[test]
+fn validate_refuses_bad_io_control_items() {
+    assert_eq!(io_config().validate(), Ok(()));
+    let refused = |change: fn(&mut IoControlConfig)| {
+        let mut config = io_config();
+        change(&mut config.io_controls[0]);
+        assert!(config.validate().is_err(), "{:?}", config.io_controls[0]);
+    };
+    refused(|i| i.did = DID_VIN);
+    refused(|i| i.did = 0x2001);
+    refused(|i| i.value.clear());
+    refused(|i| i.default_state = Some(vec![1]));
+    refused(|i| i.parameters = vec![8, 4]);
+    refused(|i| i.parameters = vec![16, 0]);
+    refused(|i| i.security_level = Some(2));
+    refused(|i| i.time_limit_ms = Some(0));
+    let mut shared = io_config();
+    shared.dids.push(DidConfig {
+        did: 0x2000,
+        value: vec![1],
+        write: None,
+    });
+    assert!(shared.validate().is_err());
+}
+
+/// [`io_config`] with one more item.
+fn io_config_with(item: &str) -> EcuConfig {
+    let mut config = io_config();
+    config
+        .io_controls
+        .push(serde_json::from_str(item).expect("item parses"));
+    assert_eq!(config.validate(), Ok(()));
+    config
+}
+
+#[test]
+fn the_ninth_parameter_is_the_first_bit_of_the_second_mask_byte() {
+    // Eight 1-bit parameters in the first byte, the ninth in the second.
+    let mut ecu = SimEcu::new(io_config_with(
+        r#"{"did": "0x2010", "value": "0000", "parameters": [1,1,1,1,1,1,1,1,8]}"#,
+    ));
+    enter(&mut ecu, Session::Extended);
+    assert_eq!(
+        ecu.request(&io(0x2010, 0x03, &[0xFF, 0xFF, 0x00, 0x80])),
+        io_done(0x2010, 0x03, &[0x00, 0xFF])
+    );
+    assert_state(&mut ecu, 0x2010, &[0x00, 0xFF]);
+}
+
+#[test]
+fn a_locked_items_empty_mask_is_out_of_range_before_security_is_judged() {
+    let mut ecu = SimEcu::new(io_config_with(
+        r#"{"did": "0x2011", "value": "00", "parameters": [4, 4], "security_level": 1}"#,
+    ));
+    enter(&mut ecu, Session::Extended);
+    assert_eq!(
+        ecu.request(&io(0x2011, 0x00, &[0x00])),
+        neg(0x2F, Nrc::RequestOutOfRange)
+    );
+    assert_eq!(
+        ecu.request(&io(0x2011, 0x00, &[0x80])),
+        neg(0x2F, Nrc::SecurityAccessDenied)
+    );
+}
+
+#[test]
+fn an_item_with_one_parameter_takes_no_mask() {
+    let mut ecu = SimEcu::new(io_config_with(
+        r#"{"did": "0x2012", "value": "0000", "parameters": [16]}"#,
+    ));
+    enter(&mut ecu, Session::Extended);
+    assert_eq!(
+        ecu.request(&io(0x2012, 0x03, &[1, 2, 0x80])),
+        neg(0x2F, Nrc::IncorrectMessageLengthOrInvalidFormat)
+    );
+    assert_eq!(
+        ecu.request(&io(0x2012, 0x03, &[1, 2])),
+        io_done(0x2012, 0x03, &[1, 2])
+    );
+}
+
+#[test]
+fn an_io_control_item_cannot_be_written() {
+    let (mut ecu, _clock) = io_ecu();
+    assert_eq!(
+        ecu.request(&write(0x2000, &[1, 2])),
+        neg(0x2E, Nrc::RequestOutOfRange)
+    );
+    assert_state(&mut ecu, 0x2000, &[0x10, 0x20]);
+}
+
+#[test]
+fn restore_refuses_io_control_the_ecu_could_not_be_holding() {
+    let (mut ecu, _clock) = io_ecu();
+    assert_eq!(
+        ecu.request(&io(0x2000, 0x03, &[0x55, 0x66])),
+        io_done(0x2000, 0x03, &[0x55, 0x66])
+    );
+    let good = ecu.snapshot();
+    let restore = |snapshot: EcuSnapshot| {
+        SimEcu::restore(snapshot, ManualClock::default(), Duration::ZERO).map(|_| ())
+    };
+    assert_eq!(restore(good.clone()), Ok(()));
+    let changed = |change: fn(&mut EcuSnapshot)| {
+        let mut snapshot = good.clone();
+        change(&mut snapshot);
+        snapshot
+    };
+    for snapshot in [
+        changed(|s| s.session = Session::Default),
+        changed(|s| s.session = Session::Programming),
+        changed(|s| s.io_controls[0].0.did = 0x9999),
+        changed(|s| s.io_controls[0].0.controlled.push(0)),
+        changed(|s| s.io_controls[0].0.state.truncate(1)),
+        changed(|s| s.config.io_controls[0].value.push(0)),
+    ] {
+        assert!(
+            restore(snapshot.clone()).is_err(),
+            "{:?}",
+            snapshot.io_controls
+        );
+    }
+}

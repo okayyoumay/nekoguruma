@@ -779,10 +779,12 @@ impl Inner {
                     response.collect(self.tuning.max_error_bytes),
                 )
                 .await;
-                // The status is the failure: a body that cannot be read only leaves the code out.
-                let (body, truncated) = match read {
-                    Ok(Ok(read)) => read,
-                    _ => (Vec::new(), false),
+                // The status is the failure: a body that cannot be read leaves the code out and
+                // becomes the error's cause.
+                let ((body, truncated), cause) = match read {
+                    Ok(Ok(read)) => (read, None),
+                    Ok(Err(error)) => ((Vec::new(), false), Some(Box::new(error) as Cause)),
+                    Err(error) => ((Vec::new(), false), Some(Box::new(error) as Cause)),
                 };
                 let reply = Reply {
                     status,
@@ -790,7 +792,13 @@ impl Inner {
                     truncated,
                     request_id,
                 };
-                return Err(Inner::unexpected(OP, &reply));
+                return Err(match reply.status {
+                    401 | 403 => StoreError::Refused {
+                        op: OP,
+                        source: cause,
+                    },
+                    _ => reply.server_error(OP, cause),
+                });
             }
         }
         let length = response

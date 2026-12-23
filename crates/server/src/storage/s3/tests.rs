@@ -963,6 +963,11 @@ async fn a_get_whose_error_body_stalls_still_names_the_status_and_the_request() 
         "{error}"
     );
     assert_eq!(answer_of(&error), (None, Some("STALL-1")));
+    // The stalled read is kept as the cause, so the error tells it from an answer with no code.
+    assert!(
+        std::error::Error::source(&error).is_some(),
+        "the read's timeout is not the cause: {error:?}"
+    );
     assert!(began.elapsed() < Duration::from_secs(10));
 }
 

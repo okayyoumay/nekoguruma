@@ -12,10 +12,11 @@
 //!   possession of its key, and the server's signature over the result (ADR-463, design 6.7);
 //! - the job instruction ([`instruction`]): the server signs an instruction's payload bytes
 //!   and the agent verifies them before it parses them; the module also joins and splits the
-//!   envelope that carries the key fingerprint, the signature and the payload (ADR-461,
-//!   design 11.1);
+//!   envelope that carries the key fingerprint, the signature and the payload, and opens it
+//!   against the trusted key (ADR-461, design 11.1);
 //! - the on-site approval token ([`approval`]): the server signs the token's payload bytes into
-//!   the same envelope as a job instruction, under its own tag (ADR-559, design 6.3);
+//!   the same envelope as a job instruction, under its own tag, and a verifier opens it the
+//!   same way (ADR-559, design 6.3);
 //! - the server's answer proof ([`answer`]): the server signs a transcript that binds an answer
 //!   to the request it answers, and the agent verifies it before it parses the answer
 //!   (ADR-504, design 14.4).

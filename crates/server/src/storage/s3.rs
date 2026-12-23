@@ -27,7 +27,9 @@
 //!   bounded: control requests by 30 s, a body being read by 30 s of silence and no total.
 //!   Responses are bounded too: XML by 4 MiB, an error body by 64 KiB (the rest is not read).
 //! - Nothing is logged or put into an error from a URL, a key, an upload ID or a message the
-//!   object server sent: an error is an operation, an HTTP status or an `ErrorKind`.
+//!   object server sent: an error is an operation, an HTTP status or an `ErrorKind`. An answer
+//!   the store does not accept also keeps its error code and request ID, each only if it has the
+//!   expected characters and length (ADR-563).
 
 mod http;
 #[cfg(test)]
@@ -143,6 +145,21 @@ struct Reply {
     body: Vec<u8>,
     /// The body was longer than the bound; the rest was not read.
     truncated: bool,
+    /// The head's request ID, if it has the expected form.
+    request_id: Option<String>,
+}
+
+impl Reply {
+    /// The [`StoreError::Server`] for this answer, with its error code and request ID.
+    fn server_error(&self, op: &'static str, source: Option<Cause>) -> StoreError {
+        StoreError::Server {
+            op,
+            status: self.status,
+            code: xml::kept_code(&self.body),
+            request_id: self.request_id.clone(),
+            source,
+        }
+    }
 }
 
 /// A listing, or that the upload it asked about is gone.
@@ -252,11 +269,13 @@ impl Inner {
             } else {
                 limit.min(self.tuning.max_error_bytes)
             };
+            let request_id = response.request_id();
             let (body, truncated) = response.collect(limit).await?;
             Ok(Reply {
                 status,
                 body,
                 truncated,
+                request_id,
             })
         };
         tokio::time::timeout(self.tuning.request_timeout, work)
@@ -294,15 +313,11 @@ impl Inner {
     }
 
     /// The error for a status the operation does not expect: a refusal for 401 and 403, else the
-    /// status.
-    fn unexpected(op: &'static str, status: u16) -> StoreError {
-        match status {
+    /// server error that names the answer.
+    fn unexpected(op: &'static str, reply: &Reply) -> StoreError {
+        match reply.status {
             401 | 403 => StoreError::Refused { op, source: None },
-            _ => StoreError::Server {
-                op,
-                status,
-                source: None,
-            },
+            _ => reply.server_error(op, None),
         }
     }
 
@@ -346,7 +361,7 @@ impl Inner {
         match reply.status {
             200 => Ok(()),
             404 => self.create_bucket().await,
-            status => Err(Inner::unexpected(OP, status)),
+            _ => Err(Inner::unexpected(OP, &reply)),
         }
     }
 
@@ -365,7 +380,7 @@ impl Inner {
                 op: OP,
                 source: None,
             }),
-            status => Err(Inner::unexpected(OP, status)),
+            _ => Err(Inner::unexpected(OP, &reply)),
         }
     }
 
@@ -380,13 +395,9 @@ impl Inner {
             .sign(self.expiry());
         let reply = self.exchange_xml(OP, Method::POST, url, None).await?;
         if reply.status != 200 {
-            return Err(Inner::unexpected(OP, reply.status));
+            return Err(Inner::unexpected(OP, &reply));
         }
-        let bad = |source: Option<Cause>| StoreError::Server {
-            op: OP,
-            status: reply.status,
-            source,
-        };
+        let bad = |source: Option<Cause>| reply.server_error(OP, source);
         let text = std::str::from_utf8(&reply.body).map_err(|error| bad(Some(Box::new(error))))?;
         if reply.truncated {
             return Err(bad(None));
@@ -443,7 +454,7 @@ impl Inner {
             404 if xml::error_code(&reply.body) == ErrorCode::NoSuchUpload => {
                 Err(StoreError::NotFound)
             }
-            status => Err(Inner::unexpected(OP, status)),
+            _ => Err(Inner::unexpected(OP, &reply)),
         }
     }
 
@@ -479,13 +490,9 @@ impl Inner {
                 404 if xml::error_code(&reply.body) == ErrorCode::NoSuchUpload => {
                     return Ok(Listing::Gone);
                 }
-                status => return Err(Inner::unexpected(OP, status)),
+                _ => return Err(Inner::unexpected(OP, &reply)),
             }
-            let bad = |source: Option<Cause>| StoreError::Server {
-                op: OP,
-                status: 200,
-                source,
-            };
+            let bad = |source: Option<Cause>| reply.server_error(OP, source);
             if reply.truncated {
                 return Err(bad(None));
             }
@@ -522,6 +529,8 @@ impl Inner {
         Err(StoreError::Server {
             op: OP,
             status: 200,
+            code: None,
+            request_id: None,
             source: None,
         })
     }
@@ -556,7 +565,7 @@ impl Inner {
         match reply.status {
             200 => Ok(true),
             404 => Ok(false),
-            status => Err(Inner::unexpected(OP, status)),
+            _ => Err(Inner::unexpected(OP, &reply)),
         }
     }
 
@@ -653,18 +662,14 @@ impl Inner {
                 } else if xml::error_code(&reply.body) == ErrorCode::InvalidPart {
                     Err(StoreError::PartsChanged { source: None })
                 } else {
-                    Err(StoreError::Server {
-                        op: OP,
-                        status: 200,
-                        source: None,
-                    })
+                    Err(reply.server_error(OP, None))
                 }
             }
             404 if xml::error_code(&reply.body) == ErrorCode::NoSuchUpload => Ok(false),
             400 if xml::error_code(&reply.body) == ErrorCode::InvalidPart => {
                 Err(StoreError::PartsChanged { source: None })
             }
-            status => Err(Inner::unexpected(OP, status)),
+            _ => Err(Inner::unexpected(OP, &reply)),
         }
     }
 
@@ -742,6 +747,7 @@ impl Inner {
         match response.status {
             200 => {}
             404 => {
+                let request_id = response.request_id();
                 let read = tokio::time::timeout(
                     self.tuning.request_timeout,
                     response.collect(self.tuning.max_error_bytes),
@@ -751,11 +757,13 @@ impl Inner {
                     Ok(Ok((body, _))) if xml::error_code(&body) == ErrorCode::NoSuchKey => {
                         Err(StoreError::NotFound)
                     }
-                    Ok(Ok(_)) => Err(StoreError::Server {
-                        op: OP,
+                    Ok(Ok((body, truncated))) => Err(Reply {
                         status: 404,
-                        source: None,
-                    }),
+                        body,
+                        truncated,
+                        request_id,
+                    }
+                    .server_error(OP, None)),
                     Ok(Err(error)) => Err(error),
                     Err(error) => Err(StoreError::Io {
                         op: OP,
@@ -764,13 +772,44 @@ impl Inner {
                     }),
                 };
             }
-            status => return Err(Inner::unexpected(OP, status)),
+            status => {
+                let request_id = response.request_id();
+                let read = tokio::time::timeout(
+                    self.tuning.request_timeout,
+                    response.collect(self.tuning.max_error_bytes),
+                )
+                .await;
+                // The status is the failure: a body that cannot be read leaves the code out and
+                // becomes the error's cause.
+                let ((body, truncated), cause) = match read {
+                    Ok(Ok(read)) => (read, None),
+                    Ok(Err(error)) => ((Vec::new(), false), Some(Box::new(error) as Cause)),
+                    Err(error) => ((Vec::new(), false), Some(Box::new(error) as Cause)),
+                };
+                let reply = Reply {
+                    status,
+                    body,
+                    truncated,
+                    request_id,
+                };
+                return Err(match reply.status {
+                    401 | 403 => StoreError::Refused {
+                        op: OP,
+                        source: cause,
+                    },
+                    _ => reply.server_error(OP, cause),
+                });
+            }
         }
-        let length = response.content_length().ok_or(StoreError::Server {
-            op: OP,
-            status: 200,
-            source: None,
-        })?;
+        let length = response
+            .content_length()
+            .ok_or_else(|| StoreError::Server {
+                op: OP,
+                status: 200,
+                code: None,
+                request_id: response.request_id(),
+                source: None,
+            })?;
         Ok(ObjectBody {
             length,
             reader: Box::pin(response.into_reader(self.tuning.read_idle_timeout)),
@@ -812,7 +851,7 @@ impl Inner {
         match reply.status {
             200 | 204 => Ok(()),
             404 if xml::error_code(&reply.body) == ErrorCode::NoSuchUpload => Ok(()),
-            status => Err(Inner::unexpected(OP, status)),
+            _ => Err(Inner::unexpected(OP, &reply)),
         }
     }
 
@@ -826,7 +865,7 @@ impl Inner {
         match reply.status {
             200 | 204 => Ok(()),
             404 if xml::error_code(&reply.body) == ErrorCode::NoSuchKey => Ok(()),
-            status => Err(Inner::unexpected(OP, status)),
+            _ => Err(Inner::unexpected(OP, &reply)),
         }
     }
 
@@ -859,11 +898,6 @@ impl Inner {
         prefix: Option<&str>,
     ) -> Result<(Vec<ListedUpload>, usize), StoreError> {
         const OP: &str = "list the uploads";
-        let bad = |status, source: Option<Cause>| StoreError::Server {
-            op: OP,
-            status,
-            source,
-        };
         let max_uploads = self.tuning.page_size.to_string();
         let mut found = Vec::new();
         let mut skipped = 0usize;
@@ -897,14 +931,15 @@ impl Inner {
             );
             let reply = self.exchange_xml(OP, Method::GET, url, None).await?;
             if reply.status != 200 {
-                return Err(Inner::unexpected(OP, reply.status));
+                return Err(Inner::unexpected(OP, &reply));
             }
+            let bad = |source: Option<Cause>| reply.server_error(OP, source);
             if reply.truncated {
-                return Err(bad(200, None));
+                return Err(bad(None));
             }
-            let text = std::str::from_utf8(&reply.body)
-                .map_err(|error| bad(200, Some(Box::new(error))))?;
-            let page = xml::parse_uploads(text).ok_or_else(|| bad(200, None))?;
+            let text =
+                std::str::from_utf8(&reply.body).map_err(|error| bad(Some(Box::new(error))))?;
+            let page = xml::parse_uploads(text).ok_or_else(|| bad(None))?;
             for entry in page.uploads {
                 // A start time that does not parse, or that the system clock cannot hold, did
                 // not read.
@@ -926,19 +961,26 @@ impl Inner {
             let next_key = page.next_key_marker.filter(|key| !key.is_empty());
             let next_id = page.next_upload_id_marker.unwrap_or_default();
             let Some(next_key) = next_key else {
-                return Err(bad(200, None));
+                return Err(bad(None));
             };
             if next_key.len() > MAX_MARKER_LEN || next_id.len() > MAX_UPLOAD_ID_LEN {
-                return Err(bad(200, None));
+                return Err(bad(None));
             }
             let next = (next_key, next_id);
             // A marker that does not move would repeat a page for ever.
             if markers.as_ref() == Some(&next) {
-                return Err(bad(200, None));
+                return Err(bad(None));
             }
             markers = Some(next);
         }
-        Err(bad(200, None))
+        // No one answer is at fault: every page was read.
+        Err(StoreError::Server {
+            op: OP,
+            status: 200,
+            code: None,
+            request_id: None,
+            source: None,
+        })
     }
 }
 

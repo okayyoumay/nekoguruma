@@ -2327,6 +2327,8 @@ mod tests {
             StoreError::Server {
                 op: "t",
                 status: 500,
+                code: None,
+                request_id: None,
                 source: None,
             },
             StoreError::AlreadyFinished,

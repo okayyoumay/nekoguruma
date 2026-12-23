@@ -390,7 +390,15 @@ The rules the implementation keeps:
   4 MiB and an error body up to 64 KiB (the rest is not read).
 - Nothing logs or puts into an error a URL (it carries a signature), an object key, an upload ID
   or text the object server sent. An error is a fixed message, an operation name and an HTTP
-  status or an `ErrorKind`. A 401 or 403 is `Refused`; any other status the operation does not
+  status or an `ErrorKind`. The one exception (ADR-563): a `StoreError::Server` keeps the answer's
+  error code (1 to 64 ASCII letters, from an error body) and its `x-amz-request-id` (1 to 64 ASCII
+  letters, digits and `-`), drops either if it has another form, and shows them in its text, so a
+  warning reads `the object server answered 500 to complete the upload (code InternalError,
+  request <id>)`. The object server's log names the request by the same ID: RustFS 1.0.6 puts it on
+  its request-completed line for a 500 at every level, its default included, but its error line
+  that holds the answer, and its lines about the steps of the request, carry it when it logs at
+  `debug` (the tests run it there, ADR-561); at the default and at `info` that error line has no
+  ID. A 401 or 403 is `Refused`; any other status the operation does not
   expect is `Server`. A 404 means gone only with the code that says so (`NoSuchKey`, `NoSuchUpload`, or an
   empty answer to a HEAD); `NoSuchBucket` or any other code is `Server`. An error answer is read
   up to the error bound whatever the operation's XML bound.
@@ -1675,7 +1683,9 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   (existing, created, owned by us, refused, retried, spent, unreachable, a bad bucket name), the
   HTTP rules (`content-length: 0`, one connection per request, no redirect, the control timeout,
   the XML and error bounds, garbled answers), that no error or `Debug` holds a URL, key, upload ID
-  or server text, the part URL (300 seconds, the part number signed, 1 to 10000, no I/O), the
+  or server text other than a well-formed error code and request ID (ADR-563), what a failed
+  answer keeps of those two (from each operation, dropped when of another form, a code only from
+  an error body, the request ID of a read whose error body stalls), the part URL (300 seconds, the part number signed, 1 to 10000, no I/O), the
   listings (paging, the markers, a listing that goes backwards or stalls, a gone upload, the
   skipped foreign uploads and the sorted signed query), every check of `complete` and that it
   sends nothing then, the read-back (a mismatch deletes, a failed delete is answered instead, a

@@ -57,21 +57,40 @@ pub(super) enum ErrorCode {
 /// The code of an S3 error body (the text of its `Code` element), `Other` if the body has none or
 /// is not UTF-8. A body cut at the error limit still yields its code when the code came first.
 pub(super) fn error_code(body: &[u8]) -> ErrorCode {
-    let Ok(text) = std::str::from_utf8(body) else {
-        return ErrorCode::Other;
-    };
-    let Some(start) = text.find("<Code>") else {
-        return ErrorCode::Other;
-    };
-    let rest = &text[start + "<Code>".len()..];
-    let Some(end) = rest.find("</Code>") else {
-        return ErrorCode::Other;
-    };
-    match &rest[..end] {
-        "NoSuchUpload" => ErrorCode::NoSuchUpload,
-        "NoSuchKey" => ErrorCode::NoSuchKey,
-        "InvalidPart" | "InvalidPartOrder" => ErrorCode::InvalidPart,
-        "BucketAlreadyOwnedByYou" => ErrorCode::BucketAlreadyOwnedByYou,
+    match std::str::from_utf8(body).ok().and_then(code_text) {
+        Some("NoSuchUpload") => ErrorCode::NoSuchUpload,
+        Some("NoSuchKey") => ErrorCode::NoSuchKey,
+        Some("InvalidPart" | "InvalidPartOrder") => ErrorCode::InvalidPart,
+        Some("BucketAlreadyOwnedByYou") => ErrorCode::BucketAlreadyOwnedByYou,
         _ => ErrorCode::Other,
     }
+}
+
+/// The text of the first `Code` element of `text`.
+fn code_text(text: &str) -> Option<&str> {
+    let (_, rest) = text.split_once("<Code>")?;
+    rest.split_once("</Code>").map(|(code, _)| code)
+}
+
+/// The longest error code a [`StoreError`](crate::storage::StoreError) keeps.
+const MAX_CODE_LEN: usize = 64;
+
+/// The code of an S3 error body for an error to keep (ADR-563): the body's root element is
+/// `Error` and the code is 1 to 64 ASCII letters. It is the one piece of the body's text that
+/// leaves the store, so anything else is `None`.
+pub(super) fn kept_code(body: &[u8]) -> Option<String> {
+    let mut text = std::str::from_utf8(body).ok()?.trim_start();
+    if text.starts_with("<?xml") {
+        text = text.split_once("?>")?.1.trim_start();
+    }
+    let after_name = text.strip_prefix("<Error")?;
+    if !after_name.starts_with(|c: char| c == '>' || c.is_ascii_whitespace()) {
+        return None;
+    }
+    code_text(after_name)
+        .filter(|code| {
+            (1..=MAX_CODE_LEN).contains(&code.len())
+                && code.bytes().all(|b| b.is_ascii_alphabetic())
+        })
+        .map(str::to_owned)
 }

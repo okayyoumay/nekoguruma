@@ -26,7 +26,9 @@
 //! tests and as the owner of the directory-locking code the object server's data directory shares.
 //!
 //! Errors are fixed text, an HTTP status and, for a failed operation, the [`std::io::ErrorKind`]:
-//! never a path, a URL, a key, an upload ID or text the object server sent.
+//! never a path, a URL, a key, an upload ID or text the object server sent. The one exception:
+//! [`StoreError::Server`] keeps the answer's error code and request ID, each only if it has the
+//! expected form (ADR-563).
 
 use std::io;
 use std::pin::Pin;
@@ -192,11 +194,19 @@ pub enum StoreError {
     },
     /// The object server answered with a status the operation does not expect, or with an answer
     /// that could not be read. `source` is the error that made the answer unreadable, and `None`
-    /// when the status alone is the failure.
-    #[error("the object server answered {status} to {op}")]
+    /// when the status alone is the failure. `code` and `request_id` name the answer, so that it
+    /// can be found in the object server's log (ADR-563); nothing else the server sent is kept.
+    #[error(
+        "the object server answered {status} to {op}{}",
+        answer_names(.code.as_deref(), .request_id.as_deref())
+    )]
     Server {
         op: &'static str,
         status: u16,
+        /// The `Code` of the answer's error body, 1 to 64 ASCII letters.
+        code: Option<String>,
+        /// The answer's `x-amz-request-id`, 1 to 64 ASCII letters, digits and `-`.
+        request_id: Option<String>,
         #[source]
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
@@ -237,6 +247,16 @@ pub enum StoreError {
     /// The source is the generator's error.
     #[error("operating-system randomness is unavailable")]
     Random(#[source] shared_crypto::RandomError),
+}
+
+/// What an answer's error code and request ID add to the text of [`StoreError::Server`].
+fn answer_names(code: Option<&str>, request_id: Option<&str>) -> String {
+    match (code, request_id) {
+        (Some(code), Some(id)) => format!(" (code {code}, request {id})"),
+        (Some(code), None) => format!(" (code {code})"),
+        (None, Some(id)) => format!(" (request {id})"),
+        (None, None) => String::new(),
+    }
 }
 
 /// The ID the object server gave a multipart upload. It is a bearer of access to the upload, so

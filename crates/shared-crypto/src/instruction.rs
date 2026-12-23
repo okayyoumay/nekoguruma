@@ -78,10 +78,20 @@ pub enum SealError {
 
 /// Signs `payload` and joins the envelope: the blob the server delivers.
 pub fn seal<S: Signer + ?Sized>(signer: &S, payload: &[u8]) -> Result<Vec<u8>, SealError> {
+    seal_under(signer, DOMAIN_TAG, payload)
+}
+
+/// [`seal`] with the signature made under `tag`: the envelope is shared by every payload the
+/// server signs into one blob (this module's and [`crate::approval`]'s), each with its own tag.
+pub(crate) fn seal_under<S: Signer + ?Sized>(
+    signer: &S,
+    tag: &[u8],
+    payload: &[u8],
+) -> Result<Vec<u8>, SealError> {
     if payload.len() > MAX_PAYLOAD_LEN {
         return Err(EnvelopeError::PayloadTooLong(payload.len()).into());
     }
-    let signature = sign(signer, payload)?;
+    let signature = sign_tagged(signer, tag, payload)?;
     let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
     out.push(FORMAT_V1);
     out.extend_from_slice(&signer.public_key().fingerprint());

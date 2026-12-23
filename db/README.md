@@ -302,6 +302,13 @@ updated or deleted; the server only writes them. The actions written today:
   `job_id`, `vin` and `confirmation_level` are the job's, and `detail` has `state` (the reported
   state) and `lockHeldBy` (the holding job's ID). `on_site_approved` and `agent_reported_at` are
   NULL.
+- `onSiteApproved` and `onSiteRefused` (a stored `onSiteDecision` event about the sending
+  agent's own job, ADR-562; in the transaction that stores the event, none for a repeat):
+  `operator_id` is the one the agent reported; `agent_id`, `job_id`, `vin` and
+  `confirmation_level` are the job's; `on_site_approved` is true or false; `agent_reported_at` is
+  the device's time of the decision, NULL when the report's is not a strict date-time; `detail`
+  is empty. An approval also sets `jobs.on_site_approved_at` to the database's `now()`, which a
+  later approval keeps. Issuing an approval token writes no row.
 - `documentStored` (`PUT /api/v1/documents/{sha256}`, ADR-500; one row per stored document, in the
   insert's transaction, none for a second store or a refusal): `tenant_id` and `operator_id`
   name the caller; `detail` has `digest` and `size` (bytes). `agent_id`, `job_id`, `vin`,

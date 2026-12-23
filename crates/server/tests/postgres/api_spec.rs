@@ -289,7 +289,7 @@ fn routes_are_mounted_only_where_they_are_recorded() {
     const ALLOWED: [(&str, &str, usize); 4] = [
         ("lib.rs", ".route(", 1),
         ("lib.rs", ".fallback_service(", 1),
-        ("lib.rs", ".merge(", 9),
+        ("lib.rs", ".merge(", 10),
         ("operator_session.rs", ".route(", 1),
     ];
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -488,6 +488,15 @@ samples! { kind_samples, AgentEventKind, (AgentEventKind, AgentEventKind);
         let k = AgentEventKind::HmiRequest {
             job_id: job(),
             hmi_request: HmiRequestBody { request_id: "r".into(), template_id: "t".into() },
+        };
+        vec![(k.clone(), k)]
+    };
+    AgentEventKind::OnSiteDecision { .. } => {
+        let k = AgentEventKind::OnSiteDecision {
+            job_id: job(),
+            operator_id: "o".into(),
+            approved: true,
+            decided_at: "2026-01-01T00:00:00Z".into(),
         };
         vec![(k.clone(), k)]
     };

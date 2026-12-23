@@ -12,6 +12,7 @@
 pub(crate) mod agent_caller;
 pub(crate) mod agent_events;
 pub(crate) mod answer_proof;
+pub mod approval_tokens;
 pub(crate) mod audit;
 pub mod comm_log_requests;
 pub mod comm_log_uploads;
@@ -198,6 +199,21 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
             state.pool.clone(),
             Arc::clone(&state.instruction_key),
         ));
+    // The approval token route takes the same layer and has its own state.
+    let approval_tokens = mounts
+        .mount(
+            Router::new(),
+            Method::POST,
+            approval_tokens::PATH,
+            post(approval_tokens::issue).route_layer(middleware::from_fn_with_state(
+                auth.clone(),
+                operator_session::require_session,
+            )),
+        )
+        .with_state(approval_tokens::ApprovalTokens::new(
+            state.pool.clone(),
+            Arc::clone(&state.instruction_key),
+        ));
     // The communication-log routes take the same layer and have their own state.
     let comm_log_uploads = mounts.mount(
         Router::new(),
@@ -338,6 +354,7 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
     let routes = health
         .merge(operator)
         .merge(jobs)
+        .merge(approval_tokens)
         .merge(comm_log_uploads)
         .merge(documents)
         .merge(uploads)

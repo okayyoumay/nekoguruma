@@ -217,13 +217,15 @@ pub(crate) struct ScopeJob {
 /// One statement reads every job of the caller among `$3` (`$1` tenant, `$2` operator) with what
 /// the scope shows: the job's agent, its `commLog` objects and its request rows at every
 /// generation (the generation is in the stored instruction, which only this code decodes).
-const SCOPE_SQL: &str = "SELECT j.id::text, j.agent_id::text, j.kind, j.vin, \
+const SCOPE_SQL: &str = concat!(
+    "SELECT j.id::text, j.agent_id::text, j.kind, j.vin, \
          (extract(epoch FROM j.created_at) * 1000000)::bigint, \
          to_char(j.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), \
          (extract(epoch FROM j.finished_at) * 1000000)::bigint, \
          to_char(j.finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), \
-         j.delivered_at IS NOT NULL, (a.revoked_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM agent_allowed_operators l \
-             WHERE l.tenant_id = j.tenant_id AND l.agent_id = j.agent_id AND l.operator_id = $2::uuid)), \
+         j.delivered_at IS NOT NULL, (a.revoked_at IS NOT NULL OR NOT ",
+    db::on_allow_list!("j.tenant_id", "j.agent_id", "$2::uuid"),
+    "), \
          j.signed_job, \
          coalesce(o.generations, '{}'), coalesce(o.states, '{}'), \
          coalesce(r.generations, '{}'), coalesce(r.states, '{}'), coalesce(r.refusals, '{}') \
@@ -238,7 +240,8 @@ const SCOPE_SQL: &str = "SELECT j.id::text, j.agent_id::text, j.kind, j.vin, \
                 array_agg(q.state ORDER BY q.generation) AS states, \
                 array_agg(coalesce(q.refusal, '') ORDER BY q.generation) AS refusals \
          FROM comm_log_requests q WHERE q.tenant_id = j.tenant_id AND q.job_id = j.id) r ON true \
-     WHERE j.tenant_id = $1::uuid AND j.operator_id = $2::uuid AND j.id = ANY($3::uuid[])";
+     WHERE j.tenant_id = $1::uuid AND j.operator_id = $2::uuid AND j.id = ANY($3::uuid[])"
+);
 
 type ScopeRow = (
     String,

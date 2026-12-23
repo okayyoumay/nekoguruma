@@ -251,7 +251,7 @@ pub enum LogUploadOutcome {
 #[serde(rename_all = "camelCase")]
 pub struct AgentEventMessage {
     /// The event's number in the agent's outbox: at least 1 and contiguous per agent ID. Present
-    /// on `jobState` and `hmiRequest`, absent on `progress`, which is never stored or resent.
+    /// on every kind but `progress`, which is never stored or resent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
     /// Device time, for reference only (16.3).
@@ -289,6 +289,16 @@ pub enum AgentEventKind {
     HmiRequest {
         job_id: JobId,
         hmi_request: HmiRequestBody,
+    },
+    /// A person at the vehicle approved or refused a job that waited for it (6.3, ADR-559).
+    OnSiteDecision {
+        job_id: JobId,
+        /// The operator the approval token named.
+        operator_id: String,
+        /// False for a refusal.
+        approved: bool,
+        /// When the agent took the decision: its device time, a date-time (16.3).
+        decided_at: String,
     },
 }
 
@@ -514,13 +524,17 @@ fn allowed(direction: Direction, ty: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-const EVENT_KIND_KEYS: [(&str, &[&str]); 3] = [
+const EVENT_KIND_KEYS: [(&str, &[&str]); 4] = [
     (
         "jobState",
         &["jobId", "state", "failureCode", "procedureCode", "detail"],
     ),
     ("progress", &["jobId", "progressPermille", "phase"]),
     ("hmiRequest", &["jobId", "hmiRequest"]),
+    (
+        "onSiteDecision",
+        &["jobId", "operatorId", "approved", "decidedAt"],
+    ),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]

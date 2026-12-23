@@ -11,6 +11,7 @@ mod agent_register;
 #[cfg(debug_assertions)]
 mod agent_upload;
 mod api_spec;
+mod approval_tokens;
 mod binary;
 mod comm_log_requests;
 mod comm_log_uploads;

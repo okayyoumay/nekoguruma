@@ -19,6 +19,10 @@
 //! write, and the one that ends the job deletes the job's own vehicle lock in the same statement. A
 //! report that is not applied is stored and acknowledged all the same.
 //!
+//! A stored `onSiteDecision` event about the sender's own job writes its audit row in the same
+//! transaction, and an approval stamps the job's `on_site_approved_at` (design 6.3, ADR-562). The
+//! server records what the agent reports and judges neither the operator nor the job's state.
+//!
 //! Never logged: the text of an event.
 
 use shared_proto::{AgentEventKind, AgentId, AgentMessage, JobState, is_canonical_uuid};
@@ -45,7 +49,22 @@ pub(crate) struct Event {
     pub(crate) text: String,
     /// What a `jobState` event reports (design 5.6); none for any other kind.
     pub(crate) report: Option<Report>,
+    /// What an `onSiteDecision` event reports (design 6.3); none for any other kind.
+    pub(crate) decision: Option<OnSiteDecision>,
 }
+
+/// An agent's report of an on-site approval or refusal (design 6.3, ADR-559).
+#[derive(Debug, Clone)]
+pub(crate) struct OnSiteDecision {
+    /// The operator, when the report names a canonical UUID.
+    operator_id: Option<String>,
+    approved: bool,
+    /// The device's time of the decision, when it passed [`strict_device_time`].
+    decided_at: Option<String>,
+}
+
+/// The name the log uses for an on-site decision that wrote nothing.
+const DECISION_KIND: &str = "onSiteDecision";
 
 impl Event {
     /// The event of a message that is a numbered `agentEvent` with its text; anything else comes
@@ -57,6 +76,7 @@ impl Event {
         let (Some(seq), Some(_)) = (event.seq, &inbound.text) else {
             return Err(Box::new(inbound));
         };
+        let mut decision = None;
         let (kind, job_id, report) = match &event.event {
             AgentEventKind::JobState {
                 job_id,
@@ -75,6 +95,19 @@ impl Event {
                 )),
             ),
             AgentEventKind::HmiRequest { job_id, .. } => ("hmiRequest", &job_id.0, None),
+            AgentEventKind::OnSiteDecision {
+                job_id,
+                operator_id,
+                approved,
+                decided_at,
+            } => {
+                decision = Some(OnSiteDecision {
+                    operator_id: is_canonical_uuid(operator_id).then(|| operator_id.clone()),
+                    approved: *approved,
+                    decided_at: strict_device_time(decided_at).map(str::to_owned),
+                });
+                (DECISION_KIND, &job_id.0, None)
+            }
             // The codec refuses a number on `progress`; it is never stored.
             AgentEventKind::Progress { .. } => return Err(Box::new(inbound)),
         };
@@ -94,6 +127,7 @@ impl Event {
             occurred_at,
             text,
             report,
+            decision,
         })
     }
 }
@@ -259,10 +293,12 @@ pub(crate) struct Stored {
     pub(crate) closes: Vec<(ConnectionId, u64, Cause)>,
     pub(crate) stored: u64,
     pub(crate) repeats: u64,
-    /// The stored events that wrote to their job (design 5.6, ADR-481).
+    /// The stored events that wrote to their job (design 5.6, ADR-481) or recorded an on-site
+    /// decision about it (ADR-562).
     pub(crate) applied: u64,
-    /// The stored `jobState` events that wrote nothing: the job is not the sender's or does not
-    /// exist (a job ID that is not canonical included), is finished, or the report is not a state.
+    /// The stored `jobState` and `onSiteDecision` events that wrote nothing: the job is not the
+    /// sender's or does not exist (a job ID that is not canonical included), is finished, the
+    /// report is not a state, or the decision's operator ID is not canonical.
     pub(crate) ignored: u64,
     /// The reports not applied that the caller logs, after the commit.
     pub(crate) unapplied: Vec<Unapplied>,
@@ -285,13 +321,19 @@ pub(crate) struct Unapplied {
 
 impl Stored {
     /// A report that wrote nothing and is to be logged.
-    fn not_applied(&mut self, seq: u64, job: Option<&str>, current: &'static str, report: &Report) {
+    fn not_applied(
+        &mut self,
+        seq: u64,
+        job: Option<&str>,
+        current: &'static str,
+        reported: &'static str,
+    ) {
         self.ignored += 1;
         self.unapplied.push(Unapplied {
             seq,
             job_id: job.map(str::to_owned),
             current,
-            reported: report.name(),
+            reported,
         });
     }
 
@@ -363,6 +405,9 @@ const END_SQL: &str = concat!(
        RETURNING tenant_id, id, vin) ",
     delete_own_lock!()
 );
+/// The approval's stamp, the server's time (design 16.3); a later approval keeps the first.
+const APPROVED_SQL: &str = "UPDATE jobs SET on_site_approved_at = coalesce(on_site_approved_at, now()) \
+     WHERE tenant_id = $1::uuid AND id = $2::uuid";
 const CURSOR_MOVE_SQL: &str = "UPDATE agent_event_cursor SET last_seq = $3, updated_at = now() \
      WHERE tenant_id = $1::uuid AND agent_id = $2::uuid";
 
@@ -420,8 +465,15 @@ pub(crate) async fn store(
                         apply(&mut tx, &tenant, agent, job, event.seq, report, &mut out).await?;
                     }
                     // A job ID that is not canonical names no job.
-                    (None, Some(report)) => out.not_applied(event.seq, None, "unknown", report),
+                    (None, Some(report)) => {
+                        out.not_applied(event.seq, None, "unknown", report.name());
+                    }
                     _ => {}
+                }
+                if let Some(decision) = &event.decision {
+                    let job = event.job_id.as_deref();
+                    record_decision(&mut tx, &tenant, agent, job, event.seq, decision, &mut out)
+                        .await?;
                 }
             }
             Verdict::Repeat => {
@@ -481,7 +533,7 @@ async fn apply(
     let state = report.name();
     let query = match decide(current.as_ref(), report) {
         Decision::NoJob => {
-            out.not_applied(seq, Some(job), "unknown", report);
+            out.not_applied(seq, Some(job), "unknown", report.name());
             return Ok(());
         }
         Decision::Ignore { warn } => {
@@ -489,7 +541,7 @@ async fn apply(
                 let current = current.as_ref().map_or("unknown", |c| {
                     JobState::from_wire_name(&c.state).map_or("unknown", |s| s.wire_name())
                 });
-                out.not_applied(seq, Some(job), current, report);
+                out.not_applied(seq, Some(job), current, report.name());
             } else {
                 out.ignored += 1;
             }
@@ -512,6 +564,49 @@ async fn apply(
             .bind(&report.detail),
     };
     query.execute(&mut *tx).await?;
+    out.applied += 1;
+    Ok(())
+}
+
+/// Records a stored on-site decision in the transaction of [`store`]: the audit row, and for an
+/// approval the job's `on_site_approved_at`, kept from the first. A report that names no job of
+/// the sender, or no canonical operator ID (which no `uuid` column holds, so the transaction would
+/// fail on every retry), writes neither.
+async fn record_decision(
+    tx: &mut sqlx::PgConnection,
+    tenant: &str,
+    agent: &AgentId,
+    job: Option<&str>,
+    seq: u64,
+    decision: &OnSiteDecision,
+    out: &mut Stored,
+) -> Result<(), sqlx::Error> {
+    let recorded = match (job, &decision.operator_id) {
+        (Some(job), Some(operator)) => {
+            audit::on_site_decision(
+                tx,
+                tenant,
+                &agent.0,
+                job,
+                operator,
+                decision.approved,
+                decision.decided_at.as_deref(),
+            )
+            .await?
+        }
+        _ => false,
+    };
+    let Some(job) = job.filter(|_| recorded) else {
+        out.not_applied(seq, job, "unknown", DECISION_KIND);
+        return Ok(());
+    };
+    if decision.approved {
+        sqlx::query(APPROVED_SQL)
+            .bind(tenant)
+            .bind(job)
+            .execute(tx)
+            .await?;
+    }
     out.applied += 1;
     Ok(())
 }

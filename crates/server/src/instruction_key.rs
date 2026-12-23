@@ -1,5 +1,5 @@
 //! The server's job instruction key (design 11.1, 16.3; ADR-462): the private key that signs
-//! every job instruction, one per deployment.
+//! every job instruction and every on-site approval token, one per deployment.
 //!
 //! The private key is a PKCS#8 file at the absolute path of `[instruction_key]` in the
 //! configuration; the database records the public half in `instruction_keys`, and that row is
@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use shared_crypto::registration::{Preset, RegistrationCode, ResponseTranscript};
 use shared_crypto::{PublicKey, Signature, Signer, SigningKey, Zeroizing};
-use shared_proto::{InstructionError, JobInstruction};
+use shared_proto::{ApprovalToken, ApprovalTokenError, InstructionError, JobInstruction};
 use sqlx::PgPool;
 
 use crate::config::InstructionKeyConfig;
@@ -92,11 +92,13 @@ pub enum KeyError {
     Database(#[from] sqlx::Error),
 }
 
-/// Why [`InstructionKey::seal`] failed.
+/// Why [`InstructionKey::seal`] or [`InstructionKey::seal_approval`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum SealError {
     #[error(transparent)]
     Instruction(#[from] InstructionError),
+    #[error(transparent)]
+    Approval(#[from] ApprovalTokenError),
     #[error(transparent)]
     Seal(#[from] shared_crypto::instruction::SealError),
 }
@@ -151,6 +153,16 @@ impl InstructionKey {
     pub async fn seal(&self, instruction: &JobInstruction) -> Result<Vec<u8>, SealError> {
         let payload = instruction.encode()?;
         Ok(shared_crypto::instruction::seal(
+            self.signer.as_ref(),
+            &payload,
+        )?)
+    }
+
+    /// Encodes `token` and signs it into the envelope an operator's browser hands the agent
+    /// (ADR-559, ADR-562). `async` for the same reason as `seal`.
+    pub async fn seal_approval(&self, token: &ApprovalToken) -> Result<Vec<u8>, SealError> {
+        let payload = token.encode()?;
+        Ok(shared_crypto::approval::seal(
             self.signer.as_ref(),
             &payload,
         )?)

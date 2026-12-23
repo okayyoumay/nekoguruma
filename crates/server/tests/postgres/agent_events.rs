@@ -24,6 +24,9 @@
 //! J16 a report and an answer to the command in one round, J20 a refused commit. J17 to J19 are
 //! in `jobs.rs`, J21 in `agent_connect.rs`, J22 in `migrations.rs`.
 //!
+//! D1 to D4 are what a stored `onSiteDecision` event records (ADR-562): D1 an approval, D2 a
+//! refusal, D3 a repeat, D4 a report about no job of the sender's.
+//!
 //! R1 and R2 are the agent's `reconcile` (ADR-520 item 4): R1 which jobs it ends and how, R2 a job
 //! delivered on the reconciling connection. Which `reconcile` waits to be applied, and the
 //! connection's start, are unit tests in `src/job_queue.rs` and `src/hub.rs`.
@@ -1083,7 +1086,7 @@ async fn a_re_registered_agent_has_its_own_cursor_and_starts_at_one() {
 
 /// A job of `agent` that no delivery will touch: its mark is outstanding (the lease of a rig is
 /// long) and, when `delivered`, the agent has acknowledged it. Its state is `received`.
-async fn own_job(u: &Up, agent: &str, delivered: bool) -> String {
+pub(crate) async fn own_job(u: &Up, agent: &str, delivered: bool) -> String {
     sqlx::query_scalar(
         "INSERT INTO jobs (tenant_id, id, kind, agent_id, operator_id, vci_id, \
              confirmation_level, start_deadline, signed_job, signing_key_id, idempotency_key, \
@@ -2003,5 +2006,123 @@ async fn a_job_delivered_on_the_reconciling_connection_is_not_ended() {
     )
     .await;
     assert_eq!(line(&r.u, &later).await, "received|-|-|-|false|false|true");
+    r.finish().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// On-site decisions: D1 to D4
+
+const DECIDED_AT: &str = "2026-11-14T10:20:30Z";
+
+fn decision(seq: u64, job: &str, operator: &str, approved: bool) -> String {
+    format!(
+        r#"{{"type":"agentEvent","seq":{seq},"kind":"onSiteDecision","jobId":"{job}","operatorId":"{operator}","approved":{approved},"decidedAt":"{DECIDED_AT}"}}"#
+    )
+}
+
+/// A job of `agent` that waits for on-site approval.
+async fn waiting_job(u: &Up, agent: &str) -> String {
+    let job = own_job(u, agent, true).await;
+    sqlx::query("UPDATE jobs SET confirmation_level = 'onSiteApproval' WHERE id = $1::uuid")
+        .bind(&job)
+        .execute(&u.w.pool)
+        .await
+        .unwrap();
+    job
+}
+
+/// The operator of the tests' agent.
+async fn owner(u: &Up) -> String {
+    u.w.sql("SELECT id::text FROM operators WHERE subject = 'alice'")
+        .await
+}
+
+/// Every audit row as a line: action, operator, agent, job, level, approved, the device time in
+/// UTC and whether the server stamped a receive time.
+async fn audit_lines(u: &Up) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT concat_ws('|', action, operator_id::text, agent_id::text, job_id::text, \
+             confirmation_level, on_site_approved::text, \
+             to_char(agent_reported_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+             (recorded_at IS NOT NULL)::text) \
+         FROM audit_log ORDER BY recorded_at, id",
+    )
+    .fetch_all(&u.w.pool)
+    .await
+    .unwrap()
+}
+
+async fn approved_at(u: &Up, job: &str) -> String {
+    stamp(u, job, "on_site_approved_at").await
+}
+
+/// Sends a decision and waits for its acknowledgement, so the rows are as the commit left them.
+async fn decide_on_site(client: &mut Client, seq: u64, frame: &str) {
+    send(client, frame).await;
+    assert_eq!(read_ack(client).await, seq);
+}
+
+// D1, D3
+#[tokio::test]
+async fn an_approval_writes_one_audit_row_and_stamps_the_job_and_its_repeat_writes_nothing() {
+    let r = Rig::new().await;
+    let job = waiting_job(&r.u, &r.u.id).await;
+    let operator = owner(&r.u).await;
+    let mut client = r.connect().await;
+    let frame = decision(1, &job, &operator, true);
+    decide_on_site(&mut client, 1, &frame).await;
+    let row = format!(
+        "onSiteApproved|{operator}|{}|{job}|onSiteApproval|true|{DECIDED_AT}|true",
+        r.u.id
+    );
+    assert_eq!(audit_lines(&r.u).await, [row.as_str()]);
+    let stamped = approved_at(&r.u, &job).await;
+    assert_ne!(stamped, "-");
+    // The same event again, then something positive after it.
+    decide_on_site(&mut client, 1, &frame).await;
+    say(&mut client, 2, &job, "running", "").await;
+    assert_eq!(audit_lines(&r.u).await, [row.as_str()]);
+    assert_eq!(approved_at(&r.u, &job).await, stamped);
+    r.finish().await;
+}
+
+// D2
+#[tokio::test]
+async fn a_refusal_writes_its_audit_row_and_leaves_the_job_unapproved() {
+    let r = Rig::new().await;
+    let job = waiting_job(&r.u, &r.u.id).await;
+    let operator = owner(&r.u).await;
+    let mut client = r.connect().await;
+    decide_on_site(&mut client, 1, &decision(1, &job, &operator, false)).await;
+    assert_eq!(
+        audit_lines(&r.u).await,
+        [format!(
+            "onSiteRefused|{operator}|{}|{job}|onSiteApproval|false|{DECIDED_AT}|true",
+            r.u.id
+        )]
+    );
+    assert_eq!(approved_at(&r.u, &job).await, "-");
+    r.finish().await;
+}
+
+// D4
+#[tokio::test]
+async fn a_decision_about_no_job_of_the_senders_writes_no_audit_row_and_stamps_nothing() {
+    let r = Rig::new().await;
+    let (other_id, _) = second_agent(&r.u).await;
+    let theirs = waiting_job(&r.u, &other_id).await;
+    let own = waiting_job(&r.u, &r.u.id).await;
+    let operator = owner(&r.u).await;
+    let mut client = r.connect().await;
+    // Another agent's job, a job nobody has, and an operator ID that is no UUID.
+    decide_on_site(&mut client, 1, &decision(1, &theirs, &operator, true)).await;
+    decide_on_site(&mut client, 2, &decision(2, JOB, &operator, true)).await;
+    decide_on_site(&mut client, 3, &decision(3, &own, "somebody", true)).await;
+    assert_eq!(audit_lines(&r.u).await, Vec::<String>::new());
+    assert_eq!(approved_at(&r.u, &theirs).await, "-");
+    assert_eq!(approved_at(&r.u, &own).await, "-");
+    // The events are stored and the connection goes on.
+    decide_on_site(&mut client, 4, &decision(4, &own, &operator, true)).await;
+    assert_eq!(audit_lines(&r.u).await.len(), 1);
     r.finish().await;
 }

@@ -109,6 +109,37 @@ macro_rules! worker_unscoped {
 }
 pub(crate) use worker_unscoped;
 
+/// The SQL expression, as a string literal, for whether the allow-list of the agent (design 6.8
+/// axis 2) names the operator: the three arguments are SQL expressions for the tenant, the agent
+/// and the operator. Revocation is not part of it.
+macro_rules! on_allow_list {
+    ($tenant:literal, $agent:literal, $operator:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM agent_allowed_operators l WHERE l.tenant_id = ",
+            $tenant,
+            " AND l.agent_id = ",
+            $agent,
+            " AND l.operator_id = ",
+            $operator,
+            ")"
+        )
+    };
+}
+pub(crate) use on_allow_list;
+
+/// The SQL expression, as a string literal, for whether `$key` is the ID of an instruction key
+/// that is recorded and not retired (ADR-462).
+macro_rules! active_key {
+    ($key:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM instruction_keys k WHERE k.key_id = ",
+            $key,
+            " AND k.retired_at IS NULL)"
+        )
+    };
+}
+pub(crate) use active_key;
+
 /// Sets the lock and statement timeouts (5 seconds) for the transaction `tx`, so that a read or
 /// write that waits on a lock or runs long fails as unavailability instead of hanging a request.
 pub(crate) async fn statement_timeouts(tx: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {

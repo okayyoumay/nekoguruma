@@ -118,25 +118,23 @@ fn check(
     own_agent_id: &str,
 ) -> Result<JobInstruction, Refusal> {
     use InstructionRejectReason as Reason;
-    let split = envelope::Envelope::split(bytes).map_err(|error| match error {
-        envelope::EnvelopeError::UnknownFormat(_) => Reason::UnsupportedVersion,
-        envelope::EnvelopeError::TooShort(_) | envelope::EnvelopeError::PayloadTooLong(_) => {
-            Reason::Malformed
+    let payload = envelope::open(trusted_key, bytes).map_err(|error| match error {
+        envelope::OpenError::Envelope(error @ envelope::EnvelopeError::UnknownFormat(_)) => {
+            Refusal::caused_by(Reason::UnsupportedVersion, error)
         }
-    })?;
-    if *split.fingerprint() != trusted_key.fingerprint() {
-        return Err(Refusal {
+        envelope::OpenError::Envelope(
+            error @ (envelope::EnvelopeError::TooShort(_)
+            | envelope::EnvelopeError::PayloadTooLong(_)),
+        ) => Refusal::caused_by(Reason::Malformed, error),
+        envelope::OpenError::UnknownKey { offered } => Refusal {
             reason: Reason::UnknownKey,
-            offered: Some(*split.fingerprint()),
+            offered: Some(offered),
             source: None,
-        });
-    }
-    let signature = split
-        .signature()
-        .map_err(|error| Refusal::caused_by(Reason::Malformed, error))?;
-    envelope::verify(trusted_key, split.payload(), &signature)
-        .map_err(|error| Refusal::caused_by(Reason::BadSignature, error))?;
-    let instruction = JobInstruction::decode(split.payload()).map_err(|error| match error {
+        },
+        envelope::OpenError::Signature(error) => Refusal::caused_by(Reason::Malformed, error),
+        envelope::OpenError::Verify(error) => Refusal::caused_by(Reason::BadSignature, error),
+    })?;
+    let instruction = JobInstruction::decode(payload).map_err(|error| match error {
         InstructionError::UnsupportedVersion { .. } => Reason::UnsupportedVersion,
         InstructionError::TooLong(_)
         | InstructionError::Format(_)

@@ -20,6 +20,10 @@
 //! not signed, and a verifier compares it with the key it trusts and never takes a key from
 //! it. The signature is made through [`sign_tagged`] under [`DOMAIN_TAG`], which is not the
 //! connection proof's tag, so a signature made for one purpose never verifies as the other.
+//!
+//! [`open`] opens the envelope for a verifier: it splits it, compares the fingerprint with the
+//! trusted key's, parses the signature and verifies it, and only then hands out the payload.
+//! [`crate::approval::open`] does the same under its own tag.
 
 use crate::{
     PublicKey, SIGNATURE_LEN, SignError, Signature, SignatureError, Signer, VerifyError,
@@ -98,6 +102,50 @@ pub(crate) fn seal_under<S: Signer + ?Sized>(
     out.extend_from_slice(&signature.to_bytes());
     out.extend_from_slice(payload);
     Ok(out)
+}
+
+/// Why [`open`] or [`crate::approval::open`] refused an envelope. The variants are listed in the
+/// order of the checks, and the first check that fails decides.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    /// The blob is not laid out as an envelope.
+    #[error(transparent)]
+    Envelope(#[from] EnvelopeError),
+    /// The fingerprint in the envelope is not the trusted key's.
+    #[error("envelope names a key that is not the trusted one")]
+    UnknownKey {
+        /// The fingerprint the envelope offered.
+        offered: [u8; FINGERPRINT_LEN],
+    },
+    /// The signature bytes are not a well-formed signature.
+    #[error(transparent)]
+    Signature(#[from] SignatureError),
+    /// The signature does not verify under the tag the envelope was opened with.
+    #[error(transparent)]
+    Verify(#[from] VerifyError),
+}
+
+/// Opens a job instruction's envelope against the trusted key and returns the payload bytes,
+/// exactly as delivered.
+pub fn open<'a>(trusted_key: &PublicKey, bytes: &'a [u8]) -> Result<&'a [u8], OpenError> {
+    open_under(trusted_key, DOMAIN_TAG, bytes)
+}
+
+/// [`open`] with the signature verified under `tag`, the reading side of [`seal_under`].
+pub(crate) fn open_under<'a>(
+    trusted_key: &PublicKey,
+    tag: &[u8],
+    bytes: &'a [u8],
+) -> Result<&'a [u8], OpenError> {
+    let envelope = Envelope::split(bytes)?;
+    if *envelope.fingerprint() != trusted_key.fingerprint() {
+        return Err(OpenError::UnknownKey {
+            offered: *envelope.fingerprint(),
+        });
+    }
+    let signature = envelope.signature()?;
+    verify_tagged(trusted_key, tag, envelope.payload(), &signature)?;
+    Ok(envelope.payload())
 }
 
 /// The parts of an envelope, split but not yet verified.
@@ -285,12 +333,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_high_s_signature_is_refused() {
-        // The same signature with s replaced by n - s is a valid-looking second encoding.
-        let key = SigningKey::generate().unwrap();
-        let body = payload(16);
-        let sig = sign(&key, &body).unwrap().to_bytes();
+    /// The same signature with s replaced by n - s: a valid-looking second encoding.
+    fn high_s(sig: [u8; SIGNATURE_LEN]) -> [u8; SIGNATURE_LEN] {
         const N: [u8; 32] = [
             0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
             0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2,
@@ -304,7 +348,15 @@ mod tests {
             flipped[32 + i] =
                 u8::try_from(d.rem_euclid(256)).expect("a remainder modulo 256 fits in u8");
         }
-        let high = Signature::from_bytes(&flipped).unwrap();
+        flipped
+    }
+
+    #[test]
+    fn a_high_s_signature_is_refused() {
+        let key = SigningKey::generate().unwrap();
+        let body = payload(16);
+        let sig = sign(&key, &body).unwrap().to_bytes();
+        let high = Signature::from_bytes(&high_s(sig)).unwrap();
         assert!(matches!(
             verify(&key.public_key(), &body, &high),
             Err(VerifyError::HighS)
@@ -325,5 +377,138 @@ mod tests {
         blob[33..65].fill(0);
         let env = Envelope::split(&blob).unwrap();
         env.signature().unwrap_err();
+    }
+
+    /// The two kinds of envelope, each with its sealing and opening function.
+    type Seal = fn(&SigningKey, &[u8]) -> Result<Vec<u8>, SealError>;
+    type Open = for<'a> fn(&PublicKey, &'a [u8]) -> Result<&'a [u8], OpenError>;
+
+    const KINDS: [(&str, Seal, Open); 2] = [
+        ("instruction", seal::<SigningKey>, open),
+        (
+            "approval token",
+            crate::approval::seal::<SigningKey>,
+            crate::approval::open,
+        ),
+    ];
+
+    #[test]
+    fn a_sealed_envelope_opens_to_its_payload() {
+        let key = SigningKey::generate().unwrap();
+        for (kind, seal, open) in KINDS {
+            let body = payload(64);
+            let blob = seal(&key, &body).unwrap();
+            assert_eq!(open(&key.public_key(), &blob).unwrap(), body, "{kind}");
+        }
+    }
+
+    #[test]
+    fn an_envelope_never_opens_as_the_other_kind() {
+        let key = SigningKey::generate().unwrap();
+        for (sealed_as, seal, _) in KINDS {
+            let blob = seal(&key, &payload(32)).unwrap();
+            for (opened_as, _, open) in KINDS {
+                if sealed_as != opened_as {
+                    assert!(
+                        matches!(
+                            open(&key.public_key(), &blob),
+                            Err(OpenError::Verify(VerifyError::Mismatch { .. }))
+                        ),
+                        "{sealed_as} opened as {opened_as}"
+                    );
+                }
+            }
+        }
+        // The public verify functions keep the two tags apart as well.
+        let body = payload(32);
+        let instruction_signature = sign(&key, &body).unwrap();
+        assert!(crate::approval::verify(&key.public_key(), &body, &instruction_signature).is_err());
+        let token = crate::approval::seal(&key, &body).unwrap();
+        let token = Envelope::split(&token).unwrap();
+        assert!(
+            verify(
+                &key.public_key(),
+                token.payload(),
+                &token.signature().unwrap()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn opening_refuses_an_envelope_that_fails_a_check() {
+        let key = SigningKey::generate().unwrap();
+        let public = key.public_key();
+        let other = SigningKey::generate().unwrap().public_key();
+        for (kind, seal, open) in KINDS {
+            let blob = seal(&key, &payload(32)).unwrap();
+
+            assert!(
+                matches!(
+                    open(&other, &blob),
+                    Err(OpenError::UnknownKey { offered }) if offered == public.fingerprint()
+                ),
+                "{kind}: another trusted key"
+            );
+            for len in [0, HEADER_LEN - 1] {
+                assert!(
+                    matches!(
+                        open(&public, &blob[..len]),
+                        Err(OpenError::Envelope(EnvelopeError::TooShort(n))) if n == len
+                    ),
+                    "{kind}: truncated to {len}"
+                );
+            }
+            // Cut inside the payload, the layout is whole and the signature is not.
+            assert!(
+                matches!(
+                    open(&public, &blob[..blob.len() - 1]),
+                    Err(OpenError::Verify(VerifyError::Mismatch { .. }))
+                ),
+                "{kind}: truncated payload"
+            );
+
+            let mut changed = blob.clone();
+            changed[0] = FORMAT_V1 + 1;
+            assert!(
+                matches!(
+                    open(&public, &changed),
+                    Err(OpenError::Envelope(EnvelopeError::UnknownFormat(2)))
+                ),
+                "{kind}: format"
+            );
+
+            // The first byte of the payload, and the last byte of the signature's r.
+            for at in [HEADER_LEN, 64] {
+                let mut changed = blob.clone();
+                changed[at] ^= 0x01;
+                assert!(
+                    matches!(
+                        open(&public, &changed),
+                        Err(OpenError::Verify(VerifyError::Mismatch { .. }))
+                    ),
+                    "{kind}: byte {at}"
+                );
+            }
+
+            let mut changed = blob.clone();
+            let signature: [u8; SIGNATURE_LEN] = blob[33..HEADER_LEN].try_into().unwrap();
+            changed[33..HEADER_LEN].copy_from_slice(&high_s(signature));
+            assert!(
+                matches!(
+                    open(&public, &changed),
+                    Err(OpenError::Verify(VerifyError::HighS))
+                ),
+                "{kind}: high-S"
+            );
+
+            // r = 0 is out of range.
+            let mut changed = blob;
+            changed[33..65].fill(0);
+            assert!(
+                matches!(open(&public, &changed), Err(OpenError::Signature(_))),
+                "{kind}: signature scalar"
+            );
+        }
     }
 }

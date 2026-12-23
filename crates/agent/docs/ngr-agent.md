@@ -1074,7 +1074,7 @@ blocking task.
 
 ## Job instruction gate
 
-`agent::instruction::open(envelope, trusted_key, own_agent_id)` is the only way to a `VerifiedInstruction` (design 5.3, 11.1; ADR-461 Decision items 9 to 12). The envelope is the signed blob the server delivers; the trusted key is the server's instruction key, which the caller passes in (the registration record stores it, and the gate itself reads it from no file, variable or command-line option); the agent ID is the agent's own. The gate takes no worker handle and opens no link. It checks, in this order, and stops at the first failure:
+`agent::instruction::open(envelope, trusted_key, own_agent_id)` is the only way to a `VerifiedInstruction` (design 5.3, 11.1; ADR-461 Decision items 9 to 12). The envelope is the signed blob the server delivers; the trusted key is the server's instruction key, which the caller passes in (the registration record stores it, and the gate itself reads it from no file, variable or command-line option); the agent ID is the agent's own. The gate takes no worker handle and opens no link. Steps 1 to 4 below are `shared_crypto::instruction::open`, which the approval token's opening shares (`shared_crypto::approval::open`, under its own domain tag); the gate maps its errors to the refusals. It checks, in this order, and stops at the first failure:
 
 | Step | Check | Refusal |
 |---|---|---|

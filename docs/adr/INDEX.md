@@ -502,7 +502,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-510](ADR-510-a-mapped-error-keeps-its-cause.md) | A Mapped Error Keeps Its Cause | Accepted | `Cargo.toml` lints; error types across the workspace; `CLAUDE.md` |
 | [ADR-511](ADR-511-the-agents-intake-runs-verified-instructions-one-at-a-time-and-reports-its-refusals-as-instruction-rejected.md) | The Agent's Intake Runs Verified Instructions One at a Time and Reports Its Refusals as Instruction Rejected | Accepted (items 4, 5, 6 and 11 and the last Consequence amended by ADR-513; item 12's default yields to the installed `lock_dir` and `--locks` is debug-only, ADR-532; item 2's order gains the refusal of an `actuatorTest` job at the instruction's shape, ADR-560; item 2 amended by ADR-564) | design 5.3, 5.6, 8.2.6, `api/asyncapi.yaml`, `crates/agent`, `crates/server`; details ADR-473, ADR-475, ADR-489, ADR-504; annotates ADR-398 item 6 and ADR-481 |
 | [ADR-512](ADR-512-a-socketcan-worker-drives-can-adapters-without-a-vendor-library.md) | A SocketCAN Worker Drives CAN Adapters Without a Vendor Library | Accepted | design 3.4 / 7.1 / 7.1.3 / 7.3 / 9.5, `ngr-socketcan-service`, `ngr-socketcan`, `ngr-isotp`, `j2534-0404-service` isotp, `ngr-hw-checks` SocketCAN end, `ngr-library-resolver`, `worker-host`, agent discovery |
-| [ADR-513](ADR-513-a-restarted-agent-resumes-the-jobs-its-received-jobs-ledger-holds.md) | A Restarted Agent Resumes the Jobs Its Received-Jobs Ledger Holds | Accepted (Decision item 3 amended by ADR-564) | design 5.3, 5.6, 6.7, 8.2.5, `api/asyncapi.yaml`, `crates/agent`, `crates/shared-proto`, `crates/server`; amends ADR-511 items 4, 5, 6 and 11, ADR-489 and ADR-475 item 2; agrees with ADR-229 item 2 step 1; fulfils ADR-486 |
+| [ADR-513](ADR-513-a-restarted-agent-resumes-the-jobs-its-received-jobs-ledger-holds.md) | A Restarted Agent Resumes the Jobs Its Received-Jobs Ledger Holds | Accepted (Decision items 3 and 14 amended by ADR-564) | design 5.3, 5.6, 6.7, 8.2.5, `api/asyncapi.yaml`, `crates/agent`, `crates/shared-proto`, `crates/server`; amends ADR-511 items 4, 5, 6 and 11, ADR-489 and ADR-475 item 2; agrees with ADR-229 item 2 step 1; fulfils ADR-486 |
 | [ADR-514](ADR-514-the-server-harness-runs-the-binary-and-the-agent-takes-a-harness-worker-client.md) | The Server Harness Runs the Binary, and the Agent Takes a Worker Client from a Harness | Accepted (item 4 refined by ADR-515) | `crates/ngr-server-harness`, `crates/server/tests/postgres/`, `crates/agent` (`intake::Parts`, `connect`), `crates/ngr-hw-checks`, design 13.5; ADR-247, ADR-275, ADR-334, ADR-397, ADR-458, ADR-491 |
 | [ADR-515](ADR-515-the-agents-session-takes-its-worker-from-a-supply-and-keeps-its-locks.md) | The Agent's Session Takes Its Worker from a Supply and Keeps Its Locks | Accepted | `crates/agent` (`vci_shell`, `intake`, `connect`, the `harness-worker` feature), `crates/ngr-hw-checks`, design 13.5; refines ADR-514 item 4; ADR-247, ADR-258, ADR-334, ADR-394, ADR-397 |
 | [ADR-516](ADR-516-the-iso22900-borrowed-items-are-built-only-unsafely-and-read-only-as-their-types.md) | The iso22900 Borrowed Items Are Built Only Unsafely and Read Only as Their Types | Accepted | `crates/iso22900` (`src/item.rs`, `src/item/`, `src/encode.rs`, `src/lib.rs`, `src/safety.rs`), `crates/iso22900-service` (`convert.rs`), `.github/workflows/ci.yml` (`miri`); ADR-502 |
@@ -548,12 +548,12 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-556](ADR-556-dependabot-auto-merge-runs-on-pull-request-with-raised-permissions.md) | Dependabot Auto-Merge Runs on `pull_request` With Raised Permissions | Accepted | `.github/workflows/dependabot-auto-merge.yml`, `.github/instructions/ci.instructions.md`; revises ADR-248 item 3 |
 | [ADR-557](ADR-557-a-jobs-result-is-a-record-kind-and-its-objects-go-with-it-by-retention-or-vin-deletion.md) | A Job's Result Is a Record Kind, and Its Objects Go With It by Retention or VIN Deletion | Accepted | design 4.3, `crates/server`, `db/README.md` |
 | [ADR-558](ADR-558-an-actuator-test-is-a-job-kind-of-its-own-with-on-site-approval-and-a-role-of-its-own.md) | An Actuator Test Is a Job Kind of Its Own, With On-Site Approval and a Role of Its Own | Accepted (its on-site approval reaches the agent over loopback, ADR-559; detailed by ADR-560) | design 5.1, 6.3, 6.8, `db/migrations`, `crates/server`, `crates/agent`, `crates/diag-frontend`, `crates/diag-ir` |
-| [ADR-559](ADR-559-on-site-approval-reaches-the-agent-over-a-loopback-listener-open-only-while-a-job-waits-for-it.md) | On-Site Approval Reaches the Agent Over a Loopback Listener Open Only While a Job Waits for It | Accepted (detailed by ADR-562 and ADR-564) | design 2, 3.1, 3.3, 5.2, 5.7.1, 6.3, 6.6, 6.8, 11.1, 16.3, `docs/glossary.md`, `api/asyncapi.yaml`, `crates/agent`, `crates/server`, Web UI |
+| [ADR-559](ADR-559-on-site-approval-reaches-the-agent-over-a-loopback-listener-open-only-while-a-job-waits-for-it.md) | On-Site Approval Reaches the Agent Over a Loopback Listener Open Only While a Job Waits for It | Accepted (Decision item 4 amended by ADR-564; detailed by ADR-562) | design 2, 3.1, 3.3, 5.2, 5.7.1, 6.3, 6.6, 6.8, 11.1, 16.3, `docs/glossary.md`, `api/asyncapi.yaml`, `crates/agent`, `crates/server`, Web UI |
 | [ADR-560](ADR-560-the-actuator-test-kind-is-instruction-body-version-3.md) | The Actuator-Test Kind Is Instruction Body Version 3, and the Server Checks the Named Documents' Marks Against It | Accepted (Decision items 1 and 4 amended by ADR-564) | design 5.1, 5.3, 5.6, 8.8, 11.1, `db/README.md`, `crates/diag-ir`, `crates/shared-proto` (`JobInstruction` layout version 3), `crates/server` (`jobs`, `documents`, migration 0021), `crates/agent` (`intake`), `api/`; details ADR-558, replaces ADR-534's body version 2 |
 | [ADR-561](ADR-561-the-servers-tests-run-the-real-object-server-at-debug.md) | The Server's Tests Run the Real Object Server at `debug` | Accepted | `crates/server` (`config`, `tests/postgres/object_server_rustfs.rs`, `storage.rs`, `uploads.rs`), `crates/server/docs/ngr-server.md`; supersedes ADR-555 item 2 |
 | [ADR-562](ADR-562-the-on-site-approval-token-lives-five-minutes-and-the-decision-is-an-agent-event.md) | The On-Site Approval Token Lives Five Minutes, and the Decision Is Reported as an Agent Event | Accepted (detailed by ADR-564) | design 5.3, 6.3, 6.8, 11.1, `db/README.md`, `api/`, `crates/shared-crypto`, `crates/shared-proto`, `crates/server`; details ADR-559 |
 | [ADR-563](ADR-563-a-failed-object-server-answer-keeps-its-error-code-and-request-id.md) | A Failed Object-Server Answer Keeps Its Error Code and Request ID | Accepted | `crates/server` (`storage`, `storage/s3`), `crates/server/docs/ngr-server.md`; revises ADR-492 items 9 and 10 |
-| [ADR-564](ADR-564-agent-on-site-approval-hold.md) | The Agent Holds a Job for On-Site Approval Before It Looks Up the VCI, and Records the Decision Before It Reports It | Accepted | design 5.1, 5.3, 5.6, 6.3, 6.7, 11.1, `api/asyncapi.yaml`, `crates/shared-proto`, `crates/server` (`jobs`), `crates/agent`, `crates/ngr-oplog`; amends ADR-560 items 1 and 4, ADR-511 item 2 and ADR-513 item 3; details ADR-559 and ADR-562 |
+| [ADR-564](ADR-564-agent-on-site-approval-hold.md) | The Agent Holds a Job for On-Site Approval Before It Looks Up the VCI, and Records the Decision Before It Reports It | Accepted | design 5.1, 5.3, 5.6, 6.3, 6.7, 11.1, `api/asyncapi.yaml`, `crates/shared-proto`, `crates/server` (`jobs`), `crates/agent`, `crates/ngr-oplog`; amends ADR-559 item 4, ADR-560 items 1 and 4, ADR-511 item 2 and ADR-513 items 3 and 14; details ADR-559 and ADR-562 |
 
 ## Status Legend
 
@@ -1109,7 +1109,7 @@ the predecessor repository these ADRs came from.
 - ADR-425 (Consequences' `late_item` gap closed by ADR-426; decision 4's fold also restates a collecting exchange's `late_response`, as ADR-429's Consequences record; decision 5's lone-pending end amended by ADR-429)
 - ADR-475 (the consequence that the intake reports `running` only once the first step begins done by ADR-511 item 6; item 2's definition of a first run amended and the resume of open jobs decided by ADR-513)
 - ADR-485
-- ADR-513 (Decision item 3 amended by ADR-564)
+- ADR-513 (Decision items 3 and 14 amended by ADR-564)
 - ADR-534 (its layout version 2 replaced by version 3, which adds the kind actuatorTest, ADR-560)
 
 ### Diagnostic IR
@@ -1226,7 +1226,7 @@ the predecessor repository these ADRs came from.
 - ADR-505 (items 9 to 14 added with the verifier and the agent's dial; items 15 to 19 added with the switch's design, and item 8 split by item 19; items 20 to 22 added with the switch, which meet item 6)
 - ADR-507
 - ADR-511 (items 4, 5, 6 and 11 and the last Consequence amended by ADR-513; item 12 amended by ADR-532; item 2's order gains the refusal of an `actuatorTest` job at the instruction's shape, ADR-560; item 2 amended by ADR-564)
-- ADR-513 (Decision item 3 amended by ADR-564)
+- ADR-513 (Decision items 3 and 14 amended by ADR-564)
 - ADR-520 (item 4 never applies to an offline run, ADR-523 item 8)
 - ADR-521 (the offline execution capability is defined by ADR-523 item 4)
 - ADR-523
@@ -1234,7 +1234,7 @@ the predecessor repository these ADRs came from.
 - ADR-535 (its Consequence on lock files of another owner answered by ADR-540)
 - ADR-540
 - ADR-558 (its on-site approval reaches the agent over loopback, ADR-559; detailed by ADR-560)
-- ADR-559 (detailed by ADR-562 and ADR-564)
+- ADR-559 (Decision item 4 amended by ADR-564; detailed by ADR-562)
 - ADR-560 (Decision items 1 and 4 amended by ADR-564)
 - ADR-562 (detailed by ADR-564)
 - ADR-564

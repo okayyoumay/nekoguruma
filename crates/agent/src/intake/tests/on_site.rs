@@ -141,42 +141,15 @@ fn approved(value: bool) -> (String, Option<String>) {
     state(&format!("onSiteDecision:{value}"), None)
 }
 
-fn assert_refused(result: Result<(), DecideError>, refusal: ApprovalRefusal) {
+fn assert_refused(result: &Result<(), DecideError>, refusal: ApprovalRefusal) {
     assert!(
-        matches!(&result, Err(DecideError::Refused(found)) if *found == refusal),
+        matches!(result, Err(DecideError::Refused(found)) if *found == refusal),
         "{refusal:?}: {result:?}"
     );
 }
 
-fn assert_not_waiting(result: Result<(), DecideError>) {
+fn assert_not_waiting(result: &Result<(), DecideError>) {
     assert!(matches!(result, Err(DecideError::NotWaiting)), "{result:?}");
-}
-
-#[test]
-fn an_on_site_level_or_an_actuator_test_needs_a_person_at_the_vehicle() {
-    use ConfirmationLevel::{GracePeriod, NotifyOnly, OnSiteApproval, TwoPerson};
-    let others = [
-        JobKind::Acquire,
-        JobKind::MonitorSession,
-        JobKind::MonitorCapture,
-        JobKind::RunSequence,
-        JobKind::WriteSettings,
-        JobKind::Reprogram,
-        JobKind::Identify,
-    ];
-    for level in [NotifyOnly, GracePeriod, OnSiteApproval, TwoPerson] {
-        assert!(
-            approval::needs_on_site_approval(level, JobKind::ActuatorTest),
-            "{level:?}"
-        );
-        for kind in others {
-            assert_eq!(
-                approval::needs_on_site_approval(level, kind),
-                level == OnSiteApproval,
-                "{level:?} {kind:?}"
-            );
-        }
-    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -255,25 +228,25 @@ async fn a_refused_job_is_reported_and_then_cancelled_without_a_run() {
 async fn a_decision_on_a_job_that_does_not_wait_is_not_waiting() {
     let rig = Rig::new();
     // Unknown.
-    assert_not_waiting(rig.decide(9, &Token::of(9), Decision::Approve).await);
+    assert_not_waiting(&rig.decide(9, &Token::of(9), Decision::Approve).await);
     // Queued behind a job that holds the queue.
     rig.objects.then(Answer::Held);
     rig.deliver_recorded(&Spec::new(1, JobKind::Acquire, &[&reading_document()]))
         .await;
     rig.deliver_recorded(&actuator_test(2)).await;
-    assert_not_waiting(rig.decide(2, &Token::of(2), Decision::Approve).await);
+    assert_not_waiting(&rig.decide(2, &Token::of(2), Decision::Approve).await);
     rig.objects.release();
     rig.waits(2, 1).await;
     // Ended.
     rig.ended(1).await;
-    assert_not_waiting(rig.decide(1, &Token::of(1), Decision::Approve).await);
+    assert_not_waiting(&rig.decide(1, &Token::of(1), Decision::Approve).await);
     // Decided already.
     rig.decide(2, &Token::of(2), Decision::Refuse)
         .await
         .unwrap();
-    assert_not_waiting(rig.decide(2, &Token::of(2), Decision::Approve).await);
+    assert_not_waiting(&rig.decide(2, &Token::of(2), Decision::Approve).await);
     assert_eq!(rig.ended(2).await, state("cancelled", None));
-    assert_not_waiting(rig.decide(2, &Token::of(2), Decision::Approve).await);
+    assert_not_waiting(&rig.decide(2, &Token::of(2), Decision::Approve).await);
     assert_eq!(rig.decision_events(2).await.len(), 1);
 }
 
@@ -289,15 +262,15 @@ async fn a_token_for_another_agent_job_or_operator_is_refused() {
     let mut operator = Token::of(1);
     operator.operator = "someone-else";
     assert_refused(
-        rig.decide(1, &agent, Decision::Approve).await,
+        &rig.decide(1, &agent, Decision::Approve).await,
         ApprovalRefusal::OtherAgent,
     );
     assert_refused(
-        rig.decide(1, &Token::of(2), Decision::Approve).await,
+        &rig.decide(1, &Token::of(2), Decision::Approve).await,
         ApprovalRefusal::OtherJob,
     );
     assert_refused(
-        rig.decide(1, &operator, Decision::Approve).await,
+        &rig.decide(1, &operator, Decision::Approve).await,
         ApprovalRefusal::OtherOperator,
     );
     rig.waits(1, 1).await;
@@ -363,7 +336,7 @@ async fn a_token_expires_at_exactly_its_expiry() {
     rig.waits(1, 1).await;
     clock.set(NOW + 300);
     assert_refused(
-        rig.decide(1, &Token::of(1), Decision::Approve).await,
+        &rig.decide(1, &Token::of(1), Decision::Approve).await,
         ApprovalRefusal::Expired,
     );
     clock.set(NOW + 299);
@@ -381,7 +354,7 @@ async fn a_token_is_judged_against_the_issue_mark_and_may_be_issued_later_than_n
     rig.waits(1, 1).await;
     rig.marks.raise(NOW + 300);
     assert_refused(
-        rig.decide(1, &Token::of(1), Decision::Approve).await,
+        &rig.decide(1, &Token::of(1), Decision::Approve).await,
         ApprovalRefusal::Expired,
     );
     let mut later = Token::of(1);
@@ -411,7 +384,7 @@ async fn a_decision_at_the_start_deadline_is_not_waiting_and_the_job_expires() {
     rig.deliver_recorded(&spec).await;
     rig.waits(1, 1).await;
     clock.set(NOW + 30);
-    assert_not_waiting(rig.decide(1, &Token::of(1), Decision::Approve).await);
+    assert_not_waiting(&rig.decide(1, &Token::of(1), Decision::Approve).await);
     assert_eq!(rig.ended(1).await, state("expired", None));
     assert!(rig.decision_events(1).await.is_empty());
 }
@@ -454,7 +427,7 @@ async fn a_decision_that_reached_the_file_stands_against_a_later_one() {
         "{result:?}"
     );
     *rig.decisions_fail.lock().unwrap() = None;
-    assert_not_waiting(rig.decide(1, &Token::of(1), Decision::Approve).await);
+    assert_not_waiting(&rig.decide(1, &Token::of(1), Decision::Approve).await);
     assert_eq!(rig.ended(1).await, state("cancelled", None));
     assert_eq!(
         rig.events(1).await,
@@ -616,7 +589,7 @@ async fn a_newer_generation_takes_the_place_of_a_waiting_job() {
     spec.generation = 2;
     rig.deliver_recorded(&spec).await;
     assert_eq!(rig.intake.approvals.waiting_generation(&job_id(1)), None);
-    assert_not_waiting(rig.decide(1, &Token::of(1), Decision::Approve).await);
+    assert_not_waiting(&rig.decide(1, &Token::of(1), Decision::Approve).await);
     rig.objects.release();
     rig.waits(1, 2).await;
     assert!(rig.events(1).await.is_empty());
@@ -667,4 +640,94 @@ async fn decisions_racing_each_other_and_the_deadline_give_one_outcome() {
             assert_eq!(end, state("expired", None));
         }
     }
+}
+
+/// A dequeue that never gets as far as waiting, as when the agent ends during it, stays counted:
+/// the bound ends the job.
+#[tokio::test(start_paused = true)]
+async fn a_job_whose_dequeue_never_reaches_the_wait_is_ended_by_the_attempt_bound() {
+    let mut rig = Rig::new();
+    rig.objects.then(Answer::Held);
+    let held = rig.deliver_recorded(&actuator_test(1)).await;
+    for restart in 0..5 {
+        while rig.objects.fetches().len() <= restart {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        rig.objects.then(Answer::Held);
+        rig.restart(vec![held.clone()]).await;
+    }
+    while rig.objects.fetches().len() <= 5 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    rig.restart(vec![held.clone()]).await;
+    let end = state("preconditionFailed", Some("internal"));
+    for _ in 0..2_000 {
+        if rig.events(1).await.last() == Some(&end) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(rig.events(1).await.last(), Some(&end));
+    assert_eq!(rig.intake.approvals.waiting_generation(&job_id(1)), None);
+}
+
+/// A decision whose write reached the file and then reported a failure is found without a second
+/// one: the file is opened again, the decision reported and the job goes on by it.
+#[tokio::test(start_paused = true)]
+async fn a_decision_that_reached_the_file_is_followed_without_a_second_one() {
+    for (decision, events) in [
+        (Decision::Approve, vec![approved(true), ran()]),
+        (
+            Decision::Refuse,
+            vec![approved(false), state("cancelled", None)],
+        ),
+    ] {
+        let rig = Rig::new();
+        rig.deliver_recorded(&actuator_test(1)).await;
+        rig.waits(1, 1).await;
+        *rig.decisions_fail.lock().unwrap() = Some(Step::AfterRename);
+        let result = rig.decide(1, &Token::of(1), decision).await;
+        assert!(
+            matches!(result, Err(DecideError::Unavailable(_))),
+            "{result:?}"
+        );
+        *rig.decisions_fail.lock().unwrap() = None;
+        rig.ended(1).await;
+        assert_eq!(rig.events(1).await, events, "{decision:?}");
+        assert!(rig.decisions.owed().is_empty());
+    }
+}
+
+/// A later generation the ledger holds ends the wait of the earlier one, before its own job is
+/// even handed over.
+#[tokio::test(start_paused = true)]
+async fn a_decision_on_a_generation_the_ledger_has_passed_is_not_waiting() {
+    let rig = Rig::new();
+    let mut spec = actuator_test(1);
+    rig.deliver_recorded(&spec).await;
+    rig.waits(1, 1).await;
+    spec.generation = 2;
+    rig.ledger
+        .record(&job_id(1), 2, &spec.seal(&rig.signer))
+        .unwrap();
+    assert_not_waiting(&rig.decide(1, &Token::of(1), Decision::Approve).await);
+    assert_eq!(rig.intake.approvals.waiting_generation(&job_id(1)), None);
+    assert_eq!(rig.decisions.get(&job_id(1), 1), None);
+    assert!(rig.events(1).await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn on_the_personal_remote_preset_only_the_owner_may_decide() {
+    let (rig, _clock) = rig_on_a_manual_clock("personalRemote");
+    rig.deliver_recorded(&actuator_test(1)).await;
+    rig.waits(1, 1).await;
+    let mut other = Token::of(1);
+    other.operator = "someone-else";
+    assert_refused(
+        &rig.decide(1, &other, Decision::Approve).await,
+        ApprovalRefusal::OtherOperator,
+    );
+    rig.decide(1, &Token::of(1), Decision::Approve)
+        .await
+        .unwrap();
 }

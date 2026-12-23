@@ -8,7 +8,10 @@
 //! intake writes and syncs a record before it starts a held job, so a job that crashes the agent
 //! is counted. [`ResumeAttempts::count`] is the number of trailing records of the job that share
 //! the baseline it is given: progress (a journal where there was none, or one more resume) is a
-//! different baseline, so it starts the count again, and nothing is ever reset or removed.
+//! different baseline, so it starts the count again. A further record takes one attempt back
+//! ([`ResumeAttempts::withdraw`], for a dequeue that put the job back to wait for its on-site
+//! approval, ADR-564): it is the same fields followed by one marker byte. Records are only ever
+//! appended.
 //!
 //! The file's layout, its open, its torn tail and its poisoning after a failed write are
 //! [`crate::frame_file`]'s, as the received-jobs ledger's are. A file that does not read back is
@@ -36,6 +39,8 @@ const MAGIC: [u8; 8] = *b"NGRRATT\0";
 const FILE_SUFFIX: &str = ".resume-attempts.v1";
 /// The lock file: held while the store is open, and never deleted.
 const LOCK_FILE: &str = "resume-attempts.lock";
+/// The byte after the fields of a record that takes an attempt back.
+const WITHDRAWN: u8 = 1;
 /// The longest a frame that a crash left unfinished can be: a record is a number, a job ID, a
 /// generation and a baseline.
 const MAX_TORN: usize = FRAME_HEADER + 128;
@@ -103,6 +108,14 @@ struct Streak {
 }
 
 type Streaks = HashMap<(String, u64), Streak>;
+
+fn withdraw_record(streaks: &mut Streaks, entry: &Entry) {
+    if let Some(streak) = streaks.get_mut(&(entry.job_id.clone(), entry.generation))
+        && streak.baseline == entry.baseline
+    {
+        streak.length = streak.length.saturating_sub(1);
+    }
+}
 
 fn count_record(streaks: &mut Streaks, entry: &Entry) {
     let streak = streaks
@@ -205,6 +218,28 @@ impl ResumeAttempts {
         generation: u64,
         baseline: Option<u64>,
     ) -> Result<(), AttemptError> {
+        self.write(job_id, generation, baseline, false)
+    }
+
+    /// Takes back one attempt of `job_id` under `generation` from `baseline`: the newest streak
+    /// is one shorter when it has that baseline, and as it was otherwise. Durable and blocking,
+    /// with the errors of [`ResumeAttempts::record`].
+    pub fn withdraw(
+        &self,
+        job_id: &str,
+        generation: u64,
+        baseline: Option<u64>,
+    ) -> Result<(), AttemptError> {
+        self.write(job_id, generation, baseline, true)
+    }
+
+    fn write(
+        &self,
+        job_id: &str,
+        generation: u64,
+        baseline: Option<u64>,
+        withdrawn: bool,
+    ) -> Result<(), AttemptError> {
         let mut file = self.inner.file.lock().unwrap_or_else(|e| e.into_inner());
         if file.is_poisoned() {
             return Err(AttemptError::Poisoned);
@@ -218,8 +253,15 @@ impl ResumeAttempts {
             generation,
             baseline,
         };
-        file.append(&FrameFile::encode(&entry)?)?;
-        count_record(&mut self.streaks(), &entry);
+        let mut payload = FrameFile::encode(&entry)?;
+        if withdrawn {
+            payload.push(WITHDRAWN);
+            file.append(&payload)?;
+            withdraw_record(&mut self.streaks(), &entry);
+        } else {
+            file.append(&payload)?;
+            count_record(&mut self.streaks(), &entry);
+        }
         Ok(())
     }
 
@@ -246,7 +288,7 @@ fn seq_of(payload: &[u8]) -> Option<u64> {
 }
 
 fn read(streaks: &mut Streaks, seq: u64, payload: &[u8]) -> Result<(), FileError> {
-    let entry: Entry = postcard::from_bytes(payload)
+    let (entry, mark): (Entry, &[u8]) = postcard::take_from_bytes(payload)
         .map_err(|e| FileError::Corrupt("a record does not decode", Some(e)))?;
     if entry.seq != seq {
         return Err(FileError::Corrupt(
@@ -257,7 +299,11 @@ fn read(streaks: &mut Streaks, seq: u64, payload: &[u8]) -> Result<(), FileError
     if !shared_proto::is_canonical_uuid(&entry.job_id) {
         return Err(FileError::Corrupt("a job ID is not a canonical UUID", None));
     }
-    count_record(streaks, &entry);
+    match mark {
+        [] => count_record(streaks, &entry),
+        [WITHDRAWN] => withdraw_record(streaks, &entry),
+        _ => return Err(FileError::Corrupt("a record has bytes after it", None)),
+    }
     Ok(())
 }
 

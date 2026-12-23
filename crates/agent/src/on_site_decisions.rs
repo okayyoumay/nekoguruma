@@ -67,8 +67,8 @@ pub enum DecisionFileError {
     /// The record is not one the file takes: a job ID that is not a canonical UUID, an operator ID
     /// out of bounds, a second decision of a job and generation, or a report of none. Nothing is
     /// written.
-    #[error("the record is not one the on-site decisions file holds")]
-    Refused,
+    #[error("the record is not one the on-site decisions file holds: {0}")]
+    Refused(&'static str),
     /// The record could not be encoded or framed.
     #[error("the record is not one the on-site decisions file holds")]
     Unencodable(#[source] crate::journal::JournalError),
@@ -254,6 +254,16 @@ impl OnSiteDecisions {
             .is_some_and(|(_, reported)| !reported)
     }
 
+    /// Whether a write failed and the file has not been opened again. Does not wait for a write
+    /// in progress, which answers false.
+    pub(crate) fn is_poisoned(&self) -> bool {
+        match self.inner.file.try_lock() {
+            Ok(file) => file.is_poisoned(),
+            Err(std::sync::TryLockError::Poisoned(file)) => file.into_inner().is_poisoned(),
+            Err(std::sync::TryLockError::WouldBlock) => false,
+        }
+    }
+
     fn index(&self) -> std::sync::MutexGuard<'_, Index> {
         self.inner.index.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -280,7 +290,7 @@ impl OnSiteDecisions {
         }
         self.index()
             .check(&record)
-            .map_err(|_| DecisionFileError::Refused)?;
+            .map_err(DecisionFileError::Refused)?;
         let entry = Entry {
             seq: file.next(),
             record,
@@ -365,12 +375,12 @@ mod tests {
         let store = OnSiteDecisions::open_in(dir.path(), AGENT).unwrap();
         assert!(matches!(
             store.reported(JOB, 1),
-            Err(DecisionFileError::Refused)
+            Err(DecisionFileError::Refused(_))
         ));
         store.decided(decision(1, false)).unwrap();
         assert!(matches!(
             store.decided(decision(1, true)),
-            Err(DecisionFileError::Refused)
+            Err(DecisionFileError::Refused(_))
         ));
         assert_eq!(store.get(JOB, 1), Some(decision(1, false)));
     }

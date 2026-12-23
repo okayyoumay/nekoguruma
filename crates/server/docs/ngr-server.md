@@ -736,7 +736,7 @@ ngr-server user disable --config <file> --username alice
 - **The row and the answer.** The row holds the signed bytes, the key's ID, the sorted hashes as
   hex (`ir_digests`), the confirmation level (read in the same transaction from
   `confirmation_defaults` for the kind, step (c), ADR-488: `notifyOnly` for `acquire`,
-  `gracePeriod` for `writeSettings` and `onSiteApproval` for `actuatorTest` as seeded, recorded and not enforced) and `request_hash`: SHA-256 over a tagged, length-prefixed
+  `gracePeriod` for `writeSettings` and `onSiteApproval` for `actuatorTest` as seeded, recorded and not enforced by the server; the agent holds a job for `onSiteApproval` after delivery, ADR-564) and `request_hash`: SHA-256 over a tagged, length-prefixed
   encoding of the normalized request (kind, agent, VCI, VIN, hashes, artifact, and, only when the
   request names one, the name `startDeadline` and its normalized seconds, so that a request
   without it hashes as before and another deadline, or the field added or dropped, is another

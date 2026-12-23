@@ -9,7 +9,8 @@
 //! deadline, where the program starts from its first instruction; the bound on attempts without
 //! progress ([`crate::resume_attempts`]); the `received` event, for a job that has not begun; the
 //! attempt record. A job refused at the vehicle ends `cancelled` right after the first check, and a
-//! job that waits for on-site approval is counted no attempt (ADR-564). Then the checks of the
+//! dequeue that puts a job back to wait for its on-site approval has its attempt taken back
+//! (ADR-564). Then the checks of the
 //! intake's own order and the run follow, with the run's way
 //! to start ([`RunMode`]). A refusal ends by the journal's standing ([`ended_by_standing`]).
 
@@ -17,7 +18,6 @@ use std::path::PathBuf;
 
 use shared_crypto::PublicKey;
 
-use super::approval::needs_on_site_approval;
 use super::*;
 use crate::job_report::ended_by_standing;
 use crate::journal::{Journal, JournalError};
@@ -25,7 +25,7 @@ use crate::on_site_decisions::OnSiteDecisions;
 use crate::operator_policy::OperatorPolicy;
 use crate::outbox::Kind;
 use crate::received_jobs::ReceivedJobs;
-use crate::resume_attempts::ResumeAttempts;
+use crate::resume_attempts::{AttemptError, ResumeAttempts};
 
 /// How many attempts in a row, with no progress, a held job gets before it ends (ADR-513 item 14).
 const MAX_ATTEMPTS: u32 = 5;
@@ -113,6 +113,14 @@ pub(super) struct RunMode {
     pub(super) standing: Option<JournalStanding>,
     /// The start deadline, `None` where the run continues from the journal (ADR-513 item 9).
     pub(super) deadline: Option<u64>,
+    /// The attempt this dequeue of a held job counts, `None` for a job the channel took.
+    pub(super) attempt: Option<Attempt>,
+}
+
+/// An attempt of a held job, by the baseline it was recorded with.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Attempt {
+    pub(super) baseline: Option<u64>,
 }
 
 impl RunMode {
@@ -123,6 +131,7 @@ impl RunMode {
             begun: false,
             standing: None,
             deadline: Some(deadline),
+            attempt: None,
         }
     }
 
@@ -236,20 +245,14 @@ impl<S: WorkerSupply> Worker<S> {
             begun: probe.begun,
             standing: probe.standing,
             deadline: judged.then_some(named.start_deadline),
+            attempt: Some(Attempt {
+                baseline: probe.baseline,
+            }),
         };
         if self.expired(mode.deadline) {
             return Ending::expired();
         }
         let attempts = &self.parts.resume.attempts;
-        // A dequeue that only puts a job back to wait for its approval is no attempt, so that
-        // restarts do not end a job nobody has decided (ADR-564).
-        let waits = !mode.begun
-            && needs_on_site_approval(named.confirmation_level, named.kind)
-            && self
-                .approvals
-                .decisions
-                .get(&key.job_id.0, key.generation)
-                .is_none();
         // A dequeue that goes on with an attempt already recorded (a queue-again after one of the
         // waits of item 13) is that attempt, not a further one: the bound does not end it.
         let continues = self
@@ -257,8 +260,7 @@ impl<S: WorkerSupply> Worker<S> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&(key.job_id.0.clone(), key.generation));
-        if !waits
-            && !continues
+        if !continues
             && attempts.count(&key.job_id.0, key.generation, probe.baseline) >= MAX_ATTEMPTS
         {
             tracing::warn!("a held job made no progress in its attempts; it ends");
@@ -286,7 +288,7 @@ impl<S: WorkerSupply> Worker<S> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&(key.job_id.0.clone(), key.generation));
-        if !waits && !reused && !self.record_attempt(key, probe.baseline).await {
+        if !reused && !self.record_attempt(key, probe.baseline).await {
             return Ending::Open;
         }
         self.handle(&instruction, key, &mode).await
@@ -379,6 +381,7 @@ impl<S: WorkerSupply> Worker<S> {
             begun: true,
             standing: Some(standing),
             deadline,
+            attempt: mode.attempt,
         }))
     }
 
@@ -444,29 +447,48 @@ impl<S: WorkerSupply> Worker<S> {
         }
     }
 
+    /// Takes this dequeue's attempt back: it put the job to wait for its on-site approval, so
+    /// that restarts do not end a job nobody has decided (ADR-564). One that could not be taken
+    /// back stays counted.
+    pub(super) async fn withdraw_attempt(&self, key: &JobKey, attempt: Attempt) {
+        let key = key.clone();
+        self.write_attempts("the waiting job's attempt stays counted", move |attempts| {
+            attempts.withdraw(&key.job_id.0, key.generation, attempt.baseline)
+        })
+        .await;
+    }
+
     /// Makes the attempt durable before the run starts (ADR-513 item 14). False when it could not.
     async fn record_attempt(&self, key: &JobKey, baseline: Option<u64>) -> bool {
-        let attempts = self.parts.resume.attempts.clone();
         let key = key.clone();
+        self.write_attempts(
+            "the attempt was not recorded; the held job stays open",
+            move |attempts| attempts.record(&key.job_id.0, key.generation, baseline),
+        )
+        .await
+    }
+
+    /// Writes to the attempts file on a blocking task, opening it again first where a write to it
+    /// failed. False when it could not, which is logged as `failed`.
+    async fn write_attempts(
+        &self,
+        failed: &'static str,
+        write: impl FnOnce(&ResumeAttempts) -> Result<(), AttemptError> + Send + 'static,
+    ) -> bool {
+        let attempts = self.parts.resume.attempts.clone();
         let written = tokio::task::spawn_blocking(move || {
             attempts.reopen_if_poisoned()?;
-            attempts.record(&key.job_id.0, key.generation, baseline)
+            write(&attempts)
         })
         .await;
         match written {
             Ok(Ok(())) => true,
             Ok(Err(error)) => {
-                tracing::warn!(
-                    error = &error as &dyn std::error::Error,
-                    "the attempt was not recorded; the held job stays open"
-                );
+                tracing::warn!(error = &error as &dyn std::error::Error, "{failed}");
                 false
             }
             Err(error) => {
-                tracing::warn!(
-                    error = &error as &dyn std::error::Error,
-                    "the attempt's write task failed; the held job stays open"
-                );
+                tracing::warn!(error = &error as &dyn std::error::Error, "{failed}");
                 false
             }
         }

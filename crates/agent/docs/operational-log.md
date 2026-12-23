@@ -150,6 +150,11 @@ throughout.
   appended or recorded is one `warn` when it is taken, then one `warn` per job and start at the
   retry and `debug` after that. A job that has begun and holds no record of its approval is one
   `warn` before it ends.
+  A decision on a job that does not wait is one `info` with the job ID and the cause (not in the
+  waiting set, superseded, past its start deadline, being decided by another call, or an earlier
+  decision stands). A decision's or report's task that fails is one `error`. A decisions file that
+  cannot be opened again is one `warn` per try, and a waiting job's attempt that cannot be taken
+  back one `warn`.
 
 - **The jobs a restarted agent holds** (`agent::intake`, ADR-513): the entries are under the job's
   span, so they carry the job ID and the generation, and nothing else of the instruction: never an

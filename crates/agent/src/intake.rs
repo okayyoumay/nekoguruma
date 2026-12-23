@@ -686,6 +686,7 @@ impl<S: WorkerSupply> Worker<S> {
             }
             let owed = !self.parts.outcomes.owed().is_empty()
                 || !self.approvals.decisions.owed().is_empty()
+                || self.approvals.decisions.is_poisoned()
                 || !self
                     .in_memory
                     .lock()
@@ -703,8 +704,24 @@ impl<S: WorkerSupply> Worker<S> {
         }
     }
 
-    /// Appends the events of the decisions whose report is owed (ADR-564).
+    /// Appends the events of the decisions whose report is owed (ADR-564), after opening their
+    /// file again where a write to it failed: a decision that reached the file is then known, its
+    /// event is owed and its job is woken.
     async fn report_decisions(&self) {
+        let decisions = self.approvals.decisions.clone();
+        if decisions.is_poisoned() {
+            match tokio::task::spawn_blocking(move || decisions.reopen_if_poisoned()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "the on-site decisions file cannot be opened again; it is tried again"
+                ),
+                Err(error) => tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "the on-site decisions file cannot be opened again; it is tried again"
+                ),
+            }
+        }
         for decision in self.approvals.decisions.owed() {
             let key = JobKey {
                 job_id: JobId(decision.job_id.clone()),
@@ -857,7 +874,7 @@ impl<S: WorkerSupply> Worker<S> {
         if refined.is_some() && self.expired(mode.deadline) {
             return Ending::expired();
         }
-        if let Err(ending) = self.hold(instruction, mode) {
+        if let Err(ending) = self.hold(instruction, key, mode).await {
             return ending;
         }
         self.run_job(instruction, key, prepared, mode).await

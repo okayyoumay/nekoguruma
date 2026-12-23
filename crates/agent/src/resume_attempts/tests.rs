@@ -136,3 +136,20 @@ fn a_job_id_that_is_not_a_uuid_is_refused_and_writes_nothing() {
     ));
     assert!(!file_of(dir.path()).exists());
 }
+
+#[test]
+fn a_withdrawn_attempt_is_not_counted_and_the_others_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let attempts = ResumeAttempts::open_in(dir.path(), ID).unwrap();
+        attempts.record(&job(1), 1, None).unwrap();
+        attempts.record(&job(1), 1, None).unwrap();
+        attempts.withdraw(&job(1), 1, None).unwrap();
+        assert_eq!(attempts.count(&job(1), 1, None), 1);
+        // Another baseline's withdrawal takes nothing from this streak.
+        attempts.withdraw(&job(1), 1, Some(3)).unwrap();
+        assert_eq!(attempts.count(&job(1), 1, None), 1);
+    }
+    let attempts = ResumeAttempts::open_in(dir.path(), ID).unwrap();
+    assert_eq!(attempts.count(&job(1), 1, None), 1);
+}

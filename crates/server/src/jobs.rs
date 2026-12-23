@@ -33,8 +33,8 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use shared_crypto::random_32;
 use shared_proto::{
-    AgentId, INSTRUCTION_VERSION, JobId, JobInstruction, JobKind, VciId, Vin, is_canonical_uuid,
-    is_well_formed_vin,
+    AgentId, ConfirmationLevel, INSTRUCTION_VERSION, JobId, JobInstruction, JobKind, VciId, Vin,
+    is_canonical_uuid, is_well_formed_vin,
 };
 use sqlx::{PgConnection, PgPool};
 
@@ -441,6 +441,7 @@ pub fn instruction(
     id: &str,
     operator_id: &str,
     spec: &Spec,
+    confirmation_level: ConfirmationLevel,
     intended_software_version: Option<Vec<u8>>,
     issued_at: u64,
 ) -> JobInstruction {
@@ -451,6 +452,7 @@ pub fn instruction(
         agent_id: AgentId(spec.agent_id.clone()),
         operator_id: operator_id.to_owned(),
         kind: spec.kind.job_kind(),
+        confirmation_level,
         vci: VciId(spec.vci_id.clone()),
         vin: spec.vin.clone().map(Vin),
         document_hashes: spec.hashes.clone(),
@@ -933,6 +935,13 @@ impl Inner {
                 spec.kind.name()
             )));
         };
+        // Parsed once: the row's column and the instruction's signed field are this value.
+        let Some(level) = ConfirmationLevel::from_name(&level) else {
+            return Err(JobError::Internal(format!(
+                "unknown confirmation level {level:?} for kind {}",
+                spec.kind.name()
+            )));
+        };
 
         let random = random_32().map_err(|e| JobError::Internal(e.to_string()))?;
         let mut tail = [0u8; 10];
@@ -942,6 +951,7 @@ impl Inner {
             &id,
             &operator.operator_id,
             spec,
+            level,
             software_version,
             issued_at,
         );
@@ -971,7 +981,7 @@ impl Inner {
         .bind(&spec.vin)
         .bind(&digests)
         .bind(&artifact)
-        .bind(&level)
+        .bind(level.name())
         .bind(start_deadline)
         .bind(&sealed)
         .bind(&key_id)
@@ -1645,11 +1655,26 @@ mod tests {
         let id = job_id(1, [0; 10]);
         let issued = 1_800_000_000;
         assert_eq!(
-            instruction(&id, operator, &spec, None, issued).start_deadline,
+            instruction(
+                &id,
+                operator,
+                &spec,
+                ConfirmationLevel::GracePeriod,
+                None,
+                issued
+            )
+            .start_deadline,
             issued + 900
         );
         spec.start_deadline = Some(i64::try_from(issued).unwrap() + 61);
-        let named = instruction(&id, operator, &spec, None, issued);
+        let named = instruction(
+            &id,
+            operator,
+            &spec,
+            ConfirmationLevel::GracePeriod,
+            None,
+            issued,
+        );
         assert_eq!(named.start_deadline, issued + 61);
         assert_eq!(named.issued_at, issued);
     }
@@ -1671,6 +1696,7 @@ mod tests {
             &job_id(u64::MAX >> 16, [0xff; 10]),
             operator,
             &spec,
+            ConfirmationLevel::TwoPerson,
             Some(vec![0xff; shared_proto::MAX_STRING_LEN]),
             u64::MAX / 2,
         );

@@ -309,8 +309,8 @@ components:
               `malformed` (the command has its `commandId`, so it can be settled). When present,
               base64 of one envelope (11.1, ADR-461): a format byte (1), the SHA-256
               fingerprint of the signing key's SPKI (32 bytes), the signature (64 bytes, r then
-              s, low-S) and the payload, a postcard `JobInstruction` (layout version 3, which
-              adds the job kind `actuatorTest`, ADR-560, to version 2's fields) of at most 64 KiB. The
+              s, low-S) and the payload, a postcard `JobInstruction` (layout version 4, which
+              adds the confirmation level, ADR-564, to version 3's fields) of at most 64 KiB. The
               signature covers the payload bytes under the tag "nekoguruma job instruction".
               The agent verifies it with the key pinned at registration before it parses the
               payload. The job's documents, artifact and plan are named by hash inside the

@@ -492,6 +492,7 @@ mod tests {
             agent_id: shared_proto::AgentId(JOB.to_owned()),
             operator_id: "op".to_owned(),
             kind: shared_proto::JobKind::Acquire,
+            confirmation_level: shared_proto::ConfirmationLevel::GracePeriod,
             vci: shared_proto::VciId("v".to_owned()),
             vin: None,
             document_hashes: vec![[1; 32], [2; 32]],

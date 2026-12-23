@@ -25,7 +25,7 @@ use server::{InstructionKey, Server};
 use sha2::Digest;
 use shared_crypto::instruction::{Envelope, verify};
 use shared_crypto::{SigningKey, random_32};
-use shared_proto::{INSTRUCTION_VERSION, JobInstruction, JobKind};
+use shared_proto::{ConfirmationLevel, INSTRUCTION_VERSION, JobInstruction, JobKind};
 use sqlx::Postgres;
 
 use crate::agent_events::say;
@@ -821,6 +821,16 @@ async fn a_job_takes_its_level_from_the_defaults_table_as_it_stands_at_its_creat
         lab.field(&job_id(&next), "confirmation_level").await,
         "onSiteApproval"
     );
+    // The signed instruction carries the level its row records, for each level.
+    for (created, level) in [
+        (&acquire, ConfirmationLevel::NotifyOnly),
+        (&write, ConfirmationLevel::GracePeriod),
+        (&next, ConfirmationLevel::OnSiteApproval),
+    ] {
+        let id = job_id(created);
+        assert_eq!(lab.instruction(&id).await.confirmation_level, level);
+        assert_eq!(lab.field(&id, "confirmation_level").await, level.name());
+    }
     assert_eq!(
         lab.field(&job_id(&acquire), "confirmation_level").await,
         "notifyOnly"

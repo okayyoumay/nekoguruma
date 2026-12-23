@@ -718,7 +718,7 @@ ngr-server user disable --config <file> --username alice
   digest, nothing is written and the key stays unbound. The read takes no row lock, since nothing deletes those rows. A key that is not the
   active one is 503 and one logged error, judged after these. (c) The kind's confirmation level is read from
   `confirmation_defaults` (ADR-488); a kind without a row is 500 and nothing is signed or
-  written. The ID (UUIDv7 from the database's milliseconds and ten random bytes) and the instruction (layout version 3, generation 1, the session's operator, the
+  written. The ID (UUIDv7 from the database's milliseconds and ten random bytes) and the instruction (layout version 4, generation 1, the session's operator, the level read above, the
   sorted unique hashes, the artifact's recorded software version as its bytes when the job names
   an artifact, no plan, issued at the database's second, start deadline the request's
   second or, with none, 900 seconds later) are sealed; a signer's failure is 500 and nothing is written. (d) `INSERT ... ON
@@ -736,7 +736,7 @@ ngr-server user disable --config <file> --username alice
 - **The row and the answer.** The row holds the signed bytes, the key's ID, the sorted hashes as
   hex (`ir_digests`), the confirmation level (read in the same transaction from
   `confirmation_defaults` for the kind, step (c), ADR-488: `notifyOnly` for `acquire`,
-  `gracePeriod` for `writeSettings` and `onSiteApproval` for `actuatorTest` as seeded, recorded and not enforced) and `request_hash`: SHA-256 over a tagged, length-prefixed
+  `gracePeriod` for `writeSettings` and `onSiteApproval` for `actuatorTest` as seeded, recorded and not enforced by the server; the agent holds a job for `onSiteApproval` after delivery, ADR-564) and `request_hash`: SHA-256 over a tagged, length-prefixed
   encoding of the normalized request (kind, agent, VCI, VIN, hashes, artifact, and, only when the
   request names one, the name `startDeadline` and its normalized seconds, so that a request
   without it hashes as before and another deadline, or the field added or dropped, is another

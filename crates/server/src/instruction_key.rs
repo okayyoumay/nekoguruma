@@ -385,6 +385,7 @@ mod tests {
             agent_id: AgentId("agent-1".to_owned()),
             operator_id: "operator-1".to_owned(),
             kind: JobKind::Acquire,
+            confirmation_level: shared_proto::ConfirmationLevel::GracePeriod,
             vci: VciId("vci-a".to_owned()),
             vin: None,
             document_hashes: vec![random_32().unwrap()],

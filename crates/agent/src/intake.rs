@@ -12,14 +12,16 @@
 //! record) is queued at the start, ahead of every job the channel takes, and is checked again
 //! before the checks below ([`resume`], ADR-513).
 //!
+//! A job that needs on-site approval waits, with nothing sent to the vehicle, until a person at the
+//! vehicle decides ([`JobIntake::decide`]) or its start deadline passes (ADR-564).
+//!
 //! A job is served in this order (ADR-511 item 2), and the first step that fails decides:
 //!
 //! 1. the start deadline, judged as the channel judges it ([`IssueMark::judge`]): a job past it
 //!    ends `expired`;
-//! 2. the instruction's shape: an actuator test is a rejected instruction, since the agent cannot
-//!    hold a job for on-site approval (design 6.3, ADR-558); any other kind but identification
-//!    names exactly one document, an identification instruction names a plan whose source
-//!    ([`PlanSource`]) has it;
+//! 2. the instruction's shape: a job that needs two-person approval is a rejected instruction,
+//!    since the agent has no such step; a kind other than identification names exactly one
+//!    document, an identification instruction names a plan whose source ([`PlanSource`]) has it;
 //! 3. the fetch of what the instruction names ([`Objects`], the [`Fetcher`] in production): a
 //!    refusal the server proved ends the job as a rejected instruction, a fault of the agent's own
 //!    as `preconditionFailed` with `internal`, and a server that cannot be reached, with the
@@ -30,7 +32,9 @@
 //! 5. the kind against the document (an `acquire`, `monitorSession` or `monitorCapture` job whose
 //!    program writes is a rejected instruction), the plan against the instruction's plan hash
 //!    ([`load_plan`]), and the build's policy ([`check_job`]);
-//! 6. the VCI ([`VciLookup`]), its locks, its worker and the run ([`run_on_vci`]), whose cancel
+//! 6. the wait for on-site approval, for a job that needs it and has no decision on record
+//!    ([`approval`]);
+//! 7. the VCI ([`VciLookup`]), its locks, its worker and the run ([`run_on_vci`]), whose cancel
 //!    flag the start deadline and the agent's stop set while the job has not begun.
 //!
 //! A refusal by the intake is `failed` with `instructionRejected` and a detail that is empty:
@@ -55,7 +59,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use diag_ir::{Program, VmState};
-use shared_proto::{FailureCode, JobId, JobKind, JobState};
+use shared_proto::{AgentId, ConfirmationLevel, FailureCode, JobId, JobKind, JobState};
 use tokio::sync::{Notify, mpsc, watch};
 use tracing::Instrument;
 use worker_host::service::OperatingMode;
@@ -234,6 +238,7 @@ impl Queue {
 /// The intake the control channel hands instructions to.
 pub struct JobIntake {
     queue: Arc<Queue>,
+    approvals: Arc<Approvals>,
 }
 
 impl std::fmt::Debug for JobIntake {
@@ -244,6 +249,7 @@ impl std::fmt::Debug for JobIntake {
 
 impl Intake for JobIntake {
     fn take(&self, instruction: VerifiedInstruction) -> Taken<'_> {
+        let key = job_key(&instruction);
         let mut state = self.queue.lock();
         let result = if state.closed {
             Err(IntakeError)
@@ -251,6 +257,11 @@ impl Intake for JobIntake {
             state.awaiting.push(instruction);
             Ok(())
         };
+        drop(state);
+        if result.is_ok() {
+            self.approvals
+                .drop_superseded(&key.job_id.0, key.generation);
+        }
         Box::pin(std::future::ready(result))
     }
 
@@ -266,6 +277,21 @@ impl Intake for JobIntake {
             drop(state);
             self.queue.ready.notify_one();
         }
+    }
+}
+
+impl JobIntake {
+    /// Takes the decision of a person at the vehicle on `job`, which waits for one, with the
+    /// approval token the server signed for them (design 6.3, ADR-564). Needs a tokio runtime.
+    pub async fn decide(
+        &self,
+        job: &JobId,
+        token: &[u8],
+        decision: Decision,
+    ) -> Result<(), DecideError> {
+        Arc::clone(&self.approvals)
+            .decide(job.clone(), token.to_vec(), decision)
+            .await
     }
 }
 
@@ -352,10 +378,13 @@ pub fn start<S: WorkerSupply>(mut parts: Parts<S>) -> (Arc<JobIntake>, Handle) {
     );
     let (stop_tx, stop_rx) = watch::channel(false);
     let (done_tx, done_rx) = watch::channel(false);
+    let stop = Stop(stop_rx);
+    let approvals = Approvals::new(&parts, Arc::clone(&queue), stop.clone());
     let worker = Worker {
         parts,
         queue: Arc::clone(&queue),
-        stop: Stop(stop_rx),
+        approvals: Arc::clone(&approvals),
+        stop,
         appended: Mutex::default(),
         warned: Mutex::default(),
         in_memory: Mutex::default(),
@@ -372,7 +401,7 @@ pub fn start<S: WorkerSupply>(mut parts: Parts<S>) -> (Arc<JobIntake>, Handle) {
         worker.run().await;
     });
     (
-        Arc::new(JobIntake { queue }),
+        Arc::new(JobIntake { queue, approvals }),
         Handle {
             stop: stop_tx,
             done: done_rx,
@@ -397,6 +426,8 @@ enum Ending {
     /// [`Ending::Open`] from a check before the job's locks were asked for: a held job's attempt
     /// record of this dequeue is kept for its next dequeue in this process (ADR-513 item 14).
     OpenBeforeLock,
+    /// The job waits for on-site approval in the waiting set: nothing is reported or recorded.
+    AwaitingApproval,
     /// The job is not held any more (it ended, or a later generation took its place): nothing is
     /// reported or recorded, and nothing stays open.
     Dropped,
@@ -588,6 +619,8 @@ enum FailureKind {
     Append,
     /// Neither write worked and the end is kept in memory.
     KeptInMemory,
+    /// The decision taken at the vehicle was not reported.
+    DecisionReport,
 }
 
 /// The task's state.
@@ -595,6 +628,8 @@ struct Worker<S> {
     parts: Parts<S>,
     queue: Arc<Queue>,
     stop: Stop,
+    /// The jobs that wait for on-site approval.
+    approvals: Arc<Approvals>,
     /// Ends the record holds unreported that were appended in this start: appended once per start,
     /// whatever becomes of their `reported` record.
     appended: Mutex<HashSet<(String, u64)>>,
@@ -637,30 +672,78 @@ impl<S: WorkerSupply> Worker<S> {
         }
     }
 
-    /// The next job the channel has released, waiting for one. While it waits, ends that could not
-    /// be appended are tried again.
+    /// The next job the queue holds, waiting for one. While it waits, what could not be appended
+    /// before is tried again, and the jobs that wait for approval are queued when their deadline
+    /// passes.
     async fn next_job(&self) -> Entry {
+        let retry = tokio::time::sleep(OWED_RETRY);
+        tokio::pin!(retry);
         loop {
+            self.approvals.wake_due();
             let ready = self.queue.ready.notified();
             if let Some(next) = self.queue.lock().ready.pop_front() {
                 return next;
             }
             let owed = !self.parts.outcomes.owed().is_empty()
+                || !self.approvals.decisions.owed().is_empty()
+                || self.approvals.decisions.is_poisoned()
                 || !self
                     .in_memory
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .is_empty();
+            let waiting = self.approvals.any_waiting();
             tokio::select! {
                 () = ready => {}
-                () = tokio::time::sleep(OWED_RETRY), if owed => self.recover().await,
+                () = &mut retry, if owed => {
+                    self.recover().await;
+                    retry.as_mut().reset(tokio::time::Instant::now() + OWED_RETRY);
+                }
+                () = tokio::time::sleep(DEADLINE_POLL), if waiting => {}
+            }
+        }
+    }
+
+    /// Appends the events of the decisions whose report is owed (ADR-564), after opening their
+    /// file again where a write to it failed: a decision that reached the file is then known, its
+    /// event is owed and its job is woken.
+    async fn report_decisions(&self) {
+        let decisions = self.approvals.decisions.clone();
+        if decisions.is_poisoned() {
+            match tokio::task::spawn_blocking(move || decisions.reopen_if_poisoned()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "the on-site decisions file cannot be opened again; it is tried again"
+                ),
+                Err(error) => tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "the on-site decisions file cannot be opened again; it is tried again"
+                ),
+            }
+        }
+        for decision in self.approvals.decisions.owed() {
+            let key = JobKey {
+                job_id: JobId(decision.job_id.clone()),
+                generation: decision.generation,
+            };
+            let span = crate::logging::job_span_without_vci(&key);
+            if let Err(error) = self.approvals.report(&decision).instrument(span).await {
+                self.log_failure(
+                    &key,
+                    FailureKind::DecisionReport,
+                    &error,
+                    "the decision taken at the vehicle was not reported; it is tried again",
+                );
             }
         }
     }
 
     /// Appends the ends the outcome record holds unreported (ADR-511 item 7), each once per start,
-    /// and the ends kept in memory because neither write of them worked.
+    /// and the ends kept in memory because neither write of them worked, after the decisions whose
+    /// report is owed.
     async fn recover(&self) {
+        self.report_decisions().await;
         let in_memory =
             std::mem::take(&mut *self.in_memory.lock().unwrap_or_else(|e| e.into_inner()));
         for (key, state) in in_memory {
@@ -790,6 +873,9 @@ impl<S: WorkerSupply> Worker<S> {
         let mode = refined.as_ref().unwrap_or(mode);
         if refined.is_some() && self.expired(mode.deadline) {
             return Ending::expired();
+        }
+        if let Err(ending) = self.hold(instruction, key, mode).await {
+            return ending;
         }
         self.run_job(instruction, key, prepared, mode).await
     }
@@ -1431,7 +1517,9 @@ impl<S: WorkerSupply> Worker<S> {
         let (state, result) = match ending {
             Ending::Ended { state, result } => (state, result),
             Ending::Transient(state) => (state, None),
-            Ending::Open | Ending::OpenBeforeLock | Ending::Dropped => return,
+            Ending::Open | Ending::OpenBeforeLock | Ending::AwaitingApproval | Ending::Dropped => {
+                return;
+            }
         };
         if self.stop.is_set() && state != JobState::Completed {
             return;
@@ -1577,11 +1665,10 @@ fn shape(
     plans: &dyn PlanSource,
 ) -> Result<Option<Vec<u8>>, Ending> {
     let named = instruction.instruction();
-    // An actuator test waits for a person at the vehicle to approve it (design 6.3), and the
-    // agent has no way to hold a job for that, so it refuses the job (ADR-558).
-    if named.kind == JobKind::ActuatorTest {
+    // No step of the agent takes a second person's approval (ADR-564).
+    if named.confirmation_level == ConfirmationLevel::TwoPerson {
         return Err(Ending::rejected(
-            "the agent cannot hold an actuator test for on-site approval",
+            "the agent cannot take a two-person approval",
         ));
     }
     if named.kind != JobKind::Identify {
@@ -1779,6 +1866,10 @@ impl Ending {
         })
     }
 }
+
+mod approval;
+use approval::Approvals;
+pub use approval::{DecideError, Decision, TokenFault, Unavailability};
 
 mod resume;
 use resume::RunMode;

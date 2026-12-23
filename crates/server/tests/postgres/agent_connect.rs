@@ -225,6 +225,7 @@ impl Fixture {
             agent_id: AgentId(self.agent_id.clone()),
             operator_id: operator.to_owned(),
             kind: JobKind::RunSequence,
+            confirmation_level: shared_proto::ConfirmationLevel::GracePeriod,
             vci: VciId("vci-a".to_owned()),
             vin: Some(Vin("VIN-UNDER-TEST".to_owned())),
             document_hashes: vec![],

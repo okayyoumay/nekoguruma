@@ -18,8 +18,8 @@
 //!   file alone. [`IssueMark::open_in`] takes its own lock file, never creates or repairs the
 //!   file, and refuses one that does not read back (a corrupt file is never read as 0).
 //!
-//! The judgement is [`IssueMark::judge`]: a deadline at or before the later of the two times is
-//! expired. Nothing here opens a link or keeps a job state.
+//! The judgement is [`IssueMark::judge`]: a deadline at or before the later of the two times
+//! ([`IssueMark::now`]) is expired. Nothing here opens a link or keeps a job state.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -203,11 +203,21 @@ impl IssueMark {
         self.inner.synced.load(Ordering::SeqCst) < self.highest()
     }
 
-    /// Judges a start deadline: expired when it is at or before the later of the device clock and
-    /// the mark. The clock is read once, here.
+    /// The time a deadline or a token's expiry is judged against: the later of the device clock
+    /// and the mark. Reading it raises nothing.
+    pub fn now(&self, clock: &dyn Clock) -> u64 {
+        self.not_before_mark(clock.now_unix())
+    }
+
+    fn not_before_mark(&self, device: u64) -> u64 {
+        device.max(self.highest())
+    }
+
+    /// Judges a start deadline: expired when it is at or before [`IssueMark::now`]. The clock is
+    /// read once, here.
     pub fn judge(&self, clock: &dyn Clock, deadline: u64) -> Verdict {
         let device = clock.now_unix();
-        if device.max(self.highest()) >= deadline {
+        if self.not_before_mark(device) >= deadline {
             Verdict::Expired {
                 by_mark: device < deadline,
             }

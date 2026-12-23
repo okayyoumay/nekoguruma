@@ -63,7 +63,7 @@ use tokio_tungstenite::tungstenite::{self, ClientRequestBuilder, Message, http};
 
 use super::backoff::lived;
 use super::dial::{self, ConnectError, Stream};
-use super::events::{Acked, JobStateError, Sender};
+use super::events::{Acked, EventError, Sender};
 use super::exchange::Token;
 use super::gate::{Admitted, Gate, IntakeError};
 use super::{Fail, Outcome, Phase, SessionState, Stop, Wiring};
@@ -1042,11 +1042,11 @@ async fn record_job_state(w: &Wiring, stop: &Stop, job_id: String, state: JobSta
     match appended {
         Ok(_) => Recorded::Done,
         // The longest text the counter gives does not encode: the event's fault, not a write's.
-        Err(JobStateError::Text(error)) => {
+        Err(EventError::Text(error)) => {
             let error = OutboxError::Io(std::io::Error::other(error.to_string()));
             Recorded::Failed("outbox-event", error)
         }
-        Err(JobStateError::Outbox(error)) => {
+        Err(EventError::Outbox(error)) => {
             let class = match error {
                 OutboxError::Full => "outbox-full",
                 OutboxError::Poisoned => "outbox-poisoned",

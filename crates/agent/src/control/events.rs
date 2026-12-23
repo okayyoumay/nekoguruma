@@ -16,7 +16,9 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use shared_proto::{AgentEventMessage, AgentMessage, ControlError, JobId, JobState};
+use shared_proto::{
+    AgentEventKind, AgentEventMessage, AgentMessage, ControlError, JobId, JobState,
+};
 use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant;
 
@@ -76,21 +78,43 @@ impl SharedOutbox {
         appended.unwrap_or_else(|_| Err(task_failed()))
     }
 
-    /// Appends the `jobState` event of `job_id` in `state` (see [`SharedOutbox::append`]): the
-    /// text is checked to encode at the longest number the counter gives before anything is
-    /// appended, so the text appended encodes as well. No device time is given: the property is
-    /// optional and the server stamps its own receive time (16.3).
+    /// Appends the `jobState` event of `job_id` in `state` (see [`SharedOutbox::append`]). No
+    /// device time is given: the property is optional and the server stamps its own receive time
+    /// (16.3).
     pub async fn append_job_state(
         &self,
         kind: Kind,
         job_id: String,
         state: JobState,
-    ) -> Result<u64, JobStateError> {
-        job_state_text(&job_id, u64::MAX - 1, &state).map_err(JobStateError::Text)?;
+    ) -> Result<u64, EventError> {
+        self.append_event(kind, state.to_event_kind(JobId(job_id)))
+            .await
+    }
+
+    /// Appends the `onSiteDecision` event of a decision taken at the vehicle (6.3, ADR-562).
+    /// `decided_at` is the device's date-time of the decision.
+    pub async fn append_on_site_decision(
+        &self,
+        job_id: String,
+        operator_id: String,
+        approved: bool,
+        decided_at: String,
+    ) -> Result<u64, EventError> {
+        let event = AgentEventKind::OnSiteDecision {
+            job_id: JobId(job_id),
+            operator_id,
+            approved,
+            decided_at,
+        };
+        self.append_event(Kind::Other, event).await
+    }
+
+    /// Appends `event`: its text is checked to encode at the longest number the counter gives
+    /// before anything is appended, so the text appended encodes as well.
+    async fn append_event(&self, kind: Kind, event: AgentEventKind) -> Result<u64, EventError> {
+        event_text(u64::MAX - 1, event.clone()).map_err(EventError::Text)?;
         Ok(self
-            .append(kind, move |seq| {
-                job_state_text(&job_id, seq, &state).unwrap_or_default()
-            })
+            .append(kind, move |seq| event_text(seq, event).unwrap_or_default())
             .await?)
     }
 
@@ -164,21 +188,21 @@ impl SharedOutbox {
     }
 }
 
-/// The text of the `jobState` event of `job_id` in `state` with number `seq`.
-fn job_state_text(job_id: &str, seq: u64, state: &JobState) -> Result<String, ControlError> {
+/// The text of the event message of `event` with number `seq`.
+fn event_text(seq: u64, event: AgentEventKind) -> Result<String, ControlError> {
     AgentMessage::AgentEvent(AgentEventMessage {
         seq: Some(seq),
         occurred_at_agent: None,
-        event: state.to_event_kind(JobId(job_id.to_owned())),
+        event,
     })
     .encode()
 }
 
-/// Why a job state's event was not appended.
+/// Why an event was not appended.
 #[derive(Debug, thiserror::Error)]
-pub enum JobStateError {
+pub enum EventError {
     /// The event's text cannot be built: nothing was appended.
-    #[error("the job state's event cannot be built")]
+    #[error("the event cannot be built")]
     Text(#[source] ControlError),
     #[error(transparent)]
     Outbox(#[from] OutboxError),

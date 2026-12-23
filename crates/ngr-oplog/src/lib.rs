@@ -21,3 +21,4 @@ pub use file::{FileSettings, OpenError, RotatingFile};
 pub use json::JsonLayer;
 pub use slot::Slot;
 pub use text::{ExternalText, TextLayer};
+pub use time::utc_seconds;

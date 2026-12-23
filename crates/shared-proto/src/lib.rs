@@ -83,6 +83,48 @@ pub enum JobKind {
     ActuatorTest,
 }
 
+/// How a job is confirmed before it starts (design 6.3), the level a job instruction carries.
+/// The variants' order is the instruction's layout; add new ones at the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConfirmationLevel {
+    /// The operator is told.
+    NotifyOnly,
+    /// The job starts once a grace period has run out.
+    GracePeriod,
+    /// A person at the vehicle approves the job.
+    OnSiteApproval,
+    /// Two people approve the job.
+    TwoPerson,
+}
+
+impl ConfirmationLevel {
+    /// Every level, in the layout's order.
+    pub const ALL: [ConfirmationLevel; 4] = [
+        ConfirmationLevel::NotifyOnly,
+        ConfirmationLevel::GracePeriod,
+        ConfirmationLevel::OnSiteApproval,
+        ConfirmationLevel::TwoPerson,
+    ];
+
+    /// The level's name in camelCase, as the server stores and answers it.
+    pub fn name(self) -> &'static str {
+        match self {
+            ConfirmationLevel::NotifyOnly => "notifyOnly",
+            ConfirmationLevel::GracePeriod => "gracePeriod",
+            ConfirmationLevel::OnSiteApproval => "onSiteApproval",
+            ConfirmationLevel::TwoPerson => "twoPerson",
+        }
+    }
+
+    /// The level a name stands for, the reverse of [`ConfirmationLevel::name`].
+    pub fn from_name(name: &str) -> Option<ConfirmationLevel> {
+        ConfirmationLevel::ALL
+            .into_iter()
+            .find(|level| level.name() == name)
+    }
+}
+
 // ---------------------------------------------------------------- Events
 
 /// Agent -> server. Delivery is guaranteed via a sequence-numbered Outbox (5.3).

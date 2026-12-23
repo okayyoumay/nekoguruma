@@ -742,6 +742,24 @@ fn every_resume_attempts_error_has_the_documented_exit() {
     );
 }
 
+/// ADR-564: a failure to open the on-site decisions file exits as its siblings' does, and the text
+/// names the file.
+#[test]
+fn every_on_site_decisions_error_has_the_documented_exit() {
+    for (error, exit) in [
+        (DecisionFileError::Corrupt("a bad file", None), 1),
+        (DecisionFileError::BadAgentId, 1),
+        (DecisionFileError::InUse, 3),
+        (DecisionFileError::Io(io::ErrorKind::PermissionDenied), 3),
+        (DecisionFileError::Poisoned, 3),
+    ] {
+        let mapped = decisions_error(&error);
+        assert_eq!(mapped.exit_code(), exit, "{mapped}");
+    }
+    let corrupt = decisions_error(&DecisionFileError::Corrupt("x", None)).to_string();
+    assert!(corrupt.contains("on-site decisions file") && corrupt.contains("register again"));
+}
+
 /// ADR-489: a received-jobs ledger that does not read back is exit 1 with the advice to register
 /// again; the other failures to open it are exit 3, and none names a path.
 #[test]

@@ -151,6 +151,7 @@ impl Fixture {
             agent_id: AgentId(self.agent_id.clone()),
             operator_id: owner.clone(),
             kind: JobKind::RunSequence,
+            confirmation_level: shared_proto::ConfirmationLevel::GracePeriod,
             vci: VciId("vci-a".to_owned()),
             vin: None,
             document_hashes: documents,

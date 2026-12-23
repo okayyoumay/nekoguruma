@@ -1,7 +1,7 @@
 # ADR-560: The Actuator-Test Kind Is Instruction Body Version 3, and the Server Checks the Named Documents' Marks Against It
 
 **Date:** 2026-12-22
-**Status:** Accepted
+**Status:** Accepted (Decision items 1 and 4 amended by ADR-564)
 **Affects:** design 5.1, 5.3, 5.6, 8.8, 11.1; `db/README.md`, `crates/diag-ir` (`Program::from_procedure`), `crates/shared-proto` (`JobKind`, `JobInstruction` layout version 3), `crates/server` (`jobs`, `documents`, migration 0021), `crates/agent` (`intake`), `api/`; details ADR-558, replaces the body version of ADR-534 (ADR-461)
 
 ## Context

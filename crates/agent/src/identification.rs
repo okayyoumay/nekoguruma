@@ -4008,6 +4008,7 @@ mod tests {
             agent_id: AgentId("agent-under-test".to_owned()),
             operator_id: "operator-1".to_owned(),
             kind,
+            confirmation_level: shared_proto::ConfirmationLevel::GracePeriod,
             vci: VciId("vci-a".to_owned()),
             vin: None,
             document_hashes: Vec::new(),

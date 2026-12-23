@@ -40,13 +40,13 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ngr_local_guard::pinned_origin;
 use sha2::{Digest, Sha256};
 use shared_crypto::random_32;
 use sqlx::PgPool;
 
 use crate::db;
 use crate::health::may_log;
-use crate::local_guard::pinned_origin;
 use crate::local_user::{self, Hasher, LOCAL_TENANT_ID, MAX_LOGIN_USERNAME, MAX_PASSWORD_BYTES};
 use crate::problem::Problem;
 use crate::register::{Admission, Limiter, bounded_body, is_json, strict_strings};

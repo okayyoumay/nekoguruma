@@ -18,10 +18,10 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use shared_crypto::random_32;
 
+use ngr_local_guard::pinned_origin;
 use ngr_server_harness::http::{Reply, exchange};
 use ngr_server_harness::postgres::TestPostgres;
 use server::config::Http;
-use server::local_guard::pinned_origin;
 use server::local_user::{self, Hasher, LOCAL_TENANT_ID, NewUser, ROLES, UserError};
 use server::{Server, db};
 use tokio::io::AsyncWriteExt;

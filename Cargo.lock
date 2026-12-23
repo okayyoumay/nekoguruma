@@ -2105,6 +2105,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ngr-local-guard"
+version = "0.1.0"
+dependencies = [
+ "http",
+]
+
+[[package]]
 name = "ngr-oplog"
 version = "0.1.0"
 dependencies = [
@@ -2135,6 +2142,7 @@ version = "0.1.0"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
+ "ngr-local-guard",
  "serde_json",
  "sha2",
  "sqlx",
@@ -3172,6 +3180,7 @@ dependencies = [
  "j2534-0404-mock",
  "jiff",
  "libc",
+ "ngr-local-guard",
  "ngr-pinned-tls",
  "ngr-server-harness",
  "postcard",

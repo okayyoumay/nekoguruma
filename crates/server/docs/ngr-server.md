@@ -505,8 +505,10 @@ name and the owner are never logged, and a database error is logged as its SQLST
 ## The request guard
 
 `local_guard.rs` is one middleware that wraps the whole route table as a service (`router()` in
-`lib.rs`), so that it runs before routing for every request, unknown paths included. With P the listener's
-port, the first row that matches decides:
+`lib.rs`), so that it runs before routing for every request, unknown paths included. The decision
+is `ngr-local-guard`'s, which the agent's loopback listener is to share (design 5.7.1); the server
+gives it the listener's port and the pinned origin, lets a missing Origin pass, and answers its
+rejections as problem documents. With P the listener's port, the first row that matches decides:
 
 | # | Request | Answer |
 |---|---|---|

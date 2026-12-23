@@ -693,7 +693,7 @@ impl Server {
 
     /// The pinned origin this server answers on.
     pub fn pinned_origin(&self) -> String {
-        local_guard::pinned_origin(self.local_addr().port())
+        ngr_local_guard::pinned_origin(self.local_addr().port())
     }
 
     /// Serves HTTP/1 until `shutdown` resolves; then stops accepting, closes every control

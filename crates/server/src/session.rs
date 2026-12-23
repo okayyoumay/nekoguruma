@@ -688,7 +688,7 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_guard::pinned_origin;
+    use ngr_local_guard::pinned_origin;
     use shared_crypto::proof::sign_proof;
     use shared_crypto::{Signer, SigningKey};
 

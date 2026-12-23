@@ -13,9 +13,9 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use ngr_local_guard::pinned_origin;
 use ngr_server_harness::http::{Reply, exchange, host_header};
 use serde_json::{Value, json};
-use server::local_guard::pinned_origin;
 use server::local_user::Hasher;
 use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;

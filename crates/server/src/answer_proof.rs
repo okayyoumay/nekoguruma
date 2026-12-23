@@ -20,13 +20,13 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use ngr_local_guard::{BAD_TARGET, pinned_origin};
 use shared_crypto::answer::{self, AnswerTranscript, VALUE_LEN, body_digest};
 use shared_crypto::proof::Audience;
 use shared_proto::{AgentId, NONCE_HEADER, PROOF_HEADER};
 
 use crate::health::may_log;
 use crate::instruction_key::InstructionKey;
-use crate::local_guard::{BAD_TARGET, pinned_origin};
 use crate::problem::Problem;
 use crate::session::{decode_fixed, now};
 

@@ -4,8 +4,8 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use ngr_local_guard::pinned_origin;
 use ngr_server_harness::http::{Reply, exchange, host_header};
-use server::local_guard::pinned_origin;
 use shared_crypto::instruction::Envelope;
 use shared_crypto::{approval, instruction};
 use shared_proto::{AgentId, ApprovalToken, JobId};

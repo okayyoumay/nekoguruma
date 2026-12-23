@@ -26,7 +26,9 @@
 //! tests and as the owner of the directory-locking code the object server's data directory shares.
 //!
 //! Errors are fixed text, an HTTP status and, for a failed operation, the [`std::io::ErrorKind`]:
-//! never a path, a URL, a key, an upload ID or text the object server sent.
+//! never a path, a URL, a key, an upload ID or text the object server sent. The one exception:
+//! [`StoreError::Server`] keeps the answer's error code and request ID, each only if it has the
+//! expected form (ADR-563).
 
 use std::io;
 use std::pin::Pin;

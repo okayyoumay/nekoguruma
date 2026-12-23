@@ -104,6 +104,12 @@ enum Step {
         send: Vec<u8>,
         hold: bool,
     },
+    /// The head of an answer with an `x-amz-request-id` header, whose body never comes: the
+    /// connection is held open.
+    Stalled {
+        status: u16,
+        request_id: &'static str,
+    },
     /// An answer with no length, `body` after the head, which the end of the connection ends. The
     /// connection is closed without a TLS close_notify.
     CloseDelimited { status: u16, body: Vec<u8> },
@@ -363,6 +369,16 @@ async fn serve(
                 if hold {
                     tokio::time::sleep(Duration::from_secs(60)).await;
                 }
+                return Ok(());
+            }
+            Step::Stalled { status, request_id } => {
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nx-amz-request-id: {request_id}\r\n\
+                     content-length: 100\r\nconnection: close\r\n\r\n"
+                );
+                stream.write_all(head.as_bytes()).await?;
+                stream.flush().await?;
+                tokio::time::sleep(Duration::from_secs(60)).await;
                 return Ok(());
             }
             Step::CloseDelimited { status, body } => {
@@ -923,6 +939,31 @@ async fn every_operation_names_the_answer_it_did_not_accept() {
     assert_eq!(answer_of(&error), (None, Some("HEAD-1")));
     let error = begin_error(|| named(200, "BEGIN-1", "not xml")).await;
     assert_eq!(answer_of(&error), (None, Some("BEGIN-1")));
+}
+
+#[tokio::test]
+async fn a_get_whose_error_body_stalls_still_names_the_status_and_the_request() {
+    let fake = Fake::start(|_, _| Step::Stalled {
+        status: 500,
+        request_id: "STALL-1",
+    })
+    .await;
+    let tuning = Tuning {
+        request_timeout: Duration::from_millis(200),
+        ..fast()
+    };
+    let store = store_with(fake.port, &fake.pin, tuning);
+    let began = std::time::Instant::now();
+    let error = store
+        .get(&ObjectKey::generate().unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, StoreError::Server { status: 500, .. }),
+        "{error}"
+    );
+    assert_eq!(answer_of(&error), (None, Some("STALL-1")));
+    assert!(began.elapsed() < Duration::from_secs(10));
 }
 
 #[tokio::test]

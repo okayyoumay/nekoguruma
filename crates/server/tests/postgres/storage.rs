@@ -355,6 +355,48 @@ async fn one_empty_part_makes_an_empty_object() {
     run.stop().await;
 }
 
+/// What a refused request keeps of the real object server's answer (ADR-563): the bucket is
+/// deleted under the store, so a new upload and a read are answered 404.
+#[tokio::test]
+async fn an_answer_of_the_real_server_names_its_code_and_request_id() {
+    let run = Running::start().await;
+    let server = run.server.as_ref().unwrap();
+    let credentials = server.credentials();
+    let bucket = rusty_s3::Bucket::new(
+        format!("https://127.0.0.1:{}", server.port())
+            .parse()
+            .unwrap(),
+        rusty_s3::UrlStyle::Path,
+        "nekoguruma",
+        "us-east-1",
+    )
+    .unwrap();
+    let access = rusty_s3::Credentials::new(credentials.access_key(), credentials.expose_secret());
+    let url = rusty_s3::S3Action::sign(&bucket.delete_bucket(&access), Duration::from_secs(60));
+    let (status, _) = request("DELETE", url.as_str(), server.certificate_pin(), Vec::new()).await;
+    assert_eq!(status, 204);
+
+    let key = ObjectKey::parse("00000000-0000-4000-8000-000000000000").unwrap();
+    let begun = run.store.begin().await.map(drop);
+    let read = run.store.get(&key).await.map(drop);
+    for answer in [begun, read] {
+        match answer {
+            Err(StoreError::Server {
+                status: 404,
+                code: Some(code),
+                request_id: Some(id),
+                ..
+            }) => {
+                assert_eq!(code, "NoSuchBucket");
+                // RustFS names a request by a version 4 UUID, the form of an object key.
+                ObjectKey::parse(&id).unwrap_or_else(|_| panic!("not a UUID: {id}"));
+            }
+            other => panic!("not a named server error: {other:?}"),
+        }
+    }
+    run.stop().await;
+}
+
 /// Delete in each state, and of nothing.
 #[tokio::test]
 async fn delete_removes_an_unfinished_upload_a_finished_object_and_nothing() {

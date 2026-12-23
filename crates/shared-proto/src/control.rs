@@ -1187,6 +1187,26 @@ mod tests {
     }
 
     #[test]
+    fn an_on_site_decision_takes_exactly_its_own_properties() {
+        let full = json!({
+            "type": "agentEvent", "seq": 1, "kind": "onSiteDecision", "jobId": "j",
+            "operatorId": "o", "approved": false, "decidedAt": "2026-11-14T10:20:30Z",
+        });
+        AgentMessage::decode(&full.to_string()).unwrap();
+        let mut extra = full.clone();
+        extra["state"] = json!("running");
+        assert!(matches!(
+            AgentMessage::decode(&extra.to_string()),
+            Err(ControlError::Refused("unknown property"))
+        ));
+        for key in ["jobId", "operatorId", "approved", "decidedAt", "seq"] {
+            let mut missing = full.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(AgentMessage::decode(&missing.to_string()).is_err(), "{key}");
+        }
+    }
+
+    #[test]
     fn capture_log_and_capabilities_are_not_event_kinds() {
         for kind in ["capture", "log", "capabilities"] {
             let text = format!(r#"{{"type":"agentEvent","seq":1,"kind":"{kind}"}}"#);

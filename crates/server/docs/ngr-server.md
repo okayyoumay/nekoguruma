@@ -793,7 +793,8 @@ also refuses a route mounted any other way.
   configuration write job behind the operator session. See "Creating a job" above.
 - `POST /api/v1/jobs/{jobId}/on-site-approval-token` (`api/openapi.yaml`; `approval_tokens.rs`;
   ADR-559, ADR-562): gives an operator on the agent's allow-list the token for a job that waits
-  for on-site approval, behind the operator session. One read judges 404 (no such job in the
+  for on-site approval (level `onSiteApproval`, not started, start deadline not reached, no
+  approval recorded), behind the operator session. One read judges 404 (no such job in the
   tenant), 403 (agent revoked or caller not listed; logged once a minute), 409
   `NOT_AWAITING_APPROVAL` and 503 (the instruction key is not the active one), in that order.
   Nothing is written. The `onSiteApproved` or `onSiteRefused` audit row is written when the
@@ -1248,7 +1249,12 @@ connection with hyper's `with_upgrades()`.
   (the state, the failure
   columns, `finished_at` and the stamps, in one statement with the deletion of the job's own
   vehicle lock, `WITH ended AS (UPDATE ... RETURNING) DELETE FROM vehicle_locks ... WHERE job_id
-  = ended.id`, ADR-480). Every time is the transaction's `now()`. A report that wrote nothing
+  = ended.id`, ADR-480). An `onSiteDecision` event writes, in the same transaction, the audit
+  row `onSiteApproved` or `onSiteRefused` for the sender's own job (ADR-562), and an approval
+  stamps `jobs.on_site_approved_at`, the first stamp kept; a decision about another agent's or an
+  unknown job, or with an operator ID that is not a canonical UUID, records nothing and is
+  counted and logged as ignored. Every time is the transaction's `now()`, except the audit row's
+  `agent_reported_at`, the device's time of the decision. A report that wrote nothing
   because the job is not the sender's or does not exist, is final, or the state name is unknown
   (not a late `received` on a finished job) is stored and acknowledged and counted as ignored;
   after the commit the queue logs one line per answer under a gate of its own (not the 1002

@@ -314,7 +314,8 @@ pub(crate) struct Unapplied {
     pub(crate) seq: u64,
     /// The job the report names, when that is a canonical UUID.
     pub(crate) job_id: Option<String>,
-    /// The job's state, or `unknown` for a name that is not a state or a job that is not found.
+    /// The job's state, or `unknown` for a name that is not a state or a job that is not found;
+    /// `operatorNotUuid` for an on-site decision whose operator ID is not canonical.
     pub(crate) current: &'static str,
     pub(crate) reported: &'static str,
 }
@@ -597,7 +598,12 @@ async fn record_decision(
         _ => false,
     };
     let Some(job) = job.filter(|_| recorded) else {
-        out.not_applied(seq, job, "unknown", DECISION_KIND);
+        let why = if job.is_some() && decision.operator_id.is_none() {
+            "operatorNotUuid"
+        } else {
+            "unknown"
+        };
+        out.not_applied(seq, job, why, DECISION_KIND);
         return Ok(());
     };
     if decision.approved {

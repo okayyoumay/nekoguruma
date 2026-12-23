@@ -5,7 +5,8 @@
 //! One statement reads the job of the caller's tenant, and the first rule that applies answers:
 //! 404 when the tenant has no such job; 403 unless the job's agent is not revoked and its
 //! allow-list names the caller; 409 `NOT_AWAITING_APPROVAL` unless the job's confirmation level is
-//! `onSiteApproval` and it has not started (`received`, `precheck` or `ready`); 503 when the
+//! `onSiteApproval`, it has not started (`received`, `precheck` or `ready`), its start deadline
+//! has not been reached and no approval is recorded for it; 503 when the
 //! process's instruction key is not the active one. The answer holds the signed envelope and its
 //! expiry, [`LIFETIME_SECS`] after the database's time. Nothing is written: issuing has no audit
 //! row, the decision reported by the agent has.
@@ -41,7 +42,8 @@ const LOG_EVERY: Duration = Duration::from_secs(60);
 const JOB_SQL: &str = concat!(
     "SELECT j.agent_id::text, a.revoked_at IS NULL AND ",
     db::on_allow_list!("j.tenant_id", "j.agent_id", "$2::uuid"),
-    ", j.confirmation_level = 'onSiteApproval' AND j.state IN ('received', 'precheck', 'ready'), ",
+    ", j.confirmation_level = 'onSiteApproval' AND j.state IN ('received', 'precheck', 'ready') \
+         AND j.start_deadline > now() AND j.on_site_approved_at IS NULL, ",
     db::active_key!("$4"),
     ", floor(extract(epoch FROM now()))::bigint, \
      to_char(to_timestamp(floor(extract(epoch FROM now())) + $5::float8) AT TIME ZONE 'UTC', \

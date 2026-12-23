@@ -280,7 +280,7 @@ The server writes a row inside the transaction of the action, so a rolled-back a
 `bigserial` and breaks ties between rows of one instant. `(recorded_at, id)` is not the commit
 order: `recorded_at` is the transaction's start time, earlier than its commit by any lock waits, so a
 reader that pages by keyset must allow for rows that commit late. Columns as the server fills them:
-`tenant_id`, `operator_id`, `agent_id` and `job_id` name the job's own values (NULL where a row has no job or agent, as `documentStored`'s); `vin` is the job's
+`tenant_id`, `operator_id`, `agent_id` and `job_id` name the job's own values (NULL where a row has no job or agent, as `documentStored`'s), except that `operator_id` of an `onSiteApproved` or `onSiteRefused` row is the one the agent reported, not the job's creator; `vin` is the job's
 VIN in clear, NULL when the job has none, and is the one column a VIN deletion redacts (design
 4.3); `action` is free text with no CHECK, so a new action needs no migration; `confirmation_level`
 is the job's level; `on_site_approved` and `agent_reported_at` are NULL for `jobCreated`; `offline_executed` is false; `recorded_at` is the database's

@@ -12,7 +12,7 @@ ADR-559 has the browser on the agent's device fetch a short-lived token from the
 
 1. **Layout and signature.** The token is the job instruction's envelope (ADR-461) over a postcard payload of its own: version 1, tenant ID, operator ID, agent ID, job ID, time of issue and time of expiry. It is signed with the instruction key under the tag `nekoguruma on-site approval token`.
 2. **Lifetime 5 minutes.** The token is fetched when the person is about to decide, so it need not outlive that; the browser asks again after expiry.
-3. **Issue.** The server issues it to an operator on the allow-list of the job's unrevoked agent, for a job whose confirmation level is `onSiteApproval` and whose state is before the start (`received`, `precheck`, `ready`). Issuing writes no audit row: it changes nothing, and the decision that uses the token is recorded.
+3. **Issue.** The server issues it to an operator on the allow-list of the job's unrevoked agent, for a job whose confirmation level is `onSiteApproval` and whose state is before the start (`received`, `precheck`, `ready`), whose start deadline has not been reached and for which no approval is recorded. Issuing writes no audit row: it changes nothing, and the decision that uses the token is recorded.
 4. **Report.** The agent reports the decision as a new numbered event kind, `onSiteDecision` (job, operator, approved or not, device time), through its outbox, so it is delivered and deduplicated like a job state (5.3).
 5. **The server records as reported.** In the transaction that stores the event it writes `onSiteApproved` or `onSiteRefused` and, for an approval, stamps the job. It does not check the operator against the allow-list or the job's state again. It records nothing for a job that is not the sending agent's.
 
@@ -29,4 +29,4 @@ Rejected:
 - A token stays usable for up to 5 minutes after its operator is taken off the allow-list or the job ends; the agent's own checks (ADR-559 item 3) still apply.
 - The audit row's operator is the agent's word. An agent that has been taken over can name any operator, as it can report any job state.
 - A report with an operator ID that is not a UUID is stored as an event and records no audit row, since the column cannot hold it.
-- The agent's side (holding the job, checking the token, sending the event) is not built yet; it verifies with `shared_crypto::approval` and reads the body with `ApprovalToken`.
+- A verifier of the token checks its signature with `shared_crypto::approval` and reads and judges its body with `ApprovalToken::decode` and `ApprovalToken::check`.

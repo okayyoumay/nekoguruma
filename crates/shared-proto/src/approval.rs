@@ -3,9 +3,9 @@
 //! Design document sections: 6.3 confirmation levels / 6.8 authorization / 11.1 signatures
 //!
 //! The server signs the exact bytes of [`ApprovalToken::encode`] (the envelope and the signature
-//! are in `shared_crypto::approval`). The agent verifies those bytes, then calls
-//! [`ApprovalToken::decode`] and [`ApprovalToken::check`]. The layout is the postcard encoding of
-//! the struct, fields in declaration order, with [`APPROVAL_TOKEN_VERSION`] first.
+//! are in `shared_crypto::approval`). A verifier checks those bytes, then calls `decode` and
+//! `check` ([`ApprovalToken::decode`], [`ApprovalToken::check`]). The layout is the postcard
+//! encoding of the struct, fields in declaration order, with [`APPROVAL_TOKEN_VERSION`] first.
 
 use crate::instruction::{LayoutError, decode_versioned};
 use crate::{AgentId, JobId, MAX_STRING_LEN, is_canonical_uuid};
@@ -222,6 +222,37 @@ mod tests {
             ),
         ] {
             assert_eq!(refused, Err(expected));
+        }
+    }
+
+    #[test]
+    fn a_token_that_does_not_outlive_its_issue_or_names_no_canonical_job_is_refused() {
+        let never_valid = [1_000, 999].map(|expires_at| ApprovalToken {
+            expires_at,
+            ..token()
+        });
+        let other_job = ApprovalToken {
+            job_id: JobId(JOB.to_uppercase()),
+            ..token()
+        };
+        for (bad, field) in never_valid
+            .into_iter()
+            .map(|token| (token, "expires_at"))
+            .chain([(other_job, "job_id")])
+        {
+            let bytes = postcard::to_allocvec(&bad).unwrap();
+            for refused in [
+                ApprovalToken::decode(&bytes).map(|_| ()),
+                bad.encode().map(|_| ()),
+            ] {
+                assert!(
+                    matches!(
+                        refused,
+                        Err(ApprovalTokenError::Invalid { field: named, .. }) if named == field
+                    ),
+                    "{field}: {refused:?}"
+                );
+            }
         }
     }
 

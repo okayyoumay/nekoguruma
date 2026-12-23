@@ -24,8 +24,9 @@
 //! J16 a report and an answer to the command in one round, J20 a refused commit. J17 to J19 are
 //! in `jobs.rs`, J21 in `agent_connect.rs`, J22 in `migrations.rs`.
 //!
-//! D1 to D4 are what a stored `onSiteDecision` event records (ADR-562): D1 an approval, D2 a
-//! refusal, D3 a repeat, D4 a report about no job of the sender's.
+//! D1 to D6 are what a stored `onSiteDecision` event records (ADR-562): D1 an approval, D2 a
+//! refusal, D3 a repeat, D4 a report about no job of the sender's, D5 later decisions on an
+//! approved job, D6 a device time that is not a strict date-time.
 //!
 //! R1 and R2 are the agent's `reconcile` (ADR-520 item 4): R1 which jobs it ends and how, R2 a job
 //! delivered on the reconciling connection. Which `reconcile` waits to be applied, and the
@@ -2010,7 +2011,7 @@ async fn a_job_delivered_on_the_reconciling_connection_is_not_ended() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// On-site decisions: D1 to D4
+// On-site decisions: D1 to D6
 
 const DECIDED_AT: &str = "2026-11-14T10:20:30Z";
 
@@ -2124,5 +2125,52 @@ async fn a_decision_about_no_job_of_the_senders_writes_no_audit_row_and_stamps_n
     // The events are stored and the connection goes on.
     decide_on_site(&mut client, 4, &decision(4, &own, &operator, true)).await;
     assert_eq!(audit_lines(&r.u).await.len(), 1);
+    r.finish().await;
+}
+
+// D5
+#[tokio::test]
+async fn later_decisions_get_rows_of_their_own_and_the_first_approvals_stamp_is_kept() {
+    let r = Rig::new().await;
+    let job = waiting_job(&r.u, &r.u.id).await;
+    let operator = owner(&r.u).await;
+    let mut client = r.connect().await;
+    decide_on_site(&mut client, 1, &decision(1, &job, &operator, true)).await;
+    let stamped = approved_at(&r.u, &job).await;
+    assert_ne!(stamped, "-");
+    decide_on_site(&mut client, 2, &decision(2, &job, &operator, true)).await;
+    assert_eq!(audit_lines(&r.u).await.len(), 2);
+    assert_eq!(approved_at(&r.u, &job).await, stamped);
+    decide_on_site(&mut client, 3, &decision(3, &job, &operator, false)).await;
+    let actions: Vec<String> = sqlx::query_scalar("SELECT action FROM audit_log ORDER BY id")
+        .fetch_all(&r.u.w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        actions,
+        ["onSiteApproved", "onSiteApproved", "onSiteRefused"]
+    );
+    assert_eq!(approved_at(&r.u, &job).await, stamped);
+    r.finish().await;
+}
+
+// D6
+#[tokio::test]
+async fn a_decision_time_that_is_not_a_strict_date_time_is_recorded_as_none() {
+    let r = Rig::new().await;
+    let job = waiting_job(&r.u, &r.u.id).await;
+    let operator = owner(&r.u).await;
+    let mut client = r.connect().await;
+    let frame = decision(1, &job, &operator, true).replace(DECIDED_AT, "yesterday");
+    decide_on_site(&mut client, 1, &frame).await;
+    assert_eq!(
+        r.u.w
+            .sql(
+                "SELECT count(*) FROM audit_log \
+                 WHERE agent_reported_at IS NULL AND action = 'onSiteApproved'"
+            )
+            .await,
+        "1"
+    );
     r.finish().await;
 }

@@ -237,7 +237,8 @@ paths:
         ID (a malformed ID and another tenant's job are the same answer); **403** unless the job's
         agent is not revoked and lists the caller among its allowed operators (no role is needed,
         and the caller need not be the job's creator); **409** unless the job's confirmation level
-        is `onSiteApproval` and its state is `received`, `precheck` or `ready`; **503** when the
+        is `onSiteApproval`, its state is `received`, `precheck` or `ready`, its start deadline
+        has not been reached and no approval is recorded for it; **503** when the
         server's instruction key is not the active one. The request has no body. Issuing a token
         writes no audit record; the decision the agent reports does.
 

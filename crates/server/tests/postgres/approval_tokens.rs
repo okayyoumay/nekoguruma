@@ -187,6 +187,28 @@ async fn a_job_of_another_level_or_one_that_has_started_or_ended_is_409() {
 }
 
 #[tokio::test]
+async fn a_job_past_its_start_deadline_is_409() {
+    let u = Up::with_queue(2, None).await;
+    let job = waiting_job(&u).await;
+    let caller = alice(&u).await;
+    set(&u, &job, "start_deadline = now() - interval '1 second'").await;
+    let r = post(&u, Some(&caller), &job).await;
+    assert_refused(&r, 409, Some("NOT_AWAITING_APPROVAL"), "past deadline");
+    u.finish().await;
+}
+
+#[tokio::test]
+async fn a_job_whose_approval_is_recorded_is_409() {
+    let u = Up::with_queue(2, None).await;
+    let job = waiting_job(&u).await;
+    let caller = alice(&u).await;
+    set(&u, &job, "on_site_approved_at = now()").await;
+    let r = post(&u, Some(&caller), &job).await;
+    assert_refused(&r, 409, Some("NOT_AWAITING_APPROVAL"), "approved");
+    u.finish().await;
+}
+
+#[tokio::test]
 async fn a_request_without_a_session_is_401() {
     let u = Up::with_queue(2, None).await;
     let job = waiting_job(&u).await;
@@ -206,5 +228,14 @@ async fn no_token_is_signed_with_a_key_that_is_no_longer_active() {
         .unwrap();
     let r = post(&u, Some(&caller), &job).await;
     assert_refused(&r, 503, None, "retired key");
+    // A job that does not wait is told so whatever the key.
+    set(&u, &job, "state = 'running'").await;
+    let r = post(&u, Some(&caller), &job).await;
+    assert_refused(
+        &r,
+        409,
+        Some("NOT_AWAITING_APPROVAL"),
+        "retired key, running",
+    );
     u.finish().await;
 }

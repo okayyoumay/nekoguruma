@@ -610,13 +610,13 @@ fn command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // The pinned RustFS writes only some of its errors to its output unless told to; with a level it
-    // writes its log lines of that level and above, one JSON object a line, which the forwarder
-    // logs.
+    // RustFS writes only some of its errors to its output unless told to (seen on 1.0.6); with a
+    // level it writes its log lines of that level and above, one JSON object a line, which the
+    // forwarder logs.
     if let Some(level) = log {
         command.env("RUSTFS_OBS_LOGGER_LEVEL", level.as_str());
     }
-    // At `debug`, the pinned RustFS also logs each drive's error of a failed commit, which it
+    // At `debug`, RustFS 1.0.6 also logs each drive's error of a failed commit, which it
     // otherwise answers as a bare `InternalError` without a line of its own (ADR-561).
     if log == Some(ObjectServerLog::Debug) {
         command.env("RUSTFS_ISSUE3031_DIAG_ENABLE", "true");

@@ -1,6 +1,6 @@
 //! What the tests that create a Windows service share, included through `#[path]`
-//! (`crates/agent/tests/windows_service_connect.rs` and `windows_service_register.rs`): the gate,
-//! running a program, a service directory only the service's account and the administrators may
+//! (`crates/agent/tests/windows_service_connect.rs`, `windows_service_register.rs` and
+//! `windows_installer.rs`): the gate, running a program, a service directory only the service's account and the administrators may
 //! use, and the cleanup.
 
 // Not `expect`: each including test package uses a different part of this file, and an `expect`
@@ -11,8 +11,10 @@
 )]
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// The variable that turns the tests on. They then fail, rather than skip, when the service
@@ -23,18 +25,78 @@ pub fn enabled() -> bool {
     std::env::var_os(GATE).is_some_and(|value| value == "1")
 }
 
+/// How long `run` waits before it says which call it is still waiting on, and how often after.
+const STILL_WAITING: Duration = Duration::from_secs(30);
+
 /// Runs `program` and returns its exit code and output text, with a spawn failure as a panic.
+///
+/// The call is not bounded: some installer calls wait minutes for a service by design. A call
+/// that takes longer than `STILL_WAITING` prints a line every `STILL_WAITING` naming the call
+/// and saying whether the program has exited, so the output nextest shows for a test that timed
+/// out names the call it hung in. A program that has exited while its output is still open means
+/// a process it started holds the inherited pipes.
 pub fn run(program: &str, args: &[&str]) -> (Option<i32>, String) {
-    let output = Command::new(program)
+    let mut child = Command::new(program)
         .args(args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap_or_else(|error| panic!("{program} cannot run: {error}"));
+    let stdout = read_all(child.stdout.take());
+    let stderr = read_all(child.stderr.take());
+    let started = Instant::now();
+    let mut next_report = STILL_WAITING;
+    let mut status = None;
+    while status.is_none() || !stdout.is_finished() || !stderr.is_finished() {
+        if status.is_none() {
+            status = child
+                .try_wait()
+                .unwrap_or_else(|error| panic!("{program} {args:?} cannot be waited on: {error}"));
+        }
+        let waited = started.elapsed();
+        if waited >= next_report {
+            let state = match status {
+                None => format!("has not exited (process {})", child.id()),
+                Some(status) => {
+                    format!("exited with {status} and a process it started holds its output")
+                }
+            };
+            println!(
+                "--- still waiting after {}s on {program} {args:?}: it {state}",
+                waited.as_secs()
+            );
+            next_report += STILL_WAITING;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Returns at once: `try_wait` has seen the exit.
+    let status = child
+        .wait()
+        .unwrap_or_else(|error| panic!("{program} {args:?} cannot be waited on: {error}"));
     let text = format!(
         "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&joined(stdout, program)),
+        String::from_utf8_lossy(&joined(stderr, program))
     );
-    (output.status.code(), text)
+    (status.code(), text)
+}
+
+/// Reads a child's pipe to its end on a thread of its own.
+fn read_all(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
+    let mut pipe = pipe.expect("run pipes the child's stdout and stderr");
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        // A read error ends the text where it stopped; the exit code still says how the call went.
+        let _ = pipe.read_to_end(&mut bytes);
+        bytes
+    })
+}
+
+fn joined(reader: JoinHandle<Vec<u8>>, program: &str) -> Vec<u8> {
+    reader
+        .join()
+        .unwrap_or_else(|_| panic!("the thread reading {program}'s output panicked"))
 }
 
 /// Deletes the service and the directory when dropped, also after a failed assertion.

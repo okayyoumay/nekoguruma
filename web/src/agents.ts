@@ -39,7 +39,7 @@ class NgrAgentList extends LitElement {
 
       tbody th {
         font-weight: normal;
-        overflow-wrap: anywhere;
+        overflow-wrap: break-word;
       }
 
       button {

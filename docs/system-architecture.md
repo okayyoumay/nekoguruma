@@ -1476,7 +1476,7 @@ What this framework provides is **the UI framework and screens directly tied to 
 
 Non-replaceable screens are shown from the user's UI via a separate route or by embedding.
 
-The reference implementation reads the agent list when it shows it and when the user asks, never periodically, so that an unattended screen does not keep the operator's session alive (13.3).
+The reference implementation reads the agent list when it shows it and when the user asks, never periodically, so that an unattended screen does not keep the operator's session alive (6.4, ADR-469).
 
 **Delivery method**: the server serves UI assets from a static directory specified in configuration, and serves the bundled reference implementation if none is specified. Users can deploy the UI without rebuilding the server. The personal deployment uses only the bundled UI, preserving the advantage of a single binary.
 

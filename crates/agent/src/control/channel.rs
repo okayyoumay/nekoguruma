@@ -36,6 +36,8 @@
 //! (at most four at once, the rest in order, none repeated while it is in hand); the loop writes its `logUploadAnswer`
 //! when the task is done, which is after an entry is durable, and a task that fails leaves the
 //! command unanswered (ADR-508).
+//! A `cancelCommand` is handed to [`Intake::cancel`] and not answered; the job's own events are
+//! what reports it (ADR-568).
 //! Sending an answer does not reset the idle deadline; only a frame received does. Never logged:
 //! the token, a message's text, a `commandId`, a close reason the server sent.
 
@@ -640,9 +642,12 @@ async fn connected(
                         last_frame_at = Instant::now();
                         asks.ask(job_id.0, generation);
                     }
+                    Ok(ServerMessage::CancelCommand { job_id }) => {
+                        last_frame_at = Instant::now();
+                        w.intake.cancel(&job_id.0);
+                    }
                     Ok(
-                        ServerMessage::CancelCommand { .. }
-                        | ServerMessage::HmiResponse { .. }
+                        ServerMessage::HmiResponse { .. }
                         | ServerMessage::SeedKeyResponse { .. },
                     ) => {
                         tracing::debug!("a control message was read and not handled");

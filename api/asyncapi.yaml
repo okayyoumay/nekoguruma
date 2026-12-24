@@ -359,6 +359,11 @@ components:
 
     CancelCommand:
       name: cancelCommand
+      description: >-
+        An operator cancelled the job (ADR-568). Not signed and not answered: the job's own
+        jobState events report the outcome. The agent ignores a job it does not hold and a repeat.
+        A job that has not begun ends cancelled with nothing sent; a running one ends at its next
+        interruptible point (design 5.6).
       payload:
         type: object
         additionalProperties: false

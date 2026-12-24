@@ -311,6 +311,19 @@ fn identity_mismatch(identity: IdentityKind) -> JobState {
     }
 }
 
+/// How a job ends that an operator cancelled while its journal is one a resume would go on from
+/// (ADR-568): the job is not resumed. Where the program declares a flash plan, what is left may
+/// be an interrupted transfer, so someone has to look at the vehicle.
+pub fn cancelled_over_resumable(flash_plan: bool) -> JobState {
+    if flash_plan {
+        JobState::NeedsOnSiteRecovery {
+            detail: "cancelled with a flash plan not finished".to_owned(),
+        }
+    } else {
+        JobState::Cancelled
+    }
+}
+
 /// How a job ends when a check refuses it before its run, as the journal stands (ADR-513 item 7):
 /// a job that has not begun is `preconditionFailed` with `code`; a begun one whose journal is
 /// clean, `failed` with it; a decided or unreadable journal gives its own ending; a resumable

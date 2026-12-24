@@ -18,7 +18,6 @@ use super::*;
 use crate::control::EventError;
 use crate::on_site_decisions::{DecisionFileError, OnSiteDecisions, RecordedDecision};
 use crate::operator_policy::OperatorPolicy;
-use crate::received_jobs::ReceivedJobs;
 
 /// Whether a job waits for a person at the vehicle: its instruction says so, or it is an actuator
 /// test, which waits whatever the level says (ADR-558).
@@ -210,9 +209,9 @@ impl Approvals {
         !self.waiting().is_empty()
     }
 
-    /// Queues every waiting job whose start deadline has passed, which the checks of a held job
-    /// then end, and every one whose decision reached the file although its write reported a
-    /// failure.
+    /// Queues every waiting job whose start deadline has passed or that the operator cancelled,
+    /// which the checks of a held job then end, and every one whose decision reached the file
+    /// although its write reported a failure.
     pub(super) fn wake_due(&self) {
         let mut waiting = self.waiting();
         if waiting.is_empty() {
@@ -222,9 +221,11 @@ impl Approvals {
         let due: Vec<String> = waiting
             .iter()
             .filter(|(job_id, parked)| {
-                parked.held.is_some()
-                    && (now >= parked.deadline
-                        || self.decisions.get(job_id, parked.generation).is_some())
+                parked.held.as_ref().is_some_and(|held| {
+                    now >= parked.deadline
+                        || self.decisions.get(job_id, parked.generation).is_some()
+                        || self.queue.is_cancelled(&Entry::held_key(held))
+                })
             })
             .map(|(job_id, _)| job_id.clone())
             .collect();

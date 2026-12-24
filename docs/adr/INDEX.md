@@ -557,6 +557,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-565](ADR-565-an-actuator-test-may-not-carry-a-flash-plan.md) | An Actuator Test May Not Carry a Flash Plan | Accepted | design 5.1, `crates/diag-frontend`, `crates/diag-ir`; details ADR-558 item 2 |
 | [ADR-566](ADR-566-the-web-ui-is-typescript-and-lit-served-from-a-configured-directory-under-a-strict-csp.md) | The Web UI Is TypeScript and Lit, Served From a Configured Directory Under a Strict CSP | Accepted | design 9.6, `web/`, `crates/server`, `crates/ngr-server-harness`, `.claude/rules/web-ui.md`, `ci.yml`; details ADR-490, ADR-506 |
 | [ADR-567](ADR-567-reading-a-job-back.md) | A Job Is Read Back by the Operators Its Agent Lists, and a Replay Follows the Same Rule | Accepted | design 6.8, `api/openapi.yaml`, `crates/server`; revises ADR-477 |
+| [ADR-568](ADR-568-an-operator-cancels-a-job.md) | An Operator Cancels a Job Through the Server, and the Agent's Report Ends a Delivered One | Accepted | design 5.3, 5.6, `api/`, `crates/agent` (`intake`, `control`, `job_report`), `crates/server`; relies on ADR-330, ADR-337, ADR-461, ADR-475, ADR-511, ADR-513, ADR-564, ADR-567 |
 
 ## Status Legend
 
@@ -1115,6 +1116,7 @@ the predecessor repository these ADRs came from.
 - ADR-485
 - ADR-513 (Decision items 3 and 14 amended by ADR-564)
 - ADR-534 (its layout version 2 replaced by version 3, which adds the kind actuatorTest, ADR-560)
+- ADR-568
 
 ### Diagnostic IR
 - ADR-233 (item 3's `VmState` fields removed by ADR-245; `Op::Fail` and `StepOutcome::Failed` appended by ADR-280; `Op::SelectTarget` appended, `VmState` given the current target and the host told of target changes by ADR-325 item 3; `Op::ShlChecked` appended, a left shift that fails on overflow instead of dropping bits (item 5; Starlark subset 4.4); `Op::WaitFromStack` appended, a wait whose duration is a run-time operand, with `VmError::WaitOutOfRange` for a duration outside 0 to `u32::MAX` (item 3; Starlark subset 3.1); `Op::LogFromStack` appended, a log whose message is a run-time operand (item 3; Starlark subset 3.1); `Op::FlashBlock` appended, a block of a declared flash segment read through `DiagHost::artifact_bytes`, by ADR-336 item 11; `Op::ReadInput` appended, a runtime input read through `DiagHost::runtime_input`, by ADR-338; `Op::HmiRequestFromStack` appended, a form whose run-time parameters come from the stack, and item 7's constant of `HmiRequest` and `RecordInput` read as an encoded `HmiTemplate`, by ADR-340; item 2's repeat policy realized by ADR-392)

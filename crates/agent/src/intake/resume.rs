@@ -24,7 +24,6 @@ use crate::journal::{Journal, JournalError};
 use crate::on_site_decisions::OnSiteDecisions;
 use crate::operator_policy::OperatorPolicy;
 use crate::outbox::Kind;
-use crate::received_jobs::ReceivedJobs;
 use crate::resume_attempts::{AttemptError, ResumeAttempts};
 
 /// How many attempts in a row, with no progress, a held job gets before it ends (ADR-513 item 14).
@@ -132,6 +131,20 @@ impl RunMode {
             standing: None,
             deadline: Some(deadline),
             attempt: None,
+        }
+    }
+
+    /// How an operator's cancel ends the job with nothing more sent (ADR-568), `None` where that
+    /// takes what is not known yet: the journal's standing, or whether the program declares a
+    /// flash plan (`flash`, `None` until the program is loaded).
+    pub(super) fn ended_by_cancel(&self, flash: Option<bool>) -> Option<JobState> {
+        if !self.begun {
+            return Some(JobState::Cancelled);
+        }
+        match self.standing.as_ref()? {
+            JournalStanding::Clean => Some(JobState::Cancelled),
+            JournalStanding::Resumable => flash.map(job_report::cancelled_over_resumable),
+            settled => settled.settled_state(),
         }
     }
 
@@ -249,7 +262,8 @@ impl<S: WorkerSupply> Worker<S> {
                 baseline: probe.baseline,
             }),
         };
-        if self.expired(mode.deadline) {
+        // A cancelled job ends `cancelled` rather than `expired`; `handle` ends it.
+        if self.expired(mode.deadline) && !self.queue.is_cancelled(key) {
             return Ending::expired();
         }
         let attempts = &self.parts.resume.attempts;

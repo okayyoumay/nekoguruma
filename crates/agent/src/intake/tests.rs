@@ -25,7 +25,6 @@ use crate::journal::{JobContent, Journal, StageId, StepRef};
 use crate::launch::Api;
 use crate::on_site_decisions::{OnSiteDecisions, RecordedDecision};
 use crate::outbox::Outbox;
-use crate::received_jobs::ReceivedJobs;
 use crate::resume_attempts::ResumeAttempts;
 use crate::upload_ledger::UploadLedger;
 use crate::vci_shell::VciRoute;
@@ -1305,6 +1304,7 @@ fn watch_of(rig: &Rig, in_secs: u64) -> (Watched, Arc<AtomicBool>, Arc<AtomicBoo
             started,
             locked: Arc::new(AtomicBool::new(false)),
             deadline: Some(deadline),
+            flash: false,
         },
         lock_cancel,
         job_cancel,
@@ -2445,4 +2445,5 @@ async fn the_wait_for_the_locks_of_a_job_no_deadline_judges_is_bounded_and_not_c
     drop(locks);
 }
 
+mod cancel;
 mod on_site;

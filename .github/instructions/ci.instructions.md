@@ -41,8 +41,11 @@ Flag as P1:
   pass as skipped: that is intended, since no Rust code or test reads `web/`.
 - **Required checks**: a change that lets a required check be skipped and so pass without
   running, or that renames or removes a job the branch ruleset requires (`repo-checks`,
-  `core-linux`, `core-windows`, `worker-check`, `abi-roundtrip`, `msrv`). `msrv` is skipped on
-  pull requests that change no `Cargo.toml`, `Cargo.lock` or `.cargo/` file; that skip is intended.
+  `core-linux`, `core-windows`, `worker-check`, `abi-roundtrip`, `msrv`, `deps-audit`,
+  `web-e2e`). `msrv` is skipped on pull requests that change no `Cargo.toml`, `Cargo.lock` or
+  `.cargo/` file, `deps-audit` on those that change none of these or `deny.toml`, and `web-e2e`
+  on those whose non-Markdown changes touch none of the paths its trigger names; those skips are
+  intended.
 - **Dependency audit**: `deps-audit` (ADR-509) runs `cargo deny --locked check` with a pinned
   cargo-deny and compiles nothing. Widening its pull request trigger beyond a manifest, the
   lockfile, `.cargo/` or `deny.toml`, building the workspace in it, adding a licence to

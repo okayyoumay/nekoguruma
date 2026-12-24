@@ -554,7 +554,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-562](ADR-562-the-on-site-approval-token-lives-five-minutes-and-the-decision-is-an-agent-event.md) | The On-Site Approval Token Lives Five Minutes, and the Decision Is Reported as an Agent Event | Accepted (detailed by ADR-564) | design 5.3, 6.3, 6.8, 11.1, `db/README.md`, `api/`, `crates/shared-crypto`, `crates/shared-proto`, `crates/server`; details ADR-559 |
 | [ADR-563](ADR-563-a-failed-object-server-answer-keeps-its-error-code-and-request-id.md) | A Failed Object-Server Answer Keeps Its Error Code and Request ID | Accepted | `crates/server` (`storage`, `storage/s3`), `crates/server/docs/ngr-server.md`; revises ADR-492 items 9 and 10 |
 | [ADR-564](ADR-564-agent-on-site-approval-hold.md) | The Agent Holds a Job for On-Site Approval Before It Looks Up the VCI, and Records the Decision Before It Reports It | Accepted | design 5.1, 5.3, 5.6, 6.3, 6.7, 11.1, `api/asyncapi.yaml`, `crates/shared-proto`, `crates/server` (`jobs`), `crates/agent`, `crates/ngr-oplog`; amends ADR-559 item 4, ADR-560 items 1 and 4, ADR-511 item 2 and ADR-513 items 3 and 14; details ADR-559 and ADR-562 |
-| [ADR-565](ADR-565-an-actuator-test-may-not-carry-a-flash-plan.md) | An Actuator Test May Not Carry a Flash Plan | Accepted | design 4.9, 5.1, `crates/diag-frontend`, `crates/diag-ir`; details ADR-558 item 2 |
+| [ADR-565](ADR-565-an-actuator-test-may-not-carry-a-flash-plan.md) | An Actuator Test May Not Carry a Flash Plan | Accepted | design 5.1, `crates/diag-frontend`, `crates/diag-ir`; details ADR-558 item 2 |
 
 ## Status Legend
 

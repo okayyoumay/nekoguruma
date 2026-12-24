@@ -592,9 +592,9 @@ enum JournalMode {
 pub(crate) type GuardSlot = Arc<Mutex<Option<JobGuards>>>;
 
 /// The checks [`run_program`] makes before it touches the worker: the program's schema version and
-/// size must suit this VM (`Vm::check_state`), its restart declaration must hold
-/// (`Program::validate`), and the policy must allow every request in it at `permission`
-/// (ADR-247). A caller can make them before it launches a worker for the job, with
+/// size must suit this VM (`Vm::check_state`), its restart declaration must hold and it must
+/// not be an actuator test with a flash plan (`Program::validate`, ADR-565), and the policy must
+/// allow every request in it at `permission` (ADR-247). A caller can make them before it launches a worker for the job, with
 /// [`policy::build_ceiling`] since the VCI is not known yet. Operands are not checked
 /// exhaustively: a bad one, such as a missing constant, fails when the VM reaches it. A program
 /// that lists more than one target is refused too (`JobError::SeveralTargets`, ADR-409): the

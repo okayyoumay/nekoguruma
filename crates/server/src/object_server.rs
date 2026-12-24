@@ -598,7 +598,7 @@ fn command(
         .env_clear()
         .env("RUSTFS_ADDRESS", format!("127.0.0.1:{port}"))
         .env("RUSTFS_VOLUMES", volume)
-        // RustFS 1.0.6 starts its web console on 0.0.0.0:9001 unless told not to; this server
+        // The pinned RustFS starts its web console on 0.0.0.0:9001 unless told not to; this server
         // has no use for it, and the only listener the child may have is the S3 one.
         .env("RUSTFS_CONSOLE_ENABLE", "false")
         .env("RUSTFS_ACCESS_KEY_FILE", credentials.access_key_path())
@@ -610,9 +610,9 @@ fn command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // RustFS 1.0.6 writes only some of its errors to its output unless told to; with a level it
-    // writes its log lines of that level and above, one JSON object a line, which the forwarder
-    // logs.
+    // RustFS writes only some of its errors to its output unless told to (seen on 1.0.6); with a
+    // level it writes its log lines of that level and above, one JSON object a line, which the
+    // forwarder logs.
     if let Some(level) = log {
         command.env("RUSTFS_OBS_LOGGER_LEVEL", level.as_str());
     }

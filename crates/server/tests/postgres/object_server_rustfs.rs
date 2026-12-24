@@ -326,7 +326,7 @@ async fn the_real_servers_command_line_and_environment_hold_no_secret() {
 }
 
 /// K10: credential files deleted while the data directory is kept: new ones are made and used,
-/// and RustFS 1.0.6 starts with them over the old data.
+/// and the pinned RustFS starts with them over the old data.
 #[tokio::test]
 async fn deleted_credential_files_are_made_again_and_used() {
     let mut real = Real::new();

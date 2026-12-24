@@ -272,6 +272,10 @@ pub enum SourceOwner {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProgramError {
+    /// The program is declared an actuator test and has a flash plan: it would reprogram
+    /// without reprogramming's role and approval (ADR-565).
+    #[error("an actuator test may not have a flash plan")]
+    ActuatorTestWithFlash,
     #[error(
         "instruction {pc}: the code of a declared failure must be a constant of 1 to {MAX_FAILURE_CODE_LEN} bytes of UTF-8"
     )]
@@ -463,7 +467,8 @@ impl ProgramError {
             | Self::TargetOutOfRange { pc, .. }
             | Self::PlanTargetNotSelected { pc, .. }
             | Self::OtherTargetInPlan { pc, .. } => Some(*pc),
-            Self::TooManyFlashRecoveries { .. }
+            Self::ActuatorTestWithFlash
+            | Self::TooManyFlashRecoveries { .. }
             | Self::BoundaryOutOfOrder { .. }
             | Self::DuplicateFlashSession(_)
             | Self::DuplicateStage(_)
@@ -587,6 +592,7 @@ impl Program {
     /// schema version or the program's size ([`crate::Vm::check_state`]) or each instruction's
     /// operands, which fail when the VM reaches them. It also checks the constants it can
     /// check without running: a `Fail`'s code (ADR-280) and an HMI form's template (ADR-340).
+    /// A program declared an actuator test may have no flash plan (ADR-565).
     ///
     /// Each plan must select its own target on every path before the erase and select no other
     /// target up to the post-transfer end (ADR-325 item 4, ADR-412). Whether a VIN source's
@@ -596,6 +602,9 @@ impl Program {
     /// when some plan allows a restart ([`FlashRecovery::allows_restart`]); a program whose
     /// plans never allow one is not asked for what only a restart reads.
     pub fn validate(&self) -> Result<(), ProgramError> {
+        if self.actuator_test && !self.flash.is_empty() {
+            return Err(ProgramError::ActuatorTestWithFlash);
+        }
         if self.flash.len() > MAX_FLASH_RECOVERIES {
             return Err(ProgramError::TooManyFlashRecoveries {
                 count: self.flash.len(),

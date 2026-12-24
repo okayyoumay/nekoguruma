@@ -547,13 +547,14 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-555](ADR-555-the-servers-tests-run-the-real-object-server-at-info.md) | The Server's Tests Run the Real Object Server at `info` | Accepted (item 2 superseded by ADR-561, which also raises item 1's level to `debug`) | `crates/server/tests/postgres/object_server_rustfs.rs` (`Real`), `crates/server/docs/ngr-server.md`; refines ADR-551 item 3 |
 | [ADR-556](ADR-556-dependabot-auto-merge-runs-on-pull-request-with-raised-permissions.md) | Dependabot Auto-Merge Runs on `pull_request` With Raised Permissions | Accepted | `.github/workflows/dependabot-auto-merge.yml`, `.github/instructions/ci.instructions.md`; revises ADR-248 item 3 |
 | [ADR-557](ADR-557-a-jobs-result-is-a-record-kind-and-its-objects-go-with-it-by-retention-or-vin-deletion.md) | A Job's Result Is a Record Kind, and Its Objects Go With It by Retention or VIN Deletion | Accepted | design 4.3, `crates/server`, `db/README.md` |
-| [ADR-558](ADR-558-an-actuator-test-is-a-job-kind-of-its-own-with-on-site-approval-and-a-role-of-its-own.md) | An Actuator Test Is a Job Kind of Its Own, With On-Site Approval and a Role of Its Own | Accepted (its on-site approval reaches the agent over loopback, ADR-559; detailed by ADR-560) | design 5.1, 6.3, 6.8, `db/migrations`, `crates/server`, `crates/agent`, `crates/diag-frontend`, `crates/diag-ir` |
+| [ADR-558](ADR-558-an-actuator-test-is-a-job-kind-of-its-own-with-on-site-approval-and-a-role-of-its-own.md) | An Actuator Test Is a Job Kind of Its Own, With On-Site Approval and a Role of Its Own | Accepted (its on-site approval reaches the agent over loopback, ADR-559; detailed by ADR-560; item 2's declaration may not go with a flash plan, ADR-565) | design 5.1, 6.3, 6.8, `db/migrations`, `crates/server`, `crates/agent`, `crates/diag-frontend`, `crates/diag-ir` |
 | [ADR-559](ADR-559-on-site-approval-reaches-the-agent-over-a-loopback-listener-open-only-while-a-job-waits-for-it.md) | On-Site Approval Reaches the Agent Over a Loopback Listener Open Only While a Job Waits for It | Accepted (Decision item 4 amended by ADR-564; detailed by ADR-562) | design 2, 3.1, 3.3, 5.2, 5.7.1, 6.3, 6.6, 6.8, 11.1, 16.3, `docs/glossary.md`, `api/asyncapi.yaml`, `crates/agent`, `crates/server`, Web UI |
 | [ADR-560](ADR-560-the-actuator-test-kind-is-instruction-body-version-3.md) | The Actuator-Test Kind Is Instruction Body Version 3, and the Server Checks the Named Documents' Marks Against It | Accepted (Decision items 1 and 4 amended by ADR-564) | design 5.1, 5.3, 5.6, 8.8, 11.1, `db/README.md`, `crates/diag-ir`, `crates/shared-proto` (`JobInstruction` layout version 3), `crates/server` (`jobs`, `documents`, migration 0021), `crates/agent` (`intake`), `api/`; details ADR-558, replaces ADR-534's body version 2 |
 | [ADR-561](ADR-561-the-servers-tests-run-the-real-object-server-at-debug.md) | The Server's Tests Run the Real Object Server at `debug` | Accepted | `crates/server` (`config`, `tests/postgres/object_server_rustfs.rs`, `storage.rs`, `uploads.rs`), `crates/server/docs/ngr-server.md`; supersedes ADR-555 item 2 |
 | [ADR-562](ADR-562-the-on-site-approval-token-lives-five-minutes-and-the-decision-is-an-agent-event.md) | The On-Site Approval Token Lives Five Minutes, and the Decision Is Reported as an Agent Event | Accepted (detailed by ADR-564) | design 5.3, 6.3, 6.8, 11.1, `db/README.md`, `api/`, `crates/shared-crypto`, `crates/shared-proto`, `crates/server`; details ADR-559 |
 | [ADR-563](ADR-563-a-failed-object-server-answer-keeps-its-error-code-and-request-id.md) | A Failed Object-Server Answer Keeps Its Error Code and Request ID | Accepted | `crates/server` (`storage`, `storage/s3`), `crates/server/docs/ngr-server.md`; revises ADR-492 items 9 and 10 |
 | [ADR-564](ADR-564-agent-on-site-approval-hold.md) | The Agent Holds a Job for On-Site Approval Before It Looks Up the VCI, and Records the Decision Before It Reports It | Accepted | design 5.1, 5.3, 5.6, 6.3, 6.7, 11.1, `api/asyncapi.yaml`, `crates/shared-proto`, `crates/server` (`jobs`), `crates/agent`, `crates/ngr-oplog`; amends ADR-559 item 4, ADR-560 items 1 and 4, ADR-511 item 2 and ADR-513 items 3 and 14; details ADR-559 and ADR-562 |
+| [ADR-565](ADR-565-an-actuator-test-may-not-carry-a-flash-plan.md) | An Actuator Test May Not Carry a Flash Plan | Accepted | design 4.9, 5.1, `crates/diag-frontend`, `crates/diag-ir`; details ADR-558 item 2 |
 
 ## Status Legend
 
@@ -1233,8 +1234,9 @@ the predecessor repository these ADRs came from.
 - ADR-532 (the Consequence that the owner is not checked superseded by ADR-535)
 - ADR-535 (its Consequence on lock files of another owner answered by ADR-540)
 - ADR-540
-- ADR-558 (its on-site approval reaches the agent over loopback, ADR-559; detailed by ADR-560)
+- ADR-558 (its on-site approval reaches the agent over loopback, ADR-559; detailed by ADR-560; item 2's declaration may not go with a flash plan, ADR-565)
 - ADR-559 (Decision item 4 amended by ADR-564; detailed by ADR-562)
 - ADR-560 (Decision items 1 and 4 amended by ADR-564)
 - ADR-562 (detailed by ADR-564)
 - ADR-564
+- ADR-565

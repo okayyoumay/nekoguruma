@@ -168,6 +168,7 @@ pub enum StarCode {
     /// A `# @flashPlan` whose function breaks a shape rule of 4.9 (call count and call site,
     /// `return`, section, `diag.flash_transfer`, `@erase`, `@recoveryRequired`), or whose
     /// variant lacks what the plan needs (an erase row, the identity rows, ADR-336 items 2, 4, 6).
+    /// Also a `# @flashPlan` in a procedure declared `# @actuatorTest` (ADR-565).
     #[serde(rename = "STAR_PLAN_SHAPE")]
     PlanShape,
     /// A `# @flashPlan` session that is not a flash session of the variant (4.9, ADR-336 item 2).
@@ -2576,6 +2577,20 @@ impl Checker<'_> {
         if plans.is_empty() {
             self.stray_transfers(plan_defs, &HashSet::new());
             return;
+        }
+        // An actuator test with a plan would reprogram under the actuator test's role and
+        // approval, not reprogramming's (ADR-565).
+        if annotations
+            .iter()
+            .any(|a| matches!(a, Annotation::ActuatorTest { .. }))
+            && let Some(Annotation::FlashPlan { span, .. }) = plans.first()
+        {
+            self.error(
+                StarCode::PlanShape,
+                *span,
+                "an actuator test may not have a `@flashPlan`: it would run without \
+                 reprogramming's role and approval (ADR-565)",
+            );
         }
         let module = self.module;
         let codemap = module.file_span(module.statement().span).file;

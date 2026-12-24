@@ -830,7 +830,7 @@ and `Program.flash`.
   function is never called; `main` carries the annotation (nothing calls it, so it has no call
   site to expand at); the plan function carries no `@section uninterruptible` or
   `@section recoveryRequired` (4.5); the plan's `diag.flash_transfer` call names another session than its
-  annotation, or the plan has no `diag.flash_transfer` call or more than one; a `diag.flash_transfer` in a function the plan calls, directly or not, section functions included, is refused at that call, since the expansion would make a second download.
+  annotation, or the plan has no `diag.flash_transfer` call or more than one; a `diag.flash_transfer` in a function the plan calls, directly or not, section functions included, is refused at that call, since the expansion would make a second download; the procedure also declares `# @actuatorTest` (below).
 - **Coverage.** Everything that runs during the call is in the plan. Functions it calls, directly
   or not, section functions included, are expanded in place, not copied and called: a plan
   contains no `Call` or `Ret` (ADR-245 item 4). The plan has no frame of its own: its locals and
@@ -903,7 +903,10 @@ and `Program.flash`.
   a second `@actuatorTest`, or one that is not directly before `main` is `STAR_BAD_ANNOTATION`.
   The program carries the declaration as `Program.actuator_test`. Only the annotation sets it: the
   conversion does not look at the services a procedure sends, so a procedure without the
-  annotation is procedure execution even if it sends an IO control request (UDS 0x2F).
+  annotation is procedure execution even if it sends an IO control request (UDS 0x2F). A
+  procedure with the annotation may not have a flash plan, which would reprogram without
+  reprogramming's role and approval (ADR-565): `STAR_PLAN_SHAPE`, once, at the first
+  `# @flashPlan`. `Program::validate` refuses such a program too.
 - **Targets.** A plan's target is the target of the handle `diag.flash_transfer` is called on.
   Its identity sources come from that target's `identity.csv`, the VIN source from the first
   access target's table when the procedure has access targets and else from the primary's, and
@@ -976,7 +979,7 @@ The error codes of the restart declaration (ADR-336, 4.9); the converter reports
 
 | Code | Meaning |
 |---|---|
-| `STAR_PLAN_SHAPE` | a `@flashPlan` function breaks a shape rule (call count, call site, `return`, section callee, never called, section, `diag.flash_transfer`, `@erase`, `@recoveryRequired`), the variant's `erase-memory` step disagrees with `@erase`, a restartable plan lacks identity rows, the plan's session lacks the recovery facts of its `flash_sessions.csv` row, a `diag.flash_transfer` is outside a plan function or names another session than the annotation (found when the call is lowered), or the procedure's `# @preconditions` lacks `voltage`, `externalSupply` or `ignition` |
+| `STAR_PLAN_SHAPE` | a `@flashPlan` function breaks a shape rule (call count, call site, `return`, section callee, never called, section, `diag.flash_transfer`, `@erase`, `@recoveryRequired`), the variant's `erase-memory` step disagrees with `@erase`, a restartable plan lacks identity rows, the plan's session lacks the recovery facts of its `flash_sessions.csv` row, a `diag.flash_transfer` is outside a plan function or names another session than the annotation (found when the call is lowered), the procedure's `# @preconditions` lacks `voltage`, `externalSupply` or `ignition`, or a procedure declared `# @actuatorTest` has a plan |
 | `STAR_UNKNOWN_FLASH_SESSION` | the `session` of `# @flashPlan` is not a flash session of the variant (reported at the annotation) |
 | `STAR_PLAN_INVALID` | the lowered program is refused by `Program::validate` with an error that names a pc; located at the source of that pc (an error without a pc is `STAR_NOT_LOWERABLE`) |
 | `STAR_UNKNOWN_IDENTITY` | a key of `diag.ecu_info()` (`vin`, `part_number`, `software_version`) has no row in the variant's `identity.csv` (reported at the key; ADR-339) |

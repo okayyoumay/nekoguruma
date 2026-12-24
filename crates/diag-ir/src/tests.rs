@@ -2218,6 +2218,19 @@ fn a_program_without_a_declaration_is_valid() {
     assert_eq!(recovery_program().validate(), Ok(()));
 }
 
+#[test]
+fn an_actuator_test_may_not_have_a_flash_plan() {
+    let mut program = recovery_program();
+    program.actuator_test = true;
+    assert_eq!(program.validate(), Err(ProgramError::ActuatorTestWithFlash));
+    assert_eq!(ProgramError::ActuatorTestWithFlash.pc(), None);
+
+    program.flash.clear();
+    // Without its plan the program keeps no download instruction either.
+    program.code = vec![Op::Pop];
+    assert_eq!(program.validate(), Ok(()));
+}
+
 /// The done-when case: a plan that allows a restart needs every declared precondition mapped
 /// for both sessions; a plan that does not allow one needs none of that.
 #[test]

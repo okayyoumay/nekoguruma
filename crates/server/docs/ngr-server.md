@@ -862,11 +862,13 @@ also refuses a route mounted any other way.
   in" above.
 - `GET /api/v1/agents` (`api/openapi.yaml`; `agents.rs`; design 6.6, ADR-463, ADR-469): lists, for
   the operator of the session, the agents of its tenant that are not revoked and whose
-  `agent_allowed_operators` rows name it, ordered by display name, then ID, without paging. No
-  role is asked for: the allow-list is the authorization. `online` is true while the hub of this
+  `agent_allowed_operators` rows name it, ordered by display name in byte order (code-point
+  order of UTF-8, `COLLATE "C"`), then agent ID, without paging. No role is asked for (design
+  6.6): the allow-list is the authorization. `online` is true while the hub of this
   process holds a control connection of the agent (not `last_seen_at`). `capabilities` is the
   stored report (`agents.capabilities`, written by the delivery queue, ADR-521 item 5), left out
-  while `capabilities_at` is null. Nothing is written.
+  while `capabilities_at` is null, and when the stored value does not read as a report (logged, at
+  most once a minute). Nothing is written.
 - `POST /api/v1/jobs` (`api/openapi.yaml`; `jobs.rs`; ADR-477): creates an acquisition or a
   configuration write job behind the operator session. See "Creating a job" above.
 - `POST /api/v1/jobs/{jobId}/on-site-approval-token` (`api/openapi.yaml`; `approval_tokens.rs`;

@@ -7,7 +7,7 @@ server serves the built `dist/` directory at `/`.
 
 ## Commands
 
-Node 22.12 or later. Run them in this directory.
+Node 26 or later. Run them in this directory.
 
 | Command | What it does |
 |---|---|

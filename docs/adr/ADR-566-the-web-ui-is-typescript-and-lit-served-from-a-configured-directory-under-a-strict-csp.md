@@ -57,11 +57,12 @@ Several things follow from these constraints.
      it can serve any script to operators at the next start. The load refuses a link even when
      one is swapped in while it reads: a file is checked on the handle it is read from, and a
      directory is checked again once it is read. A writer that swaps a directory and swaps it
-     back between those checks is not detected.
+     back between those checks is not detected, and on Windows neither is a directory replaced
+     by another directory.
    - It answers GET and HEAD outside `/api/` from the loaded files. The server's host rules
      cover these paths as they cover the API.
    - Without `[ui]` the server serves no UI; embedding the reference UI is item 6.
-5. **Response headers.** Every UI response carries:
+5. **Response headers.** Every response of the UI handler carries:
    - a Content Security Policy that allows scripts, styles, images, fonts, connections,
      manifests and media from the server's own origin only, and allows no framing, no `<base>` and no form target
      outside the origin;
@@ -75,8 +76,7 @@ Several things follow from these constraints.
 6. **The bundled reference UI is embedded, as ADR-506 decides.**
    - A release builds the server with the built `web/dist` embedded behind a cargo feature, and
      the server serves it when no `[ui] dir` is configured.
-   - This change does not build the embedding. It comes with the release workflow, which does
-     not exist yet.
+   - This change does not build the embedding. It comes with the release workflow.
 7. **Browser tests.** The browser end-to-end tests use Playwright with Chromium and live in
    `web/e2e/`.
    - They run against a real server: `ngr-e2e-server` of `ngr-server-harness` starts PostgreSQL,

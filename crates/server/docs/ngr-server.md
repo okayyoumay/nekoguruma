@@ -119,7 +119,9 @@ dir = "/opt/nekoguruma/ui"   # absolute; holds index.html
 
 1. Arguments, then the configuration file.
 2. Logging: `tracing` text on stderr, at `info` unless `RUST_LOG` says otherwise. The operational
-   log of design 12.2 replaces it later. A rejected Host or Origin value is not logged.
+   log of design 12.2 replaces it later. A rejected Host or Origin value is not logged. Then, with
+   `[ui] dir`, the UI directory is loaded ("The UI files" below); a refused directory ends the
+   process with exit 1 before the database is touched.
 3. Connect to the database, waiting at most `connect_timeout_secs` (sqlx retries a refused
    connection within it). Then apply the migrations embedded from `db/migrations`, at most 60
    seconds. Any failure ends the process with exit 1, with no retry: the advisory lock sqlx

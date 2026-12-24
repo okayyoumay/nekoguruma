@@ -85,7 +85,8 @@ jobs:
           else
             echo iso22900=false >> "$GITHUB_OUTPUT"
           fi
-          if grep -qE '^(web|crates|api)/|^Cargo\.lock$|^deny\.toml$|^scripts/fetch-rustfs\.sh$|^\.github/workflows/ci\.yml$' <<< "$files"; then
+          # Documentation alone does not run the browser tests, as it runs no build job.
+          if grep -vE '\.md$' <<< "$files" | grep -qE '^(web|crates|api)/|^Cargo\.lock$|^deny\.toml$|^scripts/fetch-rustfs\.sh$|^\.github/workflows/ci\.yml$'; then
             echo web=true >> "$GITHUB_OUTPUT"
           else
             echo web=false >> "$GITHUB_OUTPUT"

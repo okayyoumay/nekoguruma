@@ -65,6 +65,7 @@ fn state() -> AppState {
         hasher: Hasher::new(),
         uploads: server::uploads::Backend::default(),
         completions: server::uploads::Completions::default(),
+        ui: None,
     }
 }
 

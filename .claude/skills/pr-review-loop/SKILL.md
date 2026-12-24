@@ -430,7 +430,8 @@ findings.
   only spend minutes.
 - PRs that change only documentation, `work/` or `.claude/` run only the `changes` job of
   `ci.yml`; the build jobs show as skipped, which counts as passed for the required checks. That
-  is expected, not a CI failure.
+  is expected, not a CI failure. A PR that changes only `web/` (and documentation) also skips the
+  Rust build jobs, and runs `web-e2e` (ADR-566).
 
 ## Step 5: close out
 

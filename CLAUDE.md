@@ -281,9 +281,10 @@ only; check a change to the IR or to `fuzz/` locally with the commands there. Th
 (`rustup toolchain install nightly --component miri`). `core-linux` runs `iso22900`'s tests a second time with its `serialized-calls` feature (ADR-517),
 and `worker-check` type-checks the feature for the six worker targets. `core-linux` checks on
 every pull request that `fuzz/Cargo.lock` is current (`cargo metadata --locked`), since the fuzz
-seeds depend on this workspace's crates. On pull requests that change only documentation, `work/` or `.claude/`, the
-`changes` job in `ci.yml` skips the build jobs, which then count as passed required checks;
-`repo-checks.yml` always runs. CodeQL (`codeql.yml`, ADR-283) skips the same changes. Do not run cross-target builds locally unless asked; CI covers
+seeds depend on this workspace's crates. On pull requests that change only documentation, `work/`, `.claude/` or `web/`, the
+`changes` job in `ci.yml` skips the Rust build jobs, which then count as passed required checks;
+`repo-checks.yml` always runs. CodeQL (`codeql.yml`, ADR-283) skips the same changes except
+`web/`. Do not run cross-target builds locally unless asked; CI covers
 them. One exception: before pushing a change to `cfg(unix)`, `cfg(windows)` or other
 platform-specific code, type-check the workspace for Windows, which needs no linker or wine and
 catches the dead code and unused `mut` that only a Windows build sees. The TLS provider's C code
@@ -329,10 +330,18 @@ the workflow pins (`cargo install cargo-deny --version <version> --locked`, or t
 binary); it needs network access for the advisory database. A new advisory or licence fails the
 job and the maintainer decides; an `ignore` in `deny.toml` carries a reason and a backlog item.
 
+The browser UI in `web/` (TypeScript, Lit, Vite; ADR-566) is an npm project with its own
+commands (`web/README.md`): `npm ci`, `npm run build`, `npm run licences` (every npm package's
+licence against `deny.toml`'s allow-list) and `npm run e2e`, the Playwright tests in Chromium
+against a real server that `ngr-e2e-server` (`ngr-server-harness`) starts with PostgreSQL, RustFS
+and the built UI. The `web-e2e` job of `ci.yml` runs them on pull requests that change `web/`,
+`crates/`, `api/`, `Cargo.lock`, `deny.toml`, `scripts/fetch-rustfs.sh` or `ci.yml`, and on
+every push to main. The Rust build does not need npm.
+
 `dependabot-auto-merge.yml` turns on GitHub auto-merge (squash) for Dependabot's grouped Cargo
 minor/patch pull request only, so it merges once the required checks pass (ADR-248). Dependabot's
 other pull requests (Cargo updates Cargo treats as breaking, such as 0.22 to 0.23, updates of
-`p256`, `zbus` and `flatbuffers`, which the group leaves out (ADR-459, ADR-496, ADR-554), and GitHub Actions) wait for the maintainer like
+`p256`, `zbus` and `flatbuffers`, which the group leaves out (ADR-459, ADR-496, ADR-554), GitHub Actions and the npm packages of `web/`) wait for the maintainer like
 any other.
 
 Compiler warnings fail CI: `core-linux`, `core-windows` and `worker-check` build with

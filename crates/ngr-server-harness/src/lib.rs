@@ -1,7 +1,8 @@
 //! Starts the server as a deployment runs it, for tests and hardware checks outside the `server`
 //! crate (ADR-514): a throwaway PostgreSQL ([`postgres`]), the `ngr-server` binary as a child
 //! process with its bundled object server and its administration commands ([`server`]), and a
-//! client for its Web API ([`http`]).
+//! client for its Web API ([`http`]). The binary `ngr-e2e-server` puts them together into one
+//! running server for the browser tests (ADR-566).
 //!
 //! The server's own tests (`crates/server/tests/postgres/`) use it. It links no part of the
 //! `server` crate, so a hardware check can share it rather than copy it (ADR-397): the caller

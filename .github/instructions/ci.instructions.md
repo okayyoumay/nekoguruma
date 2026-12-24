@@ -33,7 +33,12 @@ Flag as P1:
   CI); running it on pull requests is a finding. `miri` runs `iso22900`'s library tests under
   Miri (ADR-516 item 7) on main and on pull requests that change `crates/iso22900/`, `ci.yml` or
   `crates/iso22900-sys/`; narrowing it to main only, or dropping its symbolic alignment check, is
-  a finding.
+  a finding. So is `web-e2e`, the browser UI's licence check, build and Playwright tests
+  (ADR-566), on main and on pull requests whose non-Markdown changes touch `web/`, `crates/`,
+  `api/`, `Cargo.lock`, `deny.toml`, `scripts/fetch-rustfs.sh` or `ci.yml`; widening its trigger,
+  or running it on documentation alone, is a finding. A pull request that changes only `web/`
+  (and documentation) runs `web-e2e` and skips the Rust build jobs, whose required checks then
+  pass as skipped: that is intended, since no Rust code or test reads `web/`.
 - **Required checks**: a change that lets a required check be skipped and so pass without
   running, or that renames or removes a job the branch ruleset requires (`repo-checks`,
   `core-linux`, `core-windows`, `worker-check`, `abi-roundtrip`, `msrv`). `msrv` is skipped on

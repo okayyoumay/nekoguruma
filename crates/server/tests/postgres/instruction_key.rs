@@ -25,6 +25,7 @@ fn config(pg: &TestPostgres, key: PathBuf) -> Config {
         database,
         instruction_key: InstructionKeyConfig { path: key },
         object_server: None,
+        ui: None,
     }
 }
 

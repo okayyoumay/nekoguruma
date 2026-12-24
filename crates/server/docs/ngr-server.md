@@ -59,6 +59,9 @@ credentials_dir = "/etc/nekoguruma-server/object-server"   # absolute; must exis
 port = 8081                  # default: http.port + 1
 bucket = "nekoguruma"        # default; the object store's bucket
 # log = "warn"              # debug builds only: error, warn, info or debug
+
+[ui]                         # optional; without it the server serves no UI
+dir = "/opt/nekoguruma/ui"   # absolute; holds index.html
 ```
 
 - The `[database]` table is required, and the file holds the database password: make it readable
@@ -94,6 +97,9 @@ bucket = "nekoguruma"        # default; the object store's bucket
   The server's tests against the real object server set `debug`, at which its lines cover each
   request and the steps of a multipart upload; the tests that assert the log holds no object key,
   upload ID, URL or presigned query set `info` (ADR-561).
+- The `[ui]` table is optional. `dir` is an absolute path (a relative one is refused when the
+  file is loaded) to the directory of the browser UI's files ("The UI files" below, ADR-566).
+  Without the table every path that no route serves is a 404.
 - There is no `[storage]` table any more (ADR-492): a file that still has one is refused as an
   unknown key. **Migration:** delete the `[storage]` table from existing files. Objects that
   `LocalStore` wrote into its directory are not moved; nothing in this build wrote any (no route
@@ -113,7 +119,9 @@ bucket = "nekoguruma"        # default; the object store's bucket
 
 1. Arguments, then the configuration file.
 2. Logging: `tracing` text on stderr, at `info` unless `RUST_LOG` says otherwise. The operational
-   log of design 12.2 replaces it later. A rejected Host or Origin value is not logged.
+   log of design 12.2 replaces it later. A rejected Host or Origin value is not logged. Then, with
+   `[ui] dir`, the UI directory is loaded ("The UI files" below); a refused directory ends the
+   process with exit 1 before the database is touched.
 3. Connect to the database, waiting at most `connect_timeout_secs` (sqlx retries a refused
    connection within it). Then apply the migrations embedded from `db/migrations`, at most 60
    seconds. Any failure ends the process with exit 1, with no retry: the advisory lock sqlx
@@ -502,6 +510,59 @@ Each refusal is one warning line with a fixed reason word (`proof`, `absent`, `r
 success is one info line with the agent ID and the number of revoked rows. The code, the display
 name and the owner are never logged, and a database error is logged as its SQLSTATE only.
 
+## The UI files
+
+`ui.rs` (ADR-566) serves the browser UI of `[ui] dir` on the paths outside `/api/`.
+
+**At start.** Before it connects to anything, the server reads the whole directory into memory,
+subdirectories included, and serves from there: a request never reaches the file system, and a
+change on disk takes effect at the next start. The directory must be writable only by accounts
+trusted with the server, since whoever can write it can serve any script to operators. The load
+refuses a link even when one is swapped in while it reads: a file is opened without following a
+link and checked on the handle it is read from, and a directory is checked again once it is read.
+A writer that swaps a directory and swaps it back between those checks is not detected, and on
+Windows neither is a directory replaced by another directory. The start fails, naming the path and the cause,
+when:
+
+- the directory is missing, unreadable or not a directory (`dir` itself may be a link to one);
+- it holds a link or another entry that is neither a regular file nor a directory;
+- a name in it is not UTF-8, or holds a space, a control character, `\`, `?`, `#` or `%`;
+- it has no `index.html` at its top;
+- its files together hold more than 64 MiB (`ui::MAX_TOTAL_BYTES`);
+- a directory is found to have been replaced while it was read.
+
+**Routing.** The request path is percent-decoded once, and the query is ignored. `GET` and `HEAD`
+of a path that names a file answer with it (`HEAD` without the body); `/` and a path ending in
+`/` name that directory's `index.html`. A directory without the `/` is not redirected. Every
+other path is the 404 problem document, as is one that decodes to something that is not UTF-8 or
+holds a `..` segment, a backslash or a NUL. Another method on a path outside `/api/`, whether or
+not it names a file, is a 405 problem document with `Allow: GET, HEAD`. `/api` and everything
+under `/api/` belong to the API: the UI files never answer there.
+
+**Content types** come from the file name's extension, ignoring case: `.html`, `.js` and `.mjs`
+(`text/javascript`), `.css`, `.json` and `.map` (`application/json`), `.svg` and `.txt`, each
+with `charset=utf-8`; `.png`, `.jpg` and `.jpeg`, `.gif`, `.webp`, `.ico`, `.webmanifest`
+(`application/manifest+json`), `.wasm`, `.woff` and `.woff2`; anything else is
+`application/octet-stream`.
+
+**Headers.** Every answer of the UI files' handler to a path outside `/api/`, its 404 and 405
+included, carries:
+
+```text
+Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self';
+    font-src 'self'; connect-src 'self'; manifest-src 'self'; media-src 'self'; base-uri 'none';
+    form-action 'self'; frame-ancestors 'none'
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+```
+
+(the policy is one header line). A file also carries `Cache-Control: no-cache`; the problem
+documents carry `no-store` as everywhere. Inline scripts and styles do not run, so the UI's
+build must emit them as files. The request guard below covers the UI's paths like every other,
+and it answers before the handler: its 307, 421, 400 and 403 answers carry
+`X-Content-Type-Options: nosniff` and neither the policy nor `Referrer-Policy`, on a UI path too.
+The API's answers likewise carry `nosniff` and none of the other UI headers.
+
 ## The request guard
 
 `local_guard.rs` is one middleware that wraps the whole route table as a service (`router()` in
@@ -544,7 +605,8 @@ value. The 307 carries `Cache-Control: no-store` and an absolute `Location`.
   unread) is otherwise lost on some stacks: request bytes that reach a dropped socket make
   Windows abort the connection and discard the answer the client has not read yet.
 - The guard wraps the whole route table, so a request it rejects never gets a method router's
-  405 with `Allow` or the fallback's 404.
+  405 with `Allow`, the fallback's 404 or a UI file. One layer outside the guard adds
+  `X-Content-Type-Options: nosniff` to every answer, its refusals included.
 
 ## The answer proof
 

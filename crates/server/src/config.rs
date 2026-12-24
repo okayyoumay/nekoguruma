@@ -276,6 +276,15 @@ impl ObjectServerConfig {
     }
 }
 
+/// The `[ui]` table (ADR-566): the browser UI the server serves.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiConfig {
+    /// An absolute path to the directory of the UI's files, with an `index.html` at its top. It
+    /// is read once, at start ([`crate::ui::UiFiles::load`]).
+    pub dir: PathBuf,
+}
+
 /// The whole configuration file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -292,6 +301,9 @@ pub struct Config {
     /// built in code, which starts no object server (tests).
     #[serde(default)]
     pub object_server: Option<ObjectServerConfig>,
+    /// Without it the server serves no UI.
+    #[serde(default)]
+    pub ui: Option<UiConfig>,
 }
 
 /// Why a configuration file was refused.
@@ -360,6 +372,8 @@ pub enum ConfigError {
     ObjectServerShared,
     #[error("invalid configuration: object_server.log is taken by a debug build only")]
     ObjectServerLog,
+    #[error("invalid configuration: ui.dir must be an absolute path")]
+    UiPath,
 }
 
 fn at(line: Option<usize>, column: Option<usize>) -> String {
@@ -442,6 +456,9 @@ impl Config {
             return Err(ConfigError::InstructionKeyPath);
         }
         config.check_object_server()?;
+        if config.ui.as_ref().is_some_and(|ui| !ui.dir.is_absolute()) {
+            return Err(ConfigError::UiPath);
+        }
         Ok(config)
     }
 
@@ -746,6 +763,25 @@ mod tests {
             load(&shared),
             Err(ConfigError::ObjectServerShared)
         ));
+    }
+
+    #[test]
+    fn the_ui_table_is_optional_and_takes_an_absolute_dir_only() {
+        assert_eq!(load(DB).unwrap().ui, None);
+        let dir = tempfile::tempdir().unwrap();
+        let with = |table: String| load(&format!("{table}{DB}"));
+        let absolute = with(format!("[ui]\ndir = '{}'\n", dir.path().display()));
+        assert_eq!(absolute.unwrap().ui.unwrap().dir, dir.path());
+        assert!(matches!(
+            with("[ui]\ndir = 'web/dist'\n".to_owned()),
+            Err(ConfigError::UiPath)
+        ));
+        for table in ["[ui]\n", "[ui]\ndir = '/x'\nindex = 'a'\n"] {
+            assert!(
+                matches!(with(table.to_owned()), Err(ConfigError::Parse { .. })),
+                "{table}"
+            );
+        }
     }
 
     #[test]

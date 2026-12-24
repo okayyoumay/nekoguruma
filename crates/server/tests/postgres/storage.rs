@@ -534,6 +534,7 @@ fn server_config(pg: &TestPostgres, real: &Real) -> Config {
             path: pg.key_path(),
         },
         object_server: Some(real.config.clone()),
+        ui: None,
     }
 }
 

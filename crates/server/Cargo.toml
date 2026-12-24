@@ -45,6 +45,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 sqlx.workspace = true
 url.workspace = true
+# Decodes the request paths that name UI files (ADR-566).
+percent-encoding = "2"
 base64.workspace = true
 sha2.workspace = true
 # Argon2id for the local users' passwords (ADR-469). The PHC string format and the random salt

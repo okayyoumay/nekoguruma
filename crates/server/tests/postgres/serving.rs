@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use ngr_server_harness::http::{exchange, host_header};
 use ngr_server_harness::postgres::TestPostgres;
-use server::config::{Config, Database, Http, InstructionKeyConfig, Profile};
-use server::{InstructionKey, Server, db};
+use server::config::{Config, Database, Http, InstructionKeyConfig, Profile, UiConfig};
+use server::{InstructionKey, Server, StartError, db};
 use shared_crypto::SigningKey;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -34,6 +34,24 @@ fn request(method: &str, target: &str, headers: &[String]) -> String {
     }
     raw.push_str("Connection: close\r\nContent-Length: 0\r\n\r\n");
     raw
+}
+
+/// A configuration over the database at `url`, on a port the system picks, with no object server
+/// and no UI.
+fn database_config(url: String, key: std::path::PathBuf, grace_secs: u64) -> Config {
+    let mut database = Database::new(url);
+    database.connect_timeout_secs = 5;
+    Config {
+        profile: Profile::Local,
+        http: Http {
+            port: 0,
+            shutdown_grace_secs: grace_secs,
+        },
+        database,
+        instruction_key: InstructionKeyConfig { path: key },
+        object_server: None,
+        ui: None,
+    }
 }
 
 pub(crate) struct Running {
@@ -72,21 +90,11 @@ impl Running {
 
     /// Starts as a deployment does: connect, migrate, bind.
     async fn start_with_database(pg: &TestPostgres, grace_secs: u64) -> Running {
-        let mut database = Database::new(pg.url());
-        database.connect_timeout_secs = 5;
-        let config = Config {
-            profile: Profile::Local,
-            http: Http {
-                port: 0,
-                shutdown_grace_secs: grace_secs,
-            },
-            database,
-            instruction_key: InstructionKeyConfig {
-                path: pg.key_path(),
-            },
-            object_server: None,
-        };
-        let server = Server::start(&config).await.unwrap();
+        Running::start_configured(&database_config(pg.url(), pg.key_path(), grace_secs)).await
+    }
+
+    async fn start_configured(config: &Config) -> Running {
+        let server = Server::start(config).await.unwrap();
         Running::spawn(server)
     }
 
@@ -154,6 +162,49 @@ impl Running {
             .expect("run returns after the shutdown")
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_configured_ui_directory_is_served() {
+    let pg = TestPostgres::start();
+    let ui = tempfile::tempdir().unwrap();
+    std::fs::write(ui.path().join("index.html"), "<!doctype html>ui").unwrap();
+    let mut config = database_config(pg.url(), pg.key_path(), 2);
+    config.ui = Some(UiConfig {
+        dir: ui.path().to_owned(),
+    });
+    let s = Running::start_configured(&config).await;
+    // The files are read at the start: a later change on disk is not served.
+    std::fs::write(ui.path().join("index.html"), "changed").unwrap();
+    let r = exchange(s.addr, &request("GET", "/", &[s.host()])).await;
+    assert_eq!(r.status, 200, "{}", r.head);
+    assert_eq!(r.body, "<!doctype html>ui");
+    assert!(r.header("content-security-policy").is_some(), "{}", r.head);
+    let r = exchange(s.addr, &request("HEAD", "/", &[s.host()])).await;
+    assert_eq!(r.status, 200, "{}", r.head);
+    assert_eq!(r.body, "");
+    let length = "<!doctype html>ui".len().to_string();
+    assert_eq!(
+        r.header("content-length"),
+        Some(length.as_str()),
+        "{}",
+        r.head
+    );
+    s.finish().await;
+}
+
+#[tokio::test]
+async fn a_refused_ui_directory_ends_the_start_before_the_database_is_asked() {
+    let (_closed, url) =
+        crate::support::refused_url(&ngr_server_harness::postgres::random_password());
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = database_config(url, dir.path().join("instruction.key"), 2);
+    config.ui = Some(UiConfig {
+        dir: dir.path().join("no-such-ui"),
+    });
+    let error = Server::start(&config).await.unwrap_err();
+    assert!(matches!(error, StartError::Ui(_)), "{error}");
+    assert!(error.to_string().contains("no-such-ui"), "{error}");
 }
 
 #[tokio::test]

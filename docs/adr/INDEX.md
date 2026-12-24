@@ -479,7 +479,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-487](ADR-487-the-server-ends-a-received-job-past-its-start-deadline-as-expired-and-frees-its-vehicle-lock.md) | The Server Ends a Received Job Past Its Start Deadline as Expired and Frees Its Vehicle Lock | Accepted (item 7's order gains the store check between the bounds and the key, ADR-501; item 3's end of an acknowledged job deferred to its lock's expiry by ADR-520 item 5) | design 5.3, 8.8, 12, `api/openapi.yaml`, `crates/server`; annotates ADR-476 item 3, ADR-477 items 2 and 6 and ADR-480 item 4 |
 | [ADR-488](ADR-488-confirmation-defaults-are-a-product-wide-table-and-roles-stay-a-check-list.md) | Confirmation Defaults Are a Product-Wide Table and Roles Stay a CHECK List | Accepted (its role list and confirmation defaults gain the actuator test, ADR-558) | design 5.1, 6.3, 6.8, `db/migrations`, `db/README.md`, `crates/server`; details ADR-477 item 7 |
 | [ADR-489](ADR-489-the-agent-records-every-job-it-takes-in-a-received-jobs-ledger-and-acknowledges-a-redelivery-without-taking-it-again.md) | The Agent Records Every Job It Takes in a Received-Jobs Ledger and Acknowledges a Redelivery Without Taking It Again | Accepted (the Consequences on the missing `received` and on the unrun recorded job amended by ADR-513) | design 5.3, 6.7, `docs/glossary.md`, `api/asyncapi.yaml`, `crates/agent`; details ADR-229, ADR-461 item 9; annotates ADR-473 item 4, ADR-478 item 5 and ADR-486 |
-| [ADR-490](ADR-490-consult-modern-web-guidance-for-browser-code.md) | Consult Modern Web Guidance for Browser Code | Accepted | `.claude/rules/web-ui.md`, `CLAUDE.md`; design 9.6 |
+| [ADR-490](ADR-490-consult-modern-web-guidance-for-browser-code.md) | Consult Modern Web Guidance for Browser Code | Accepted (item 5's target named by ADR-566) | `.claude/rules/web-ui.md`, `CLAUDE.md`; design 9.6 |
 | [ADR-491](ADR-491-the-server-starts-the-pinned-rustfs-as-its-child-stops-it-with-itself-and-holds-it-to-loopback.md) | The Server Starts the Pinned RustFS as Its Child, Stops It With Itself and Holds It to Loopback | Accepted (item 1 loses the `storage.dir` rule; item 2's signed check is ADR-492's HeadBucket; items 2, 3, 6 and 8 and the port residual gain TLS, a certificate and key beside the credentials, `RUSTFS_TLS_PATH` and a pinned probe, and the listener is no longer relied on to be unshared, ADR-505) | design 13, 13.3, `crates/server`, `scripts/fetch-rustfs.sh`, `.github/workflows/ci.yml`; extends ADR-458's start order and ADR-462's file rule; details ADR-456 item 7 |
 | [ADR-492](ADR-492-the-object-store-is-a-bucket-on-the-bundled-object-server-with-presigned-multipart-parts-checked-by-the-store-and-verified-by-read-back.md) | The Object Store Is a Bucket on the Bundled Object Server, With Presigned Multipart Parts, Checked by the Store and Verified by Read-Back | Accepted (its caller, the data channel, is ADR-493; a presigned GET added by ADR-497; a part the server sends itself, `put_part`, added by ADR-500; item 4's plain HTTP replaced by TLS with a pinned certificate, ADR-505; item 9's one exception, a debug build's `object_server.log`, ADR-551; items 9 and 10 revised by ADR-563 (an answer's error code and request ID)) | design 13, 13.3, 14.3, `crates/server`; supersedes in part ADR-474; details ADR-491 |
 | [ADR-493](ADR-493-the-data-channel-is-four-session-token-routes-to-presigned-multipart-uploads-driven-by-an-agent-ledger.md) | The Data Channel Is Four Session-Token Routes to Presigned Multipart Uploads, Driven by the Agent's Upload Ledger | Accepted (items 15 to 18 added with the begin, part URL and status routes; item 6's mapping corrected and items 19 to 23 added with the complete route; item 17 extended by item 23; item 11's record of delivery corrected and items 24 to 28 added with the upload ledger; items 6 and 17 amended and item 11 extended by ADR-495; a download route added by ADR-497; item 10's ending of either task detailed by ADR-499; their routes' answers are proved, ADR-504; item 13's scheme is `https` and the part-URL answer carries the certificate pin, ADR-505; item 22 revised by item 29 with the completion pass; items 17 and 23 revised by item 30 with the status hand-over; item 3's judgement of begin amended by ADR-508: a `commLog` needs an operator's request; items 3, 15, 17 and 30 amended by ADR-526: begin replaces an open upload of another declaration; item 8's abandoned uploads are aborted by the cleanup pass of ADR-533) | design 5.2, 5.4, 13, 13.3, 14.3, 14.4, `crates/server`, `crates/agent`, `api/openapi.yaml`; uses ADR-492 and ADR-466; fixes the acknowledgement of ADR-455 |
@@ -555,6 +555,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-563](ADR-563-a-failed-object-server-answer-keeps-its-error-code-and-request-id.md) | A Failed Object-Server Answer Keeps Its Error Code and Request ID | Accepted | `crates/server` (`storage`, `storage/s3`), `crates/server/docs/ngr-server.md`; revises ADR-492 items 9 and 10 |
 | [ADR-564](ADR-564-agent-on-site-approval-hold.md) | The Agent Holds a Job for On-Site Approval Before It Looks Up the VCI, and Records the Decision Before It Reports It | Accepted | design 5.1, 5.3, 5.6, 6.3, 6.7, 11.1, `api/asyncapi.yaml`, `crates/shared-proto`, `crates/server` (`jobs`), `crates/agent`, `crates/ngr-oplog`; amends ADR-559 item 4, ADR-560 items 1 and 4, ADR-511 item 2 and ADR-513 items 3 and 14; details ADR-559 and ADR-562 |
 | [ADR-565](ADR-565-an-actuator-test-may-not-carry-a-flash-plan.md) | An Actuator Test May Not Carry a Flash Plan | Accepted | design 5.1, `crates/diag-frontend`, `crates/diag-ir`; details ADR-558 item 2 |
+| [ADR-566](ADR-566-the-web-ui-is-typescript-and-lit-served-from-a-configured-directory-under-a-strict-csp.md) | The Web UI Is TypeScript and Lit, Served From a Configured Directory Under a Strict CSP | Accepted | design 9.6, `web/`, `crates/server`, `crates/ngr-server-harness`, `.claude/rules/web-ui.md`, `ci.yml`; details ADR-490, ADR-506 |
 
 ## Status Legend
 
@@ -906,6 +907,7 @@ the predecessor repository these ADRs came from.
 - ADR-555 (item 2 superseded by ADR-561, which also raises item 1's level to `debug`)
 - ADR-561
 - ADR-563
+- ADR-566
 
 ### vci-service-manager Process Startup
 - ADR-073
@@ -979,7 +981,7 @@ the predecessor repository these ADRs came from.
 - ADR-458 (item 9 refined by ADR-529)
 - ADR-464
 - ADR-482
-- ADR-490
+- ADR-490 (item 5's target named by ADR-566)
 - ADR-502 (the cosmetic-lint question of item 5 settled by ADR-525)
 - ADR-503
 - ADR-509

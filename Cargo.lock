@@ -3183,6 +3183,7 @@ dependencies = [
  "ngr-local-guard",
  "ngr-pinned-tls",
  "ngr-server-harness",
+ "percent-encoding",
  "postcard",
  "rusty-s3",
  "serde",

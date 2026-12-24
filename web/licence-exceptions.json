@@ -1,0 +1,14 @@
+{
+  "exceptions": [
+    {
+      "name": "lightningcss",
+      "licence": "MPL-2.0",
+      "reason": "Vite's CSS transformer: a build tool only, nothing of it is in the built UI (ADR-566 item 8)"
+    },
+    {
+      "name": "lightningcss-*",
+      "licence": "MPL-2.0",
+      "reason": "the platform binaries of lightningcss, which the build loads for its host only (ADR-566 item 8)"
+    }
+  ]
+}

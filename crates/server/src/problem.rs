@@ -1,8 +1,41 @@
 //! The RFC 9457 error body (`Problem` in `api/openapi.yaml`). It carries `type`, `title` and
 //! `status` and never repeats a value the client sent.
 
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+
+use crate::db;
+use crate::health::may_log;
+
+/// The answer to a route's failed database work, by [`db::failure`]'s two kinds: 503 titled
+/// `titles[0]` for unavailability, 500 titled `titles[1]` for a fault. The cause is logged as
+/// `what`, at most once per `every` and kind, through `gates` in the same order.
+pub(crate) fn database_failure(
+    error: &sqlx::Error,
+    what: &str,
+    titles: [&'static str; 2],
+    gates: [&Mutex<Option<Instant>>; 2],
+    now: Instant,
+    every: Duration,
+) -> Problem {
+    match db::failure(error) {
+        db::Failure::Unavailable(cause) => {
+            if may_log(gates[0], now, every) {
+                tracing::warn!(error = %cause, "{what} unavailable");
+            }
+            Problem::new(StatusCode::SERVICE_UNAVAILABLE, titles[0])
+        }
+        db::Failure::Internal(cause) => {
+            if may_log(gates[1], now, every) {
+                tracing::error!(error = %cause, "{what} failed");
+            }
+            Problem::new(StatusCode::INTERNAL_SERVER_ERROR, titles[1])
+        }
+    }
+}
 
 /// A problem response, with a `code` when the client has to tell the case from others of the
 /// same status.

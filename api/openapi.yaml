@@ -504,17 +504,43 @@ paths:
   # ------------------------------------------------------------ Agents
   /v1/agents:
     get:
-      x-ngr-status: planned
       tags: [agents]
-      summary: List operable agents
-      description: Returns only agents whose allowed-user list includes the caller (6.6).
+      summary: List operable agents (6.6, 13.3)
+      description: |
+        Returns only agents whose allowed-user list includes the caller (6.6), in the caller's
+        tenant and not revoked; being listed there is all it takes, whatever the caller's roles.
+        They are ordered by display name, then agent ID, and the list is not paged.
+
+        `online` is true while the agent's control channel is open to the server process that
+        answers. `capabilities` is the report the server last stored, which may come from an
+        earlier connection and can lag a new one; it is absent until a report has been stored.
+
+        Like every operator route on the local deployment it needs a live session, as `GET /v1/me`
+        does. A database failure during the session check or the read is **503** (**500** for a
+        fault of the query itself).
+      security:
+        - operatorSession: []
       responses:
         '200':
+          description: The agents, an empty array when the caller has none; not cached
           content:
             application/json:
               schema:
                 type: array
                 items: { $ref: '#/components/schemas/Agent' }
+        '401':
+          description: No live session; a presented `ngr_session` is cleared
+          headers:
+            WWW-Authenticate: { schema: { type: string }, description: '`Ngr-Session`' }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '405':
+          description: A method other than GET or HEAD
+          headers:
+            Allow: { schema: { type: string }, description: '`GET,HEAD`' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 
   /v1/agents/{agentId}:
     get:
@@ -2072,8 +2098,10 @@ components:
 
     Agent:
       type: object
+      additionalProperties: false
+      required: [agentId, displayName, online, mode, allowRemote, preset]
       properties:
-        agentId: { type: string }
+        agentId: { type: string, format: uuid }
         displayName: { type: string }
         online: { type: boolean }
         mode: { type: string, enum: [user, device] }

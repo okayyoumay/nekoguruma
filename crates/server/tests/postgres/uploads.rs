@@ -2249,7 +2249,7 @@ async fn drop_at(hold: &Hold, request: impl Future<Output = Reply>) {
 }
 
 /// Waits (bounded) until `done` holds.
-async fn eventually<F: Future<Output = bool>>(what: &str, mut done: impl FnMut() -> F) {
+pub(crate) async fn eventually<F: Future<Output = bool>>(what: &str, mut done: impl FnMut() -> F) {
     for _ in 0..500 {
         if done().await {
             return;

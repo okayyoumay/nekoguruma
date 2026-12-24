@@ -1842,6 +1842,47 @@ pub(crate) fn repeat_decision(
     }
 }
 
+/// Whether the journal holds a VM state that a completed step left, which places where the run
+/// stood: its newest state is not a run start's, which is at the step about to run. A state that
+/// does not decode counts, as it cannot be told apart.
+pub(crate) fn holds_completed_state(state: &JournalState) -> bool {
+    state
+        .latest_checkpoint
+        .as_ref()
+        .is_some_and(|(at, bytes)| decode_state(bytes).map_or(true, |vm| vm.steps > at.steps))
+}
+
+/// Whether the newest record that places the run puts it inside a section that is not
+/// interruptible: the instruction after a completed step whose state is recorded, else the
+/// primitive of a step or of a request written ahead ([`interruption_point`], moved past a
+/// completed plan as `classify` moves it). A section entered after that record, with nothing
+/// recorded yet, is not seen.
+pub(crate) fn interrupted_in_uninterruptible_section(
+    program: &Program,
+    state: &JournalState,
+) -> bool {
+    let facts = &state.facts;
+    // The pc of each, ordered by step count; a state after a step follows the step itself.
+    let after_step =
+        state
+            .latest_checkpoint
+            .as_ref()
+            .and_then(|(at, bytes)| match decode_state(bytes) {
+                Ok(vm) => (vm.steps > at.steps).then_some(((at.steps, 1), vm.pc)),
+                Err(_) => Some(((at.steps, 1), at.pc)),
+            });
+    let recorded = interruption_point(facts).map(|at| {
+        let pc = effective_point(program, facts, at).pc;
+        ((at.steps, 0), pc)
+    });
+    let request = facts.last_request.map(|at| ((at.steps, 0), at.pc));
+    [after_step, recorded, request]
+        .into_iter()
+        .flatten()
+        .max_by_key(|(order, _)| *order)
+        .is_some_and(|(_, pc)| in_uninterruptible_section(program, pc))
+}
+
 /// Whether the instruction at `pc` is one request to the ECU and its answer (`ServiceRequest`,
 /// `ReadDtc`, `RoutineControl`, `SendReceive`): the primitives whose failed attempt can be sent
 /// again, or withdrawn when it never left (ADR-392). `SecurityAccess` is two exchanges and

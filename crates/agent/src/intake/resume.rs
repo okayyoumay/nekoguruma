@@ -24,6 +24,7 @@ use crate::journal::{Journal, JournalError};
 use crate::on_site_decisions::OnSiteDecisions;
 use crate::operator_policy::OperatorPolicy;
 use crate::outbox::Kind;
+use crate::restart;
 use crate::resume_attempts::{AttemptError, ResumeAttempts};
 
 /// How many attempts in a row, with no progress, a held job gets before it ends (ADR-513 item 14).
@@ -101,6 +102,9 @@ pub(super) struct Probe {
     pub(super) baseline: Option<u64>,
     /// `None` when only the program can tell.
     pub(super) standing: Option<JournalStanding>,
+    /// Whether the run was interrupted in a section that may not be interrupted, `None` when
+    /// only the program can tell.
+    pub(super) in_section: Option<bool>,
 }
 
 /// How a run starts: from a new journal or from the one that exists, which of the job's checks the
@@ -110,6 +114,9 @@ pub(super) struct RunMode {
     pub(super) resume: bool,
     pub(super) begun: bool,
     pub(super) standing: Option<JournalStanding>,
+    /// Whether the run was interrupted in a section that may not be interrupted
+    /// ([`restart::interrupted_in_uninterruptible_section`]), `None` when not known yet.
+    pub(super) in_section: Option<bool>,
     /// The start deadline, `None` where the run continues from the journal (ADR-513 item 9).
     pub(super) deadline: Option<u64>,
     /// The attempt this dequeue of a held job counts, `None` for a job the channel took.
@@ -129,24 +136,30 @@ impl RunMode {
             resume: false,
             begun: false,
             standing: None,
+            in_section: Some(false),
             deadline: Some(deadline),
             attempt: None,
         }
     }
 
     /// How an operator's cancel ends the job with nothing more sent (ADR-568), `None` where that
-    /// takes the journal's standing and it is not known yet.
+    /// takes what only the program can tell of the journal and it is not known yet.
     pub(super) fn ended_by_cancel(&self) -> Option<JobState> {
         if !self.begun {
             return Some(JobState::Cancelled);
         }
-        match self.standing.as_ref()? {
-            JournalStanding::Clean => Some(JobState::Cancelled),
+        let state = match self.standing.as_ref()? {
+            JournalStanding::Clean => JobState::Cancelled,
             JournalStanding::Resumable { reached_flash_plan } => {
-                Some(job_report::cancelled_over_resumable(*reached_flash_plan))
+                job_report::cancelled_over_resumable(*reached_flash_plan)
             }
-            settled => settled.settled_state(),
-        }
+            settled => return settled.settled_state(),
+        };
+        Some(if self.in_section? && state == JobState::Cancelled {
+            job_report::cancelled_in_section()
+        } else {
+            state
+        })
     }
 
     /// Whether the run is the job's first in the sense of ADR-475 item 2: nothing of it began.
@@ -253,11 +266,15 @@ impl<S: WorkerSupply> Worker<S> {
         {
             return Ending::state(state);
         }
-        let judged = !probe.begun || probe.standing == Some(JournalStanding::Clean);
+        // Where the program is still to say something of a begun journal, the deadline is judged
+        // once it has (`refine`).
+        let judged = !probe.begun
+            || (probe.standing == Some(JournalStanding::Clean) && probe.in_section.is_some());
         let mode = RunMode {
             resume: probe.exists,
             begun: probe.begun,
             standing: probe.standing,
+            in_section: probe.in_section,
             deadline: judged.then_some(named.start_deadline),
             attempt: Some(Attempt {
                 baseline: probe.baseline,
@@ -276,7 +293,10 @@ impl<S: WorkerSupply> Worker<S> {
             .unwrap_or_else(|e| e.into_inner())
             .contains(&(key.job_id.0.clone(), key.generation));
         // A cancel that can end the job as it stands wins over the bound: `handle` ends it.
-        let cancel_ends_it = self.queue.is_cancelled(key) && mode.ended_by_cancel().is_some();
+        // So does one of a clean journal whose position only the program can tell, which `handle`
+        // reads. With no standing at all, the bound's ending asks for someone at the vehicle.
+        let cancel_ends_it = self.queue.is_cancelled(key)
+            && (mode.ended_by_cancel().is_some() || mode.standing == Some(JournalStanding::Clean));
         if !continues
             && !cancel_ends_it
             && attempts.count(&key.job_id.0, key.generation, probe.baseline) >= MAX_ATTEMPTS
@@ -338,7 +358,8 @@ impl<S: WorkerSupply> Worker<S> {
         Ending::Open
     }
 
-    /// With the program loaded: the standing of a begun journal that only the program could read.
+    /// With the program loaded: what only the program could read of a begun journal, its
+    /// standing and whether the run was interrupted inside a section.
     /// A clean one restarts the program from its first instruction, so the start deadline judges
     /// it from here on (ADR-513 item 9). `None` when the mode stands as it is.
     pub(super) async fn refine(
@@ -351,7 +372,7 @@ impl<S: WorkerSupply> Worker<S> {
         let Prepared::Program { program, .. } = prepared else {
             return Ok(None);
         };
-        if !mode.begun || mode.standing.is_some() {
+        if !mode.begun || (mode.standing.is_some() && mode.in_section.is_some()) {
             return Ok(None);
         }
         let dir = match self.journal_dir().await {
@@ -371,12 +392,18 @@ impl<S: WorkerSupply> Worker<S> {
                 // An I/O fault says nothing of the journal: the job stays open (item 8), and
                 // its attempt is already recorded.
                 Err(JournalError::Io(error)) => Err(error),
-                journal => Ok(JournalStanding::of(&program, journal.as_ref(), false)),
+                journal => {
+                    let in_section = journal.as_ref().is_ok_and(|state| {
+                        restart::interrupted_in_uninterruptible_section(&program, state)
+                    });
+                    let standing = JournalStanding::of(&program, journal.as_ref(), false);
+                    Ok((standing, in_section))
+                }
             })
         })
         .await;
-        let standing = match read {
-            Ok(Ok(standing)) => standing,
+        let (standing, in_section) = match read {
+            Ok(Ok(read)) => read,
             Ok(Err(error)) => {
                 tracing::warn!(
                     error = &error as &dyn std::error::Error,
@@ -398,6 +425,7 @@ impl<S: WorkerSupply> Worker<S> {
             resume: mode.resume,
             begun: true,
             standing: Some(standing),
+            in_section: Some(in_section),
             deadline,
             attempt: mode.attempt,
         }))
@@ -546,5 +574,6 @@ pub(super) fn read_probe(dir: &std::path::Path, key: &JobKey) -> Result<Probe, s
         begun: exists && state.is_none_or(|state| state.begun()),
         baseline: state.map(|state| state.resume_total()),
         standing: JournalStanding::without_program(journal.as_ref()),
+        in_section: (!state.is_some_and(restart::holds_completed_state)).then_some(false),
     })
 }

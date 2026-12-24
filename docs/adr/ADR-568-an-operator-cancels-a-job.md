@@ -72,13 +72,29 @@ agent holds it.
    since what is left may be an interrupted transfer. That the program declares a flash plan is
    not enough. A decided or on-site standing of the journal gives its own end, as for any other
    run. A begun job the agent has not resumed yet (after a restart) is judged the same way, with
-   nothing sent; where only the program can read its journal, the job is prepared first.
+   nothing sent; where only the program can read its journal, the job is prepared first. One
+   difference, as an interim rule: such a job ends `needsOnSiteRecovery`, flash plan or not,
+   where it was interrupted inside an uninterruptible or a recovery-required section, so that a
+   half-done section is never reported as cancelled. The journal's newest record places the
+   interruption: the instruction after a completed step whose VM state is recorded, else the
+   primitive of a step or of a request written ahead. A run start places none, since the start of
+   a run is an interruptible point (ADR-337). The same holds for a resume that the cancel ends
+   before its first step. A clean journal that holds a completed step's state therefore needs the
+   program too, and its job's start deadline is judged once the program has loaded.
 10. **A stop of the agent wins**, whichever of the two came first: nothing terminal is reported
     or recorded but `completed` (ADR-511 item 6), the job stays held, and the server sends the
     cancel again.
 
 ## Consequences
 
+- Ending an interrupted section's job `needsOnSiteRecovery` is interim. The intended behaviour
+  is to resume the job, finish the section and then cancel at the next interruptible point
+  (ADR-330), which needs a change to the runner: every resume path takes the cancel before it
+  reaches the section. Until then such a job needs a look at the vehicle.
+- A section entered after the journal's newest record, with a request sent and nothing recorded
+  yet (one that is safe to repeat gets no marker), is not seen: such a job ends `cancelled`. So
+  does one whose later resume wrote its run start and recorded nothing more, since the run start
+  is then the journal's newest state and hides the completed step's before it.
 - A queued job's `cancelled` is reported when the agent's one serving task is free, so it can
   lag behind the request by the length of the running job.
 - After an agent restart, a held job can start before the server's re-sent cancel arrives. The

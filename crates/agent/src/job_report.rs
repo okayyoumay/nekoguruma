@@ -335,6 +335,15 @@ pub fn cancelled_over_resumable(reached_flash_plan: bool) -> JobState {
     }
 }
 
+/// How a job ends that an operator cancelled while its run was interrupted inside a section that
+/// may not be interrupted (ADR-568): the section is half done, so someone has to look at the
+/// vehicle.
+pub fn cancelled_in_section() -> JobState {
+    JobState::NeedsOnSiteRecovery {
+        detail: "cancelled while interrupted in a section that may not be interrupted".to_owned(),
+    }
+}
+
 /// How a job ends when a check refuses it before its run, as the journal stands (ADR-513 item 7):
 /// a job that has not begun is `preconditionFailed` with `code`; a begun one whose journal is
 /// clean, `failed` with it; a decided or unreadable journal gives its own ending; a resumable

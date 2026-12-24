@@ -1,6 +1,9 @@
 //! The operator's cancel (ADR-568): how a job ends from each place the agent holds it.
 
-use diag_ir::{FlashRecovery, RecoveryBoundaries, RecoveryRequired, RecoveryTiming, Vm};
+use diag_ir::{
+    FlashRecovery, Idempotency, Interruptible, RecoveryBoundaries, RecoveryRequired,
+    RecoveryTiming, Section, Vm,
+};
 
 use super::on_site::{Token, actuator_test, assert_not_waiting, ran};
 use super::*;
@@ -204,6 +207,7 @@ fn begun(standing: JournalStanding) -> RunMode {
         resume: true,
         begun: true,
         standing: Some(standing),
+        in_section: Some(false),
         deadline: None,
         attempt: None,
     }
@@ -761,4 +765,128 @@ async fn a_cancel_brings_a_job_that_waits_to_be_served_again_forward() {
     assert!(worker.queue.lock().ready.is_empty());
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(worker.queue.lock().ready.len(), 1);
+}
+
+/// A plain program whose instructions 1 to 3 lie in an uninterruptible section.
+fn sectioned_program() -> diag_ir::Program {
+    let mut program = program(vec![Op::Pop; 6]);
+    program.sections = vec![Section {
+        start_pc: 1,
+        end_pc: 4,
+        interruptible: Interruptible::No,
+        idempotency: Idempotency::Safe,
+        expected_millis: 0,
+    }];
+    program
+}
+
+/// The newest record of a run of [`sectioned_program`] when the agent stopped.
+#[derive(Debug, Clone, Copy)]
+enum Last {
+    /// The run start, at the program's first instruction.
+    Start,
+    /// A checkpoint, with the instruction the run stood at.
+    Checkpoint(u32),
+    /// A completed step at this instruction, with no state.
+    Step(u32),
+}
+
+/// The events of job 1, held after a run of [`sectioned_program`] that stopped at `last`, and
+/// cancelled, with the ending's detail.
+async fn cancel_after_interruption(
+    last: Last,
+    deadline_in: u64,
+) -> ((String, Option<String>), Option<String>) {
+    let document = vin_document(Some(&sectioned_program()));
+    let mut spec = Spec::new(1, JobKind::Acquire, &[&document]);
+    spec.deadline_in = deadline_in;
+    let rig = Rig::holding_jobs(|held| {
+        held.journal(1, |journal| {
+            let program = sectioned_program();
+            let state_at = |pc: u32, steps: u64| {
+                let mut state = Vm::new(&program).state;
+                state.pc = pc;
+                state.steps = steps;
+                postcard::to_allocvec(&state).unwrap()
+            };
+            journal.commit_run_start(at(0, 0), &state_at(0, 0)).unwrap();
+            match last {
+                Last::Start => {}
+                Last::Checkpoint(pc) => journal
+                    .commit_checkpoint(at(1, 1), &state_at(pc, 2))
+                    .unwrap(),
+                Last::Step(pc) => journal.commit_step(at(pc, 1), None).unwrap(),
+            }
+        });
+        vec![held.record(&spec)]
+    });
+    rig.objects.has(&document);
+    rig.intake.cancel(&job_id(1));
+    let ended = rig.ended(1).await;
+    assert_eq!(rig.vci_lookups(), 0, "{last:?}");
+    let texts = rig.outbox.texts_for_test().await;
+    let event: serde_json::Value = serde_json::from_str(texts.last().unwrap()).unwrap();
+    (ended, event["detail"].as_str().map(str::to_owned))
+}
+
+/// A held job interrupted inside an uninterruptible section, with no flash plan, is not reported
+/// cancelled, also past its start deadline.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_of_a_job_interrupted_in_a_section_asks_for_someone_at_the_vehicle() {
+    for last in [Last::Checkpoint(2), Last::Step(2)] {
+        for deadline_in in [600, 0] {
+            let (ended, detail) = cancel_after_interruption(last, deadline_in).await;
+            assert_eq!(ended, state("needsOnSiteRecovery", None), "{last:?}");
+            assert_eq!(
+                detail.as_deref(),
+                Some("cancelled while interrupted in a section that may not be interrupted"),
+                "{last:?}"
+            );
+        }
+    }
+}
+
+/// One interrupted at an interruptible point ends `cancelled`: past the section, or at the run's
+/// start.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_of_a_job_interrupted_at_an_interruptible_point_ends_cancelled() {
+    for last in [Last::Checkpoint(4), Last::Step(4), Last::Start] {
+        let (ended, _) = cancel_after_interruption(last, 600).await;
+        assert_eq!(ended, state("cancelled", None), "{last:?}");
+    }
+}
+
+/// A resume that the cancel ends before its first step leaves the interrupted section half done.
+#[tokio::test(start_paused = true)]
+async fn a_resume_cancelled_before_its_first_step_keeps_the_section_it_was_interrupted_in() {
+    let rig = Rig::new();
+    let (worker, _stop) = rig.worker();
+    let key = held_job_one(&rig);
+    intake_over(&rig, &worker).cancel(&job_id(1));
+    let (watched, ..) = watch_of(&worker, &key, 600);
+    let mode = RunMode {
+        in_section: Some(true),
+        ..begun(JournalStanding::Clean)
+    };
+    let ending = worker
+        .supervise(
+            &key,
+            async {
+                Ok(ShellRun::<()> {
+                    result: Err(JobError::Cancelled),
+                    comm_log: CommLogStatus::None,
+                    worker_end: WorkerEnd::Exited,
+                })
+            },
+            watched,
+            &mode,
+            || JournalStanding::Clean,
+            |(): &()| Ok(String::new()),
+        )
+        .await;
+    worker.finish(&key, ending).await;
+    assert_eq!(
+        rig.events(1).await,
+        vec![state("needsOnSiteRecovery", None)]
+    );
 }

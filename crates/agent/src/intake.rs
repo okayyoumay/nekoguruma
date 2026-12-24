@@ -1513,6 +1513,16 @@ impl<S: WorkerSupply> Worker<S> {
                     tracing::warn!("the locks were not free within the bound; the job stays open");
                     return Ending::OpenBeforeLock;
                 }
+                // A resume the cancel ended before its first step left an interrupted section
+                // as it was (ADR-568).
+                if cancelled
+                    && !began_now
+                    && mode.in_section == Some(true)
+                    && matches!(result, Err(JobError::Cancelled))
+                    && let Some(state) = mode.ended_by_cancel()
+                {
+                    return Ending::state(state);
+                }
                 // A begun job whose run failed before its first step (a link that did not open,
                 // a journal in use) is a transient failure before the run (ADR-513 item 11). A
                 // refusal every resume would meet again ends by the standing, below.

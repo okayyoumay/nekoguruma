@@ -689,8 +689,10 @@ impl Held<'_> {
 
     /// A journal whose run started and made no other progress.
     fn run_started(&self, job: u32) {
+        let state = diag_ir::Vm::new(&program(vec![Op::PushI64(1)])).state;
+        let state = postcard::to_allocvec(&state).unwrap();
         self.journal(job, |journal| {
-            journal.commit_run_start(at(0, 0), b"state").unwrap();
+            journal.commit_run_start(at(0, 0), &state).unwrap();
         });
     }
 

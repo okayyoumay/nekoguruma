@@ -195,7 +195,8 @@ async fn a_configured_ui_directory_is_served() {
 
 #[tokio::test]
 async fn a_refused_ui_directory_ends_the_start_before_the_database_is_asked() {
-    let (_closed, url) = crate::support::refused_url("pw");
+    let (_closed, url) =
+        crate::support::refused_url(&ngr_server_harness::postgres::random_password());
     let dir = tempfile::tempdir().unwrap();
     let mut config = database_config(url, dir.path().join("instruction.key"), 2);
     config.ui = Some(UiConfig {

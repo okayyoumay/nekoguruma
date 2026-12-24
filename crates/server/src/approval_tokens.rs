@@ -14,6 +14,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -26,7 +27,7 @@ use sqlx::PgPool;
 use crate::db;
 use crate::health::may_log;
 use crate::instruction_key::InstructionKey;
-use crate::jobs::JobError;
+use crate::jobs::{JobError, no_such_job, path_job_id};
 use crate::operator_session::SessionOperator;
 use crate::problem::Problem;
 
@@ -174,7 +175,7 @@ impl Inner {
     /// The answer of a request that got no token.
     fn stopped(&self, operator: &SessionOperator, stop: Stop) -> Response {
         let problem = match stop {
-            Stop::NoSuchJob => Problem::new(StatusCode::NOT_FOUND, "No such job"),
+            Stop::NoSuchJob => no_such_job(),
             Stop::NotAllowed => {
                 if self.may_log(Gate::NotAllowed) {
                     tracing::warn!(
@@ -226,9 +227,13 @@ fn unavailable() -> Problem {
 pub async fn issue(
     State(tokens): State<ApprovalTokens>,
     Extension(operator): Extension<SessionOperator>,
-    Path(job_id): Path<String>,
+    job_id: Result<Path<String>, PathRejection>,
 ) -> Response {
     let inner = &*tokens.0;
+    let job_id = match path_job_id(job_id) {
+        Ok(job_id) => job_id,
+        Err(problem) => return problem.into_response(),
+    };
     match inner.run(&operator, job_id).await {
         Ok(issued) => {
             let body = json!({ "token": issued.token, "expiresAt": issued.expires_at });

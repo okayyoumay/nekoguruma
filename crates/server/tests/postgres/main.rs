@@ -24,6 +24,7 @@ mod instruction_key;
 mod job_end_to_end;
 mod job_expiry;
 mod job_queue;
+mod job_read;
 mod jobs;
 mod local_users;
 mod migrations;

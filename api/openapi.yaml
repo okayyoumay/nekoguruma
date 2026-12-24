@@ -94,10 +94,12 @@ paths:
 
         `Idempotency-Key` (1 to 128 visible ASCII characters, compared as bytes) names the job for
         the client and is kept as long as the job. The same operator repeating the same request
-        gets **202** with the stored job and its current state, whatever the caller's permission
-        has become. Any other request that uses the key is **422** with no data of the job, also
-        for a job another operator created. A request whose key no job uses is permission-checked
-        before anything is written.
+        gets **202** with the stored job and its current state while the caller may still read
+        the job (`GET /v1/jobs/{jobId}`: on the allowed-user list of the job's agent, revoked or
+        not), whatever the caller's roles have become; otherwise the **403** of an operator who
+        is not on that list, with no data of the job (ADR-567). Any other request that uses the
+        key is **422** with no data of the job, also for a job another operator created. A
+        request whose key no job uses is permission-checked before anything is written.
 
         A job that gives a `vin` takes the server's lock on that vehicle in the same transaction
         (8.8, ADR-480): while another job of the tenant holds it, the request is **409** with the
@@ -161,6 +163,7 @@ paths:
           description: Accepted (delivery is asynchronous); not cached. A replay answers the stored job with its current state
           headers:
             Cache-Control: { schema: { type: string }, description: '`no-store`' }
+            Location: { schema: { type: string }, description: '`/api/v1/jobs/{jobId}` of the job' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Job' }
@@ -177,7 +180,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '403':
-          description: The Origin is not the pinned one, or the caller may not create this job (one document for every reason)
+          description: The Origin is not the pinned one, or the caller may not create this job, or a replay's caller is no longer on the allowed-user list of the job's agent (one document for every reason)
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -210,16 +213,52 @@ paths:
 
   /v1/jobs/{jobId}:
     get:
-      x-ngr-status: planned
       tags: [jobs]
-      summary: Get job status
+      summary: Get job status (6.8)
+      description: |
+        Answers the job as its creation does (`POST /v1/jobs`), with its current state. A job
+        that has a failure code shows the code and, for the code `procedure`, the procedure's
+        own, never the failure's detail (ADR-481).
+
+        A job is read by an operator of its tenant whom the allowed-user list of the job's agent
+        includes (6.6, 6.8), whatever the caller's roles, whether or not the caller created it,
+        and also after the agent is revoked (ADR-567). Everything else is the same **404**: no job of this
+        ID, an ID that is not a lowercase UUID (one that is not UTF-8 included), another tenant's job and a job whose agent does
+        not list the caller. Reading writes nothing and makes no audit record.
+
+        Like every operator route on the local deployment it needs a live session, as `GET /v1/me`
+        does. A database failure during the session check or the read is **503** (**500** for a
+        fault of the query itself).
+      security:
+        - operatorSession: []
       parameters:
         - $ref: '#/components/parameters/JobId'
       responses:
         '200':
+          description: The job; not cached
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Job' }
+        '401':
+          description: No live session; a presented `ngr_session` is cleared
+          headers:
+            WWW-Authenticate: { schema: { type: string }, description: '`Ngr-Session`' }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: The caller can read no job of this ID (one document for every reason)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '405':
+          description: A method other than GET or HEAD
+          headers:
+            Allow: { schema: { type: string }, description: '`GET,HEAD`' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 
   /v1/jobs/{jobId}/on-site-approval-token:
     post:

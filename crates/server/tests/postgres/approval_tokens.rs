@@ -127,6 +127,8 @@ async fn an_unknown_job_a_malformed_id_and_another_tenants_job_are_the_same_404(
         theirs.as_str(),
         "0194f0a2-7c3e-7d11-8a52-3f6f9b1c2d4f",
         "not-a-job",
+        // Not UTF-8 once decoded.
+        "%FF",
     ] {
         let r = post(&u, Some(&caller), job).await;
         assert_refused(&r, 404, None, job);
@@ -213,6 +215,9 @@ async fn a_request_without_a_session_is_401() {
     let u = Up::with_queue(2, None).await;
     let job = waiting_job(&u).await;
     assert_refused(&post(&u, None, &job).await, 401, None, "no cookie");
+    // The session is judged before the job ID is read.
+    let undecodable = post(&u, None, "%FF").await;
+    assert_refused(&undecodable, 401, None, "no cookie, an undecodable ID");
     u.finish().await;
 }
 

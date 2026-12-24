@@ -1,0 +1,25 @@
+{
+  "name": "nekoguruma-web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "check": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
+    "build": "npm run check && vite build",
+    "licences": "node scripts/check-licences.mjs",
+    "test:licences": "node --test scripts/check-licences.test.mjs",
+    "e2e": "playwright test"
+  },
+  "dependencies": {
+    "lit": "3.3.3"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0",
+    "@types/node": "22.20.8",
+    "typescript": "7.0.2",
+    "vite": "8.4.4"
+  }
+}

@@ -1,7 +1,7 @@
 # ADR-490: Consult Modern Web Guidance for Browser Code
 
 **Date:** 2026-11-17
-**Status:** Accepted
+**Status:** Accepted (item 5's target named by ADR-566)
 **Affects:** `.claude/rules/web-ui.md`, `CLAUDE.md` ("Path-scoped rules"); design 9.6
 
 ## Context

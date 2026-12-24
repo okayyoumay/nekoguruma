@@ -43,6 +43,7 @@ jobs:
       deps: ${{ steps.filter.outputs.deps }}
       audit: ${{ steps.filter.outputs.audit }}
       iso22900: ${{ steps.filter.outputs.iso22900 }}
+      web: ${{ steps.filter.outputs.web }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -59,6 +60,7 @@ jobs:
             echo deps=true >> "$GITHUB_OUTPUT"
             echo audit=true >> "$GITHUB_OUTPUT"
             echo iso22900=true >> "$GITHUB_OUTPUT"
+            echo web=true >> "$GITHUB_OUTPUT"
             exit 0
           fi
           files="$(git diff --name-only "$BASE" HEAD)"
@@ -81,6 +83,11 @@ jobs:
             echo iso22900=true >> "$GITHUB_OUTPUT"
           else
             echo iso22900=false >> "$GITHUB_OUTPUT"
+          fi
+          if grep -qE '^(web|crates/server|crates/ngr-server-harness|api)/|^Cargo\.lock$|^deny\.toml$|^\.github/workflows/ci\.yml$' <<< "$files"; then
+            echo web=true >> "$GITHUB_OUTPUT"
+          else
+            echo web=false >> "$GITHUB_OUTPUT"
           fi
 
   # Server and agent are 64-bit only.
@@ -184,6 +191,68 @@ jobs:
           NGR_TEST_VCAN=1 cargo nextest run -p ngr-stand-in-ecu --locked --profile ci --no-tests=fail -E "binary(vcan)"
       # sim-vci is a cdylib only, which cargo runs no doc tests for.
       - run: cargo test --workspace --locked --exclude sim-vci --doc
+
+  # The browser UI in web/ (design 9.6): its dependencies' licences, its build, and its
+  # Playwright tests in Chromium against a real server with PostgreSQL and RustFS. Runs on main
+  # and on pull requests that change web/, the server, its test harness, the API documents, the
+  # lockfile, deny.toml or this workflow. A failed test keeps its report and trace as an artifact.
+  web-e2e:
+    needs: changes
+    # A backstop if a step hangs (ADR-404).
+    timeout-minutes: 30
+    if: ${{ always() && (needs.changes.result != 'success' || needs.changes.outputs.web == 'true') }}
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+        working-directory: web
+      - run: npm run test:licences
+        working-directory: web
+      - run: npm run licences
+        working-directory: web
+      - run: npm run build
+        working-directory: web
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --locked -p server --bin ngr-server -p ngr-server-harness --bin ngr-e2e-server
+      # As in core-linux: the runner image's PostgreSQL (ADR-458) and the pinned RustFS (ADR-491).
+      - name: Locate PostgreSQL
+        run: |
+          bin=$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1)
+          echo "NGR_TEST_PG_BIN=$bin" >> "$GITHUB_ENV"
+          "$bin/postgres" --version
+      - name: Fetch RustFS
+        run: |
+          bin=$(scripts/fetch-rustfs.sh)
+          echo "NGR_TEST_RUSTFS_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Install Chromium
+        working-directory: web
+        run: |
+          # The runner image lists Microsoft's package source, which nothing here installs from
+          # and which sometimes answers 403; a failed source fails the whole update.
+          { sudo grep -lr packages.microsoft.com /etc/apt/sources.list.d || true; } | xargs -r sudo rm -f
+          npx playwright install --with-deps chromium
+      - run: npx playwright test
+        working-directory: web
+        env:
+          CI: true
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-e2e-report
+          path: |
+            web/playwright-report/
+            web/test-results/
+          if-no-files-found: ignore
 
   # Windows: some timing-sensitive worker-crate tests fail there when other tests run beside them,
   # so the `ci-windows` profile runs those alone, j2534-0404-service's restart end-to-end scenarios

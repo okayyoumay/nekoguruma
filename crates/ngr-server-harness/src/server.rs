@@ -23,6 +23,7 @@ use crate::process::{log_tail, wait_output};
 pub struct ServerBinary {
     server: PathBuf,
     object_server: PathBuf,
+    ui_dir: Option<PathBuf>,
 }
 
 impl ServerBinary {
@@ -32,7 +33,16 @@ impl ServerBinary {
         ServerBinary {
             server: server.into(),
             object_server: object_server.into(),
+            ui_dir: None,
         }
+    }
+
+    /// The same binaries, whose configurations also name `dir`, an absolute path, as the UI
+    /// directory (`[ui] dir`).
+    #[must_use]
+    pub fn with_ui_dir(mut self, dir: impl Into<PathBuf>) -> ServerBinary {
+        self.ui_dir = Some(dir.into());
+        self
     }
 
     /// A command that runs the server with `args`, its standard streams closed.
@@ -118,12 +128,18 @@ impl ServerBinary {
     ) -> PathBuf {
         let path = dir.join("ngr-server.toml");
         // A literal string: a Windows path holds backslashes.
+        let ui = self
+            .ui_dir
+            .as_ref()
+            .map(|ui| format!("[ui]\ndir = '{}'\n", ui.display()))
+            .unwrap_or_default();
         std::fs::write(
             &path,
             format!(
                 "[http]\nport = {port}\nshutdown_grace_secs = 2\n\
                  [instruction_key]\npath = '{}'\n\
                  {}\
+                 {ui}\
                  [database]\nurl = \"{database_url}\"\nconnect_timeout_secs = 2\n",
                 key.display(),
                 self.object_server_table(dir, Some(port))
@@ -149,9 +165,29 @@ impl ServerBinary {
         limit: Duration,
         edit: impl Fn(&Path),
     ) -> (Child, u16, String) {
+        self.start_attempts(dir, pg, None, limit, edit)
+    }
+
+    /// [`ServerBinary::start_with`] on the port `port`, which the caller chose, with the
+    /// configuration as written. A lost port is still tried again, since the object server's is
+    /// picked anew; a server port that another process holds fails every attempt.
+    pub fn start_on(&self, dir: &Path, pg: &TestPostgres, port: u16, limit: Duration) -> Child {
+        self.start_attempts(dir, pg, Some(port), limit, |_| {}).0
+    }
+
+    /// The attempts of [`ServerBinary::start_with`] and [`ServerBinary::start_on`]: a port that
+    /// is `None` is picked anew for every attempt.
+    fn start_attempts(
+        &self,
+        dir: &Path,
+        pg: &TestPostgres,
+        fixed_port: Option<u16>,
+        limit: Duration,
+        edit: impl Fn(&Path),
+    ) -> (Child, u16, String) {
         let mut last = String::new();
         for attempt in 0..PORT_ATTEMPTS {
-            let port = free_port();
+            let port = fixed_port.unwrap_or_else(free_port);
             let path = self.write_config(dir, port, &pg.url());
             edit(&path);
             // The child's log goes to a file, so that a health answer counts only once this child

@@ -40,6 +40,7 @@ pub mod registration;
 pub(crate) mod revocation;
 pub mod session;
 pub mod storage;
+pub mod ui;
 pub mod upload_cleanup;
 pub mod uploads;
 
@@ -48,8 +49,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderValue, Method, Uri, header};
 use axum::middleware;
+use axum::response::Response;
 use axum::routing::{MethodRouter, any, get, post, put};
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -98,6 +100,9 @@ pub struct AppState {
     /// share them, so one upload has one task whoever asks (ADR-493 item 20). A server's own
     /// state; clones of one `Backend` in two servers do not share tasks.
     pub completions: uploads::Completions,
+    /// The files of `[ui] dir`, which answer the paths no route serves (ADR-566); `None` leaves
+    /// those paths to the 404.
+    pub ui: Option<Arc<ui::UiFiles>>,
 }
 
 /// A route the server serves: the HTTP method and the path, as a client sends them. The control
@@ -142,7 +147,18 @@ pub fn router_with_routes(state: AppState) -> (Router, Vec<ServedRoute>) {
     let (routes, served) = routes_unguarded(state);
     // The standard profile supplies its own ingress layer here (design 13).
     let guarded = middleware::from_fn_with_state(port, local_guard::guard).layer(routes);
+    // Outside the guard, so that its refusals carry the header too.
+    let guarded = middleware::map_response(no_sniff).layer(guarded);
     (Router::new().fallback_service(guarded), served)
+}
+
+/// Tells a browser to take every answer's content type as given (ADR-566).
+async fn no_sniff(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
 }
 
 /// The route table WITHOUT the request guard, with the list of its routes. Tests only: it must
@@ -361,7 +377,15 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
         .merge(register)
         .merge(exchange)
         .merge(control)
-        .fallback(|| async { problem::Problem::new(StatusCode::NOT_FOUND, "Not found") });
+        .fallback({
+            let files = state.ui;
+            |method: Method, uri: Uri| async move {
+                match files {
+                    Some(files) => files.respond(&method, &uri),
+                    None => ui::not_found(),
+                }
+            }
+        });
     (routes, mounts.0)
 }
 
@@ -386,6 +410,8 @@ pub enum StartError {
     ObjectServer(#[from] object_server::ObjectServerError),
     #[error(transparent)]
     Storage(#[from] storage::StoreError),
+    #[error(transparent)]
+    Ui(#[from] ui::UiError),
     #[error("cannot listen on 127.0.0.1:{port}: {source}")]
     Bind { port: u16, source: std::io::Error },
 }
@@ -437,7 +463,8 @@ impl std::fmt::Debug for Server {
 }
 
 impl Server {
-    /// Connects to the database (within the connect timeout), applies the migrations (within
+    /// Reads the files of `[ui] dir` when it is configured ([`ui::UiFiles::load`], ADR-566),
+    /// connects to the database (within the connect timeout), applies the migrations (within
     /// [`db::MIGRATION_TIMEOUT`]), makes the instruction key ready ([`InstructionKey::open`]),
     /// starts the object server when `[object_server]` is configured ([`ObjectServer::start`],
     /// ADR-491), opens the object store on it ([`S3Store::open`], ADR-492: the bucket is checked
@@ -464,6 +491,11 @@ impl Server {
         tuning: object_server::Tuning,
         store_tuning: storage::S3Tuning,
     ) -> Result<Server, StartError> {
+        // Before anything is started, so that a refused directory leaves nothing to stop.
+        let ui = match &config.ui {
+            Some(ui) => Some(Arc::new(ui::UiFiles::load(&ui.dir)?)),
+            None => None,
+        };
         let pool = db::connect(&config.database).await?;
         if let Err(error) = db::migrate(&pool).await {
             db::close(&pool).await;
@@ -518,7 +550,7 @@ impl Server {
                 .as_ref()
                 .map(|store| Arc::clone(store) as Arc<dyn MultipartStore>),
         );
-        let mut server = match Server::bind_with_store(&config.http, pool, key, backend).await {
+        let mut server = match Server::bind_with_ui(&config.http, pool, key, backend, ui).await {
             Ok(server) => server,
             Err(error) => {
                 // `bind` closed the pool.
@@ -590,6 +622,17 @@ impl Server {
         instruction_key: Arc<InstructionKey>,
         uploads: uploads::Backend,
     ) -> Result<Server, StartError> {
+        Server::bind_with_ui(http, pool, instruction_key, uploads, None).await
+    }
+
+    /// [`Server::bind_with_store`] with the UI files the router serves.
+    async fn bind_with_ui(
+        http: &config::Http,
+        pool: PgPool,
+        instruction_key: Arc<InstructionKey>,
+        uploads: uploads::Backend,
+        ui: Option<Arc<ui::UiFiles>>,
+    ) -> Result<Server, StartError> {
         let port = http.port;
         let listener = match loopback_listener(port).await {
             Ok(listener) => listener,
@@ -619,6 +662,7 @@ impl Server {
                 hasher: hasher.clone(),
                 uploads: uploads.clone(),
                 completions: completions.clone(),
+                ui,
             }),
             pool,
             sessions,

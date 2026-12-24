@@ -156,6 +156,7 @@ impl Fixture {
                 path: pg.key_path(),
             },
             object_server: Some(self.config.clone()),
+            ui: None,
         }
     }
 }

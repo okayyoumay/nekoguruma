@@ -2,8 +2,12 @@
 
 The browser UI of Nekoguruma (design 9.6), built with TypeScript, [Lit](https://lit.dev/) and
 Vite. It signs a local operator in and out against the server's operator API
-(`api/openapi.yaml`: `/api/v1/login`, `/api/v1/logout`, `/api/v1/me`), on the same origin. The
-server serves the built `dist/` directory at `/`.
+(`api/openapi.yaml`: `/api/v1/login`, `/api/v1/logout`, `/api/v1/me`), and lists the operator's
+agents (`/api/v1/agents`), on the same origin. The server serves the built `dist/` directory at
+`/`.
+
+The agent list is read when it appears and when the user presses Refresh, never on a timer, so
+that an unattended screen does not keep the session alive (design 9.6).
 
 ## Commands
 
@@ -37,7 +41,8 @@ browser code (ADR-490).
 ## End-to-end tests
 
 The tests run in Chromium against a real server, which `ngr-e2e-server` sets up with a throwaway
-PostgreSQL and object server. You need:
+PostgreSQL and object server, one test operator and three test agents (all offline; two list the
+operator as an allowed user). You need:
 
 - PostgreSQL's server binaries, found as for the Rust tests (`NGR_TEST_PG_BIN` or `PATH`, among
   others; see the repository's `CLAUDE.md`)

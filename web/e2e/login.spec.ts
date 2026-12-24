@@ -1,21 +1,16 @@
 import { expect, test, type Page } from '@playwright/test';
 
 import { DISPLAY_NAME, PASSWORD, USERNAME } from './operator.ts';
+import { signIn } from './session.ts';
 
 const signInButton = (page: Page) => page.getByRole('button', { name: 'Sign in' });
 const signOutButton = (page: Page) => page.getByRole('button', { name: 'Sign out' });
-
-async function signIn(page: Page, password: string): Promise<void> {
-  await page.getByLabel('User name').fill(USERNAME);
-  await page.getByLabel('Password').fill(password);
-  await signInButton(page).click();
-}
 
 const sessionStatus = async (page: Page) => (await page.request.get('/api/v1/me')).status();
 
 test('a wrong password shows the error and starts no session', async ({ page }) => {
   await page.goto('/');
-  await signIn(page, `${PASSWORD}-wrong`);
+  await signIn(page, USERNAME, `${PASSWORD}-wrong`);
 
   await expect(page.getByRole('alert')).toHaveText('The user name or password is wrong.');
   await expect(page.getByLabel('Password')).toHaveValue('');
@@ -26,7 +21,7 @@ test('a wrong password shows the error and starts no session', async ({ page }) 
 
 test('signing in shows the display name, and a reload keeps the session', async ({ page }) => {
   await page.goto('/');
-  await signIn(page, PASSWORD);
+  await signIn(page, USERNAME, PASSWORD);
 
   await expect(page.getByText(DISPLAY_NAME, { exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Signed in' })).toBeFocused();
@@ -38,7 +33,7 @@ test('signing in shows the display name, and a reload keeps the session', async 
 
 test('signing out returns to the form and ends the session', async ({ page }) => {
   await page.goto('/');
-  await signIn(page, PASSWORD);
+  await signIn(page, USERNAME, PASSWORD);
   await signOutButton(page).click();
 
   await expect(signInButton(page)).toBeVisible();
@@ -69,7 +64,9 @@ test('the pages load and work with no CSP violation and no console error', async
   // Without the policy there is nothing to violate.
   expect(response?.headers()['content-security-policy']).toContain("default-src 'none'");
 
-  await signIn(page, PASSWORD);
+  await signIn(page, USERNAME, PASSWORD);
+  // The agent list is read and shown before the session ends.
+  await expect(page.getByRole('table', { name: 'Agents' })).toBeVisible();
   // Every request the pages make has been answered once the sign-out is (Playwright counts the
   // 401 that carries `WWW-Authenticate` as never finished, so there is no network-idle state).
   const signedOut = page.waitForResponse((answer) => answer.url().endsWith('/api/v1/logout'));
@@ -93,7 +90,7 @@ for (const { status, headers, message } of [
   test(`a sign-in answered ${status} says so and can be tried again`, async ({ page }) => {
     await page.route('**/api/v1/login', (route) => route.fulfill({ status, headers }));
     await page.goto('/');
-    await signIn(page, PASSWORD);
+    await signIn(page, USERNAME, PASSWORD);
 
     await expect(page.getByRole('alert')).toHaveText(message);
     await expect(signInButton(page)).toBeEnabled();

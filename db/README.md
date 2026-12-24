@@ -93,7 +93,8 @@ comment called it client-generated, and the column's comment now says the server
 4.4). The client's token for a job is `idempotency_key`, unique per tenant and kept for the row's
 life. `request_hash` is the SHA-256 of the normalized request that created the job (32 bytes, a
 CHECK; null for a row inserted by other means, which no request replays): a request that finds its
-key taken replays the stored job only for the same operator with an equal hash (ADR-477).
+key taken replays the stored job only for the same operator with an equal hash (ADR-477), and only
+while the job's agent lists that operator (ADR-567).
 `ir_digests` holds the job's IR documents as lowercase hex SHA-256, ascending and without
 duplicates, the list the signed instruction's document hashes were made from; it replaces the
 single `ir_digest`, which nothing wrote or read. `jobs_kind_check` also allows `identify`, a kind

@@ -5,14 +5,16 @@
 //! A creation answers with the job and its `Location`. A read needs the operator session and no
 //! role: the job is read by an operator of its tenant whom the allow-list of its agent names,
 //! whether or not the agent is revoked. Every other job, and an ID that is not one, is the same
-//! 404. The answer is the creation's `Job` document, and nothing is written.
+//! 404. The answer is the creation's `Job` document, and nothing is written. A replay of a
+//! creation answers the job under the same rule, else the creation's 403 (ADR-567).
 //!
 //! A creation request is judged in this order, and the first step that applies answers: the request guard
 //! (before routing), the method (405), the session layer (403 for the Origin, 401, 503, 500), the
 //! body (at most [`MAX_BODY`] bytes, 413; within 5 seconds, 408; broken, 400), the Content-Type,
 //! the idempotency key and the shape of the JSON (400, with no database access), then one
-//! transaction: the key's row (a replay or a conflict answers here, before any permission is
-//! judged), the caller's permission (403), the bounds of a `startDeadline` against the issue time
+//! transaction: the key's row (a conflict answers here, before any permission is judged; a
+//! replay answers here too, with the job if the caller may still read it and else 403), the
+//! caller's permission (403), the bounds of a `startDeadline` against the issue time
 //! (422, ADR-487), whether the named IR documents are stored for the tenant (422, ADR-501),
 //! whether their actuator-test marks agree with the kind (422, ADR-558), whether the named
 //! artifact is stored for the tenant (422, ADR-501), the active instruction key (503), the kind's confirmation level from
@@ -542,10 +544,10 @@ impl From<StoredRow> for Stored {
 }
 
 impl Stored {
-    /// The `Job` document, the same for a creation and a replay (a replay shows the current
-    /// state). A job with a failure code shows `failure`: the code and, with the code
+    /// The `Job` document, the same for a creation, a replay and a read (the last two show the
+    /// current state). A job with a failure code shows `failure`: the code and, with the code
     /// `procedure`, the procedure's own. Never the failure's detail, which is vehicle data a
-    /// replay would show without the result's permission (ADR-477 item 5, ADR-481).
+    /// replay or a read would show without the result's permission (ADR-481, ADR-567).
     fn document(&self) -> Value {
         let mut document = serde_json::json!({
             "jobId": self.id,
@@ -850,6 +852,12 @@ pub(crate) fn no_such_job() -> Problem {
     Problem::new(StatusCode::NOT_FOUND, "No such job")
 }
 
+/// The job ID of a route's path. A segment that does not decode as text is no job's ID, so it
+/// is [`no_such_job`] too.
+pub(crate) fn path_job_id(path: Result<Path<String>, PathRejection>) -> Result<String, Problem> {
+    path.map(|Path(job_id)| job_id).map_err(|_| no_such_job())
+}
+
 /// `GET /api/v1/jobs/{jobId}`: 200 with the `Job`, or [`no_such_job`].
 pub async fn read(
     State(jobs): State<Jobs>,
@@ -857,9 +865,9 @@ pub async fn read(
     job_id: Result<Path<String>, PathRejection>,
 ) -> Response {
     let inner = &*jobs.0;
-    // A segment that does not decode as text is no job's ID either.
-    let Ok(Path(job_id)) = job_id else {
-        return no_such_job().into_response();
+    let job_id = match path_job_id(job_id) {
+        Ok(job_id) => job_id,
+        Err(problem) => return problem.into_response(),
     };
     match inner.read_for(&operator, &job_id).await {
         Ok(Some(job)) => ok_json(job.document()),
@@ -877,9 +885,8 @@ pub async fn read(
 }
 
 impl Inner {
-    /// The job `job_id` as `operator` may read it: of the operator's tenant, with an agent of
-    /// that tenant whose allow-list names the operator. An ID that is not a canonical UUID asks
-    /// the database nothing.
+    /// The job `job_id` as `operator` may read it ([`listed_job`]). An ID that is not a
+    /// canonical UUID asks the database nothing.
     async fn read_for(
         &self,
         operator: &SessionOperator,
@@ -890,18 +897,7 @@ impl Inner {
         }
         let mut tx = self.pool.begin().await?;
         db::statement_timeouts(&mut tx).await?;
-        let row: Option<StoredRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {JOB_COLUMNS} FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid \
-               AND EXISTS (SELECT 1 FROM agents a WHERE a.id = jobs.agent_id \
-                   AND a.tenant_id = jobs.tenant_id AND {})",
-            db::on_allow_list!("a.tenant_id", "a.id", "$3::uuid")
-        )))
-        .bind(&operator.tenant_id)
-        .bind(job_id)
-        .bind(&operator.operator_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        Ok(row.map(Stored::from))
+        listed_job(&mut tx, operator, job_id).await
     }
 
     /// The transaction (step 7 of the order). Read committed is stated, not assumed: the
@@ -920,9 +916,10 @@ impl Inner {
             .await?;
         db::statement_timeouts(&mut tx).await?;
 
-        // The key is judged before the permission: a replay is of a job this operator created.
+        // The key is judged before the creation's permission: a taken key is answered by
+        // `taken_key`.
         if let Some(stored) = read_by_key(&mut tx, &operator.tenant_id, key).await? {
-            return Ok(decide(stored, &operator.operator_id, &hash));
+            return Ok(taken_key(&mut tx, operator, stored, &hash).await?);
         }
 
         let key_id = self.key.key_id();
@@ -1129,7 +1126,7 @@ impl Inner {
 
         // Another insert of the key won: its row is committed now, and this statement sees it.
         match read_by_key(&mut tx, &operator.tenant_id, key).await? {
-            Some(stored) => Ok(decide(stored, &operator.operator_id, &hash)),
+            Some(stored) => Ok(taken_key(&mut tx, operator, stored, &hash).await?),
             None => Err(JobError::Unavailable("the job row is gone".to_owned())),
         }
     }
@@ -1202,19 +1199,48 @@ async fn read_by_key(
     Ok(row.map(Stored::from))
 }
 
-/// The answer for a key that is taken: the stored job for the same operator and request, else a
-/// conflict that carries no job data.
-fn decide(stored: Stored, caller: &str, hash: &[u8; 32]) -> Outcome {
-    if replays(
+/// The job `job_id` if `operator` may read it (ADR-567): of the operator's tenant, with an agent
+/// of that tenant, revoked or not, whose allow-list names the operator.
+async fn listed_job(
+    tx: &mut PgConnection,
+    operator: &SessionOperator,
+    job_id: &str,
+) -> Result<Option<Stored>, sqlx::Error> {
+    let row: Option<StoredRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {JOB_COLUMNS} FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid \
+           AND EXISTS (SELECT 1 FROM agents a WHERE a.id = jobs.agent_id \
+               AND a.tenant_id = jobs.tenant_id AND {})",
+        db::on_allow_list!("a.tenant_id", "a.id", "$3::uuid")
+    )))
+    .bind(&operator.tenant_id)
+    .bind(job_id)
+    .bind(&operator.operator_id)
+    .fetch_optional(tx)
+    .await?;
+    Ok(row.map(Stored::from))
+}
+
+/// The answer for a key that is taken. Another operator or request gets a conflict that carries
+/// no job data. A replay gets the stored job if the caller may still read it ([`listed_job`]),
+/// else the refusal of a creation by an operator off the allow-list.
+async fn taken_key(
+    tx: &mut PgConnection,
+    operator: &SessionOperator,
+    stored: Stored,
+    hash: &[u8; 32],
+) -> Result<Outcome, sqlx::Error> {
+    if !replays(
         &stored.operator_id,
         stored.request_hash.as_deref(),
-        caller,
+        &operator.operator_id,
         hash,
     ) {
-        Outcome::Replayed(stored)
-    } else {
-        Outcome::Conflict
+        return Ok(Outcome::Conflict);
     }
+    Ok(match listed_job(tx, operator, &stored.id).await? {
+        Some(job) => Outcome::Replayed(job),
+        None => Outcome::Denied(Denial::NotAllowed),
+    })
 }
 
 #[cfg(test)]

@@ -35,8 +35,15 @@ async fn create(u: &Up, creator: &Who) -> Reply {
     post(u, creator).await
 }
 
-/// Sends the creation request, which a second time replays it; the answer.
+/// Sends the creation request, which a second time replays it; the accepted answer.
 async fn post(u: &Up, creator: &Who) -> Reply {
+    let r = send(u, creator).await;
+    assert_eq!(r.status, 202, "{} {}", r.head, r.body);
+    r
+}
+
+/// Sends the creation request; whatever the answer is.
+async fn send(u: &Up, creator: &Who) -> Reply {
     let body = json!({
         "kind": "acquire",
         "agentId": u.id,
@@ -44,9 +51,20 @@ async fn post(u: &Up, creator: &Who) -> Reply {
         "irDigests": [DIGEST],
     })
     .to_string();
-    let r = post_job(u.s.addr, &creator.cookie, "key-1", &body).await;
-    assert_eq!(r.status, 202, "{} {}", r.head, r.body);
-    r
+    post_job(u.s.addr, &creator.cookie, "key-1", &body).await
+}
+
+/// The header lines of an answer, without the one that differs from answer to answer.
+fn headers(r: &Reply) -> Vec<String> {
+    let mut lines: Vec<String> = r
+        .head
+        .lines()
+        .skip(1)
+        .map(str::to_ascii_lowercase)
+        .filter(|line| !line.starts_with("date:"))
+        .collect();
+    lines.sort();
+    lines
 }
 
 fn created_id(r: &Reply) -> String {
@@ -90,6 +108,9 @@ async fn assert_not_found(u: &Up, who: &Who, job: &str, what: &str) {
         json!({ "type": "about:blank", "title": "No such job", "status": 404 }),
         "{what}"
     );
+    let unknown = path("00000000-0000-7000-8000-000000000000");
+    let unknown = get(u, &unknown, Some(&who.cookie)).await;
+    assert_eq!(headers(&r), headers(&unknown), "{what}");
 }
 
 async fn other_tenant(u: &Up) {
@@ -127,7 +148,45 @@ async fn a_creation_names_the_location_that_an_allowed_operator_reads_it_at() {
     assert_eq!(json(&r), json(&created));
     assert_eq!(r.header("content-type"), Some("application/json"));
     assert_eq!(r.header("cache-control"), Some("no-store"));
+    // Nor does an operator with no role at all need one.
+    let bare = who(&u, "nora", &[]).await;
+    allow(&u, &bare).await;
+    assert_eq!(read(&u, &bare, &id).await, json(&created));
     assert_eq!(audit_rows(&u).await, audits, "a read is not audited");
+    u.finish().await;
+}
+
+#[tokio::test]
+async fn a_replay_by_a_creator_taken_off_the_list_is_the_creations_403() {
+    let u = Up::new().await;
+    let creator = alice(&u).await;
+    let created = create(&u, &creator).await;
+    let id = created_id(&created);
+    exec(
+        &u,
+        format!(
+            "DELETE FROM agent_allowed_operators WHERE operator_id = '{}'",
+            creator.id
+        ),
+    )
+    .await;
+    let r = send(&u, &creator).await;
+    assert_eq!(r.status, 403, "{} {}", r.head, r.body);
+    assert_eq!(r.header("content-type"), Some("application/problem+json"));
+    assert_eq!(r.header("location"), None);
+    assert_eq!(
+        json(&r),
+        json!({
+            "type": "about:blank",
+            "title": "Not permitted to create this job",
+            "status": 403,
+        })
+    );
+    // Back on the list, the same request is the replay again.
+    allow(&u, &creator).await;
+    let again = post(&u, &creator).await;
+    assert_eq!(created_id(&again), id);
+    assert_eq!(again.header("location"), created.header("location"));
     u.finish().await;
 }
 

@@ -1032,7 +1032,7 @@ async fn a_replay_shows_the_current_state_and_writes_nothing() {
 }
 
 #[tokio::test]
-async fn a_replay_does_not_need_the_permission_the_creation_did() {
+async fn a_replay_needs_only_the_callers_place_on_the_agents_allow_list() {
     // K7
     let lab = Lab::new().await;
     let cookie = lab.login("alice").await;
@@ -1047,8 +1047,6 @@ async fn a_replay_does_not_need_the_permission_the_creation_did() {
     };
     lab.exec("DELETE FROM operator_roles").await;
     replay("the creator lost the role").await;
-    lab.exec("DELETE FROM agent_allowed_operators").await;
-    replay("the creator left the allow-list").await;
     lab.exec("UPDATE agents SET revoked_at = now()").await;
     replay("the agent was revoked").await;
     lab.exec("UPDATE instruction_keys SET retired_at = now()")

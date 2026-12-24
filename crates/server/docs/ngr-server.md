@@ -760,8 +760,10 @@ ngr-server user disable --config <file> --username alice
   deadline is out of bounds or that a named object is not stored (next item).
 - **The transaction** (read committed, 5 second lock and statement timeouts). (a) The row of
   `(tenant, key)`: when it exists, the same operator with an equal request hash is answered with
-  the stored job (202), any other request with 422 and no data of the job, whatever the
-  caller's permission (the key is judged before the permission). (b) One read of the permission:
+  the stored job (202) if the caller may still read it (the rule of `GET /api/v1/jobs/{jobId}`,
+  ADR-567) and else with the 403 of `not_allowed` below; any other request is answered with 422
+  and no data of the job, whatever the caller's permission (the key is judged before the
+  creation's permission). (b) One read of the permission:
   the role `worker` with an empty scope (and, for an `actuatorTest` job, the role
   `actuatorTester` with an empty scope, ADR-558), an agent row of the session's tenant that is unrevoked,
   an allow-list row, and whether the process's key is the active `instruction_keys` row, with
@@ -871,12 +873,13 @@ also refuses a route mounted any other way.
   most once a minute). Nothing is written.
 - `POST /api/v1/jobs` (`api/openapi.yaml`; `jobs.rs`; ADR-477): creates an acquisition or a
   configuration write job behind the operator session. See "Creating a job" above.
-- `GET /api/v1/jobs/{jobId}` (`api/openapi.yaml`; `jobs.rs`; design 6.8, ADR-469): answers the
+- `GET /api/v1/jobs/{jobId}` (`api/openapi.yaml`; `jobs.rs`; design 6.8, ADR-469, ADR-567): answers the
   `Job` as its creation does, behind the operator session, with `Cache-Control: no-store`. It is
   read by an operator of the job's tenant whom `agent_allowed_operators` names for the job's
   agent; no role is asked for, the caller need not be the creator, and a revoked agent's jobs
   stay readable. Every other case (no such job, an ID that is not a lowercase UUID, another
-  tenant's job, a caller not listed) is the same 404. A failed read is 503 (500 for a fault of
+  tenant's job, a caller not listed) is the same 404. A replay of a creation follows the same
+  rule (ADR-567). A failed read is 503 (500 for a fault of
   the query or its row), each logged at most once a minute. Nothing is written, the audit log
   included.
 - `POST /api/v1/jobs/{jobId}/on-site-approval-token` (`api/openapi.yaml`; `approval_tokens.rs`;

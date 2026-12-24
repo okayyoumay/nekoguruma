@@ -387,7 +387,8 @@ pub struct Program {
     pub targets: Vec<Target>,
     /// The author's declaration that the procedure is an actuator test (ADR-558, design 5.1),
     /// set by the conversion from `# @actuatorTest`. Nothing in the IR judges it from the services
-    /// the program sends.
+    /// the program sends. [`Program::validate`] refuses it on a program with a flash plan
+    /// (ADR-565).
     #[serde(default)]
     pub actuator_test: bool,
 }

@@ -874,3 +874,16 @@ def main():
         );
     }
 }
+
+#[test]
+fn an_actuator_test_may_not_have_a_flash_plan() {
+    let declared = PLAN.replace("# @preconditions", "# @actuatorTest\n# @preconditions");
+    let rejected = procedures(with(example(), "main.star", &declared)).expect_err("refused");
+    assert!(!rejected.errors.is_empty());
+    for error in &rejected.errors {
+        assert_eq!(error.code, StarCode::PlanShape, "{error:?}");
+        assert!(error.hint.contains("actuator test"), "{}", error.hint);
+    }
+    // The plan alone converts; the declaration alone is `actuator_test`'s own tests.
+    convert(with(example(), "main.star", PLAN));
+}

@@ -1680,6 +1680,24 @@ fn a_valid_flash_plan_passes_with_its_annotations() {
 }
 
 #[test]
+fn an_actuator_test_with_a_flash_plan_is_refused_at_the_plan() {
+    for (from, to, line) in [
+        ("def main():", "# @actuatorTest\ndef main():", 2),
+        ("# @preconditions", "# @actuatorTest\n# @preconditions", 2),
+    ] {
+        let errors = check("test.star", &PLAN.replace(from, to)).unwrap_err();
+        let [error] = &errors[..] else {
+            panic!("one error: {errors:?}");
+        };
+        assert_eq!((error.code, error.line), (StarCode::PlanShape, line));
+        assert!(error.hint.contains("actuator test"), "{}", error.hint);
+    }
+    // Each of the two alone passes.
+    passes(PLAN);
+    passes("# @actuatorTest\ndef main():\n    diag.wait(1)\n");
+}
+
+#[test]
 fn flash_plan_annotations_are_checked() {
     use StarCode::{ArgumentOutOfRange as Range, BadAnnotation as Bad};
     let flash = |text: &str| plan_codes("# @flashPlan session=1", text);

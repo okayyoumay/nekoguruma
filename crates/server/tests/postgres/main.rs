@@ -10,6 +10,7 @@ mod agent_fetch;
 mod agent_register;
 #[cfg(debug_assertions)]
 mod agent_upload;
+mod agents;
 mod api_spec;
 mod approval_tokens;
 mod binary;

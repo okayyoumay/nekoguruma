@@ -479,6 +479,15 @@ impl Hub {
             .collect()
     }
 
+    /// Whether each of `agents`, in their order, has a current connection, all read at one time.
+    pub(crate) fn are_connected(&self, agents: &[AgentId]) -> Vec<bool> {
+        let state = self.0.lock();
+        agents
+            .iter()
+            .map(|agent| state.current.contains_key(agent))
+            .collect()
+    }
+
     /// Records `report` as the latest capabilities report of connection `connection` of `agent`,
     /// and says whether it was recorded: nothing is recorded for a connection that is not the
     /// agent's current one.
@@ -600,6 +609,19 @@ mod tests {
         assert!(hub.leave(&a, second.id));
         assert_eq!(hub.connected().len(), 0);
         assert!(!hub.leave(&a, second.id), "a second leave removes nothing");
+    }
+
+    #[test]
+    fn are_connected_answers_for_each_agent_asked_about_in_order() {
+        let hub = Hub::new();
+        let (a, b, c) = (agent("a"), agent("b"), agent("c"));
+        let _a = hub.register(&a).unwrap();
+        let _c = hub.register(&c).unwrap();
+        assert_eq!(
+            hub.are_connected(&[c, b, a]),
+            [true, false, true],
+            "c, b, a"
+        );
     }
 
     #[test]

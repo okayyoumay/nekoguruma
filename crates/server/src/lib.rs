@@ -11,6 +11,7 @@
 
 pub(crate) mod agent_caller;
 pub(crate) mod agent_events;
+pub mod agents;
 pub(crate) mod answer_proof;
 pub mod approval_tokens;
 pub(crate) mod audit;
@@ -200,6 +201,18 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
             operator_session::require_session,
         )),
     );
+    // The agent list takes the same layer; its state reads the hub for who is connected.
+    let agents = mounts
+        .mount(
+            Router::new(),
+            Method::GET,
+            agents::PATH,
+            get(agents::list).route_layer(middleware::from_fn_with_state(
+                auth.clone(),
+                operator_session::require_session,
+            )),
+        )
+        .with_state(agents::Agents::new(state.pool.clone(), state.hub.clone()));
     // The job route takes the same layer and has its own state.
     let jobs = mounts
         .mount(
@@ -369,6 +382,7 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
         ));
     let routes = health
         .merge(operator)
+        .merge(agents)
         .merge(jobs)
         .merge(approval_tokens)
         .merge(comm_log_uploads)

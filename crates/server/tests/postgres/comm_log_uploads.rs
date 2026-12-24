@@ -144,7 +144,7 @@ fn scope_target(ids: &[&str]) -> String {
     format!("/api/v1/comm-log-uploads/scope?{}", query.join("&"))
 }
 
-fn raw_get(addr: SocketAddr, target: &str, cookie: Option<&str>) -> String {
+pub(crate) fn raw_get(addr: SocketAddr, target: &str, cookie: Option<&str>) -> String {
     let mut raw = format!(
         "GET {target} HTTP/1.1\r\n{}\r\nConnection: close\r\n",
         host_header(addr)

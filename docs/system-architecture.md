@@ -595,6 +595,8 @@ Restrictions are layered, separating those that depend on the server from those 
 
 **Operator ID matching** (ADR-483): The agent compares the operator ID in the job instruction against the owner's ID recorded at registration, as exact bytes, and refuses the job on mismatch: it is answered `commandAck` and ends as ConditionsNotMet with `operatorNotAllowed` (5.3, 5.6). The check applies on the `personal` and `personalRemote` presets; on `shared` the agent checks nothing, and the server's permission test stands alone, since the agent holds no allowed-operator list. The remote permission has no agent-side check, since the instruction carries no remote flag. The owner is the operator the registration code names at issuance. The server keeps it in `agents.owner_id` and as the first row of the allowed-operator list; the agent keeps it in its registration record (6.7), which is where it reads it from. The server signs the owner, with the preset and remote use, in its answer, so a process that replays the request cannot rewrite them (ADR-463). Even if the allowed-user list is rewritten, the guarantee that only the registered owner's instructions are executed is enforced locally on the personal presets. The operator field is part of what the instruction key signs, so a holder of that key chooses it: the match binds a server whose allowed list or authorization is wrong but which signs the true creator, not one whose instruction key is stolen.
 
+The server lists to an operator only the agents whose allowed-user list names that operator, leaving out revoked ones, and shows each as online while its control channel is open to the server process that answers (`GET /v1/agents`). Listing needs no role (6.8): an operator on an agent's allow-list sees it whatever its roles, and the UI decides from the roles which actions to offer. The server still judges the role on each action the operator then asks for.
+
 These protect against connections from other operators; anyone who can log in to the same device is out of scope. That falls under OS login management and disk encryption.
 
 ### 6.7 Installation and Initial Registration
@@ -642,6 +644,8 @@ Permissions consist of three axes, **evaluated in the order role -> agent accept
 Roles are granted per organization and can be scoped by vehicle model or OEM (e.g. Reprogrammer for a specific OEM).
 
 Storing an IR document on the server (8.2.6, ADR-500) needs the same role as creating a job: Operator (`worker`) with no scope. The route names no agent, so the agent's allow-list (axis 2) plays no part in it, and the permission is judged before the document is read. The store is recorded in the audit log by a `documentStored` row (8.2.3).
+
+Listing agents (`GET /v1/agents`, 6.6) asks for no role: the allowed-user list (axis 2) alone decides which agents an operator sees. Seeing an agent grants nothing; every action on it is judged on both axes.
 
 **Axis 2: Agent-side acceptance settings (decided by the agent)**
 

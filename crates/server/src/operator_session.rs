@@ -48,7 +48,7 @@ use sqlx::PgPool;
 use crate::db;
 use crate::health::may_log;
 use crate::local_user::{self, Hasher, LOCAL_TENANT_ID, MAX_LOGIN_USERNAME, MAX_PASSWORD_BYTES};
-use crate::problem::Problem;
+use crate::problem::{Problem, database_failure};
 use crate::register::{Admission, Limiter, bounded_body, is_json, strict_strings};
 use crate::session::{self, too_many};
 
@@ -330,7 +330,8 @@ fn unauthorized_cleared() -> Response {
     response
 }
 
-fn ok_json(body: serde_json::Value) -> Response {
+/// A 200 with `body`, not cached: what an operator may see is judged at each request.
+pub(crate) fn ok_json(body: serde_json::Value) -> Response {
     let mut response = Json(body).into_response();
     response
         .headers_mut()
@@ -455,20 +456,15 @@ impl Inner {
         slots: [usize; 2],
         now: Instant,
     ) -> Response {
-        match db::failure(error) {
-            db::Failure::Unavailable(cause) => {
-                if self.gates.allow(slots[0], now) {
-                    tracing::warn!(error = %cause, "{what} unavailable");
-                }
-                Problem::new(StatusCode::SERVICE_UNAVAILABLE, "Sign-in unavailable").into_response()
-            }
-            db::Failure::Internal(cause) => {
-                if self.gates.allow(slots[1], now) {
-                    tracing::error!(error = %cause, "{what} failed");
-                }
-                Problem::new(StatusCode::INTERNAL_SERVER_ERROR, "Sign-in failed").into_response()
-            }
-        }
+        database_failure(
+            error,
+            what,
+            ["Sign-in unavailable", "Sign-in failed"],
+            slots.map(|slot| &self.gates.slots[slot]),
+            now,
+            LOG_EVERY,
+        )
+        .into_response()
     }
 
     fn internal(

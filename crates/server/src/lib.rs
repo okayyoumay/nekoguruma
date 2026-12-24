@@ -213,13 +213,22 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
             )),
         )
         .with_state(agents::Agents::new(state.pool.clone(), state.hub.clone()));
-    // The job route takes the same layer and has its own state.
+    // The job routes take the same layer and have their own state.
+    let jobs = mounts.mount(
+        Router::new(),
+        Method::POST,
+        jobs::PATH,
+        post(jobs::create).route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            operator_session::require_session,
+        )),
+    );
     let jobs = mounts
         .mount(
-            Router::new(),
-            Method::POST,
-            jobs::PATH,
-            post(jobs::create).route_layer(middleware::from_fn_with_state(
+            jobs,
+            Method::GET,
+            jobs::JOB_PATH,
+            get(jobs::read).route_layer(middleware::from_fn_with_state(
                 auth.clone(),
                 operator_session::require_session,
             )),

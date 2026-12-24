@@ -3,7 +3,7 @@
 The server (design 3.2, 12, 13). `crates/server` is a library plus the binary `ngr-server`. This
 build serves the local deployment profile (design 13) only: it listens on loopback, uses
 PostgreSQL through sqlx and serves the health probe, the redemption of registration codes, the
-agent's connection proof and control channel, the local users' login and the creation of jobs. The rules of the listener and the
+agent's connection proof and control channel, the local users' login and the creation and reading of jobs. The rules of the listener and the
 request guard are in ADR-456; the database, the migrations and the test database are in ADR-458;
 the job instruction key is in ADR-462; registration codes and their command are in ADR-463 and
 ADR-465; local users, their command and the operator session are in ADR-469; job creation is in
@@ -807,8 +807,8 @@ ngr-server user disable --config <file> --username alice
   replay is answered before the bounds are judged. The 202 body is the `Job`
   (`jobId`, `kind`, `state`, `progressPermille`, `confirmation.level`, and `failure.code` and
   `failure.procedureCode` when the job has a failure code, never the detail), built by one function
-  from the row for a creation and a replay, which shows the current state; `Cache-Control:
-  no-store`, no `Location`. The delivery queue sends the stored bytes (ADR-476).
+  from the row for a creation, a replay and a read, the last two showing the current state;
+  `Cache-Control: no-store` and `Location: /api/v1/jobs/{jobId}`. The delivery queue sends the stored bytes (ADR-476).
 - **The vehicle lock** (design 8.8, ADR-480). After the insert wins, a job with a VIN runs one
   `INSERT INTO vehicle_locks ... ON CONFLICT (tenant_id, vin) DO UPDATE ... WHERE expires_at <=
   now() RETURNING 1`. A new row, or an expired one replaced, is the take; no returned row means a
@@ -871,6 +871,14 @@ also refuses a route mounted any other way.
   most once a minute). Nothing is written.
 - `POST /api/v1/jobs` (`api/openapi.yaml`; `jobs.rs`; ADR-477): creates an acquisition or a
   configuration write job behind the operator session. See "Creating a job" above.
+- `GET /api/v1/jobs/{jobId}` (`api/openapi.yaml`; `jobs.rs`; design 6.8, ADR-469): answers the
+  `Job` as its creation does, behind the operator session, with `Cache-Control: no-store`. It is
+  read by an operator of the job's tenant whom `agent_allowed_operators` names for the job's
+  agent; no role is asked for, the caller need not be the creator, and a revoked agent's jobs
+  stay readable. Every other case (no such job, an ID that is not a lowercase UUID, another
+  tenant's job, a caller not listed) is the same 404. A failed read is 503 (500 for a fault of
+  the query or its row), each logged at most once a minute. Nothing is written, the audit log
+  included.
 - `POST /api/v1/jobs/{jobId}/on-site-approval-token` (`api/openapi.yaml`; `approval_tokens.rs`;
   ADR-559, ADR-562): gives an operator on the agent's allow-list the token for a job that waits
   for on-site approval (level `onSiteApproval`, not started, start deadline not reached, no

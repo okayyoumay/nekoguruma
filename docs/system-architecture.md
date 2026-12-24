@@ -645,7 +645,7 @@ Roles are granted per organization and can be scoped by vehicle model or OEM (e.
 
 Storing an IR document on the server (8.2.6, ADR-500) needs the same role as creating a job: Operator (`worker`) with no scope. The route names no agent, so the agent's allow-list (axis 2) plays no part in it, and the permission is judged before the document is read. The store is recorded in the audit log by a `documentStored` row (8.2.3).
 
-Listing agents (`GET /v1/agents`, 6.6) asks for no role: the allowed-user list (axis 2) alone decides which agents an operator sees. Seeing an agent grants nothing; every action on it is judged on both axes.
+Listing agents (`GET /v1/agents`, 6.6) asks for no role: the allowed-user list (axis 2) alone decides which agents an operator sees. Seeing an agent grants nothing; every action on it is judged on both axes. Reading a job back (`GET /v1/jobs/{jobId}`) likewise asks for no role: the allowed-user list of the job's agent alone decides, and the jobs of a revoked agent stay readable.
 
 **Axis 2: Agent-side acceptance settings (decided by the agent)**
 

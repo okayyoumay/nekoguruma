@@ -161,6 +161,7 @@ paths:
           description: Accepted (delivery is asynchronous); not cached. A replay answers the stored job with its current state
           headers:
             Cache-Control: { schema: { type: string }, description: '`no-store`' }
+            Location: { schema: { type: string }, description: '`/api/v1/jobs/{jobId}` of the job' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Job' }
@@ -210,16 +211,52 @@ paths:
 
   /v1/jobs/{jobId}:
     get:
-      x-ngr-status: planned
       tags: [jobs]
-      summary: Get job status
+      summary: Get job status (6.8)
+      description: |
+        Answers the job as its creation does (`POST /v1/jobs`), with its current state. A job
+        that has a failure code shows the code and, for the code `procedure`, the procedure's
+        own, never the failure's detail (ADR-481).
+
+        A job is read by an operator of its tenant whom the allowed-user list of the job's agent
+        includes (6.6, 6.8), whatever the caller's roles, whether or not the caller created it,
+        and also after the agent is revoked. Everything else is the same **404**: no job of this
+        ID, an ID that is not a lowercase UUID, another tenant's job and a job whose agent does
+        not list the caller. Reading writes nothing and makes no audit record.
+
+        Like every operator route on the local deployment it needs a live session, as `GET /v1/me`
+        does. A database failure during the session check or the read is **503** (**500** for a
+        fault of the query itself).
+      security:
+        - operatorSession: []
       parameters:
         - $ref: '#/components/parameters/JobId'
       responses:
         '200':
+          description: The job; not cached
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Job' }
+        '401':
+          description: No live session; a presented `ngr_session` is cleared
+          headers:
+            WWW-Authenticate: { schema: { type: string }, description: '`Ngr-Session`' }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: The caller can read no job of this ID (one document for every reason)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '405':
+          description: A method other than GET or HEAD
+          headers:
+            Allow: { schema: { type: string }, description: '`GET,HEAD`' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 
   /v1/jobs/{jobId}/on-site-approval-token:
     post:

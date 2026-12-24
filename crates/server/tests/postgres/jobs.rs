@@ -691,8 +691,11 @@ async fn an_acquire_job_is_stored_signed_and_answered_with_its_state() {
     assert_eq!(r.status, 202, "{} {}", r.head, r.body);
     assert_eq!(r.header("cache-control"), Some("no-store"));
     assert_eq!(r.header("content-type"), Some("application/json"));
-    assert!(r.header("location").is_none());
     let id = job_id(&r);
+    assert_eq!(
+        r.header("location"),
+        Some(format!("/api/v1/jobs/{id}").as_str())
+    );
     assert_eq!(
         json(&r),
         json!({

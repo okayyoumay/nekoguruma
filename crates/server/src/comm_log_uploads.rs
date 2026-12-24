@@ -52,7 +52,7 @@ use crate::audit;
 use crate::comm_log_requests::{self, RequestState, Written};
 use crate::db;
 use crate::health::may_log;
-use crate::jobs::{JobError, hex, length_prefix, parse_digest, put_once, put_text};
+use crate::jobs::{JobError, hex, length_prefix, no_such_job, parse_digest, put_once, put_text};
 use crate::operator_session::SessionOperator;
 use crate::problem::Problem;
 use crate::register::{bounded_body_within, is_json};
@@ -573,7 +573,7 @@ impl Inner {
                 Problem::new(StatusCode::FORBIDDEN, "Not permitted to request a log")
                     .into_response()
             }
-            Stop::NoSuchJob => Problem::new(StatusCode::NOT_FOUND, "No such job").into_response(),
+            Stop::NoSuchJob => no_such_job().into_response(),
             Stop::Undecodable => {
                 self.warn(
                     Warning::Internal,

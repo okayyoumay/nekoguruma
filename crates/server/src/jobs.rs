@@ -1,7 +1,13 @@
-//! `POST /api/v1/jobs`: the creation of a job (design 4.4, 5.1, 12; ADR-477). The delivery of the
-//! stored instruction is the queue's ([`crate::job_queue`]).
+//! `POST /api/v1/jobs`: the creation of a job (design 4.4, 5.1, 12; ADR-477), and
+//! `GET /api/v1/jobs/{jobId}`: reading it back (design 6.8). The delivery of the stored
+//! instruction is the queue's ([`crate::job_queue`]).
 //!
-//! A request is judged in this order, and the first step that applies answers: the request guard
+//! A creation answers with the job and its `Location`. A read needs the operator session and no
+//! role: the job is read by an operator of its tenant whom the allow-list of its agent names,
+//! whether or not the agent is revoked. Every other job, and an ID that is not one, is the same
+//! 404. The answer is the creation's `Job` document, and nothing is written.
+//!
+//! A creation request is judged in this order, and the first step that applies answers: the request guard
 //! (before routing), the method (405), the session layer (403 for the Origin, 401, 503, 500), the
 //! body (at most [`MAX_BODY`] bytes, 413; within 5 seconds, 408; broken, 400), the Content-Type,
 //! the idempotency key and the shape of the JSON (400, with no database access), then one
@@ -24,7 +30,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::{Extension, Request, State};
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Extension, Path, Request, State};
 use axum::http::header::{self, HeaderMap};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -43,12 +50,14 @@ use crate::audit;
 use crate::db;
 use crate::health::may_log;
 use crate::instruction_key::InstructionKey;
-use crate::operator_session::SessionOperator;
-use crate::problem::Problem;
+use crate::operator_session::{SessionOperator, ok_json};
+use crate::problem::{Problem, database_failure};
 use crate::register::{bounded_body_within, is_json};
 
 /// The route's path.
 pub const PATH: &str = "/api/v1/jobs";
+/// The path of one job's read; a creation's `Location` is this path with the job's ID.
+pub const JOB_PATH: &str = "/api/v1/jobs/{jobId}";
 /// The largest body accepted, in bytes; exactly this many pass.
 pub const MAX_BODY: usize = 16 * 1024;
 /// The longest idempotency key, in bytes.
@@ -654,6 +663,8 @@ struct Inner {
     pool: PgPool,
     key: Arc<InstructionKey>,
     gates: Gates,
+    /// The log gates of the read: unavailable, then internal.
+    read_gates: [Mutex<Option<Instant>>; 2],
 }
 
 impl Jobs {
@@ -664,6 +675,7 @@ impl Jobs {
             gates: Gates {
                 slots: std::array::from_fn(|_| Mutex::new(None)),
             },
+            read_gates: std::array::from_fn(|_| Mutex::new(None)),
         }))
     }
 }
@@ -823,13 +835,75 @@ fn unavailable() -> Response {
 
 fn accepted(job: &Stored) -> Response {
     let mut response = (StatusCode::ACCEPTED, Json(job.document())).into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let location = format!("{PATH}/{}", job.id);
+    let location = HeaderValue::from_str(&location).unwrap_or_else(|error| {
+        panic!("a stored job ID is a UUID's text, so {location:?} is a header value: {error}")
+    });
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::LOCATION, location);
     response
 }
 
+/// The 404 of the operator routes that name a job by ID. It does not say why there is none.
+pub(crate) fn no_such_job() -> Problem {
+    Problem::new(StatusCode::NOT_FOUND, "No such job")
+}
+
+/// `GET /api/v1/jobs/{jobId}`: 200 with the `Job`, or [`no_such_job`].
+pub async fn read(
+    State(jobs): State<Jobs>,
+    Extension(operator): Extension<SessionOperator>,
+    job_id: Result<Path<String>, PathRejection>,
+) -> Response {
+    let inner = &*jobs.0;
+    // A segment that does not decode as text is no job's ID either.
+    let Ok(Path(job_id)) = job_id else {
+        return no_such_job().into_response();
+    };
+    match inner.read_for(&operator, &job_id).await {
+        Ok(Some(job)) => ok_json(job.document()),
+        Ok(None) => no_such_job().into_response(),
+        Err(error) => database_failure(
+            &error,
+            "job read",
+            ["Job unavailable", "The request failed"],
+            inner.read_gates.each_ref(),
+            Instant::now(),
+            LOG_EVERY,
+        )
+        .into_response(),
+    }
+}
+
 impl Inner {
+    /// The job `job_id` as `operator` may read it: of the operator's tenant, with an agent of
+    /// that tenant whose allow-list names the operator. An ID that is not a canonical UUID asks
+    /// the database nothing.
+    async fn read_for(
+        &self,
+        operator: &SessionOperator,
+        job_id: &str,
+    ) -> Result<Option<Stored>, sqlx::Error> {
+        if !is_canonical_uuid(job_id) {
+            return Ok(None);
+        }
+        let mut tx = self.pool.begin().await?;
+        db::statement_timeouts(&mut tx).await?;
+        let row: Option<StoredRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {JOB_COLUMNS} FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid \
+               AND EXISTS (SELECT 1 FROM agents a WHERE a.id = jobs.agent_id \
+                   AND a.tenant_id = jobs.tenant_id AND {})",
+            db::on_allow_list!("a.tenant_id", "a.id", "$3::uuid")
+        )))
+        .bind(&operator.tenant_id)
+        .bind(job_id)
+        .bind(&operator.operator_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        Ok(row.map(Stored::from))
+    }
+
     /// The transaction (step 7 of the order). Read committed is stated, not assumed: the
     /// re-read after a lost insert must see the winner's row. Any early return drops the
     /// transaction, which rolls back.

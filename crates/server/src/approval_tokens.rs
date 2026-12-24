@@ -26,7 +26,7 @@ use sqlx::PgPool;
 use crate::db;
 use crate::health::may_log;
 use crate::instruction_key::InstructionKey;
-use crate::jobs::JobError;
+use crate::jobs::{JobError, no_such_job};
 use crate::operator_session::SessionOperator;
 use crate::problem::Problem;
 
@@ -174,7 +174,7 @@ impl Inner {
     /// The answer of a request that got no token.
     fn stopped(&self, operator: &SessionOperator, stop: Stop) -> Response {
         let problem = match stop {
-            Stop::NoSuchJob => Problem::new(StatusCode::NOT_FOUND, "No such job"),
+            Stop::NoSuchJob => no_such_job(),
             Stop::NotAllowed => {
                 if self.may_log(Gate::NotAllowed) {
                     tracing::warn!(

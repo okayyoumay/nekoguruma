@@ -183,6 +183,13 @@ async fn a_configured_ui_directory_is_served() {
     let r = exchange(s.addr, &request("HEAD", "/", &[s.host()])).await;
     assert_eq!(r.status, 200, "{}", r.head);
     assert_eq!(r.body, "");
+    let length = "<!doctype html>ui".len().to_string();
+    assert_eq!(
+        r.header("content-length"),
+        Some(length.as_str()),
+        "{}",
+        r.head
+    );
     s.finish().await;
 }
 

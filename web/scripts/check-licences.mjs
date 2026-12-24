@@ -1,7 +1,9 @@
 // Checks that every package in package-lock.json, development dependencies included, has a
 // licence that the allow-list of the repository's deny.toml satisfies (ADR-509's policy), or is
-// a development-only package that licence-exceptions.json names with its licence (ADR-566 item 8).
-import { readFileSync } from 'node:fs';
+// a development-only package that licence-exceptions.json names with its licence and that no file
+// under src/ imports, so that it is a build tool and no part of the built UI (ADR-566 item 8).
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /** The `allow` array of the `[licenses]` table of a deny.toml. */
@@ -72,7 +74,7 @@ function matches(pattern, name) {
  * The failures of a version 3 lockfile: each entry whose licence is missing or not satisfied and
  * that no exception covers, and each exception that covers no entry. An exception covers only a
  * development-only entry (`dev: true`) whose package name it matches and whose licence string is
- * exactly the exception's, so nothing it covers can be in what the UI ships.
+ * exactly the exception's.
  */
 export function refused(lockfile, allowed, exceptions = []) {
   if (lockfile.lockfileVersion !== 3 || !lockfile.packages) {
@@ -101,13 +103,52 @@ export function refused(lockfile, allowed, exceptions = []) {
   return failures;
 }
 
+// A quoted specifier after `from`, `import` or `import(`, block comments between them included.
+// It reads the text, not the syntax tree, so it also sees an import written in a comment.
+const IMPORT =
+  /\b(?:from|import)(?:\s|\/\*[\s\S]*?\*\/)*(?:\((?:\s|\/\*[\s\S]*?\*\/)*|url\(\s*)?(['"`])([^'"`\n]+)\1/g;
+
+/** The package a module specifier names, or `undefined` for a path. */
+function packageOf(specifier) {
+  const nested = specifier.lastIndexOf('node_modules/');
+  const bare = nested === -1 ? specifier : specifier.slice(nested + 'node_modules/'.length);
+  if (/^[./]/.test(bare)) return undefined;
+  const segments = bare.replace(/\?.*$/, '').split('/');
+  return segments.slice(0, bare.startsWith('@') ? 2 : 1).join('/');
+}
+
+/**
+ * The failures of the UI's sources, given as `{ path, text }`: each import of a package that an
+ * exception covers by name, whichever of its subpaths it names. Vite bundles what the sources
+ * import, a development dependency too.
+ */
+export function imported(sources, exceptions) {
+  return sources.flatMap(({ path, text }) =>
+    [...text.matchAll(IMPORT)]
+      .map((match) => packageOf(match[2]))
+      .filter((name) => name && exceptions.some((exception) => matches(exception.name, name)))
+      .map((name) => `${path} imports ${name}, which a licence exception covers`),
+  );
+}
+
+/** Every file below `directory`, as `imported` takes them. */
+export function sourcesBelow(directory) {
+  return readdirSync(directory, { recursive: true })
+    .map((name) => join(directory, name))
+    .filter((path) => statSync(path).isFile())
+    .map((path) => ({ path, text: readFileSync(path, 'utf8') }));
+}
+
 function main() {
   const read = (path) => readFileSync(fileURLToPath(new URL(path, import.meta.url)), 'utf8');
   const lockfile = JSON.parse(read('../package-lock.json'));
   const { exceptions } = JSON.parse(read('../licence-exceptions.json'));
-  const failures = refused(lockfile, allowList(read('../../deny.toml')), exceptions);
+  const failures = [
+    ...refused(lockfile, allowList(read('../../deny.toml')), exceptions),
+    ...imported(sourcesBelow(fileURLToPath(new URL('../src', import.meta.url))), exceptions),
+  ];
   if (failures.length > 0) {
-    console.error(`${failures.length} package(s) with a licence deny.toml does not allow:`);
+    console.error(`${failures.length} licence failure(s) against deny.toml's allow-list:`);
     for (const failure of failures) console.error(`  ${failure}`);
     process.exitCode = 1;
   } else {

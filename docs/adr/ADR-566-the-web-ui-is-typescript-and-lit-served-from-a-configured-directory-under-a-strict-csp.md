@@ -53,12 +53,17 @@ Several things follow from these constraints.
    - The server refuses to start when the directory cannot be served whole: when it is missing,
      holds a link or another non-regular entry, has no top-level `index.html`, or exceeds a
      size limit.
+   - The directory must be writable only by accounts trusted with the server: whoever can write
+     it can serve any script to operators at the next start. The load refuses a link even when
+     one is swapped in while it reads: a file is checked on the handle it is read from, and a
+     directory is checked again once it is read. A writer that swaps a directory and swaps it
+     back between those checks is not detected.
    - It answers GET and HEAD outside `/api/` from the loaded files. The server's host rules
      cover these paths as they cover the API.
    - Without `[ui]` the server serves no UI; embedding the reference UI is item 6.
 5. **Response headers.** Every UI response carries:
-   - a Content Security Policy that allows scripts, styles, images, fonts and connections from
-     the server's own origin only, and allows no framing, no `<base>` and no form target
+   - a Content Security Policy that allows scripts, styles, images, fonts, connections,
+     manifests and media from the server's own origin only, and allows no framing, no `<base>` and no form target
      outside the origin;
    - `X-Content-Type-Options: nosniff`;
    - `Referrer-Policy: no-referrer`.
@@ -76,18 +81,21 @@ Several things follow from these constraints.
    `web/e2e/`.
    - They run against a real server: `ngr-e2e-server` of `ngr-server-harness` starts PostgreSQL,
      the pinned RustFS and `ngr-server` with the built UI, and creates one operator.
-   - CI's `web-e2e` job runs them on Linux. It runs on pull requests that change `web/`, the
-     server, the harness, `api/`, `Cargo.lock`, `deny.toml` or `ci.yml`, and on every push to
-     main.
+   - CI's `web-e2e` job runs them on Linux. It runs on pull requests that change `web/`,
+     `crates/`, `api/`, `Cargo.lock`, `deny.toml`, `scripts/fetch-rustfs.sh` or `ci.yml`, and on
+     every push to main. A pull request that changes only `web/`, documentation, `work/` or
+     `.claude/` skips the Rust build jobs.
 8. **npm dependencies.**
    - Dependabot updates them weekly, with the cooldown of the other ecosystems and without
      auto-merge.
    - `web-e2e` checks every package in `package-lock.json` against the licence allow-list of
      `deny.toml`, so one list governs both ecosystems.
    - `web/licence-exceptions.json` lists the exceptions, each with its reason. An exception
-     covers only a development-only package whose licence string it names exactly. That keeps
-     whatever it covers out of the built UI. An exception that no longer covers any package
-     fails the check.
+     covers only a development-only package whose licence string it names exactly and that the
+     UI's sources (`web/src`) do not import, so it is a build tool and not part of the built UI.
+     Being development-only is not enough, since Vite bundles a development dependency that the
+     sources import. An import of a covered package, and an exception that no longer covers any
+     package, fail the check.
    - The first exception is MPL-2.0 for `lightningcss` and its platform binaries. They are the
      CSS transformer that the current Vite requires, and they run only during the build.
 

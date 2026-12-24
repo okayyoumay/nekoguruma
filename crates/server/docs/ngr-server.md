@@ -514,14 +514,20 @@ name and the owner are never logged, and a database error is logged as its SQLST
 
 **At start.** Before it connects to anything, the server reads the whole directory into memory,
 subdirectories included, and serves from there: a request never reaches the file system, and a
-change on disk takes effect at the next start. The start fails, naming the path and the cause,
+change on disk takes effect at the next start. The directory must be writable only by accounts
+trusted with the server, since whoever can write it can serve any script to operators. The load
+refuses a link even when one is swapped in while it reads: a file is opened without following a
+link and checked on the handle it is read from, and a directory is checked again once it is read.
+A writer that swaps a directory and swaps it back between those checks is not detected, and on
+Windows neither is a directory replaced by another directory. The start fails, naming the path and the cause,
 when:
 
 - the directory is missing, unreadable or not a directory (`dir` itself may be a link to one);
 - it holds a link or another entry that is neither a regular file nor a directory;
 - a name in it is not UTF-8, or holds a space, a control character, `\`, `?`, `#` or `%`;
 - it has no `index.html` at its top;
-- its files together hold more than 64 MiB (`ui::MAX_TOTAL_BYTES`).
+- its files together hold more than 64 MiB (`ui::MAX_TOTAL_BYTES`);
+- a directory is found to have been replaced while it was read.
 
 **Routing.** The request path is percent-decoded once, and the query is ignored. `GET` and `HEAD`
 of a path that names a file answer with it (`HEAD` without the body); `/` and a path ending in
@@ -533,22 +539,27 @@ under `/api/` belong to the API: the UI files never answer there.
 
 **Content types** come from the file name's extension, ignoring case: `.html`, `.js` and `.mjs`
 (`text/javascript`), `.css`, `.json` and `.map` (`application/json`), `.svg` and `.txt`, each
-with `charset=utf-8`; `.png`, `.ico` and `.woff2`; anything else is `application/octet-stream`.
+with `charset=utf-8`; `.png`, `.jpg` and `.jpeg`, `.gif`, `.webp`, `.ico`, `.webmanifest`
+(`application/manifest+json`), `.wasm`, `.woff` and `.woff2`; anything else is
+`application/octet-stream`.
 
-**Headers.** Every answer to a path outside `/api/`, the 404 and the 405 included, carries:
+**Headers.** Every answer of the UI files' handler to a path outside `/api/`, its 404 and 405
+included, carries:
 
 ```text
 Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self';
-    font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+    font-src 'self'; connect-src 'self'; manifest-src 'self'; media-src 'self'; base-uri 'none';
+    form-action 'self'; frame-ancestors 'none'
 X-Content-Type-Options: nosniff
 Referrer-Policy: no-referrer
 ```
 
 (the policy is one header line). A file also carries `Cache-Control: no-cache`; the problem
 documents carry `no-store` as everywhere. Inline scripts and styles do not run, so the UI's
-build must emit them as files. The API's answers carry `X-Content-Type-Options: nosniff`, as do
-the request guard's, but none of the other UI headers. The request guard below covers the UI's
-paths like every other.
+build must emit them as files. The request guard below covers the UI's paths like every other,
+and it answers before the handler: its 307, 421, 400 and 403 answers carry
+`X-Content-Type-Options: nosniff` and neither the policy nor `Referrer-Policy`, on a UI path too.
+The API's answers likewise carry `nosniff` and none of the other UI headers.
 
 ## The request guard
 

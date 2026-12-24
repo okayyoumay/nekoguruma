@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { allowList, refused, satisfies } from './check-licences.mjs';
+import { allowList, imported, refused, satisfies, sourcesBelow } from './check-licences.mjs';
 
 const allowed = new Set(['MIT', 'ISC', 'Apache-2.0 WITH LLVM-exception']);
 
@@ -97,4 +100,46 @@ test('an exception that covers nothing fails, so a stale one is noticed', () => 
   assert.deepEqual(refused(lockfile, allowed, [{ name: 'gone', licence: 'MPL-2.0' }]), [
     'exception gone (MPL-2.0) covers no package',
   ]);
+});
+
+const excepted = [{ name: 'tool' }, { name: 'tool-*' }, { name: '@scope/tool' }];
+
+test('a source that imports an excepted package fails, however it imports it', () => {
+  for (const [text, name] of [
+    ["import { transform } from 'tool';", 'tool'],
+    ["import {\n  a,\n  b,\n} from\n  \"tool\";", 'tool'],
+    ["import 'tool/styles.css';", 'tool'],
+    ["export * from 'tool-linux-x64';", 'tool-linux-x64'],
+    ["const t = await import('tool');", 'tool'],
+    ['const t = await import(/* @vite-ignore */ `tool/${part}`);', 'tool'],
+    ["import x from '@scope/tool/sub?raw';", '@scope/tool'],
+    ["import x from '../node_modules/tool/index.js';", 'tool'],
+    ["@import 'tool/all.css';", 'tool'],
+  ]) {
+    assert.deepEqual(
+      imported([{ path: 'src/a.ts', text }], excepted),
+      [`src/a.ts imports ${name}, which a licence exception covers`],
+      text,
+    );
+  }
+});
+
+test('other imports and other mentions of the name pass', () => {
+  const text = `
+    import { LitElement } from 'lit';
+    import './tool';
+    import x from '../tool';
+    import y from 'toolbox';
+    import z from '@scope/other';
+    const label = 'tool';
+  `;
+  assert.deepEqual(imported([{ path: 'src/a.ts', text }], excepted), []);
+});
+
+test('the sources are every file below the directory', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'ngr-licences-'));
+  t.after(() => rmSync(directory, { recursive: true }));
+  mkdirSync(join(directory, 'deep'));
+  writeFileSync(join(directory, 'deep', 'b.ts'), "import 'tool';");
+  assert.equal(imported(sourcesBelow(directory), excepted).length, 1);
 });

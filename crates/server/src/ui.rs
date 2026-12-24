@@ -17,11 +17,11 @@ use crate::problem::Problem;
 /// The most the files of a UI directory may hold together.
 pub const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
-/// The Content-Security-Policy of every answer to a UI path: scripts, styles, images, fonts and
-/// connections from the server's own origin only, and no framing (ADR-566).
+/// The Content-Security-Policy of every answer to a UI path: scripts, styles, images, fonts,
+/// connections, manifests and media from the server's own origin only, and no framing (ADR-566).
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; \
-                   font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; \
-                   frame-ancestors 'none'";
+                   font-src 'self'; connect-src 'self'; manifest-src 'self'; media-src 'self'; \
+                   base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 /// The file served for `/` and for a path that ends in `/`.
 const INDEX: &str = "index.html";
@@ -39,6 +39,8 @@ pub enum UiError {
     NotADirectory { path: PathBuf },
     #[error("the UI directory holds {}, which is neither a regular file nor a directory", path.display())]
     NotRegular { path: PathBuf },
+    #[error("{} in the UI directory was replaced while it was read", path.display())]
+    Changed { path: PathBuf },
     #[error(
         "the UI directory holds {}, whose name is not UTF-8 or cannot be a URL path segment \
          (no spaces, control characters, `\\`, `?`, `#` or `%`)",
@@ -72,7 +74,8 @@ impl std::fmt::Debug for UiFiles {
 
 impl UiFiles {
     /// Reads every file below `dir`. `dir` itself may be a link to a directory; a link below it
-    /// is refused, as is anything else that is neither a regular file nor a directory.
+    /// is refused, as is anything else that is neither a regular file nor a directory. A file is
+    /// checked on the handle it is read from; a directory is checked again once it is read.
     pub fn load(dir: &Path) -> Result<UiFiles, UiError> {
         UiFiles::load_within(dir, MAX_TOTAL_BYTES)
     }
@@ -82,16 +85,18 @@ impl UiFiles {
             let path = path.to_owned();
             move |source| UiError::Read { path, source }
         };
-        if !std::fs::metadata(dir).map_err(read_error(dir))?.is_dir() {
+        let root = std::fs::metadata(dir).map_err(read_error(dir))?;
+        if !root.is_dir() {
             return Err(UiError::NotADirectory {
                 path: dir.to_owned(),
             });
         }
         let mut files = HashMap::new();
         let mut total = 0u64;
-        // The directories still to read, each with the URL prefix of its entries.
-        let mut pending = vec![(dir.to_owned(), String::new())];
-        while let Some((directory, prefix)) = pending.pop() {
+        // The directories still to read, each with the URL prefix of its entries and what it was
+        // when it was found.
+        let mut pending = vec![(dir.to_owned(), String::new(), root)];
+        while let Some((directory, prefix, seen)) = pending.pop() {
             for entry in std::fs::read_dir(&directory).map_err(read_error(&directory))? {
                 let entry = entry.map_err(read_error(&directory))?;
                 let path = entry.path();
@@ -106,14 +111,18 @@ impl UiFiles {
                 };
                 let key = format!("{prefix}{name}");
                 if kind.is_dir() {
-                    pending.push((path, format!("{key}/")));
+                    let seen = entry.metadata().map_err(read_error(&path))?;
+                    pending.push((path, format!("{key}/"), seen));
                     continue;
                 }
+                let Some(file) = open_regular(&path).map_err(read_error(&path))? else {
+                    return Err(UiError::NotRegular { path });
+                };
                 let mut body = Vec::new();
                 // One byte past what is left shows that the limit is passed, without reading
                 // the whole of a large file.
-                std::fs::File::open(&path)
-                    .and_then(|file| file.take(limit - total + 1).read_to_end(&mut body))
+                file.take(limit - total + 1)
+                    .read_to_end(&mut body)
                     .map_err(read_error(&path))?;
                 total += body.len() as u64;
                 if total > limit {
@@ -130,6 +139,13 @@ impl UiFiles {
                         body: body.into(),
                     },
                 );
+            }
+            // The entries and files above were reached through the directory's name. Only the
+            // top directory, `dir` itself, may be a link.
+            if !same_directory(&directory, &seen, prefix.is_empty())
+                .map_err(read_error(&directory))?
+            {
+                return Err(UiError::Changed { path: directory });
             }
         }
         if !files.contains_key(INDEX) {
@@ -154,12 +170,15 @@ impl UiFiles {
     /// Answers a request whose path no route serves. A path under `/api` is the API's and gets
     /// the API's 404; every other answer carries the UI's security headers.
     pub(crate) fn respond(&self, method: &Method, uri: &Uri) -> Response {
+        // Asked of the decoded bytes, so that a path under `/api` that `decode` refuses is
+        // still the API's.
+        let bytes: std::borrow::Cow<'_, [u8]> = percent_decode_str(uri.path()).into();
+        if *bytes == *b"/api" || bytes.starts_with(b"/api/") {
+            return not_found();
+        }
         let Some(path) = decode(uri.path()) else {
             return secured(not_found());
         };
-        if path == "/api" || path.starts_with("/api/") {
-            return not_found();
-        }
         if method != Method::GET && method != Method::HEAD {
             let mut response =
                 Problem::new(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed").into_response();
@@ -186,6 +205,78 @@ impl UiFiles {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         secured(response)
     }
+}
+
+/// Opens the regular file at `path` for reading, without following a link there and without
+/// waiting for the writer of a FIFO. `None` when `path` is a link or what opened is not a
+/// regular file.
+#[cfg(unix)]
+fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    let file = match opened {
+        Ok(file) => file,
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(file.metadata()?.is_file().then_some(file))
+}
+
+/// Opens the regular file at `path` for reading, without following a reparse point there.
+/// `None` when what opened is a reparse point or not a regular file.
+#[cfg(windows)]
+fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `CreateFileW`'s flag that opens a reparse point itself instead of its target.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    Ok((metadata.is_file() && !is_reparse_point(&metadata)).then_some(file))
+}
+
+#[cfg(windows)]
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Whether `path` names the directory that `seen` describes, and, unless `follow`, names it
+/// itself and not through a link there.
+#[cfg(unix)]
+fn same_directory(path: &Path, seen: &std::fs::Metadata, follow: bool) -> std::io::Result<bool> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let no_follow = if follow { 0 } else { libc::O_NOFOLLOW };
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | no_follow)
+        .open(path);
+    let now = match opened {
+        Ok(directory) => directory.metadata()?,
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    Ok((now.dev(), now.ino()) == (seen.dev(), seen.ino()))
+}
+
+/// Whether `path` names a directory, and, unless `follow`, is not a reparse point. The standard
+/// library gives no stable file identity on Windows, so a directory replaced by another
+/// directory is not told apart from the one that was found.
+#[cfg(windows)]
+fn same_directory(path: &Path, _seen: &std::fs::Metadata, follow: bool) -> std::io::Result<bool> {
+    if follow {
+        return Ok(std::fs::metadata(path)?.is_dir());
+    }
+    let now = std::fs::symlink_metadata(path)?;
+    Ok(now.is_dir() && !is_reparse_point(&now))
 }
 
 /// The API's answer to a path that nothing serves.
@@ -234,6 +325,12 @@ fn content_type(name: &str) -> &'static str {
         Some("svg") => "image/svg+xml; charset=utf-8",
         Some("txt") => "text/plain; charset=utf-8",
         Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("webmanifest") => "application/manifest+json",
+        Some("wasm") => "application/wasm",
+        Some("woff") => "font/woff",
         Some("ico") => "image/x-icon",
         Some("woff2") => "font/woff2",
         _ => "application/octet-stream",
@@ -259,6 +356,8 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("assets/sub")).unwrap();
         std::fs::write(dir.path().join("assets/app.js"), "export{}").unwrap();
         std::fs::write(dir.path().join("assets/sub/index.html"), "sub").unwrap();
+        std::fs::write(dir.path().join("app.webmanifest"), "{}").unwrap();
+        std::fs::write(dir.path().join("assets/module.WASM"), "wasm").unwrap();
         dir
     }
 
@@ -342,6 +441,9 @@ mod tests {
                 b"export{}",
             ),
             ("/assets/sub/", "text/html; charset=utf-8", b"sub"),
+            // A browser installs a manifest and compiles a module only under these types.
+            ("/app.webmanifest", "application/manifest+json", b"{}"),
+            ("/assets/module.WASM", "application/wasm", b"wasm"),
         ] {
             let (response, got) = send(&app, "GET", path).await;
             assert_eq!(response.status(), StatusCode::OK, "{path}");
@@ -427,6 +529,8 @@ mod tests {
             ("GET", "/api/x"),
             ("GET", "/%61pi/x"),
             ("GET", "/api"),
+            ("GET", "/api/%ff"),
+            ("GET", "/api/v1/%2e%2e/x"),
         ] {
             let (response, _) = send(&app, method, path).await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
@@ -534,6 +638,75 @@ mod tests {
             UiFiles::load(dir.path()),
             Err(UiError::NotRegular { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo: {status}");
+    }
+
+    /// What an entry may have become between its listing and its open: none of it is read, and
+    /// the FIFO, which has no writer, does not hold the open up.
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_link_a_fifo_or_a_directory_gives_no_file() {
+        let dir = ui_dir();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("index.html", &link).unwrap();
+        let fifo = dir.path().join("fifo");
+        make_fifo(&fifo);
+        for path in [link, fifo, dir.path().join("assets")] {
+            assert!(open_regular(&path).unwrap().is_none(), "{}", path.display());
+        }
+        assert!(
+            open_regular(&dir.path().join("index.html"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_the_directory_is_refused() {
+        let dir = ui_dir();
+        make_fifo(&dir.path().join("fifo"));
+        assert!(matches!(
+            UiFiles::load(dir.path()),
+            Err(UiError::NotRegular { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_replaced_after_it_was_found_is_told_apart() {
+        let dir = ui_dir();
+        let assets = dir.path().join("assets");
+        let seen = std::fs::symlink_metadata(&assets).unwrap();
+        assert!(same_directory(&assets, &seen, false).unwrap());
+
+        let moved = dir.path().join("moved");
+        std::fs::rename(&assets, &moved).unwrap();
+        // A link, even one that leads to the directory that was found.
+        std::os::unix::fs::symlink(&moved, &assets).unwrap();
+        assert!(!same_directory(&assets, &seen, false).unwrap());
+
+        std::fs::remove_file(&assets).unwrap();
+        std::fs::create_dir(&assets).unwrap();
+        assert!(!same_directory(&assets, &seen, false).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_directory_itself_may_be_a_link() {
+        let dir = ui_dir();
+        let parent = tempfile::tempdir().unwrap();
+        let link = parent.path().join("current");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        UiFiles::load(&link).unwrap();
     }
 
     #[cfg(unix)]

@@ -14,7 +14,7 @@ Node 22.12 or later. Run them in this directory.
 | `npm ci` | Install the locked dependencies |
 | `npm run check` | Type-check |
 | `npm run build` | Type-check, then build into `dist/` |
-| `npm run licences` | Check every package's licence against the allow-list in `../deny.toml`; `licence-exceptions.json` lists the development-only packages allowed otherwise, each with its reason (ADR-566 item 8) |
+| `npm run licences` | Check every package's licence against the allow-list in `../deny.toml`; `licence-exceptions.json` lists the development-only packages allowed otherwise, which `src/` must not import, each with its reason (ADR-566 item 8) |
 | `npm run test:licences` | Tests of the licence check |
 | `npm run e2e` | Run the Playwright tests (below) |
 
@@ -22,8 +22,8 @@ Dependencies are pinned to exact versions.
 
 ## Content-Security-Policy
 
-The server sends a policy that allows scripts, styles, images, fonts and connections from its own
-origin only. The UI therefore has no inline script, no inline style (neither a `<style>` element
+The server sends a policy that allows scripts, styles, images, fonts, connections, manifests and
+media from its own origin only. The UI therefore has no inline script, no inline style (neither a `<style>` element
 nor a `style` attribute) and no `data:` URL. Components style their shadow roots with Lit's
 `css`, which uses constructed stylesheets; page styles are in `src/style.css`. The build settings
 that keep the output this way are in `vite.config.ts`.
@@ -48,6 +48,10 @@ PostgreSQL and object server. You need:
 - Chromium: `npx playwright install chromium`
 
 Then `npm run e2e`. The server listens on `127.0.0.1:18099`.
+
+The runner's cleanup relies on SIGTERM, which Playwright does not send on Windows (it ends the
+processes with `taskkill /F`), so a local run on Windows may leave PostgreSQL running. CI runs
+these tests on Linux.
 
 | Variable | Use |
 |---|---|

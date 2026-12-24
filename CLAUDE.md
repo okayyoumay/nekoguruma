@@ -281,9 +281,10 @@ only; check a change to the IR or to `fuzz/` locally with the commands there. Th
 (`rustup toolchain install nightly --component miri`). `core-linux` runs `iso22900`'s tests a second time with its `serialized-calls` feature (ADR-517),
 and `worker-check` type-checks the feature for the six worker targets. `core-linux` checks on
 every pull request that `fuzz/Cargo.lock` is current (`cargo metadata --locked`), since the fuzz
-seeds depend on this workspace's crates. On pull requests that change only documentation, `work/` or `.claude/`, the
-`changes` job in `ci.yml` skips the build jobs, which then count as passed required checks;
-`repo-checks.yml` always runs. CodeQL (`codeql.yml`, ADR-283) skips the same changes. Do not run cross-target builds locally unless asked; CI covers
+seeds depend on this workspace's crates. On pull requests that change only documentation, `work/`, `.claude/` or `web/`, the
+`changes` job in `ci.yml` skips the Rust build jobs, which then count as passed required checks;
+`repo-checks.yml` always runs. CodeQL (`codeql.yml`, ADR-283) skips the same changes except
+`web/`. Do not run cross-target builds locally unless asked; CI covers
 them. One exception: before pushing a change to `cfg(unix)`, `cfg(windows)` or other
 platform-specific code, type-check the workspace for Windows, which needs no linker or wine and
 catches the dead code and unused `mut` that only a Windows build sees. The TLS provider's C code
@@ -334,8 +335,8 @@ commands (`web/README.md`): `npm ci`, `npm run build`, `npm run licences` (every
 licence against `deny.toml`'s allow-list) and `npm run e2e`, the Playwright tests in Chromium
 against a real server that `ngr-e2e-server` (`ngr-server-harness`) starts with PostgreSQL, RustFS
 and the built UI. The `web-e2e` job of `ci.yml` runs them on pull requests that change `web/`,
-the server, the harness, `api/`, `Cargo.lock`, `deny.toml` or `ci.yml`, and on every push to
-main. The Rust build does not need npm.
+`crates/`, `api/`, `Cargo.lock`, `deny.toml`, `scripts/fetch-rustfs.sh` or `ci.yml`, and on
+every push to main. The Rust build does not need npm.
 
 `dependabot-auto-merge.yml` turns on GitHub auto-merge (squash) for Dependabot's grouped Cargo
 minor/patch pull request only, so it merges once the required checks pass (ADR-248). Dependabot's

@@ -31,8 +31,9 @@ permissions:
   contents: read
 
 jobs:
-  # Whether a pull request changes anything besides documentation, `work/` and `.claude/`
-  # (the same paths the push filter ignores). Always true outside pull requests. The jobs that
+  # Whether a pull request changes anything the Rust build jobs cover (`code`): anything besides
+  # documentation, `work/`, `.claude/` (the paths the push filter ignores) and the browser UI in
+  # web/, which web-e2e covers. Always true outside pull requests. The jobs that
   # depend on it run whenever it did not succeed (`always()`, so even when the run is cancelled
   # while it is still going), so a failed or cancelled filter can never turn the required checks
   # into skipped (and therefore passing) jobs.
@@ -64,7 +65,7 @@ jobs:
             exit 0
           fi
           files="$(git diff --name-only "$BASE" HEAD)"
-          if grep -qvE '(\.md$|^docs/|^work/|^\.claude/)' <<< "$files"; then
+          if grep -qvE '(\.md$|^docs/|^work/|^\.claude/|^web/)' <<< "$files"; then
             echo code=true >> "$GITHUB_OUTPUT"
           else
             echo code=false >> "$GITHUB_OUTPUT"
@@ -84,7 +85,7 @@ jobs:
           else
             echo iso22900=false >> "$GITHUB_OUTPUT"
           fi
-          if grep -qE '^(web|crates/server|crates/ngr-server-harness|api)/|^Cargo\.lock$|^deny\.toml$|^\.github/workflows/ci\.yml$' <<< "$files"; then
+          if grep -qE '^(web|crates|api)/|^Cargo\.lock$|^deny\.toml$|^scripts/fetch-rustfs\.sh$|^\.github/workflows/ci\.yml$' <<< "$files"; then
             echo web=true >> "$GITHUB_OUTPUT"
           else
             echo web=false >> "$GITHUB_OUTPUT"
@@ -194,8 +195,8 @@ jobs:
 
   # The browser UI in web/ (design 9.6): its dependencies' licences, its build, and its
   # Playwright tests in Chromium against a real server with PostgreSQL and RustFS. Runs on main
-  # and on pull requests that change web/, the server, its test harness, the API documents, the
-  # lockfile, deny.toml or this workflow. A failed test keeps its report and trace as an artifact.
+  # and on pull requests that change web/, a crate, the API documents, the lockfile, deny.toml,
+  # scripts/fetch-rustfs.sh or this workflow. A failed test keeps its report and trace as an artifact.
   web-e2e:
     needs: changes
     # A backstop if a step hangs (ADR-404).

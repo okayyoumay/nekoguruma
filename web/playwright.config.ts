@@ -41,8 +41,9 @@ export default defineConfig({
       `--ui-dir "${join(web, 'dist')}"`,
       `--port ${PORT}`,
     ].join(' '),
-    url: `${BASE_URL}/api/v1/health`,
-    reuseExistingServer: false,
+    // The line the program prints once the server answers and the operator exists. There is no
+    // `url` beside it: Playwright takes whichever of the two comes first.
+    wait: { stdout: /NGR_E2E_READY/ },
     // PostgreSQL and the object server start first.
     timeout: 120_000,
     stdout: 'pipe',

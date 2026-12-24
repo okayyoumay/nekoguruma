@@ -24,6 +24,9 @@ const DISPLAY_NAME: &str = "E2E Operator";
 const ROLE: &str = "viewer";
 /// How long the server may take to answer, its object server's start included.
 const START_LIMIT: Duration = Duration::from_secs(120);
+/// How long after the server's end a stop signal still explains it. A signal sent to the process
+/// group reaches the server too, which may end before this program has seen its own.
+const SIGNAL_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 struct Arguments {
@@ -140,10 +143,17 @@ async fn run(arguments: Arguments, password: String) -> Result<(), String> {
     let mut poll = tokio::time::interval(Duration::from_millis(200));
     loop {
         tokio::select! {
+            // A stop signal is looked at first, so that a server it ended is not reported.
+            biased;
             () = signals.next() => break,
             _ = &mut input => break,
             _ = poll.tick() => {
                 if let Some(status) = server.status() {
+                    // The server is reaped, so it is not signalled again; what else was started
+                    // stops as the values here are dropped.
+                    if tokio::time::timeout(SIGNAL_GRACE, signals.next()).await.is_ok() {
+                        return Ok(());
+                    }
                     return Err(format!("ngr-server ended by itself ({status})"));
                 }
             }

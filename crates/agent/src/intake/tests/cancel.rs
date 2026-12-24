@@ -1,7 +1,11 @@
 //! The operator's cancel (ADR-568): how a job ends from each place the agent holds it.
 
+use diag_ir::{FlashRecovery, RecoveryBoundaries, RecoveryRequired, RecoveryTiming, Vm};
+
 use super::on_site::{Token, actuator_test, assert_not_waiting, ran};
 use super::*;
+use crate::outbox::Step;
+use crate::restart::OnSiteReason;
 
 /// The intake's front over a worker the test drives itself.
 fn intake_over(rig: &Rig, worker: &Worker<crate::vci_shell::LaunchedWorkers>) -> JobIntake {
@@ -42,15 +46,13 @@ async fn cancellable_run(
 /// `standing` afterwards, and what was reported.
 async fn cancelled_run(
     standing: JournalStanding,
-    flash: bool,
     held: Duration,
 ) -> (Vec<(String, Option<String>)>, Duration) {
     let rig = Rig::new();
     let (worker, _stop) = rig.worker();
     let intake = intake_over(&rig, &worker);
     let key = held_job_one(&rig);
-    let (mut watched, _lock, job_cancel, first_step) = watch_of(&rig, 600);
-    watched.flash = flash;
+    let (watched, _lock, job_cancel, first_step) = watch_of(&worker, &key, 600);
     let begun = Instant::now();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -79,7 +81,7 @@ async fn cancelled_run(
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_run_is_waited_for_and_reported_cancelled() {
     let held = RUN_STOP_BOUND * 10;
-    let (events, took) = cancelled_run(JournalStanding::Clean, false, held).await;
+    let (events, took) = cancelled_run(JournalStanding::Clean, held).await;
     assert_eq!(
         events,
         vec![state("running", None), state("cancelled", None)]
@@ -87,14 +89,440 @@ async fn a_cancelled_run_is_waited_for_and_reported_cancelled() {
     assert!(took >= held, "the run was not cut short: {took:?}");
 }
 
-/// A cancelled job is not resumed: with a journal a resume would go on from it ends
-/// `cancelled`, or for a program with a flash plan it asks for someone at the vehicle.
+/// Which journal a run of a program with a flash plan left behind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Left {
+    /// A transfer had started: a restart would redo it.
+    InThePlan,
+    /// A checkpoint past the plan, which the run never entered.
+    PastThePlan,
+}
+
+/// A program with one flash plan over instructions 2 to 8, and two instructions after it.
+fn flashing_program() -> diag_ir::Program {
+    let mut code = vec![Op::Pop; 10];
+    code[3] = Op::RoutineControl { routine: 1, sub: 1 };
+    code[4] = Op::ServiceRequest { service: 0x34 };
+    code[5] = Op::FlashTransfer { block: 1 };
+    code[6] = Op::ServiceRequest { service: 0x37 };
+    code[7] = Op::RoutineControl { routine: 2, sub: 1 };
+    let mut program = program(code);
+    let source = diag_ir::Source::EcuService {
+        target: 0,
+        service_id: 1,
+        field_id: 1,
+    };
+    program.identity.hardware_part_number = Some(source);
+    program.identity.software_version = Some(source);
+    program.identity.vin = Some(source);
+    program.flash = vec![FlashRecovery {
+        target: 0,
+        flash_session: 1,
+        stage: 7,
+        max_resumes: 3,
+        recovery_required: RecoveryRequired::Never,
+        boundaries: RecoveryBoundaries {
+            entry_pc: 2,
+            erase_pc: 3,
+            transfer_exit_pc: 6,
+            post_transfer_end_pc: 8,
+        },
+        timing: RecoveryTiming {
+            session_timeout_millis: 5000,
+            teardown_margin_millis: 0,
+            ecu_startup_millis: 0,
+            confirmation_window_millis: 0,
+        },
+        version_read_retries: 0,
+        no_application: None,
+    }];
+    program
+}
+
+/// The journal of job 1 that leaves a run of [`flashing_program`] resumable.
+fn flashing_journal(dir: &std::path::Path, left: Left) {
+    let program = flashing_program();
+    let state_at = |pc: u32, steps: u64| {
+        let mut state = Vm::new(&program).state;
+        state.pc = pc;
+        state.steps = steps;
+        postcard::to_allocvec(&state).unwrap()
+    };
+    let vin = Vin::new("WDB12345678901234".to_owned());
+    let mut journal = Journal::create(
+        dir,
+        &key_of(1, 1),
+        Some(&vin),
+        None,
+        None,
+        &JobContent::Document([7; 32]),
+    )
+    .unwrap();
+    match left {
+        Left::InThePlan => {
+            journal
+                .commit_step(at(1, 1), Some(&state_at(2, 2)))
+                .unwrap();
+            journal.commit_step(at(2, 2), None).unwrap();
+            journal.commit_transfer_start(StageId(7), at(3, 3)).unwrap();
+        }
+        Left::PastThePlan => {
+            journal.commit_run_start(at(0, 0), &state_at(0, 0)).unwrap();
+            journal.commit_request(at(0, 0)).unwrap();
+            journal
+                .commit_checkpoint(at(1, 1), &state_at(8, 5))
+                .unwrap();
+        }
+    }
+}
+
+/// The standing of that journal as a run's end reads it.
+fn flashing_standing(dir: &std::path::Path) -> JournalStanding {
+    JournalStanding::read(dir, &key_of(1, 1), &flashing_program(), false)
+}
+
+/// Checks that job 1, cancelled with its journal `left`, ended as that calls for, and for the
+/// reason that does: an ending by the journal's own standing would read the same but for its
+/// detail.
+async fn assert_ends_by(rig: &Rig, left: Left) {
+    let (name, detail) = match left {
+        Left::InThePlan => (
+            "needsOnSiteRecovery",
+            Some("cancelled after the run reached a flash plan"),
+        ),
+        Left::PastThePlan => ("cancelled", None),
+    };
+    assert_eq!(rig.events(1).await, vec![state(name, None)], "{left:?}");
+    let texts = rig.outbox.texts_for_test().await;
+    let event: serde_json::Value = serde_json::from_str(texts.last().unwrap()).unwrap();
+    assert_eq!(event["detail"].as_str(), detail, "{left:?}");
+}
+
+/// The way to run a begun job whose journal stands as `standing`.
+fn begun(standing: JournalStanding) -> RunMode {
+    RunMode {
+        resume: true,
+        begun: true,
+        standing: Some(standing),
+        deadline: None,
+        attempt: None,
+    }
+}
+
+/// A cancelled job is not resumed. A run that a resume could go on from ends `cancelled`, or asks
+/// for someone at the vehicle when its journal had reached a flash plan. That the program has a
+/// plan is not enough.
 #[tokio::test(start_paused = true)]
-async fn a_cancelled_run_a_resume_could_go_on_from_ends() {
-    let (events, _) = cancelled_run(JournalStanding::Resumable, false, Duration::ZERO).await;
-    assert_eq!(events.last(), Some(&state("cancelled", None)));
-    let (events, _) = cancelled_run(JournalStanding::Resumable, true, Duration::ZERO).await;
-    assert_eq!(events.last(), Some(&state("needsOnSiteRecovery", None)));
+async fn a_cancelled_run_a_resume_could_go_on_from_ends_by_whether_it_reached_a_plan() {
+    for left in [Left::InThePlan, Left::PastThePlan] {
+        let rig = Rig::new();
+        let (worker, _stop) = rig.worker();
+        let key = held_job_one(&rig);
+        flashing_journal(&rig.journal, left);
+        intake_over(&rig, &worker).cancel(&job_id(1));
+        let (watched, ..) = watch_of(&worker, &key, 600);
+        let run = async {
+            Ok(ShellRun {
+                result: Err(JobError::Cancelled),
+                comm_log: CommLogStatus::None,
+                worker_end: WorkerEnd::Exited,
+            })
+        };
+        let dir = rig.journal.clone();
+        // The run ends before its first step, which a cancel does not leave open.
+        let ending = worker
+            .supervise(
+                &key,
+                run,
+                watched,
+                &begun(flashing_standing(&rig.journal)),
+                move || flashing_standing(&dir),
+                |(): &()| Ok(String::new()),
+            )
+            .await;
+        worker.finish(&key, ending).await;
+        assert_ends_by(&rig, left).await;
+    }
+}
+
+/// The same when the wait for the locks is what the cancel ends.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_wait_for_the_locks_of_a_resumable_job_ends_by_whether_it_reached_a_plan() {
+    for left in [Left::InThePlan, Left::PastThePlan] {
+        let rig = Rig::new();
+        let (worker, _stop) = rig.worker();
+        let key = held_job_one(&rig);
+        flashing_journal(&rig.journal, left);
+        intake_over(&rig, &worker).cancel(&job_id(1));
+        let (watched, ..) = watch_of(&worker, &key, 600);
+        let ending = worker
+            .supervise(
+                &key,
+                async { Err::<ShellRun<()>, _>(VciShellError::Cancelled) },
+                watched,
+                &begun(flashing_standing(&rig.journal)),
+                || JournalStanding::Clean,
+                |(): &()| Ok(String::new()),
+            )
+            .await;
+        worker.finish(&key, ending).await;
+        assert_ends_by(&rig, left).await;
+    }
+}
+
+/// A held job that only its program can read is prepared, then ends the same way before its VCI
+/// is looked for. The program writes, which only a debug build takes.
+#[cfg(debug_assertions)]
+#[tokio::test(start_paused = true)]
+async fn a_held_flashing_job_that_is_cancelled_ends_by_whether_it_reached_a_plan() {
+    use crate::document::tests::{document_with_session, read_service};
+    use diag_ir::declaration::DataKind;
+
+    // The service every identity source of the program names.
+    let identity = read_service(1, "readVin", [0xF1, 0x90], DataKind::Ascii, 17);
+    let document = document_with_session(
+        vec![identity],
+        Some(postcard::to_allocvec(&flashing_program()).unwrap()),
+        true,
+    );
+    for left in [Left::InThePlan, Left::PastThePlan] {
+        let rig = Rig::holding_jobs(|held| {
+            flashing_journal(held.journal, left);
+            vec![held.record(&Spec::new(1, JobKind::Reprogram, &[&document]))]
+        });
+        rig.objects.has(&document);
+        rig.intake.cancel(&job_id(1));
+        rig.ended(1).await;
+        assert_ends_by(&rig, left).await;
+        assert_eq!(rig.objects.fetches(), vec![job_id(1)]);
+        assert_eq!(rig.vci_lookups(), 0);
+    }
+}
+
+/// A journal that holds its own end keeps it beside a cancel: one the agent reads without the
+/// program, and one only the program reads.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_leaves_a_journals_own_end() {
+    let read = reading_document();
+    let rig = Rig::holding_jobs(|held| {
+        held.journal(1, |journal| {
+            journal
+                .commit_procedure_failed(at(1, 1), "no", "it failed")
+                .unwrap();
+        });
+        held.unconfirmed(2);
+        (1..=2)
+            .map(|job| held.record(&Spec::new(job, JobKind::Acquire, &[&read])))
+            .collect()
+    });
+    rig.objects.has(&read);
+    rig.intake.cancel(&job_id(1));
+    rig.intake.cancel(&job_id(2));
+    assert_eq!(rig.ended(1).await, state("failed", Some("procedure")));
+    assert_eq!(rig.ended(2).await, state("needsOnSiteRecovery", None));
+    assert_eq!(rig.vci_lookups(), 0);
+
+    // The same where the cancel ends the wait for the locks.
+    let rig = Rig::new();
+    let (worker, _stop) = rig.worker();
+    let key = held_job_one(&rig);
+    intake_over(&rig, &worker).cancel(&job_id(1));
+    let (watched, ..) = watch_of(&worker, &key, 600);
+    let standing = JournalStanding::OnSite(OnSiteReason::MissingJournal);
+    let ending = worker
+        .supervise(
+            &key,
+            async { Err::<ShellRun<()>, _>(VciShellError::Cancelled) },
+            watched,
+            &begun(standing),
+            || JournalStanding::Clean,
+            |(): &()| Ok(String::new()),
+        )
+        .await;
+    worker.finish(&key, ending).await;
+    assert_eq!(
+        rig.events(1).await,
+        vec![state("needsOnSiteRecovery", None)]
+    );
+}
+
+/// A cancel that comes after the locks and before the first step: the job does not begin and ends
+/// `cancelled`, also past its start deadline, with no `running`.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_before_the_first_step_ends_the_job_without_running() {
+    for deadline_in in [600, 0] {
+        let rig = Rig::new();
+        let (worker, _stop) = rig.worker();
+        let intake = intake_over(&rig, &worker);
+        let key = held_job_one(&rig);
+        let (watched, _lock, _job, first_step) = watch_of(&worker, &key, deadline_in);
+        let run = async move {
+            intake.cancel(&job_id(1));
+            let begin = first_step();
+            assert_eq!(begin, Begin::Cancelled);
+            Ok(ShellRun {
+                result: begin.refusal().map_or(Ok(()), Err),
+                comm_log: CommLogStatus::None,
+                worker_end: WorkerEnd::Exited,
+            })
+        };
+        let ending = supervise_unit(&worker, &key, watched, run).await;
+        worker.finish(&key, ending).await;
+        assert_eq!(
+            rig.events(1).await,
+            vec![state("cancelled", None)],
+            "deadline in {deadline_in}"
+        );
+    }
+}
+
+/// A resumed run that the cancel ends before its first step is not left open as one that failed
+/// there is.
+#[tokio::test(start_paused = true)]
+async fn a_resumed_run_cancelled_before_its_first_step_ends() {
+    let rig = Rig::new();
+    let (worker, _stop) = rig.worker();
+    let key = held_job_one(&rig);
+    intake_over(&rig, &worker).cancel(&job_id(1));
+    let (watched, ..) = watch_of(&worker, &key, 600);
+    let resumable = JournalStanding::Resumable {
+        reached_flash_plan: false,
+    };
+    let after = resumable.clone();
+    let ending = worker
+        .supervise(
+            &key,
+            async {
+                Ok(ShellRun::<()> {
+                    result: Err(JobError::Cancelled),
+                    comm_log: CommLogStatus::None,
+                    worker_end: WorkerEnd::Exited,
+                })
+            },
+            watched,
+            &begun(resumable),
+            move || after,
+            |(): &()| Ok(String::new()),
+        )
+        .await;
+    worker.finish(&key, ending).await;
+    assert_eq!(rig.events(1).await, vec![state("cancelled", None)]);
+}
+
+/// A job put in the waiting set after its cancel was taken is served and ended all the same.
+#[tokio::test(start_paused = true)]
+async fn a_job_parked_after_its_cancel_is_woken() {
+    let rig = Rig::new();
+    let (worker, _stop) = rig.worker();
+    let key = held_job_one(&rig);
+    intake_over(&rig, &worker).cancel(&job_id(1));
+    let held = HeldJob {
+        job_id: job_id(1),
+        generation: 1,
+        envelope: vec![1],
+    };
+    let deadline = rig.clock.now_unix() + 600;
+    assert!(worker.approvals.park(held, deadline));
+    let next = tokio::time::timeout(Duration::from_secs(5), worker.next_job())
+        .await
+        .expect("the parked job is queued");
+    assert_eq!(next.key(), key);
+}
+
+/// A cancel that comes while a decision is being written leaves no decision to give, also when the
+/// write fails and the job is given back to the waiting set.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_during_a_decisions_failing_write_refuses_the_next_decision() {
+    let rig = Rig::new_real_clock();
+    let (worker, _stop) = rig.worker();
+    let intake = intake_over(&rig, &worker);
+    held_job_one(&rig);
+    let held = HeldJob {
+        job_id: job_id(1),
+        generation: 1,
+        envelope: vec![1],
+    };
+    assert!(worker.approvals.park(held, rig.clock.now_unix() + 600));
+    let token = Token::of(1).seal(&rig.signer);
+    let id = JobId(job_id(1));
+
+    // A thread of its own holds what the write looks at, so the write waits until it lets go.
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let fails = Arc::clone(&rig.decisions_fail);
+    let holder = std::thread::spawn(move || {
+        let mut fails = fails.lock().unwrap();
+        *fails = Some(Step::BeforeWrite);
+        held_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    held_rx.recv().unwrap();
+    let cancel_meanwhile = async {
+        while !worker.approvals.being_decided(&job_id(1)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        intake.cancel(&job_id(1));
+        release_tx.send(()).unwrap();
+    };
+    let (first, ()) = tokio::join!(
+        intake.decide(&id, &token, Decision::Approve),
+        cancel_meanwhile
+    );
+    holder.join().unwrap();
+    assert!(
+        matches!(first, Err(DecideError::Unavailable(_))),
+        "{first:?}"
+    );
+
+    *rig.decisions_fail.lock().unwrap() = None;
+    // No serving task runs here: the job is still in the waiting set for the decision to find.
+    assert_eq!(worker.approvals.waiting_generation(&job_id(1)), Some(1));
+    assert_not_waiting(&intake.decide(&id, &token, Decision::Approve).await);
+    assert!(rig.decisions.owed().is_empty());
+}
+
+/// The cancel of a job that ended is let go, and does not touch a later generation of the job.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_is_let_go_when_its_job_ends() {
+    let rig = Rig::new();
+    rig.objects.then(Answer::Held);
+    let mut spec = Spec::new(1, JobKind::Acquire, &[&reading_document()]);
+    rig.deliver_recorded(&spec).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    rig.intake.cancel(&job_id(1));
+    assert_eq!(rig.intake.queue.noted_cancels(), 1);
+    assert_eq!(rig.ended(1).await, state("cancelled", None));
+    assert_eq!(rig.intake.queue.noted_cancels(), 0);
+    spec.generation = 2;
+    rig.deliver_recorded(&spec).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(rig.events(1).await.last(), Some(&ran()));
+}
+
+/// A later generation of a job lets the earlier one's cancel go.
+#[tokio::test(start_paused = true)]
+async fn a_later_generation_lets_an_earlier_cancel_go() {
+    let rig = Rig::new();
+    let (worker, _stop) = rig.worker();
+    let intake = intake_over(&rig, &worker);
+    held_job_one(&rig);
+    intake.cancel(&job_id(1));
+    let mut spec = Spec::new(1, JobKind::Acquire, &[&reading_document()]);
+    spec.generation = 2;
+    intake.take(spec.sign()).await.unwrap();
+    assert_eq!(worker.queue.noted_cancels(), 0);
+}
+
+/// A cancelled job at the bound on attempts ends `cancelled`, not by the bound.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_outranks_the_attempt_bound() {
+    let rig = Rig::holding_jobs(|held| {
+        held.attempts(1, None, 5);
+        vec![held.record(&Spec::new(1, JobKind::Acquire, &[&reading_document()]))]
+    });
+    rig.intake.cancel(&job_id(1));
+    assert_eq!(rig.ended(1).await, state("cancelled", None));
+    assert!(rig.objects.fetches().is_empty());
 }
 
 /// A cancel that is in before the run is spawned is set for the run from its start.
@@ -104,7 +532,7 @@ async fn a_cancel_taken_before_the_run_is_set_before_its_first_step() {
     let (worker, _stop) = rig.worker();
     let key = held_job_one(&rig);
     intake_over(&rig, &worker).cancel(&job_id(1));
-    let (watched, lock_cancel, job_cancel, _first_step) = watch_of(&rig, 600);
+    let (watched, lock_cancel, job_cancel, _first_step) = watch_of(&worker, &key, 600);
     let run = async move {
         assert!(lock_cancel.load(Ordering::SeqCst) && job_cancel.load(Ordering::SeqCst));
         Err(VciShellError::Cancelled)
@@ -123,7 +551,7 @@ async fn a_stop_leaves_a_cancelled_job_open_in_either_order() {
         let (worker, stop) = rig.worker();
         let intake = intake_over(&rig, &worker);
         let key = held_job_one(&rig);
-        let (watched, _lock, job_cancel, first_step) = watch_of(&rig, 600);
+        let (watched, _lock, job_cancel, first_step) = watch_of(&worker, &key, 600);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
             if cancel_first {
@@ -247,15 +675,22 @@ async fn a_cancelled_queued_job_ends_next_and_is_never_prepared() {
     assert_eq!(order, vec![job_id(1), job_id(3), job_id(2)]);
 }
 
-/// A job taken whose `received` event was never appended is not stranded by its cancel.
+/// A job taken whose `received` event was never appended is not stranded by its cancel, and the
+/// event comes before its end.
 #[tokio::test(start_paused = true)]
 async fn a_cancel_ends_a_job_whose_received_was_not_appended() {
     let rig = Rig::new();
     let spec = Spec::new(1, JobKind::Acquire, &[&reading_document()]);
-    held_job_one(&rig);
-    rig.intake.take(spec.sign()).await.unwrap();
+    let envelope = spec.seal(&rig.signer);
+    rig.ledger.record(&job_id(1), 1, &envelope).unwrap();
+    let verified = instruction::open(&envelope, &rig.signer.public_key(), AGENT_ID).unwrap();
+    rig.intake.take(verified).await.unwrap();
     rig.intake.cancel(&job_id(1));
     assert_eq!(rig.ended(1).await, state("cancelled", None));
+    assert_eq!(
+        rig.events(1).await,
+        vec![state("received", None), state("cancelled", None)]
+    );
     assert!(rig.objects.fetches().is_empty());
 }
 

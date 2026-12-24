@@ -108,7 +108,7 @@ pub(super) struct Probe {
 pub(super) struct RunMode {
     /// The run goes on from a journal that exists (`resume_program_journaled`).
     pub(super) resume: bool,
-    begun: bool,
+    pub(super) begun: bool,
     pub(super) standing: Option<JournalStanding>,
     /// The start deadline, `None` where the run continues from the journal (ADR-513 item 9).
     pub(super) deadline: Option<u64>,
@@ -135,15 +135,16 @@ impl RunMode {
     }
 
     /// How an operator's cancel ends the job with nothing more sent (ADR-568), `None` where that
-    /// takes what is not known yet: the journal's standing, or whether the program declares a
-    /// flash plan (`flash`, `None` until the program is loaded).
-    pub(super) fn ended_by_cancel(&self, flash: Option<bool>) -> Option<JobState> {
+    /// takes the journal's standing and it is not known yet.
+    pub(super) fn ended_by_cancel(&self) -> Option<JobState> {
         if !self.begun {
             return Some(JobState::Cancelled);
         }
         match self.standing.as_ref()? {
             JournalStanding::Clean => Some(JobState::Cancelled),
-            JournalStanding::Resumable => flash.map(job_report::cancelled_over_resumable),
+            JournalStanding::Resumable { reached_flash_plan } => {
+                Some(job_report::cancelled_over_resumable(*reached_flash_plan))
+            }
             settled => settled.settled_state(),
         }
     }
@@ -274,7 +275,10 @@ impl<S: WorkerSupply> Worker<S> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&(key.job_id.0.clone(), key.generation));
+        // A cancel that can end the job as it stands wins over the bound: `handle` ends it.
+        let cancel_ends_it = self.queue.is_cancelled(key) && mode.ended_by_cancel().is_some();
         if !continues
+            && !cancel_ends_it
             && attempts.count(&key.job_id.0, key.generation, probe.baseline) >= MAX_ATTEMPTS
         {
             tracing::warn!("a held job made no progress in its attempts; it ends");

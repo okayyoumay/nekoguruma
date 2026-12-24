@@ -4,9 +4,9 @@
 //! instruction to. [`JobIntake::take`](crate::control::Intake::take) only queues the job and
 //! returns; the channel then appends the job's `received` event and tells the intake so
 //! ([`crate::control::Intake::received`]), which is when the job may be served. One task
-//! ([`start`]) serves the queue one job at a time, in the order the jobs were taken, across
-//! the control channel's connections (a connection that ends does not end a job, and `take` is
-//! not called again for a job it was called for).
+//! ([`start`]) serves the queue one job at a time, in the order the jobs were taken (a cancelled
+//! job first), across the control channel's connections (a connection that ends does not end a
+//! job, and `take` is not called again for a job it was called for).
 //!
 //! A job a restarted agent holds (its record in the received-jobs ledger has no end in the outcome
 //! record) is queued at the start, ahead of every job the channel takes, and is checked again
@@ -55,7 +55,7 @@
 //! the path [`crate::comm_log::comm_log_path`] gives under the journal directory; the intake does
 //! not enqueue it. At its start the intake appends the ends the record holds unreported.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -202,8 +202,8 @@ struct Queue {
     state: Mutex<QueueState>,
     /// A job became ready, or the queue closed.
     ready: Notify,
-    /// The operator's cancels, by job and generation.
-    cancels: watch::Sender<HashSet<(String, u64)>>,
+    /// The operator's cancels of jobs that have not ended: each job's generation, by job ID.
+    cancels: watch::Sender<HashMap<String, u64>>,
 }
 
 #[derive(Default)]
@@ -286,6 +286,8 @@ impl Intake for JobIntake {
         };
         drop(state);
         if result.is_ok() {
+            self.queue
+                .forget_cancels_before(&key.job_id.0, key.generation);
             self.approvals
                 .drop_superseded(&key.job_id.0, key.generation);
         }
@@ -576,7 +578,8 @@ impl StartGate {
     }
 }
 
-/// The hook a run calls at its first step: it judges the start `deadline` itself (none for a job
+/// The hook a run calls at its first step: a job `cancelled` by then does not begin, whatever its
+/// deadline says. Otherwise it judges the start `deadline` itself (none for a job
 /// whose run continues from its journal, ADR-513 item 9), as the channel does (the mark and the clock, both in memory, so the job thread does no I/O), and cuts the job
 /// at `gate` when it has passed; otherwise it asks `gate` whether the job may begin. It reports the
 /// beginning on `first_step`. The supervisor's poll of the deadline is only what cancels a wait
@@ -587,9 +590,12 @@ fn first_step_hook(
     marks: IssueMark,
     clock: Arc<dyn Clock>,
     deadline: Option<u64>,
+    cancelled: impl Fn() -> bool + Send + 'static,
 ) -> FirstStep {
     Box::new(move || {
-        let begin = if deadline.is_some_and(|deadline| {
+        let begin = if cancelled() {
+            Begin::Cancelled
+        } else if deadline.is_some_and(|deadline| {
             matches!(marks.judge(&*clock, deadline), Verdict::Expired { .. })
         }) {
             // The result does not matter: a job that was already cut stays cut, and one that
@@ -621,8 +627,6 @@ struct Watched {
     locked: Arc<AtomicBool>,
     /// The start deadline, `None` for a job that is not judged by it.
     deadline: Option<u64>,
-    /// The job's program declares a flash plan.
-    flash: bool,
 }
 
 /// What a job is run as, after the checks.
@@ -637,12 +641,6 @@ enum Prepared {
     Identification {
         plan: Box<CheckedPlan>,
     },
-}
-
-impl Prepared {
-    fn has_flash_plan(&self) -> bool {
-        matches!(self, Prepared::Program { program, .. } if !program.flash.is_empty())
-    }
 }
 
 /// What failed about a job's end, for logging each kind once per job.
@@ -912,7 +910,7 @@ impl<S: WorkerSupply> Worker<S> {
             Err(ending) => return ending,
         };
         let mode = refined.as_ref().unwrap_or(mode);
-        if let Some(ending) = self.ending_by_cancel(key, mode, Some(prepared.has_flash_plan())) {
+        if let Some(ending) = self.ending_by_cancel(key, mode) {
             return ending;
         }
         if refined.is_some() && self.expired(mode.deadline) {
@@ -934,7 +932,7 @@ impl<S: WorkerSupply> Worker<S> {
             return Err(Ending::Open);
         }
         // Before the program is loaded, so only where its journal does not need it to say.
-        if let Some(ending) = self.ending_by_cancel(key, mode, None) {
+        if let Some(ending) = self.ending_by_cancel(key, mode) {
             return Err(ending);
         }
         if self.expired(mode.deadline) {
@@ -1230,28 +1228,10 @@ impl<S: WorkerSupply> Worker<S> {
             mode: self.parts.mode,
             route,
         };
-        let lock_cancel = Arc::new(AtomicBool::new(false));
-        let job_cancel = Arc::new(AtomicBool::new(false));
-        let (first_step, started) = mpsc::unbounded_channel::<()>();
-        let gate = Arc::new(StartGate::new());
-        let locked = Arc::new(AtomicBool::new(false));
-        let flash = prepared.has_flash_plan();
-        let first = first_step_hook(
-            Arc::clone(&gate),
-            first_step,
-            self.parts.marks.clone(),
-            Arc::clone(&self.parts.clock),
-            deadline,
-        );
-        let watched = Watched {
-            gate,
-            lock_cancel: Arc::clone(&lock_cancel),
-            job_cancel: Arc::clone(&job_cancel),
-            started,
-            locked: Arc::clone(&locked),
-            deadline,
-            flash,
-        };
+        let (watched, first) = self.watch(key, deadline);
+        let lock_cancel = Arc::clone(&watched.lock_cancel);
+        let job_cancel = Arc::clone(&watched.job_cancel);
+        let locked = Arc::clone(&watched.locked);
         match prepared {
             Prepared::Program {
                 job,
@@ -1370,6 +1350,31 @@ impl<S: WorkerSupply> Worker<S> {
         }
     }
 
+    /// What [`Worker::supervise`] watches a run of `key` by, and the hook the run calls at its
+    /// first step.
+    fn watch(&self, key: &JobKey, deadline: Option<u64>) -> (Watched, FirstStep) {
+        let (first_step, started) = mpsc::unbounded_channel::<()>();
+        let gate = Arc::new(StartGate::new());
+        let (queue, hook_key) = (Arc::clone(&self.queue), key.clone());
+        let first = first_step_hook(
+            Arc::clone(&gate),
+            first_step,
+            self.parts.marks.clone(),
+            Arc::clone(&self.parts.clock),
+            deadline,
+            move || queue.is_cancelled(&hook_key),
+        );
+        let watched = Watched {
+            gate,
+            lock_cancel: Arc::new(AtomicBool::new(false)),
+            job_cancel: Arc::new(AtomicBool::new(false)),
+            started,
+            locked: Arc::new(AtomicBool::new(false)),
+            deadline,
+        };
+        (watched, first)
+    }
+
     /// Runs `run` as a task of its own and watches it: `running` once its first step begins, the
     /// start deadline while it has not (it cancels the wait for the locks and the launch, and
     /// the first step then refuses to begin; a job that has begun is not ended by it), the stop at
@@ -1395,7 +1400,6 @@ impl<S: WorkerSupply> Worker<S> {
             mut started,
             locked,
             deadline,
-            flash,
         } = watched;
         let cancel_run = || {
             lock_cancel.store(true, Ordering::Relaxed);
@@ -1480,7 +1484,7 @@ impl<S: WorkerSupply> Worker<S> {
             Err(error) if error.is_cancelled() => Ending::Open,
             Err(_) => Ending::panicked(),
             Ok(Err(VciShellError::Cancelled)) => {
-                if cancelled && let Some(state) = mode.ended_by_cancel(Some(flash)) {
+                if cancelled && let Some(state) = mode.ended_by_cancel() {
                     Ending::state(state)
                 } else if cut && !stopping {
                     Ending::expired()
@@ -1564,7 +1568,12 @@ impl<S: WorkerSupply> Worker<S> {
                     // A journal a resume would go on from leaves a cancelled run open, but an
                     // operator's cancel is not resumed.
                     JobOutcome::Open if cancelled && matches!(result, Err(JobError::Cancelled)) => {
-                        Ending::state(job_report::cancelled_over_resumable(flash))
+                        match standing {
+                            JournalStanding::Resumable { reached_flash_plan } => Ending::state(
+                                job_report::cancelled_over_resumable(reached_flash_plan),
+                            ),
+                            _ => Ending::Open,
+                        }
                     }
                     JobOutcome::Open | JobOutcome::None => Ending::Open,
                 }
@@ -1594,9 +1603,11 @@ impl<S: WorkerSupply> Worker<S> {
         let (state, result) = match ending {
             Ending::Ended { state, result } => (state, result),
             Ending::Transient(state) => (state, None),
-            Ending::Open | Ending::OpenBeforeLock | Ending::AwaitingApproval | Ending::Dropped => {
+            Ending::Dropped => {
+                self.queue.forget_cancel(key);
                 return;
             }
+            Ending::Open | Ending::OpenBeforeLock | Ending::AwaitingApproval => return,
         };
         if self.stop.is_set() && state != JobState::Completed {
             return;
@@ -1613,6 +1624,8 @@ impl<S: WorkerSupply> Worker<S> {
         if !self.announce(key, &state).await && !recorded {
             self.keep_in_memory(key.clone(), state);
         }
+        // The job has ended: its cancel has nothing left to do.
+        self.queue.forget_cancel(key);
     }
 
     /// Makes the end durable in the outcome record; false when that failed.

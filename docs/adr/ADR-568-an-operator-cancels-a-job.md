@@ -4,8 +4,8 @@
 **Status:** Accepted
 **Affects:** design 5.3, 5.6; `api/asyncapi.yaml` (`CancelCommand`), `api/openapi.yaml`
 (`POST /v1/jobs/{jobId}/cancel`); `crates/agent` (`intake`, `control`, `job_report`),
-`crates/server`; relies on ADR-330, ADR-337, ADR-461, ADR-475, ADR-511, ADR-513, ADR-564,
-ADR-567
+`crates/server`; amends ADR-461, ADR-475, ADR-511, ADR-513 and ADR-564; relies on ADR-330,
+ADR-337, ADR-504, ADR-567
 
 ## Context
 
@@ -31,33 +31,48 @@ agent holds it.
    (5.2, ADR-508).
 4. **Audit.** The audit record of a cancel is written in the transaction that records or applies
    it.
-5. **The command is not signed** with the instruction key. It rests on the authenticated control
-   channel (TLS and the session token). A cancel causes no write to the vehicle and the agent
-   holds it through a section that may not be interrupted, so it carries no write authority: the
-   most a forged one does is stop a job where it may be stopped.
+5. **The command is not signed** with the instruction key. It rests on the control channel as
+   the profile protects it. On the standard profile that is WSS (design 5.3). On the local
+   profile there is no TLS: the agent dials `ws://127.0.0.1:<port>`, only the server's 101
+   carries its proof (ADR-504), and the server holds its listener's address unshared (ADR-504
+   item 5). A party that can sit between the agent and a running server, such as an
+   administrator of the device who redirects loopback or debugs a process, could write a
+   `cancelCommand` after a forwarded 101. ADR-504 item 5 records that gap for every control
+   frame, and the standard profile's WSS closes it. A cancel causes no write to the vehicle and
+   the agent holds it through a section that may not be interrupted, so it carries no write
+   authority: the most a forged one does is stop a job where it may be stopped.
 
 ### The agent
 
 6. A `cancelCommand` for a job the agent holds (in the received-jobs ledger, with no end in the
-   outcome record) is noted for that job and ownership generation, in memory only. Any other is
-   ignored, and so is a repeat. The server's re-sending replaces persistence: a restarted agent
-   learns of the cancel again.
+   outcome record) is noted for that job and ownership generation, in memory only, until the job
+   ends or a later generation of it is taken. Any other is ignored; a repeat only makes the agent
+   look again for the job where it waits. The server's re-sending replaces persistence: a
+   restarted agent learns of the cancel again.
 7. **A job that has not begun ends `cancelled` with nothing sent**, wherever it is: queued (it is
    served ahead of the queued jobs that are not cancelled), being fetched or waiting for the
-   server, waiting for on-site approval (it leaves the waiting set, so a later decision finds
-   nothing), waiting for its locks or its worker, or waiting to be served again (the wait ends).
-   A cancel outranks a start deadline that has passed by the time the job is served.
+   server, waiting for on-site approval (it leaves the waiting set, and from the moment the
+   cancel is noted a decision is refused), waiting for its locks or its worker, at its first
+   step, or waiting to be served again (the wait ends). `received` is still the first event
+   reported: a job whose `received` was not appended is served as a held job, which appends it
+   first. A cancel outranks a start deadline that has passed, and the bound on attempts without
+   progress (ADR-513 item 14). Any other refusal at the dequeue of a held job (an envelope that
+   no longer verifies, an operator that is not allowed) still ends it with its own state. One
+   wait is not ended: that of a job whose cancel was noted before the job was last left open.
+   What left it open would meet it again at once, so it is served again after the delay, not in
+   a loop.
 8. **A running job** gets the run's cancel flag, which the runner takes at its next
    interruptible point and holds through a section that is not one (ADR-330, ADR-337, ADR-340).
    A run that ends as it would anyway, `completed` included, reports that end. No time bound
    applies, unlike the bound of an agent stop.
 9. **A cancelled job is not resumed.** ADR-475 leaves a cancelled run open while its journal is
    one a resume would go on from; for an operator's cancel the job ends `cancelled` instead. If
-   the program declares a flash plan it ends `needsOnSiteRecovery`, since what is left may be an
-   interrupted transfer. A decided or on-site standing of the journal gives its own end, as for
-   any other run. A begun job the agent has not resumed yet (after a restart) is judged the same
-   way, with nothing sent; where only the program can read its journal, the job is prepared
-   first.
+   that journal had reached a flash plan (ADR-344: a transfer-start marker, or its last
+   completed step or newest request intent inside a plan's range) it ends `needsOnSiteRecovery`,
+   since what is left may be an interrupted transfer. That the program declares a flash plan is
+   not enough. A decided or on-site standing of the journal gives its own end, as for any other
+   run. A begun job the agent has not resumed yet (after a restart) is judged the same way, with
+   nothing sent; where only the program can read its journal, the job is prepared first.
 10. **A stop of the agent wins**, whichever of the two came first: nothing terminal is reported
     or recorded but `completed` (ADR-511 item 6), the job stays held, and the server sends the
     cancel again.
@@ -68,11 +83,12 @@ agent holds it.
   lag behind the request by the length of the running job.
 - After an agent restart, a held job can start before the server's re-sent cancel arrives. The
   cancel then applies to the running job as item 8 says.
-- A job with a flash plan that is cancelled with its journal resumable asks for someone at the
-  vehicle even where the transfer is complete. The restart's checks still read the cancel flag
-  inside a flash plan (ADR-330 item 4).
-- Whoever controls the control channel, or the server, can stop jobs. It cannot make the agent
-  write anything by doing so.
+- A job cancelled with its journal resumable, after it reached a flash plan, asks for someone at
+  the vehicle even where the transfer is complete. The restart's checks still read the cancel
+  flag inside a flash plan (ADR-330 item 4).
+- Whoever controls the control channel, or the server, can stop jobs, and on the local profile
+  so can a party that can sit between the agent and the server (item 5). It cannot make the
+  agent write anything by doing so.
 
 ## Alternatives rejected
 

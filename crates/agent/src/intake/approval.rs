@@ -10,8 +10,6 @@
 //! again, or the waiting set. While its decision is written it keeps its place in the waiting
 //! set, where nothing else takes it.
 
-use std::collections::HashMap;
-
 use shared_proto::{ApprovalRefusal, ApprovalToken, ApprovalTokenError};
 
 use super::*;
@@ -58,7 +56,7 @@ pub enum DecideError {
     #[error("the approval token does not allow this decision")]
     Refused(#[source] ApprovalRefusal),
     /// The job does not wait for a decision: it is unknown, queued, being decided, decided,
-    /// ended, superseded or past its start deadline.
+    /// ended, superseded, cancelled or past its start deadline.
     #[error("the job does not wait for on-site approval")]
     NotWaiting,
     /// The job still waits and the decision can be given again. A decision whose write reached
@@ -203,6 +201,14 @@ impl Approvals {
     #[cfg(test)]
     pub(super) fn waiting_generation(&self, job_id: &str) -> Option<u64> {
         self.waiting().get(job_id).map(|parked| parked.generation)
+    }
+
+    /// Whether the job's decision is being written.
+    #[cfg(test)]
+    pub(super) fn being_decided(&self, job_id: &str) -> bool {
+        self.waiting()
+            .get(job_id)
+            .is_some_and(|parked| parked.held.is_none())
     }
 
     pub(super) fn any_waiting(&self) -> bool {
@@ -382,6 +388,11 @@ impl Approvals {
         if self.superseded(job_id, generation) {
             waiting.remove(job_id);
             return Err(not_waiting(job_id, "a later generation took its place"));
+        }
+        // Under the waiting set's lock, so that a job given back after a failed write is refused
+        // too.
+        if self.queue.is_cancel_noted(job_id, generation) {
+            return Err(not_waiting(job_id, "the operator cancelled it"));
         }
         if now >= parked.deadline {
             return Err(not_waiting(job_id, "its start deadline has passed"));

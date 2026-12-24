@@ -74,7 +74,7 @@ impl Token {
         .unwrap()
     }
 
-    fn seal(&self, key: &SigningKey) -> Vec<u8> {
+    pub(super) fn seal(&self, key: &SigningKey) -> Vec<u8> {
         shared_crypto::approval::seal(key, &self.payload()).unwrap()
     }
 }

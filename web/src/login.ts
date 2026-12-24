@@ -31,6 +31,7 @@ class NgrLogin extends LitElement {
       form {
         display: grid;
         gap: 0.5rem;
+        max-inline-size: 24rem;
       }
 
       input:user-invalid,

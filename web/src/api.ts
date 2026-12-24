@@ -1,7 +1,7 @@
 /**
- * The operator session routes of the server's Web API (design 13.3; `api/openapi.yaml`: login,
- * logout, me). The types are written by hand from the `Operator` and `LoginRequest` schemas.
- * Requests are same-origin, so the browser sends the session cookie and the `Origin` header.
+ * The routes of the server's Web API that the UI calls (design 13.3; `api/openapi.yaml`: login,
+ * logout, me, agents). The types are written by hand from the `Operator`, `LoginRequest` and
+ * `Agent` schemas. Requests are same-origin, so the browser sends the session cookie and the `Origin` header.
  */
 
 export type Role =
@@ -25,6 +25,18 @@ export interface LoginRequest {
   password: string;
 }
 
+/** An agent the signed-in operator may use (design 6.6). */
+export interface Agent {
+  agentId: string;
+  displayName: string;
+  online: boolean;
+  mode: 'user' | 'device';
+  allowRemote: boolean;
+  preset: 'personal' | 'personalRemote' | 'shared';
+  /** The agent's stored capability report (design 9.5), which the UI does not read yet. */
+  capabilities?: unknown;
+}
+
 /** A request that got no usable answer. `status` is null when no response arrived. */
 export interface Failure {
   kind: 'failed';
@@ -41,6 +53,11 @@ export type LoginResult =
   | { kind: 'limited'; retryAfterSeconds: number | null }
   | Failure;
 
+export type AgentsResult =
+  | { kind: 'listed'; agents: Agent[] }
+  | { kind: 'signedOut' }
+  | Failure;
+
 export type LogoutResult = { kind: 'signedOut' } | Failure;
 
 async function send(path: string, init?: RequestInit): Promise<Response | null> {
@@ -51,19 +68,40 @@ async function send(path: string, init?: RequestInit): Promise<Response | null> 
   }
 }
 
-async function signedIn(response: Response): Promise<SignedIn | Failure> {
+/** `result` of the response's JSON body, or a failure when the body is no JSON. */
+async function fromBody<Body, Result>(
+  response: Response,
+  result: (body: Body) => Result,
+): Promise<Result | Failure> {
   try {
-    return { kind: 'signedIn', operator: (await response.json()) as Operator };
+    return result((await response.json()) as Body);
   } catch {
     return { kind: 'failed', status: response.status };
   }
 }
 
+const signedIn = (response: Response): Promise<SignedIn | Failure> =>
+  fromBody(response, (operator: Operator) => ({ kind: 'signedIn', operator }));
+
+/** What an answer other than 200 means to a route that needs a session. */
+function notAnswered(response: Response | null): { kind: 'signedOut' } | Failure {
+  if (response?.status === 401) return { kind: 'signedOut' };
+  return { kind: 'failed', status: response?.status ?? null };
+}
+
 export async function me(): Promise<MeResult> {
   const response = await send('/api/v1/me');
   if (response?.status === 200) return signedIn(response);
-  if (response?.status === 401) return { kind: 'signedOut' };
-  return { kind: 'failed', status: response?.status ?? null };
+  return notAnswered(response);
+}
+
+/** The operator's agents, in the server's order. */
+export async function agents(): Promise<AgentsResult> {
+  const response = await send('/api/v1/agents');
+  if (response?.status === 200) {
+    return fromBody(response, (list: Agent[]) => ({ kind: 'listed', agents: list }));
+  }
+  return notAnswered(response);
 }
 
 export async function login(request: LoginRequest): Promise<LoginResult> {

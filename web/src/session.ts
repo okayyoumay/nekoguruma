@@ -1,10 +1,12 @@
 import { css, html, LitElement, type TemplateResult } from 'lit';
 
+import './agents.ts';
 import { failureMessage, logout, type Failure, type Operator } from './api.ts';
 import { controlStyles } from './styles.ts';
 
 /**
- * The signed-in view. Fires `ngr-signed-out` once the server has ended the session. With
+ * The signed-in view, with the operator's agents. Fires `ngr-signed-out` once the server has ended
+ * the session, or when reading the agents finds that there is none. With
  * `takefocus` the heading has the focus when the view appears.
  */
 class NgrSession extends LitElement {
@@ -47,13 +49,17 @@ class NgrSession extends LitElement {
     if (this.takeFocus) this.renderRoot.querySelector('h1')?.focus();
   }
 
+  private readonly signedOut = (): void => {
+    this.dispatchEvent(new CustomEvent('ngr-signed-out'));
+  };
+
   private async signOut(): Promise<void> {
     this.pending = true;
     this.failure = null;
     const result = await logout();
     this.pending = false;
     if (result.kind === 'signedOut') {
-      this.dispatchEvent(new CustomEvent('ngr-signed-out'));
+      this.signedOut();
     } else {
       this.failure = result;
     }
@@ -76,6 +82,7 @@ class NgrSession extends LitElement {
       <button type="button" ?disabled=${this.pending} @click=${() => void this.signOut()}>
         Sign out
       </button>
+      <ngr-agent-list @ngr-signed-out=${this.signedOut}></ngr-agent-list>
     `;
   }
 }

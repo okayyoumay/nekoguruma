@@ -853,9 +853,13 @@ pub(crate) fn no_such_job() -> Problem {
 }
 
 /// The job ID of a route's path. A segment that does not decode as text is no job's ID, so it
-/// is [`no_such_job`] too.
+/// is [`no_such_job`] too; the rejection's cause is logged at `debug` (ADR-510), since any
+/// signed-in caller can send one.
 pub(crate) fn path_job_id(path: Result<Path<String>, PathRejection>) -> Result<String, Problem> {
-    path.map(|Path(job_id)| job_id).map_err(|_| no_such_job())
+    path.map(|Path(job_id)| job_id).map_err(|rejection| {
+        tracing::debug!(error = %rejection, "a job route's path names no job ID");
+        no_such_job()
+    })
 }
 
 /// `GET /api/v1/jobs/{jobId}`: 200 with the `Job`, or [`no_such_job`].

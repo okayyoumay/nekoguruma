@@ -10,15 +10,12 @@
 //! again, or the waiting set. While its decision is written it keeps its place in the waiting
 //! set, where nothing else takes it.
 
-use std::collections::HashMap;
-
 use shared_proto::{ApprovalRefusal, ApprovalToken, ApprovalTokenError};
 
 use super::*;
 use crate::control::EventError;
 use crate::on_site_decisions::{DecisionFileError, OnSiteDecisions, RecordedDecision};
 use crate::operator_policy::OperatorPolicy;
-use crate::received_jobs::ReceivedJobs;
 
 /// Whether a job waits for a person at the vehicle: its instruction says so, or it is an actuator
 /// test, which waits whatever the level says (ADR-558).
@@ -59,7 +56,7 @@ pub enum DecideError {
     #[error("the approval token does not allow this decision")]
     Refused(#[source] ApprovalRefusal),
     /// The job does not wait for a decision: it is unknown, queued, being decided, decided,
-    /// ended, superseded or past its start deadline.
+    /// ended, superseded, cancelled or past its start deadline.
     #[error("the job does not wait for on-site approval")]
     NotWaiting,
     /// The job still waits and the decision can be given again. A decision whose write reached
@@ -206,13 +203,21 @@ impl Approvals {
         self.waiting().get(job_id).map(|parked| parked.generation)
     }
 
+    /// Whether the job's decision is being written.
+    #[cfg(test)]
+    pub(super) fn being_decided(&self, job_id: &str) -> bool {
+        self.waiting()
+            .get(job_id)
+            .is_some_and(|parked| parked.held.is_none())
+    }
+
     pub(super) fn any_waiting(&self) -> bool {
         !self.waiting().is_empty()
     }
 
-    /// Queues every waiting job whose start deadline has passed, which the checks of a held job
-    /// then end, and every one whose decision reached the file although its write reported a
-    /// failure.
+    /// Queues every waiting job whose start deadline has passed or that the operator cancelled,
+    /// which the checks of a held job then end, and every one whose decision reached the file
+    /// although its write reported a failure.
     pub(super) fn wake_due(&self) {
         let mut waiting = self.waiting();
         if waiting.is_empty() {
@@ -222,9 +227,11 @@ impl Approvals {
         let due: Vec<String> = waiting
             .iter()
             .filter(|(job_id, parked)| {
-                parked.held.is_some()
-                    && (now >= parked.deadline
-                        || self.decisions.get(job_id, parked.generation).is_some())
+                parked.held.as_ref().is_some_and(|held| {
+                    now >= parked.deadline
+                        || self.decisions.get(job_id, parked.generation).is_some()
+                        || self.queue.is_cancelled(&Entry::held_key(held))
+                })
             })
             .map(|(job_id, _)| job_id.clone())
             .collect();
@@ -381,6 +388,11 @@ impl Approvals {
         if self.superseded(job_id, generation) {
             waiting.remove(job_id);
             return Err(not_waiting(job_id, "a later generation took its place"));
+        }
+        // Under the waiting set's lock, so that a job given back after a failed write is refused
+        // too.
+        if self.queue.is_cancel_noted(job_id, generation) {
+            return Err(not_waiting(job_id, "the operator cancelled it"));
         }
         if now >= parked.deadline {
             return Err(not_waiting(job_id, "its start deadline has passed"));

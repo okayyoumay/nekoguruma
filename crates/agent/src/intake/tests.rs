@@ -7,7 +7,6 @@
 //! looks at the events the intake appended to the outbox, the files it left and what it asked of
 //! its seams.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicUsize;
@@ -25,7 +24,6 @@ use crate::journal::{JobContent, Journal, StageId, StepRef};
 use crate::launch::Api;
 use crate::on_site_decisions::{OnSiteDecisions, RecordedDecision};
 use crate::outbox::Outbox;
-use crate::received_jobs::ReceivedJobs;
 use crate::resume_attempts::ResumeAttempts;
 use crate::upload_ledger::UploadLedger;
 use crate::vci_shell::VciRoute;
@@ -691,8 +689,10 @@ impl Held<'_> {
 
     /// A journal whose run started and made no other progress.
     fn run_started(&self, job: u32) {
+        let state = diag_ir::Vm::new(&program(vec![Op::PushI64(1)])).state;
+        let state = postcard::to_allocvec(&state).unwrap();
         self.journal(job, |journal| {
-            journal.commit_run_start(at(0, 0), b"state").unwrap();
+            journal.commit_run_start(at(0, 0), &state).unwrap();
         });
     }
 
@@ -1282,34 +1282,16 @@ fn finished() -> Result<ShellRun<()>, VciShellError> {
 
 /// What a test hands `supervise` besides the run: its flags, its first-step channel and the
 /// deadline `in_secs` from the start of the test.
-fn watch_of(rig: &Rig, in_secs: u64) -> (Watched, Arc<AtomicBool>, Arc<AtomicBool>, FirstStep) {
-    let (lock_cancel, job_cancel) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
-    );
-    let (first_step, started) = mpsc::unbounded_channel();
-    let gate = Arc::new(StartGate::new());
-    let deadline = rig.clock.now_unix() + in_secs;
-    let hook = first_step_hook(
-        Arc::clone(&gate),
-        first_step,
-        rig.marks.clone(),
-        Arc::clone(&rig.clock),
-        Some(deadline),
-    );
-    (
-        Watched {
-            gate,
-            lock_cancel: Arc::clone(&lock_cancel),
-            job_cancel: Arc::clone(&job_cancel),
-            started,
-            locked: Arc::new(AtomicBool::new(false)),
-            deadline: Some(deadline),
-        },
-        lock_cancel,
-        job_cancel,
-        hook,
-    )
+fn watch_of(
+    worker: &Worker<crate::vci_shell::LaunchedWorkers>,
+    key: &JobKey,
+    in_secs: u64,
+) -> (Watched, Arc<AtomicBool>, Arc<AtomicBool>, FirstStep) {
+    let deadline = worker.parts.clock.now_unix() + in_secs;
+    let (watched, hook) = worker.watch(key, Some(deadline));
+    let lock_cancel = Arc::clone(&watched.lock_cancel);
+    let job_cancel = Arc::clone(&watched.job_cancel);
+    (watched, lock_cancel, job_cancel, hook)
 }
 
 async fn supervise_unit(
@@ -1340,7 +1322,7 @@ async fn running_is_reported_before_the_terminal_event() {
         job_id: JobId(job_id(1)),
         generation: 1,
     };
-    let (watched, _lock, _job, first_step) = watch_of(&rig, 600);
+    let (watched, _lock, _job, first_step) = watch_of(&worker, &key, 600);
     let run = async move {
         assert_eq!(first_step(), Begin::Go);
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1374,7 +1356,7 @@ async fn a_run_that_ends_ok_after_a_stop_is_completed_recorded_and_its_result_en
         job_id: JobId(job_id(1)),
         generation: 1,
     };
-    let (watched, _lock, job_cancel, first_step) = watch_of(&rig, 600);
+    let (watched, _lock, job_cancel, first_step) = watch_of(&worker, &key, 600);
     let seen = Arc::clone(&job_cancel);
     let run = async move {
         assert_eq!(first_step(), Begin::Go);
@@ -1424,7 +1406,7 @@ async fn a_stop_leaves_a_run_that_fails_or_does_not_end_open() {
         generation: 1,
     };
     stop.send_replace(true);
-    let (watched, ..) = watch_of(&rig, 600);
+    let (watched, ..) = watch_of(&worker, &key, 600);
     let run = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
         Ok(ShellRun {
@@ -1438,7 +1420,7 @@ async fn a_stop_leaves_a_run_that_fails_or_does_not_end_open() {
     assert!(rig.events(1).await.is_empty());
 
     let begun = Instant::now();
-    let (watched, ..) = watch_of(&rig, 600);
+    let (watched, ..) = watch_of(&worker, &key, 600);
     let ending = supervise_unit(&worker, &key, watched, std::future::pending()).await;
     assert!(matches!(ending, Ending::Open));
     assert!(begun.elapsed() <= RUN_STOP_BOUND + Duration::from_secs(1));
@@ -1459,7 +1441,7 @@ async fn the_deadline_ends_only_a_job_that_has_not_begun() {
         generation: 1,
     };
     // Not begun: the lock wait is cancelled at the deadline and the job is expired.
-    let (watched, lock_cancel, job_cancel, _first_step) = watch_of(&rig, 5);
+    let (watched, lock_cancel, job_cancel, _first_step) = watch_of(&worker, &key, 5);
     let seen = Arc::clone(&lock_cancel);
     let run = async move {
         while !seen.load(Ordering::SeqCst) {
@@ -1481,7 +1463,7 @@ async fn the_deadline_ends_only_a_job_that_has_not_begun() {
     );
 
     // Begun: the job goes on past the deadline and ends as the run ends.
-    let (watched, lock_cancel, job_cancel, first_step) = watch_of(&rig, 3);
+    let (watched, lock_cancel, job_cancel, first_step) = watch_of(&worker, &key, 3);
     let (lock_seen, job_seen) = (Arc::clone(&lock_cancel), Arc::clone(&job_cancel));
     let run = async move {
         assert_eq!(first_step(), Begin::Go);
@@ -1531,6 +1513,7 @@ async fn the_first_step_after_the_deadline_expires_the_job_before_the_supervisor
             rig.marks.clone(),
             Arc::clone(&rig.clock),
             Some(deadline),
+            || false,
         );
         (gate, started, hook)
     };
@@ -1564,14 +1547,14 @@ async fn a_deadline_passing_before_the_first_step_expires_the_job_without_runnin
         job_id: JobId(job_id(1)),
         generation: 1,
     };
-    let (watched, lock_cancel, job_cancel, first_step) = watch_of(&rig, 3);
+    let (watched, lock_cancel, job_cancel, first_step) = watch_of(&worker, &key, 3);
     let run = async move {
         // The locks are taken and the worker is launched: the first step is what remains.
         tokio::time::sleep(Duration::from_secs(10)).await;
-        match first_step() {
-            Begin::Go => finished(),
-            Begin::Expired => Ok(ShellRun {
-                result: Err(JobError::StartDeadlinePassed),
+        match first_step().refusal() {
+            None => finished(),
+            Some(error) => Ok(ShellRun {
+                result: Err(error),
                 comm_log: CommLogStatus::None,
                 worker_end: WorkerEnd::Exited,
             }),
@@ -2445,4 +2428,5 @@ async fn the_wait_for_the_locks_of_a_job_no_deadline_judges_is_bounded_and_not_c
     drop(locks);
 }
 
+mod cancel;
 mod on_site;

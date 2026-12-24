@@ -72,6 +72,11 @@ pub trait Intake: Send + Sync {
     /// append failed or the stop came first, and the job then stays taken and unreported. The
     /// default does nothing.
     fn received(&self, _job_id: &str, _generation: u64) {}
+
+    /// The server sent a `cancelCommand` for `job_id`: an operator cancelled the job (ADR-568).
+    /// Returns at once. The server sends it again until the job ends, and may name a job the
+    /// intake does not hold. The default does nothing.
+    fn cancel(&self, _job_id: &str) {}
 }
 
 /// The default intake, connected to no job runner: it logs the job ID at `debug` and drops the

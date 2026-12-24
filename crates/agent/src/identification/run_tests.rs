@@ -4422,26 +4422,28 @@ async fn a_cancelled_run_does_not_call_the_first_step_hook() {
 }
 
 /// A hook that refuses the start, called once the first link is open, closes that link and ends
-/// the run in `StartDeadlinePassed` with no request sent.
+/// the run with the refusal's error and no request sent.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_first_step_hook_that_expires_the_job_closes_the_link_and_sends_nothing() {
-    let fake = Fake::default();
-    let ran = run_shared_stepping(
-        plan_of(&[A], Some(0x7DF)),
-        fake.clone(),
-        limits(),
-        Arc::new(AtomicBool::new(false)),
-        tempfile::tempdir().unwrap(),
-        VciMargins::default(),
-        Some(Box::new(|| Begin::Expired)),
-    )
-    .await;
-    assert!(
-        matches!(&ran.run.result, Err(JobError::StartDeadlinePassed)),
-        "{:?}",
-        ran.run.result
-    );
-    let state = fake.state();
-    assert!(state.starts.is_empty(), "no request was sent");
-    assert_eq!(state.open_links, 0, "the link was closed");
+async fn a_first_step_hook_that_refuses_the_job_closes_the_link_and_sends_nothing() {
+    for begin in [Begin::Expired, Begin::Cancelled] {
+        let fake = Fake::default();
+        let ran = run_shared_stepping(
+            plan_of(&[A], Some(0x7DF)),
+            fake.clone(),
+            limits(),
+            Arc::new(AtomicBool::new(false)),
+            tempfile::tempdir().unwrap(),
+            VciMargins::default(),
+            Some(Box::new(move || begin)),
+        )
+        .await;
+        let refused_as = match begin {
+            Begin::Cancelled => matches!(&ran.run.result, Err(JobError::Cancelled)),
+            _ => matches!(&ran.run.result, Err(JobError::StartDeadlinePassed)),
+        };
+        assert!(refused_as, "{begin:?}: {:?}", ran.run.result);
+        let state = fake.state();
+        assert!(state.starts.is_empty(), "no request was sent");
+        assert_eq!(state.open_links, 0, "the link was closed");
+    }
 }

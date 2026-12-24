@@ -36,12 +36,12 @@ fn rig_on_a_manual_clock(preset: &'static str) -> (Rig, Arc<ManualClock>) {
 }
 
 /// An actuator test that only reads, so that a debug and a release build treat it alike.
-fn actuator_test(job: u32) -> Spec {
+pub(super) fn actuator_test(job: u32) -> Spec {
     Spec::new(job, JobKind::ActuatorTest, &[&reading_document()])
 }
 
 /// What an approval token of a test says.
-struct Token {
+pub(super) struct Token {
     job: u32,
     agent: &'static str,
     operator: &'static str,
@@ -50,7 +50,7 @@ struct Token {
 }
 
 impl Token {
-    fn of(job: u32) -> Token {
+    pub(super) fn of(job: u32) -> Token {
         Token {
             job,
             agent: AGENT_ID,
@@ -74,14 +74,14 @@ impl Token {
         .unwrap()
     }
 
-    fn seal(&self, key: &SigningKey) -> Vec<u8> {
+    pub(super) fn seal(&self, key: &SigningKey) -> Vec<u8> {
         shared_crypto::approval::seal(key, &self.payload()).unwrap()
     }
 }
 
 impl Rig {
     /// What the channel does for a job: records it in the ledger, then hands it over.
-    async fn deliver_recorded(&self, spec: &Spec) -> HeldJob {
+    pub(super) async fn deliver_recorded(&self, spec: &Spec) -> HeldJob {
         self.objects.has(&reading_document());
         let envelope = spec.seal(&self.signer);
         self.ledger
@@ -95,7 +95,7 @@ impl Rig {
     }
 
     /// Waits until the job waits for approval under `generation`.
-    async fn waits(&self, job: u32, generation: u64) {
+    pub(super) async fn waits(&self, job: u32, generation: u64) {
         for _ in 0..2_000 {
             if self.intake.approvals.waiting_generation(&job_id(job)) == Some(generation) {
                 return;
@@ -108,7 +108,12 @@ impl Rig {
         );
     }
 
-    async fn decide(&self, job: u32, token: &Token, decision: Decision) -> Result<(), DecideError> {
+    pub(super) async fn decide(
+        &self,
+        job: u32,
+        token: &Token,
+        decision: Decision,
+    ) -> Result<(), DecideError> {
         let token = token.seal(&self.signer);
         self.intake
             .decide(&JobId(job_id(job)), &token, decision)
@@ -127,13 +132,13 @@ impl Rig {
             .collect()
     }
 
-    fn vci_lookups(&self) -> usize {
+    pub(super) fn vci_lookups(&self) -> usize {
         self.vcis.found.load(Ordering::SeqCst)
     }
 }
 
 /// How a job that reaches the VCI ends in these tests, which have no worker.
-fn ran() -> (String, Option<String>) {
+pub(super) fn ran() -> (String, Option<String>) {
     state("preconditionFailed", Some("linkNotOpened"))
 }
 
@@ -148,7 +153,7 @@ fn assert_refused(result: &Result<(), DecideError>, refusal: ApprovalRefusal) {
     );
 }
 
-fn assert_not_waiting(result: &Result<(), DecideError>) {
+pub(super) fn assert_not_waiting(result: &Result<(), DecideError>) {
     assert!(matches!(result, Err(DecideError::NotWaiting)), "{result:?}");
 }
 

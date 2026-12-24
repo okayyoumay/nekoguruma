@@ -23,7 +23,9 @@ use crate::journal::{
     JobKey, Journal, JournalError, JournalState, MAX_FAILURE_DETAIL_LEN, StoppedRun,
 };
 use crate::oplog::LogSafe;
-use crate::restart::{NotResumableCause, OnSiteReason, RestartDecision, classify, decided};
+use crate::restart::{
+    NotResumableCause, OnSiteReason, RestartDecision, classify, decided, reached_flash_plan,
+};
 use crate::runner::{JobError, stopped_error, truncated};
 
 // The procedure's code reaches the wire as the journal holds it.
@@ -39,7 +41,10 @@ pub enum JournalStanding {
     /// and holds no request for a primitive that is not safe to repeat, ADR-335 item 2).
     Clean,
     /// A resume would go on from the journal: a restart or a checkpoint resume.
-    Resumable,
+    Resumable {
+        /// The journal had reached a flash plan ([`reached_flash_plan`], ADR-344).
+        reached_flash_plan: bool,
+    },
     /// The journal holds a terminal decision (a procedure failure, an identity abort or a run's
     /// stop, ADR-280, ADR-286, ADR-288): a resume would end as it says without sending anything.
     /// The job ends as the journal says, whatever the run's own error (a pre-run check can refuse
@@ -77,15 +82,20 @@ impl JournalStanding {
             Err(JournalError::InvalidJobId(_)) => return Self::Clean,
             _ => {}
         }
-        Self::of_decision(classify(program, journal))
+        let reached = journal.is_ok_and(|state| reached_flash_plan(program, &state.facts));
+        Self::of_decision(classify(program, journal), reached)
     }
 
-    fn of_decision(decision: RestartDecision) -> Self {
+    /// The standing `decision` gives, `reached` saying whether the journal had reached a flash
+    /// plan.
+    fn of_decision(decision: RestartDecision, reached: bool) -> Self {
         match decision {
             RestartDecision::PlainStart => Self::Clean,
             RestartDecision::OnSiteInterventionRequired(reason) => Self::OnSite(reason),
             RestartDecision::Restart(_) | RestartDecision::ResumeFromCheckpoint(_) => {
-                Self::Resumable
+                Self::Resumable {
+                    reached_flash_plan: reached,
+                }
             }
             RestartDecision::Failed { code, detail, .. } => {
                 Self::Decided(JournalVerdict::Failed { code, detail })
@@ -105,7 +115,8 @@ impl JournalStanding {
     pub fn without_program(journal: Result<&JournalState, &JournalError>) -> Option<Self> {
         match journal {
             Ok(state) => match decided(&state.facts) {
-                Some(decision) => Some(Self::of_decision(decision)),
+                // A terminal decision is never resumable, so no flash plan is asked about.
+                Some(decision) => Some(Self::of_decision(decision, false)),
                 None => (!state.holds_progress()).then_some(Self::Clean),
             },
             Err(JournalError::NotFound | JournalError::InvalidJobId(_)) => Some(Self::Clean),
@@ -121,7 +132,7 @@ impl JournalStanding {
         match self {
             Self::Decided(verdict) => Some(verdict_state(verdict)),
             Self::OnSite(reason) => Some(on_site(reason)),
-            Self::Clean | Self::Resumable => None,
+            Self::Clean | Self::Resumable { .. } => None,
         }
     }
 
@@ -219,7 +230,7 @@ pub fn outcome<T>(
     }
     match standing {
         JournalStanding::OnSite(reason) => return JobOutcome::Terminal(on_site(reason)),
-        JournalStanding::Resumable => {
+        JournalStanding::Resumable { .. } => {
             return if repeats_on_every_resume(error) {
                 JobOutcome::Terminal(JobState::NeedsOnSiteRecovery {
                     detail: detail(error),
@@ -308,6 +319,28 @@ fn identity_mismatch(identity: IdentityKind) -> JobState {
         },
         detail: detail(&JobError::IdentityMismatch { identity }),
         procedure_code: None,
+    }
+}
+
+/// How a job ends that an operator cancelled while its journal is one a resume would go on from
+/// (ADR-568): the job is not resumed. Where the journal had reached a flash plan, what is left
+/// may be an interrupted transfer, so someone has to look at the vehicle.
+pub fn cancelled_over_resumable(reached_flash_plan: bool) -> JobState {
+    if reached_flash_plan {
+        JobState::NeedsOnSiteRecovery {
+            detail: "cancelled after the run reached a flash plan".to_owned(),
+        }
+    } else {
+        JobState::Cancelled
+    }
+}
+
+/// How a job ends that an operator cancelled while its run was interrupted inside a section that
+/// may not be interrupted (ADR-568): the section is half done, so someone has to look at the
+/// vehicle.
+pub fn cancelled_in_section() -> JobState {
+    JobState::NeedsOnSiteRecovery {
+        detail: "cancelled while interrupted in a section that may not be interrupted".to_owned(),
     }
 }
 
@@ -624,7 +657,7 @@ mod tests {
             })
         );
         // A journal that goes on, or one only the program can read, is for on-site recovery.
-        for standing in [Some(JournalStanding::Resumable), None] {
+        for standing in [Some(RESUMABLE), None] {
             assert!(matches!(
                 refused(true, standing),
                 JobState::NeedsOnSiteRecovery { .. }
@@ -659,7 +692,13 @@ mod tests {
         })
     }
 
-    use JournalStanding::{Clean, Resumable};
+    use JournalStanding::Clean;
+
+    /// A journal a resume would go on from. Which flash plans it reached does not change the
+    /// outcome of a run.
+    const RESUMABLE: JournalStanding = JournalStanding::Resumable {
+        reached_flash_plan: false,
+    };
 
     /// A decided standing, for a test that needs any decision.
     fn decided() -> JournalStanding {
@@ -749,7 +788,7 @@ mod tests {
             JobOutcome::Terminal(JobState::Completed)
         );
         assert_eq!(
-            outcome(&finished, false, &Resumable),
+            outcome(&finished, false, &RESUMABLE),
             JobOutcome::Terminal(JobState::Completed)
         );
     }
@@ -758,7 +797,7 @@ mod tests {
     fn a_procedure_failure_carries_its_own_code_and_detail_and_never_an_agent_code() {
         // A procedure may name its code after an agent's; it stays the procedure's.
         for code in ["internal", "VinMismatch", "linkNotOpened", "x"] {
-            for standing in [Clean, Resumable, on_site_standing()] {
+            for standing in [Clean, RESUMABLE, on_site_standing()] {
                 let error = JobError::ProcedureFailed {
                     pc: 3,
                     code: code.to_owned(),
@@ -797,7 +836,7 @@ mod tests {
                 identity: IdentityKind::Vin,
             },
             false,
-            &Resumable,
+            &RESUMABLE,
         );
         assert_eq!(code_of(&vin), &FailureCode::VinMismatch);
         assert!(detail_of(&vin).contains("Vin"));
@@ -821,7 +860,7 @@ mod tests {
 
     #[test]
     fn a_stop_the_vm_made_is_a_procedure_error_whatever_the_journal() {
-        for standing in [Clean, Resumable, on_site_standing()] {
+        for standing in [Clean, RESUMABLE, on_site_standing()] {
             let s = state(JobError::StepLimit(9), true, &standing);
             assert_eq!(code_of(&s), &FailureCode::ProcedureError);
         }
@@ -845,7 +884,7 @@ mod tests {
             pc: 2,
             source: VmError::StackUnderflow,
         };
-        let s = state(error(), false, &Resumable);
+        let s = state(error(), false, &RESUMABLE);
         assert!(matches!(s, JobState::NeedsOnSiteRecovery { .. }), "{s:?}");
         assert!(!detail_of(&s).is_empty());
     }
@@ -859,7 +898,7 @@ mod tests {
                 max: 3,
             }),
             false,
-            &Resumable,
+            &RESUMABLE,
         );
         assert_eq!(
             s,
@@ -894,7 +933,7 @@ mod tests {
     /// (ADR-485).
     #[test]
     fn a_differing_job_content_ends_the_job_on_site_naming_only_the_reason() {
-        for resumable in [Resumable, Clean] {
+        for resumable in [RESUMABLE, Clean] {
             let s = state(
                 JobError::OnSiteInterventionRequired(OnSiteReason::JobContentDiffers),
                 false,
@@ -942,7 +981,7 @@ mod tests {
                 JobState::Cancelled
             );
             assert_eq!(
-                run(JobError::Cancelled, first_run, &Resumable),
+                run(JobError::Cancelled, first_run, &RESUMABLE),
                 JobOutcome::Open
             );
         }
@@ -986,14 +1025,14 @@ mod tests {
             for first_run in [true, false] {
                 let error = nth(deterministic_errors, index);
                 let name = format!("{error:?}");
-                let JobOutcome::Terminal(s) = run(error, first_run, &Resumable) else {
+                let JobOutcome::Terminal(s) = run(error, first_run, &RESUMABLE) else {
                     panic!("{name}: not terminal");
                 };
                 assert!(matches!(s, JobState::NeedsOnSiteRecovery { .. }), "{name}");
                 assert!(!detail_of(&s).is_empty(), "{name}");
             }
         }
-        let s = state(JobError::ArtifactDiffersFromJournal, false, &Resumable);
+        let s = state(JobError::ArtifactDiffersFromJournal, false, &RESUMABLE);
         assert!(matches!(s, JobState::NeedsOnSiteRecovery { .. }));
         let s = state(JobError::ArtifactDiffersFromJournal, false, &Clean);
         assert_eq!(code_of(&s), &FailureCode::JobRefused);
@@ -1080,7 +1119,7 @@ mod tests {
                 let error = nth(transient_errors, index);
                 let name = format!("{error:?}");
                 assert_eq!(
-                    run(error, first_run, &Resumable),
+                    run(error, first_run, &RESUMABLE),
                     JobOutcome::Open,
                     "{name}"
                 );
@@ -1090,7 +1129,7 @@ mod tests {
 
     #[test]
     fn a_job_another_run_owns_reports_nothing() {
-        for standing in [Clean, Resumable, decided(), on_site_standing()] {
+        for standing in [Clean, RESUMABLE, decided(), on_site_standing()] {
             for first_run in [true, false] {
                 assert_eq!(
                     run(JobError::Journal(JournalError::InUse), first_run, &standing),
@@ -1166,7 +1205,7 @@ mod tests {
         let standings = || {
             [
                 Clean,
-                Resumable,
+                RESUMABLE,
                 decided(),
                 JournalStanding::OnSite(OnSiteReason::UnreadableJournal(MARKER.to_owned())),
                 JournalStanding::OnSite(OnSiteReason::InvalidEntryState(MARKER.to_owned())),
@@ -1531,7 +1570,7 @@ mod tests {
             .commit_checkpoint(StepRef { pc: 1, steps: 1 }, &state_bytes(2, 2))
             .unwrap();
         let standing = JournalStanding::read(dir.path(), &key(), &program, false);
-        assert_eq!(standing, Resumable);
+        assert_eq!(standing, RESUMABLE);
         // The same journal standing decides the run's end: a transient error leaves the job
         // open, a refusal every resume repeats ends it.
         assert_eq!(run(JobError::Cancelled, false, &standing), JobOutcome::Open);
@@ -1544,7 +1583,7 @@ mod tests {
         let s = state(
             JobError::Link(HostError::DeclaredLink("x".to_owned())),
             false,
-            &Resumable,
+            &RESUMABLE,
         );
         assert!(matches!(s, JobState::NeedsOnSiteRecovery { .. }), "{s:?}");
         assert!(!detail_of(&s).is_empty());
@@ -1555,7 +1594,7 @@ mod tests {
             HostError::Setup("the worker reports no module"),
         ] {
             assert_eq!(
-                run(JobError::Link(source), false, &Resumable),
+                run(JobError::Link(source), false, &RESUMABLE),
                 JobOutcome::Open
             );
         }

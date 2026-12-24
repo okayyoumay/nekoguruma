@@ -543,6 +543,8 @@ struct RecordingIntake {
     taken: Mutex<Vec<(String, Vec<u8>)>>,
     /// The job and generation of each [`Intake::received`] call.
     received: Mutex<Vec<(String, u64)>>,
+    /// The job of each [`Intake::cancel`] call.
+    cancelled: Mutex<Vec<String>>,
     fail: AtomicBool,
     hang: AtomicBool,
 }
@@ -554,6 +556,10 @@ impl RecordingIntake {
 }
 
 impl Intake for RecordingIntake {
+    fn cancel(&self, job_id: &str) {
+        self.cancelled.lock().unwrap().push(job_id.to_owned());
+    }
+
     fn received(&self, job_id: &str, generation: u64) {
         self.received
             .lock()
@@ -3555,7 +3561,6 @@ async fn f11_other_valid_messages_are_dropped_with_a_debug_line_and_count_as_fra
     let mut env = Env::new();
     let (hello_at, mut ws) = env.connected(10).await;
     let texts = [
-        format!(r#"{{"type":"cancelCommand","jobId":"{JOB_ID}"}}"#),
         format!(r#"{{"type":"hmiResponse","jobId":"{JOB_ID}","requestId":"r1"}}"#),
         format!(r#"{{"type":"seedKeyResponse","jobId":"{JOB_ID}","requestId":"r1","key":"AAAA"}}"#),
     ];
@@ -3584,6 +3589,25 @@ async fn f11_other_valid_messages_are_dropped_with_a_debug_line_and_count_as_fra
         .filter(|line| line.contains("not handled"))
         .count();
     assert_eq!(debug, texts.len());
+}
+
+/// Each `cancelCommand` is handed to the intake, a repeat included; nothing answers it and the
+/// connection goes on, counted from it.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_command_reaches_the_intake_and_is_not_answered() {
+    let mut env = Env::new();
+    let (hello_at, mut ws) = env.connected(10).await;
+    until(hello_at + secs(5)).await;
+    let cancel = format!(r#"{{"type":"cancelCommand","jobId":"{JOB_ID}"}}"#);
+    send(&mut ws, &cancel).await;
+    send(&mut ws, &cancel).await;
+    for tick in [10, 20, 30] {
+        assert_after(hello_at, heartbeat(&mut ws).await, tick, "tick");
+    }
+    assert_eq!(*env.intake.cancelled.lock().unwrap(), [JOB_ID, JOB_ID]);
+    assert_eq!(env.counts(), (0, 0));
+    let at = close_of(&mut ws, 4003, true).await;
+    assert_after(hello_at, at, 35, "idle from the cancel");
 }
 
 #[tokio::test(start_paused = true)]

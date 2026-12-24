@@ -576,6 +576,20 @@ pub enum Begin {
     /// The job's start deadline has passed: nothing is sent, and the run ends in
     /// [`JobError::StartDeadlinePassed`].
     Expired,
+    /// The job was cancelled before it began: nothing is sent, and the run ends in
+    /// [`JobError::Cancelled`].
+    Cancelled,
+}
+
+impl Begin {
+    /// The error a run that may not begin ends in, `None` for one that goes on.
+    pub(crate) fn refusal(self) -> Option<JobError> {
+        match self {
+            Begin::Go => None,
+            Begin::Expired => Some(JobError::StartDeadlinePassed),
+            Begin::Cancelled => Some(JobError::Cancelled),
+        }
+    }
 }
 
 /// What a job does with its journal.
@@ -1442,10 +1456,8 @@ fn run_job<C: WorkerApi>(
             let content = content.expect("computed above for a journaled job");
             let mut journal = JobJournal::create(setup, artifact_sha256.as_ref(), &content)?;
             // Everything that can refuse the job is behind us: the next thing is the program.
-            if let Some(first_step) = first_step
-                && first_step() == Begin::Expired
-            {
-                return Err(JobError::StartDeadlinePassed);
+            if let Some(error) = first_step.and_then(|first_step| first_step().refusal()) {
+                return Err(error);
             }
             run_on(program, &mut host, limits, cancelled, Some(&mut journal))
         }
@@ -1459,10 +1471,8 @@ fn run_job<C: WorkerApi>(
                 }
                 opened => opened,
             };
-            if let Some(first_step) = first_step
-                && first_step() == Begin::Expired
-            {
-                return Err(JobError::StartDeadlinePassed);
+            if let Some(error) = first_step.and_then(|first_step| first_step().refusal()) {
+                return Err(error);
             }
             resume_on(
                 program,
@@ -12169,12 +12179,13 @@ def main():
 
     /// The first-step hook of a resume is called once, after the link is open and before the
     /// restart's own checks: a hook that says `Go` lets the resume go on (here it ends in the
-    /// restart's own identity refusal), and one that says `Expired` ends the job in
-    /// `StartDeadlinePassed` with nothing sent, no resume counted and the journal as it was.
+    /// restart's own identity refusal), and one that says `Expired` or `Cancelled` ends the job in
+    /// `StartDeadlinePassed` or `Cancelled` with nothing sent, no resume counted and the journal
+    /// as it was.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_resumes_first_step_hook_decides_whether_it_begins() {
         let program = plain_steps(&[(0x22, Unsafe), (0x22, Safe)]);
-        for begin in [Begin::Go, Begin::Expired] {
+        for begin in [Begin::Go, Begin::Expired, Begin::Cancelled] {
             let dir = journal_dir("resume-first-step");
             let content = job_content(&program, None).unwrap();
             cancelled_after_as(&program, &dir, Some(TARGET_VIN), 0x22, &content);
@@ -12216,11 +12227,12 @@ def main():
                     ),
                     "{result:?}"
                 ),
-                Begin::Expired => {
-                    assert!(
-                        matches!(result, Err(JobError::StartDeadlinePassed)),
-                        "{result:?}"
-                    );
+                Begin::Expired | Begin::Cancelled => {
+                    let refused_as = match begin {
+                        Begin::Expired => matches!(result, Err(JobError::StartDeadlinePassed)),
+                        _ => matches!(result, Err(JobError::Cancelled)),
+                    };
+                    assert!(refused_as, "{begin:?}: {result:?}");
                     assert_eq!(after, before, "the journal is as it was");
                     assert_eq!(after.resume_total(), 0);
                     assert!(!calls.lock().unwrap().contains(&"StartComPrimitive"));

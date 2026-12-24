@@ -1,7 +1,7 @@
 # ADR-513: A Restarted Agent Resumes the Jobs Its Received-Jobs Ledger Holds
 
 **Date:** 2026-11-28
-**Status:** Accepted (Decision items 3 and 14 amended by ADR-564)
+**Status:** Accepted (Decision items 3 and 14 amended by ADR-564; Decision items 1, 9, 13 and 14 amended by ADR-568: a cancelled job is served first, a cancel outranks expiry and the attempt bound, and a new one ends the re-queue wait)
 **Affects:** design 5.3, 5.6, 6.7, 8.2.5; `api/asyncapi.yaml` (`failureCode`); `crates/agent` (`received_jobs`, `intake`, `connect`, `runner`, `journal`, `journaling`, `operator_policy`, `control::gate`, the resume-attempts file), `crates/shared-proto` (`FailureCode`), `crates/server/src/job_state.rs`, `crates/agent/docs/ngr-agent.md`, `crates/agent/docs/operational-log.md`; amends ADR-511 items 4, 5, 6 and 11 and its last Consequence, ADR-489's Consequences on the missing `received` and on the unrun recorded job, and ADR-475 item 2; agrees with ADR-229 item 2 step 1 and fulfils ADR-486's resume Consequence
 
 ## Context

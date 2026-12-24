@@ -2367,7 +2367,7 @@ fn open_part<W: WorkerSource>(
         Ok(link) => {
             // Every check that can refuse the run, the first link's open included, is behind
             // us: the next thing is the first request.
-            if state.link_opened() == Begin::Expired {
+            if let Some(error) = state.link_opened().refusal() {
                 let JobLink {
                     host,
                     open_link,
@@ -2375,7 +2375,7 @@ fn open_part<W: WorkerSource>(
                     ..
                 } = link;
                 close_job_link(host, open_link, &path_lost);
-                return Err(JobError::StartDeadlinePassed);
+                return Err(error);
             }
             Ok(Opened::Link(Box::new(link)))
         }

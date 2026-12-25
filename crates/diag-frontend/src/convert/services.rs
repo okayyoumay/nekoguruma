@@ -24,7 +24,9 @@ use crate::tables::rows::{
     self, ConversionKind, ConversionRow, FieldRow, FieldType, Length, RoutinePart, Terminator,
     Timing,
 };
-use crate::tables::{Constant, Definition, Generated, ServiceName, constant_value, values};
+use crate::tables::{
+    Constant, Definition, Generated, IoControl, ServiceName, constant_value, values,
+};
 
 /// The services, layouts and variant patterns of one variant's document.
 pub(super) struct VariantPart {
@@ -53,6 +55,11 @@ pub(super) struct Index<'a> {
     unit_ids: HashMap<&'a str, u32>,
     text_ids: HashMap<&'a str, u32>,
     service_ids: HashMap<ServiceName, u32>,
+    /// The ids of each `io_controls.csv` row's services, in [`IoControl::ALL`] order. Kept by
+    /// row, not by name: rows of different variants may name one DID.
+    io_service_ids: Vec<[Option<u32>; 4]>,
+    /// The enable mask of each `io_controls.csv` row whose record has several fields.
+    masks: Vec<Option<FieldT>>,
 }
 
 /// A variant's `nrcs.csv` rows: those naming a service, by service, and the variant-wide ones.
@@ -64,6 +71,7 @@ struct Nrcs<'a> {
 
 /// One service of a document, as the tables define or generate it.
 struct ServiceSpec<'a> {
+    id: u32,
     name: ServiceName,
     sid: u8,
     session: u8,
@@ -74,6 +82,13 @@ struct ServiceSpec<'a> {
     /// The containers of the request and response fields, if they have any.
     request: Option<rows::Container>,
     response: Option<rows::Container>,
+    /// The bytes between the message's usual start of those containers and this service's:
+    /// the inputOutputControlParameter of an IO control service.
+    shift: u32,
+    /// The `io_controls.csv` row whose enable mask, if it has one, ends the request.
+    mask_of: Option<usize>,
+    /// `Service.control_time_limit_millis`.
+    control_time_limit: u32,
 }
 
 impl<'a> Index<'a> {
@@ -106,6 +121,16 @@ impl<'a> Index<'a> {
                     _ => 0,
                 };
                 ((&r.container, r.field.as_str()), (i, marker))
+            })
+            .collect();
+        // Enable masks follow the markers, in `io_controls.csv` row order.
+        let masks = tables
+            .io_controls
+            .iter()
+            .map(|r| {
+                let record = rows::Container::Did(r.did.clone());
+                let parameters = fields_by_container.get(&record).map_or(0, Vec::len);
+                (parameters > 1).then(|| enable_mask(take(), parameters))
             })
             .collect();
         let mut cases: HashMap<FieldKey, Vec<usize>> = HashMap::new();
@@ -143,7 +168,7 @@ impl<'a> Index<'a> {
             })
             .collect();
         // Services, then DID services (read before write), then routine services (start, stop,
-        // results); only generated services take an id (section 3).
+        // results), then IO control services; only generated services take an id (section 3).
         let mut service_ids = HashMap::new();
         let mut next_service = 0u32;
         let mut add = |name: &str, generated: Option<Generated>| {
@@ -177,7 +202,21 @@ impl<'a> Index<'a> {
                 }
             }
         }
+        let io_service_ids = tables
+            .io_controls
+            .iter()
+            .map(|r| {
+                IoControl::ALL.map(|control| {
+                    r.generates(control).then(|| {
+                        next_service += 1;
+                        next_service
+                    })
+                })
+            })
+            .collect();
         Self {
+            io_service_ids,
+            masks,
             definition,
             field_ids,
             fields_by_name,
@@ -203,10 +242,16 @@ impl<'a> Index<'a> {
             .iter()
             .map(|spec| {
                 let mut constants = Vec::new();
-                if let Some(Generated::Read | Generated::Write) = spec.name.generated {
+                if let Some(Generated::Read | Generated::Write | Generated::IoControl(_)) =
+                    spec.name.generated
+                {
                     let did = &spec.generated_prefix;
                     let did = u64::from(u16::from_be_bytes([did[0], did[1]]));
                     constants.push(("did".to_owned(), RequestConstant::Uint(did)));
+                }
+                if let Some(Generated::IoControl(control)) = spec.name.generated {
+                    let control = u64::from(control.parameter());
+                    constants.push(("control".to_owned(), RequestConstant::Uint(control)));
                 }
                 for &i in spec
                     .request
@@ -225,7 +270,7 @@ impl<'a> Index<'a> {
                     }
                 }
                 IndexedService {
-                    service_id: self.service_ids[&spec.name],
+                    service_id: spec.id,
                     sid: spec.sid,
                     routine: matches!(
                         spec.name.generated,
@@ -335,18 +380,23 @@ impl<'a> Index<'a> {
     }
 
     /// The services of `variant`, as the tables define or generate them: its `services.csv`
-    /// rows, then the DID and the routine services, in row order.
+    /// rows, then the DID, the routine and the IO control services, in row order.
     fn specs(&self, variant: usize) -> Vec<ServiceSpec<'a>> {
         let tables = &self.definition.tables;
         let rows = &self.definition.variants[variant];
         let mut specs = Vec::new();
         for &i in &rows.services {
             let s = &tables.services[i];
+            let name = ServiceName {
+                name: s.name.clone(),
+                generated: None,
+            };
             specs.push(ServiceSpec {
-                name: ServiceName {
-                    name: s.name.clone(),
-                    generated: None,
-                },
+                id: self.service_ids[&name],
+                name,
+                shift: 0,
+                mask_of: None,
+                control_time_limit: 0,
                 sid: s.sid,
                 session: s.session,
                 security: s.security,
@@ -366,7 +416,11 @@ impl<'a> Index<'a> {
             };
             if d.read {
                 specs.push(ServiceSpec {
+                    id: self.service_ids[&generated(Generated::Read)],
                     name: generated(Generated::Read),
+                    shift: 0,
+                    mask_of: None,
+                    control_time_limit: 0,
                     sid: 0x22,
                     session: d.read_session,
                     security: d.read_security,
@@ -378,7 +432,11 @@ impl<'a> Index<'a> {
             }
             if d.write {
                 specs.push(ServiceSpec {
+                    id: self.service_ids[&generated(Generated::Write)],
                     name: generated(Generated::Write),
+                    shift: 0,
+                    mask_of: None,
+                    control_time_limit: 0,
                     sid: 0x2E,
                     session: d.write_session,
                     security: d.write_security,
@@ -407,11 +465,16 @@ impl<'a> Index<'a> {
                     })
                 };
                 let [rid_high, rid_low] = r.rid.to_be_bytes();
+                let name = ServiceName {
+                    name: r.name.clone(),
+                    generated: Some(generated),
+                };
                 specs.push(ServiceSpec {
-                    name: ServiceName {
-                        name: r.name.clone(),
-                        generated: Some(generated),
-                    },
+                    id: self.service_ids[&name],
+                    name,
+                    shift: 0,
+                    mask_of: None,
+                    control_time_limit: 0,
                     sid: 0x31,
                     session: r.session,
                     security: r.security,
@@ -422,7 +485,48 @@ impl<'a> Index<'a> {
                 });
             }
         }
+        for &i in &rows.io_controls {
+            self.io_control_specs(i, &mut specs);
+        }
         specs
+    }
+
+    /// The services of `io_controls.csv` row `row` (4.16). Each takes the DID's identifier and
+    /// its control parameter as constants and answers with the DID's record; only `adjust`
+    /// sends the record.
+    fn io_control_specs(&self, row: usize, specs: &mut Vec<ServiceSpec<'a>>) {
+        let definition: &'a Definition = self.definition;
+        let tables = &definition.tables;
+        let item = &tables.io_controls[row];
+        let did = tables
+            .dids
+            .iter()
+            .find(|d| d.name == item.did)
+            .expect("resolving checks that an IO control item's DID exists");
+        for (control, id) in IoControl::ALL.into_iter().zip(self.io_service_ids[row]) {
+            let Some(id) = id else { continue };
+            let record = || Some(rows::Container::Did(did.name.clone()));
+            let mut prefix = did.did.to_be_bytes().to_vec();
+            prefix.push(control.parameter());
+            let takes_control = control != IoControl::ReturnControl;
+            specs.push(ServiceSpec {
+                id,
+                name: ServiceName {
+                    name: did.name.clone(),
+                    generated: Some(Generated::IoControl(control)),
+                },
+                sid: 0x2F,
+                session: item.session,
+                security: item.security,
+                timing: &item.timing,
+                generated_prefix: prefix,
+                request: (control == IoControl::Adjust).then(record).flatten(),
+                response: record(),
+                shift: 1,
+                mask_of: Some(row),
+                control_time_limit: if takes_control { item.time_limit_ms } else { 0 },
+            });
+        }
     }
 
     pub(super) fn variant(&self, variant: usize) -> VariantPart {
@@ -484,13 +588,14 @@ impl<'a> Index<'a> {
                 let f = &self.definition.tables.fields[i];
                 match f.constant.as_deref() {
                     Some(value) => prefix.extend(constant_bytes(f, value)),
-                    None => fields.push(self.field(i)),
+                    None => fields.push(self.field(i, spec.shift)),
                 }
             }
             (prefix, fields)
         };
         let tables = &self.definition.tables;
-        let (request_prefix, params) = part(spec.request.as_ref());
+        let (request_prefix, mut params) = part(spec.request.as_ref());
+        params.extend(spec.mask_of.and_then(|row| self.masks[row].clone()));
         let (response_prefix, fields) = part(spec.response.as_ref());
         let mut request = RequestT::default();
         request.sid = spec.sid;
@@ -521,7 +626,7 @@ impl<'a> Index<'a> {
             })
             .collect();
         let mut service = ServiceT::default();
-        service.id = self.service_ids[&spec.name];
+        service.id = spec.id;
         service.short_name = Some(short_name(&spec.name));
         service.request = Some(Box::new(request));
         service.positive = Some(Box::new(positive));
@@ -530,11 +635,13 @@ impl<'a> Index<'a> {
         service.required_security_level = spec.security;
         service.p2_millis = spec.timing.p2_ms;
         service.p2_star_millis = spec.timing.p2_star_ms;
+        service.control_time_limit_millis = spec.control_time_limit;
         service
     }
 
-    /// The IR field of `fields.csv` row `row`, which is not a constant.
-    fn field(&self, row: usize) -> FieldT {
+    /// The IR field of `fields.csv` row `row`, which is not a constant, in a message that has
+    /// `shift` more bytes before its container's position 0 than 5.2 counts.
+    fn field(&self, row: usize, shift: u32) -> FieldT {
         let f = &self.definition.tables.fields[row];
         let mut field = FieldT::default();
         field.id = self.field_ids[row].expect("a constant is not an IR field");
@@ -548,7 +655,7 @@ impl<'a> Index<'a> {
                     rows::Container::Routine { .. } => 4,
                     rows::Container::Layout(_) => 0,
                 };
-                let offset = (base + u64::from(byte)) * 8 + u64::from(f.bit);
+                let offset = (base + u64::from(shift) + u64::from(byte)) * 8 + u64::from(f.bit);
                 field.placement = Placement::Absolute;
                 field.bit_offset =
                     u32::try_from(offset).expect("bit offsets beyond 32 bits are rejected");
@@ -732,7 +839,7 @@ impl<'a> Index<'a> {
             .get(container)
             .into_iter()
             .flatten()
-            .map(|&i| self.field(i))
+            .map(|&i| self.field(i, 0))
             .collect()
     }
 
@@ -784,6 +891,8 @@ fn response_container(service: &ServiceName) -> Option<rows::Container> {
         None => Some(rows::Container::Response(service.name.clone())),
         Some(Generated::Read) => Some(rows::Container::Did(service.name.clone())),
         Some(Generated::Write) => None,
+        // No table names an IO control service (`tables::values::service_name`).
+        Some(Generated::IoControl(_)) => Some(rows::Container::Did(service.name.clone())),
         Some(Generated::Start) => Some(routine(RoutinePart::Start)),
         Some(Generated::Stop) => Some(routine(RoutinePart::Stop)),
         Some(Generated::Results) => Some(routine(RoutinePart::Results)),
@@ -792,15 +901,10 @@ fn response_container(service: &ServiceName) -> Option<rows::Container> {
 
 /// `Service.short_name`: the name, with a generated service's suffix (4.7, 4.8).
 fn short_name(service: &ServiceName) -> String {
-    let suffix = match service.generated {
-        None => return service.name.clone(),
-        Some(Generated::Read) => "read",
-        Some(Generated::Write) => "write",
-        Some(Generated::Start) => "start",
-        Some(Generated::Stop) => "stop",
-        Some(Generated::Results) => "results",
-    };
-    format!("{}.{suffix}", service.name)
+    match service.generated {
+        None => service.name.clone(),
+        Some(generated) => format!("{}.{}", service.name, generated.suffix()),
+    }
 }
 
 /// A constant's bytes, big-endian (5.3).
@@ -812,6 +916,23 @@ fn constant_bytes(f: &FieldRow, value: &str) -> Vec<u8> {
         }
         Constant::Bytes(bytes) => bytes,
     }
+}
+
+/// The controlEnableMaskRecord of a record of `parameters` fields, 2 to 64 (4.16): whole
+/// bytes, one bit per field, the first field at the most significant bit (ISO 14229-1 (2026)
+/// 12.2.2.3).
+fn enable_mask(id: u32, parameters: usize) -> FieldT {
+    let bits = parameters.div_ceil(8) * 8;
+    let mut field = FieldT::default();
+    field.id = id;
+    field.short_name = Some("mask".to_owned());
+    field.placement = Placement::AfterPrevious;
+    field.length_kind = LengthKind::Fixed;
+    field.bit_length = u32::try_from(bits).expect("a record has at most 64 fields");
+    field.kind = DataKind::Uint;
+    field.byte_order = ByteOrder::Big;
+    field.compu = identity();
+    field
 }
 
 fn identity() -> CompuT {

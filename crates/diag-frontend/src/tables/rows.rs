@@ -6,7 +6,7 @@ use diag_ir::{IdentityKind, PreconditionKind, RuntimeInput};
 
 use super::error::{ErrorCode, Errors};
 use super::sheet::{Row, Sheet, Spec};
-use super::values::{self, Parsed, ServiceName};
+use super::values::{self, IoControl, Parsed, ServiceName};
 
 /// A row's line, counting the header as line 1.
 pub type Line = u32;
@@ -598,6 +598,15 @@ pub(crate) fn services(sheet: &Sheet, errors: &mut Errors) -> Vec<ServiceRow> {
         let session = row.or(e, "session", 0, as_u8(0, 0xFF));
         let security = row.or(e, "security", 0, as_u8(0, 0xFF));
         let timing = timing(row, e);
+        if sid == Some(0x2F) {
+            row.error(
+                e,
+                ErrorCode::Unsupported,
+                "sid",
+                "InputOutputControlByIdentifier is declared in io_controls.csv, which gives its \
+                 time limit",
+            );
+        }
         Some(ServiceRow {
             line: row.line,
             variants: variants?,
@@ -740,6 +749,87 @@ pub(crate) fn routines(sheet: &Sheet, errors: &mut Errors) -> Vec<RoutineRow> {
             results: results?,
             session: session?,
             security: security?,
+            timing: timing?,
+        })
+    })
+}
+
+/// An `io_controls.csv` row (4.16): the IO control services of one DID.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IoControlRow {
+    pub line: Line,
+    pub variants: Scope,
+    /// The name of the `dids.csv` row whose identifier and record the services use.
+    pub did: String,
+    /// Which services that take control are generated; `returnControl` always is.
+    pub reset: bool,
+    pub freeze: bool,
+    pub adjust: bool,
+    pub session: u8,
+    pub security: u8,
+    /// The longest the tool may hold control of the item.
+    pub time_limit_ms: u32,
+    pub timing: Timing,
+}
+
+impl IoControlRow {
+    /// Whether the row generates the service of `control`.
+    pub fn generates(&self, control: IoControl) -> bool {
+        match control {
+            IoControl::ReturnControl => true,
+            IoControl::Reset => self.reset,
+            IoControl::Freeze => self.freeze,
+            IoControl::Adjust => self.adjust,
+        }
+    }
+}
+
+pub(crate) const IO_CONTROLS: Spec = Spec {
+    file: "io_controls.csv",
+    scoped: true,
+    columns: &[
+        ("did", true),
+        ("controls", true),
+        ("session", true),
+        ("security", false),
+        ("time_limit_ms", true),
+        ("p2_ms", false),
+        ("p2_star_ms", false),
+    ],
+};
+
+pub(crate) fn io_controls(sheet: &Sheet, errors: &mut Errors) -> Vec<IoControlRow> {
+    sheet.rows(errors, |row, e| {
+        let variants = scope(row, e);
+        let did = row.required(e, "did", values::name);
+        let controls = row.required(e, "controls", |c| {
+            values::list(c, true, |item| {
+                values::keyword(
+                    item,
+                    &[
+                        ("reset", IoControl::Reset),
+                        ("freeze", IoControl::Freeze),
+                        ("adjust", IoControl::Adjust),
+                    ],
+                )
+            })
+        });
+        // Control is taken outside the default session, so 0 (none) and 1 are not accepted.
+        let session = row.required(e, "session", as_u8(0x02, 0xFF));
+        let security = row.or(e, "security", 0, as_u8(0, 0xFF));
+        let time_limit_ms = row.required(e, "time_limit_ms", as_u32(1));
+        let timing = timing(row, e);
+        let controls = controls?;
+        Some(IoControlRow {
+            line: row.line,
+            variants: variants?,
+            did: did?,
+            reset: controls.contains(&IoControl::Reset),
+            freeze: controls.contains(&IoControl::Freeze),
+            adjust: controls.contains(&IoControl::Adjust),
+            session: session?,
+            security: security?,
+            time_limit_ms: time_limit_ms?,
             timing: timing?,
         })
     })

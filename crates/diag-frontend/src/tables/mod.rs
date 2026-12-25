@@ -26,7 +26,7 @@ pub(crate) use fields::{Constant, constant_value};
 pub use resolve::{Definition, VariantRows, resolve};
 use rows::*;
 use sheet::{Sheet, Spec};
-pub use values::{Generated, ServiceName};
+pub use values::{Generated, IoControl, ServiceName};
 
 /// The typed rows of every table of a definition directory, in row order. An absent table is
 /// empty.
@@ -43,6 +43,7 @@ pub struct Tables {
     pub services: Vec<ServiceRow>,
     pub dids: Vec<DidRow>,
     pub routines: Vec<RoutineRow>,
+    pub io_controls: Vec<IoControlRow>,
     pub nrcs: Vec<NrcRow>,
     pub layouts: Vec<LayoutRow>,
     pub fields: Vec<FieldRow>,
@@ -76,7 +77,7 @@ pub enum ReadError {
 }
 
 /// Every table of section 1, in the order of its table.
-const SPECS: [&Spec; 22] = [
+const SPECS: [&Spec; 23] = [
     &VARIANTS,
     &VARIANT_PATTERNS,
     &PROTOCOLS,
@@ -88,6 +89,7 @@ const SPECS: [&Spec; 22] = [
     &SERVICES,
     &DIDS,
     &ROUTINES,
+    &IO_CONTROLS,
     &NRCS,
     &LAYOUTS,
     &FIELDS,
@@ -272,6 +274,7 @@ fn read_entries(
         services: services(sheet(&SERVICES), e),
         dids: dids(sheet(&DIDS), e),
         routines: routines(sheet(&ROUTINES), e),
+        io_controls: io_controls(sheet(&IO_CONTROLS), e),
         nrcs: nrcs(sheet(&NRCS), e),
         layouts: layouts(sheet(&LAYOUTS), e),
         fields: fields(sheet(&FIELDS), e),

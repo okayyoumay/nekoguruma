@@ -1,10 +1,10 @@
 EcuDocumentT {
-    schema_version: 23,
+    schema_version: 24,
     source_format: Some(
         "csv-starlark",
     ),
     source_digest: Some(
-        "83643b9935da49902a9589e14c4a694045572a679aa143847649aeef426f54c9",
+        "4f59f46e76827dbffc832cbb033a8d7032168d1b930b6d0fb6d0e8492f3310c2",
     ),
     variant: Some(
         EcuVariantT {
@@ -193,6 +193,7 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 2,
@@ -300,6 +301,7 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 3,
@@ -407,6 +409,7 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 4,
@@ -543,6 +546,7 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 5,
@@ -643,6 +647,7 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 6,
@@ -699,6 +704,7 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 7,
@@ -798,6 +804,7 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 8,
@@ -854,6 +861,7 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 9,
@@ -959,6 +967,7 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 10,
@@ -1043,6 +1052,7 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 11,
@@ -1127,6 +1137,7 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 12,
@@ -1211,6 +1222,7 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 13,
@@ -1295,6 +1307,7 @@ EcuDocumentT {
                         required_security_level: 1,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 14,
@@ -1421,6 +1434,7 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 15,
@@ -1505,6 +1519,7 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 17,
@@ -1642,6 +1657,7 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 18,
@@ -1730,6 +1746,7 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 19,
@@ -1818,9 +1835,116 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
                         id: 20,
+                        short_name: Some(
+                            "coolingFan.read",
+                        ),
+                        request: Some(
+                            RequestT {
+                                sid: 34,
+                                prefix: Some(
+                                    [
+                                        253,
+                                        8,
+                                    ],
+                                ),
+                                params: Some(
+                                    [],
+                                ),
+                            },
+                        ),
+                        positive: Some(
+                            PositiveResponseT {
+                                sid: 98,
+                                prefix: Some(
+                                    [
+                                        253,
+                                        8,
+                                    ],
+                                ),
+                                fields: Some(
+                                    [
+                                        FieldT {
+                                            id: 40,
+                                            short_name: Some(
+                                                "dutyCycle",
+                                            ),
+                                            placement: Absolute,
+                                            bit_offset: 24,
+                                            length_kind: Fixed,
+                                            bit_length: 8,
+                                            kind: Uint,
+                                            byte_order: Big,
+                                            compu: CompuIdentity(
+                                                CompuIdentityT,
+                                            ),
+                                            unit_id: 0,
+                                            length_field_id: 0,
+                                            min_bytes: 0,
+                                            max_bytes: 0,
+                                            termination: EndOfPdu,
+                                            shape: NONE,
+                                        },
+                                        FieldT {
+                                            id: 41,
+                                            short_name: Some(
+                                                "relayOn",
+                                            ),
+                                            placement: Absolute,
+                                            bit_offset: 32,
+                                            length_kind: Fixed,
+                                            bit_length: 8,
+                                            kind: Uint,
+                                            byte_order: Big,
+                                            compu: CompuIdentity(
+                                                CompuIdentityT,
+                                            ),
+                                            unit_id: 0,
+                                            length_field_id: 0,
+                                            min_bytes: 0,
+                                            max_bytes: 0,
+                                            termination: EndOfPdu,
+                                            shape: NONE,
+                                        },
+                                    ],
+                                ),
+                            },
+                        ),
+                        negatives: Some(
+                            [
+                                NegativeResponseT {
+                                    nrc: 18,
+                                    message_id: 10,
+                                    retryable: false,
+                                },
+                                NegativeResponseT {
+                                    nrc: 34,
+                                    message_id: 11,
+                                    retryable: false,
+                                },
+                                NegativeResponseT {
+                                    nrc: 49,
+                                    message_id: 12,
+                                    retryable: false,
+                                },
+                                NegativeResponseT {
+                                    nrc: 51,
+                                    message_id: 13,
+                                    retryable: false,
+                                },
+                            ],
+                        ),
+                        required_session: 0,
+                        required_security_level: 0,
+                        p2_millis: 50,
+                        p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
+                    },
+                    ServiceT {
+                        id: 21,
                         short_name: Some(
                             "eraseMemory.start",
                         ),
@@ -1882,9 +2006,10 @@ EcuDocumentT {
                         required_security_level: 1,
                         p2_millis: 50,
                         p2_star_millis: 10000,
+                        control_time_limit_millis: 0,
                     },
                     ServiceT {
-                        id: 21,
+                        id: 22,
                         short_name: Some(
                             "checkProgrammingDependencies.start",
                         ),
@@ -1989,6 +2114,569 @@ EcuDocumentT {
                         required_security_level: 0,
                         p2_millis: 50,
                         p2_star_millis: 10000,
+                        control_time_limit_millis: 0,
+                    },
+                    ServiceT {
+                        id: 23,
+                        short_name: Some(
+                            "coolingFan.returnControl",
+                        ),
+                        request: Some(
+                            RequestT {
+                                sid: 47,
+                                prefix: Some(
+                                    [
+                                        253,
+                                        8,
+                                        0,
+                                    ],
+                                ),
+                                params: Some(
+                                    [
+                                        FieldT {
+                                            id: 42,
+                                            short_name: Some(
+                                                "mask",
+                                            ),
+                                            placement: AfterPrevious,
+                                            bit_offset: 0,
+                                            length_kind: Fixed,
+                                            bit_length: 8,
+                                            kind: Uint,
+                                            byte_order: Big,
+                                            compu: CompuIdentity(
+                                                CompuIdentityT,
+                                            ),
+                                            unit_id: 0,
+                                            length_field_id: 0,
+                                            min_bytes: 0,
+                                            max_bytes: 0,
+                                            termination: EndOfPdu,
+                                            shape: NONE,
+                                        },
+                                    ],
+                                ),
+                            },
+                        ),
+                        positive: Some(
+                            PositiveResponseT {
+                                sid: 111,
+                                prefix: Some(
+                                    [
+                                        253,
+                                        8,
+                                        0,
+                                    ],
+                                ),
+                                fields: Some(
+                                    [
+                                        FieldT {
+                                            id: 40,
+                                            short_name: Some(
+                                                "dutyCycle",
+                                            ),
+                                            placement: Absolute,
+                                            bit_offset: 32,
+                                            length_kind: Fixed,
+                                            bit_length: 8,
+                                            kind: Uint,
+                                            byte_order: Big,
+                                            compu: CompuIdentity(
+                                                CompuIdentityT,
+                                            ),
+                                            unit_id: 0,
+                                            length_field_id: 0,
+                                            min_bytes: 0,
+                                            max_bytes: 0,
+                                            termination: EndOfPdu,
+                                            shape: NONE,
+                                        },
+                                        FieldT {
+                                            id: 41,
+                                            short_name: Some(
+                                                "relayOn",
+                                            ),
+                                            placement: Absolute,
+                                            bit_offset: 40,
+                                            length_kind: Fixed,
+                                            bit_length: 8,
+                                            kind: Uint,
+                                            byte_order: Big,
+                                            compu: CompuIdentity(
+                                                CompuIdentityT,
+                                            ),
+                                            unit_id: 0,
+                                            length_field_id: 0,
+                                            min_bytes: 0,
+                                            max_bytes: 0,
+                                            termination: EndOfPdu,
+                                            shape: NONE,
+                                        },
+                                    ],
+                                ),
+                            },
+                        ),
+                        negatives: Some(
+                            [
+                                NegativeResponseT {
+                                    nrc: 18,
+                                    message_id: 10,
+                                    retryable: false,
+                                },
+                                NegativeResponseT {
+                                    nrc: 34,
+                                    message_id: 11,
+                                    retryable: false,
+                                },
+                                NegativeResponseT {
+                                    nrc: 49,
+                                    message_id: 12,
+                                    retryable: false,
+                                },
+                                NegativeResponseT {
+                                    nrc: 51,
+                                    message_id: 13,
+                                    retryable: false,
+                                },
+                            ],
+                        ),
+                        required_session: 3,
+                        required_security_level: 1,
+                        p2_millis: 50,
+                        p2_star_millis: 5000,
+                        control_time_limit_millis: 0,
+                    },
+                    ServiceT {
+                        id: 24,
+                        short_name: Some(
+                            "coolingFan.reset",
+                        ),
+                        request: Some(
+                            RequestT {
+                                sid: 47,
+                                prefix: Some(
+                                    [
+                                        253,
+                                        8,
+                                        1,
+                                    ],
+                                ),
+                                params: Some(
+                                    [
+                                        FieldT {
+                                            id: 42,
+                                            short_name: Some(
+                                                "mask",
+                                            ),
+                                            placement: AfterPrevious,
+                                            bit_offset: 0,
+                                            length_kind: Fixed,
+                                            bit_length: 8,
+                                            kind: Uint,
+                                            byte_order: Big,
+                                            compu: CompuIdentity(
+                                                CompuIdentityT,
+                                            ),
+                                            unit_id: 0,
+                                            length_field_id: 0,
+                                            min_bytes: 0,
+                                            max_bytes: 0,
+                                            termination: EndOfPdu,
+                                            shape: NONE,
+                                        },
+                                    ],
+                                ),
+                            },
+                        ),
+                        positive: Some(
+                            PositiveResponseT {
+                                sid: 111,
+                                prefix: Some(
+                                    [
+                                        253,
+                                        8,
+                                        1,
+                                    ],
+                                ),
+                                fields: Some(
+                                    [
+                                        FieldT {
+                                            id: 40,
+                                            short_name: Some(
+                                                "dutyCycle",
+                                            ),
+                                            placement: Absolute,
+                                            bit_offset: 32,
+                                            length_kind: Fixed,
+                                            bit_length: 8,
+                                            kind: Uint,
+                                            byte_order: Big,
+                                            compu: CompuIdentity(
+                                                CompuIdentityT,
+                                            ),
+                                            unit_id: 0,
+                                            length_field_id: 0,
+                                            min_bytes: 0,
+                                            max_bytes: 0,
+                                            termination: EndOfPdu,
+                                            shape: NONE,
+                                        },
+                                        FieldT {
+                                            id: 41,
+                                            short_name: Some(
+                                                "relayOn",
+                                            ),
+                                            placement: Absolute,
+                                            bit_offset: 40,
+                                            length_kind: Fixed,
+                                            bit_length: 8,
+                                            kind: Uint,
+                                            byte_order: Big,
+                                            compu: CompuIdentity(
+                                                CompuIdentityT,
+                                            ),
+                                            unit_id: 0,
+                                            length_field_id: 0,
+                                            min_bytes: 0,
+                                            max_bytes: 0,
+                                            termination: EndOfPdu,
+                                            shape: NONE,
+                                        },
+                                    ],
+                                ),
+                            },
+                        ),
+                        negatives: Some(
+                            [
+                                NegativeResponseT {
+                                    nrc: 18,
+                                    message_id: 10,
+                                    retryable: false,
+                                },
+                                NegativeResponseT {
+                                    nrc: 34,
+                                    message_id: 11,
+                                    retryable: false,
+                                },
+                                NegativeResponseT {
+                                    nrc: 49,
+                                    message_id: 12,
+                                    retryable: false,
+                                },
+                                NegativeResponseT {
+                                    nrc: 51,
+                                    message_id: 13,
+                                    retryable: false,
+                                },
+                            ],
+                        ),
+                        required_session: 3,
+                        required_security_level: 1,
+                        p2_millis: 50,
+                        p2_star_millis: 5000,
+                        control_time_limit_millis: 30000,
+                    },
+                    ServiceT {
+                        id: 25,
+                        short_name: Some(
+                            "coolingFan.freeze",
+                        ),
+                        request: Some(
+                            RequestT {
+                                sid: 47,
+                                prefix: Some(
+                                    [
+                                        253,
+                                        8,
+                                        2,
+                                    ],
+                                ),
+                                params: Some(
+                                    [
+                                        FieldT {
+                                            id: 42,
+                                            short_name: Some(
+                                                "mask",
+                                            ),
+                                            placement: AfterPrevious,
+                                            bit_offset: 0,
+                                            length_kind: Fixed,
+                                            bit_length: 8,
+                                            kind: Uint,
+                                            byte_order: Big,
+                                            compu: CompuIdentity(
+                                                CompuIdentityT,
+                                            ),
+                                            unit_id: 0,
+                                            length_field_id: 0,
+                                            min_bytes: 0,
+                                            max_bytes: 0,
+                                            termination: EndOfPdu,
+                                            shape: NONE,
+                                        },
+                                    ],
+                                ),
+                            },
+                        ),
+                        positive: Some(
+                            PositiveResponseT {
+                                sid: 111,
+                                prefix: Some(
+                                    [
+                                        253,
+                                        8,
+                                        2,
+                                    ],
+                                ),
+                                fields: Some(
+                                    [
+                                        FieldT {
+                                            id: 40,
+                                            short_name: Some(
+                                                "dutyCycle",
+                                            ),
+                                            placement: Absolute,
+                                            bit_offset: 32,
+                                            length_kind: Fixed,
+                                            bit_length: 8,
+                                            kind: Uint,
+                                            byte_order: Big,
+                                            compu: CompuIdentity(
+                                                CompuIdentityT,
+                                            ),
+                                            unit_id: 0,
+                                            length_field_id: 0,
+                                            min_bytes: 0,
+                                            max_bytes: 0,
+                                            termination: EndOfPdu,
+                                            shape: NONE,
+                                        },
+                                        FieldT {
+                                            id: 41,
+                                            short_name: Some(
+                                                "relayOn",
+                                            ),
+                                            placement: Absolute,
+                                            bit_offset: 40,
+                                            length_kind: Fixed,
+                                            bit_length: 8,
+                                            kind: Uint,
+                                            byte_order: Big,
+                                            compu: CompuIdentity(
+                                                CompuIdentityT,
+                                            ),
+                                            unit_id: 0,
+                                            length_field_id: 0,
+                                            min_bytes: 0,
+                                            max_bytes: 0,
+                                            termination: EndOfPdu,
+                                            shape: NONE,
+                                        },
+                                    ],
+                                ),
+                            },
+                        ),
+                        negatives: Some(
+                            [
+                                NegativeResponseT {
+                                    nrc: 18,
+                                    message_id: 10,
+                                    retryable: false,
+                                },
+                                NegativeResponseT {
+                                    nrc: 34,
+                                    message_id: 11,
+                                    retryable: false,
+                                },
+                                NegativeResponseT {
+                                    nrc: 49,
+                                    message_id: 12,
+                                    retryable: false,
+                                },
+                                NegativeResponseT {
+                                    nrc: 51,
+                                    message_id: 13,
+                                    retryable: false,
+                                },
+                            ],
+                        ),
+                        required_session: 3,
+                        required_security_level: 1,
+                        p2_millis: 50,
+                        p2_star_millis: 5000,
+                        control_time_limit_millis: 30000,
+                    },
+                    ServiceT {
+                        id: 26,
+                        short_name: Some(
+                            "coolingFan.adjust",
+                        ),
+                        request: Some(
+                            RequestT {
+                                sid: 47,
+                                prefix: Some(
+                                    [
+                                        253,
+                                        8,
+                                        3,
+                                    ],
+                                ),
+                                params: Some(
+                                    [
+                                        FieldT {
+                                            id: 40,
+                                            short_name: Some(
+                                                "dutyCycle",
+                                            ),
+                                            placement: Absolute,
+                                            bit_offset: 32,
+                                            length_kind: Fixed,
+                                            bit_length: 8,
+                                            kind: Uint,
+                                            byte_order: Big,
+                                            compu: CompuIdentity(
+                                                CompuIdentityT,
+                                            ),
+                                            unit_id: 0,
+                                            length_field_id: 0,
+                                            min_bytes: 0,
+                                            max_bytes: 0,
+                                            termination: EndOfPdu,
+                                            shape: NONE,
+                                        },
+                                        FieldT {
+                                            id: 41,
+                                            short_name: Some(
+                                                "relayOn",
+                                            ),
+                                            placement: Absolute,
+                                            bit_offset: 40,
+                                            length_kind: Fixed,
+                                            bit_length: 8,
+                                            kind: Uint,
+                                            byte_order: Big,
+                                            compu: CompuIdentity(
+                                                CompuIdentityT,
+                                            ),
+                                            unit_id: 0,
+                                            length_field_id: 0,
+                                            min_bytes: 0,
+                                            max_bytes: 0,
+                                            termination: EndOfPdu,
+                                            shape: NONE,
+                                        },
+                                        FieldT {
+                                            id: 42,
+                                            short_name: Some(
+                                                "mask",
+                                            ),
+                                            placement: AfterPrevious,
+                                            bit_offset: 0,
+                                            length_kind: Fixed,
+                                            bit_length: 8,
+                                            kind: Uint,
+                                            byte_order: Big,
+                                            compu: CompuIdentity(
+                                                CompuIdentityT,
+                                            ),
+                                            unit_id: 0,
+                                            length_field_id: 0,
+                                            min_bytes: 0,
+                                            max_bytes: 0,
+                                            termination: EndOfPdu,
+                                            shape: NONE,
+                                        },
+                                    ],
+                                ),
+                            },
+                        ),
+                        positive: Some(
+                            PositiveResponseT {
+                                sid: 111,
+                                prefix: Some(
+                                    [
+                                        253,
+                                        8,
+                                        3,
+                                    ],
+                                ),
+                                fields: Some(
+                                    [
+                                        FieldT {
+                                            id: 40,
+                                            short_name: Some(
+                                                "dutyCycle",
+                                            ),
+                                            placement: Absolute,
+                                            bit_offset: 32,
+                                            length_kind: Fixed,
+                                            bit_length: 8,
+                                            kind: Uint,
+                                            byte_order: Big,
+                                            compu: CompuIdentity(
+                                                CompuIdentityT,
+                                            ),
+                                            unit_id: 0,
+                                            length_field_id: 0,
+                                            min_bytes: 0,
+                                            max_bytes: 0,
+                                            termination: EndOfPdu,
+                                            shape: NONE,
+                                        },
+                                        FieldT {
+                                            id: 41,
+                                            short_name: Some(
+                                                "relayOn",
+                                            ),
+                                            placement: Absolute,
+                                            bit_offset: 40,
+                                            length_kind: Fixed,
+                                            bit_length: 8,
+                                            kind: Uint,
+                                            byte_order: Big,
+                                            compu: CompuIdentity(
+                                                CompuIdentityT,
+                                            ),
+                                            unit_id: 0,
+                                            length_field_id: 0,
+                                            min_bytes: 0,
+                                            max_bytes: 0,
+                                            termination: EndOfPdu,
+                                            shape: NONE,
+                                        },
+                                    ],
+                                ),
+                            },
+                        ),
+                        negatives: Some(
+                            [
+                                NegativeResponseT {
+                                    nrc: 18,
+                                    message_id: 10,
+                                    retryable: false,
+                                },
+                                NegativeResponseT {
+                                    nrc: 34,
+                                    message_id: 11,
+                                    retryable: false,
+                                },
+                                NegativeResponseT {
+                                    nrc: 49,
+                                    message_id: 12,
+                                    retryable: false,
+                                },
+                                NegativeResponseT {
+                                    nrc: 51,
+                                    message_id: 13,
+                                    retryable: false,
+                                },
+                            ],
+                        ),
+                        required_session: 3,
+                        required_security_level: 1,
+                        p2_millis: 50,
+                        p2_star_millis: 5000,
+                        control_time_limit_millis: 30000,
                     },
                 ],
             ),
@@ -2525,7 +3213,7 @@ EcuDocumentT {
     ),
 }
 Program {
-    schema_version: 23,
+    schema_version: 24,
     code: [
         PushBytes(
             0,
@@ -3106,7 +3794,7 @@ Program {
             0,
         ),
         DecodeField {
-            service: 21,
+            service: 22,
             field: 29,
         },
         PushI64(

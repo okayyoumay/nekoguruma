@@ -5560,6 +5560,7 @@ pub mod diag {
             pub const VT_REQUIRED_SECURITY_LEVEL: ::flatbuffers::VOffsetT = 16;
             pub const VT_P2_MILLIS: ::flatbuffers::VOffsetT = 18;
             pub const VT_P2_STAR_MILLIS: ::flatbuffers::VOffsetT = 20;
+            pub const VT_CONTROL_TIME_LIMIT_MILLIS: ::flatbuffers::VOffsetT = 22;
 
             #[inline]
             pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -5572,6 +5573,7 @@ pub mod diag {
                 args: &'args ServiceArgs<'args>
             ) -> ::flatbuffers::WIPOffset<Service<'bldr>> {
                 let mut builder = ServiceBuilder::new(_fbb);
+                builder.add_control_time_limit_millis(args.control_time_limit_millis);
                 builder.add_p2_star_millis(args.p2_star_millis);
                 builder.add_p2_millis(args.p2_millis);
                 if let Some(x) = args.negatives { builder.add_negatives(x); }
@@ -5602,6 +5604,7 @@ pub mod diag {
                 let required_security_level = self.required_security_level();
                 let p2_millis = self.p2_millis();
                 let p2_star_millis = self.p2_star_millis();
+                let control_time_limit_millis = self.control_time_limit_millis();
                 ServiceT {
                     id,
                     short_name,
@@ -5612,6 +5615,7 @@ pub mod diag {
                     required_security_level,
                     p2_millis,
                     p2_star_millis,
+                    control_time_limit_millis,
                 }
             }
 
@@ -5686,6 +5690,14 @@ pub mod diag {
                 // which contains a valid value in this slot
                 unsafe { self._tab.get::<u32>(Service::VT_P2_STAR_MILLIS, Some(5000)).unwrap()}
             }
+
+            #[inline]
+            pub fn control_time_limit_millis(&self) -> u32 {
+                // Safety:
+                // Created from valid Table for this object
+                // which contains a valid value in this slot
+                unsafe { self._tab.get::<u32>(Service::VT_CONTROL_TIME_LIMIT_MILLIS, Some(0)).unwrap()}
+            }
         }
 
         impl ::flatbuffers::Verifiable for Service<'_> {
@@ -5703,6 +5715,7 @@ pub mod diag {
                     .visit_field::<u8>("required_security_level", Self::VT_REQUIRED_SECURITY_LEVEL, false)?
                     .visit_field::<u32>("p2_millis", Self::VT_P2_MILLIS, false)?
                     .visit_field::<u32>("p2_star_millis", Self::VT_P2_STAR_MILLIS, false)?
+                    .visit_field::<u32>("control_time_limit_millis", Self::VT_CONTROL_TIME_LIMIT_MILLIS, false)?
                     .finish();
                 Ok(())
             }
@@ -5718,6 +5731,7 @@ pub mod diag {
             pub required_security_level: u8,
             pub p2_millis: u32,
             pub p2_star_millis: u32,
+            pub control_time_limit_millis: u32,
         }
 
         impl<'a> Default for ServiceArgs<'a> {
@@ -5733,6 +5747,7 @@ pub mod diag {
                     required_security_level: 0,
                     p2_millis: 50,
                     p2_star_millis: 5000,
+                    control_time_limit_millis: 0,
                 }
             }
         }
@@ -5789,6 +5804,11 @@ pub mod diag {
             }
 
             #[inline]
+            pub fn add_control_time_limit_millis(&mut self, control_time_limit_millis: u32) {
+                self.fbb_.push_slot::<u32>(Service::VT_CONTROL_TIME_LIMIT_MILLIS, control_time_limit_millis, 0);
+            }
+
+            #[inline]
             pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> ServiceBuilder<'a, 'b, A> {
                 let start = _fbb.start_table();
                 ServiceBuilder {
@@ -5816,6 +5836,7 @@ pub mod diag {
                 ds.field("required_security_level", &self.required_security_level());
                 ds.field("p2_millis", &self.p2_millis());
                 ds.field("p2_star_millis", &self.p2_star_millis());
+                ds.field("control_time_limit_millis", &self.control_time_limit_millis());
                 ds.finish()
             }
         }
@@ -5832,6 +5853,7 @@ pub mod diag {
             pub required_security_level: u8,
             pub p2_millis: u32,
             pub p2_star_millis: u32,
+            pub control_time_limit_millis: u32,
         }
 
         impl Default for ServiceT {
@@ -5846,6 +5868,7 @@ pub mod diag {
                     required_security_level: 0,
                     p2_millis: 50,
                     p2_star_millis: 5000,
+                    control_time_limit_millis: 0,
                 }
             }
         }
@@ -5872,6 +5895,7 @@ pub mod diag {
                 let required_security_level = self.required_security_level;
                 let p2_millis = self.p2_millis;
                 let p2_star_millis = self.p2_star_millis;
+                let control_time_limit_millis = self.control_time_limit_millis;
                 Service::create(_fbb, &ServiceArgs{
                     id,
                     short_name,
@@ -5882,6 +5906,7 @@ pub mod diag {
                     required_security_level,
                     p2_millis,
                     p2_star_millis,
+                    control_time_limit_millis,
                 })
             }
         }

@@ -25,8 +25,10 @@ pub(super) fn check(definition: &Definition, errors: &mut Errors) {
         e: errors,
         reported: HashSet::new(),
         by_name,
+        io_records: t.io_controls.iter().map(|r| r.did.as_str()).collect(),
     };
     checker.fields();
+    checker.io_control_records();
     checker.containers();
     checker.status_layouts();
     checker.services(definition);
@@ -41,6 +43,8 @@ struct Checker<'a> {
     reported: HashSet<(&'static str, Line, &'static str)>,
     /// Each field by its container and name, which the table keeps unique.
     by_name: HashMap<(&'a Container, &'a str), &'a FieldRow>,
+    /// The names of the DIDs that `io_controls.csv` names.
+    io_records: HashSet<&'a str>,
 }
 
 /// Whether a type is bytes or a string, whose value may have a variable length.
@@ -50,6 +54,9 @@ fn string_like(ty: FieldType) -> bool {
         FieldType::Ascii | FieldType::Bytes | FieldType::Utf8 | FieldType::Unicode2
     )
 }
+
+/// The most parameters one controlEnableMaskRecord has a bit for here: it is one `uint` field.
+const MAX_MASKED_FIELDS: usize = 64;
 
 /// The number of bytes before a container's position 0 in the message (5.2).
 fn base(container: &Container) -> u64 {
@@ -111,7 +118,9 @@ impl<'a> Checker<'a> {
     /// The IR `bit_offset` of an `Absolute` field fits in 32 bits (5.2).
     fn position(&mut self, f: &FieldRow) {
         if let Some(byte) = f.byte {
-            let offset = (base(&f.container) + u64::from(byte)) * 8 + u64::from(f.bit);
+            // An IO control message has the control parameter before the record.
+            let base = base(&f.container) + u64::from(self.io_record(&f.container).is_some());
+            let offset = (base + u64::from(byte)) * 8 + u64::from(f.bit);
             if offset > u64::from(u32::MAX) {
                 self.field_error(
                     ErrorCode::BadValue,
@@ -370,13 +379,76 @@ impl<'a> Checker<'a> {
         out
     }
 
-    /// Whether a container is sent: a request, or the record of a DID with a write service
-    /// (5.5).
+    /// The DID of `container`, if it is the record of an IO control item.
+    fn io_record<'c>(&self, container: &'c Container) -> Option<&'c str> {
+        match container {
+            Container::Did(name) if self.io_records.contains(name.as_str()) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// What the record of an IO control item may hold beside the rules of a sent container
+    /// (4.16): no constant, no field named as a parameter of the requests, no more fields
+    /// than the enable mask has bits, and with several fields and an `adjust` service, no
+    /// terminated one, since the mask follows the record.
+    fn io_control_records(&mut self) {
+        for (container, fields) in self.by_container() {
+            let Some(did) = self.io_record(container) else {
+                continue;
+            };
+            let adjust = self.t.io_controls.iter().any(|r| r.did == did && r.adjust);
+            for (i, f) in fields.iter().enumerate() {
+                if f.constant.is_some() {
+                    self.field_error(
+                        ErrorCode::Unsupported,
+                        f,
+                        "const",
+                        "the record of an IO control item holds no constant".into(),
+                    );
+                }
+                if f.name == "control" || f.name == "mask" {
+                    self.field_error(
+                        ErrorCode::Duplicate,
+                        f,
+                        "name",
+                        format!("{} is a parameter of the IO control requests", f.name),
+                    );
+                }
+                if i == MAX_MASKED_FIELDS {
+                    self.field_error(
+                        ErrorCode::Unsupported,
+                        f,
+                        "name",
+                        format!(
+                            "the record of an IO control item has at most {MAX_MASKED_FIELDS} \
+                             fields"
+                        ),
+                    );
+                }
+                if adjust && fields.len() > 1 && f.length == Some(Length::Terminated) {
+                    self.field_error(
+                        ErrorCode::Unsupported,
+                        f,
+                        "length",
+                        "the enable mask follows the record, so no value of it can run to the \
+                         end of the message"
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether a container is sent: a request, or the record of a DID with a write service or
+    /// an IO control item (5.5).
     fn sent(&self, container: &Container) -> bool {
         match container {
             Container::Request(_) => true,
             Container::Routine { response, .. } => !response,
-            Container::Did(name) => self.t.dids.iter().any(|d| &d.name == name && d.write),
+            Container::Did(name) => {
+                self.io_record(container).is_some()
+                    || self.t.dids.iter().any(|d| &d.name == name && d.write)
+            }
             Container::Response(_) | Container::Layout(_) => false,
         }
     }

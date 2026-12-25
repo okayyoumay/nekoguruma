@@ -699,10 +699,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_file_or_directory_of_another_account_is_refused() {
-        if euid() != 0 {
-            return; // chown to another account needs root
+    fn a_file_or_directory_of_another_account_is_refused_as_root() {
+        if std::env::var_os("NGR_TEST_AS_ROOT").is_none() {
+            return; // run as root by a CI step of its own (CLAUDE.md)
         }
+        assert_eq!(
+            euid(),
+            0,
+            "this test gives files to another account, which needs root"
+        );
         let other = 4_242_424;
         let dir = tempfile::tempdir().unwrap();
         let path = key_path(&dir);

@@ -3049,6 +3049,31 @@ pub(crate) async fn wait_for_cop_executing(
     panic!("the COP did not start executing within 10 s");
 }
 
+/// Polls `GetStatus` until `cop_handle` is `PduCopstFinished`, for at most 2 s.
+pub(crate) async fn wait_for_cop_finished(
+    client: &mut VciServiceClient<Channel>,
+    cop_handle: ComPrimitiveHandle,
+) {
+    for _ in 0..200 {
+        let status = client
+            .get_status(GetStatusRequest {
+                handle: Some(get_status_request::Handle::CopHandle(cop_handle)),
+            })
+            .await
+            .expect("get_status(cop) should succeed")
+            .into_inner();
+        if status.status
+            == Some(status_response::Status::CopStatus(
+                vci_service_interface::PduComPrimitiveStatus::PduCopstFinished as i32,
+            ))
+        {
+            return;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+    }
+    panic!("the COP did not finish within 2 s");
+}
+
 /// Waits for the poll task to dispatch a `CoptSendrecv` sent by [`send_data`],
 /// before the caller inspects the mock's written-message log: polls `GetStatus`
 /// until the COP is `PduCopstFinished` (the poll task writes after the RPC

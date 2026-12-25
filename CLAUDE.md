@@ -222,6 +222,10 @@ item 5) run only with `NGR_TEST_VCAN=1` and then fail, rather than skip, without
 `can-isotp` kernel module; `core-linux` runs them after the main nextest run, in a step that loads
 `vcan` and `can-isotp` and creates `vcan0`, and locally they need the same (`sudo modprobe vcan
 can-isotp`, `sudo ip link add dev vcan0 type vcan`, `sudo ip link set up vcan0`).
+Five owner checks (`server`'s and `ngr-oplog`'s `*_as_root` unit tests) give a file to another
+account, which needs root: they run only with `NGR_TEST_AS_ROOT` set and then fail, rather than
+skip, unless run as root. `core-linux` runs them in a step of its own, the already-built test
+binaries under `sudo`; locally, run the same step (in `ci.yml`).
 The agent's Windows key store (ADR-507) has real-DPAPI tests that run in `core-windows` with no
 variable (a debug agent selects it with `NGR_AGENT_KEY_STORE=dpapi`), and four gated tests,
 `crates/agent/tests/windows_service_account.rs`, `windows_service_connect.rs`,

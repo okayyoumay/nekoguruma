@@ -1398,10 +1398,15 @@ mod foreign_files {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_staging_file_of_another_account_is_refused() {
-        if fs_guard::euid() != 0 {
-            return; // chown to another account needs root
+    async fn a_staging_file_of_another_account_is_refused_as_root() {
+        if std::env::var_os("NGR_TEST_AS_ROOT").is_none() {
+            return; // run as root by a CI step of its own (CLAUDE.md)
         }
+        assert_eq!(
+            fs_guard::euid(),
+            0,
+            "this test gives files to another account, which needs root"
+        );
         let root = tempfile::tempdir().unwrap();
         let store = open_at(&root);
         let key = store.begin().await.unwrap();

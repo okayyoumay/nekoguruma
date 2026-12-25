@@ -1,15 +1,14 @@
-//! Example usage for iso22900-registry
-//
-//! Run with: cargo test -- --nocapture
+//! Prints the D-PDU API libraries registered on this machine.
+//!
+//! Run with: `cargo run -p iso22900-registry --example print_libraries`
 
 use iso22900_registry::{RegistryError, RegistryViewMode, enumerate_pdu_libraries};
 
-#[test]
-fn print_all_pdu_libraries() {
+fn main() {
     let libs = match enumerate_pdu_libraries(RegistryViewMode::Native) {
         Ok(libs) => libs,
         Err(RegistryError::NotFound(_)) => {
-            println!("No PDU libraries registered on this system — skipping.");
+            println!("No PDU libraries are registered on this system.");
             return;
         }
         Err(e) => panic!("Failed to enumerate PDU libraries: {e}"),

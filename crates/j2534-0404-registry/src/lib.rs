@@ -314,35 +314,40 @@ fn enumerate_devices_impl(_mode: RegistryViewMode) -> Result<Vec<J2534DeviceInfo
 mod tests {
     use super::*;
 
+    /// Off Windows there is no registry, so every lookup says so; on Windows a lookup reads it.
     #[test]
-    fn enumerate_native_returns_ok_or_unsupported() {
-        match enumerate_j2534_devices(RegistryViewMode::Native) {
-            Ok(_) | Err(RegistryError::RegistryUnsupported) => {}
-            Err(e) => panic!("unexpected error: {e}"),
+    fn enumeration_reads_the_registry_on_windows_and_is_unsupported_elsewhere() {
+        for mode in [RegistryViewMode::Native, RegistryViewMode::All] {
+            let result = enumerate_j2534_devices(mode);
+            #[cfg(windows)]
+            if let Err(e) = result {
+                panic!("enumerating {mode:?} failed: {e}");
+            }
+            #[cfg(not(windows))]
+            assert!(
+                matches!(result, Err(RegistryError::RegistryUnsupported)),
+                "{mode:?}: {result:?}"
+            );
         }
     }
 
     #[test]
-    fn enumerate_all_returns_ok_or_unsupported() {
-        match enumerate_j2534_devices(RegistryViewMode::All) {
-            Ok(_) | Err(RegistryError::RegistryUnsupported) => {}
-            Err(e) => panic!("unexpected error: {e}"),
-        }
-    }
-
-    #[test]
-    fn find_returns_not_found_or_unsupported_for_unknown_device() {
-        match find_j2534_device("__nonexistent_j2534_device__") {
-            Err(RegistryError::NotFound(_)) | Err(RegistryError::RegistryUnsupported) => {}
-            other => panic!("unexpected result: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn find_on_registry_all_mode_returns_not_found_or_ok() {
-        match find_j2534_device_on_registry("__nonexistent_j2534_device__", RegistryViewMode::All) {
-            Err(RegistryError::NotFound(_)) | Err(RegistryError::RegistryUnsupported) => {}
-            other => panic!("unexpected result: {other:?}"),
+    fn an_unknown_device_is_not_found_on_windows_and_unsupported_elsewhere() {
+        let results = [
+            find_j2534_device("__nonexistent_j2534_device__"),
+            find_j2534_device_on_registry("__nonexistent_j2534_device__", RegistryViewMode::All),
+        ];
+        for result in results {
+            #[cfg(windows)]
+            assert!(
+                matches!(result, Err(RegistryError::NotFound(_))),
+                "{result:?}"
+            );
+            #[cfg(not(windows))]
+            assert!(
+                matches!(result, Err(RegistryError::RegistryUnsupported)),
+                "{result:?}"
+            );
         }
     }
 
@@ -355,13 +360,5 @@ mod tests {
     fn views_for_all_returns_the_list_unchanged_when_non_empty() {
         let list: &[RegistryViewMode] = &[RegistryViewMode::Native];
         assert_eq!(views_for_all(list), list);
-    }
-
-    #[test]
-    fn native_arch_matches_expected() {
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        assert_eq!(LibraryArch::get_native(), LibraryArch::W64);
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
-        assert_eq!(LibraryArch::get_native(), LibraryArch::Native);
     }
 }

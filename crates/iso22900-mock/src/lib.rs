@@ -1932,14 +1932,13 @@ exported_fn!(PDUDestruct() -> T_PDU_ERROR {
     no_error()
 });
 
-exported_fn!(PDUIoCtl(_h_mod: UNUM32, _h_cll: UNUM32, io_ctl_command_id: T_PDU_IT, p_input_data: *mut PDU_DATA_ITEM, p_output_data: *mut *mut PDU_DATA_ITEM) -> T_PDU_ERROR {
-    let command_id = io_ctl_command_id.0 as UNUM32;
-    if command_id == MOCK_IOCTL_NULL_OUTPUT {
+exported_fn!(PDUIoCtl(_h_mod: UNUM32, _h_cll: UNUM32, io_ctl_command_id: UNUM32, p_input_data: *mut PDU_DATA_ITEM, p_output_data: *mut *mut PDU_DATA_ITEM) -> T_PDU_ERROR {
+    if io_ctl_command_id == MOCK_IOCTL_NULL_OUTPUT {
         return no_error();
     }
     if !p_output_data.is_null() {
         let input_type = if p_input_data.is_null() {
-            io_ctl_command_id
+            T_PDU_IT(io_ctl_command_id as _)
         } else {
             // SAFETY: `p_input_data` is non-null (checked in the `if` above) and the caller
             // guarantees it points to a valid `PDU_ITEM`.

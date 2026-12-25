@@ -434,15 +434,21 @@ mod tests {
         );
     }
 
-    // K6. Runs only as root: a chown to another account needs it, so under an ordinary account
-    // (and in the CI runner's) the test returns at once; the same owner rule is judged on
-    // synthetic metadata for the object server's binary in `object_server.rs`.
+    // K6. Needs root, since a chown to another account does, so it runs only with
+    // `NGR_TEST_AS_ROOT` set, as a CI step of its own does. The owner rules it relies on are also
+    // judged on synthetic metadata: the file's in `fs_guard`'s tests, the directory's in
+    // `storage::local`'s.
     #[cfg(unix)]
     #[test]
-    fn a_file_or_directory_of_another_account_is_refused() {
-        if crate::fs_guard::euid() != 0 {
-            return; // chown to another account needs root
+    fn a_file_or_directory_of_another_account_is_refused_as_root() {
+        if std::env::var_os("NGR_TEST_AS_ROOT").is_none() {
+            return; // run as root by a CI step of its own (CLAUDE.md)
         }
+        assert_eq!(
+            crate::fs_guard::euid(),
+            0,
+            "this test gives files to another account, which needs root"
+        );
         let other = 4_242_424;
         let dir = tempfile::tempdir().unwrap();
         Credentials::load_or_create(dir.path()).unwrap();

@@ -110,7 +110,7 @@ the protocol has (design 16.3).
 **Uploaded objects: `job_objects` (migration 0013, ADR-493 item 7)**
 One row per upload of a job's `result` or `commLog` object, kept after it finishes. It names the
 object (`storage_key`, unique, the key the store issued) and the multipart upload (`upload_id`,
-the store's, a bearer: never answered or logged), the declared length (0 to 4 GiB) and SHA-256,
+the store's, a bearer: never answered or logged), the declared length (0 to 4 GiB; a `result` at most 64 MiB, ADR-571) and SHA-256,
 the part size the upload was begun with, and a state: `open`, `completing`, `finished` or `failed`.
 The begin route writes `open` for a new row, and `failed` for an `open` row of the same agent that it replaces when the declaration changes (a conditional `UPDATE` by the row's ID, ADR-526); the others are the completion task's, each a conditional
 `UPDATE` on the state it expects: `open` to `completing` before the store's completion is called,

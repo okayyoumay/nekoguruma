@@ -2449,7 +2449,7 @@ async fn start_repeat_message_is_rejected_while_a_sibling_holds_the_physical_tx_
 /// `primitives` at all (ADR-165), so `rpc_lock_resource`'s pre-existing
 /// Fix C (ADR-123) active-transmission scan cannot see it on its own; this
 /// is the companion check added directly over `repeat_message_ids`. It also
-/// guards the round-6 probe-and-prune (`prune_stale_repeat_message_ids`),
+/// guards the probe-and-prune in `prune_stale_repeat_message_ids`,
 /// which must keep a MsgId the device still reports `Ok` for.
 #[tokio::test]
 #[serial]

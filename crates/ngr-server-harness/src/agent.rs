@@ -49,8 +49,22 @@ pub fn install(home: &Path, port: u16) {
     );
 }
 
+/// Variables of the caller's environment that the agent, or a worker it starts, would act on and
+/// that no caller means to hand over by inheritance: the browser tests' password, and what a
+/// developer's shell may carry for fault injection, traces and other test setups. A caller that
+/// wants one sets it on the command [`command`] returns.
+const NOT_INHERITED: [&str; 6] = [
+    "NGR_E2E_PASSWORD",
+    "NGR_AGENT_CREDSTORE_DIR",
+    "NGR_AGENT_NET_FAULT_FILE",
+    "NGR_J2534_LONG_SIZE",
+    "NGR_PDU_API_ROOT_FILE",
+    "NGR_SIM_VCI_TRACE",
+];
+
 /// The agent executable `exe` with `args`, its installation file the one [`install`] wrote in
-/// `home`, the plain-file key store and its state in `state`.
+/// `home`, the plain-file key store and its state in `state`. It does not inherit the variables
+/// of [`NOT_INHERITED`].
 pub fn command(
     exe: &Path,
     args: &[impl AsRef<std::ffi::OsStr>],
@@ -66,6 +80,9 @@ pub fn command(
         .env(installation_file::VAR, home.join("agent.toml"))
         .env("NGR_AGENT_KEY_STORE", "file")
         .env("NGR_AGENT_STATE_DIR", state);
+    for name in NOT_INHERITED {
+        command.env_remove(name);
+    }
     command
 }
 
@@ -139,7 +156,8 @@ impl Layout {
 
 /// Makes the process of `command` lead a process group of its own, which holds its workers, and
 /// on Linux has the kernel kill it when the thread that starts it ends, so that a caller that is
-/// killed leaves no agent behind (the workers end with their agent). Elsewhere it changes nothing.
+/// killed leaves no agent behind (the workers end with their agent). A child whose parent has
+/// ended before it could ask for that fails to start. Elsewhere it changes nothing.
 #[cfg_attr(
     target_os = "linux",
     expect(
@@ -152,11 +170,13 @@ pub fn in_own_group(command: &mut Command) {
     std::os::unix::process::CommandExt::process_group(command, 0);
     #[cfg(not(unix))]
     let _ = command;
-    // SAFETY: the closure makes one `prctl` call, which is async-signal-safe and allocates
-    // nothing.
+    #[cfg(target_os = "linux")]
+    let parent = libc::pid_t::try_from(std::process::id()).expect("a process ID fits in pid_t");
+    // SAFETY: the closure makes a `prctl` and a `getppid` call, which are async-signal-safe, and
+    // allocates nothing.
     #[cfg(target_os = "linux")]
     unsafe {
-        std::os::unix::process::CommandExt::pre_exec(command, || {
+        std::os::unix::process::CommandExt::pre_exec(command, move || {
             if libc::prctl(
                 libc::PR_SET_PDEATHSIG,
                 libc::SIGKILL as libc::c_ulong,
@@ -167,65 +187,104 @@ pub fn in_own_group(command: &mut Command) {
             {
                 return Err(std::io::Error::last_os_error());
             }
+            // The signal is not sent for a parent that ended before the `prctl`.
+            if libc::getppid() != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
             Ok(())
         });
     }
 }
 
-/// How long [`Connected::stop`] waits for the agent to end after asking it to.
+/// How long [`Connected::stop`] waits for the agent to end after asking it to. The agent's
+/// longest stop is 77 seconds (the total bound in `ngr-agent`'s `connect`), and this leaves a
+/// margin over it.
 #[cfg(unix)]
-const STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+const STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// A running `connect` started [`in_own_group`]. It is stopped when dropped.
 #[derive(Debug)]
 pub struct Connected {
     child: Child,
+    /// Set when the agent has been reaped, after which neither it nor its group is signalled
+    /// again: its ID, which is the group's too, may then belong to another process.
+    end: Option<End>,
+}
+
+/// How a reaped agent ended.
+#[derive(Debug, Clone, Copy)]
+struct End {
+    status: Option<ExitStatus>,
+    /// Whether it was still running when it was killed.
+    killed: bool,
 }
 
 impl Connected {
-    /// `child` must lead its process group ([`in_own_group`]).
+    /// `child` must lead its process group ([`in_own_group`]) and must not have been reaped.
     pub fn new(child: Child) -> Connected {
-        Connected { child }
+        Connected { child, end: None }
     }
 
-    /// How the agent ended, if it has.
+    /// How the agent ended, if it has. When it is first seen to have ended, what is left of its
+    /// group is killed.
     pub fn status(&mut self) -> Option<ExitStatus> {
-        self.child
-            .try_wait()
-            .expect("ask whether the agent has ended")
+        if self.end.is_none() && self.has_ended().expect("ask whether the agent has ended") {
+            self.end();
+        }
+        self.end.and_then(|end| end.status)
     }
 
     /// Asks the agent to stop (SIGTERM; elsewhere a kill), waits for it, kills it when it does
-    /// not end in time, and then kills whatever is left of its group. Returns how the agent
-    /// ended, or `None` when it had to be killed. It does not panic, so that a drop during a
-    /// panic still ends the processes.
+    /// not end in time, and kills whatever is left of its group. Returns how the agent ended, or
+    /// `None` when it had to be killed. It does not panic, so that a drop during a panic still
+    /// ends the processes.
     pub fn stop(&mut self) -> Option<ExitStatus> {
-        let ended = self.child.try_wait().ok().flatten();
+        if self.end.is_none() {
+            #[cfg(unix)]
+            if !self.has_ended().unwrap_or(false) {
+                self.ask_to_stop();
+            }
+            self.end();
+        }
+        self.end
+            .filter(|end| !end.killed)
+            .and_then(|end| end.status)
+    }
+
+    /// Whether the agent has ended. On Unix it is left unreaped, so that its group can still be
+    /// signalled.
+    fn has_ended(&mut self) -> std::io::Result<bool> {
         #[cfg(unix)]
-        let ended = ended.or_else(|| self.ask_to_stop());
+        return crate::process::has_exited(&self.child);
+        #[cfg(not(unix))]
+        return self.child.try_wait().map(|status| status.is_some());
+    }
+
+    /// Kills the agent's group, and the agent if it still runs, and then reaps it. Only for an
+    /// agent that has not been reaped by an earlier call.
+    fn end(&mut self) {
+        let killed = !self.has_ended().unwrap_or(false);
         #[cfg(unix)]
         crate::process::kill_group(&self.child);
-        if ended.is_none() {
+        if killed {
             let _ = self.child.kill();
-            let _ = self.child.wait();
         }
-        ended
+        self.end = Some(End {
+            status: self.child.wait().ok(),
+            killed,
+        });
     }
 }
 
 #[cfg(unix)]
 impl Connected {
     /// Sends the agent SIGTERM and waits up to [`STOP_LIMIT`] for it to end.
-    fn ask_to_stop(&mut self) -> Option<ExitStatus> {
+    fn ask_to_stop(&mut self) {
         crate::process::send_sigterm(&self.child);
         let deadline = std::time::Instant::now() + STOP_LIMIT;
-        while std::time::Instant::now() < deadline {
+        while std::time::Instant::now() < deadline && !self.has_ended().unwrap_or(false) {
             std::thread::sleep(std::time::Duration::from_millis(20));
-            if let Ok(Some(status)) = self.child.try_wait() {
-                return Some(status);
-            }
         }
-        None
     }
 }
 
@@ -238,33 +297,25 @@ impl Drop for Connected {
 #[cfg(all(test, unix))]
 mod tests {
     use std::io::{BufRead, BufReader, Read};
-    use std::process::{Command, Stdio};
+    use std::process::{ChildStdout, Command, Stdio};
 
     use super::{Connected, in_own_group};
 
-    /// Stopping the agent ends what it started too: a grandchild that outlives its parent keeps
-    /// the pipe open, so the pipe ends only once it is gone.
-    #[test]
-    fn stop_ends_the_whole_group() {
+    /// Starts `script` in a group of its own and returns it with its standard output.
+    fn start(script: &str) -> (Connected, BufReader<ChildStdout>) {
         let mut command = Command::new("sh");
-        // The background `sleep` ignores SIGTERM, so only the group's kill ends it.
-        command
-            .args([
-                "-c",
-                "trap 'exit 0' TERM; (trap '' TERM; exec sleep 60) & echo started; wait",
-            ])
-            .stdout(Stdio::piped());
+        command.args(["-c", script]).stdout(Stdio::piped());
         in_own_group(&mut command);
         let mut child = command.spawn().unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
         output.read_line(&mut line).unwrap();
         assert_eq!(line, "started\n");
+        (Connected::new(child), output)
+    }
 
-        let mut agent = Connected::new(child);
-        let status = agent.stop().expect("the shell ends on SIGTERM");
-        assert!(status.success(), "{status}");
-
+    /// Fails unless every process holding the pipe behind `output` ends.
+    fn assert_group_gone(mut output: BufReader<ChildStdout>) {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut rest = Vec::new();
@@ -275,5 +326,38 @@ mod tests {
             .expect("the grandchild is gone")
             .unwrap();
         assert!(rest.is_empty());
+    }
+
+    /// Stopping the agent ends what it started too: a grandchild that outlives its parent keeps
+    /// the pipe open, so the pipe ends only once it is gone.
+    #[test]
+    fn stop_ends_the_whole_group() {
+        // The background `sleep` ignores SIGTERM, so only the group's kill ends it.
+        let (mut agent, output) =
+            start("trap 'exit 0' TERM; (trap '' TERM; exec sleep 60) & echo started; wait");
+        let status = agent.stop().expect("the shell ends on SIGTERM");
+        assert!(status.success(), "{status}");
+        assert_group_gone(output);
+    }
+
+    /// An agent that ends by itself takes its group with it once its end is seen, and a later
+    /// stop still tells how it ended.
+    #[test]
+    fn an_agent_that_ended_by_itself_leaves_no_group() {
+        let (mut agent, output) = start("sleep 60 & echo started; exit 3");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = agent.status() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the shell did not end"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(3));
+        assert_group_gone(output);
+        assert_eq!(agent.stop(), Some(status));
     }
 }

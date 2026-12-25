@@ -21,6 +21,8 @@ process.env.NGR_E2E_PASSWORD = PASSWORD;
 export default defineConfig({
   testDir: './e2e',
   forbidOnly: !!process.env.CI,
+  // The whole run shares one agent with one VCI, so tests that create jobs cannot overlap.
+  workers: 1,
   retries: 0,
   reporter: process.env.CI ? [['list'], ['html', { open: 'never' }]] : 'list',
   use: {
@@ -51,11 +53,14 @@ export default defineConfig({
     // The line the program prints once the agent is online with the simulated VCI. There is no
     // `url` beside it: Playwright takes whichever of the two comes first.
     wait: { stdout: /NGR_E2E_READY/ },
-    // PostgreSQL and the object server start first (up to 120 s), then the agent registers
-    // and connects (up to 45 s more).
-    timeout: 180_000,
+    // Above the program's own bounded waits before that line, which add up to 485 s (the
+    // database, the server, its two commands, the login and document, the agent's two commands
+    // and its connection), so that a hang fails with the program's message.
+    timeout: 540_000,
     stdout: 'pipe',
     // Lets the program stop the processes it started; the default kills it outright.
-    gracefulShutdown: { signal: 'SIGTERM', timeout: 30_000 },
+    // Above the program's longest stop: 90 s for the agent, then 30 s for the server, then the
+    // database's.
+    gracefulShutdown: { signal: 'SIGTERM', timeout: 150_000 },
   },
 });

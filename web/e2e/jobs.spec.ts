@@ -29,12 +29,11 @@ function send(
   );
 }
 
-// The jobs run on the agent `ngr-e2e-server` connects, one at a time.
-test.describe.configure({ mode: 'serial' });
-
 test('an acquisition job created in the browser completes and its result holds the VIN', async ({
   page,
 }) => {
+  // Above the two waits below, 30 s each, so that a job that hangs fails with its wait's message.
+  test.setTimeout(90_000);
   await page.goto('/');
   await signIn(page, USERNAME, PASSWORD);
   await expect(page.getByRole('table', { name: 'Agents' })).toBeVisible();
@@ -65,6 +64,7 @@ test('an acquisition job created in the browser completes and its result holds t
 
   await expect
     .poll(async () => ((await send(page, `/api/v1/jobs/${jobId}`)).body as { state: string }).state, {
+      message: 'the job completes',
       timeout: 30_000,
     })
     .toBe('completed');
@@ -77,7 +77,7 @@ test('an acquisition job created in the browser completes and its result holds t
         result = await send(page, `/api/v1/jobs/${jobId}/result`);
         return result.status;
       },
-      { timeout: 30_000 },
+      { message: "the job's result is stored", timeout: 30_000 },
     )
     .toBe(200);
 

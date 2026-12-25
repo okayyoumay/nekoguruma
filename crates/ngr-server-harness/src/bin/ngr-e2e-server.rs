@@ -14,7 +14,8 @@
 //! agent is listed online with the simulated VCI loadable, it prints `NGR_E2E_READY <origin>` as
 //! the one line of its standard output, and it runs until a stop signal (SIGINT, SIGTERM) or the
 //! end of its standard input, then stops everything it started. It fails when the server or the
-//! agent ends by itself. A process killed outright leaves PostgreSQL running.
+//! agent ends by itself. Killed outright (SIGKILL), it leaves `ngr-server`, RustFS and
+//! PostgreSQL running; on Linux the agent ends with it.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -80,9 +81,13 @@ const AGENTS: [TestAgent; 3] = [
 const START_LIMIT: Duration = Duration::from_secs(120);
 /// How long one command of the agent may take.
 const COMMAND_LIMIT: Duration = Duration::from_secs(30);
-/// How long the connected agent may take to be listed online with the simulated VCI. With
-/// [`START_LIMIT`] it stays within the 180 seconds the Playwright configuration of `web/` waits
-/// for the ready line.
+/// How long the connected agent may take to be listed online with the simulated VCI.
+///
+/// The Playwright configuration of `web/` waits 540 seconds for the ready line, more than the
+/// bounded waits before it add up to: 60 for the database's start, [`START_LIMIT`] (120) for the
+/// server, 60 each for the `user add` and `registration-code` commands, 10 for the login, 60 for
+/// the document, [`COMMAND_LIMIT`] (30) each for the agent's `identity` and `register`, and this
+/// limit plus the 10 seconds of its last request (55): 485 seconds.
 const ONLINE_LIMIT: Duration = Duration::from_secs(45);
 /// How long after the server's end a stop signal still explains it. A signal sent to the process
 /// group reaches the server too, which may end before this program has seen its own.
@@ -441,8 +446,10 @@ async fn run(arguments: Arguments, password: String) -> Result<(), String> {
             }
         }
     }
-    // The agent stops first, with its server still there. The server stops its object server;
-    // the database stops when it is dropped.
+    // The agent is stopped first. A caller that signals this program's whole group, as Playwright
+    // does, reaches the server at the same moment (not the agent, which has a group of its own),
+    // so the agent may find its server already going. The server stops its object server; the
+    // database stops when it is dropped.
     let agent_status = real.process.stop();
     let status = server.stop_with_sigterm();
     if cfg!(unix) && !status.success() {
@@ -480,6 +487,88 @@ async fn main() -> std::process::ExitCode {
         Err(message) => {
             eprintln!("ngr-e2e-server: {message}");
             std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The answer of the agent list with one agent.
+    fn listing(name: &str, online: bool, vci: &str, loadable: bool) -> String {
+        serde_json::json!([{
+            "displayName": name,
+            "online": online,
+            "capabilities": { "vcis": [{ "vciId": vci, "loadable": loadable }] },
+        }])
+        .to_string()
+    }
+
+    #[test]
+    fn ready_only_when_the_named_agent_is_online_with_a_loadable_sim_vci() {
+        assert!(lists_as_ready(&listing(AGENT_NAME, true, VCI_NAME, true)));
+        for body in [
+            listing("E2E Workstation", true, VCI_NAME, true),
+            listing(AGENT_NAME, false, VCI_NAME, true),
+            listing(AGENT_NAME, true, "another-vci", true),
+            listing(AGENT_NAME, true, VCI_NAME, false),
+            serde_json::json!([{ "displayName": AGENT_NAME, "online": true }]).to_string(),
+            "[]".to_owned(),
+            "not JSON".to_owned(),
+        ] {
+            assert!(!lists_as_ready(&body), "{body}");
+        }
+    }
+
+    const OPTIONS: [(&str, &str); 7] = [
+        ("--server-bin", "ngr-server"),
+        ("--ui-dir", "dist"),
+        ("--port", "18099"),
+        ("--agent-bin", "ngr-agent"),
+        ("--worker-bin", "j2534-0404-service"),
+        ("--sim-vci", "libsim_vci.so"),
+        ("--ecu-config", "ecm.toml"),
+    ];
+
+    fn parse_options<'a>(
+        options: impl IntoIterator<Item = &'a (&'a str, &'a str)>,
+    ) -> Result<Arguments, String> {
+        parse(
+            options
+                .into_iter()
+                .flat_map(|(name, value)| [OsString::from(name), OsString::from(value)]),
+        )
+    }
+
+    #[test]
+    fn every_option_is_required_once() {
+        let arguments = parse_options(&OPTIONS).unwrap();
+        assert_eq!(arguments.port, 18099);
+        assert!(arguments.agent_bin.is_absolute());
+
+        for (missing, _) in OPTIONS {
+            let error =
+                parse_options(OPTIONS.iter().filter(|(name, _)| *name != missing)).unwrap_err();
+            assert!(error.contains(missing), "{error}");
+        }
+        for twice in &OPTIONS {
+            let error = parse_options(OPTIONS.iter().chain([twice])).unwrap_err();
+            assert!(error.contains(twice.0), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_option_a_missing_value_and_a_bad_port_are_refused() {
+        for args in [&["--other", "x"][..], &["--ui-dir"]] {
+            let error = parse(args.iter().map(OsString::from)).unwrap_err();
+            assert!(error.contains(args[0]), "{error}");
+        }
+        for port in ["0", "65536", "http"] {
+            let options =
+                OPTIONS.map(|(name, value)| (name, if name == "--port" { port } else { value }));
+            let error = parse_options(&options).unwrap_err();
+            assert!(error.contains("--port"), "{error}");
         }
     }
 }

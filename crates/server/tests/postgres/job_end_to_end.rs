@@ -12,16 +12,17 @@
 //! The write job is checked on the simulator's side too: the request trace shows the session, the
 //! seed, the key, the write and the read-back, and the ECU's state file holds the new coding.
 //!
-//! Some tests cancel a job through `POST /api/v1/jobs/{jobId}/cancel` (ADR-568): one that runs, one
-//! that runs inside an uninterruptible section, and one that waits for on-site approval.
+//! Some tests cancel a job through `POST /api/v1/jobs/{jobId}/cancel` (ADR-568): running jobs whose
+//! programs declare safe sections or none, one inside an uninterruptible section, and one that waits
+//! for on-site approval.
 //!
-//! A third test stops the server under the agent, as a restart does, and starts it again on the
+//! Another test stops the server under the agent, as a restart does, and starts it again on the
 //! same port (design 5.3; ADR-520): the agent's reconnection waits and an acquisition job and a
 //! write job that end while the server is away. A TCP proxy cannot stand in for the cut: the local
 //! profile serves only requests that name the listener's own `127.0.0.1` port (design 13.3), and
 //! the server's answer proof rests on no other socket listening there (ADR-504).
 //!
-//! A fourth test cuts and slows the agent's own connections while it runs the two jobs, with the
+//! Another cuts and slows the agent's own connections while it runs the two jobs, with the
 //! debug agent's fault file (design 13.4; ADR-522): the server and its listener stay as they are,
 //! and the agent sees a reset link and a slow one, to the server and to the object server.
 //!
@@ -967,7 +968,9 @@ async fn a_cancel_inside_an_uninterruptible_section_ends_the_job_only_after_the_
     let lab = Lab::new().await;
     let addr = lab.addr();
     let cookie = login(addr, "alice").await;
-    // Reads the VIN and the coding in the section, then a DID the ECU does not know after it.
+    // Reads the VIN and the coding in the section, then a DID the ECU does not know after it. The
+    // section's end (exclusive) is that last request, so a runner that held the cancel through
+    // the end instruction as well would send it.
     let mut program = sim_worker::program();
     program.code.truncate(2);
     program.code.extend([
@@ -979,7 +982,7 @@ async fn a_cancel_inside_an_uninterruptible_section_ends_the_job_only_after_the_
     program.constants.push(vec![0x01, 0x20]);
     program.sections = vec![diag_ir::Section {
         start_pc: 0,
-        end_pc: 4,
+        end_pc: 5,
         interruptible: diag_ir::Interruptible::No,
         idempotency: diag_ir::Idempotency::Safe,
         expected_millis: 0,

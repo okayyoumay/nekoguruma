@@ -52,7 +52,12 @@ pub enum JournalStanding {
     Decided(JournalVerdict),
     /// A resume would end in on-site intervention for this reason, which includes a journal
     /// that is missing where one is due and one that cannot be read back.
-    OnSite(OnSiteReason),
+    OnSite {
+        reason: OnSiteReason,
+        /// The journal had reached a flash plan ([`reached_flash_plan`]); false where it cannot
+        /// be read back.
+        reached_flash_plan: bool,
+    },
 }
 
 /// The terminal decision a journal holds, as `classify` reads it (ADR-475 item 1).
@@ -91,7 +96,10 @@ impl JournalStanding {
     fn of_decision(decision: RestartDecision, reached: bool) -> Self {
         match decision {
             RestartDecision::PlainStart => Self::Clean,
-            RestartDecision::OnSiteInterventionRequired(reason) => Self::OnSite(reason),
+            RestartDecision::OnSiteInterventionRequired(reason) => Self::OnSite {
+                reason,
+                reached_flash_plan: reached,
+            },
             RestartDecision::Restart(_) | RestartDecision::ResumeFromCheckpoint(_) => {
                 Self::Resumable {
                     reached_flash_plan: reached,
@@ -120,9 +128,10 @@ impl JournalStanding {
                 None => (!state.holds_progress()).then_some(Self::Clean),
             },
             Err(JournalError::NotFound | JournalError::InvalidJobId(_)) => Some(Self::Clean),
-            Err(error) => Some(Self::OnSite(OnSiteReason::UnreadableJournal(
-                error.to_string(),
-            ))),
+            Err(error) => Some(Self::OnSite {
+                reason: OnSiteReason::UnreadableJournal(error.to_string()),
+                reached_flash_plan: false,
+            }),
         }
     }
 
@@ -131,8 +140,28 @@ impl JournalStanding {
     pub fn settled_state(&self) -> Option<JobState> {
         match self {
             Self::Decided(verdict) => Some(verdict_state(verdict)),
-            Self::OnSite(reason) => Some(on_site(reason)),
+            Self::OnSite { reason, .. } => Some(on_site(reason)),
             Self::Clean | Self::Resumable { .. } => None,
+        }
+    }
+
+    /// The end of a run that an operator's cancel stopped, where it differs from what
+    /// [`outcome`] would give (ADR-568, ADR-569): a journal a resume would go on from, and one a
+    /// resume would refuse only because it cannot go on from there
+    /// ([`OnSiteReason::NotResumable`], [`OnSiteReason::UnconfirmedRequest`]), end by whether the
+    /// run had reached a flash plan ([`cancelled_over_resumable`]). `None` for every other
+    /// standing, whose own end stands. The second kind applies only to a run that began: the cancel
+    /// was taken at one of its interruptible points.
+    pub fn ended_by_run_cancel(&self, began: bool) -> Option<JobState> {
+        match self {
+            Self::Resumable { reached_flash_plan } => {
+                Some(cancelled_over_resumable(*reached_flash_plan))
+            }
+            Self::OnSite {
+                reason: OnSiteReason::NotResumable { .. } | OnSiteReason::UnconfirmedRequest { .. },
+                reached_flash_plan,
+            } if began => Some(cancelled_over_resumable(*reached_flash_plan)),
+            _ => None,
         }
     }
 
@@ -229,7 +258,9 @@ pub fn outcome<T>(
         _ => {}
     }
     match standing {
-        JournalStanding::OnSite(reason) => return JobOutcome::Terminal(on_site(reason)),
+        JournalStanding::OnSite { reason, .. } => {
+            return JobOutcome::Terminal(on_site(reason));
+        }
         JournalStanding::Resumable { .. } => {
             return if repeats_on_every_resume(error) {
                 JobOutcome::Terminal(JobState::NeedsOnSiteRecovery {
@@ -676,7 +707,7 @@ mod tests {
         for error in [JournalError::WrongJob, JournalError::UnsupportedVersion(9)] {
             assert_eq!(
                 JournalStanding::without_program(Err(&error)),
-                Some(JournalStanding::OnSite(OnSiteReason::UnreadableJournal(
+                Some(on_site_with(OnSiteReason::UnreadableJournal(
                     error.to_string()
                 )))
             );
@@ -685,11 +716,18 @@ mod tests {
 
     /// An on-site standing for a reason that holds no text.
     fn on_site_standing() -> JournalStanding {
-        JournalStanding::OnSite(OnSiteReason::ResumeLimitReached {
+        on_site_with(OnSiteReason::ResumeLimitReached {
             flash_session: 1,
             resumes: 2,
             max: 2,
         })
+    }
+
+    fn on_site_with(reason: OnSiteReason) -> JournalStanding {
+        JournalStanding::OnSite {
+            reason,
+            reached_flash_plan: false,
+        }
     }
 
     use JournalStanding::Clean;
@@ -1207,8 +1245,8 @@ mod tests {
                 Clean,
                 RESUMABLE,
                 decided(),
-                JournalStanding::OnSite(OnSiteReason::UnreadableJournal(MARKER.to_owned())),
-                JournalStanding::OnSite(OnSiteReason::InvalidEntryState(MARKER.to_owned())),
+                on_site_with(OnSiteReason::UnreadableJournal(MARKER.to_owned())),
+                on_site_with(OnSiteReason::InvalidEntryState(MARKER.to_owned())),
             ]
         };
         let count = marker_errors().len();
@@ -1296,7 +1334,7 @@ mod tests {
         // of a program that is not a plain start cannot tell what was sent.
         assert_eq!(
             JournalStanding::read(dir.path(), &key(), &guarded, false),
-            JournalStanding::OnSite(OnSiteReason::MissingJournal)
+            on_site_with(OnSiteReason::MissingJournal)
         );
         // A job ID that cannot name a journal never had one.
         for first_run in [true, false] {
@@ -1327,7 +1365,10 @@ mod tests {
         assert!(
             matches!(
                 standing,
-                JournalStanding::OnSite(OnSiteReason::RecoveryRequiredSection { section: 0, .. })
+                JournalStanding::OnSite {
+                    reason: OnSiteReason::RecoveryRequiredSection { section: 0, .. },
+                    ..
+                }
             ),
             "{standing:?}"
         );
@@ -1356,13 +1397,19 @@ mod tests {
         journal.commit_request(at(1)).unwrap();
         assert!(matches!(
             JournalStanding::read(dir.path(), &key(), &program, true),
-            JournalStanding::OnSite(OnSiteReason::UnconfirmedRequest { .. })
+            JournalStanding::OnSite {
+                reason: OnSiteReason::UnconfirmedRequest { .. },
+                ..
+            }
         ));
         // A journal that cannot be read back is on-site as well, on a resume and on a first run.
         for first_run in [true, false] {
             assert!(matches!(
                 JournalStanding::of(&program, Err(&JournalError::Poisoned), first_run),
-                JournalStanding::OnSite(OnSiteReason::UnreadableJournal(_))
+                JournalStanding::OnSite {
+                    reason: OnSiteReason::UnreadableJournal(_),
+                    ..
+                }
             ));
         }
         // A journal that holds a decision.

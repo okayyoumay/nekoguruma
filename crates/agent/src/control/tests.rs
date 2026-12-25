@@ -7814,6 +7814,44 @@ async fn q3_more_held_jobs_than_a_reconcile_names_send_none_and_warn() {
     );
 }
 
+// Q4: a poisoned ledger may hold a record its index does not list, so no reconcile is sent until
+// it has been opened again (ADR-569).
+#[tokio::test(start_paused = true)]
+async fn q4_a_poisoned_ledger_sends_no_reconcile_until_it_reopens() {
+    let write_fails = Arc::new(AtomicBool::new(false));
+    let open_fails = Arc::new(AtomicBool::new(false));
+    let (write_flag, open_flag) = (Arc::clone(&write_fails), Arc::clone(&open_fails));
+    let mut env = Env::with(Opts {
+        ledger_probe: Some(Box::new(move |step| {
+            let failing = match step {
+                crate::outbox::Step::BeforeWrite => write_flag.load(Ordering::SeqCst),
+                crate::outbox::Step::AfterRename => open_flag.load(Ordering::SeqCst),
+                _ => false,
+            };
+            if failing {
+                return Err(io::Error::other("a scripted failure"));
+            }
+            Ok(())
+        })),
+        ..Opts::default()
+    });
+    let ledger = env.ledger.as_ref().expect("the ledger is open");
+    ledger.record(HELD_RUNNING, 1, b"envelope").unwrap();
+    write_fails.store(true, Ordering::SeqCst);
+    open_fails.store(true, Ordering::SeqCst);
+    ledger
+        .record(HELD_ENDED, 1, b"envelope")
+        .expect_err("the write fails");
+    assert!(ledger.is_poisoned());
+    let (_, mut ws) = env.connected(60).await;
+    silent(&mut ws, 5).await;
+    drop(ws);
+    write_fails.store(false, Ordering::SeqCst);
+    open_fails.store(false, Ordering::SeqCst);
+    let (_, mut ws) = env.connected(60).await;
+    assert_eq!(reconcile_of(&mut ws).await, reconcile_text(&[HELD_RUNNING]));
+}
+
 // ---------------------------------------------------------------------------------------------
 // S. The capabilities report (ADR-521 item 3): sent after `hello` on every connection, before
 // anything else, and again whenever it changes.

@@ -1556,6 +1556,14 @@ impl<S: WorkerSupply> Worker<S> {
                     }
                     Err(_) => return Ending::panicked(),
                 };
+                // An operator's cancel is not resumed, and one taken at a run's interruptible
+                // point does not end it on site only because a resume could not go on from there.
+                if cancelled
+                    && matches!(result, Err(JobError::Cancelled))
+                    && let Some(state) = standing.ended_by_run_cancel(began_now)
+                {
+                    return Ending::state(state);
+                }
                 match job_report::outcome(&result, mode.first_run(), &standing) {
                     JobOutcome::Terminal(JobState::Completed) => {
                         let value = result.as_ref().ok();
@@ -1575,16 +1583,6 @@ impl<S: WorkerSupply> Worker<S> {
                         }
                     }
                     JobOutcome::Terminal(state) => Ending::state(state),
-                    // A journal a resume would go on from leaves a cancelled run open, but an
-                    // operator's cancel is not resumed.
-                    JobOutcome::Open if cancelled && matches!(result, Err(JobError::Cancelled)) => {
-                        match standing {
-                            JournalStanding::Resumable { reached_flash_plan } => Ending::state(
-                                job_report::cancelled_over_resumable(reached_flash_plan),
-                            ),
-                            _ => Ending::Open,
-                        }
-                    }
                     JobOutcome::Open | JobOutcome::None => Ending::Open,
                 }
             }

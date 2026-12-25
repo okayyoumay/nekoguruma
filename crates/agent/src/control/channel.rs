@@ -742,7 +742,17 @@ struct DueReconcile {
 /// then the outbox's highest number and its acknowledged one, in that order (ADR-520 item 3), and
 /// returns the `reconcile` to send with the acknowledged number. An agent that holds more than
 /// [`MAX_RECONCILE_HELD_JOBS`] jobs sends none on this connection and logs a warning (item 2).
+/// Neither does one whose received-jobs ledger is poisoned: a record may be on disk that the
+/// index does not list, and the server takes a job that is not listed to be one the agent never
+/// held (ADR-569).
 async fn prepare_reconcile(w: &Wiring) -> (Option<DueReconcile>, u64) {
+    if w.ledger.is_poisoned() {
+        let (_, acked) = w.outbox.numbers().await;
+        tracing::warn!(
+            "the received-jobs ledger is poisoned; no reconcile is sent on this connection"
+        );
+        return (None, acked);
+    }
     let outcomes = &w.outcomes;
     let held = w.ledger.listed(|job_id, generation| {
         outcomes.is_reported(&JobKey {

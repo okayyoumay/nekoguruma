@@ -255,22 +255,20 @@ export async function cancelJob(jobId: string): Promise<JobResponse> {
   return jobOf(await send(path, { method: 'POST' }), 202);
 }
 
-/** The path of a job's result, which the browser can also download from. */
-export const resultPath = (jobId: string): string =>
-  `/api/v1/jobs/${encodeURIComponent(jobId)}/result`;
-
 export type JobResultResponse =
-  | { kind: 'result'; text: string }
+  /** `file` holds the result's bytes as the server sent them, `text` the same decoded. */
+  | { kind: 'result'; file: Blob; text: string }
   | { kind: 'signedOut' }
   | Refusal;
 
 /** The text of a job's result, as the agent uploaded it (ADR-571). */
 export async function jobResult(jobId: string): Promise<JobResultResponse> {
-  const response = await send(resultPath(jobId));
+  const response = await send(`/api/v1/jobs/${encodeURIComponent(jobId)}/result`);
   if (response?.status === 401) return { kind: 'signedOut' };
   if (response?.status !== 200) return refused(response);
   try {
-    return { kind: 'result', text: await response.text() };
+    const file = await response.blob();
+    return { kind: 'result', file, text: await file.text() };
   } catch {
     return { kind: 'failed', status: response.status, title: null, code: null };
   }

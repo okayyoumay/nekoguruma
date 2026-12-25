@@ -1,4 +1,5 @@
 import { css, html, LitElement, type PropertyValues, type TemplateResult } from 'lit';
+import { live } from 'lit/directives/live.js';
 import { repeat } from 'lit/directives/repeat.js';
 
 import {
@@ -23,7 +24,9 @@ function documentLabel(document: DocumentSummary): string {
 /**
  * The form that creates an acquisition job on an online agent's VCI from one stored IR document
  * (design 9.6). `agents` is the list the agent list read. The documents are read when the form
- * appears, and again on request. Fires `ngr-job-created` with the job's ID, and `ngr-signed-out`
+ * appears, and again on request. While the answer to a creation has not arrived, every request
+ * goes out under the same idempotency key, and the form offers to send the unanswered one again,
+ * which finds the job if one was created (ADR-477). Fires `ngr-job-created` with the job's ID, and `ngr-signed-out`
  * when the server answers that there is no session.
  */
 class NgrJobForm extends LitElement {
@@ -60,6 +63,7 @@ class NgrJobForm extends LitElement {
     documentsFailure: { state: true },
     pending: { state: true },
     message: { state: true },
+    unanswered: { state: true },
   };
 
   declare agents: Agent[];
@@ -72,8 +76,8 @@ class NgrJobForm extends LitElement {
   declare private pending: boolean;
   declare private message: string;
 
-  /** The key of the last request that may have created a job without the answer arriving. */
-  private unanswered: { body: string; key: string } | null = null;
+  /** The first request that may have created a job without the answer arriving, and its key. */
+  declare private unanswered: { request: AcquireRequest; key: string } | null;
 
   constructor() {
     super();
@@ -84,6 +88,7 @@ class NgrJobForm extends LitElement {
     this.documentsFailure = null;
     this.pending = false;
     this.message = '';
+    this.unanswered = null;
   }
 
   override connectedCallback(): void {
@@ -137,8 +142,13 @@ class NgrJobForm extends LitElement {
       this.message = 'Choose an online agent and one of its VCIs.';
       return;
     }
-    const body = JSON.stringify(request);
-    const key = this.unanswered?.body === body ? this.unanswered.key : crypto.randomUUID();
+    await this.create(request);
+  };
+
+  private async create(request: AcquireRequest): Promise<void> {
+    if (this.pending) return;
+    const held = this.unanswered;
+    const key = held?.key ?? crypto.randomUUID();
     this.pending = true;
     this.message = '';
     const result = await createJob(request, key);
@@ -153,9 +163,29 @@ class NgrJobForm extends LitElement {
       return;
     }
     const lost = result.status === null || result.status >= 500 || result.status === 202;
-    this.unanswered = lost ? { body, key } : null;
-    this.message = failureMessage('Creating the job', result);
-  };
+    // The one 422 without a code: the key belongs to another request (`api/openapi.yaml`).
+    const reused = held !== null && result.status === 422 && result.code === null;
+    if (lost) {
+      this.unanswered ??= { request, key };
+    } else if (!reused && JSON.stringify(request) === JSON.stringify(held?.request)) {
+      // A definitive answer for the held request itself: no job was created under its key.
+      this.unanswered = null;
+    }
+    this.message = reused
+      ? 'This request differs from the one whose answer was lost, and a job was already ' +
+        'created under their shared key. Send the same request again to find that job.'
+      : failureMessage('Creating the job', result);
+  }
+
+  private resendButton(request: AcquireRequest): TemplateResult {
+    return html`<button
+      type="button"
+      aria-disabled=${this.pending ? 'true' : 'false'}
+      @click=${() => void this.create(request)}
+    >
+      Send the same request again
+    </button>`;
+  }
 
   private documentsStatus(): string {
     if (this.documentsFailure) return '';
@@ -170,7 +200,13 @@ class NgrJobForm extends LitElement {
       <h2 id="title">New acquisition job</h2>
       <form method="post" aria-labelledby="title" @submit=${this.onSubmit}>
         <label for="agent">Agent</label>
-        <select id="agent" name="agent" required @change=${this.onAgent}>
+        <select
+          id="agent"
+          name="agent"
+          required
+          .value=${live(this.agentId)}
+          @change=${this.onAgent}
+        >
           <option value="">Choose an online agent</option>
           ${repeat(
             this.agents,
@@ -225,6 +261,13 @@ class NgrJobForm extends LitElement {
         />
         <p class="error" role="alert">${this.message}</p>
         <button type="submit" aria-disabled=${this.pending ? 'true' : 'false'}>Create job</button>
+        <p role="status">
+          ${this.unanswered
+            ? 'The answer to a creation was lost, so a job may already have been created. ' +
+              'Sending the same request again finds it.'
+            : ''}
+        </p>
+        ${this.unanswered ? this.resendButton(this.unanswered.request) : ''}
       </form>
     `;
   }

@@ -106,6 +106,8 @@ class NgrSession extends LitElement {
     const result = await logout();
     this.pending = false;
     if (result.kind === 'signedOut') {
+      // The next operator of this browser does not start on this one's job.
+      history.replaceState(history.state, '', location.pathname + location.search);
       this.signedOut();
     } else {
       this.failure = result;

@@ -5,7 +5,6 @@ import {
   failureMessage,
   job as readJob,
   jobResult,
-  resultPath,
   type Job,
   type JobState,
   type Refusal,
@@ -16,7 +15,7 @@ import { controlStyles } from './styles.ts';
 
 const JOB_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-/** The states a job does not leave by itself. */
+/** The states of a job that has ended, which the server refuses to cancel. */
 const ENDED: ReadonlySet<JobState> = new Set<JobState>([
   'completed',
   'failed',
@@ -27,12 +26,28 @@ const ENDED: ReadonlySet<JobState> = new Set<JobState>([
 ]);
 
 /**
+ * Whether the server changes `job` no more. Two ends are not final: a later report of the agent
+ * replaces an `expired` the server wrote at the start deadline, which has no failure, and a
+ * `needsOnSiteRecovery` the agent reported, which is every one without the failure code
+ * `notHeldByAgent` (design 5.3, ADR-520 items 4 and 6).
+ */
+function isFinal({ state, failure }: Job): boolean {
+  if (state === 'expired') return failure !== undefined;
+  if (state === 'needsOnSiteRecovery') return failure?.code === 'notHeldByAgent';
+  return ENDED.has(state);
+}
+
+/**
  * How many reads of a completed job's result may find none stored before the view stops asking;
  * the agent uploads it after the job has ended (ADR-571).
  */
 const RESULT_READS = 15;
 /** The most characters of the result's JSON that are put into the page. */
 const SHOWN_CHARACTERS = 100_000;
+/** The most values of the result that are put into the page. */
+const SHOWN_VALUES = 200;
+/** How long a downloaded result stays in memory for the browser to save it. */
+const DOWNLOAD_KEPT_MS = 60_000;
 
 interface Result {
   text: string;
@@ -40,8 +55,8 @@ interface Result {
 }
 
 /**
- * One job (design 9.6): its state, read every two seconds until it has ended (see `Poller`), a
- * button that asks to cancel it, and the result of a completed job. Everything the server sends
+ * One job (design 9.6): its state, read every two seconds until the server changes it no more
+ * (see `Poller`), a button that asks to cancel it, and the result of a completed job. Everything the server sends
  * is put into the page as text. Fires `ngr-signed-out` when the server answers that there is no
  * session. With `takefocus` the heading has the focus when the view appears.
  */
@@ -100,6 +115,8 @@ class NgrJobView extends LitElement {
     result: { state: true },
     resultMessage: { state: true },
     resultGivenUp: { state: true },
+    downloading: { state: true },
+    downloadMessage: { state: true },
   };
 
   declare jobId: string;
@@ -113,6 +130,8 @@ class NgrJobView extends LitElement {
   declare private result: Result | null;
   declare private resultMessage: string;
   declare private resultGivenUp: boolean;
+  declare private downloading: boolean;
+  declare private downloadMessage: string;
 
   private resultReads = 0;
   private readonly poller: Poller;
@@ -129,6 +148,8 @@ class NgrJobView extends LitElement {
     this.result = null;
     this.resultMessage = '';
     this.resultGivenUp = false;
+    this.downloading = false;
+    this.downloadMessage = '';
     this.poller = new Poller(this, (stale) => this.read(stale));
   }
 
@@ -140,13 +161,13 @@ class NgrJobView extends LitElement {
     this.dispatchEvent(new CustomEvent('ngr-signed-out'));
   }
 
-  /** One poll: the job while it has not ended, then the result of a completed one. */
+  /** One poll: the job while it can still change, then the result of a completed one. */
   private async read(stale: () => boolean): Promise<boolean> {
     if (!JOB_ID.test(this.jobId)) {
       this.readFailure = 'This address names no job.';
       return false;
     }
-    if (this.current === null || !ENDED.has(this.current.state)) {
+    if (this.current === null || !isFinal(this.current)) {
       const answer = await readJob(this.jobId);
       if (stale()) return false;
       if (answer.kind === 'signedOut') {
@@ -162,7 +183,7 @@ class NgrJobView extends LitElement {
         return true;
       }
       this.show(answer.job);
-      if (!ENDED.has(answer.job.state)) return true;
+      if (!isFinal(answer.job)) return true;
     }
     if (this.current?.state !== 'completed' || this.result !== null) return false;
     return this.readResult(stale);
@@ -237,6 +258,33 @@ class NgrJobView extends LitElement {
     this.poller.resume();
   }
 
+  /** Reads the result again and hands it to the browser to save, as a file of this page's own. */
+  private async download(): Promise<void> {
+    if (this.downloading) return;
+    this.downloading = true;
+    this.downloadMessage = '';
+    const answer = await jobResult(this.jobId);
+    this.downloading = false;
+    if (!this.isConnected) return;
+    switch (answer.kind) {
+      case 'signedOut':
+        this.signedOut();
+        break;
+      case 'failed':
+        this.downloadMessage = failureMessage('Downloading the result', answer);
+        break;
+      case 'result': {
+        const url = URL.createObjectURL(answer.file);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'result.json';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_KEPT_MS);
+        break;
+      }
+    }
+  }
+
   private details(job: Job): TemplateResult {
     const { failure, progressPermille } = job;
     return html`
@@ -296,7 +344,7 @@ class NgrJobView extends LitElement {
             </tr>
           </thead>
           <tbody>
-            ${values.map(
+            ${values.slice(0, SHOWN_VALUES).map(
               ({ place, type, text, ascii }) => html`<tr>
                 <th scope="row">${place}</th>
                 <td>${type}</td>
@@ -307,6 +355,9 @@ class NgrJobView extends LitElement {
           </tbody>
         </table>
       </div>
+      ${values.length > SHOWN_VALUES
+        ? html`<p>${values.length - SHOWN_VALUES} more values; download the result for all.</p>`
+        : ''}
     `;
   }
 
@@ -332,7 +383,14 @@ class NgrJobView extends LitElement {
                 ? html`<p>Only the beginning is shown; download the result for the rest.</p>`
                 : ''}
             </details>
-            <p><a href=${resultPath(this.jobId)} download="result.json">Download the result</a></p>`}
+            <p class="error" role="alert">${this.downloadMessage}</p>
+            <button
+              type="button"
+              aria-disabled=${this.downloading ? 'true' : 'false'}
+              @click=${() => void this.download()}
+            >
+              Download the result
+            </button>`}
     `;
   }
 
@@ -343,9 +401,11 @@ class NgrJobView extends LitElement {
       <h2 tabindex="-1">Job</h2>
       <p class="error" role="alert">${this.readFailure}</p>
       ${job === null ? '' : this.details(job)}
+      <p role="status">
+        ${this.poller.idle ? 'Updates stopped after 15 minutes without input.' : ''}
+      </p>
       ${this.poller.idle
-        ? html`<p role="status">Updates stopped after 15 minutes without input.</p>
-            <button type="button" @click=${() => this.poller.resume()}>Resume</button>`
+        ? html`<button type="button" @click=${() => this.poller.resume()}>Resume</button>`
         : ''}
       <p class="error" role="alert">${this.cancelMessage}</p>
       ${job === null ? '' : this.cancelButton(job)} ${this.resultSection()}

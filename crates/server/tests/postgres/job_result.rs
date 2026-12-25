@@ -3,12 +3,14 @@
 
 use ngr_server_harness::http::{Reply, exchange};
 use serde_json::json;
+use server::storage::{MultipartStore, ObjectKey};
+use server::uploads::MAX_RESULT_SIZE;
 
 use crate::comm_log_uploads::{Who, raw_get, who};
 use crate::job_read::{OTHER_TENANT, allow, exec, headers, other_tenant, path};
 use crate::redeem::{capture, json};
 use crate::storage::put_answer;
-use crate::uploads::{Fx, With, decl, sha_of};
+use crate::uploads::{Fail, Fx, With, decl, sha_of};
 
 const UNKNOWN: &str = "00000000-0000-7000-8000-000000000000";
 
@@ -74,6 +76,10 @@ async fn a_listed_operator_reads_the_bytes_the_agent_uploaded() {
     assert_eq!(r.header("content-type"), Some("application/json"));
     assert_eq!(r.header("cache-control"), Some("no-store"));
     assert_eq!(r.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(
+        r.header("content-security-policy"),
+        Some("default-src 'none'; sandbox")
+    );
     let length = bytes.len().to_string();
     assert_eq!(r.header("content-length"), Some(length.as_str()));
     assert_eq!(fx.sql("SELECT count(*) FROM audit_log").await, audits);
@@ -227,7 +233,7 @@ async fn a_result_over_the_bound_is_refused_without_reading_the_store() {
     let fx = Fx::new(With::Fake).await;
     let rita = reader(&fx).await;
     let job = fx.job().await;
-    let over = i64::try_from(server::job_results::MAX_BYTES).unwrap() + 1;
+    let over = i64::try_from(MAX_RESULT_SIZE).unwrap() + 1;
     fx.row(&job, 1, "result", over, "finished", 5 * 1024 * 1024)
         .await;
     let r = result(&fx, &rita, &job).await;
@@ -272,5 +278,76 @@ async fn a_read_beyond_the_ones_in_memory_is_told_to_come_back() {
     assert_eq!((first.status, second.status), (200, 200));
     // Their slots are free again.
     assert_eq!(result(&fx, &rita, &job).await.status, 200);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn the_result_of_a_revoked_agents_job_stays_readable() {
+    let fx = Fx::new(With::Real).await;
+    let rita = reader(&fx).await;
+    let job = fx.job().await;
+    upload(&fx, &job, "result", b"{}").await;
+    exec(
+        &fx.u,
+        format!(
+            "UPDATE agents SET revoked_at = now() WHERE id = '{}'",
+            fx.u.id
+        ),
+    )
+    .await;
+    let r = result(&fx, &rita, &job).await;
+    assert_eq!((r.status, r.body.as_str()), (200, "{}"), "{}", r.head);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn a_finished_result_the_store_no_longer_holds_is_500() {
+    let (log, _guard) = capture();
+    let fx = Fx::new(With::Real).await;
+    let rita = reader(&fx).await;
+    let job = fx.job().await;
+    upload(&fx, &job, "result", b"{}").await;
+    let key = fx.sql("SELECT storage_key FROM job_objects").await;
+    fx.wrap
+        .delete(&ObjectKey::parse(&key).unwrap())
+        .await
+        .unwrap();
+    let r = result(&fx, &rita, &job).await;
+    assert_eq!(r.status, 500, "{} {}", r.head, r.body);
+    let text = log.text();
+    assert!(
+        text.lines().any(|line| line.contains("job result:")
+            && line.contains("does not hold the recorded result")
+            && line.contains("no such object")),
+        "{text}"
+    );
+    fx.finish().await;
+}
+
+/// More failed reads than run at once leave every slot free.
+#[tokio::test]
+async fn a_failed_read_gives_its_slot_back() {
+    let fx = Fx::new(With::Real).await;
+    let rita = reader(&fx).await;
+    let job = fx.job().await;
+    upload(&fx, &job, "result", b"{}").await;
+    fx.wrap.fail_get(Some(Fail::Io));
+    for _ in 0..=server::job_results::MAX_CONCURRENT {
+        let r = result(&fx, &rita, &job).await;
+        assert_eq!(r.status, 503, "{} {}", r.head, r.body);
+        assert_eq!(r.header("retry-after"), None, "{}", r.head);
+    }
+    fx.wrap.fail_get(None);
+    assert_eq!(result(&fx, &rita, &job).await.status, 200);
+
+    // So does a read that ends in a mismatch.
+    exec(
+        &fx.u,
+        format!("UPDATE job_objects SET digest = '{}'", "0".repeat(64)),
+    )
+    .await;
+    for _ in 0..=server::job_results::MAX_CONCURRENT {
+        assert_eq!(result(&fx, &rita, &job).await.status, 500);
+    }
     fx.finish().await;
 }

@@ -19,7 +19,9 @@ use server::storage::{
     StoreFuture, UnfinishedUpload, UnfinishedUploads, Upload, UploadId,
 };
 use server::upload_cleanup::{Report, pass_for_test};
-use server::uploads::{BEGIN_PATH, Backend, MAX_SIZE, MAX_UPLOADS, PART_BYTES, Pause};
+use server::uploads::{
+    BEGIN_PATH, Backend, MAX_RESULT_SIZE, MAX_SIZE, MAX_UPLOADS, PART_BYTES, Pause,
+};
 use sha2::{Digest, Sha256};
 use shared_proto::{AgentId, INSTRUCTION_VERSION, JobId, JobInstruction, JobKind, VciId};
 use tokio::io::AsyncReadExt;
@@ -168,6 +170,8 @@ pub(crate) struct Wrap {
     complete_panics: std::sync::atomic::AtomicBool,
     /// Holds every `complete` before it answers.
     complete_hold: Mutex<Option<Arc<Hold>>>,
+    /// A failure of `get`.
+    get_fail: Mutex<Option<Fail>>,
     /// Holds every `get` before it reads.
     get_hold: Mutex<Option<Arc<Hold>>>,
     /// Holds every `list_parts` before it lists.
@@ -223,6 +227,10 @@ impl Wrap {
 
     pub(crate) fn fail_begin(&self, fail: Option<Fail>) {
         Wrap::set(&self.begin_fail, fail);
+    }
+
+    pub(crate) fn fail_get(&self, fail: Option<Fail>) {
+        Wrap::set(&self.get_fail, fail);
     }
 
     pub(crate) fn fail_put(&self, fail: Option<Fail>) {
@@ -378,6 +386,9 @@ impl MultipartStore for Wrap {
             let hold = self.get_hold.lock().unwrap().clone();
             if let Some(hold) = hold {
                 hold.wait().await;
+            }
+            if let Some(error) = Wrap::fail(&self.get_fail) {
+                return Err(error);
             }
             match &self.inner {
                 Some(inner) => inner.get(key).await,
@@ -1097,8 +1108,9 @@ async fn a_length_over_4_gib_is_413_after_the_shape_and_before_the_token() {
         let bad = body.replace("\"result\"", "\"nothing\"");
         assert_eq!(fx.begin_as(None, &bad).await.status, 400, "{size}");
     }
-    // Exactly 4 GiB is not over: it reaches the token.
-    let r = fx.begin_as(None, &result_of(&job, 4_294_967_296)).await;
+    // Exactly 4 GiB is not over for a communication log: it reaches the token.
+    let whole = decl(&job, 1, "commLog", 4_294_967_296, &digest());
+    let r = fx.begin_as(None, &whole).await;
     assert_eq!(r.status, 401);
     assert_eq!(fx.sql("SELECT count(*) FROM job_objects").await, "0");
     fx.finish().await;
@@ -1767,7 +1779,9 @@ async fn the_declared_length_decides_the_part_count() {
     ];
     for (size, count) in cases {
         let job = fx.job().await;
-        let r = fx.begin(&result_of(&job, size)).await;
+        // A communication log, the kind whose limit is 4 GiB.
+        fx.comm_log_request(&job, 1, &fx.u.id, "requested").await;
+        let r = fx.begin(&decl(&job, 1, "commLog", size, &digest())).await;
         assert_eq!(r.status, 201, "{size}: {}", r.head);
         assert_eq!(json(&r)["partCount"], count, "{size}");
         // The row keeps the part size, whatever the setting is later.
@@ -5377,5 +5391,25 @@ async fn a_failed_abort_does_not_stop_the_cleanup() {
         .await
         .unwrap();
     assert_eq!((report.aborted, report.failed), (3, 0));
+    fx.finish().await;
+}
+
+/// A `result` over 64 MiB, which the result route could not serve, is refused at begin and
+/// starts nothing; a communication log of that length is not (ADR-571).
+#[tokio::test]
+async fn a_result_over_64_mib_is_413_at_begin() {
+    let fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    let over = fx.begin(&result_of(&job, MAX_RESULT_SIZE + 1)).await;
+    problem(&over, 413, "a result over the bound");
+    assert_eq!(fx.wrap.calls()[0], 0);
+    assert_eq!(fx.sql("SELECT count(*) FROM job_objects").await, "0");
+    let exact = fx.begin(&result_of(&job, MAX_RESULT_SIZE)).await;
+    assert_eq!(exact.status, 201, "{} {}", exact.head, exact.body);
+    fx.comm_log_request(&job, 1, &fx.u.id, "requested").await;
+    let log = fx
+        .begin(&decl(&job, 1, "commLog", MAX_RESULT_SIZE + 1, &digest()))
+        .await;
+    assert_eq!(log.status, 201, "{} {}", log.head, log.body);
     fx.finish().await;
 }

@@ -5,9 +5,10 @@
 //! (before routing), the method (405), the session layer (401, 503, 500), the job under the rule
 //! of `GET /api/v1/jobs/{jobId}` (ADR-567: the same 404 for every job the caller may not read),
 //! the job's finished result (404 `RESULT_NOT_AVAILABLE`), the recorded size (over
-//! [`MAX_BYTES`], 500), the object store (503), the reads that run at once (at most
-//! [`MAX_CONCURRENT`], else 503 with `Retry-After`), the object's read (503) and its length and
-//! SHA-256 against the row (500). Nothing is written.
+//! [`MAX_RESULT_SIZE`], which begin refuses, 500), the object store (503), the reads that run at
+//! once (at most [`MAX_CONCURRENT`], else 503 with `Retry-After`), the object's read (500 when
+//! the store holds no finished object under the key, else 503) and its length and SHA-256
+//! against the row (500). Nothing is written.
 //!
 //! The result is the one of the ownership generation that the job's stored instruction names;
 //! the job's state plays no part. The whole object is read and verified before the first byte of
@@ -35,23 +36,24 @@ use crate::health::may_log;
 use crate::jobs::{no_such_job, path_job_id, read_listed};
 use crate::operator_session::SessionOperator;
 use crate::problem::{Problem, database_failure};
-use crate::storage::{MultipartStore, ObjectKey};
+use crate::storage::{MultipartStore, ObjectKey, StoreError};
 use crate::uploads::{
-    Backend, FinishedObject, StoredInstruction, finished_result, parse_sha256,
+    Backend, FinishedObject, MAX_RESULT_SIZE, StoredInstruction, finished_result, parse_sha256,
     store_error_response, stored_instruction,
 };
 
 /// The route's path.
 pub const PATH: &str = "/api/v1/jobs/{jobId}/result";
-/// The largest result served, in bytes; exactly this many pass. It is the largest result the
-/// agent's upload ledger takes.
-pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// The most results held in memory at once; one more request is turned away with 503.
 pub const MAX_CONCURRENT: usize = 2;
 /// The `Retry-After` of the 503 for a read beyond [`MAX_CONCURRENT`], in seconds.
 pub const RETRY_AFTER_SECS: u64 = 5;
 /// A refusal reason, or a failure, is logged at most this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
+/// The answer's policy: a browser that opens the bytes as a page runs and loads nothing of them.
+const POLICY: &str = "default-src 'none'; sandbox";
+/// The spare room `read_to_end` asks for before each read, the one that finds the end included.
+const READ_SPARE: usize = 32;
 
 /// The route's state: the pool, the object store, the slots and the log gates of this router.
 #[derive(Clone)]
@@ -196,7 +198,7 @@ impl AsRef<[u8]> for Held {
 
 /// Reads the object, checks it against its row and answers with it.
 async fn serve(inner: &Inner, job: &str, object: FinishedObject) -> Response {
-    if object.size > MAX_BYTES {
+    if object.size > MAX_RESULT_SIZE {
         return inner.damaged(
             job,
             "the recorded result is too large to serve",
@@ -238,6 +240,14 @@ async fn serve(inner: &Inner, job: &str, object: FinishedObject) -> Response {
     };
     let body = match store.get(&key).await {
         Ok(body) => body,
+        // The row says the object is finished, so no later request can find it either.
+        Err(error @ (StoreError::NotFound | StoreError::NotFinished)) => {
+            return inner.damaged(
+                job,
+                "the store does not hold the recorded result",
+                &error.to_string(),
+            );
+        }
         Err(error) => {
             // The store's messages are fixed text: no key or URL.
             inner.warn(
@@ -250,7 +260,12 @@ async fn serve(inner: &Inner, job: &str, object: FinishedObject) -> Response {
         }
     };
     // One byte more than recorded shows an object that is longer than its row says.
-    let mut bytes = Vec::new();
+    let mut bytes = match usize::try_from(object.size) {
+        Ok(size) => Vec::with_capacity(size + READ_SPARE),
+        Err(error) => {
+            return inner.damaged(job, "the recorded size does not fit", &error.to_string());
+        }
+    };
     if let Err(error) = body
         .reader
         .take(object.size + 1)
@@ -277,12 +292,14 @@ async fn serve(inner: &Inner, job: &str, object: FinishedObject) -> Response {
         );
     }
     // Hashing up to 64 MiB is CPU work: off the runtime's threads.
+    // The slot goes with the buffer: a request dropped meanwhile does not free it while the
+    // task still holds the bytes.
     let hashed = tokio::task::spawn_blocking(move || {
         let hash: [u8; 32] = Sha256::digest(&bytes).into();
-        (bytes, hash)
+        (Held { bytes, _slot: slot }, hash)
     })
     .await;
-    let (bytes, hash) = match hashed {
+    let (held, hash) = match hashed {
         Ok(hashed) => hashed,
         Err(error) => {
             return inner.damaged(job, "the result could not be hashed", &error.to_string());
@@ -295,7 +312,7 @@ async fn serve(inner: &Inner, job: &str, object: FinishedObject) -> Response {
             "the SHA-256 differs",
         );
     }
-    let body = Body::from(Bytes::from_owner(Held { bytes, _slot: slot }));
+    let body = Body::from(Bytes::from_owner(held));
     let mut response = (StatusCode::OK, body).into_response();
     let headers = response.headers_mut();
     headers.insert(
@@ -303,5 +320,9 @@ async fn serve(inner: &Inner, job: &str, object: FinishedObject) -> Response {
         HeaderValue::from_static("application/json"),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(POLICY),
+    );
     response
 }

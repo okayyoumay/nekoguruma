@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-25
 **Status:** Accepted
-**Affects:** design 6.8; `api/openapi.yaml` (`GET /v1/jobs/{jobId}/result`); `crates/server` (`job_results`, `jobs`, `uploads`), `crates/server/docs/ngr-server.md`
+**Affects:** design 6.8; `api/openapi.yaml` (`GET /v1/jobs/{jobId}/result`, the upload begin); revises ADR-493 item 3; `crates/server` (`job_results`, `jobs`, `uploads`), `crates/server/docs/ngr-server.md`
 
 ## Context
 
@@ -26,10 +26,15 @@ The maintainer decided on 2026-12-25 items 1 and 2.
 5. **Verified whole, then sent.** The server reads the object into memory and compares its length
    and SHA-256 with the row before the first byte of the answer. A mismatch is 500 and the cause
    goes to the log.
-6. **Bounds.** A result over 64 MiB, the largest the agent's upload ledger takes, is 500 and is not
-   read. At most two results are held in memory at once, each from the store read until the
+   An object the store does not hold is 500 too, not the 503 of a store that fails: the row says
+   it is finished, so asking again finds nothing.
+6. **Bounds.** A `result` is at most 64 MiB, the largest the agent's upload ledger takes: the
+   upload begin refuses a longer declaration with the 413 of an object over its limit, and a row
+   that records more is 500 and is not read. A communication log keeps ADR-493's 4 GiB. At most two results are held in memory at once, each from the store read until the
    answer's bytes are dropped; one more request is 503 with `Retry-After`.
-7. **No `ETag`.** The answer is `no-store`, so a validator would have no cache to serve.
+7. **The bytes are not trusted as a page.** The answer carries
+   `Content-Security-Policy: default-src 'none'; sandbox`, beside the `nosniff` of every answer.
+8. **No `ETag`.** The answer is `no-store`, so a validator would have no cache to serve.
 
 Alternatives rejected:
 
@@ -45,6 +50,9 @@ Alternatives rejected:
 
 - A `completed` job can answer `RESULT_NOT_AVAILABLE` until the agent's upload finishes, which a
   client handles by asking again.
+- The shipped agent never declares a result over the bound. One that did would pass the entry
+  over and try it again at its back-off's pace, as for any 413 of begin (ADR-495); it would not
+  abandon it, which it does only for a proved 409.
 - A result costs its size in server memory while it is sent. A client that receives it slowly
   keeps one of the two reads for as long as its connection lasts.
 - The answer is the agent's run format, not a dataset. A reader of it depends on that format until

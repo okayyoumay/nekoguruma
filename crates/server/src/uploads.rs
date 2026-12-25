@@ -86,6 +86,9 @@ pub const MAX_UPLOADS: u32 = 8;
 
 /// The most an object may declare: 4 GiB.
 pub const MAX_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+/// The most a `result` may declare: 64 MiB, the largest the agent's upload ledger takes. The
+/// result route holds a result in memory, so begin refuses one it could not serve (ADR-571).
+pub const MAX_RESULT_SIZE: u64 = 64 * 1024 * 1024;
 /// The size of a part, which is the store's minimum part (ADR-493 item 3). A row keeps the size
 /// it was begun with.
 pub const PART_BYTES: u64 = 5 * 1024 * 1024;
@@ -1590,8 +1593,9 @@ impl<'de> Deserialize<'de> for Raw {
     }
 }
 
-/// What begin declares, judged for its shape. A length past [`MAX_SIZE`] is a shape that is
-/// valid: the caller answers it 413 once the whole shape has passed.
+/// What begin declares, judged for its shape. A length past its kind's limit ([`MAX_SIZE`], or
+/// [`MAX_RESULT_SIZE`] for a `result`) is a shape that is valid: the caller answers it 413 once
+/// the whole shape has passed.
 struct Declared {
     job_id: String,
     generation: u64,
@@ -1625,8 +1629,13 @@ fn shape(headers: &HeaderMap, body: &[u8]) -> Option<Declared> {
         "commLog" => "commLog",
         _ => return None,
     };
+    let limit = if kind == "result" {
+        MAX_RESULT_SIZE
+    } else {
+        MAX_SIZE
+    };
     let (size, over) = match raw.size_bytes? {
-        Number::Int(s) => (s, s > MAX_SIZE),
+        Number::Int(s) => (s, s > limit),
         Number::Huge => (u64::MAX, true),
         Number::Bad => return None,
     };
@@ -2421,16 +2430,16 @@ mod tests {
 
     const JOB: &str = "0192f3a4-5b6c-7d8e-8f90-123456789abc";
 
-    fn body(size: &str) -> String {
+    fn body(kind: &str, size: &str) -> String {
         format!(
-            r#"{{"jobId":"{JOB}","generation":1,"kind":"result","sizeBytes":{size},"sha256":"{}"}}"#,
+            r#"{{"jobId":"{JOB}","generation":1,"kind":"{kind}","sizeBytes":{size},"sha256":"{}"}}"#,
             "ab".repeat(32)
         )
     }
 
     #[test]
     fn a_number_past_u64_is_over_the_limit_and_not_malformed() {
-        let shaped = |size: &str| shape(&headers(), body(size).as_bytes());
+        let shaped = |size: &str| shape(&headers(), body("commLog", size).as_bytes());
         assert!(!shaped("4294967296").unwrap().over);
         assert!(shaped("4294967297").unwrap().over);
         assert!(shaped("18446744073709551615").unwrap().over);

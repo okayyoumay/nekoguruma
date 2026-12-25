@@ -83,7 +83,7 @@ two processes. A power cycle ends a hold.
 
 Every DiagnosticSessionControl request relocks security, including a restart of the active
 session, ends IO control as described under "IO control" below and forgets the started
-configured routines. A running download is interrupted (see below) by any session other than programming,
+configured routines as described under "Configured routines". A running download is interrupted (see below) by any session other than programming,
 and also by a restart of the programming session when the download was opened (or resumed)
 with `EcuConfig::require_security_access` set, since it then depends on the security access the
 relock takes away. A download opened with the flag unset keeps running across a restart of the
@@ -319,8 +319,11 @@ bytes; NRC 13), then:
 | 02 stopRoutine | NRC 24 unless the routine was started and not stopped since | nothing |
 | 03 requestRoutineResults | NRC 24 unless the routine was started (stopped or not) | `results` |
 
-What was started is forgotten on every session start, a restart of the active session included, on
-the S3 timeout and on a power cycle. A snapshot keeps it.
+A session start, a restart of the active session included, forgets a started routine that has a
+`security_level`, since security is relocked, and one whose `session` is not the session started
+(ISO 14229-1 (2026) 9.2.1). A started routine without a `security_level` therefore stays started
+across a restart of its non-default session. The default session, which the S3 timeout and a power
+cycle also lead to, forgets every one. A snapshot keeps what is started.
 
 ## Interruption and resume
 
@@ -338,7 +341,7 @@ directly.
 `SimEcu::snapshot()` records the whole ECU as an `EcuSnapshot` (serde), and
 `SimEcu::restore(snapshot, clock, elapsed)` rebuilds it on another clock, as it was `elapsed`
 after the snapshot: running timers have that much less to go, and one that has run out takes
-effect at once. It refuses (`InvalidSnapshot`) a snapshot that holds IO control outside the extended session, of a DID the configuration does not declare as an IO control item, or of another length than its item, a started routine that the configuration does not declare for the session, and one whose download, image and block
+effect at once. It refuses (`InvalidSnapshot`) a snapshot that holds IO control outside the extended session, of a DID the configuration does not declare as an IO control item, or of another length than its item, a started routine that the configuration does not declare for the session or that has a `security_level` while security is locked, and one whose download, image and block
 numbers contradict each other or exceed the flash window, which the ECU itself never produces. The snapshot holds the configuration, so a value written to a configured DID and the key mask survive with it, and the IO control in force (above), so it goes on as the session does. `sim-vci` uses this to keep the ECU across worker processes (ADR-241). The `persist` module holds the files that start an ECU, shared by `sim-vci` and `ngr-stand-in-ecu`: `read_ecu_config` reads and checks a JSON `EcuConfig`, `default_ecu_config` is the configuration used when none is given, and `load_ecu_state` and `save_ecu_state` read and write the state file (postcard, a version number first, the snapshot, and the wall-clock time of the write, which counts against the ECU's timers when the next process reads it). A state file is written through a temporary file renamed over it, and one of another version is refused.
 
 ## Fault injection

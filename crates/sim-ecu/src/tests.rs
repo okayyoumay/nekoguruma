@@ -3986,6 +3986,28 @@ fn a_session_start_or_a_power_cycle_forgets_a_started_routine() {
 }
 
 #[test]
+fn an_unsecured_routine_stays_started_only_across_a_restart_of_its_session() {
+    let started = || {
+        let mut config = routines_config();
+        config.routines[0].security_level = None;
+        let mut ecu = SimEcu::new(config);
+        enter(&mut ecu, Session::Extended);
+        assert_eq!(ecu.request(&START), pos(&[0x71, 0x01, 0x02, 0x10]));
+        ecu
+    };
+    let mut ecu = started();
+    enter(&mut ecu, Session::Extended);
+    assert_eq!(ecu.request(&STOP), pos(&[0x71, 0x02, 0x02, 0x10]));
+
+    for other in [Session::Default, Session::Programming] {
+        let mut ecu = started();
+        enter(&mut ecu, other);
+        enter(&mut ecu, Session::Extended);
+        assert_eq!(ecu.request(&RESULTS), neg(0x31, Nrc::RequestSequenceError));
+    }
+}
+
+#[test]
 fn a_configured_routine_checks_session_security_sub_function_and_length() {
     let mut ecu = SimEcu::new(routines_config());
     assert_eq!(ecu.request(&START), neg(0x31, Nrc::RequestOutOfRange));
@@ -4060,4 +4082,10 @@ fn restore_keeps_a_started_routine_and_refuses_one_the_session_does_not_have() {
     let changed: EcuSnapshot = serde_json::from_value(json).expect("deserializes");
     SimEcu::restore(changed, ManualClock::default(), Duration::ZERO)
         .expect_err("a started routine the configuration does not declare");
+
+    let mut json = serde_json::to_value(&snapshot).expect("serializes");
+    json["security_unlocked"] = serde_json::json!(false);
+    let locked: EcuSnapshot = serde_json::from_value(json).expect("deserializes");
+    SimEcu::restore(locked, ManualClock::default(), Duration::ZERO)
+        .expect_err("a started secured routine while security is locked");
 }

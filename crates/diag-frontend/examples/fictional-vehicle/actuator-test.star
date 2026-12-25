@@ -9,6 +9,7 @@
 # The control of the fan and the run of the routine are each one uninterruptible section, so a
 # cancel is held until the fan is back with the engine controller and the routine is over, and
 # every failure the procedure handles returns the control or stops the routine before it fails.
+# When the engine controller refuses that, the default session ends both (README 6.3).
 
 KEY_MASK = 0x5A5A5A5A
 SEED_LENGTH = 6  # the positive response: SID, the level and the four-byte seed
@@ -20,8 +21,14 @@ RUNNING = 0x01
 COMPLETED = 0x02
 POLLS = 20
 
+def end_in_default_session():
+    diag.request(0x10, {"sub": 0x01})
+
 def return_fan():
-    return diag.request(0x2F, {"did": 0x1100, "control": 0x00, "mask": BOTH_FIELDS})
+    returned = diag.request(0x2F, {"did": 0x1100, "control": 0x00, "mask": BOTH_FIELDS})
+    if not returned["ok"]:
+        end_in_default_session()
+    return returned["ok"]
 
 # @section uninterruptible expected=4000
 def fan_test():
@@ -30,11 +37,12 @@ def fan_test():
         return_fan()
         diag.fail("FAN_ADJUST", "the engine controller refused control of the cooling fan")
     diag.wait(3000)
-    if not return_fan()["ok"]:
+    if not return_fan():
         diag.fail("FAN_RETURN", "the cooling fan was not returned to the engine controller")
 
 def stop_purge():
-    diag.routine(0x0210, 0x02, {})
+    if not diag.routine(0x0210, 0x02, {})["ok"]:
+        end_in_default_session()
 
 # @section uninterruptible expected=12000
 def purge_test():
@@ -54,7 +62,8 @@ def purge_test():
         if state != RUNNING:
             stop_purge()
             diag.fail("PURGE_ABORTED", "the purge valve test did not complete")
-        diag.wait(500)
+        if attempt + 1 < POLLS:
+            diag.wait(500)
     stop_purge()
     diag.fail("PURGE_TIMEOUT", "the purge valve test was still running after the last poll")
 

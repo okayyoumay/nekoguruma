@@ -246,6 +246,8 @@ Control returns to the engine controller:
 | `FF00` | eraseMemory | start | programming | level 1 | |
 | `FF01` | checkProgrammingDependencies | start | programming | none | 1 byte: 0 image correct, else incorrect |
 
+A running `0210` also ends when the engine controller returns to the default session.
+
 | DTC | Meaning |
 |---|---|
 | `P0117-00` | Coolant temperature sensor signal below its range |
@@ -429,7 +431,7 @@ in it (`0x34` first behind the locked gateway), not with the `0x11` of section 4
 `sim/ecm.json` configures the IO control items `1100` to `1102` of section 6.3, with the same
 security level and time limits, at rest (fan off, idle speed target 800 rpm, pump relay off), and
 the routine `0210`, whose results report it completed. The simulator refuses its start with NRC
-`0x83` when the configuration's `engine_running` is set, which the file leaves unset; that flag is
+`0x83` when the configuration's `engine_running` is set, which the file sets to false; that flag is
 separate from the value of DID `1006`. With the gateway locked the engine controller answers
 `0x2F` and `0x31` with NRC `0x34`.
 
@@ -541,18 +543,20 @@ variants); the gateway's authentication (section 5) is a prerequisite it does no
 2. Unlock security level 1 with the raw `0x27` requests of `write-coding.star` (`SECURITY`).
 3. Adjust the cooling fan (`1100`, enable mask `C0`) to 80 % with the relay on, wait 3 s and
    return control to the engine controller (mask `C0`). A refused adjustment returns control
-   and ends as `FAN_ADJUST`; a refused return ends as `FAN_RETURN`.
+   and ends as `FAN_ADJUST`; a refused return ends as `FAN_RETURN`. After a refused return the
+   procedure opens the default session, which ends the control (section 6.3), before it fails.
 4. Start the purge valve test (`0210`, 5 s) and request its results up to 20 times, 500 ms
    apart, until they report it completed. A refused start (`PURGE_START`), results that cannot
    be read (`PURGE_RESULTS`), a state that is neither running nor completed (`PURGE_ABORTED`)
    and a test still running after the last request (`PURGE_TIMEOUT`) each stop the routine before
-   the procedure fails.
+   the procedure fails. A refused stop is followed by the default session, which ends the routine
+   (section 6.3).
 
 Step 3 and step 4 are each one `# @section uninterruptible` function, so a cancel is held until
-control is returned and until the routine is over. A failure the procedure does not handle (a lost
-answer, a crash of the agent or the worker) ends the job without returning control or stopping the
-routine: the engine controller's own conditions (section 6.3) then end the control, and the agent
-neither returns it nor enforces the time limit.
+control is returned and until the routine is over. A crash of the agent or the worker, or a lost
+answer, inside either section ends the job without returning control or stopping the routine: the
+engine controller's own conditions (section 6.3) then end the control, and the agent neither
+returns it nor enforces the time limit. Outside them a job can be resumed (design 5.1, ADR-513).
 
 `crates/diag-frontend/tests/fictional_vehicle.rs` converts it for both variants, dry-runs the
 successful path and each failure, and runs its requests against `sim-ecu`.

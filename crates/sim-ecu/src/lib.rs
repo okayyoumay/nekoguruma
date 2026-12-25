@@ -741,7 +741,7 @@ struct HeldIo {
     secured: bool,
 }
 
-/// A configured routine started since the session began.
+/// A configured routine that was started and that no session start has forgotten since.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct StartedRoutine {
     rid: u16,
@@ -789,7 +789,7 @@ pub struct SimEcu {
     image: Vec<u8>,
     /// The IO control items a tester controls now, one entry per DID.
     io_controls: Vec<IoControl>,
-    /// The configured routines started since the session began, one entry per identifier.
+    /// The configured routines that are started, one entry per identifier.
     routines: Vec<StartedRoutine>,
     /// Set by `drop_at_block` and [`Fault::PowerLoss`]: the ECU answers nothing until
     /// [`SimEcu::reconnect`].
@@ -914,13 +914,16 @@ impl EcuSnapshot {
             }
         }
         for started in &self.routines {
-            let in_session = self
+            let Some(routine) = self
                 .config
                 .routines
                 .iter()
-                .any(|r| r.rid == started.rid && r.session == self.session);
-            if !in_session {
+                .find(|r| r.rid == started.rid && r.session == self.session)
+            else {
                 return invalid("a started routine the session does not have");
+            };
+            if routine.security_level.is_some() && !self.security_unlocked {
+                return invalid("a started secured routine while security is locked");
             }
         }
         Ok(())
@@ -1585,15 +1588,22 @@ impl SimEcu {
     }
 
     /// What every start of a session does, a restart of the active one included (clause 9.2.1):
-    /// the configured routines are no longer started;
-    /// security is relocked, which ends the IO controls that needed it; the other IO controls
+    /// security is relocked, which ends the IO controls that needed it and forgets the started
+    /// routines that did; a started routine that needed none stays only when the session is the
+    /// one it exists in and is not the default one; the other IO controls
     /// go on only in the extended session, the one that has the service; and a running download
     /// stops when the new session does not support it, or when it was opened behind the
     /// security access the relock takes away.
     fn enter_session(&mut self, target: Session) {
         self.security_unlocked = false;
         self.pending_seed = None;
-        self.routines.clear();
+        let routines = &self.config.routines;
+        self.routines.retain(|started| {
+            target != Session::Default
+                && routines.iter().any(|r| {
+                    r.rid == started.rid && r.session == target && r.security_level.is_none()
+                })
+        });
         if target == Session::Extended {
             self.io_controls.retain(|control| !control.held.secured);
         } else {

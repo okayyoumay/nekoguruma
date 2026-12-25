@@ -1337,6 +1337,20 @@ fn both_ecm_variants_declare_the_io_control_items_the_routine_and_the_actuator_t
             let mut message = vec![request.sid()];
             message.extend(encode_request(&request, &values).expect("the request encodes"));
             assert_eq!(message[..4], [0x31, sub, 0x02, 0x10], "{variant} {name}");
+            // The simulator runs the routine on the terms the definition states.
+            let simulated = sim
+                .routines
+                .iter()
+                .find(|routine| routine.rid == 0x0210)
+                .expect("the sim file has no routine 0210");
+            assert_eq!(
+                (simulated.session.code(), simulated.security_level),
+                (
+                    service.required_session(),
+                    Some(service.required_security_level())
+                ),
+                "{variant} {name}"
+            );
         }
     }
 }
@@ -1439,6 +1453,7 @@ const RETURN_FAN: [u8; 5] = [0x2F, 0x11, 0x00, 0x00, 0xC0];
 const START_PURGE: [u8; 5] = [0x31, 0x01, 0x02, 0x10, 5];
 const STOP_PURGE: [u8; 4] = [0x31, 0x02, 0x02, 0x10];
 const PURGE_RESULTS: [u8; 4] = [0x31, 0x03, 0x02, 0x10];
+const DEFAULT_SESSION: [u8; 2] = [0x10, 0x01];
 
 /// The answers a dry run of the actuator test is scripted with, one list per service name, each
 /// repeating its last answer.
@@ -1472,6 +1487,7 @@ impl ActuatorAnswers {
     fn run(&self, variant: &str) -> DryRunReport {
         let mut script = Script::new()
             .response("extendedSession", self.session.clone())
+            .response("defaultSession", vec![0x50, 0x01, 0x00, 0x32, 0x01, 0xF4])
             .response("requestSeed", self.seed.clone())
             .response("sendKey", self.key.clone())
             .response("coolingFan.adjust", self.adjust.clone())
@@ -1586,7 +1602,16 @@ fn a_refused_fan_step_returns_control_before_the_actuator_test_fails() {
         assert_eq!(failed_with(&report), "FAN_RETURN", "{variant}");
         assert_eq!(
             sent(&report),
-            after_unlock(&[&ADJUST_FAN, &RETURN_FAN]),
+            after_unlock(&[&ADJUST_FAN, &RETURN_FAN, &DEFAULT_SESSION]),
+            "{variant}"
+        );
+
+        answers.adjust = negative(0x2F, 0x22);
+        let report = answers.run(variant);
+        assert_eq!(failed_with(&report), "FAN_ADJUST", "{variant}");
+        assert_eq!(
+            sent(&report),
+            after_unlock(&[&ADJUST_FAN, &RETURN_FAN, &DEFAULT_SESSION]),
             "{variant}"
         );
     }
@@ -1595,47 +1620,75 @@ fn a_refused_fan_step_returns_control_before_the_actuator_test_fails() {
 #[test]
 fn each_failure_of_the_routine_stops_it_before_the_actuator_test_fails() {
     for variant in ECM_VARIANTS {
-        let mut answers = ActuatorAnswers::accepted();
-        answers.start = negative(0x31, 0x83);
-        let report = answers.run(variant);
-        assert_eq!(failed_with(&report), "PURGE_START", "{variant}");
-        assert_eq!(
-            sent(&report),
-            after_unlock(&[&ADJUST_FAN, &RETURN_FAN, &START_PURGE, &STOP_PURGE]),
-            "{variant}"
-        );
-
-        for (results, code) in [
-            (negative(0x31, 0x22), "PURGE_RESULTS"),
-            (vec![0x71, 0x03, 0x02, 0x10], "PURGE_RESULTS"),
-            (purge_state(0x00), "PURGE_ABORTED"),
-            (purge_state(0x03), "PURGE_ABORTED"),
+        // A refused stop is followed by the default session, which ends the routine.
+        for (stop, fallback) in [
+            (ActuatorAnswers::accepted().stop, None),
+            (negative(0x31, 0x22), Some(&DEFAULT_SESSION[..])),
         ] {
-            let mut answers = ActuatorAnswers::accepted();
-            answers.results = vec![results.clone()];
+            let accepted = || {
+                let mut answers = ActuatorAnswers::accepted();
+                answers.stop = stop.clone();
+                answers
+            };
+            let stopped = |mut requests: Vec<Vec<u8>>| {
+                requests.push(STOP_PURGE.to_vec());
+                requests.extend(fallback.map(<[u8]>::to_vec));
+                requests
+            };
+
+            let mut answers = accepted();
+            answers.start = negative(0x31, 0x83);
             let report = answers.run(variant);
-            assert_eq!(failed_with(&report), code, "{variant} {results:02X?}");
+            assert_eq!(failed_with(&report), "PURGE_START", "{variant}");
             assert_eq!(
                 sent(&report),
-                after_unlock(&[
-                    &ADJUST_FAN,
-                    &RETURN_FAN,
-                    &START_PURGE,
-                    &PURGE_RESULTS,
-                    &STOP_PURGE
-                ]),
-                "{variant} {results:02X?}"
+                stopped(after_unlock(&[&ADJUST_FAN, &RETURN_FAN, &START_PURGE])),
+                "{variant}"
             );
-        }
 
-        let mut answers = ActuatorAnswers::accepted();
-        answers.results = vec![purge_state(0x01)];
-        let report = answers.run(variant);
-        assert_eq!(failed_with(&report), "PURGE_TIMEOUT", "{variant}");
-        let mut expected = after_unlock(&[&ADJUST_FAN, &RETURN_FAN, &START_PURGE]);
-        expected.extend(std::iter::repeat_n(PURGE_RESULTS.to_vec(), 20));
-        expected.push(STOP_PURGE.to_vec());
-        assert_eq!(sent(&report), expected, "{variant}");
+            for (results, code) in [
+                (negative(0x31, 0x22), "PURGE_RESULTS"),
+                (vec![0x71, 0x03, 0x02, 0x10], "PURGE_RESULTS"),
+                (purge_state(0x00), "PURGE_ABORTED"),
+                (purge_state(0x03), "PURGE_ABORTED"),
+            ] {
+                let mut answers = accepted();
+                answers.results = vec![results.clone()];
+                let report = answers.run(variant);
+                assert_eq!(failed_with(&report), code, "{variant} {results:02X?}");
+                assert_eq!(
+                    sent(&report),
+                    stopped(after_unlock(&[
+                        &ADJUST_FAN,
+                        &RETURN_FAN,
+                        &START_PURGE,
+                        &PURGE_RESULTS
+                    ])),
+                    "{variant} {results:02X?}"
+                );
+            }
+
+            let mut answers = accepted();
+            answers.results = vec![purge_state(0x01)];
+            let report = answers.run(variant);
+            assert_eq!(failed_with(&report), "PURGE_TIMEOUT", "{variant}");
+            let mut expected = after_unlock(&[&ADJUST_FAN, &RETURN_FAN, &START_PURGE]);
+            expected.extend(std::iter::repeat_n(PURGE_RESULTS.to_vec(), 20));
+            assert_eq!(sent(&report), stopped(expected), "{variant}");
+            // The test waits between two requests for the results and not after the last.
+            let polled: Vec<_> = report
+                .events
+                .iter()
+                .skip_while(|event| {
+                    !matches!(event, DryRunEvent::Request { request, .. } if request == &PURGE_RESULTS)
+                })
+                .collect();
+            let waits = polled
+                .iter()
+                .filter(|event| matches!(event, DryRunEvent::Wait { .. }))
+                .count();
+            assert_eq!(waits, 19, "{variant}");
+        }
     }
 }
 
@@ -1657,6 +1710,15 @@ fn a_cancel_is_held_while_the_fan_is_controlled_and_the_routine_runs() {
             }
         }
         assert!(actuator_steps > 0, "{variant}");
+        // Only the session change that opens the test is outside a section: the fallback to
+        // the default session is held like the request it follows.
+        let interruptible_sessions = program
+            .code
+            .iter()
+            .zip(&held)
+            .filter(|(op, held)| matches!(op, Op::ServiceRequest { service: 0x10 }) && !**held)
+            .count();
+        assert_eq!(interruptible_sessions, 1, "{variant}");
     }
 }
 

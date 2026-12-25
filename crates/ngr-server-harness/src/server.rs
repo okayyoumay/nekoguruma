@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::make_owner_only;
 use crate::ports::{PORT_ATTEMPTS, free_port, log_shows_lost_port};
 use crate::postgres::TestPostgres;
 use crate::process::{log_tail, wait_output};
@@ -74,14 +75,8 @@ impl ServerBinary {
                     self.object_server.display()
                 )
             });
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                for path in [target.as_path(), dir] {
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-                        .unwrap_or_else(|e| panic!("make {} owner-only: {e}", path.display()));
-                }
-            }
+            make_owner_only(&target);
+            make_owner_only(dir);
         }
         target
     }
@@ -94,13 +89,8 @@ impl ServerBinary {
     pub fn object_server_table(&self, dir: &Path, http_port: Option<u16>) -> String {
         let credentials = dir.join("credentials");
         std::fs::create_dir_all(&credentials).expect("a credentials directory");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Owner-only whatever the umask: the server refuses a group-writable directory.
-            std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o700))
-                .expect("make the credentials directory owner-only");
-        }
+        // Owner-only whatever the umask: the server refuses a group-writable directory.
+        make_owner_only(&credentials);
         format!(
             "[object_server]\nbinary = '{}'\ndata_dir = '{}'\ncredentials_dir = '{}'\nport = {}\n",
             self.object_server_copy(dir).display(),
@@ -304,7 +294,8 @@ impl ServerBinary {
     }
 
     /// Issues an agent registration code for the agent key whose fingerprint is `agent_key`
-    /// (64 hex digits), owned by the operator `owner` and naming the agent `name`, through
+    /// (64 hex digits), owned by the operator whose subject (a local user's name) is `owner` and
+    /// naming the agent `name`, through
     /// `ngr-server registration-code` on the configuration `config`. Panics, with the
     /// command's error output, unless it succeeds.
     pub fn registration_code(

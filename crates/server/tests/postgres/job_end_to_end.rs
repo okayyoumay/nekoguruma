@@ -35,8 +35,6 @@
 //! The ECU's state is kept in a file, since each job launches a worker of its own.
 
 use std::net::Ipv4Addr;
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -45,7 +43,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use diag_ir::{Value, VmState};
+use ngr_server_harness::agent::{self, Layout};
 use ngr_server_harness::http::{document_name, post_job, put_document};
+use ngr_server_harness::sim_worker;
 use server::Server;
 use server::config::Http;
 use server::job_queue::Settings;
@@ -65,8 +65,6 @@ use crate::uploads::hex;
 
 #[path = "../../../j2534-0404-service/tests/common/fictional_ecm.rs"]
 mod fictional_ecm;
-#[path = "../../../j2534-0404-service/tests/common/sim_worker.rs"]
-mod sim_worker;
 
 /// The longest the test waits for one step.
 const LIMIT: Duration = Duration::from_secs(60);
@@ -80,9 +78,7 @@ const CODING_AFTER: [u8; 7] = [0x62, 0x01, 0x20, 0x00, 0x03, 0x03, 0x20];
 /// The simulator's surroundings and the agent's executable, in a directory of their own.
 struct Sim {
     root: tempfile::TempDir,
-    agent_exe: PathBuf,
-    definitions: PathBuf,
-    config: PathBuf,
+    layout: Layout,
 }
 
 impl Sim {
@@ -101,37 +97,20 @@ impl Sim {
         .await
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let bin = root.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let agent_exe = bin.join(format!("ngr-agent{}", std::env::consts::EXE_SUFFIX));
-        if std::fs::hard_link(&agent, &agent_exe).is_err() {
-            std::fs::copy(&agent, &agent_exe).unwrap();
-        }
-        let abi = worker_host::abi::detect_file(&sim_vci).expect("sim-vci has a known ABI");
-        sim_worker::install_worker(&service, &bin.join("workers"), abi.name());
-        let definitions = root.path().join("definitions");
-        std::fs::create_dir_all(&definitions).unwrap();
-        j2534_0404_mock::write_definition(&definitions, LIBRARY_NAME, &sim_vci).unwrap();
-        std::fs::create_dir_all(root.path().join("control")).unwrap();
-        let config = root.path().join("sim-vci.toml");
-        std::fs::write(&config, "").unwrap();
-        Sim {
-            root,
-            agent_exe,
-            definitions,
-            config,
-        }
+        let layout = Layout::new(root.path(), &agent, &service, &sim_vci);
+        j2534_0404_mock::write_definition(&layout.definitions, LIBRARY_NAME, &sim_vci).unwrap();
+        Sim { root, layout }
     }
 
     fn control_dir(&self) -> PathBuf {
-        self.root.path().join("control")
+        self.layout.control_dir.clone()
     }
 
     /// Has the agent log when each control channel attempt begins and how long it waits after a
     /// failed one, which its default level leaves out.
     fn log_attempts(&self) {
         std::fs::write(
-            &self.config,
+            &self.layout.config,
             "[config.agent.logging]\nlevel = \"info,agent::control=debug\"\n",
         )
         .unwrap();
@@ -241,15 +220,7 @@ impl Lab {
             .await
             .unwrap();
         env.install(server.addr.port());
-        let args: Vec<String> = [
-            "register",
-            "--mode",
-            "user",
-            "--server-key",
-            &issued.server_key_id,
-        ]
-        .map(str::to_owned)
-        .to_vec();
+        let args = agent::register_args(&issued.server_key_id);
         let output = run(env.command(&args), issued.code.as_str().to_owned()).await;
         assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
         let agent_id = world.sql("SELECT id::text FROM agents").await;
@@ -276,58 +247,29 @@ impl Lab {
 
     /// Starts `ngr-agent connect` from the copy beside the workers, with the simulator's files in
     /// its environment (and so its worker's), its log going to a file for a failure's message.
-    #[cfg_attr(
-        target_os = "linux",
-        expect(
-            unsafe_code,
-            reason = "`pre_exec` asks the kernel to kill the agent when the test process ends (ADR-502)"
-        )
-    )]
     fn start_agent(&self, sim: &Sim) -> Agent {
         let log = self.env.home.path().join("connect.log");
         let stderr = std::fs::File::create(&log).unwrap();
-        let args: Vec<String> = ["connect", "--mode", "user"].map(str::to_owned).to_vec();
-        let mut command = self.env.command_with(&sim.agent_exe, &args);
+        let mut command = self.env.command_with(
+            &sim.layout.agent_exe,
+            &agent::CONNECT_ARGS.map(str::to_owned),
+        );
         // A group of its own, so that a test can stop the agent, or end it and its worker
         // together.
-        #[cfg(unix)]
-        command.process_group(0);
+        agent::in_own_group(&mut command);
         #[cfg(windows)]
         command.creation_flags(crate::agent_connect::group::LEADING_GROUP);
+        sim.layout.simulate(
+            &mut command,
+            &fictional_ecm::vehicle().join("sim/ecm.json"),
+            &sim.ecu_state(),
+        );
         command
-            .env("VCI_CONFIG_PATH", &sim.config)
-            .env("NGR_J2534_DEFINITION_DIR", &sim.definitions)
-            .env_remove("VCI_SERVICE_INSECURE_NO_AUTH")
-            .env(
-                "NGR_SIM_ECU_CONFIG",
-                fictional_ecm::vehicle().join("sim/ecm.json"),
-            )
-            .env("NGR_SIM_ECU_STATE", sim.ecu_state())
-            .env("NGR_SIM_VCI_CONTROL_DIR", sim.control_dir())
             .env("NGR_SIM_VCI_TRACE", sim.trace())
             .env("NGR_AGENT_NET_FAULT_FILE", sim.faults())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr);
-        // SAFETY: the closure makes one `prctl` call, which is async-signal-safe and allocates
-        // nothing. A test process that nextest kills (a hung test) takes the agent with it; the
-        // group's other members, the worker, end with the agent.
-        #[cfg(target_os = "linux")]
-        unsafe {
-            command.pre_exec(|| {
-                if libc::prctl(
-                    libc::PR_SET_PDEATHSIG,
-                    libc::SIGKILL as libc::c_ulong,
-                    0,
-                    0,
-                    0,
-                ) != 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
         Agent::leading_group(command.spawn().unwrap(), log)
     }
 

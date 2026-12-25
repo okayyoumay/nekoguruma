@@ -1,29 +1,48 @@
 //! A whole server for the browser tests: a throwaway PostgreSQL, `ngr-server` with the pinned
-//! RustFS as its object server and a UI directory, one operator to sign in as, and three agents:
-//! rows written straight into the database, with no agent process behind them, so all offline. Two
-//! list the operator as an allowed user and one does not (design 6.6).
+//! RustFS as its object server and a UI directory, one operator with the worker role to sign in
+//! as, a real agent with the simulators, one stored document and three more agents (ADR-572).
 //!
-//! `ngr-e2e-server --server-bin <ngr-server> --ui-dir <dir> --port <port>`, with the operator's
-//! password in `NGR_E2E_PASSWORD` and the RustFS binary in `NGR_TEST_RUSTFS_BIN`. Once the server
-//! answers, it prints `NGR_E2E_READY <origin>` as the one line of its standard output, and it
-//! runs until a stop signal (SIGINT, SIGTERM) or the end of its standard input, then stops
-//! everything it started. A process killed outright leaves PostgreSQL running.
+//! The real agent is a debug `ngr-agent` registered and connected as a process, whose J2534
+//! worker loads `sim-vci` with a simulated ECU behind it; the stored document is an acquisition
+//! that reads the ECU's VIN and one other identifier. The three other agents are rows written
+//! straight into the database, with no agent process behind them, so all offline. Two list the
+//! operator as an allowed user and one does not (design 6.6).
+//!
+//! `ngr-e2e-server --server-bin <ngr-server> --ui-dir <dir> --port <port> --agent-bin <ngr-agent>
+//! --worker-bin <j2534-0404-service> --sim-vci <cdylib> --ecu-config <file>`, with the operator's
+//! password in `NGR_E2E_PASSWORD` and the RustFS binary in `NGR_TEST_RUSTFS_BIN`. Once the real
+//! agent is listed online with the simulated VCI loadable, it prints `NGR_E2E_READY <origin>` as
+//! the one line of its standard output, and it runs until a stop signal (SIGINT, SIGTERM) or the
+//! end of its standard input, then stops everything it started. It fails when the server or the
+//! agent ends by itself. Killed outright (SIGKILL), it leaves `ngr-server`, RustFS and
+//! PostgreSQL running; on Linux the agent ends with it.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::path::PathBuf;
-use std::time::Duration;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
+use ngr_server_harness::agent::{self, Connected, Layout};
+use ngr_server_harness::http::{exchange, login, put_document, request};
 use ngr_server_harness::postgres::TestPostgres;
-use ngr_server_harness::process::KillOnDrop;
+use ngr_server_harness::process::{KillOnDrop, log_tail, wait_output};
 use ngr_server_harness::server::{ServerBinary, rustfs_bin};
+use ngr_server_harness::sim_worker;
 
-const USAGE: &str = "usage: ngr-e2e-server --server-bin <ngr-server> --ui-dir <dir> --port <port>";
+const USAGE: &str = "usage: ngr-e2e-server --server-bin <ngr-server> --ui-dir <dir> --port <port> \
+     --agent-bin <ngr-agent> --worker-bin <j2534-0404-service> --sim-vci <cdylib> \
+     --ecu-config <file>";
 const PASSWORD_VARIABLE: &str = "NGR_E2E_PASSWORD";
 const USERNAME: &str = "e2e-operator";
 const DISPLAY_NAME: &str = "E2E Operator";
-/// The role that only views (design 6.8).
-const ROLE: &str = "viewer";
+/// The role that may create jobs and list documents (design 6.8).
+const ROLE: &str = "worker";
+/// The name the real agent is registered under.
+const AGENT_NAME: &str = "E2E Bench Agent";
+/// The VCI name of the simulated VCI's registration definition.
+const VCI_NAME: &str = "sim-vci";
 /// An agent row for the agent list to show.
 struct TestAgent {
     display_name: &'static str,
@@ -60,6 +79,16 @@ const AGENTS: [TestAgent; 3] = [
 
 /// How long the server may take to answer, its object server's start included.
 const START_LIMIT: Duration = Duration::from_secs(120);
+/// How long one command of the agent may take.
+const COMMAND_LIMIT: Duration = Duration::from_secs(30);
+/// How long the connected agent may take to be listed online with the simulated VCI.
+///
+/// The Playwright configuration of `web/` waits 540 seconds for the ready line, more than the
+/// bounded waits before it add up to: 60 for the database's start, [`START_LIMIT`] (120) for the
+/// server, 60 each for the `user add` and `registration-code` commands, 10 for the login, 60 for
+/// the document, [`COMMAND_LIMIT`] (30) each for the agent's `identity` and `register`, and this
+/// limit plus the 10 seconds of its last request (55): 485 seconds.
+const ONLINE_LIMIT: Duration = Duration::from_secs(45);
 /// How long after the server's end a stop signal still explains it. A signal sent to the process
 /// group reaches the server too, which may end before this program has seen its own.
 const SIGNAL_GRACE: Duration = Duration::from_secs(1);
@@ -69,17 +98,29 @@ struct Arguments {
     server_bin: PathBuf,
     ui_dir: PathBuf,
     port: u16,
+    agent_bin: PathBuf,
+    worker_bin: PathBuf,
+    sim_vci: PathBuf,
+    ecu_config: PathBuf,
 }
 
 fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Arguments, String> {
     let mut server_bin = None;
     let mut ui_dir = None;
     let mut port = None;
+    let mut agent_bin = None;
+    let mut worker_bin = None;
+    let mut sim_vci = None;
+    let mut ecu_config = None;
     while let Some(arg) = args.next() {
         let slot = match arg.to_str() {
             Some("--server-bin") => &mut server_bin,
             Some("--ui-dir") => &mut ui_dir,
             Some("--port") => &mut port,
+            Some("--agent-bin") => &mut agent_bin,
+            Some("--worker-bin") => &mut worker_bin,
+            Some("--sim-vci") => &mut sim_vci,
+            Some("--ecu-config") => &mut ecu_config,
             _ => return Err(format!("unknown argument {}", arg.to_string_lossy())),
         };
         let value = args
@@ -95,10 +136,20 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Arguments, String> 
         .and_then(|text| text.parse::<u16>().ok())
         .filter(|port| *port != 0)
         .ok_or_else(|| format!("--port {} is no port", port.to_string_lossy()))?;
+    // Made absolute, since the agent and its worker are started with other directories.
+    let path = |value: Option<OsString>, name: &str| -> Result<PathBuf, String> {
+        let value = value.ok_or_else(|| format!("{name} is required"))?;
+        std::path::absolute(&value)
+            .map_err(|e| format!("cannot make {} absolute: {e}", value.to_string_lossy()))
+    };
     Ok(Arguments {
-        server_bin: server_bin.ok_or("--server-bin is required")?.into(),
-        ui_dir: ui_dir.ok_or("--ui-dir is required")?.into(),
+        server_bin: path(server_bin, "--server-bin")?,
+        ui_dir: path(ui_dir, "--ui-dir")?,
         port,
+        agent_bin: path(agent_bin, "--agent-bin")?,
+        worker_bin: path(worker_bin, "--worker-bin")?,
+        sim_vci: path(sim_vci, "--sim-vci")?,
+        ecu_config: path(ecu_config, "--ecu-config")?,
     })
 }
 
@@ -177,27 +228,197 @@ async fn add_agents(database: &TestPostgres, operator: &str) -> Result<(), Strin
     Ok(())
 }
 
+/// Runs `command` to its end with `input` on its standard input, and returns its standard output.
+fn agent_command(mut command: Command, input: &str, what: &str) -> Result<Vec<u8>, String> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start {what}: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A command that exits before it reads everything is judged by its status.
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let output = wait_output(child, COMMAND_LIMIT);
+    if !output.status.success() {
+        return Err(format!(
+            "{what} failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(output.stdout)
+}
+
+/// The real agent's process and the file its log goes to.
+struct RealAgent {
+    process: Connected,
+    log: PathBuf,
+}
+
+impl RealAgent {
+    /// Lays the agent out in `dir`, registers it as [`USERNAME`]'s with a code of the server
+    /// whose configuration is `config`, and starts `connect`.
+    fn start(
+        dir: &Path,
+        arguments: &Arguments,
+        binary: &ServerBinary,
+        config: &Path,
+    ) -> Result<RealAgent, String> {
+        let layout = Layout::new(
+            dir,
+            &arguments.agent_bin,
+            &arguments.worker_bin,
+            &arguments.sim_vci,
+        );
+        j2534_0404_mock::write_definition(&layout.definitions, VCI_NAME, &arguments.sim_vci)
+            .map_err(|e| format!("cannot write the definition of {VCI_NAME}: {e}"))?;
+        let home = dir.join("home");
+        let state = dir.join("state");
+        for path in [&home, &state] {
+            std::fs::create_dir(path)
+                .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+        }
+        agent::install(&home, arguments.port);
+        let command = |args: &[String]| agent::command(&layout.agent_exe, args, &home, &state);
+
+        let identity = agent_command(
+            command(&agent::IDENTITY_ARGS.map(str::to_owned)),
+            "",
+            "ngr-agent identity",
+        )?;
+        let issued = binary.registration_code(
+            config,
+            USERNAME,
+            AGENT_NAME,
+            &agent::fingerprint_of(&identity),
+        );
+        agent_command(
+            command(&agent::register_args(&issued.server_key_id)),
+            &issued.code,
+            "ngr-agent register",
+        )?;
+
+        let log = dir.join("connect.log");
+        let stderr = std::fs::File::create(&log)
+            .map_err(|e| format!("cannot create {}: {e}", log.display()))?;
+        let mut connect = command(&agent::CONNECT_ARGS.map(str::to_owned));
+        agent::in_own_group(&mut connect);
+        layout.simulate(&mut connect, &arguments.ecu_config, &dir.join("ecu-state"));
+        connect
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr);
+        let child = connect
+            .spawn()
+            .map_err(|e| format!("cannot start ngr-agent connect: {e}"))?;
+        Ok(RealAgent {
+            process: Connected::new(child),
+            log,
+        })
+    }
+
+    /// The end of the agent's log.
+    fn log_tail(&self) -> String {
+        log_tail(&std::fs::read_to_string(&self.log).unwrap_or_default())
+    }
+
+    /// An error when the agent has ended.
+    fn check_running(&mut self) -> Result<(), String> {
+        match self.process.status() {
+            Some(status) => Err(format!(
+                "ngr-agent ended by itself ({status}):\n{}",
+                self.log_tail()
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Waits until the server at `addr` lists the agent online with the simulated VCI loadable,
+    /// which is when it delivers the agent's jobs.
+    async fn wait_online(&mut self, addr: SocketAddr, cookie: &str) -> Result<(), String> {
+        let headers = [format!("Cookie: {cookie}")];
+        let deadline = Instant::now() + ONLINE_LIMIT;
+        loop {
+            self.check_running()?;
+            let reply = exchange(addr, &request(addr, "GET", "/api/v1/agents", &headers, "")).await;
+            if lists_as_ready(&reply.body) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "{AGENT_NAME} is not online with {VCI_NAME} (HTTP status {}: {}):\n{}",
+                    reply.status,
+                    reply.body,
+                    self.log_tail()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// Whether `body`, the answer of `GET /api/v1/agents`, lists the real agent online with the
+/// simulated VCI loadable.
+fn lists_as_ready(body: &str) -> bool {
+    let Ok(agents) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    agents.as_array().into_iter().flatten().any(|agent| {
+        agent["displayName"] == AGENT_NAME
+            && agent["online"] == true
+            && agent["capabilities"]["vcis"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|vci| vci["vciId"] == VCI_NAME && vci["loadable"] == true)
+    })
+}
+
+/// Stores the acquisition document through the server at `addr`.
+async fn add_document(addr: SocketAddr, cookie: &str) -> Result<(), String> {
+    let bytes = sim_worker::document(&sim_worker::program());
+    let reply = put_document(addr, cookie, &bytes).await;
+    if reply.status / 100 != 2 {
+        return Err(format!(
+            "storing the document failed (HTTP status {}: {})",
+            reply.status, reply.body
+        ));
+    }
+    Ok(())
+}
+
 async fn run(arguments: Arguments, password: String) -> Result<(), String> {
     let mut signals =
         Signals::install().map_err(|e| format!("cannot install the signal handlers: {e}"))?;
-    let ui_dir = std::path::absolute(&arguments.ui_dir)
-        .map_err(|e| format!("cannot make {} absolute: {e}", arguments.ui_dir.display()))?;
-    // Declared in this order, so that a failure drops the server first, then the database, then
-    // the directory both use.
+    // Declared in this order, so that a failure drops the agent first, then the server, then the
+    // database, then the directory they use.
     let dir = tempfile::tempdir().map_err(|e| format!("cannot make a temporary directory: {e}"))?;
     let database = TestPostgres::start();
-    let binary = ServerBinary::new(arguments.server_bin, rustfs_bin()).with_ui_dir(ui_dir);
+    let binary =
+        ServerBinary::new(&arguments.server_bin, rustfs_bin()).with_ui_dir(&arguments.ui_dir);
     let mut server =
         KillOnDrop::new(binary.start_on(dir.path(), &database, arguments.port, START_LIMIT));
-    let operator = binary.add_user(
-        &dir.path().join("ngr-server.toml"),
-        USERNAME,
-        DISPLAY_NAME,
-        &[ROLE],
-        &password,
-    );
+    let config = dir.path().join("ngr-server.toml");
+    let operator = binary.add_user(&config, USERNAME, DISPLAY_NAME, &[ROLE], &password);
     eprintln!("ngr-e2e-server: the user {USERNAME} has the role {ROLE}");
     add_agents(&database, &operator).await?;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, arguments.port));
+    let cookie = login(addr, USERNAME, &password).await;
+    add_document(addr, &cookie).await?;
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir(&agent_dir)
+        .map_err(|e| format!("cannot create {}: {e}", agent_dir.display()))?;
+    let mut real = RealAgent::start(&agent_dir, &arguments, &binary, &config)?;
+    let mut input = input_ended();
+    tokio::select! {
+        biased;
+        // Stopped before it was ready: everything stops as the values here are dropped.
+        () = signals.next() => return Ok(()),
+        _ = &mut input => return Ok(()),
+        ready = real.wait_online(addr, &cookie) => ready?,
+    }
     let origin = ngr_local_guard::pinned_origin(arguments.port);
     let mut out = std::io::stdout().lock();
     writeln!(out, "NGR_E2E_READY {origin}")
@@ -205,7 +426,6 @@ async fn run(arguments: Arguments, password: String) -> Result<(), String> {
         .map_err(|e| format!("cannot write to standard output: {e}"))?;
     drop(out);
 
-    let mut input = input_ended();
     let mut poll = tokio::time::interval(Duration::from_millis(200));
     loop {
         tokio::select! {
@@ -222,13 +442,24 @@ async fn run(arguments: Arguments, password: String) -> Result<(), String> {
                     }
                     return Err(format!("ngr-server ended by itself ({status})"));
                 }
+                real.check_running()?;
             }
         }
     }
-    // The server stops its object server; the database stops when it is dropped.
+    // The agent is stopped first. A caller that signals this program's whole group, as Playwright
+    // does, reaches the server at the same moment (not the agent, which has a group of its own),
+    // so the agent may find its server already going. The server stops its object server; the
+    // database stops when it is dropped.
+    let agent_status = real.process.stop();
     let status = server.stop_with_sigterm();
     if cfg!(unix) && !status.success() {
         return Err(format!("ngr-server did not stop cleanly ({status})"));
+    }
+    if cfg!(unix) && !agent_status.is_some_and(|status| status.success()) {
+        return Err(format!(
+            "ngr-agent did not stop cleanly ({agent_status:?}):\n{}",
+            real.log_tail()
+        ));
     }
     Ok(())
 }
@@ -256,6 +487,88 @@ async fn main() -> std::process::ExitCode {
         Err(message) => {
             eprintln!("ngr-e2e-server: {message}");
             std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The answer of the agent list with one agent.
+    fn listing(name: &str, online: bool, vci: &str, loadable: bool) -> String {
+        serde_json::json!([{
+            "displayName": name,
+            "online": online,
+            "capabilities": { "vcis": [{ "vciId": vci, "loadable": loadable }] },
+        }])
+        .to_string()
+    }
+
+    #[test]
+    fn ready_only_when_the_named_agent_is_online_with_a_loadable_sim_vci() {
+        assert!(lists_as_ready(&listing(AGENT_NAME, true, VCI_NAME, true)));
+        for body in [
+            listing("E2E Workstation", true, VCI_NAME, true),
+            listing(AGENT_NAME, false, VCI_NAME, true),
+            listing(AGENT_NAME, true, "another-vci", true),
+            listing(AGENT_NAME, true, VCI_NAME, false),
+            serde_json::json!([{ "displayName": AGENT_NAME, "online": true }]).to_string(),
+            "[]".to_owned(),
+            "not JSON".to_owned(),
+        ] {
+            assert!(!lists_as_ready(&body), "{body}");
+        }
+    }
+
+    const OPTIONS: [(&str, &str); 7] = [
+        ("--server-bin", "ngr-server"),
+        ("--ui-dir", "dist"),
+        ("--port", "18099"),
+        ("--agent-bin", "ngr-agent"),
+        ("--worker-bin", "j2534-0404-service"),
+        ("--sim-vci", "libsim_vci.so"),
+        ("--ecu-config", "ecm.toml"),
+    ];
+
+    fn parse_options<'a>(
+        options: impl IntoIterator<Item = &'a (&'a str, &'a str)>,
+    ) -> Result<Arguments, String> {
+        parse(
+            options
+                .into_iter()
+                .flat_map(|(name, value)| [OsString::from(name), OsString::from(value)]),
+        )
+    }
+
+    #[test]
+    fn every_option_is_required_once() {
+        let arguments = parse_options(&OPTIONS).unwrap();
+        assert_eq!(arguments.port, 18099);
+        assert!(arguments.agent_bin.is_absolute());
+
+        for (missing, _) in OPTIONS {
+            let error =
+                parse_options(OPTIONS.iter().filter(|(name, _)| *name != missing)).unwrap_err();
+            assert!(error.contains(missing), "{error}");
+        }
+        for twice in &OPTIONS {
+            let error = parse_options(OPTIONS.iter().chain([twice])).unwrap_err();
+            assert!(error.contains(twice.0), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_option_a_missing_value_and_a_bad_port_are_refused() {
+        for args in [&["--other", "x"][..], &["--ui-dir"]] {
+            let error = parse(args.iter().map(OsString::from)).unwrap_err();
+            assert!(error.contains(args[0]), "{error}");
+        }
+        for port in ["0", "65536", "http"] {
+            let options =
+                OPTIONS.map(|(name, value)| (name, if name == "--port" { port } else { value }));
+            let error = parse_options(&options).unwrap_err();
+            assert!(error.contains("--port"), "{error}");
         }
     }
 }

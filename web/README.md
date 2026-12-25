@@ -41,14 +41,19 @@ browser code (ADR-490).
 ## End-to-end tests
 
 The tests run in Chromium against a real server, which `ngr-e2e-server` sets up with a throwaway
-PostgreSQL and object server, one test operator and three test agents (all offline; two list the
-operator as an allowed user). You need:
+PostgreSQL and object server, one test operator (role `worker`), one stored acquisition document,
+a real agent with the simulators (online, its VCI `sim-vci` a simulated J2534 device with the
+fictional vehicle's ECM behind it) and three more test agents that are always offline (two list the
+operator as an allowed user) (ADR-572). The tests that create jobs for the one real agent run one
+at a time. You need:
 
 - PostgreSQL's server binaries, found as for the Rust tests (`NGR_TEST_PG_BIN` or `PATH`, among
   others; see the repository's `CLAUDE.md`)
 - RustFS: `export NGR_TEST_RUSTFS_BIN=$(../scripts/fetch-rustfs.sh)`
-- the two server binaries, from the repository root:
-  `cargo build --locked -p server --bin ngr-server -p ngr-server-harness --bin ngr-e2e-server`
+- the server, the agent, the worker and the simulator, built in debug from the repository root:
+  `cargo build --locked -p server --bin ngr-server -p ngr-server-harness --bin ngr-e2e-server`,
+  `cargo build --locked -p agent --bin ngr-agent -p j2534-0404-service --bin j2534-0404-service`
+  and `cargo build --locked -p sim-vci`
 - the built UI: `npm run build`
 - Chromium: `npx playwright install chromium`
 
@@ -60,6 +65,6 @@ these tests on Linux.
 
 | Variable | Use |
 |---|---|
-| `NGR_E2E_BIN_DIR` | Directory of the two server binaries; default `../target/debug` |
+| `NGR_E2E_BIN_DIR` | Directory of those binaries and the simulator library; default `../target/debug` |
 | `NGR_E2E_CHROMIUM` | Path of a Chromium to use instead of the one Playwright downloads |
 | `NGR_E2E_PASSWORD` | The test operator's password; the tests set a default |

@@ -16,6 +16,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use ngr_server_harness::agent;
 use ngr_server_harness::postgres::{TestPostgres, random_password};
 use ngr_server_harness::process::KillOnDrop;
 use server::registration::{self, IssueRequest};
@@ -25,11 +26,6 @@ use crate::redeem::World;
 
 #[path = "../../../agent/tests/support/ngr_agent_binary.rs"]
 pub(crate) mod ngr_agent_binary;
-
-/// The agent's installation file, which names the server `register` and `connect` use
-/// (ADR-494).
-#[path = "../../../agent/tests/support/installation_file.rs"]
-pub(crate) mod installation_file;
 
 /// The registration record as the agent wrote it: the strict reader is the agent's own and is
 /// tested there, so this reads the fields the test compares.
@@ -89,10 +85,7 @@ impl AgentEnv {
 
     /// Writes the installation file for the server at `port`: user mode, the loopback origin.
     pub(crate) fn install(&self, port: u16) {
-        installation_file::write(
-            self.home.path(),
-            &installation_file::text("user", &format!("http://127.0.0.1:{port}")),
-        );
+        agent::install(self.home.path(), port);
     }
 
     pub(crate) fn command(&self, args: &[String]) -> Command {
@@ -102,16 +95,7 @@ impl AgentEnv {
     /// As [`AgentEnv::command`], running the agent executable `exe` (a copy of the built binary,
     /// for a test that needs files beside it).
     pub(crate) fn command_with(&self, exe: &Path, args: &[String]) -> Command {
-        let mut command = Command::new(exe);
-        command
-            .args(args)
-            .env("HOME", self.home.path())
-            .env("XDG_STATE_HOME", self.home.path().join("xdg"))
-            .env("LOCALAPPDATA", self.home.path().join("local"))
-            .env(installation_file::VAR, self.home.path().join("agent.toml"))
-            .env("NGR_AGENT_KEY_STORE", "file")
-            .env("NGR_AGENT_STATE_DIR", self.state.path());
-        command
+        agent::command(exe, args, self.home.path(), self.state.path())
     }
 
     /// As [`AgentEnv::command`], for an agent whose capabilities report lists `vci` as loadable,
@@ -181,11 +165,10 @@ pub(crate) fn text(bytes: &[u8]) -> String {
 
 /// The agent key's fingerprint; the first call creates the key.
 pub(crate) async fn fingerprint(env: &AgentEnv) -> String {
-    let args = ["identity", "--mode", "user"].map(str::to_owned).to_vec();
+    let args = agent::IDENTITY_ARGS.map(str::to_owned).to_vec();
     let output = run(env.command(&args), String::new()).await;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    json["fingerprint"].as_str().unwrap().to_owned()
+    agent::fingerprint_of(&output.stdout)
 }
 
 /// A code issued for the agent key `fingerprint`, and the server key ID it was issued under.
@@ -199,9 +182,7 @@ pub(crate) async fn issue(world: &World, fingerprint: &str) -> (String, String) 
 /// points at the test's server, and `--server` is left out unless `extra` gives it.
 fn register_args(env: &AgentEnv, world: &World, server_key: &str, extra: &[&str]) -> Vec<String> {
     env.install(world.server.addr.port());
-    let mut args: Vec<String> = ["register", "--mode", "user", "--server-key", server_key]
-        .map(str::to_owned)
-        .to_vec();
+    let mut args = agent::register_args(server_key);
     args.extend(extra.iter().map(|a| (*a).to_owned()));
     args
 }

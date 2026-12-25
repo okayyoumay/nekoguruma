@@ -2140,14 +2140,18 @@ dependencies = [
 name = "ngr-server-harness"
 version = "0.1.0"
 dependencies = [
+ "diag-ir",
  "getrandom 0.4.4",
+ "j2534-0404-mock",
  "libc",
  "ngr-local-guard",
+ "postcard",
  "serde_json",
  "sha2",
  "sqlx",
  "tempfile",
  "tokio",
+ "worker-host",
 ]
 
 [[package]]

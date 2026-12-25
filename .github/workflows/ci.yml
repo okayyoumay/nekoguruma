@@ -240,6 +240,9 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --locked -p server --bin ngr-server -p ngr-server-harness --bin ngr-e2e-server
+      # The real agent the server's tests run jobs on, its worker and the simulated VCI (ADR-572).
+      - run: cargo build --locked -p agent --bin ngr-agent -p j2534-0404-service --bin j2534-0404-service
+      - run: cargo build --locked -p sim-vci
       # As in core-linux: the runner image's PostgreSQL (ADR-458) and the pinned RustFS (ADR-491).
       - name: Locate PostgreSQL
         run: |

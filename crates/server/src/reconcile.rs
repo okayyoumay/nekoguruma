@@ -4,14 +4,21 @@
 //! The agent sends `reconcile` once per connection, after the server has acknowledged every event
 //! appended before the agent read the highest number (ADR-520 item 3), so by the time it arrives
 //! every report that explains a job missing from `heldJobs` is stored and applied. A job of the
-//! agent, in the agent's own tenant, is ended when it is open, its delivery was acknowledged before
-//! the connection that carries the `reconcile` began (`delivered_at` before the database's time of
-//! the stamp the connection wrote before it registered, so that a job delivered on this connection
-//! is never judged by a list taken before it), and `heldJobs` does not name it. A read-only kind
-//! ends `failed`, any other `needsOnSiteRecovery`, both with the failure code `notHeldByAgent`,
-//! which marks the end as the server's and so final (a later report does not replace it, unlike an
-//! agent's own needsOnSiteRecovery). Each end deletes the job's own vehicle lock in the same
-//! statement (8.8).
+//! agent, in the agent's own tenant, is ended when it is open, `heldJobs` does not name it and
+//! either of these holds, both judged against the database's time of the stamp the connection
+//! wrote before it registered (so that a job put on this connection is never judged by a list
+//! taken before it):
+//!
+//! - its delivery was acknowledged before that time (`delivered_at`). A read-only kind ends
+//!   `failed`, any other `needsOnSiteRecovery`, both with the failure code `notHeldByAgent`, which
+//!   marks the end as the server's and so final (a later report does not replace it, unlike an
+//!   agent's own needsOnSiteRecovery);
+//! - its delivery was never acknowledged, it is still `received`, an operator has asked to cancel
+//!   it and its latest mark (`delivery_marked_at`) is before that time: every frame of it went to an
+//!   earlier connection, and the agent did not take it, so it ends `cancelled` with no failure code
+//!   (ADR-569).
+//!
+//! Each end deletes the job's own vehicle lock in the same statement (8.8).
 //!
 //! The judgement needs the connection's start: a `reconcile` from a connection that is no longer
 //! the agent's current one, or whose stamp failed, ends nothing, and the expiry task still bounds
@@ -24,23 +31,29 @@ use sqlx::PgPool;
 use crate::db::{delete_own_lock, statement_timeouts};
 
 /// `$1` the agent, `$2` the connection's start (seconds since the epoch), `$3` the held job IDs.
-/// The rows are locked in ID order. Answers the ended jobs with their end. The kinds that change
+/// The rows are locked in ID order. Answers the ended jobs with their end. A job that was never
+/// acknowledged ran nothing and ends `cancelled` (ADR-569). Of the others, the kinds that change
 /// nothing on the vehicle end `failed`; any other kind ends `needsOnSiteRecovery`, since the agent
 /// may have changed the vehicle before its state was lost.
 const END_SQL: &str = concat!(
     "WITH ended AS ( \
        UPDATE jobs SET \
-           state = CASE WHEN kind IN ('acquire','identify','monitorSession','monitorCapture') \
+           state = CASE WHEN delivered_at IS NULL THEN 'cancelled' \
+               WHEN kind IN ('acquire','identify','monitorSession','monitorCapture') \
                THEN 'failed' ELSE 'needsOnSiteRecovery' END, \
-           failure_code = 'notHeldByAgent', procedure_code = NULL, failure_detail = NULL, \
+           failure_code = CASE WHEN delivered_at IS NULL THEN NULL ELSE 'notHeldByAgent' END, \
+           procedure_code = NULL, failure_detail = NULL, \
            finished_at = now(), expired_at_deadline = false \
        WHERE (tenant_id, id) IN ( \
          SELECT tenant_id, id FROM jobs \
          WHERE agent_id = $1::uuid \
            AND tenant_id = (SELECT tenant_id FROM agents WHERE id = $1::uuid) \
            AND finished_at IS NULL \
-           AND delivered_at < to_timestamp($2::float8) \
            AND NOT (id = ANY($3::uuid[])) \
+           AND (delivered_at < to_timestamp($2::float8) \
+               OR (delivered_at IS NULL AND state = 'received' \
+                   AND cancel_requested_at IS NOT NULL \
+                   AND delivery_marked_at < to_timestamp($2::float8))) \
          ORDER BY tenant_id, id FOR UPDATE) \
        RETURNING tenant_id, id, vin, state), \
      released AS ( ",
@@ -49,9 +62,10 @@ const END_SQL: &str = concat!(
      SELECT id::text, state FROM ended ORDER BY id"
 );
 
-/// Ends, in one transaction, every job of `agent` delivered before `since` (the database's time
-/// at which the connection began, in seconds since the epoch) that is open and not in `held`, and
-/// answers each ended job's ID with its end.
+/// Ends, in one transaction, every open job of `agent` that is not in `held` and that was
+/// delivered before `since` (the database's time at which the connection began, in seconds since
+/// the epoch), or was cancelled and put on a connection only before it without an acknowledgement,
+/// and answers each ended job's ID with its end.
 pub(crate) async fn end_not_held(
     pool: &PgPool,
     agent: &AgentId,

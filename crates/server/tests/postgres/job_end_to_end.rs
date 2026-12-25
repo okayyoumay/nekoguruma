@@ -937,11 +937,22 @@ async fn cancel(lab: &Lab, cookie: &str, job: &str) {
 /// with no result and its vehicle's lock freed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_running_job_cancelled_through_the_web_api_ends_cancelled() {
+    cancel_while_waiting_for_the_vin(safe_acquisition()).await;
+}
+
+/// The same for an acquisition that declares no sections (ADR-569): its journal holds a request
+/// nothing confirms repeatable, and the cancel still ends the run `cancelled`, not
+/// `needsOnSiteRecovery`, since the run stopped at an interruptible point.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_job_with_no_safe_sections_cancelled_through_the_web_api_ends_cancelled() {
+    cancel_while_waiting_for_the_vin(sim_worker::document(&sim_worker::program())).await;
+}
+
+async fn cancel_while_waiting_for_the_vin(acquisition: Vec<u8>) {
     let sim = Sim::new().await;
     let lab = Lab::new().await;
     let addr = lab.addr();
     let cookie = login(addr, "alice").await;
-    let acquisition = safe_acquisition();
     let reply = put_document(addr, &cookie, &acquisition).await;
     assert_eq!(reply.status / 100, 2, "{} {}", reply.head, reply.body);
     // The read of the VIN is answered only after a few seconds of response-pending answers,

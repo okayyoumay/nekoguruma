@@ -5,9 +5,11 @@
 //! The command has no answer: the job's own reports end it. So a pass sends each due job's command
 //! and remembers, in memory, the connection that took it. A job is due when it was never sent by
 //! this process, when its agent has a newer connection than the one it was sent on, when
-//! [`Settings::lease`] has passed since, or when a `reconcile` of its agent has been applied. A
-//! pass runs every [`Settings::period`], and at once when the hub is woken ([`Hub::wake_cancels`]):
-//! by a new request and by an applied `reconcile`. A command is therefore sent at least once to a
+//! [`Settings::lease`] has passed since, when a `reconcile` of its agent has been applied, or when
+//! a job frame has been queued for its agent. A pass runs every [`Settings::period`], and at once
+//! when the hub is woken ([`Hub::wake_cancels`]): by a new request, by an applied `reconcile` and
+//! by the delivery queue after it queued a job, so that a cancel that reached the connection
+//! before its job's frame goes again behind it. A command is therefore sent at least once to a
 //! connected agent and again until the job ends.
 //!
 //! Fairness and bounds: a pass reads at most [`PER_AGENT`] jobs of each agent, the oldest request
@@ -70,7 +72,8 @@ impl Default for Settings {
 
 /// The jobs to send: not finished, with a recorded cancel, of a connected agent (`$1`) that is not
 /// revoked, without the jobs `$2`; at most `$3` of each agent and `$4` in all.
-const DUE_SQL: &str = "SELECT id::text, agent_id::text FROM ( \
+#[doc(hidden)]
+pub const DUE_SQL: &str = "SELECT id::text, agent_id::text FROM ( \
        SELECT j.id, j.agent_id, j.cancel_requested_at, \
          row_number() OVER (PARTITION BY j.agent_id \
            ORDER BY j.cancel_requested_at, j.id) AS rank \
@@ -101,8 +104,8 @@ pub(crate) async fn run(
         tokio::select! {
             () = stopped(&mut stopping) => return,
             _ = ticks.tick() => {}
-            reconciled = hub.cancel_wake() => {
-                for agent in &reconciled {
+            resend = hub.cancel_wake() => {
+                for agent in &resend {
                     sent.forget_agent(agent);
                 }
             }

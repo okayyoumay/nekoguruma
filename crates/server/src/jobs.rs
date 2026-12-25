@@ -920,7 +920,8 @@ enum Cancel {
         job: Stored,
         ended: bool,
     },
-    /// The job already has a recorded cancel and is open; nothing was written.
+    /// The job already has a recorded cancel and is open or ended `cancelled`; nothing was
+    /// written.
     Repeated(Stored),
     /// The caller may not read the job, or there is none.
     NoSuchJob,
@@ -945,17 +946,18 @@ const CANCEL_RECORD_SQL: &str = "UPDATE jobs SET cancel_requested_at = now(), \
          cancel_requested_by = $3::uuid \
      WHERE tenant_id = $1::uuid AND id = $2::uuid";
 
-/// The job's row, locked: whether it has ended, whether it was never put on a connection, and
-/// whether a cancel is recorded. A mark that was released leaves its attempt counted, so such a
-/// job counts as sent.
-const CANCEL_LOCK_SQL: &str = "SELECT finished_at IS NOT NULL, \
+/// The job's row, locked: whether it has ended, whether it ended `cancelled`, whether it was
+/// never put on a connection, and whether a cancel is recorded. A mark that was released leaves
+/// its attempt counted, so such a job counts as sent.
+const CANCEL_LOCK_SQL: &str = "SELECT finished_at IS NOT NULL, state = 'cancelled', \
          state = 'received' AND delivered_at IS NULL AND delivery_sent_at IS NULL \
              AND delivery_attempts = 0, \
          cancel_requested_at IS NOT NULL \
      FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid FOR UPDATE";
 
 /// `POST /api/v1/jobs/{jobId}/cancel`: 202 with the `Job` for an accepted request and for a repeat
-/// of it, [`no_such_job`], 403 or 409 `JOB_FINISHED` (ADR-568).
+/// of it, also once the job ended `cancelled` with the request recorded, [`no_such_job`], 403 or
+/// 409 `JOB_FINISHED` (ADR-568, ADR-569).
 pub async fn cancel(
     State(jobs): State<Jobs>,
     Extension(operator): Extension<SessionOperator>,
@@ -1036,12 +1038,14 @@ impl Inner {
         if !worker {
             return Ok(Cancel::NotWorker);
         }
-        let (finished, unsent, requested): (bool, bool, bool) = sqlx::query_as(CANCEL_LOCK_SQL)
-            .bind(&operator.tenant_id)
-            .bind(job_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        if finished {
+        let (finished, cancelled, unsent, requested): (bool, bool, bool, bool) =
+            sqlx::query_as(CANCEL_LOCK_SQL)
+                .bind(&operator.tenant_id)
+                .bind(job_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        // A repeat of a request whose job ended as it asked is accepted again, whoever ended it.
+        if finished && !(requested && cancelled) {
             return Ok(Cancel::Finished);
         }
         if !requested {

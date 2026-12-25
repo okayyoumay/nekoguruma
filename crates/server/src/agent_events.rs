@@ -370,8 +370,11 @@ const DELIVERED_SQL: &str = "UPDATE jobs SET last_reported_at = now(), \
 const TOUCH_SQL: &str = "UPDATE jobs SET last_reported_at = now() \
      WHERE tenant_id = $1::uuid AND id = $2::uuid";
 /// `$3` the state. A job that an agent's needsOnSiteRecovery had ended is open again: no end, no
-/// failure. It takes no lock again.
+/// failure, and no cancel request, so that the recovery run is not cancelled (ADR-569; the
+/// expressions of `SET` read the row as it was). It takes no lock again.
 const MOVE_SQL: &str = "UPDATE jobs SET state = $3, finished_at = NULL, failure_code = NULL, \
+     cancel_requested_at = CASE WHEN finished_at IS NULL THEN cancel_requested_at END, \
+     cancel_requested_by = CASE WHEN finished_at IS NULL THEN cancel_requested_by END, \
      procedure_code = NULL, failure_detail = NULL, expired_at_deadline = false, \
      last_reported_at = now(), delivered_at = coalesce(delivered_at, now()) \
      WHERE tenant_id = $1::uuid AND id = $2::uuid";

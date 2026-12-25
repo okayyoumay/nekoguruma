@@ -9,5 +9,5 @@ ALTER TABLE jobs
     ADD CONSTRAINT jobs_cancel_request_check
         CHECK ((cancel_requested_at IS NULL) = (cancel_requested_by IS NULL));
 
-CREATE INDEX jobs_cancel_open ON jobs (tenant_id, agent_id)
+CREATE INDEX jobs_cancel_open ON jobs (agent_id)
     WHERE cancel_requested_at IS NOT NULL AND finished_at IS NULL;

@@ -385,16 +385,20 @@ fn lists_as_ready(body: &str) -> bool {
     })
 }
 
-/// The procedure of [`WAITING_VARIANT`]: the VIN read of [`sim_worker::program`], then a wait of
+/// The procedure of [`WAITING_VARIANT`]: the VIN read that [`sim_worker::program`] starts with, then a wait of
 /// [`WAIT_MILLIS`]. It declares no sections, so the agent takes a cancel while it waits.
 fn waiting_program() -> Program {
-    let mut program = sim_worker::program();
-    program.code.truncate(2);
-    program.constants.truncate(1);
-    program.code.push(Op::Wait {
-        millis: WAIT_MILLIS,
-    });
-    program
+    Program {
+        code: vec![
+            Op::PushBytes(0),
+            Op::ServiceRequest { service: 0x22 },
+            Op::Wait {
+                millis: WAIT_MILLIS,
+            },
+        ],
+        constants: vec![vec![0xF1, 0x90]],
+        ..sim_worker::program()
+    }
 }
 
 /// Stores the two acquisition documents through the server at `addr`.

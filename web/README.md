@@ -53,8 +53,9 @@ the VIN and then waits two minutes, for a test to cancel while the agent runs it
 a real agent with the simulators (online, its VCI `sim-vci` a simulated J2534 device with the
 fictional vehicle's ECM behind it) and three more test agents that are always offline (two list the
 operator as an allowed user) (ADR-572). The tests that create jobs for the one real agent run one
-at a time. A test that needs a job which stays unfinished creates it for one of the offline
-agents, which the server never sends it to. You need:
+at a time. A test that needs a job which is never delivered creates it for one of the offline
+agents, which the server never sends it to; one that needs a job the agent is running uses
+`sim-wait` and cancels it in its teardown. You need:
 
 - PostgreSQL's server binaries, found as for the Rust tests (`NGR_TEST_PG_BIN` or `PATH`, among
   others; see the repository's `CLAUDE.md`)

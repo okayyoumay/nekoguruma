@@ -1790,7 +1790,7 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   bits and by owner (Unix); a link as the lock file or a staging file (Unix); sixteen appends at
   one offset, two finishes, and append, finish and delete in pairs; a read that outlives a
   delete (Unix); two stores on one directory, also while a call is still running; a directory
-  removed under a live store; a retried delete that syncs before `NotFound`; a failed unlink; a `.lock` or staging file of another account (Unix; the second needs root, so it is ignored and run by hand as root); and the listing with sizes and times.
+  removed under a live store; a retried delete that syncs before `NotFound`; a failed unlink; a `.lock` or staging file of another account (Unix; the second needs root and runs only with `NGR_TEST_AS_ROOT`, as root); and the listing with sizes and times.
 - The unit tests need no database: the guard's decision table, the configuration (including that
   no error shows the URL, that the key path is required and absolute, that `[storage]` is refused and
   that the bucket defaults to `nekoguruma` and is validated), the key file (create,

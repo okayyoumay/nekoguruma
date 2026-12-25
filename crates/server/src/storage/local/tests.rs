@@ -1398,8 +1398,10 @@ mod foreign_files {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "needs root to give a file to another account; run as root with `--run-ignored=only`"]
-    async fn a_staging_file_of_another_account_is_refused() {
+    async fn a_staging_file_of_another_account_is_refused_as_root() {
+        if std::env::var_os("NGR_TEST_AS_ROOT").is_none() {
+            return; // run as root by a CI step of its own (CLAUDE.md)
+        }
         assert_eq!(
             fs_guard::euid(),
             0,

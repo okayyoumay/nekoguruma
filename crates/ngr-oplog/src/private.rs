@@ -427,15 +427,17 @@ mod tests {
     }
 
     /// An existing file another account owns is refused: narrowing its mode would still leave
-    /// that account access. Only root can give a file away, so the test is ignored and run by
-    /// hand as root.
+    /// that account access. Only root can give a file away, so the test runs only with
+    /// `NGR_TEST_AS_ROOT` set, and then fails unless it runs as root.
     #[test]
-    #[ignore = "needs root to give a file to another account; run as root with `--run-ignored=only`"]
     #[expect(
         unsafe_code,
         reason = "libc FFI with no safe std equivalent: `geteuid` reads the effective user id (ADR-502)"
     )]
-    fn a_file_another_account_owns_is_refused() {
+    fn a_file_another_account_owns_is_refused_as_root() {
+        if std::env::var_os("NGR_TEST_AS_ROOT").is_none() {
+            return; // run as root by a CI step of its own (CLAUDE.md)
+        }
         // SAFETY: `geteuid` has no preconditions.
         let euid = unsafe { libc::geteuid() };
         assert_eq!(

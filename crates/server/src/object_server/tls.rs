@@ -610,8 +610,10 @@ mod tests {
     // Needs root, since a chown to another account does (as for the credential files).
     #[cfg(unix)]
     #[test]
-    #[ignore = "needs root to give a file to another account; run as root with `--run-ignored=only`"]
-    fn a_file_or_directory_of_another_account_is_refused() {
+    fn a_file_or_directory_of_another_account_is_refused_as_root() {
+        if std::env::var_os("NGR_TEST_AS_ROOT").is_none() {
+            return; // run as root by a CI step of its own (CLAUDE.md)
+        }
         assert_eq!(
             crate::fs_guard::euid(),
             0,

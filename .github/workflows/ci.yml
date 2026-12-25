@@ -191,6 +191,20 @@ jobs:
           sudo ip link add dev vcan0 type vcan
           sudo ip link set up vcan0
           NGR_TEST_VCAN=1 cargo nextest run -p ngr-stand-in-ecu --locked --profile ci --no-tests=fail -E "binary(vcan)"
+      # Owner checks that give a file to another account, which needs root: the main nextest run
+      # skips them, which need `NGR_TEST_AS_ROOT`. The unit-test binaries that run built run again
+      # under sudo, filtered to these tests, so nothing is built as root; the count makes a filter
+      # that matches fewer tests an error.
+      - name: Owner checks as root
+        run: |
+          total=0
+          for exe in $(cargo test --workspace --locked --lib --no-run --message-format=json \
+              | jq -r 'select(.reason == "compiler-artifact" and .profile.test and (.target.name == "server" or .target.name == "ngr_oplog")) | .executable'); do
+            out=$(sudo env NGR_TEST_AS_ROOT=1 "$exe" _as_root)
+            echo "$out"
+            total=$((total + $(echo "$out" | sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p')))
+          done
+          test "$total" -eq 5 || { echo "::error::expected 5 owner checks as root, ran $total"; exit 1; }
       # sim-vci is a cdylib only, which cargo runs no doc tests for.
       - run: cargo test --workspace --locked --exclude sim-vci --doc
 

@@ -4,9 +4,9 @@
 //! server keeps it in the object store and in `ir_documents` for the tenant, so that a job can
 //! name it (ADR-454) and the download route can sign it (ADR-497).
 //!
-//! A request is judged in this order, and the first step that applies answers: the request guard
-//! (before routing), the method (405), the session layer (403 for the Origin, 401, 503, 500), the
-//! name (64 lowercase hex digits, else 400), the Content-Type (exactly one
+//! A store request is judged in this order, and the first step that applies answers: the request
+//! guard (before routing), the method (405), the session layer (403 for the Origin, 401, 503,
+//! 500), the name (64 lowercase hex digits, else 400), the Content-Type (exactly one
 //! `application/octet-stream`, else 400), the declared length (over [`MAX_BYTES`], 413), the
 //! caller's permission (the role `worker` with no scope, as job creation needs, else 403), the
 //! concurrent stores (at most [`MAX_CONCURRENT`], else 503 with `Retry-After`), the body (413,
@@ -179,7 +179,8 @@ fn hex(bytes: &[u8]) -> String {
 // ---------------------------------------------------------------------------------------------
 // State
 
-/// The route's state: the pool, the object store, the slots and the log gates of this router.
+/// The state the two document routes share: the pool, the object store, the slots and the log
+/// gates.
 #[derive(Clone)]
 pub struct Documents(Arc<Inner>);
 

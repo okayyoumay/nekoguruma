@@ -1,4 +1,5 @@
-//! The IR document store route (`PUT /api/v1/documents/{sha256}`, ADR-500) against a throwaway
+//! The IR document store route (`PUT /api/v1/documents/{sha256}`, ADR-500) and the list of the
+//! stored documents (`GET /api/v1/documents`, ADR-570; at the end) against a throwaway
 //! PostgreSQL. The case names in the comments (R1 to R24) are the rows of the route's case table
 //! in ADR-500. The object store is the upload tests' wrapper: with no real store behind it
 //! where a test scripts a failure or counts calls, over the real pinned RustFS
@@ -16,6 +17,7 @@ use diag_ir::IR_SCHEMA_VERSION;
 use diag_ir::declaration::{EcuDocumentT, EcuVariantT, encode_ecu_document};
 use ngr_local_guard::pinned_origin;
 use ngr_server_harness::http::{Reply, document_name, host_header};
+use serde_json::Value;
 use server::documents::{MAX_BYTES, MAX_CONCURRENT};
 use server::operator_session::{COOKIE_NAME, Holder, fingerprint};
 use server::storage::{MultipartStore, ObjectKey, StoreError};
@@ -24,6 +26,7 @@ use shared_crypto::random_32;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::comm_log_uploads::raw_get;
 use crate::downloads::{get, pin_of, url_of};
 use crate::redeem::{capture, json};
 use crate::storage::content;
@@ -1369,5 +1372,265 @@ async fn a_stored_document_reads_back_byte_identical() {
         assert!(got == bytes, "the signed URL serves the body");
     }
     assert_eq!(lab.rows().await, "2");
+    lab.finish().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The list (`GET /api/v1/documents`, ADR-570)
+
+/// A valid document named `name` whose bytes differ with `tag`.
+fn named_doc(name: &str, tag: &str) -> Vec<u8> {
+    let mut variant = EcuVariantT::default();
+    variant.short_name = Some(name.to_owned());
+    variant.part_numbers = Some(vec![format!("PN-{tag}")]);
+    encoded(variant, Vec::new())
+}
+
+async fn get_list(lab: &Lab, cookie: Option<&str>, query: &str) -> Reply {
+    let addr = lab.fx.u.s.addr;
+    let target = format!("/api/v1/documents{query}");
+    ngr_server_harness::http::exchange(addr, &raw_get(addr, &target, cookie)).await
+}
+
+/// The page `who` is answered with for `query`: its documents and its `nextCursor`.
+async fn page_of(lab: &Lab, who: &Operator, query: &str) -> (Vec<Value>, Option<String>) {
+    let r = get_list(lab, Some(&who.cookie), query).await;
+    assert_eq!(r.status, 200, "{query}: {} {}", r.head, r.body);
+    assert_eq!(r.header("content-type"), Some("application/json"));
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    let body = json(&r);
+    let documents = body["documents"].as_array().expect("an array").clone();
+    let next = body
+        .get("nextCursor")
+        .map(|c| c.as_str().expect("a string").to_owned());
+    (documents, next)
+}
+
+fn digests(documents: &[Value]) -> Vec<String> {
+    documents
+        .iter()
+        .map(|d| d["digest"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Stores the documents and gives their digests in the order given.
+async fn store_all(lab: &Lab, documents: &[Vec<u8>]) -> Vec<String> {
+    let mut names = Vec::new();
+    for bytes in documents {
+        let r = lab.store(bytes).await;
+        assert_eq!(r.status, 201, "{}", r.head);
+        names.push(document_name(bytes));
+    }
+    names
+}
+
+#[tokio::test]
+async fn the_list_needs_a_session() {
+    let lab = Lab::new(With::Fake).await;
+    let unknown = format!("{COOKIE_NAME}={}", URL_SAFE_NO_PAD.encode([9u8; 32]));
+    for cookie in [None, Some(unknown.as_str())] {
+        let r = get_list(&lab, cookie, "").await;
+        assert_eq!(r.status, 401, "{}", r.head);
+    }
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn only_a_worker_with_an_empty_scope_lists() {
+    let (logs, _guard) = capture();
+    let lab = Lab::new(With::Fake).await;
+    let fx = &lab.fx;
+    store_all(&lab, &[doc("hidden")]).await;
+    let none = operator(fx, &lab.tenant, "none", &[]).await;
+    let viewer = operator(fx, &lab.tenant, "viewer", &[("viewer", "{}")]).await;
+    let scoped = operator(fx, &lab.tenant, "scoped", &[("worker", r#"{"oem":["X"]}"#)]).await;
+    let admin = operator(fx, &lab.tenant, "admin", &[("admin", "{}")]).await;
+    let mut first: Option<String> = None;
+    for (who, what) in [
+        (&none, "no role"),
+        (&viewer, "viewer"),
+        (&scoped, "scoped worker"),
+        (&admin, "administrator"),
+    ] {
+        let r = get_list(&lab, Some(&who.cookie), "").await;
+        problem(&r, 403, None, "Variant hidden", what);
+        assert_eq!(
+            first.get_or_insert(r.body.clone()),
+            &r.body,
+            "{what}: one body"
+        );
+    }
+    let text = logs.text();
+    assert!(text.contains("the caller is not a worker"), "{text}");
+    assert!(text.contains(&none.id), "the operator is named");
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn a_worker_sees_its_tenants_documents_with_their_metadata() {
+    let lab = Lab::new(With::Fake).await;
+    let fx = &lab.fx;
+    let (documents, next) = page_of(&lab, &lab.worker, "").await;
+    assert_eq!((documents, next), (Vec::new(), None));
+
+    let (other_tenant, _) = fx.u.w.add_operator("bob").await;
+    let bob = operator(fx, &other_tenant, "bobby", &[("worker", "{}")]).await;
+    let theirs = doc("theirs");
+    let r = put_as(fx, &bob, &document_name(&theirs), &theirs).await;
+    assert_eq!(r.status, 201, "{}", r.head);
+    let names = store_all(&lab, &[doc("a"), procedure_doc("b", true)]).await;
+
+    // Another worker of the tenant than the one who stored sees the same list, with exactly
+    // these properties: no key, source digest or other column.
+    let wade = operator(fx, &lab.tenant, "wade", &[("worker", "{}")]).await;
+    let (documents, next) = page_of(&lab, &wade, "").await;
+    assert_eq!(next, None);
+    assert_eq!(
+        documents,
+        [
+            serde_json::json!({
+                "digest": names[1],
+                "variantName": "Procedure b",
+                "partNumbers": [],
+                "swVersions": [],
+                "sourceFormat": "odx",
+                "actuatorTest": true,
+                "schemaVersion": IR_SCHEMA_VERSION,
+            }),
+            serde_json::json!({
+                "digest": names[0],
+                "variantName": "Variant a",
+                "partNumbers": ["PN-a", "PN-2"],
+                "swVersions": ["1.0"],
+                "sourceFormat": "odx",
+                "actuatorTest": false,
+                "schemaVersion": IR_SCHEMA_VERSION,
+            }),
+        ]
+    );
+    let (documents, _) = page_of(&lab, &bob, "").await;
+    assert_eq!(digests(&documents), [document_name(&theirs)]);
+    lab.finish().await;
+}
+
+/// The names of the order tests, in the order the list gives them: byte order of the name (every
+/// capital before any small letter), then of the digest where two names are equal.
+async fn store_ordered(lab: &Lab) -> Vec<String> {
+    // A linguistic collation on the column would put "alpha" before "Beta".
+    sqlx::raw_sql(
+        "ALTER TABLE ir_documents ALTER COLUMN variant_name TYPE text COLLATE \"en-x-icu\"",
+    )
+    .execute(&lab.fx.u.w.pool)
+    .await
+    .unwrap();
+    let mut twins = [named_doc("alpha", "1"), named_doc("alpha", "2")];
+    twins.sort_by_key(|bytes| document_name(bytes));
+    let [low, high] = twins;
+    let mut names = store_all(
+        lab,
+        &[
+            high,
+            named_doc("gamma", "g"),
+            named_doc("Beta", "b"),
+            low,
+            named_doc("delta", "d"),
+        ],
+    )
+    .await;
+    // Beta, alpha (low), alpha (high), delta, gamma.
+    names = [2, 3, 0, 4, 1]
+        .map(|i| std::mem::take(&mut names[i]))
+        .into();
+    names
+}
+
+#[tokio::test]
+async fn the_list_is_ordered_by_name_then_digest_and_paged_without_gaps_or_repeats() {
+    let lab = Lab::new(With::Fake).await;
+    let expected = store_ordered(&lab).await;
+    let (all, next) = page_of(&lab, &lab.worker, "").await;
+    assert_eq!((digests(&all), next), (expected.clone(), None));
+    // A limit of the whole list leaves nothing to follow.
+    let (all, next) = page_of(&lab, &lab.worker, "?limit=5").await;
+    assert_eq!((all.len(), next), (5, None));
+
+    // Two a page: the equal names fall on either side of a page's end.
+    let mut seen = Vec::new();
+    let mut query = "?limit=2".to_owned();
+    let mut pages = 0;
+    loop {
+        let (documents, next) = page_of(&lab, &lab.worker, &query).await;
+        assert!(documents.len() <= 2);
+        seen.extend(digests(&documents));
+        pages += 1;
+        let Some(next) = next else { break };
+        assert!(pages < 5, "the pages do not end");
+        query = format!("?cursor={next}&limit=2");
+    }
+    assert_eq!(seen, expected);
+    assert_eq!(pages, 3);
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn a_document_stored_between_pages_repeats_nothing() {
+    let lab = Lab::new(With::Fake).await;
+    let expected = store_ordered(&lab).await;
+    let (first, next) = page_of(&lab, &lab.worker, "?limit=2").await;
+    let next = next.expect("more documents");
+    // One sorts before the cursor and one after it.
+    let added = store_all(
+        &lab,
+        &[named_doc("Aardvark", "early"), named_doc("epsilon", "late")],
+    )
+    .await;
+    let (rest, after) = page_of(&lab, &lab.worker, &format!("?cursor={next}")).await;
+    assert_eq!(after, None);
+    let mut seen = digests(&first);
+    seen.extend(digests(&rest));
+    let mut wanted = expected;
+    wanted.insert(4, added[1].clone());
+    assert_eq!(seen, wanted);
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn a_bad_limit_or_cursor_is_refused() {
+    let lab = Lab::new(With::Fake).await;
+    store_all(&lab, &[doc("a"), doc("b")]).await;
+    let (_, next) = page_of(&lab, &lab.worker, "?limit=1").await;
+    let next = next.expect("more documents");
+    let encoded = |value: Value| URL_SAFE_NO_PAD.encode(value.to_string());
+    let digest = "ab".repeat(32);
+    let bad = [
+        "?limit=0".to_owned(),
+        "?limit=201".to_owned(),
+        "?limit=abc".to_owned(),
+        "?limit=+5".to_owned(),
+        "?limit=-1".to_owned(),
+        "?limit=".to_owned(),
+        "?limit=99999999999999999999999".to_owned(),
+        "?limit".to_owned(),
+        "?limit=1&limit=1".to_owned(),
+        "?offset=1".to_owned(),
+        "?cursor=".to_owned(),
+        "?cursor=!!!".to_owned(),
+        format!("?cursor={next}="),
+        format!("?cursor={}", &next[..next.len() - 3]),
+        format!("?cursor={next}&cursor={next}"),
+        format!("?cursor={}", encoded(serde_json::json!(["a"]))),
+        format!("?cursor={}", encoded(serde_json::json!(["a", digest, "x"]))),
+        format!("?cursor={}", encoded(serde_json::json!(["a", "short"]))),
+        format!("?cursor={}", encoded(serde_json::json!(["a\0b", digest]))),
+    ];
+    for query in bad {
+        let r = get_list(&lab, Some(&lab.worker.cookie), &query).await;
+        assert_eq!(r.status, 400, "{query}: {} {}", r.head, r.body);
+        assert_eq!(r.header("content-type"), Some("application/problem+json"));
+        assert_eq!(r.header("cache-control"), Some("no-store"));
+    }
+    // The largest limit is accepted.
+    let (documents, _) = page_of(&lab, &lab.worker, "?limit=200").await;
+    assert_eq!(documents.len(), 2);
     lab.finish().await;
 }

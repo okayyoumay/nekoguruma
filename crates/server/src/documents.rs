@@ -1,11 +1,12 @@
-//! The IR document store: `PUT /api/v1/documents/{sha256}` (design 8.2.6, 14.3; ADR-500). An
+//! The IR document store: `PUT /api/v1/documents/{sha256}` (design 8.2.6, 14.3; ADR-500) and the
+//! list of what a tenant has stored, `GET /api/v1/documents` (ADR-570; [`list`]). An
 //! operator who may start jobs puts the bytes of one IR document, named by their SHA-256, and the
 //! server keeps it in the object store and in `ir_documents` for the tenant, so that a job can
 //! name it (ADR-454) and the download route can sign it (ADR-497).
 //!
-//! A request is judged in this order, and the first step that applies answers: the request guard
-//! (before routing), the method (405), the session layer (403 for the Origin, 401, 503, 500), the
-//! name (64 lowercase hex digits, else 400), the Content-Type (exactly one
+//! A store request is judged in this order, and the first step that applies answers: the request
+//! guard (before routing), the method (405), the session layer (403 for the Origin, 401, 503,
+//! 500), the name (64 lowercase hex digits, else 400), the Content-Type (exactly one
 //! `application/octet-stream`, else 400), the declared length (over [`MAX_BYTES`], 413), the
 //! caller's permission (the role `worker` with no scope, as job creation needs, else 403), the
 //! concurrent stores (at most [`MAX_CONCURRENT`], else 503 with `Retry-After`), the body (413,
@@ -35,11 +36,14 @@ use std::time::{Duration, Instant};
 
 use axum::body::HttpBody;
 use axum::extract::rejection::PathRejection;
-use axum::extract::{Extension, Path, Request, State};
+use axum::extract::{Extension, Path, RawQuery, Request, State};
 use axum::http::header::{self, HeaderMap};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use diag_ir::declaration::{EcuDocument, load_ecu_document};
+use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use shared_proto::MAX_DOCUMENT_BYTES;
@@ -49,7 +53,7 @@ use tokio::sync::Semaphore;
 use crate::audit;
 use crate::db;
 use crate::health::may_log;
-use crate::operator_session::SessionOperator;
+use crate::operator_session::{SessionOperator, ok_json};
 use crate::problem::Problem;
 use crate::register::{bounded_body_for, closing};
 use crate::session::now;
@@ -58,6 +62,12 @@ use crate::uploads::{is_digest, json_answer, parse_sha256, store_error_response}
 
 /// The route's path.
 pub const PATH: &str = "/api/v1/documents/{sha256}";
+/// The list route's path.
+pub const LIST_PATH: &str = "/api/v1/documents";
+/// The documents of a list page when the request names no `limit`.
+pub const DEFAULT_LIMIT: usize = 50;
+/// The largest `limit` of a list request.
+pub const MAX_LIMIT: usize = 200;
 /// The largest document, in bytes; exactly this many pass.
 #[expect(
     clippy::cast_possible_truncation,
@@ -169,7 +179,8 @@ fn hex(bytes: &[u8]) -> String {
 // ---------------------------------------------------------------------------------------------
 // State
 
-/// The route's state: the pool, the object store, the slots and the log gates of this router.
+/// The state the two document routes share: the pool, the object store, the slots and the log
+/// gates.
 #[derive(Clone)]
 pub struct Documents(Arc<Inner>);
 
@@ -323,9 +334,13 @@ fn is_octet_stream(headers: &HeaderMap) -> bool {
 // ---------------------------------------------------------------------------------------------
 // The database
 
-/// Whether the caller holds the role `worker` with an empty scope, which creating a job needs
-/// too (design 6.8).
-async fn may_store(pool: &PgPool, tenant: &str, operator: &str) -> Result<bool, sqlx::Error> {
+/// Whether the caller holds the role `worker` with an empty scope, which storing a document,
+/// listing the documents and creating a job need (design 6.8).
+async fn is_unscoped_worker(
+    pool: &PgPool,
+    tenant: &str,
+    operator: &str,
+) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     db::statement_timeouts(&mut tx).await?;
     let (worker,): (bool,) = sqlx::query_as(concat!("SELECT ", db::worker_unscoped!()))
@@ -493,7 +508,7 @@ pub async fn store(
     }
     let who = operator.operator_id.as_str();
 
-    match may_store(&inner.pool, &operator.tenant_id, who).await {
+    match is_unscoped_worker(&inner.pool, &operator.tenant_id, who).await {
         Ok(true) => {}
         Ok(false) => {
             inner.warn(
@@ -626,6 +641,199 @@ pub async fn store(
             // store of the same bytes makes its own.
             db_failure(inner, who, &error)
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The list
+
+/// The read: `$1` the tenant, `$2` and `$3` the name and digest of the last document of the page
+/// before, both null for the first page, `$4` the most rows. The order and the comparison with
+/// the cursor are byte order, whatever the database's collation.
+const LIST_SQL: &str = "SELECT digest, variant_name, part_numbers, sw_versions, source_format, \
+         actuator_test, schema_version \
+     FROM ir_documents \
+     WHERE tenant_id = $1::uuid \
+       AND ($2::text IS NULL OR (variant_name COLLATE \"C\", digest COLLATE \"C\") > ($2, $3)) \
+     ORDER BY variant_name COLLATE \"C\", digest COLLATE \"C\" \
+     LIMIT $4";
+
+/// A listed document: what its row holds that a caller is shown.
+#[derive(Debug, sqlx::FromRow, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Summary {
+    digest: String,
+    variant_name: String,
+    part_numbers: Vec<String>,
+    sw_versions: Vec<String>,
+    source_format: String,
+    actuator_test: bool,
+    schema_version: i32,
+}
+
+/// Where a page ends: the next one starts after this name and digest.
+#[derive(Debug, PartialEq, Eq)]
+struct Position {
+    variant_name: String,
+    digest: String,
+}
+
+impl Position {
+    /// The cursor's text, which a client passes back without reading it: the unpadded base64url
+    /// of the JSON array of the two values.
+    fn cursor(&self) -> String {
+        URL_SAFE_NO_PAD.encode(json!([self.variant_name, self.digest]).to_string())
+    }
+
+    /// The position `cursor` names, refusing a text that [`Position::cursor`] cannot have
+    /// written. The two values are held to what a row may hold ([`text`], a digest), so no other
+    /// value reaches the database.
+    fn parse(cursor: &str) -> Result<Position, QueryError> {
+        let bytes = URL_SAFE_NO_PAD.decode(cursor)?;
+        let (variant_name, digest): (String, String) = serde_json::from_slice(&bytes)?;
+        if text(&variant_name).is_none() || !is_digest(&digest) {
+            return Err(QueryError::Values);
+        }
+        Ok(Position {
+            variant_name,
+            digest,
+        })
+    }
+}
+
+/// Why the query of a list request is refused.
+#[derive(Debug, thiserror::Error)]
+enum QueryError {
+    #[error("a parameter is unknown, repeated or has no value")]
+    Parameter,
+    #[error("limit is not a number from 1 to {MAX_LIMIT}")]
+    Limit,
+    #[error("the cursor is not base64url: {0}")]
+    Encoding(#[from] base64::DecodeError),
+    #[error("the cursor does not hold two strings: {0}")]
+    Shape(#[from] serde_json::Error),
+    #[error("the cursor's values are not ones a row holds")]
+    Values,
+}
+
+/// What a list request asks for.
+#[derive(Debug, PartialEq, Eq)]
+struct PageQuery {
+    limit: usize,
+    after: Option<Position>,
+}
+
+/// The query of a list request: at most one `limit` (1 to [`MAX_LIMIT`], in digits) and at most
+/// one `cursor`, and nothing else. Nothing is percent-decoded: neither value needs an escape.
+fn page_query(query: Option<&str>) -> Result<PageQuery, QueryError> {
+    let mut limit = None;
+    let mut after = None;
+    let parts = query
+        .filter(|q| !q.is_empty())
+        .into_iter()
+        .flat_map(|q| q.split('&'));
+    for part in parts {
+        match part.split_once('=').ok_or(QueryError::Parameter)? {
+            ("limit", value) if limit.is_none() => limit = Some(page_limit(value)?),
+            ("cursor", value) if after.is_none() => after = Some(Position::parse(value)?),
+            _ => return Err(QueryError::Parameter),
+        }
+    }
+    Ok(PageQuery {
+        limit: limit.unwrap_or(DEFAULT_LIMIT),
+        after,
+    })
+}
+
+/// A `limit` value: digits only (no sign), 1 to [`MAX_LIMIT`].
+fn page_limit(value: &str) -> Result<usize, QueryError> {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| value.parse().ok())
+        .flatten()
+        .filter(|limit| (1..=MAX_LIMIT).contains(limit))
+        .ok_or(QueryError::Limit)
+}
+
+/// The documents of the tenant after `query.after`, one more than the limit when there are that
+/// many, which tells that another page follows.
+async fn read_page(
+    pool: &PgPool,
+    tenant: &str,
+    query: &PageQuery,
+) -> Result<Vec<Summary>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    db::statement_timeouts(&mut tx).await?;
+    let after = query.after.as_ref();
+    sqlx::query_as(LIST_SQL)
+        .bind(tenant)
+        .bind(after.map(|p| p.variant_name.as_str()))
+        .bind(after.map(|p| p.digest.as_str()))
+        // At most `MAX_LIMIT + 1`, so it fits.
+        .bind(i64::try_from(query.limit + 1).unwrap_or(i64::MAX))
+        .fetch_all(&mut *tx)
+        .await
+}
+
+/// The answer's body: the first `limit` of `rows`, and `nextCursor` when there are more.
+fn page(mut rows: Vec<Summary>, limit: usize) -> serde_json::Value {
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let next = rows.last().filter(|_| more).map(|last| {
+        Position {
+            variant_name: last.variant_name.clone(),
+            digest: last.digest.clone(),
+        }
+        .cursor()
+    });
+    let mut body = json!({ "documents": rows });
+    if let Some(next) = next {
+        body["nextCursor"] = next.into();
+    }
+    body
+}
+
+/// `GET /api/v1/documents`: 200 with a page of the caller's tenant's documents, ordered by
+/// variant name and then digest.
+///
+/// The first step that applies answers: the session layer (401, 503, 500), the query (400), the
+/// caller's permission (the role `worker` with no scope, else 403) and the read (503, 500).
+pub async fn list(
+    State(docs): State<Documents>,
+    Extension(operator): Extension<SessionOperator>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let inner = &*docs.0;
+    let query = match page_query(query.as_deref()) {
+        Ok(query) => query,
+        Err(error) => {
+            // At `debug`: any signed-in caller can send one.
+            tracing::debug!(error = %error, "a document list's query is refused");
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "The query may hold one limit from 1 to 200 and one cursor of an earlier page, \
+                 and nothing else",
+            );
+        }
+    };
+    let who = operator.operator_id.as_str();
+    match is_unscoped_worker(&inner.pool, &operator.tenant_id, who).await {
+        Ok(true) => {}
+        Ok(false) => {
+            inner.warn(
+                Warning::NotWorker,
+                who,
+                "refused: the caller is not a worker with an empty scope",
+                "",
+            );
+            return problem(StatusCode::FORBIDDEN, "Not permitted to list documents");
+        }
+        Err(error) => return db_failure(inner, who, &error),
+    }
+    match read_page(&inner.pool, &operator.tenant_id, &query).await {
+        Ok(rows) => ok_json(page(rows, query.limit)),
+        Err(error) => db_failure(inner, who, &error),
     }
 }
 

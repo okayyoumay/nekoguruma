@@ -932,6 +932,17 @@ also refuses a route mounted any other way.
   agent's `onSiteDecision` event is stored ("The control channel" below, `agent_events.rs`).
 - `PUT /api/v1/documents/{sha256}` (`api/openapi.yaml`; `documents.rs`; ADR-500): stores an IR
   document for the caller's tenant behind the operator session. See "Storing a document" below.
+- `GET /api/v1/documents` (`api/openapi.yaml`; `documents.rs`; design 8.2.6, ADR-570): a page of
+  the IR documents of the caller's tenant, behind the operator session, with
+  `Cache-Control: no-store`. The session layer answers first, then the query (400: at most one
+  `limit`, digits from 1 to `documents::MAX_LIMIT`, 200, default `documents::DEFAULT_LIMIT`, 50,
+  and at most one `cursor`, nothing else, no percent decoding), then the permission (the role
+  `worker` with an empty scope, else 403), then one read (503, 500 for a fault). The order is
+  variant name then digest, both `COLLATE "C"`; the read takes one row more than the limit to
+  know whether `nextCursor` is written. The cursor is the unpadded base64url of the JSON array of
+  the last document's variant name and digest, both held to what a row may hold before they reach
+  the database. A refused query is logged at `debug`; the 403 and the database failures share the
+  gates of "Storing a document". Nothing is written.
 - `GET /api/v1/comm-log-uploads/scope` and `POST /api/v1/comm-log-uploads` (`api/openapi.yaml`;
   `comm_log_uploads.rs`; ADR-508): show the scope of a request for jobs' communication logs and
   write the request for the scope shown, behind the operator session. See "The communication-log
@@ -1635,7 +1646,9 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   completion (each deleting the key), the row's columns and its audit record, two racing stores on
   the real object server, a key another table holds, a failed audit insert rolling the row back, a
   digest per tenant, and a small and a 16 MiB document read back byte for byte from the real object
-  server and signed by the download route. The metadata bounds are unit tests in `src/documents.rs`.
+  server and signed by the download route. It covers the document list too (ADR-570): who may
+  read it, tenant isolation, the fields, the order, paging with a store between two pages and the
+  refused queries. The metadata bounds are unit tests in `src/documents.rs`.
   `comm_log_uploads.rs` covers the Web API (ADR-508 items 1 and 2) against the real router: the
   shape rules before the permission, the session and Origin, the permission and its loss between
   the calls, the 404 that is one answer for an unknown, another tenant's and another operator's

@@ -12,6 +12,9 @@
 //! The write job is checked on the simulator's side too: the request trace shows the session, the
 //! seed, the key, the write and the read-back, and the ECU's state file holds the new coding.
 //!
+//! Two tests cancel a job through `POST /api/v1/jobs/{jobId}/cancel` (ADR-568): one that runs, and
+//! one that waits for on-site approval.
+//!
 //! A third test stops the server under the agent, as a restart does, and starts it again on the
 //! same port (design 5.3; ADR-520): the agent's reconnection waits and an acquisition job and a
 //! write job that end while the server is away. A TCP proxy cannot stand in for the cut: the local
@@ -584,12 +587,14 @@ async fn serve(world: &World, store: &Arc<S3Store>, port: u16) -> (Running, serv
     .await
     .unwrap();
     let hub = server.hub();
-    let server = server.with_job_queue(Settings {
-        period: Duration::from_millis(50),
-        lease: LIMIT,
-        passes: None,
-        events: None,
-    });
+    let server = server
+        .with_job_queue(Settings {
+            period: Duration::from_millis(50),
+            lease: LIMIT,
+            passes: None,
+            events: None,
+        })
+        .with_cancel_requests(server::cancel_requests::Settings::default());
     (Running::spawn(server), hub)
 }
 
@@ -917,6 +922,146 @@ async fn a_write_job_created_through_the_web_api_rolls_back_when_its_read_back_i
     lab.finish().await;
 }
 
+/// Cancels the job through the Web API, which accepts it for the agent to end.
+async fn cancel(lab: &Lab, cookie: &str, job: &str) {
+    let addr = lab.addr();
+    let origin = ngr_local_guard::pinned_origin(addr.port());
+    let reply = crate::job_cancel::post_cancel(addr, job, Some(cookie), Some(&origin)).await;
+    assert_eq!(reply.status, 202, "{} {}", reply.head, reply.body);
+    assert_eq!(json(&reply)["state"], "cancelRequested", "{}", reply.body);
+}
+
+/// An acquisition job that runs on the simulators, waiting for the ECU's answer to its VIN read,
+/// is cancelled through the Web API (design 5.6, ADR-568): the server sends the cancel, the run
+/// ends at its next interruptible point without its second read, and the job ends `cancelled`,
+/// with no result and its vehicle's lock freed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_job_cancelled_through_the_web_api_ends_cancelled() {
+    let sim = Sim::new().await;
+    let lab = Lab::new().await;
+    let addr = lab.addr();
+    let cookie = login(addr, "alice").await;
+    let acquisition = safe_acquisition();
+    let reply = put_document(addr, &cookie, &acquisition).await;
+    assert_eq!(reply.status / 100, 2, "{} {}", reply.head, reply.body);
+    // The read of the VIN is answered only after a few seconds of response-pending answers,
+    // within which the cancel arrives.
+    fictional_ecm::send(
+        &sim.control_dir(),
+        "001",
+        r#"{"command": "inject_fault", "request": [34, 241, 144],
+            "fault": {"response_pending": {"count": 20, "interval_ms": 300}}}"#,
+    );
+    let mut agent = lab.start_agent(&sim);
+    lab.until("the agent to connect", &mut agent, || async {
+        lab.is_connected().await
+    })
+    .await;
+    let job = create(
+        &lab,
+        &cookie,
+        "acquire",
+        &request("acquire", &lab.agent_id, &acquisition),
+    )
+    .await;
+    lab.until("the run to wait for the VIN", &mut agent, || async {
+        lab.event_states(&job).await == ["received", "running"]
+            && sim
+                .requests()
+                .iter()
+                .any(|line| line.eq_ignore_ascii_case("uds 22 F190"))
+    })
+    .await;
+
+    cancel(&lab, &cookie, &job).await;
+    assert_eq!(
+        lab.until_failed(&job, &mut agent).await,
+        ("cancelled".to_owned(), String::new(), String::new())
+    );
+    assert_eq!(
+        lab.event_states(&job).await,
+        ["received", "running", "cancelled"]
+    );
+    assert_eq!(sim.requests().len(), 1, "{:?}", sim.requests());
+    let results: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM job_objects WHERE job_id = $1::uuid AND kind = 'result'",
+    )
+    .bind(&job)
+    .fetch_one(&lab.world.pool)
+    .await
+    .unwrap();
+    assert_eq!(results, 0);
+
+    let status = agent.stop().await;
+    assert_eq!(status, Some(0), "{}", agent.log_text());
+    lab.finish().await;
+}
+
+/// A job that waits for on-site approval is cancelled through the Web API (design 6.3, ADR-564,
+/// ADR-568): it leaves the waiting set and ends `cancelled` with nothing sent to the vehicle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_waiting_for_on_site_approval_cancelled_through_the_web_api_ends_cancelled() {
+    let sim = Sim::new().await;
+    let lab = Lab::new().await;
+    let addr = lab.addr();
+    let cookie = login(addr, "alice").await;
+    let acquisition = sim_worker::document(&sim_worker::program());
+    let reply = put_document(addr, &cookie, &acquisition).await;
+    assert_eq!(reply.status / 100, 2, "{} {}", reply.head, reply.body);
+    sqlx::query("UPDATE confirmation_defaults SET level = 'onSiteApproval' WHERE kind = 'acquire'")
+        .execute(&lab.world.pool)
+        .await
+        .unwrap();
+    // The agent's log says when the job waits.
+    sim.log_attempts();
+    let mut agent = lab.start_agent(&sim);
+    lab.until("the agent to connect", &mut agent, || async {
+        lab.is_connected().await
+    })
+    .await;
+    let job = create(
+        &lab,
+        &cookie,
+        "acquire",
+        &request("acquire", &lab.agent_id, &acquisition),
+    )
+    .await;
+    let log = agent.log.clone();
+    lab.until("the job to wait for approval", &mut agent, || async {
+        lab.event_states(&job).await == ["received"]
+            && std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("the job waits for on-site approval")
+    })
+    .await;
+
+    cancel(&lab, &cookie, &job).await;
+    assert_eq!(
+        lab.until_failed(&job, &mut agent).await,
+        ("cancelled".to_owned(), String::new(), String::new())
+    );
+    assert_eq!(lab.event_states(&job).await, ["received", "cancelled"]);
+    assert_eq!(sim.requests(), Vec::<String>::new());
+
+    let status = agent.stop().await;
+    assert_eq!(status, Some(0), "{}", agent.log_text());
+    lab.finish().await;
+}
+
+/// The acquisition with its reads declared safe to repeat and interruptible, so that a run that
+/// stops between them leaves a journal a resume would go on from.
+fn safe_acquisition() -> Vec<u8> {
+    let mut program = sim_worker::program();
+    program.sections = vec![diag_ir::Section {
+        start_pc: 0,
+        end_pc: u32::try_from(program.code.len()).unwrap(),
+        interruptible: diag_ir::Interruptible::Yes,
+        idempotency: diag_ir::Idempotency::Safe,
+        expected_millis: 0,
+    }];
+    sim_worker::document(&program)
+}
+
 /// An agent killed while a job runs, with its worker, is started again: its `connect` finds the job
 /// in its received-jobs ledger, goes on from the job's journal in the default journal directory
 /// (nothing tells it where that is) and the job completes with its result (design 5.3, 5.6, 8.2.5;
@@ -932,17 +1077,9 @@ async fn an_acquisition_job_goes_on_from_its_journal_when_the_agent_is_killed_an
     let lab = Lab::new().await;
     let addr = lab.addr();
     let cookie = login(addr, "alice").await;
-    // The acquisition's reads are declared safe to repeat, so a run that was cut off is a plain
-    // start: it goes on from its journal by running the program again from its first instruction.
-    let mut program = sim_worker::program();
-    program.sections = vec![diag_ir::Section {
-        start_pc: 0,
-        end_pc: u32::try_from(program.code.len()).unwrap(),
-        interruptible: diag_ir::Interruptible::Yes,
-        idempotency: diag_ir::Idempotency::Safe,
-        expected_millis: 0,
-    }];
-    let acquisition = sim_worker::document(&program);
+    // A run that was cut off is a plain start: it goes on from its journal by running the program
+    // again from its first instruction.
+    let acquisition = safe_acquisition();
     let reply = put_document(addr, &cookie, &acquisition).await;
     assert_eq!(reply.status / 100, 2, "{} {}", reply.head, reply.body);
     // The next read of the VIN gets a long run of response-pending answers.

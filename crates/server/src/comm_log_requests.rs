@@ -49,6 +49,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use crate::db::{failure, statement_timeouts};
 use crate::health::may_log;
 use crate::hub::{ConnectionId, Hub, OUTBOUND_CAPACITY};
+use crate::resend::Sent;
 use crate::session::now;
 use crate::uploads::live_state;
 
@@ -203,9 +204,6 @@ struct Due {
     agent: AgentId,
 }
 
-/// Where a row was last sent, and when: the agent, the connection and the time.
-type Sent = HashMap<RowKey, (AgentId, ConnectionId, std::time::Instant)>;
-
 /// Resolves when the stop has begun (or the hub is gone).
 async fn stopped(stopping: &mut watch::Receiver<bool>) {
     let _ = stopping.wait_for(|stop| *stop).await;
@@ -225,7 +223,7 @@ pub(crate) async fn run(
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let pass_gate = Mutex::new(None);
     let answer_gate = Mutex::new(None);
-    let mut sent = Sent::new();
+    let mut sent = Sent::default();
     loop {
         tokio::select! {
             () = stopped(&mut stopping) => return,
@@ -274,26 +272,20 @@ async fn pass(
     hub: &Hub,
     pool: &PgPool,
     lease: Duration,
-    sent: &mut Sent,
+    sent: &mut Sent<RowKey>,
 ) -> Result<(), sqlx::Error> {
     let connections: HashMap<AgentId, ConnectionId> = hub.connected().into_iter().collect();
     let at = now();
     // After a lease the stamp alone decides.
-    sent.retain(|_, (_, _, when)| at.duration_since(*when) < lease);
+    sent.expire(at, lease);
     // The rows whose agent has a newer connection than the one they were sent on are due again.
-    let stale: Vec<RowKey> = sent
-        .iter()
-        .filter(|(_, (agent, connection, _))| {
-            connections.get(agent).is_some_and(|now| now != connection)
-        })
-        .map(|(key, _)| key.clone())
-        .collect();
+    let stale = sent.replaced(&connections);
     let agents: Vec<String> = connections.keys().map(|agent| agent.0.clone()).collect();
     let due = read(pool, &agents, lease, &stale).await?;
     // A stale row that is not due any more was answered, expired or stored: forget it.
     for key in &stale {
         if !due.iter().any(|d| d.key == *key) {
-            sent.remove(key);
+            sent.forget(key);
         }
     }
     let mut stamped: (Vec<String>, Vec<String>, Vec<i64>) = Default::default();
@@ -302,7 +294,7 @@ async fn pass(
         stamped.0.push(tenant);
         stamped.1.push(job);
         stamped.2.push(generation);
-        sent.insert(due.key, (due.agent, connection, now()));
+        sent.record(due.key, due.agent, connection, now());
     }
     if stamped.0.is_empty() {
         return Ok(());

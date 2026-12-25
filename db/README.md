@@ -26,6 +26,10 @@ their first insert no longer fails for want of a partition.
 `migrations/0021_actuator_test.sql` adds the job kind `actuatorTest`, the role `actuatorTester`,
 the kind's row of `confirmation_defaults` and `ir_documents.actuator_test` (design 5.1, 6.3, 6.8,
 ADR-558).
+`migrations/0022_job_cancel.sql` adds `jobs.cancel_requested_at` and `jobs.cancel_requested_by`
+(set together by an operator's first accepted cancel, never cleared) and the partial index
+`jobs_cancel_open`. `jobs.state` keeps the agent's report; an unfinished job with a request is
+shown as `cancelRequested` (design 5.3, 5.6, ADR-568).
 
 ## How migrations are applied
 

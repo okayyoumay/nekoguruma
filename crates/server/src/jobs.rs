@@ -24,6 +24,17 @@
 //! request, that the deadline lies outside the bounds or that a named object is not stored. A
 //! job's ID is made here, never taken from the client.
 //!
+//! `POST /api/v1/jobs/{jobId}/cancel` (design 5.6, 6.8; ADR-568) needs what a creation needs of the
+//! operator: the role `worker` and a place on the allow-list of the job's agent. It is judged in
+//! this order: the session layer, the job under the read's rule (the same 404), the role (403), and
+//! under the job's row lock whether it has ended (409 `JOB_FINISHED`). A job that was never put on
+//! a connection ends `cancelled` here, and its vehicle's lock goes with it; the queue's take holds
+//! the same row lock, so the job is never sent. Any other open job has the request recorded, shows
+//! as `cancelRequested`, is not sent again, and ends by its agent's report, to which
+//! [`crate::cancel_requests`] sends `cancelCommand`. The first accepted request writes one
+//! `jobCancelRequested` row of `audit_log` in the same transaction. That request and every repeat
+//! answer 202 with the `Job`.
+//!
 //! What the 403 refused goes to the log only, through a gate per reason. Never logged: the
 //! body, the idempotency key, the VCI ID and the VIN.
 
@@ -51,6 +62,7 @@ use crate::agent_events::epoch_seconds;
 use crate::audit;
 use crate::db;
 use crate::health::may_log;
+use crate::hub::Hub;
 use crate::instruction_key::InstructionKey;
 use crate::operator_session::{SessionOperator, ok_json};
 use crate::problem::{Problem, database_failure};
@@ -60,6 +72,8 @@ use crate::register::{bounded_body_within, is_json};
 pub const PATH: &str = "/api/v1/jobs";
 /// The path of one job's read; a creation's `Location` is this path with the job's ID.
 pub const JOB_PATH: &str = "/api/v1/jobs/{jobId}";
+/// The path of one job's cancel.
+pub const CANCEL_PATH: &str = "/api/v1/jobs/{jobId}/cancel";
 /// The largest body accepted, in bytes; exactly this many pass.
 pub const MAX_BODY: usize = 16 * 1024;
 /// The longest idempotency key, in bytes.
@@ -495,8 +509,13 @@ fn deadline_in_bounds(deadline: Option<i64>, issued_at: u64) -> bool {
         .is_some_and(|after| (MIN_START_SECS..=MAX_START_SECS).contains(&after))
 }
 
-/// The job columns every read and the insert return, in the order of [`Stored`].
-const JOB_COLUMNS: &str = "id::text, kind, state, progress_permille, confirmation_level, \
+/// The job columns every read and the insert return, in the order of [`Stored`]. The state shown
+/// is `cancelRequested` while an open job has a recorded cancel, whatever its agent last reported
+/// (ADR-568).
+const JOB_COLUMNS: &str = "id::text, kind, \
+     CASE WHEN finished_at IS NULL AND cancel_requested_at IS NOT NULL THEN 'cancelRequested' \
+          ELSE state END, \
+     progress_permille, confirmation_level, \
      operator_id::text, request_hash, failure_code, procedure_code";
 
 type StoredRow = (
@@ -667,10 +686,14 @@ struct Inner {
     gates: Gates,
     /// The log gates of the read: unavailable, then internal.
     read_gates: [Mutex<Option<Instant>>; 2],
+    /// The log gates of the cancel: unavailable, internal, then refused.
+    cancel_gates: [Mutex<Option<Instant>>; 3],
+    /// Woken when a cancel is recorded.
+    hub: Hub,
 }
 
 impl Jobs {
-    pub fn new(pool: PgPool, key: Arc<InstructionKey>) -> Jobs {
+    pub fn new(pool: PgPool, key: Arc<InstructionKey>, hub: Hub) -> Jobs {
         Jobs(Arc::new(Inner {
             pool,
             key,
@@ -678,6 +701,8 @@ impl Jobs {
                 slots: std::array::from_fn(|_| Mutex::new(None)),
             },
             read_gates: std::array::from_fn(|_| Mutex::new(None)),
+            cancel_gates: std::array::from_fn(|_| Mutex::new(None)),
+            hub,
         }))
     }
 }
@@ -888,7 +913,170 @@ pub async fn read(
     }
 }
 
+/// What the cancel transaction decided.
+enum Cancel {
+    /// This request was the first: it ended the job (`ended`) or was recorded for its agent.
+    Accepted {
+        job: Stored,
+        ended: bool,
+    },
+    /// The job already has a recorded cancel and is open; nothing was written.
+    Repeated(Stored),
+    /// The caller may not read the job, or there is none.
+    NoSuchJob,
+    /// The caller reads the job and lacks the role `worker`.
+    NotWorker,
+    Finished,
+}
+
+/// Ends a job that was never put on a connection, records who asked and releases the vehicle lock
+/// it holds (design 8.8): `$1` the tenant, `$2` the job, `$3` the operator.
+const CANCEL_UNSENT_SQL: &str = concat!(
+    "WITH ended AS ( \
+       UPDATE jobs SET state = 'cancelled', finished_at = now(), cancel_requested_at = now(), \
+           cancel_requested_by = $3::uuid \
+       WHERE tenant_id = $1::uuid AND id = $2::uuid \
+       RETURNING tenant_id, id, vin) ",
+    db::delete_own_lock!()
+);
+
+/// Records the request on a job its agent may hold (parameters as [`CANCEL_UNSENT_SQL`]).
+const CANCEL_RECORD_SQL: &str = "UPDATE jobs SET cancel_requested_at = now(), \
+         cancel_requested_by = $3::uuid \
+     WHERE tenant_id = $1::uuid AND id = $2::uuid";
+
+/// The job's row, locked: whether it has ended, whether it was never put on a connection, and
+/// whether a cancel is recorded. A mark that was released leaves its attempt counted, so such a
+/// job counts as sent.
+const CANCEL_LOCK_SQL: &str = "SELECT finished_at IS NOT NULL, \
+         state = 'received' AND delivered_at IS NULL AND delivery_sent_at IS NULL \
+             AND delivery_attempts = 0, \
+         cancel_requested_at IS NOT NULL \
+     FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid FOR UPDATE";
+
+/// `POST /api/v1/jobs/{jobId}/cancel`: 202 with the `Job` for an accepted request and for a repeat
+/// of it, [`no_such_job`], 403 or 409 `JOB_FINISHED` (ADR-568).
+pub async fn cancel(
+    State(jobs): State<Jobs>,
+    Extension(operator): Extension<SessionOperator>,
+    job_id: Result<Path<String>, PathRejection>,
+) -> Response {
+    let inner = &*jobs.0;
+    let job_id = match path_job_id(job_id) {
+        Ok(job_id) => job_id,
+        Err(problem) => return problem.into_response(),
+    };
+    let now = Instant::now();
+    match inner.cancel_for(&operator, &job_id).await {
+        Ok(Cancel::Accepted { job, ended }) => {
+            tracing::info!(
+                job_id = %job.id,
+                operator_id = %operator.operator_id,
+                ended_by_server = ended,
+                "job cancel accepted"
+            );
+            if !ended {
+                inner.hub.wake_cancels();
+            }
+            accepted(&job)
+        }
+        Ok(Cancel::Repeated(job)) => accepted(&job),
+        Ok(Cancel::NoSuchJob) => no_such_job().into_response(),
+        Ok(Cancel::NotWorker) => {
+            if may_log(&inner.cancel_gates[2], now, LOG_EVERY) {
+                tracing::warn!(
+                    reason = Denial::NotWorker.word(),
+                    operator_id = %operator.operator_id,
+                    "job cancel refused"
+                );
+            }
+            Problem::new(StatusCode::FORBIDDEN, "Not permitted to cancel this job").into_response()
+        }
+        Ok(Cancel::Finished) => {
+            Problem::with_code(StatusCode::CONFLICT, "The job has ended", "JOB_FINISHED")
+                .into_response()
+        }
+        Err(error) => database_failure(
+            &error,
+            "job cancel",
+            ["Job cancel unavailable", "The request failed"],
+            [&inner.cancel_gates[0], &inner.cancel_gates[1]],
+            now,
+            LOG_EVERY,
+        )
+        .into_response(),
+    }
+}
+
 impl Inner {
+    /// The cancel's transaction. Read committed is stated, so that the statement that waits for
+    /// the row's lock (behind a delivery pass or an agent's report) sees what was committed. Any
+    /// early return drops the transaction, which rolls back.
+    async fn cancel_for(
+        &self,
+        operator: &SessionOperator,
+        job_id: &str,
+    ) -> Result<Cancel, sqlx::Error> {
+        if !is_canonical_uuid(job_id) {
+            return Ok(Cancel::NoSuchJob);
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        db::statement_timeouts(&mut tx).await?;
+        if listed_job(&mut tx, operator, job_id).await?.is_none() {
+            return Ok(Cancel::NoSuchJob);
+        }
+        let (worker,): (bool,) = sqlx::query_as(concat!("SELECT ", db::worker_unscoped!()))
+            .bind(&operator.tenant_id)
+            .bind(&operator.operator_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !worker {
+            return Ok(Cancel::NotWorker);
+        }
+        let (finished, unsent, requested): (bool, bool, bool) = sqlx::query_as(CANCEL_LOCK_SQL)
+            .bind(&operator.tenant_id)
+            .bind(job_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if finished {
+            return Ok(Cancel::Finished);
+        }
+        if !requested {
+            let statement = if unsent {
+                CANCEL_UNSENT_SQL
+            } else {
+                CANCEL_RECORD_SQL
+            };
+            sqlx::query(statement)
+                .bind(&operator.tenant_id)
+                .bind(job_id)
+                .bind(&operator.operator_id)
+                .execute(&mut *tx)
+                .await?;
+            audit::job_cancel_requested(
+                &mut tx,
+                &operator.tenant_id,
+                &operator.operator_id,
+                job_id,
+                unsent,
+            )
+            .await?;
+        }
+        // Read again for the answer: the job as this transaction leaves it.
+        let Some(job) = listed_job(&mut tx, operator, job_id).await? else {
+            return Ok(Cancel::NoSuchJob);
+        };
+        tx.commit().await?;
+        Ok(if requested {
+            Cancel::Repeated(job)
+        } else {
+            Cancel::Accepted { job, ended: unsent }
+        })
+    }
+
     /// The job `job_id` as `operator` may read it ([`listed_job`]). An ID that is not a
     /// canonical UUID asks the database nothing.
     async fn read_for(

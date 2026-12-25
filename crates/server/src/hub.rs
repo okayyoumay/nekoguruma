@@ -24,7 +24,7 @@
 //!
 //! The lock is a `std` mutex and is never held across an await.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -34,7 +34,7 @@ use shared_proto::{
     JobId, MAX_CONTROL_MESSAGE_LEN, ServerMessage,
 };
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 /// How many frames wait in one connection's outbound queue.
@@ -82,6 +82,8 @@ struct Inner {
     next_command: AtomicU64,
     /// True once the stop has begun; every session task watches it.
     stopping: watch::Sender<bool>,
+    /// Wakes the task that sends cancel requests ([`Hub::wake_cancels`]).
+    cancels: Notify,
 }
 
 impl Default for Inner {
@@ -92,7 +94,9 @@ impl Default for Inner {
                 current: HashMap::new(),
                 tasks: Some(JoinSet::new()),
                 inbox: None,
+                reconciled: HashSet::new(),
             }),
+            cancels: Notify::new(),
             next_command: AtomicU64::new(1),
             stopping: watch::Sender::new(false),
         }
@@ -114,6 +118,8 @@ struct State {
     /// The inbox's sender, once [`Hub::inbox`] has handed out the receiver; until then a message
     /// is dropped, not buffered.
     inbox: Option<mpsc::Sender<Inbound>>,
+    /// The agents whose `reconcile` has been applied since the cancel task last looked.
+    reconciled: HashSet<AgentId>,
 }
 
 struct Handle {
@@ -390,6 +396,40 @@ impl Hub {
         self.queue_frame(agent, None, frame)
     }
 
+    /// Queues a `cancelCommand` on `agent`'s current connection, as
+    /// [`Hub::send_log_upload_command`] does: unsigned, not answered, and sent again by its
+    /// caller until the job ends (ADR-568).
+    pub fn send_cancel_command(
+        &self,
+        agent: &AgentId,
+        job_id: &JobId,
+    ) -> Result<ConnectionId, SendError> {
+        let frame = ServerMessage::CancelCommand {
+            job_id: job_id.clone(),
+        }
+        .encode()
+        .map_err(|e| SendError::TooLarge { source: Some(e) })?;
+        self.queue_frame(agent, None, frame)
+    }
+
+    /// Has the cancel task pass at once. A wake with nobody waiting is kept for the next wait.
+    pub(crate) fn wake_cancels(&self) {
+        self.0.cancels.notify_one();
+    }
+
+    /// [`Hub::wake_cancels`] after `agent`'s `reconcile` was applied: the task sends the agent's
+    /// cancel requests again.
+    pub(crate) fn wake_cancels_reconciled(&self, agent: &AgentId) {
+        self.0.lock().reconciled.insert(agent.clone());
+        self.wake_cancels();
+    }
+
+    /// Resolves at the next wake, with the agents whose `reconcile` was applied since the last one.
+    pub(crate) async fn cancel_wake(&self) -> HashSet<AgentId> {
+        self.0.cancels.notified().await;
+        std::mem::take(&mut self.0.lock().reconciled)
+    }
+
     /// Calls `send` for each of `items` in order, and returns the ones it settled, with its
     /// result: an `Ok` or a `TooLarge`. An agent whose queue is full or which has no current
     /// connection (`Busy`, `NotConnected`) gets nothing more from the call, so its later items keep
@@ -402,7 +442,7 @@ impl Hub {
         mut send: impl FnMut(&T) -> Result<R, SendError>,
     ) -> Vec<(T, Result<R, SendError>)> {
         let mut settled = Vec::new();
-        let mut skipped: std::collections::HashSet<AgentId> = std::collections::HashSet::new();
+        let mut skipped: HashSet<AgentId> = HashSet::new();
         for item in items {
             if stopped() {
                 break;

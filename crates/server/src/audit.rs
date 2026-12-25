@@ -3,7 +3,8 @@
 //! Job creation writes one, copied from the job's own row by the database inside the creating
 //! transaction, so that it cannot differ from the job and is never written for a creation that
 //! rolls back. The document store writes one for a document it stored (ADR-500), in the
-//! transaction of the row's insert. A job reopened without its vehicle lock gets one in the
+//! transaction of the row's insert. An operator's cancel writes one in the transaction that
+//! records or applies it (ADR-568). A job reopened without its vehicle lock gets one in the
 //! transaction that stores the report (ADR-520 item 6). An agent's report of an on-site approval or
 //! refusal writes one in that same transaction (ADR-562).
 
@@ -103,6 +104,35 @@ pub(crate) async fn comm_log_upload_requested(
             "the audit row of a log request was written {written} times"
         )));
     }
+    Ok(())
+}
+
+/// Writes the `jobCancelRequested` row of an operator's cancel that this transaction recorded or
+/// applied (ADR-568).
+///
+/// The row names the operator who asked; the agent, the job, the VIN and the confirmation level
+/// are copied from the job's row. The detail says whether the server ended the job itself, as it
+/// does for one it never sent.
+pub(crate) async fn job_cancel_requested(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    operator_id: &str,
+    job_id: &str,
+    ended_by_server: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, operator_id, agent_id, job_id, vin, action, \
+             confirmation_level, detail) \
+         SELECT tenant_id, $3::uuid, agent_id, id, vin, 'jobCancelRequested', \
+             confirmation_level, jsonb_build_object('endedByServer', $4::boolean) \
+         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid",
+    )
+    .bind(tenant_id)
+    .bind(job_id)
+    .bind(operator_id)
+    .bind(ended_by_server)
+    .execute(tx)
+    .await?;
     Ok(())
 }
 

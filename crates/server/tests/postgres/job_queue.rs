@@ -1254,7 +1254,7 @@ async fn the_inbox_is_still_read_while_a_pass_waits_for_a_lock_on_the_jobs_table
     u.finish().await;
 }
 
-/// `Server::start` turns the queue on, `Server::bind` leaves it off.
+/// `Server::start` turns the queue and the cancel delivery on, `Server::bind` leaves them off.
 #[tokio::test]
 async fn start_turns_the_queue_on_and_bind_leaves_it_off() {
     let pg = TestPostgres::start();
@@ -1275,11 +1275,13 @@ async fn start_turns_the_queue_on_and_bind_leaves_it_off() {
     };
     let started = Server::start(&config).await.unwrap();
     assert!(started.job_queue_enabled());
+    assert!(started.cancel_requests_enabled());
     Running::spawn(started).finish().await;
     let bound = Server::bind(&config.http, pg.pool_connected().await, instruction_key())
         .await
         .unwrap();
     assert!(!bound.job_queue_enabled());
+    assert!(!bound.cancel_requests_enabled());
 }
 
 // ---------------------------------------------------------------------------------------------

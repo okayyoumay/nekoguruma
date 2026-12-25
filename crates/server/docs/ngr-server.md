@@ -156,7 +156,7 @@ dir = "/opt/nekoguruma/ui"   # absolute; holds index.html
    most `shutdown_grace_secs`, and exit 0. A second signal during the grace period ends the wait
    at once (still exit 0). What is still open then is aborted: the HTTP connections first, then
    the hub's tasks (the control channel sessions, the revocation pass, the completion pass, the delivery queue, the
-   job expiry task and the communication-log task), then the object server is stopped (SIGTERM, at most 10 seconds, then SIGKILL;
+   job expiry task, the communication-log task and the cancel delivery task), then the object server is stopped (SIGTERM, at most 10 seconds, then SIGKILL;
    a second signal kills it at once), then the database pool is closed (see "The control channel"
    below). The tasks are started by `Server::run` before it accepts a request, and each one ends
    at the stop, so none runs against a closed pool. A connection that has not delivered a complete
@@ -839,6 +839,33 @@ ngr-server user disable --config <file> --username alice
   key that is not the active one, a locked vehicle, a 503 and a 500 have their own gate, once a minute. The body,
   the idempotency key, the VCI ID and the VIN are never logged.
 
+## Cancelling a job
+
+`jobs.rs` (the route) and `cancel_requests.rs` (the delivery); design 5.3, ADR-568.
+
+- **`POST /api/v1/jobs/{jobId}/cancel`**, behind the session layer. The path's ID and the read
+  rule as for `GET` (the same 404), then the role `worker` with an empty scope (403, logged once
+  a minute as `not_worker`), then one row lock on the job (`FOR UPDATE`, in a read committed
+  transaction with the 5 second timeouts). A finished job is 409 `JOB_FINISHED`. A request that is
+  already recorded writes nothing. Otherwise a job that was never put on a connection (`received`,
+  `delivery_attempts` 0, no mark, no delivery time) is set `cancelled` with its end time and loses
+  its vehicle lock in one statement; any other job gets only `cancel_requested_at` and
+  `cancel_requested_by`. Both cases set those two columns and write one `audit_log` row,
+  `jobCancelRequested`, whose detail `endedByServer` tells them apart. 202 with the `Job`, as a
+  creation's, for the first request and every repeat.
+- **What a recorded request changes.** The `Job` shows `cancelRequested` while the job is
+  unfinished, while the `state` column keeps the agent's reports, so a later report cannot take
+  it back and the expiry task, reconciliation and the retired-key sweep judge the row as before.
+  The delivery queue's take leaves the job out, and no on-site approval token is issued for it.
+- **The delivery task** is one of the hub's tasks, on with `Server::start`. A pass reads the
+  unfinished jobs with a request whose agent is connected and unrevoked, at most 16 of each agent
+  and 100 in all, oldest request first, and queues `cancelCommand` on the current connection. It
+  remembers in memory the connection that took each one, and leaves it out while that connection
+  is current and 90 seconds have not passed. A pass runs every 10 seconds, at once when a request
+  is recorded, and after the delivery queue applies an agent's `reconcile`, which also makes that
+  agent's jobs due. After a restart of the server the memory is empty, so every open request is
+  due. A failed pass is logged at most once a minute.
+
 ## Routes
 
 Every route is mounted through `Mounts::mount` in `lib.rs`, which records its method and path.
@@ -882,10 +909,12 @@ also refuses a route mounted any other way.
   rule (ADR-567). A failed read is 503 (500 for a fault of
   the query or its row), each logged at most once a minute. Nothing is written, the audit log
   included.
+- `POST /api/v1/jobs/{jobId}/cancel` (`api/openapi.yaml`; `jobs.rs`; design 5.3, ADR-568): asks
+  for a job to be cancelled, behind the operator session. See "Cancelling a job" above.
 - `POST /api/v1/jobs/{jobId}/on-site-approval-token` (`api/openapi.yaml`; `approval_tokens.rs`;
   ADR-559, ADR-562): gives an operator on the agent's allow-list the token for a job that waits
   for on-site approval (level `onSiteApproval`, not started, start deadline not reached, no
-  approval recorded), behind the operator session. One read judges 404 (no such job in the
+  approval recorded, no cancel asked for), behind the operator session. One read judges 404 (no such job in the
   tenant), 403 (agent revoked or caller not listed; logged once a minute), 409
   `NOT_AWAITING_APPROVAL` and 503 (the instruction key is not the active one), in that order.
   Nothing is written. The `onSiteApproved` or `onSiteRefused` audit row is written when the

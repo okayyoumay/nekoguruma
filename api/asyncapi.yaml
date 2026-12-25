@@ -364,8 +364,8 @@ components:
         jobState events report the outcome. The agent ignores a job it does not hold and a repeat.
         A job that has not begun ends cancelled with nothing sent; a running one ends at its next
         interruptible point (design 5.6). The server sends it while the job is unfinished: when the
-        operator asks, on each new connection, after the connection's reconcile and again every 90
-        seconds, so an agent keeps no cancel over a restart.
+        operator asks, on each new connection, after the connection's reconcile, after it
+        queues a job frame for the agent and again every 90 seconds, so an agent keeps no cancel over a restart.
       payload:
         type: object
         additionalProperties: false
@@ -659,7 +659,10 @@ components:
         and that the list leaves out: a read-only kind (acquire, identify, monitorSession,
         monitorCapture) ends failed and any other kind needsOnSiteRecovery, both with the failure
         code notHeldByAgent and the job's vehicle lock freed; the job is never sent again
-        (ADR-520 item 4). A reconcile from a connection that is no longer the agent's current one
+        (ADR-520 item 4). It also ends, as cancelled with no failure code, a job that was put on
+        an earlier connection, was never acknowledged, is still received, has a recorded cancel
+        and is not listed (ADR-569). An agent whose ledger is poisoned sends no reconcile until
+        it has opened the ledger again. A reconcile from a connection that is no longer the agent's current one
         ends nothing.
       payload:
         type: object

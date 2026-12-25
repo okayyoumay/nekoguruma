@@ -335,14 +335,17 @@ paths:
         server sends `cancelCommand` to the agent, again after a reconnect and periodically, and
         does not send the job itself again. The agent holds the request through an uninterruptible
         section (8.10.1), and a run that ends as it would anyway reports that end, `completed`
-        included. A job that was sent and that its agent never received ends `expired` at its
-        start deadline.
+        included. A job that was sent and never acknowledged, and that a later connection's
+        `reconcile` does not name, ends `cancelled`; without one it ends `expired` at its start
+        deadline. A report that reopens a `needsOnSiteRecovery` job clears the request.
 
-        The permission is that of creating a job: the role `worker` and a place on the
-        allowed-user list of the job's agent; the caller need not be the creator. The first rule
+        The permission is the role `worker` and a place on the allowed-user list of the job's
+        agent, for every job kind (an actuator test needs no `actuatorTester`); the caller need
+        not be the creator, and a revoked agent's jobs can be cancelled (ADR-569). The first rule
         that applies answers: **404** as `GET /v1/jobs/{jobId}` answers it (the caller can read no
         job of this ID); **403** for a caller who reads the job and lacks the role; **409** with
-        the code `JOB_FINISHED` for a job that has ended. An accepted request and every repeat of
+        the code `JOB_FINISHED` for a job that has ended, except one that is `cancelled` with its
+        request recorded, whose repeat answers 202. An accepted request and every repeat of
         it while the job is open answer **202** with the job. The first accepted request is
         recorded in the audit log. The request has no body.
 

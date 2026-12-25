@@ -1,7 +1,7 @@
 # ADR-568: An Operator Cancels a Job Through the Server, and the Agent's Report Ends a Delivered One
 
 **Date:** 2026-12-24
-**Status:** Accepted
+**Status:** Accepted (Decision items 1, 3 and 9 amended by ADR-569: permission, repeats, reopened jobs and live-run cancels)
 **Affects:** design 5.3, 5.6; `api/asyncapi.yaml` (`CancelCommand`), `api/openapi.yaml`
 (`POST /v1/jobs/{jobId}/cancel`); `crates/agent` (`intake`, `control`, `job_report`),
 `crates/server`; amends ADR-461, ADR-475, ADR-511, ADR-513 and ADR-564; relies on ADR-330,

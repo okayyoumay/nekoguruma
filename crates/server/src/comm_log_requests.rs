@@ -294,7 +294,8 @@ async fn pass(
         stamped.0.push(tenant);
         stamped.1.push(job);
         stamped.2.push(generation);
-        sent.record(due.key, due.agent, connection, now());
+        // Nothing here forgets by epoch.
+        sent.record(due.key, due.agent, connection, now(), 0);
     }
     if stamped.0.is_empty() {
         return Ok(());

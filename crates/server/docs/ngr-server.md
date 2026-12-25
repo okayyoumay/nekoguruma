@@ -866,7 +866,10 @@ ngr-server user disable --config <file> --username alice
   remembers in memory the connection that took each one, and leaves it out while that connection
   is current and 90 seconds have not passed. A pass runs every 10 seconds, at once when a request
   is recorded, and after the delivery queue applies an agent's `reconcile`, which also makes that
-  agent's jobs due, as does a job frame the delivery queue has just queued for an agent. After a restart of the server the memory is empty, so every open request is
+  agent's jobs due, as does a job frame the delivery queue has just queued for an agent. In both
+  cases only the commands queued before the reconcile was applied or the job frame was queued are
+  forgotten: the hub numbers these wakes and each send, so a command queued since is not sent twice
+  because the task acted on the wake late. After a restart of the server the memory is empty, so every open request is
   due. A failed pass is logged at most once a minute.
 
 ## Routes

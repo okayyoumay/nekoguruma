@@ -6,7 +6,9 @@
 //! and remembers, in memory, the connection that took it. A job is due when it was never sent by
 //! this process, when its agent has a newer connection than the one it was sent on, when
 //! [`Settings::lease`] has passed since, when a `reconcile` of its agent has been applied, or when
-//! a job frame has been queued for its agent. A pass runs every [`Settings::period`], and at once
+//! a job frame has been queued for its agent. Those last two make due only what was sent before
+//! them ([`Hub::send_cancel_command`] numbers each send), however late the task acts on the wake.
+//! A pass runs every [`Settings::period`], and at once
 //! when the hub is woken ([`Hub::wake_cancels`]): by a new request, by an applied `reconcile` and
 //! by the delivery queue after it queued a job, so that a cancel that reached the connection
 //! before its job's frame goes again behind it. A command is therefore sent at least once to a
@@ -104,11 +106,7 @@ pub(crate) async fn run(
         tokio::select! {
             () = stopped(&mut stopping) => return,
             _ = ticks.tick() => {}
-            resend = hub.cancel_wake() => {
-                for agent in &resend {
-                    sent.forget_agent(agent);
-                }
-            }
+            resend = hub.cancel_wake() => forget_resent(&mut sent, &resend),
         }
         let done = tokio::select! {
             () = stopped(&mut stopping) => return,
@@ -127,6 +125,13 @@ pub(crate) async fn run(
                 }
             }
         }
+    }
+}
+
+/// Forgets, for each agent of a wake, the commands sent before the wake, so that they go again.
+fn forget_resent(sent: &mut Sent<String>, resend: &HashMap<AgentId, u64>) {
+    for (agent, epoch) in resend {
+        sent.forget_agent_before(agent, *epoch);
     }
 }
 
@@ -165,9 +170,44 @@ async fn pass(
     );
     for ((job, agent), result) in settled {
         // The only other result is a frame that cannot be encoded, which a UUID never makes.
-        if let Ok(connection) = result {
-            sent.record(job.0, agent, connection, now());
+        if let Ok((connection, epoch)) = result {
+            sent.record(job.0, agent, connection, now(), epoch);
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ADR-569 item 1: a wake makes due what was queued before it, not what was queued since,
+    // however late the task acts on it.
+    #[tokio::test]
+    async fn a_wake_acted_on_late_keeps_the_commands_sent_after_it() {
+        let hub = Hub::new();
+        let agent = AgentId("a".to_owned());
+        let registered = hub.register(&agent).unwrap();
+        let connections = HashMap::from([(agent.clone(), registered.id)]);
+        let mut sent = Sent::default();
+        let send = |sent: &mut Sent<String>, job: &str| {
+            let (connection, epoch) = hub
+                .send_cancel_command(&agent, &JobId(job.to_owned()))
+                .unwrap();
+            sent.record(job.to_owned(), agent.clone(), connection, now(), epoch);
+        };
+
+        send(&mut sent, "before");
+        hub.wake_cancels_for(&agent);
+        send(&mut sent, "after");
+        forget_resent(&mut sent, &hub.cancel_wake().await);
+        assert_eq!(sent.on_current(&connections), ["after"]);
+
+        // Of two wakes not yet acted on, the later one counts.
+        hub.wake_cancels_for(&agent);
+        send(&mut sent, "between");
+        hub.wake_cancels_for(&agent);
+        forget_resent(&mut sent, &hub.cancel_wake().await);
+        assert_eq!(sent.on_current(&connections), Vec::<String>::new());
+    }
 }

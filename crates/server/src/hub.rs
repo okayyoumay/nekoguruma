@@ -96,7 +96,8 @@ impl Default for Inner {
                 current: HashMap::new(),
                 tasks: Some(JoinSet::new()),
                 inbox: None,
-                resend: HashSet::new(),
+                resend: HashMap::new(),
+                cancel_epoch: 0,
             }),
             cancels: Notify::new(),
             next_command: AtomicU64::new(1),
@@ -120,8 +121,12 @@ struct State {
     /// The inbox's sender, once [`Hub::inbox`] has handed out the receiver; until then a message
     /// is dropped, not buffered.
     inbox: Option<mpsc::Sender<Inbound>>,
-    /// The agents whose cancel requests are to go again, since the cancel task last looked.
-    resend: HashSet<AgentId>,
+    /// The agents whose cancel requests are to go again, since the cancel task last looked, each
+    /// with the [`State::cancel_epoch`] of its latest such wake.
+    resend: HashMap<AgentId, u64>,
+    /// Rises at every [`Hub::wake_cancels_for`]. A cancel command takes the value with its place
+    /// in the outbound queue, so it says whether the command was sent before or after a wake.
+    cancel_epoch: u64,
 }
 
 struct Handle {
@@ -406,7 +411,7 @@ impl Hub {
         {
             return Err(SendError::TooLarge { source: None });
         }
-        let (connection, permit) = self.reserve_frame(agent, connection)?;
+        let (connection, _, permit) = self.reserve_frame(agent, connection)?;
         Ok(Reservation {
             permit,
             frame,
@@ -436,16 +441,19 @@ impl Hub {
         .encode()
         .map_err(|e| SendError::TooLarge { source: Some(e) })?;
         self.queue_frame(agent, frame)
+            .map(|(connection, _)| connection)
     }
 
     /// Queues a `cancelCommand` on `agent`'s current connection, as
     /// [`Hub::send_log_upload_command`] does: unsigned, not answered, and sent again by its
-    /// caller until the job ends (ADR-568).
+    /// caller until the job ends (ADR-568). `Ok` also gives the number of
+    /// [`Hub::wake_cancels_for`] calls made before the frame was queued: a wake with a higher
+    /// number came after it.
     pub fn send_cancel_command(
         &self,
         agent: &AgentId,
         job_id: &JobId,
-    ) -> Result<ConnectionId, SendError> {
+    ) -> Result<(ConnectionId, u64), SendError> {
         let frame = ServerMessage::CancelCommand {
             job_id: job_id.clone(),
         }
@@ -460,15 +468,23 @@ impl Hub {
     }
 
     /// [`Hub::wake_cancels`] when `agent`'s cancel requests have to go again: its `reconcile`
-    /// was applied, or a job frame was queued that a cancel queued before it cannot reach.
+    /// was applied, or a job frame was queued that a cancel queued before it cannot reach. Call
+    /// it after the reconcile has committed or the frame has been queued: what counts as sent
+    /// before is what was queued before this call.
     pub(crate) fn wake_cancels_for(&self, agent: &AgentId) {
-        self.0.lock().resend.insert(agent.clone());
+        {
+            let mut state = self.0.lock();
+            state.cancel_epoch += 1;
+            // The counter only rises, so this replaces an entry with a lower number.
+            let epoch = state.cancel_epoch;
+            state.resend.insert(agent.clone(), epoch);
+        }
         self.wake_cancels();
     }
 
     /// Resolves at the next wake, with the agents whose cancel requests are to go again since the
-    /// last one.
-    pub(crate) async fn cancel_wake(&self) -> HashSet<AgentId> {
+    /// last one: those sent before the agent's number (see [`Hub::send_cancel_command`]).
+    pub(crate) async fn cancel_wake(&self) -> HashMap<AgentId, u64> {
         self.0.cancels.notified().await;
         std::mem::take(&mut self.0.lock().resend)
     }
@@ -504,20 +520,25 @@ impl Hub {
     }
 
     /// Puts an encoded frame on the agent's current connection's outbound queue, and says which
-    /// connection took it.
-    fn queue_frame(&self, agent: &AgentId, frame: String) -> Result<ConnectionId, SendError> {
-        let (connection, permit) = self.reserve_frame(agent, None)?;
+    /// connection took it and what [`State::cancel_epoch`] was before the frame was queued.
+    fn queue_frame(
+        &self,
+        agent: &AgentId,
+        frame: String,
+    ) -> Result<(ConnectionId, u64), SendError> {
+        let (connection, epoch, permit) = self.reserve_frame(agent, None)?;
         permit.send(frame);
-        Ok(connection)
+        Ok((connection, epoch))
     }
 
     /// Takes a place on the agent's current connection's outbound queue, and says which
-    /// connection gave it. With `expected`, only while that is the current connection.
+    /// connection gave it, with [`State::cancel_epoch`] read under the same lock. With `expected`,
+    /// only while that is the current connection.
     fn reserve_frame(
         &self,
         agent: &AgentId,
         expected: Option<(ConnectionId, &Arc<CapabilitiesReport>)>,
-    ) -> Result<(ConnectionId, mpsc::OwnedPermit<String>), SendError> {
+    ) -> Result<(ConnectionId, u64, mpsc::OwnedPermit<String>), SendError> {
         let state = self.0.lock();
         if state.tasks.is_none() {
             return Err(SendError::NotConnected);
@@ -534,7 +555,7 @@ impl Hub {
             return Err(SendError::NotConnected);
         }
         match handle.outbound.clone().try_reserve_owned() {
-            Ok(permit) => Ok((handle.id, permit)),
+            Ok(permit) => Ok((handle.id, state.cancel_epoch, permit)),
             Err(TrySendError::Full(_)) => Err(SendError::Busy),
             Err(TrySendError::Closed(_)) => Err(SendError::NotConnected),
         }

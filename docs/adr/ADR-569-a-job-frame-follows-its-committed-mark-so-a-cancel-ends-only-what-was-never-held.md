@@ -40,7 +40,9 @@ repeat and the reopening rules of the cancel needed to be fixed.
    answer's writes and a release match the row against the delivery's own mark and attempt number
    only, since a mark that did not commit can no longer have a delivery. A pass that queued a
    frame wakes the cancel task, which sends the agent's cancels again, because a cancel committed
-   after the take can have reached the connection before the job's frame.
+   after the take can have reached the connection before the job's frame. It sends again only the
+   cancels queued before that frame: the hub numbers each such wake, and a cancel sent since the
+   wake is not repeated, however late the task acts on it.
 2. **The row keeps when it was last marked.** `jobs.delivery_marked_at` (migration 0023) is set
    with `delivery_sent_at` and never cleared, so it survives a release.
 3. **A `reconcile` also ends a sent and unacknowledged job that was cancelled (amends ADR-520

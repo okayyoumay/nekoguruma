@@ -55,7 +55,7 @@ mod tests {
     }
 
     #[test]
-    fn every_route_lists_its_statuses_once_and_none_is_a_refusal() {
+    fn every_route_lists_its_statuses_once_and_no_refusal_but_a_promised_409() {
         for table in [
             SESSION_RESULTS,
             UPGRADE_RESULTS,

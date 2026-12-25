@@ -4087,20 +4087,31 @@ fn imported(prefix: &str, tree: &str, paths: &mut Vec<String>) {
     imported(&prefix, &inner[start..], paths);
 }
 
-/// What in `source` reaches a clock that a paused runtime does not drive: the wall clock, or
-/// `std`'s `Instant`, by its path or through any `use` of it or of `std::time` itself. Comment
-/// lines are not looked at.
-fn clock_uses(source: &str) -> Vec<String> {
+/// Whether `code` has `word` with no identifier character on either side.
+fn has_word(code: &str, word: &str) -> bool {
+    let in_identifier = |c: char| c.is_alphanumeric() || c == '_';
+    code.match_indices(word).any(|(at, _)| {
+        !code[..at].ends_with(in_identifier) && !code[at + word.len()..].starts_with(in_identifier)
+    })
+}
+
+/// The clocks that a paused runtime does not drive which `source` reaches, each named once:
+/// the wall clock, or `std`'s `Instant`, by its path or through any `use` of it, or
+/// `std::time` imported as a whole. Comment lines are not looked at.
+fn clock_uses(source: &str) -> Vec<&'static str> {
     let code = source
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n");
-    let mut found: Vec<String> = ["SystemTime", "UNIX_EPOCH", "chrono", "std::time::Instant"]
-        .into_iter()
-        .filter(|word| code.contains(word))
-        .map(str::to_owned)
-        .collect();
+    let mut found: std::collections::BTreeSet<&'static str> =
+        ["SystemTime", "UNIX_EPOCH", "std::time::Instant"]
+            .into_iter()
+            .filter(|word| code.contains(word))
+            .collect();
+    if has_word(&code, "chrono") {
+        found.insert("chrono");
+    }
     for (at, keyword) in code.match_indices("use ") {
         if code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
             continue;
@@ -4109,20 +4120,14 @@ fn clock_uses(source: &str) -> Vec<String> {
         let mut paths = Vec::new();
         imported("", tree, &mut paths);
         for path in paths {
-            let path = path.trim_start_matches("::");
-            if [
-                "std::time",
-                "std::time::self",
-                "std::time::*",
-                "std::time::Instant",
-            ]
-            .contains(&path)
-            {
-                found.push(format!("use {path}"));
-            }
+            match path.trim_start_matches("::") {
+                "std::time::Instant" => found.insert("std::time::Instant"),
+                "std::time" | "std::time::self" | "std::time::*" => found.insert("std::time"),
+                _ => false,
+            };
         }
     }
-    found
+    found.into_iter().collect()
 }
 
 /// The `.rs` files under `dir` that are not test modules.
@@ -4157,11 +4162,21 @@ fn j_the_session_reads_no_wall_clock() {
     for source in [
         "use std::time::Duration;",
         "use tokio::time::Instant;",
+        "fn synchronous() { let chronological = 1; }",
         "use std::{io, time::Duration};\nuse tokio::time::{self, Instant};",
         "// use std::time::Instant;",
     ] {
-        assert_eq!(clock_uses(source), Vec::<String>::new(), "{source}");
+        assert_eq!(clock_uses(source), Vec::<&str>::new(), "{source}");
     }
+    // One use is one finding, however it is imported.
+    for source in [
+        "use std::time::Instant;",
+        "use std::time::Duration;\nuse std::time::Instant;",
+        "use std::time::{Duration, Instant};\nfn f() { let _ = std::time::Instant::now(); }",
+    ] {
+        assert_eq!(clock_uses(source), ["std::time::Instant"], "{source}");
+    }
+    assert_eq!(clock_uses("use chrono::Utc;"), ["chrono"]);
 
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = vec![src.join("control.rs")];
@@ -4174,7 +4189,7 @@ fn j_the_session_reads_no_wall_clock() {
     for file in files {
         let found = clock_uses(&std::fs::read_to_string(&file).unwrap());
         let allowed: &[&str] = if file == fault {
-            &["use std::time::Instant"]
+            &["std::time::Instant"]
         } else {
             &[]
         };

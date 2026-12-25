@@ -86,6 +86,9 @@ pub const MAX_UPLOADS: u32 = 8;
 
 /// The most an object may declare: 4 GiB.
 pub const MAX_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+/// The most a `result` may declare: 64 MiB, the largest the agent's upload ledger takes. The
+/// result route holds a result in memory, so begin refuses one it could not serve (ADR-571).
+pub const MAX_RESULT_SIZE: u64 = 64 * 1024 * 1024;
 /// The size of a part, which is the store's minimum part (ADR-493 item 3). A row keeps the size
 /// it was begun with.
 pub const PART_BYTES: u64 = 5 * 1024 * 1024;
@@ -1112,7 +1115,7 @@ async fn lookup_job(
     if instruction.ownership_generation != declared.generation {
         return Ok(JobLookup::OtherGeneration);
     }
-    let row = live_row(&mut tx, tenant, declared).await?;
+    let row = declared_row(&mut tx, tenant, declared).await?;
     // A live row is answered whatever the request's state is now: a repeated begin of an upload
     // in flight must not meet a refusal or an expiry that came after it started (a row begun
     // before migration 0016 has no request and is answered the same way). A row that this begin
@@ -1209,25 +1212,67 @@ async fn slot_uploads(
     Ok(Slot { started, live })
 }
 
-/// The row that is not `failed` for the declared job, generation and kind.
-async fn live_row(
+/// The [`live_row`] of the declaration's job, generation and kind.
+async fn declared_row(
     tx: &mut sqlx::PgConnection,
     tenant: &str,
     declared: &Declared,
 ) -> Result<Option<Row>, sqlx::Error> {
-    let generation = db::bigint(declared.generation)?;
+    live_row(
+        tx,
+        tenant,
+        &declared.job_id,
+        declared.generation,
+        declared.kind,
+    )
+    .await
+}
+
+/// The row that is not `failed` for the job, generation and kind.
+async fn live_row(
+    tx: &mut sqlx::PgConnection,
+    tenant: &str,
+    job: &str,
+    generation: u64,
+    kind: &str,
+) -> Result<Option<Row>, sqlx::Error> {
+    let generation = db::bigint(generation)?;
     let raw: Option<RawRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {ROW_COLUMNS} FROM job_objects WHERE tenant_id = $1::uuid AND job_id = $2::uuid \
          AND generation = $3 AND kind = $4 AND {}",
         live_state!("job_objects")
     )))
     .bind(tenant)
-    .bind(&declared.job_id)
+    .bind(job)
     .bind(generation)
-    .bind(declared.kind)
+    .bind(kind)
     .fetch_optional(tx)
     .await?;
     Ok(raw.and_then(Row::from_raw))
+}
+
+/// An uploaded object whose completion was verified, as its row names it.
+pub(crate) struct FinishedObject {
+    pub(crate) storage_key: String,
+    pub(crate) size: u64,
+    pub(crate) digest: String,
+}
+
+/// The `result` object of the job's ownership generation, if its upload is `finished`.
+pub(crate) async fn finished_result(
+    tx: &mut sqlx::PgConnection,
+    tenant: &str,
+    job: &str,
+    generation: u64,
+) -> Result<Option<FinishedObject>, sqlx::Error> {
+    let row = live_row(tx, tenant, job, generation, "result").await?;
+    Ok(row
+        .filter(|row| row.state == "finished")
+        .map(|row| FinishedObject {
+            storage_key: row.storage_key,
+            size: row.size_bytes,
+            digest: row.digest,
+        }))
 }
 
 /// Why [`insert_row`] failed. The two differ in what is known of the row: a failed statement (or
@@ -1348,7 +1393,7 @@ async fn reread(
 ) -> Result<Option<Row>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     db::statement_timeouts(&mut tx).await?;
-    live_row(&mut tx, tenant, declared).await
+    declared_row(&mut tx, tenant, declared).await
 }
 
 /// The caller's row by its ID: `None` for an unknown ID and for another agent's or tenant's.
@@ -1548,8 +1593,9 @@ impl<'de> Deserialize<'de> for Raw {
     }
 }
 
-/// What begin declares, judged for its shape. A length past [`MAX_SIZE`] is a shape that is
-/// valid: the caller answers it 413 once the whole shape has passed.
+/// What begin declares, judged for its shape. A length past its kind's limit ([`MAX_SIZE`], or
+/// [`MAX_RESULT_SIZE`] for a `result`) is a shape that is valid: the caller answers it 413 once
+/// the whole shape has passed.
 struct Declared {
     job_id: String,
     generation: u64,
@@ -1583,8 +1629,13 @@ fn shape(headers: &HeaderMap, body: &[u8]) -> Option<Declared> {
         "commLog" => "commLog",
         _ => return None,
     };
+    let limit = if kind == "result" {
+        MAX_RESULT_SIZE
+    } else {
+        MAX_SIZE
+    };
     let (size, over) = match raw.size_bytes? {
-        Number::Int(s) => (s, s > MAX_SIZE),
+        Number::Int(s) => (s, s > limit),
         Number::Huge => (u64::MAX, true),
         Number::Bad => return None,
     };
@@ -2379,16 +2430,16 @@ mod tests {
 
     const JOB: &str = "0192f3a4-5b6c-7d8e-8f90-123456789abc";
 
-    fn body(size: &str) -> String {
+    fn body(kind: &str, size: &str) -> String {
         format!(
-            r#"{{"jobId":"{JOB}","generation":1,"kind":"result","sizeBytes":{size},"sha256":"{}"}}"#,
+            r#"{{"jobId":"{JOB}","generation":1,"kind":"{kind}","sizeBytes":{size},"sha256":"{}"}}"#,
             "ab".repeat(32)
         )
     }
 
     #[test]
     fn a_number_past_u64_is_over_the_limit_and_not_malformed() {
-        let shaped = |size: &str| shape(&headers(), body(size).as_bytes());
+        let shaped = |size: &str| shape(&headers(), body("commLog", size).as_bytes());
         assert!(!shaped("4294967296").unwrap().over);
         assert!(shaped("4294967297").unwrap().over);
         assert!(shaped("18446744073709551615").unwrap().over);

@@ -920,6 +920,19 @@ also refuses a route mounted any other way.
   rule (ADR-567). A failed read is 503 (500 for a fault of
   the query or its row), each logged at most once a minute. Nothing is written, the audit log
   included.
+- `GET /api/v1/jobs/{jobId}/result` (`api/openapi.yaml`; `job_results.rs`; design 6.8, ADR-571):
+  answers the bytes of the job's `finished` `result` object of the ownership generation its stored
+  instruction names, as `application/json` with `Cache-Control: no-store`, behind the operator
+  session and under the job read's rule (the same 404). A readable job without such an object is
+  404 `RESULT_NOT_AVAILABLE`, whatever its state. The object is read whole, at most 64 MiB
+  (begin refuses a larger `result`), and its length and SHA-256 compared with the row before
+  anything is sent: a mismatch, an object the store does not hold, a larger recorded size, or a
+  row or instruction that does not parse is 500. Any other failed object-store read, or a server
+  without a store, is 503. The answer carries `Content-Security-Policy: default-src 'none';
+  sandbox`, since its bytes are the agent's. Two reads at most hold a result in memory, from the store
+  read until the answer's bytes are dropped; one more is 503 with `Retry-After`. A warning names
+  the job and the cause, at most once a minute per reason, never the content, digest or key.
+  Nothing is written.
 - `POST /api/v1/jobs/{jobId}/cancel` (`api/openapi.yaml`; `jobs.rs`; design 5.3, ADR-568): asks
   for a job to be cancelled, behind the operator session. See "Cancelling a job" above.
 - `POST /api/v1/jobs/{jobId}/on-site-approval-token` (`api/openapi.yaml`; `approval_tokens.rs`;
@@ -964,7 +977,7 @@ built does not reach them; `Server::start` passes the store it opened, and tests
 
 A request is judged in this order: the guard, the method (405), the body (4 KiB, within 5
 seconds: 413, 408, 400; the part URL and the status take no body), the shape (400), begin's length
-(over 4 GiB: 413), the token (401 with `WWW-Authenticate: Bearer`, the same answer as for control
+(over 4 GiB, or a `result` over 64 MiB, ADR-571: 413), the token (401 with `WWW-Authenticate: Bearer`, the same answer as for control
 and for a revoked or missing agent row), the agent's row (a revoked or missing row drops the
 agent's tokens; 503 when it cannot be read), the job or the upload (404, also for another
 agent's or tenant's), the request against the row (a part past the count 400, a row that is not

@@ -58,7 +58,7 @@ use shared_proto::{
     AgentId, ConfirmationLevel, INSTRUCTION_VERSION, JobId, JobInstruction, JobKind, VciId, Vin,
     is_canonical_uuid, is_well_formed_vin,
 };
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
 use crate::agent_events::epoch_seconds;
 use crate::audit;
@@ -518,7 +518,7 @@ const JOB_COLUMNS: &str = "id::text, kind, \
      CASE WHEN finished_at IS NULL AND cancel_requested_at IS NOT NULL THEN 'cancelRequested' \
           ELSE state END, \
      progress_permille, confirmation_level, \
-     operator_id::text, request_hash, failure_code, procedure_code";
+     operator_id::text, request_hash, failure_code, procedure_code, agent_id::text";
 
 type StoredRow = (
     String,
@@ -530,11 +530,12 @@ type StoredRow = (
     Option<Vec<u8>>,
     Option<String>,
     Option<String>,
+    String,
 );
 
 /// A job row, as far as the answer and the key's decision need it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Stored {
+pub(crate) struct Stored {
     id: String,
     kind: String,
     state: String,
@@ -546,6 +547,8 @@ struct Stored {
     failure_code: Option<String>,
     /// The procedure's own code, with the failure code `procedure`.
     procedure_code: Option<String>,
+    /// The job's agent. It is not in the `Job` document.
+    pub(crate) agent_id: String,
 }
 
 impl From<StoredRow> for Stored {
@@ -560,6 +563,7 @@ impl From<StoredRow> for Stored {
             request_hash: row.6,
             failure_code: row.7,
             procedure_code: row.8,
+            agent_id: row.9,
         }
     }
 }
@@ -900,8 +904,8 @@ pub async fn read(
         Ok(job_id) => job_id,
         Err(problem) => return problem.into_response(),
     };
-    match inner.read_for(&operator, &job_id).await {
-        Ok(Some(job)) => ok_json(job.document()),
+    match read_listed(&inner.pool, &operator, &job_id).await {
+        Ok(Some((_, job))) => ok_json(job.document()),
         Ok(None) => no_such_job().into_response(),
         Err(error) => database_failure(
             &error,
@@ -1081,21 +1085,6 @@ impl Inner {
         } else {
             Cancel::Accepted { job, ended: unsent }
         })
-    }
-
-    /// The job `job_id` as `operator` may read it ([`listed_job`]). An ID that is not a
-    /// canonical UUID asks the database nothing.
-    async fn read_for(
-        &self,
-        operator: &SessionOperator,
-        job_id: &str,
-    ) -> Result<Option<Stored>, sqlx::Error> {
-        if !is_canonical_uuid(job_id) {
-            return Ok(None);
-        }
-        let mut tx = self.pool.begin().await?;
-        db::statement_timeouts(&mut tx).await?;
-        listed_job(&mut tx, operator, job_id).await
     }
 
     /// The transaction (step 7 of the order). Read committed is stated, not assumed: the
@@ -1395,6 +1384,23 @@ async fn read_by_key(
     .fetch_optional(tx)
     .await?;
     Ok(row.map(Stored::from))
+}
+
+/// The job `job_id` as `operator` may read it ([`listed_job`]), with the transaction that read
+/// it, for a route that reads more under the same rule. An ID that is not a canonical UUID asks
+/// the database nothing.
+pub(crate) async fn read_listed(
+    pool: &PgPool,
+    operator: &SessionOperator,
+    job_id: &str,
+) -> Result<Option<(Transaction<'static, Postgres>, Stored)>, sqlx::Error> {
+    if !is_canonical_uuid(job_id) {
+        return Ok(None);
+    }
+    let mut tx = pool.begin().await?;
+    db::statement_timeouts(&mut tx).await?;
+    let job = listed_job(&mut tx, operator, job_id).await?;
+    Ok(job.map(|job| (tx, job)))
 }
 
 /// The job `job_id` if `operator` may read it (ADR-567): of the operator's tenant, with an agent
@@ -2127,6 +2133,7 @@ mod tests {
             request_hash: None,
             failure_code: None,
             procedure_code: None,
+            agent_id: "a".into(),
         };
         assert_eq!(
             stored.document(),
@@ -2150,6 +2157,7 @@ mod tests {
             request_hash: None,
             failure_code: Some("procedure".into()),
             procedure_code: Some("P-17".into()),
+            agent_id: "a".into(),
         };
         assert_eq!(
             stored.document()["failure"],

@@ -260,6 +260,67 @@ paths:
         '500': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
 
+  /v1/jobs/{jobId}/result:
+    get:
+      tags: [jobs]
+      summary: Get the result a job's agent uploaded (6.8, ADR-571)
+      description: |
+        Answers the job's `result` object byte for byte as its agent uploaded it (5.2): for a
+        procedure run the final state of the run as JSON, for an identification job its report.
+        The result is the one of the job's current ownership generation whose upload is
+        finished, whatever the job's state. The server does not read or change its content.
+
+        Who may read it is who may read the job (`GET /v1/jobs/{jobId}`, ADR-567), and a caller
+        who may not gets that route's **404**. A caller who may, for a job with no finished
+        result, gets **404** with the `code` `RESULT_NOT_AVAILABLE`. The result is uploaded
+        apart from the job's state reports, so a `completed` job can answer this for a while;
+        a job that did not end well may never have one.
+
+        The server reads the whole object and checks its length and SHA-256 against what the
+        agent declared before it sends any of it. An object that does not match, one the object
+        store no longer holds, or one recorded as over 64 MiB, is **500**. At most two results are held in memory at once; a further request is
+        **503** with `Retry-After`. Reading writes nothing and makes no audit record.
+
+        Like every operator route on the local deployment it needs a live session, as `GET /v1/me`
+        does.
+      security:
+        - operatorSession: []
+      parameters:
+        - $ref: '#/components/parameters/JobId'
+      responses:
+        '200':
+          description: The result's bytes; not cached
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+            Content-Security-Policy: { schema: { type: string }, description: "`default-src 'none'; sandbox`" }
+          content:
+            application/json:
+              schema: { type: object, description: The agent's JSON document, as uploaded }
+        '401':
+          description: No live session; a presented `ngr_session` is cleared
+          headers:
+            WWW-Authenticate: { schema: { type: string }, description: '`Ngr-Session`' }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: The caller can read no job of this ID (the document `GET /v1/jobs/{jobId}` answers), or the job has no finished result (`code` `RESULT_NOT_AVAILABLE`)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '405':
+          description: A method other than GET or HEAD
+          headers:
+            Allow: { schema: { type: string }, description: '`GET,HEAD`' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503':
+          description: The database or the object store is unavailable, or too many results are being read (then with `Retry-After`)
+          headers:
+            Retry-After: { schema: { type: integer }, description: Only for too many reads at once }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
   /v1/jobs/{jobId}/on-site-approval-token:
     post:
       tags: [jobs]
@@ -1073,7 +1134,8 @@ paths:
         names another ownership generation than the one declared is **404**, in any state of
         the job, and so is a `commLog` for a job and generation that no operator has requested
         from this agent (a request in any state but `refused`; ADR-508), whose
-        begin starts nothing in the store; a length over 4 GiB is **413**. A length written
+        begin starts nothing in the store; a length over 4 GiB, or for a `result` over 64 MiB
+        (67108864 bytes, ADR-571), is **413**. A length written
         with a fraction or an exponent is judged as a double: an integral value of 2^64 or more
         (`18446744073709551616`, `1e30`) is over the limit (**413**), any other (`1.5`, `5e9`, a
         negative number) and a number beyond a double (`1e400`) is **400**.
@@ -1982,7 +2044,7 @@ components:
           type: string
           enum: [result, commLog]
           description: The run's final VM state as JSON, or the job's communication log (8.11)
-        sizeBytes: { type: integer, minimum: 0, description: The length the agent declares; over 4 GiB (4294967296 bytes) is refused with 413, after the shape is judged }
+        sizeBytes: { type: integer, minimum: 0, description: The length the agent declares; over 4 GiB (4294967296 bytes), or for a `result` over 64 MiB (67108864 bytes), is refused with 413, after the shape is judged }
         sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: SHA-256 of the object, lowercase hex }
     Upload:
       type: object

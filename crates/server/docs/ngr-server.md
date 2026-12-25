@@ -862,7 +862,12 @@ ngr-server user disable --config <file> --username alice
   The delivery queue's take leaves the job out, and no on-site approval token is issued for it.
 - **The delivery task** is one of the hub's tasks, on with `Server::start`. A pass reads the
   unfinished jobs with a request whose agent is connected and unrevoked, at most 16 of each agent
-  and 100 in all, oldest request first, and queues `cancelCommand` on the current connection. It
+  and 100 in all, and queues `cancelCommand` on the current connection. A due job this process
+  never sent goes before any it sent, and those go the longest-unsent first, so more open cancels
+  than a pass sends are all reached in turn; that order also ranks an agent's own jobs. Among jobs
+  equal in it, each agent's first goes before any agent's second, the oldest request first. For
+  the order it remembers, past the lease, the pass that last sent each job, and drops the jobs
+  that are no longer open cancels. It
   remembers in memory the connection that took each one, and leaves it out while that connection
   is current and 90 seconds have not passed. A pass runs every 10 seconds, at once when a request
   is recorded, and after the delivery queue applies an agent's `reconcile`, which also makes that

@@ -14,14 +14,19 @@
 //! before its job's frame goes again behind it. A command is therefore sent at least once to a
 //! connected agent and again until the job ends.
 //!
-//! Fairness and bounds: a pass reads at most [`PER_AGENT`] jobs of each agent, the oldest request
-//! first, and [`BATCH`] in all, the lowest ranks first, and sends with [`Hub::send_in_order`].
-//! Revoked agents are sent nothing. The task writes nothing to the database.
+//! Fairness and bounds: a pass reads at most [`PER_AGENT`] jobs of each agent and
+//! [`Settings::batch`] in all, and sends with [`Hub::send_in_order`]. A due job this process never
+//! sent goes before any it sent, and those go the longest-unsent first, so a job is not left behind
+//! by others that are due again. That order also ranks an agent's own jobs; among jobs equal in it,
+//! each agent's first goes before any agent's second, and the oldest request first. For that the
+//! task remembers, past the lease, the pass that last sent each job, until a pass finds the job
+//! no longer an open cancel. Revoked agents are sent nothing. The task writes nothing to the
+//! database.
 //!
 //! The task ends when the stop begins. A failed pass is logged at most once in [`LOG_EVERY`] and
 //! is tried again at the next tick.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,7 +44,7 @@ use crate::hub::{ConnectionId, Hub, OUTBOUND_CAPACITY};
 use crate::resend::Sent;
 use crate::session::now;
 
-/// How many jobs one pass sends.
+/// How many jobs one pass sends, unless [`Settings::batch`] says otherwise.
 const BATCH: i64 = 100;
 /// How many jobs of one agent a pass reads: what its outbound queue holds.
 #[expect(
@@ -50,7 +55,8 @@ const PER_AGENT: i64 = OUTBOUND_CAPACITY as i64;
 /// A failed pass is logged at most this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
 
-/// When the task passes. Tests shorten or lengthen the period and the lease and count the passes.
+/// When the task passes and how much it sends. Tests shorten or lengthen the period and the lease,
+/// lower the batch and count the passes.
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -58,6 +64,8 @@ pub struct Settings {
     pub period: Duration,
     /// How long a sent command is left alone before it is sent again.
     pub lease: Duration,
+    /// How many jobs one pass sends.
+    pub batch: i64,
     /// Counts the passes that finished (a test waits on it).
     pub passes: Option<Arc<AtomicU64>>,
 }
@@ -67,23 +75,38 @@ impl Default for Settings {
         Settings {
             period: PERIOD,
             lease: LEASE,
+            batch: BATCH,
             passes: None,
         }
     }
 }
 
 /// The jobs to send: not finished, with a recorded cancel, of a connected agent (`$1`) that is not
-/// revoked, without the jobs `$2`; at most `$3` of each agent and `$4` in all.
+/// revoked, without the jobs `$2`; at most `$3` of each agent and `$4` in all. `$5` and `$6` are
+/// the jobs sent before and the number of the pass that last sent each.
 #[doc(hidden)]
 pub const DUE_SQL: &str = "SELECT id::text, agent_id::text FROM ( \
-       SELECT j.id, j.agent_id, j.cancel_requested_at, \
+       SELECT j.id, j.agent_id, j.cancel_requested_at, s.sent_in, \
          row_number() OVER (PARTITION BY j.agent_id \
-           ORDER BY j.cancel_requested_at, j.id) AS rank \
+           ORDER BY s.sent_in NULLS FIRST, j.cancel_requested_at, j.id) AS rank \
        FROM jobs j \
        JOIN agents a ON a.id = j.agent_id AND a.tenant_id = j.tenant_id AND a.revoked_at IS NULL \
+       LEFT JOIN unnest($5::uuid[], $6::bigint[]) AS s(job_id, sent_in) ON s.job_id = j.id \
        WHERE j.cancel_requested_at IS NOT NULL AND j.finished_at IS NULL \
          AND j.agent_id = ANY($1::uuid[]) AND j.id <> ALL($2::uuid[])) due \
-     WHERE rank <= $3 ORDER BY rank, cancel_requested_at, id LIMIT $4";
+     WHERE rank <= $3 ORDER BY sent_in NULLS FIRST, rank, cancel_requested_at, id LIMIT $4";
+
+/// The jobs among `$1` that are still unfinished with a recorded cancel.
+const OPEN_SQL: &str = "SELECT id::text FROM jobs \
+     WHERE id = ANY($1::uuid[]) AND cancel_requested_at IS NOT NULL AND finished_at IS NULL";
+
+/// Which pass last sent each job. It outlives the lease, and orders the due jobs.
+#[derive(Debug, Default)]
+struct History {
+    /// The number of the latest pass.
+    pass: i64,
+    last_sent: HashMap<String, i64>,
+}
 
 /// Resolves when the stop has begun (or the hub is gone).
 async fn stopped(stopping: &mut watch::Receiver<bool>) {
@@ -102,6 +125,7 @@ pub(crate) async fn run(
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let gate = Mutex::new(None);
     let mut sent = Sent::default();
+    let mut history = History::default();
     loop {
         tokio::select! {
             () = stopped(&mut stopping) => return,
@@ -110,7 +134,7 @@ pub(crate) async fn run(
         }
         let done = tokio::select! {
             () = stopped(&mut stopping) => return,
-            done = pass(&hub, &pool, settings.lease, &mut sent) => done,
+            done = pass(&hub, &pool, &settings, &mut sent, &mut history) => done,
         };
         match done {
             Ok(()) => {
@@ -139,22 +163,41 @@ fn forget_resent(sent: &mut Sent<String>, resend: &HashMap<AgentId, u64>) {
 async fn pass(
     hub: &Hub,
     pool: &PgPool,
-    lease: Duration,
+    settings: &Settings,
     sent: &mut Sent<String>,
+    history: &mut History,
 ) -> Result<(), sqlx::Error> {
     let connections: HashMap<AgentId, ConnectionId> = hub.connected().into_iter().collect();
-    sent.expire(now(), lease);
+    sent.expire(now(), settings.lease);
     if connections.is_empty() {
         return Ok(());
     }
     let agents: Vec<&str> = connections.keys().map(|agent| agent.0.as_str()).collect();
     let mut tx = pool.begin().await?;
     statement_timeouts(&mut tx).await?;
+    // Only the open cancels are remembered, which bounds the history.
+    if !history.last_sent.is_empty() {
+        let remembered: Vec<&str> = history.last_sent.keys().map(String::as_str).collect();
+        let open: HashSet<String> = sqlx::query_scalar(OPEN_SQL)
+            .bind(remembered)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+        history.last_sent.retain(|job, _| open.contains(job));
+    }
+    let (jobs, sent_in): (Vec<&str>, Vec<i64>) = history
+        .last_sent
+        .iter()
+        .map(|(job, pass)| (job.as_str(), *pass))
+        .unzip();
     let due: Vec<(String, String)> = sqlx::query_as(DUE_SQL)
         .bind(agents)
         .bind(sent.on_current(&connections))
         .bind(PER_AGENT)
-        .bind(BATCH)
+        .bind(settings.batch)
+        .bind(jobs)
+        .bind(sent_in)
         .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -168,9 +211,11 @@ async fn pass(
         || false,
         |(job, agent)| hub.send_cancel_command(agent, job),
     );
+    history.pass += 1;
     for ((job, agent), result) in settled {
         // The only other result is a frame that cannot be encoded, which a UUID never makes.
         if let Ok((connection, epoch)) = result {
+            history.last_sent.insert(job.0.clone(), history.pass);
             sent.record(job.0, agent, connection, now(), epoch);
         }
     }

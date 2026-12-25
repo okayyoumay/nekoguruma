@@ -7,6 +7,7 @@
 //! been seen, or, for a command that nothing would follow, after a quiet period in which the passes
 //! have been counted.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,10 +42,16 @@ struct Rig {
 impl Rig {
     /// A server whose cancel task passes every `period` and leaves a sent command for `lease`.
     async fn new(period: Duration, lease: Duration) -> Rig {
+        Rig::with(period, lease, Settings::default().batch).await
+    }
+
+    /// [`Rig::new`] with a cancel task that sends at most `batch` jobs a pass.
+    async fn with(period: Duration, lease: Duration, batch: i64) -> Rig {
         let passes = Arc::new(AtomicU64::new(0));
         let cancels = Settings {
             period,
             lease,
+            batch,
             passes: Some(Arc::clone(&passes)),
         };
         Rig {
@@ -875,19 +882,56 @@ async fn a_pass_reads_each_agents_oldest_requests_the_first_of_every_agent_first
         .await;
         jobs.push(job);
     }
-    let due = |per_agent: i64, in_all: i64| {
+    let due = |per_agent: i64, in_all: i64, sent: &[(usize, i64)]| {
+        let (sent, sent_in): (Vec<String>, Vec<i64>) = sent
+            .iter()
+            .map(|(n, pass)| (jobs[*n].clone(), *pass))
+            .unzip();
         sqlx::query_as::<_, (String, String)>(DUE_SQL)
             .bind(vec![u.id.clone(), other.clone()])
             .bind(Vec::<String>::new())
             .bind(per_agent)
             .bind(in_all)
+            .bind(sent)
+            .bind(sent_in)
     };
     let ids =
         |rows: Vec<(String, String)>| rows.into_iter().map(|(job, _)| job).collect::<Vec<_>>();
-    let read = ids(due(2, 10).fetch_all(&u.w.pool).await.unwrap());
+    let read = ids(due(2, 10, &[]).fetch_all(&u.w.pool).await.unwrap());
     assert_eq!(read, [&jobs[0], &jobs[3], &jobs[1]].map(Clone::clone));
-    let read = ids(due(3, 2).fetch_all(&u.w.pool).await.unwrap());
+    let read = ids(due(3, 2, &[]).fetch_all(&u.w.pool).await.unwrap());
     assert_eq!(read, [&jobs[0], &jobs[3]].map(Clone::clone));
+    // A job never sent goes before any that was, among an agent's own jobs too, and of those
+    // sent the longest-unsent goes first.
+    let sent = [(0, 2), (1, 1), (3, 1)];
+    let read = ids(due(1, 10, &sent).fetch_all(&u.w.pool).await.unwrap());
+    assert_eq!(read, [&jobs[2], &jobs[3]].map(Clone::clone));
+    let read = ids(due(3, 10, &sent).fetch_all(&u.w.pool).await.unwrap());
+    assert_eq!(read, [2, 3, 1, 0].map(|n: usize| jobs[n].clone()));
+    rig.u.finish().await;
+}
+
+// ADR-568 item 3: with more open cancels than a pass sends, and every sent one due again at the
+// next pass, the ones not yet sent still go, and then every one goes again.
+#[tokio::test]
+async fn more_open_cancels_than_one_pass_sends_are_all_sent_and_sent_again() {
+    let rig = Rig::with(PERIOD, Duration::ZERO, 2).await;
+    let u = &rig.u;
+    let mut jobs = HashSet::new();
+    for order in 1..=5 {
+        let job = marked_job(u, order, "now()").await;
+        ask_to_cancel(u, &job).await;
+        jobs.insert(job);
+    }
+    let mut client = rig.connect().await;
+    // Five jobs, two a pass: the first three passes send every job, and so do the next three.
+    for round in ["first", "again"] {
+        let mut got = HashSet::new();
+        for _ in 0..6 {
+            got.insert(cancel_command(&mut client).await);
+        }
+        assert_eq!(got, jobs, "{round}");
+    }
     rig.u.finish().await;
 }
 

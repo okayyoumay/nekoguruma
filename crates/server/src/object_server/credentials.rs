@@ -435,8 +435,8 @@ mod tests {
     }
 
     // K6. Needs root, since a chown to another account does, so it is ignored and run by hand as
-    // root. The owner rule it relies on is judged on synthetic metadata in `fs_guard`'s tests,
-    // which CI runs.
+    // root. The owner rules it relies on are judged on synthetic metadata in tests CI runs: the
+    // file's in `fs_guard`'s tests, the directory's in `storage::local`'s.
     #[cfg(unix)]
     #[test]
     #[ignore = "needs root to give a file to another account; run as root with `--run-ignored=only`"]

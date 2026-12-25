@@ -653,9 +653,8 @@ async fn tester_present_reqrsp_live_flip_takes_effect_on_next_due_send() {
         "the due-triggered sends before the flip should not be CP_P3Phys-gapped (waited {elapsed:?})"
     );
 
-    // Flip CP_TesterPresentReqRsp live, via CoptUpdateparam -- issued directly
-    // (not via promote_via_update_param, whose own ~100ms settling sleep
-    // would confound the immediately-following written_count check below).
+    // Flip CP_TesterPresentReqRsp live, via CoptUpdateparam -- issued directly,
+    // without promote_via_update_param's own ~100ms settling sleep.
     set_com_param_unum32(&mut client, cll_handle, CP_TESTER_PRESENT_REQ_RSP, 0).await;
     client
         .start_com_primitive(StartComPrimitiveRequest {

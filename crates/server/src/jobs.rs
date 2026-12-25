@@ -27,13 +27,15 @@
 //! `POST /api/v1/jobs/{jobId}/cancel` (design 5.6, 6.8; ADR-568) needs what a creation needs of the
 //! operator: the role `worker` and a place on the allow-list of the job's agent. It is judged in
 //! this order: the session layer, the job under the read's rule (the same 404), the role (403), and
-//! under the job's row lock whether it has ended (409 `JOB_FINISHED`). A job that was never put on
+//! under the job's row lock whether it has ended (409 `JOB_FINISHED`, except for the repeat below). A job that was never put on
 //! a connection ends `cancelled` here, and its vehicle's lock goes with it; the queue's take holds
 //! the same row lock, so the job is never sent. Any other open job has the request recorded, shows
 //! as `cancelRequested`, is not sent again, and ends by its agent's report, to which
 //! [`crate::cancel_requests`] sends `cancelCommand`. The first accepted request writes one
 //! `jobCancelRequested` row of `audit_log` in the same transaction. That request and every repeat
-//! answer 202 with the `Job`.
+//! answer 202 with the `Job`, also a repeat on a job that is `cancelled` and has a recorded
+//! request, whether the server, its `reconcile` end of a sent job the agent never took (ADR-569)
+//! or the agent ended it.
 //!
 //! What the 403 refused goes to the log only, through a gate per reason. Never logged: the
 //! body, the idempotency key, the VCI ID and the VIN.

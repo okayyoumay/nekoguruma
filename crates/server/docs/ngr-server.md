@@ -1285,8 +1285,8 @@ connection with hyper's `with_upgrades()`.
   job is held: it stays `received`, gets no attempt and no mark, and the sweep expires it at its
   start deadline. A held job is logged once per job and connection at info, with whether the VCI
   or a schema version was missing (at most 64 jobs looked at per pass, leaving out those already logged on the current connection, so a later pass reaches the next ones); the record of logged
-  pairs drops a connection once it is gone. The instruction is queued with
-  `Hub::send_job_command_on(agent, connection, report, signed_job)`, which answers
+  pairs drops a connection once it is gone. The queue reserves the instruction's place with
+  `Hub::reserve_job_command_on(agent, connection, report, signed_job)`, which answers
   `NotConnected`, leaving the job for a later pass, when the agent's current connection or its
   latest report is no longer the one that allowed the job.
 - **The delivery queue (`job_queue.rs`, ADR-476).** One task of the hub's set, spawned by
@@ -1342,7 +1342,7 @@ connection with hyper's `with_upgrades()`.
   both with `failure_code = 'notHeldByAgent'`, which makes the end final. It also ends, as
   `cancelled` with no failure code, a `received` job with a recorded cancel and no `delivered_at`
   whose `delivery_marked_at` is before the connection's start and that `heldJobs` does not name
-  (ADR-569). The job's own vehicle lock is deleted in the same statement. Each ended job is one `warn`. A failed write
+  (ADR-569). The job's own vehicle lock is deleted in the same statement. Each ended job is one log line: `info` for a `cancelled` end, `warn` for the others. A failed write
   keeps the message for the next tick. The connection's start is the database's time of the
   connect stamp, which the hub keeps with the connection (`Hub::connected_since`); a
   `reconcile` whose connection is no longer current, or whose stamp failed, ends nothing. The numbered `agentEvent`s are split out of the buffered messages before the

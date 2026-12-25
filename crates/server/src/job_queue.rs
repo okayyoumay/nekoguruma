@@ -666,10 +666,18 @@ async fn apply_reconciles(
                 // Its cancel requests go again, now that the server knows what it holds.
                 hub.wake_cancels_for(&next.agent);
                 for (job_id, state) in &ended {
-                    tracing::warn!(
-                        agent_id = %next.agent.0, job_id, state,
-                        "the agent does not hold a job that was sent to it; the server ended the job"
-                    );
+                    // A cancelled end is what the operator asked for; the others are not.
+                    if state == "cancelled" {
+                        tracing::info!(
+                            agent_id = %next.agent.0, job_id, state,
+                            "the agent never took a cancelled job; the server ended the job"
+                        );
+                    } else {
+                        tracing::warn!(
+                            agent_id = %next.agent.0, job_id, state,
+                            "the agent does not hold a job that was sent to it; the server ended the job"
+                        );
+                    }
                 }
             }
             Err(error) => {
@@ -1802,9 +1810,13 @@ mod tests {
         let a = agent("a");
         let mut queue = Queue::default();
         let (_reg, delivery) = one_flight(&hub, &mut queue, &a);
-        let step = queue.step(&hub.connected(), vec![ack(&a, &delivery)], at(), LEASE);
+        let (_reg_b, _unanswered) = one_flight(&hub, &mut queue, &agent("b"));
+        // With no connection left in the snapshot, the flight that was not answered is released.
+        let step = queue.step(&[], vec![ack(&a, &delivery)], at(), LEASE);
         assert_eq!(step.delivered[0].mark, "m");
         assert_eq!(step.delivered[0].attempts, 1);
+        assert_eq!(step.released[0].mark, "m");
+        assert_eq!(step.released[0].attempts, 1);
     }
 
     // Case 22, store case E20

@@ -399,7 +399,7 @@ stateDiagram-v2
     Interrupted --> OnSiteInterventionRequired: cannot resume
     Interrupted --> Cancelled: cancelled by user before the agent resumed it, interrupted at an interruptible point with no flash plan reached (ADR-568)
     Interrupted --> OnSiteInterventionRequired: cancelled by user before the agent resumed it, with a flash plan reached or interrupted inside an uninterruptible or recovery-required section (ADR-568)
-    CancelRequested --> OnSiteInterventionRequired: the run ends with a resumable journal that had reached a flash plan (ADR-568)
+    CancelRequested --> OnSiteInterventionRequired: the run ends with a journal that had reached a flash plan, resumable or only unable to go on (ADR-568, ADR-569)
     OnSiteInterventionRequired --> Interrupted: a later resume, after an ending a restart reached from a live read after counting its resume, within the resume limit (ADR-290)
     Interrupted --> Expired: start deadline passed before a run that restarts from the program's first instruction (ADR-229, ADR-513)
     Interrupted --> ReadBackVerification: intended image installed and post-transfer steps journaled (ADR-229)

@@ -305,8 +305,9 @@ updated or deleted; the server only writes them. The actions written today:
 - `jobCancelRequested` (`POST /api/v1/jobs/{jobId}/cancel`, ADR-568; one row for the first
   accepted request of a job, in the transaction that records or applies it, none for a repeat or a
   refusal): `operator_id` is the one who cancelled; `agent_id`, `job_id`, `vin` and
-  `confirmation_level` are the job's, and `detail` has `endedByServer` (whether the server ended
-  the job itself, as it does for one it never sent). `on_site_approved` and `agent_reported_at`
+  `confirmation_level` are the job's, and `detail` has `endedByServer` (whether the request's own
+  transaction ended the job, as it does for one the server never sent; a job that a later
+  `reconcile` ends `cancelled` keeps `false`). `on_site_approved` and `agent_reported_at`
   are NULL. A job reopened after a recovery request can be cancelled again and gets another row.
 - `jobCreated` (`POST /api/v1/jobs`, one row per created job, none for a replay or a refusal):
   `detail` has `kind`, `irDigests` (the sorted unique hex digests), `artifactDigest` when the job

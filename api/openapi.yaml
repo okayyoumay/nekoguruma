@@ -277,7 +277,7 @@ paths:
         agent is not revoked and lists the caller among its allowed operators (no role is needed,
         and the caller need not be the job's creator); **409** unless the job's confirmation level
         is `onSiteApproval`, its state is `received`, `precheck` or `ready`, its start deadline
-        has not been reached, no approval is recorded for it and no cancel was asked for (ADR-568); **503** when the
+        has not been reached, no approval is recorded for it and no cancel was asked for (ADR-569); **503** when the
         server's instruction key is not the active one. The request has no body. Issuing a token
         writes no audit record; the decision the agent reports does.
 

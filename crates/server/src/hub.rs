@@ -7,7 +7,9 @@
 //! session, wait for them within the grace period and abort the rest (design 13.3).
 //!
 //! The hub also holds the two queues of the channel (ADR-468 item 12): the bounded outbound queue
-//! of each connection, fed by [`Hub::send_job_command`] and [`Hub::send_log_upload_command`] and drained by the connection's task, and
+//! of each connection, fed by [`Hub::send_job_command`], [`Hub::send_log_upload_command`],
+//! [`Hub::send_cancel_command`] and the delivery queue's reservations (`reserve_job_command_on`,
+//! ADR-569) and drained by the connection's task, and
 //! the one bounded inbox that [`Hub::inbox`] hands out once, fed by every task. The hub keeps no
 //! delivery table: a delivery is settled by the agent's answer, which the inbox's consumer matches
 //! by connection and command ID.

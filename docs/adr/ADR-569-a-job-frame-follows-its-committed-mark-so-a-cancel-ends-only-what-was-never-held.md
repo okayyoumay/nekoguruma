@@ -6,7 +6,7 @@
 `db/migrations/0023_job_delivery_marked.sql`, `db/README.md`; `api/openapi.yaml`,
 `api/asyncapi.yaml`; `crates/server` (`job_queue`, `hub`, `cancel_requests`, `reconcile`, `jobs`,
 `agent_events`), `crates/server/docs/ngr-server.md`; `crates/agent` (`intake`, `control`,
-`job_report`); amends ADR-476, ADR-520, ADR-562, ADR-481, ADR-568 and, through ADR-568, ADR-475
+`job_report`), `crates/agent/docs/ngr-agent.md`; amends ADR-476, ADR-520, ADR-562, ADR-481, ADR-568 and, through ADR-568, ADR-475
 
 ## Context
 
@@ -29,7 +29,9 @@ repeat and the reopening rules of the cancel needed to be fixed.
 1. **A frame is queued only after its mark commits (amends ADR-476 items 1, 2, 4, 5 and 8).** A
    pass is still one transaction. For each taken row it reserves a place on the queue of the
    connection whose report allowed the job: the command ID is allocated, the frame encoded and
-   judged for size, and the same checks made as for a queued frame. A refused row is not marked,
+   judged for size, and the same checks made as for a queued frame. The capabilities report that
+   allowed the job (ADR-521 item 6) is judged here, when the place is reserved, and not again when
+   the frame is queued. A refused row is not marked,
    and its agent gets nothing more in the pass. The pass marks the reserved rows, ends the
    too-large ones and commits. Only a commit that succeeded queues the frames, in the order they
    were reserved and with no await between, and each delivery is then registered with its mark.
@@ -84,6 +86,9 @@ repeat and the reopening rules of the cancel needed to be fixed.
 
 - A commit of unknown outcome leaves a mark and no frame: the job is delivered again after one
   lease (90 seconds), with the same bytes under a new command ID.
+- A row whose frame a pass of the earlier code queued, and whose commit failed before the upgrade,
+  still looks unsent. A cancel in that window ends it although the agent holds it, until the
+  agent's resent `received` sets `delivered_at`.
 - A job cancelled while its connection stays up is not ended by item 3 until the next connection
   or its start deadline.
 - A row released before migration 0023 has no `delivery_marked_at` and falls to its deadline.

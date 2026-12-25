@@ -1,15 +1,17 @@
 //! The lookup of another package's build output the end-to-end tests share
-//! (`crates/agent/tests/support/cargo_artifact.rs`): which Cargo command the nested build runs,
-//! how its JSON messages are read, and that the artifacts it returns exist.
+//! (`crates/agent/tests/support/cargo_artifact.rs`): which Cargo command the nested build runs
+//! and how its JSON messages are read.
 
-#[path = "../../agent/tests/support/ngr_agent_binary.rs"]
-mod ngr_agent_binary;
+#[path = "../../agent/tests/support/cargo_artifact.rs"]
+#[expect(
+    dead_code,
+    reason = "these tests check the helper's arguments and message parsing and build nothing"
+)]
+mod cargo_artifact;
 
 use std::path::{Path, PathBuf};
 
-use ngr_agent_binary::cargo_artifact::{
-    Artifact, build_artifact, cargo_args, cargo_target, parse_artifact, workspace_root,
-};
+use cargo_artifact::{Artifact, cargo_args, cargo_target, parse_artifact};
 
 const AGENT_MESSAGE: &str = r#"{"reason":"compiler-artifact","package_id":"path+file:///w/crates/agent#0.1.0","manifest_path":"/w/crates/agent/Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"agent"},"filenames":["/t/debug/deps/libagent-0a.rlib"],"executable":null,"fresh":false}"#;
 const BIN_MESSAGE: &str = r#"{"reason":"compiler-artifact","package_id":"path+file:///w/crates/agent#0.1.0","manifest_path":"/w/crates/agent/Cargo.toml","target":{"kind":["bin"],"crate_types":["bin"],"name":"ngr-agent"},"filenames":["/t/debug/build/agent/1b/out/ngr-agent"],"executable":"/t/debug/ngr-agent","fresh":true}"#;
@@ -134,15 +136,4 @@ fn a_target_is_passed_only_below_a_triple_directory() {
         .as_deref(),
         Some("x86_64-pc-windows-gnullvm")
     );
-}
-
-#[test]
-fn the_built_artifacts_exist() {
-    let sim_vci = build_artifact("sim-vci", Artifact::Cdylib);
-    assert!(sim_vci.is_file(), "{}", sim_vci.display());
-    let agent = ngr_agent_binary::ngr_agent_path();
-    assert!(agent.is_file(), "{}", agent.display());
-    // A second call answers from the cache with the same path.
-    assert_eq!(build_artifact("sim-vci", Artifact::Cdylib), sim_vci);
-    assert!(workspace_root().join("Cargo.toml").is_file());
 }

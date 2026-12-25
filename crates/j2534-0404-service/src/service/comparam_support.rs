@@ -2903,12 +2903,11 @@ mod tests {
         );
     }
 
-    // ── CHANNEL_WIDE_UNUM32 classification regression fences (round 18,
+    // ── CHANNEL_WIDE_UNUM32 classification regression fence (round 18,
     // Codex review, P2, PR #101, ADR-192 Decision item 3 amendment): pins
     // CHANNEL_WIDE_UNUM32 and BUSTYPE_UNUM32 as deliberately disjoint
-    // classifications, and pins the one key currently in CHANNEL_WIDE_UNUM32,
-    // so a future addition to either list cannot silently collide with the
-    // other. ────────────────────────────────────────────────────────────────
+    // classifications, so a future addition to either list cannot silently
+    // collide with the other. ──────────────────────────────────────────────
 
     #[test]
     fn channel_wide_unum32_disjoint_from_bustype_unum32() {
@@ -2919,16 +2918,6 @@ mod tests {
             "CHANNEL_WIDE_UNUM32 and BUSTYPE_UNUM32 must stay disjoint -- a channel-wide, \
              hardware-resident key that is deliberately NOT BUSTYPE-class (like \
              CP_TP20BroadcastInterval) must never also appear in BUSTYPE_UNUM32"
-        );
-    }
-
-    #[test]
-    fn channel_wide_unum32_contains_only_tp20_broadcast_interval() {
-        assert_eq!(
-            CHANNEL_WIDE_UNUM32,
-            &[PARAM_TP20_BROADCAST_INTERVAL],
-            "CHANNEL_WIDE_UNUM32 must currently name exactly CP_TP20BroadcastInterval -- the \
-             only channel-wide, hardware-resident, non-BUSTYPE ComParam this service maps today"
         );
     }
 

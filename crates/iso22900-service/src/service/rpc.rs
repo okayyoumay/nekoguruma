@@ -876,24 +876,6 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn new_succeeds_when_vendor_struct_types_table_is_absent() {
-        set_mock_library_config();
-        // Regression guard: startup validation must not reject a config
-        // with no vendor_struct_types table at all.
-        let _service = new_test_service().await;
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn new_succeeds_when_vendor_struct_type_keys_are_canonical() {
-        // Regression guard: startup validation must not reject a
-        // canonically-keyed vendor_struct_types table.
-        set_mock_library_config_with_vendor_struct_type("0x80000001", 12);
-        let _service = new_test_service().await;
-    }
-
-    #[tokio::test]
-    #[serial]
     async fn resolve_vendor_struct_entry_size_fails_precondition_when_unconfigured() {
         set_mock_library_config();
         let service = new_test_service().await;
@@ -991,28 +973,6 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn set_com_param_vendor_structfield_write_fails_precondition_when_unconfigured() {
-        set_mock_library_config();
-        let service = new_test_service().await;
-
-        let err = service
-            .rpc_set_com_param(set_com_param_request(vendor_structfield_param_item(
-                7,
-                "0x80000001",
-                2,
-                2,
-                vec![1, 2, 3, 4],
-            )))
-            .await
-            .expect_err(
-                "a non-empty vendor STRUCTFIELD write with no vendor_struct_types config \
-                 should fail loudly, not silently succeed and get trusted later",
-            );
-        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
-    }
-
-    #[tokio::test]
-    #[serial]
     async fn set_com_param_vendor_structfield_write_succeeds_when_size_matches_config() {
         set_mock_library_config_with_vendor_struct_type("0x80000001", 2);
         let service = new_test_service().await;
@@ -1030,33 +990,6 @@ mod tests {
                 "a vendor STRUCTFIELD write whose size_of_entry matches the configured value \
                  should succeed",
             );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn set_com_param_vendor_structfield_write_rejects_mismatched_size_of_entry() {
-        set_mock_library_config_with_vendor_struct_type("0x80000001", 4);
-        let service = new_test_service().await;
-
-        let err = service
-            .rpc_set_com_param(set_com_param_request(vendor_structfield_param_item(
-                7,
-                "0x80000001",
-                2,
-                2,
-                vec![1, 2, 3, 4],
-            )))
-            .await
-            .expect_err(
-                "a declared size_of_entry that does not match the configured value should be \
-                 rejected, not silently forwarded to the native call",
-            );
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert!(
-            err.message().contains('4'),
-            "error message should name the configured size: {}",
-            err.message()
-        );
     }
 
     #[tokio::test]

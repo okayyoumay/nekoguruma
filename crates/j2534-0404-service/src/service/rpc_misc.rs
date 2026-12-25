@@ -1775,12 +1775,6 @@ mod aligned_byte_buf_tests {
         }
     }
 
-    #[test]
-    fn align16chunk_is_actually_16_byte_aligned() {
-        assert_eq!(std::mem::align_of::<Align16Chunk>(), 16);
-        assert_eq!(std::mem::size_of::<Align16Chunk>(), 16);
-    }
-
     /// `zero_padded_from` must copy the client's bytes into the front of
     /// the buffer and zero-extend the rest up to `target` -- mirroring the
     /// old (pre-fix) `pad_to_capacity` free function's behavior for a

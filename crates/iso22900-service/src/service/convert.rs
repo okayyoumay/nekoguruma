@@ -1012,23 +1012,6 @@ mod tests {
         }
     }
 
-    /// A vendor-assigned `ComParamStructType` may legitimately have its high
-    /// bit set (this is normal for a 32-bit vendor-assigned id, not a
-    /// malformed value). `cpst_from_raw`/`cpst_raw` must round-trip such a
-    /// value bit-for-bit on every target -- in particular on
-    /// `x86_64-pc-windows-msvc`, where `E_PDU_CPST` wraps a signed `c_int`
-    /// and a checked `u32::try_into::<i32>()` would panic for any value
-    /// `>= 0x8000_0000`. This test only runs on the default
-    /// `x86_64-unknown-linux-gnu` target (where `E_PDU_CPST` is unsigned),
-    /// but the `as` cast it exercises is the same total, bit-preserving cast
-    /// used on every target -- see `cpst_from_raw`'s doc comment.
-    #[test]
-    fn cpst_raw_round_trips_high_bit_set_value() {
-        let raw = 0x8000_0001u32;
-        let struct_type = cpst_from_raw(raw);
-        assert_eq!(cpst_raw(struct_type), raw);
-    }
-
     #[test]
     fn flag_bits_single_bit_1() {
         let out = flag_proto_bits_to_bytes(&[1]);

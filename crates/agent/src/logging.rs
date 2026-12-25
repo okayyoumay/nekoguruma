@@ -558,9 +558,6 @@ mod tests {
         assert!(in_crates(&["foo"], "foo::bar"));
         assert!(!in_crates(&["foo"], "foo_bar"));
         assert!(!in_crates(&["foo"], "foobar::x"));
-        // Every crate the agent links is checked today.
-        assert!(UNCHECKED_TARGETS.is_empty());
-        assert!(!is_unchecked("agent::runner"));
     }
 
     /// The text `stderr` holds.

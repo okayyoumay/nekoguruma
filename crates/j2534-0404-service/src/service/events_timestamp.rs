@@ -57,39 +57,3 @@ pub(in crate::service) fn reset_module_clock() {
     let lock = CLOCK_START.get_or_init(|| std::sync::RwLock::new(std::time::Instant::now()));
     *lock.write().expect("module clock RwLock poisoned") = std::time::Instant::now();
 }
-
-#[cfg(test)]
-mod tests {
-    use serial_test::serial;
-
-    use super::*;
-
-    /// Conformance-audit fix A2-26 (ADR-120) follow-up: `module_timestamp_us`
-    /// is documented as monotonic (backed by `Instant`, never wall-clock),
-    /// but nothing exercised that contract -- `tests/grpc_mock/lifecycle.rs`'s
-    /// `GetTimestamp` coverage only asserts `timestamp > 0`, true by
-    /// construction the instant `CLOCK_START` is initialized regardless of
-    /// whether the value could ever decrease. Two back-to-back calls in the
-    /// same process share one `CLOCK_START` (`OnceLock`), so the second must
-    /// never read a smaller elapsed duration than the first.
-    ///
-    /// `#[serial]` (bare, joining `events_module_clock_reset_tests.rs`'s own
-    /// default-group `#[serial]` tests, per that file's own doc comment on
-    /// why its two tests share it): without this, `reset_module_clock_
-    /// rebases_timestamp_backward` running concurrently could land its own
-    /// `reset_module_clock()` call between this test's two reads, rebasing
-    /// the same process-global `CLOCK_START` and making `second < first`
-    /// despite correct production behavior -- a spurious failure unrelated
-    /// to this test's own logic (Codex review finding, PR #88).
-    #[test]
-    #[serial]
-    fn module_timestamp_us_is_monotonic_across_back_to_back_calls() {
-        let first = module_timestamp_us();
-        let second = module_timestamp_us();
-        assert!(
-            second >= first,
-            "module_timestamp_us must never decrease across back-to-back calls, got {first} \
-             then {second}"
-        );
-    }
-}

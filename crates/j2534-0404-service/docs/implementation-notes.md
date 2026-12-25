@@ -6615,9 +6615,8 @@ now falls back to being restored from `active` alongside every other
 non-channel-wide key, exactly like the pre-round-18 behavior, rather than
 being left with no restore source at all.
 
-**Tests:** `events::comparam_support::tests::channel_wide_unum32_disjoint_from_bustype_unum32`/
-`channel_wide_unum32_contains_only_tp20_broadcast_interval` (regression
-fences, mirroring the existing `BUSTYPE_UNUM32` guard tests).
+**Tests:** `events::comparam_support::tests::channel_wide_unum32_disjoint_from_bustype_unum32`
+(regression fence, mirroring the existing `BUSTYPE_UNUM32` guard tests).
 `events::revert_hardware_to_live_active_locked_tests` gained
 `pushes_active_with_bustype_stripped_and_channel_wide_key_falls_back_to_active_when_uncaptured`
 (renamed from `pushes_active_with_bustype_keys_stripped`, then from the

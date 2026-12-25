@@ -47,7 +47,9 @@ browser code (ADR-490).
 ## End-to-end tests
 
 The tests run in Chromium against a real server, which `ngr-e2e-server` sets up with a throwaway
-PostgreSQL and object server, one test operator (role `worker`), one stored acquisition document,
+PostgreSQL and object server, one test operator (role `worker`), two stored acquisition documents
+(`sim`, which ends once it has read the VIN and one unknown identifier, and `sim-wait`, which reads
+the VIN and then waits two minutes, for a test to cancel while the agent runs it; ADR-575),
 a real agent with the simulators (online, its VCI `sim-vci` a simulated J2534 device with the
 fictional vehicle's ECM behind it) and three more test agents that are always offline (two list the
 operator as an allowed user) (ADR-572). The tests that create jobs for the one real agent run one

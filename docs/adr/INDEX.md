@@ -561,9 +561,10 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-569](ADR-569-a-job-frame-follows-its-committed-mark-so-a-cancel-ends-only-what-was-never-held.md) | A Job Frame Follows Its Committed Mark, and a Cancel Ends Only What the Agent Cannot Hold | Accepted | design 5.3, 5.6, 6.3, 6.8, 8.8, `db/`, `api/`, `crates/server`, `crates/agent`; amends ADR-475, ADR-476, ADR-481, ADR-520, ADR-562, ADR-568 |
 | [ADR-570](ADR-570-listing-a-tenants-ir-documents.md) | Listing a Tenant's IR Documents | Accepted | design 6.8, 8.2.6; `api/openapi.yaml`, `crates/server`; extends ADR-500 |
 | [ADR-571](ADR-571-reading-a-jobs-result.md) | A Job's Result Is the Current Generation's Uploaded Object, Read Under the Job's Rule and Verified Before It Is Sent | Accepted | design 6.8, `api/openapi.yaml`, `crates/server` |
-| [ADR-572](ADR-572-the-browser-tests-server-runs-a-real-agent-with-the-simulators.md) | The Browser Tests' Server Runs a Real Agent With the Simulators | Accepted | design 13.4, `crates/ngr-server-harness`, `crates/server/tests`, `web/`, `ci.yml`; extends ADR-566 item 7 and ADR-514 |
+| [ADR-572](ADR-572-the-browser-tests-server-runs-a-real-agent-with-the-simulators.md) | The Browser Tests' Server Runs a Real Agent With the Simulators | Accepted (Decision items 3 and 4 extended by ADR-575) | design 13.4, `crates/ngr-server-harness`, `crates/server/tests`, `web/`, `ci.yml`; extends ADR-566 item 7 and ADR-514 |
 | [ADR-573](ADR-573-the-job-screens-poll-with-an-idle-stop-and-keep-the-job-in-the-url-fragment.md) | The Job Screens Poll With an Idle Stop, Keep the Job ID in the URL Fragment and Show a Result as Its Values | Accepted | design 9.6, 13.4, `web/` |
 | [ADR-574](ADR-574-io-control-items-are-declared-in-their-own-table-and-carry-a-time-limit.md) | IO Control Items Are Declared in Their Own Table and Carry a Time Limit | Accepted | `diag-ir` schema 24, `diag-frontend` `io_controls.csv` and Starlark subset, design 8.2.2; ADR-295 |
+| [ADR-575](ADR-575-the-browser-tests-cancel-a-job-that-a-stored-waiting-document-keeps-running.md) | The Browser Tests Cancel a Job That a Stored Waiting Document Keeps Running | Accepted | design 13.4, `crates/ngr-server-harness`, `web/`; extends ADR-572 |
 
 ## Status Legend
 
@@ -1005,7 +1006,8 @@ the predecessor repository these ADRs came from.
 - ADR-542
 - ADR-554
 - ADR-556
-- ADR-572
+- ADR-572 (Decision items 3 and 4 extended by ADR-575)
+- ADR-575
 
 ### Timestamps / Clock
 - ADR-057 (amended by ADR-102)

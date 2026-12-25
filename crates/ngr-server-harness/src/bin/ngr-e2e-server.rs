@@ -1,10 +1,13 @@
 //! A whole server for the browser tests: a throwaway PostgreSQL, `ngr-server` with the pinned
 //! RustFS as its object server and a UI directory, one operator with the worker role to sign in
-//! as, a real agent with the simulators, one stored document and three more agents (ADR-572).
+//! as, a real agent with the simulators, two stored documents and three more agents (ADR-572,
+//! ADR-575).
 //!
 //! The real agent is a debug `ngr-agent` registered and connected as a process, whose J2534
-//! worker loads `sim-vci` with a simulated ECU behind it; the stored document is an acquisition
-//! that reads the ECU's VIN and one other identifier. The three other agents are rows written
+//! worker loads `sim-vci` with a simulated ECU behind it. The stored documents are acquisitions,
+//! told apart by variant name: `sim` reads the ECU's VIN and one other identifier and ends, and
+//! `sim-wait` reads the VIN and then waits two minutes, so that a test can cancel a job the agent
+//! is running. The three other agents are rows written
 //! straight into the database, with no agent process behind them, so all offline. Two list the
 //! operator as an allowed user and one does not (design 6.6).
 //!
@@ -31,6 +34,8 @@ use ngr_server_harness::process::{KillOnDrop, log_tail, wait_output};
 use ngr_server_harness::server::{ServerBinary, rustfs_bin};
 use ngr_server_harness::sim_worker;
 
+use diag_ir::{Op, Program};
+
 const USAGE: &str = "usage: ngr-e2e-server --server-bin <ngr-server> --ui-dir <dir> --port <port> \
      --agent-bin <ngr-agent> --worker-bin <j2534-0404-service> --sim-vci <cdylib> \
      --ecu-config <file>";
@@ -43,6 +48,10 @@ const ROLE: &str = "worker";
 const AGENT_NAME: &str = "E2E Bench Agent";
 /// The VCI name of the simulated VCI's registration definition.
 const VCI_NAME: &str = "sim-vci";
+/// The variant name of the document whose job stays running until it is cancelled.
+const WAITING_VARIANT: &str = "sim-wait";
+/// How long that job waits after its read, far longer than a test takes to cancel it.
+const WAIT_MILLIS: u32 = 120_000;
 /// An agent row for the agent list to show.
 struct TestAgent {
     display_name: &'static str,
@@ -83,11 +92,11 @@ const START_LIMIT: Duration = Duration::from_secs(120);
 const COMMAND_LIMIT: Duration = Duration::from_secs(30);
 /// How long the connected agent may take to be listed online with the simulated VCI.
 ///
-/// The Playwright configuration of `web/` waits 540 seconds for the ready line, more than the
+/// The Playwright configuration of `web/` waits 600 seconds for the ready line, more than the
 /// bounded waits before it add up to: 60 for the database's start, [`START_LIMIT`] (120) for the
 /// server, 60 each for the `user add` and `registration-code` commands, 10 for the login, 60 for
-/// the document, [`COMMAND_LIMIT`] (30) each for the agent's `identity` and `register`, and this
-/// limit plus the 10 seconds of its last request (55): 485 seconds.
+/// each of the two documents, [`COMMAND_LIMIT`] (30) each for the agent's `identity` and
+/// `register`, and this limit plus the 10 seconds of its last request (55): 545 seconds.
 const ONLINE_LIMIT: Duration = Duration::from_secs(45);
 /// How long after the server's end a stop signal still explains it. A signal sent to the process
 /// group reaches the server too, which may end before this program has seen its own.
@@ -376,15 +385,31 @@ fn lists_as_ready(body: &str) -> bool {
     })
 }
 
-/// Stores the acquisition document through the server at `addr`.
-async fn add_document(addr: SocketAddr, cookie: &str) -> Result<(), String> {
-    let bytes = sim_worker::document(&sim_worker::program());
-    let reply = put_document(addr, cookie, &bytes).await;
-    if reply.status / 100 != 2 {
-        return Err(format!(
-            "storing the document failed (HTTP status {}: {})",
-            reply.status, reply.body
-        ));
+/// The procedure of [`WAITING_VARIANT`]: the VIN read of [`sim_worker::program`], then a wait of
+/// [`WAIT_MILLIS`]. It declares no sections, so the agent takes a cancel while it waits.
+fn waiting_program() -> Program {
+    let mut program = sim_worker::program();
+    program.code.truncate(2);
+    program.constants.truncate(1);
+    program.code.push(Op::Wait {
+        millis: WAIT_MILLIS,
+    });
+    program
+}
+
+/// Stores the two acquisition documents through the server at `addr`.
+async fn add_documents(addr: SocketAddr, cookie: &str) -> Result<(), String> {
+    for bytes in [
+        sim_worker::document(&sim_worker::program()),
+        sim_worker::document_named(WAITING_VARIANT, &waiting_program()),
+    ] {
+        let reply = put_document(addr, cookie, &bytes).await;
+        if reply.status / 100 != 2 {
+            return Err(format!(
+                "storing a document failed (HTTP status {}: {})",
+                reply.status, reply.body
+            ));
+        }
     }
     Ok(())
 }
@@ -406,7 +431,7 @@ async fn run(arguments: Arguments, password: String) -> Result<(), String> {
     add_agents(&database, &operator).await?;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, arguments.port));
     let cookie = login(addr, USERNAME, &password).await;
-    add_document(addr, &cookie).await?;
+    add_documents(addr, &cookie).await?;
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir(&agent_dir)
         .map_err(|e| format!("cannot create {}: {e}", agent_dir.display()))?;

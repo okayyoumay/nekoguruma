@@ -1492,6 +1492,71 @@ paths:
               schema: { $ref: '#/components/schemas/Problem' }
 
   # ------------------------------------------------------------ Documents
+  /v1/documents:
+    get:
+      tags: [jobs]
+      summary: List the tenant's stored IR documents (8.2.6, ADR-570)
+      description: |
+        The IR documents of the caller's tenant (stored by `PUT /v1/documents/{sha256}`), for
+        choosing the documents a job names. The caller must hold the role `worker` with no scope,
+        as storing a document and creating a job need (6.8); otherwise **403**. No Origin is
+        asked for, as for any GET. The documents are ordered by variant name (byte order), then
+        digest. A page holds at most `limit` of them; `nextCursor` is there when more follow, and
+        passing it as `cursor` with the next request gives the page after it. A document stored
+        between two requests never makes a later page repeat one; it appears only if it sorts
+        after the cursor. The query holds at most one `limit` and one `cursor` and nothing else,
+        written without percent escapes (**400** otherwise, and for a cursor no page gave),
+        judged before the permission.
+      security:
+        - operatorSession: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          description: The `nextCursor` of an earlier page; opaque to the client
+          schema: { type: string }
+      responses:
+        '200':
+          description: A page, with an empty `documents` when there is nothing to list; not cached
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DocumentPage' }
+              example:
+                documents:
+                  - digest: '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08'
+                    variantName: ECM_Variant_A
+                    partNumbers: [12345-67890]
+                    swVersions: ['1.0']
+                    sourceFormat: odx
+                    actuatorTest: false
+                    schemaVersion: 1
+                nextCursor: WyJFQ01fVmFyaWFudF9BIiwiOWY4NmQwODE4ODRjN2Q2NTlhMmZlYWEwYzU1YWQwMTVhM2JmNGYxYjJiMGI4MjJjZDE1ZDZjMTViMGYwMGEwOCJd
+        '400': { $ref: '#/components/responses/Problem' }
+        '401':
+          description: No live session; a presented `ngr_session` is cleared
+          headers:
+            WWW-Authenticate: { schema: { type: string }, description: '`Ngr-Session`' }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '403':
+          description: The caller does not hold the role `worker` with no scope
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '405':
+          description: A method other than GET or HEAD
+          headers:
+            Allow: { schema: { type: string }, description: '`GET,HEAD`' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+
   /v1/documents/{sha256}:
     put:
       tags: [jobs]
@@ -1953,6 +2018,31 @@ components:
         url: { type: string, description: 'A presigned GET URL with the scheme https (exactly, in lowercase) on the registration origin''s host; a bearer for its life' }
         certificatePin: { type: string, pattern: '^[0-9a-f]{64}$', description: 'The SHA-256 of the DER of the leaf certificate the object server at `url` presents; the agent connects with TLS 1.3 and accepts only that certificate (design 14.4, ADR-505)' }
         expiresInSecs: { type: integer, description: '60: the URL lapses within 60 seconds of its issue (the signing time is cut to the second)' }
+    DocumentSummary:
+      type: object
+      description: What the server holds of a stored IR document (ADR-570); never its bytes or its place in the object store
+      additionalProperties: false
+      required: [digest, variantName, partNumbers, swVersions, sourceFormat, actuatorTest, schemaVersion]
+      properties:
+        digest: { type: string, pattern: '^[0-9a-f]{64}$', description: The document's SHA-256, its name }
+        variantName: { type: string }
+        partNumbers: { type: array, items: { type: string } }
+        swVersions: { type: array, items: { type: string } }
+        sourceFormat: { type: string, description: The format the document was converted from, as the document states it }
+        actuatorTest: { type: boolean, description: Whether the procedure program declares itself an actuator test (ADR-558) }
+        schemaVersion: { type: integer, description: The IR schema version }
+
+    DocumentPage:
+      type: object
+      additionalProperties: false
+      required: [documents]
+      properties:
+        documents:
+          type: array
+          maxItems: 200
+          items: { $ref: '#/components/schemas/DocumentSummary' }
+        nextCursor: { type: string, description: There only when more documents follow }
+
     DocumentStored:
       type: object
       additionalProperties: false

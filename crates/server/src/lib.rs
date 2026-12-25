@@ -286,10 +286,20 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
         )
         .with_state(comm_log_uploads::CommLogUploads::new(state.pool.clone()));
     // The document store takes the operator session's layer and the object store the data
-    // channel's routes use; its state holds its own slots and log gates (ADR-500).
+    // channel's routes use; its state holds its own slots and log gates (ADR-500). The list of
+    // the stored documents shares the state (ADR-570).
+    let documents = mounts.mount(
+        Router::new(),
+        Method::GET,
+        documents::LIST_PATH,
+        get(documents::list).route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            operator_session::require_session,
+        )),
+    );
     let documents = mounts
         .mount(
-            Router::new(),
+            documents,
             Method::PUT,
             documents::PATH,
             put(documents::store).route_layer(middleware::from_fn_with_state(

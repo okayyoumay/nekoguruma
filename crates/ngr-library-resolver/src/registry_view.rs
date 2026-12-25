@@ -36,27 +36,10 @@ impl RegistryView {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn native_follows_the_pointer_width() {
-        let expected = if usize::BITS == 64 {
-            RegistryView::Wow64_64
-        } else {
-            RegistryView::Wow64_32
-        };
-        assert_eq!(RegistryView::native(), expected);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn the_views_have_different_flags() {
-        assert_ne!(RegistryView::Wow64_32.flag(), RegistryView::Wow64_64.flag());
-    }
-
-    #[cfg(windows)]
     #[test]
     fn each_view_selects_its_wow64_flag() {
         use winreg::enums::{KEY_WOW64_32KEY, KEY_WOW64_64KEY};

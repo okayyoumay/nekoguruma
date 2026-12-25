@@ -2448,7 +2448,9 @@ async fn start_repeat_message_is_rejected_while_a_sibling_holds_the_physical_tx_
 /// grant -- Repeat Messaging never goes through `executing_cop`/
 /// `primitives` at all (ADR-165), so `rpc_lock_resource`'s pre-existing
 /// Fix C (ADR-123) active-transmission scan cannot see it on its own; this
-/// is the companion check added directly over `repeat_message_ids`.
+/// is the companion check added directly over `repeat_message_ids`. It also
+/// guards the probe-and-prune in `prune_stale_repeat_message_ids`,
+/// which must keep a MsgId the device still reports `Ok` for.
 #[tokio::test]
 #[serial]
 async fn lock_resource_is_rejected_while_a_sibling_has_a_live_repeat_message_slot() {
@@ -2479,6 +2481,8 @@ async fn lock_resource_is_rejected_while_a_sibling_has_a_live_repeat_message_slo
 
     let start_id = resolve_ioctl_id(&mut client, "PDU_IOCTL_START_REPEAT_MESSAGE").await;
     let stop_id = resolve_ioctl_id(&mut client, "PDU_IOCTL_STOP_REPEAT_MESSAGE").await;
+    // Condition == 0 keeps retransmitting (ADR-165 Decision 6), so the slot
+    // is live for the whole test.
     let msg_id = start_repeat_message(
         &mut client,
         cll_a,
@@ -2750,83 +2754,6 @@ async fn lock_resource_is_granted_once_a_siblings_repeat_message_slot_has_self_t
     stop_repeat_message(&mut client, cll_a, stop_id, msg_id)
         .await
         .expect("PDU_IOCTL_STOP_REPEAT_MESSAGE should succeed on the still-valid MsgId");
-
-    server.shutdown().await;
-}
-
-/// Round 6 regression guard (Codex review, ADR-165 PR #42 round 6): a
-/// sibling CLL's genuinely LIVE (`Condition == 0`, still retransmitting)
-/// repeat-message slot must still block a `LockResource(LOCK_PHYSICAL_TX_QUEUE)`
-/// grant after the round-6 probe-and-prune fix -- the new
-/// `prune_stale_repeat_message_ids` probe must keep (not discard) a MsgId
-/// the device still reports `Ok` for, so this behavior stays unchanged from
-/// before the fix (companion to
-/// `lock_resource_is_rejected_while_a_sibling_has_a_live_repeat_message_slot`,
-/// re-asserted here as a dedicated regression guard for the fix in this PR).
-#[tokio::test]
-#[serial]
-async fn lock_resource_is_still_rejected_while_a_sibling_has_a_genuinely_live_repeat_message_slot()
-{
-    const LOCK_PHYSICAL_TX_QUEUE: u32 = 0x02;
-
-    let server = start_j2534_2_server().await;
-    let mut client = server.client().await;
-
-    let cll_a = create_and_connect_cll(
-        &mut client,
-        j2534_0404::CAN,
-        &[(j2534_0404::DATA_RATE, 500_000)],
-    )
-    .await;
-    let cll_b = create_and_connect_cll(
-        &mut client,
-        j2534_0404::CAN,
-        &[(j2534_0404::DATA_RATE, 500_000)],
-    )
-    .await;
-    assert_eq!(
-        server.backdoor.connect_count(),
-        1,
-        "sanity: cll_a and cll_b must actually share one physical channel for this test to \
-         exercise the cross-CLL lock check at all"
-    );
-    set_can_addressing(&mut client, cll_a, 0x7E0, 0x7E8).await;
-
-    let start_id = resolve_ioctl_id(&mut client, "PDU_IOCTL_START_REPEAT_MESSAGE").await;
-    let stop_id = resolve_ioctl_id(&mut client, "PDU_IOCTL_STOP_REPEAT_MESSAGE").await;
-
-    // Condition == 0 keeps retransmitting indefinitely (ADR-165 Decision 6)
-    // -- genuinely live for the whole test, so the device's QUERY probe must
-    // report it `Ok`, and the grant must still be rejected.
-    let msg_id = start_repeat_message(
-        &mut client,
-        cll_a,
-        start_id,
-        repeat_message_setup(1000, 0, &[0x01, 0x02], &[], &[]),
-    )
-    .await
-    .expect("PDU_IOCTL_START_REPEAT_MESSAGE should succeed on cll_a");
-
-    let status = client
-        .lock_resource(LockResourceRequest {
-            cll_handle: Some(cll_b),
-            lock_mask: LOCK_PHYSICAL_TX_QUEUE,
-        })
-        .await
-        .expect_err(
-            "LockResource(LOCK_PHYSICAL_TX_QUEUE) should still be rejected while a sibling CLL \
-             has a genuinely live repeat-message slot actively transmitting on the shared \
-             physical resource",
-        );
-    assert_eq!(status.code(), Code::FailedPrecondition);
-    assert_eq!(
-        error_detail_from_status(&status).unwrap().pdu_error,
-        PduError::PduErrFctFailed as i32
-    );
-
-    stop_repeat_message(&mut client, cll_a, stop_id, msg_id)
-        .await
-        .expect("PDU_IOCTL_STOP_REPEAT_MESSAGE should succeed");
 
     server.shutdown().await;
 }

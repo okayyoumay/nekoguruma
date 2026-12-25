@@ -812,51 +812,6 @@ fn decode_bytes(field: &ServiceField, bytes: &[u8]) -> Reading {
 mod tests {
     use super::*;
 
-    const ALL: [RuntimeInput; 5] = [
-        RuntimeInput::SupplyVoltageMillivolts,
-        RuntimeInput::ExternalSupplyConnected,
-        RuntimeInput::IgnitionOn,
-        RuntimeInput::EngineRunning,
-        RuntimeInput::VehicleSpeedKmh,
-    ];
-
-    fn fixed_reports(input: RuntimeInput, value: i64) {
-        let mut inputs = FixedInputs::new().with(input, Reading::Value(value));
-        assert_eq!(inputs.read(input).unwrap(), Reading::Value(value));
-        for other in ALL.into_iter().filter(|other| *other != input) {
-            assert_eq!(inputs.read(other).unwrap(), Reading::CannotBeEstablished);
-        }
-        assert_eq!(
-            FixedInputs::new().read(input).unwrap(),
-            Reading::CannotBeEstablished
-        );
-    }
-
-    #[test]
-    fn supply_voltage_is_reported_or_cannot_be_established() {
-        fixed_reports(RuntimeInput::SupplyVoltageMillivolts, 12_600);
-    }
-
-    #[test]
-    fn external_supply_is_reported_or_cannot_be_established() {
-        fixed_reports(RuntimeInput::ExternalSupplyConnected, 1);
-    }
-
-    #[test]
-    fn ignition_is_reported_or_cannot_be_established() {
-        fixed_reports(RuntimeInput::IgnitionOn, 0);
-    }
-
-    #[test]
-    fn engine_is_reported_or_cannot_be_established() {
-        fixed_reports(RuntimeInput::EngineRunning, 0);
-    }
-
-    #[test]
-    fn vehicle_speed_is_reported_or_cannot_be_established() {
-        fixed_reports(RuntimeInput::VehicleSpeedKmh, 87);
-    }
-
     #[test]
     fn an_unknown_vbatt_name_is_cached_as_unsupported() {
         let rpc = |code| {

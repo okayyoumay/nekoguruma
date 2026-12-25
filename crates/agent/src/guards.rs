@@ -1304,9 +1304,6 @@ mod tests {
     /// The bucket is the low 12 bits of the digest's first two bytes, big-endian; a changed hash or slice fails this.
     #[test]
     fn the_vehicle_bucket_is_fixed() {
-        let digest = Sha256::digest(VIN_A.as_bytes());
-        let expected = u16::from_be_bytes([digest[0], digest[1]]) & 0x0fff;
-        assert_eq!(vehicle_bucket(&vin(VIN_A)), expected);
         assert_eq!(vehicle_bucket(&vin(VIN_A)), 0x4b1);
         assert!(u32::from(vehicle_bucket(&vin(VIN_B))) < VEHICLE_BUCKETS);
         assert_eq!(

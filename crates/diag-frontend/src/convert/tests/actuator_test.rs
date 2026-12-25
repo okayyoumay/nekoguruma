@@ -1,12 +1,15 @@
 //! The procedure's declaration that it is an actuator test (subset 4.9, ADR-558).
 
-use super::services::appended;
 use super::*;
 use crate::star::StarCode;
 
-/// The example with an InputOutputControlByIdentifier service declared.
+/// The example with one IO control item, whose `freeze` service takes no parameter.
 fn with_io_control() -> Vec<(String, Vec<u8>)> {
-    appended(example(), "services.csv", &["ioControl,0x2F"])
+    with(
+        example(),
+        "io_controls.csv",
+        "did,controls,session,time_limit_ms\nactiveSession,freeze,0x03,1000\n",
+    )
 }
 
 /// The program of each variant `source` lowers to.
@@ -52,7 +55,7 @@ fn a_declared_procedure_is_marked() {
 
 #[test]
 fn an_undeclared_procedure_is_not_marked_when_it_controls_an_output() {
-    let source = "def main():\n    diag.request(0x2F, {})\n";
+    let source = "def main():\n    diag.request(0x2F, {\"did\": 0xF186, \"control\": 0x02})\n";
     let programs = programs_of(source);
     // Each program does send the IO control request.
     assert!(programs.iter().all(|p| {
@@ -69,7 +72,9 @@ fn the_declaration_and_the_preconditions_stand_before_main_in_either_order() {
         "# @actuatorTest\n# @preconditions voltage\n",
         "# @preconditions voltage\n\n# The pump runs.\n# @actuatorTest\n",
     ] {
-        let source = format!("{header}def main():\n    diag.request(0x2F, {{}})\n");
+        let source = format!(
+            "{header}def main():\n    diag.request(0x2F, {{\"did\": 0xF186, \"control\": 0x02}})\n"
+        );
         for program in programs_of(&source) {
             assert!(program.actuator_test, "{header}");
             assert!(program.preconditions.voltage_mv.is_some(), "{header}");
@@ -83,7 +88,9 @@ fn a_section_of_main_may_stand_between_the_declaration_and_main() {
         "# @actuatorTest\n# @section uninterruptible\n",
         "# @section uninterruptible\n# @actuatorTest\n",
     ] {
-        let source = format!("{header}def main():\n    diag.request(0x2F, {{}})\n");
+        let source = format!(
+            "{header}def main():\n    diag.request(0x2F, {{\"did\": 0xF186, \"control\": 0x02}})\n"
+        );
         for program in programs_of(&source) {
             assert!(program.actuator_test, "{header}");
             assert!(!program.sections.is_empty(), "{header}");

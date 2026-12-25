@@ -19,6 +19,7 @@ pub struct VariantRows {
     pub services: Vec<usize>,
     pub dids: Vec<usize>,
     pub routines: Vec<usize>,
+    pub io_controls: Vec<usize>,
     pub nrcs: Vec<usize>,
     pub dtcs: Vec<usize>,
     pub flash_sessions: Vec<usize>,
@@ -179,6 +180,11 @@ impl<'a> Resolver<'a> {
             .iter()
             .map(|r| self.scope("routines.csv", r.line, &r.variants))
             .collect();
+        let io_controls: Vec<Variants> = t
+            .io_controls
+            .iter()
+            .map(|r| self.scope("io_controls.csv", r.line, &r.variants))
+            .collect();
         let nrcs: Vec<Variants> = t
             .nrcs
             .iter()
@@ -225,12 +231,14 @@ impl<'a> Resolver<'a> {
         self.dtcs(&dtcs, &layouts, &texts);
         self.flash(&flash_sessions);
         self.restart_sources(&identity, &preconditions, &service_map);
+        self.io_control_dids(&io_controls, &dids);
         self.fields(&conversions, &units, &layouts);
         self.nested(&layouts);
         self.per_variant_duplicates(
             &protocols,
             &dids,
             &routines,
+            &io_controls,
             &nrcs,
             &dtcs,
             &flash_sessions,
@@ -255,6 +263,7 @@ impl<'a> Resolver<'a> {
                 services: members(&services, v),
                 dids: members(&dids, v),
                 routines: members(&routines, v),
+                io_controls: members(&io_controls, v),
                 nrcs: members(&nrcs, v),
                 dtcs: members(&dtcs, v),
                 flash_sessions: members(&flash_sessions, v),
@@ -331,6 +340,41 @@ impl<'a> Resolver<'a> {
             }
         }
         map
+    }
+
+    /// An IO control item names a DID that each of its variants' documents has (4.16).
+    fn io_control_dids(&mut self, io_controls: &[Variants], dids: &[Variants]) {
+        let t = self.t;
+        for (row, variants) in t.io_controls.iter().zip(io_controls) {
+            // A DID name is unique in the table.
+            let Some((did, did_variants)) =
+                t.dids.iter().zip(dids).find(|(did, _)| did.name == row.did)
+            else {
+                self.unknown(
+                    "io_controls.csv",
+                    row.line,
+                    "did",
+                    format!("no DID {} in dids.csv", row.did),
+                );
+                continue;
+            };
+            let missing: Vec<&str> = variants
+                .difference(did_variants)
+                .map(|&v| t.variants[v].name.as_str())
+                .collect();
+            if !missing.is_empty() && !self.partial.contains(&("dids.csv", did.line)) {
+                self.unknown(
+                    "io_controls.csv",
+                    row.line,
+                    "did",
+                    format!(
+                        "DID {} is not in the document of {}",
+                        row.did,
+                        missing.join(", ")
+                    ),
+                );
+            }
+        }
     }
 
     /// Every variant needs a protocol (4.3).
@@ -1420,6 +1464,7 @@ impl<'a> Resolver<'a> {
         protocols: &[Variants],
         dids: &[Variants],
         routines: &[Variants],
+        io_controls: &[Variants],
         nrcs: &[Variants],
         dtcs: &[Variants],
         flash_sessions: &[Variants],
@@ -1450,6 +1495,14 @@ impl<'a> Resolver<'a> {
                 .iter()
                 .zip(routines)
                 .map(|(r, v)| (r.line, v, r.rid, format!("routine 0x{:04X}", r.rid))),
+        );
+        self.unique_per_variant(
+            "io_controls.csv",
+            "did",
+            t.io_controls.iter().zip(io_controls).map(|(r, v)| {
+                let shown = format!("an IO control item of DID {}", r.did);
+                (r.line, v, r.did.as_str(), shown)
+            }),
         );
         self.unique_per_variant(
             "nrcs.csv",
@@ -1537,16 +1590,7 @@ impl<'a> Resolver<'a> {
 fn show(service: &ServiceName) -> String {
     match service.generated {
         None => service.name.clone(),
-        Some(generated) => {
-            let suffix = match generated {
-                Generated::Read => "read",
-                Generated::Write => "write",
-                Generated::Start => "start",
-                Generated::Stop => "stop",
-                Generated::Results => "results",
-            };
-            format!("{}.{suffix}", service.name)
-        }
+        Some(generated) => format!("{}.{}", service.name, generated.suffix()),
     }
 }
 

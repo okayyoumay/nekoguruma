@@ -294,6 +294,10 @@ table Service {
   // P2 / P2* (ms). Exceeding them is treated as a timeout
   p2_millis: uint32 = 50;
   p2_star_millis: uint32 = 5000;
+  // For a service that takes control of an IO control item (InputOutputControlByIdentifier,
+  // ADR-574): the longest, in ms, the tool may hold that control. 0 on every other service,
+  // the one that returns control to the ECU included.
+  control_time_limit_millis: uint32 = 0;
 }
 
 // ---------------------------------------------------------------- DTC

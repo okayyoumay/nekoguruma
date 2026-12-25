@@ -36,6 +36,7 @@ directory, a link to nothing) is rejected (`CSV_UNKNOWN_FILE`).
 | `services.csv` | no | 4.6 | `Service` |
 | `dids.csv` | no | 4.7 | generated `Service`s (ReadDataByIdentifier, WriteDataByIdentifier) |
 | `routines.csv` | no | 4.8 | generated `Service`s (RoutineControl) |
+| `io_controls.csv` | no | 4.16 | generated `Service`s (InputOutputControlByIdentifier) |
 | `nrcs.csv` | no | 4.9 | `Service.negatives` |
 | `layouts.csv` | no | 4.10 | `Layout` |
 | `fields.csv` | no | 5 | `Field`, `Request.prefix`, `PositiveResponse.prefix` |
@@ -123,8 +124,13 @@ in every variant's document:
   takes no id), then the marker fields of `repeats.csv` (5.4) in its row order;
 - layouts in `layouts.csv` row order;
 - services in `services.csv` row order, then the DID services in `dids.csv` row order (read before
-  write), then the routine services in `routines.csv` row order (start, stop, results). Only
-  services that are generated take an id: a DID without a write service takes one id, not two.
+  write), then the routine services in `routines.csv` row order (start, stop, results), then the
+  IO control services in `io_controls.csv` row order (returnControl, reset, freeze, adjust,
+  whatever the order of the row's list). Only services that are generated take an id: a DID
+  without a write service takes one id, not two.
+
+The enable mask fields of `io_controls.csv` (4.16) take their ids after the marker fields, in
+`io_controls.csv` row order.
 
 Ids that something outside the document refers to are written in the tables: variant ids
 (`variants.csv`), text and unit ids (resolved on the server, design 9.2) and flash session ids
@@ -134,8 +140,8 @@ Ids that something outside the document refers to are written in the tables: var
 means every variant, otherwise a list of variant names. A variant's document contains the scoped
 rows that name it or name no variant, together with the layouts, conversions, texts, units and
 fields those rows reach. Two rows of one table that would put two definitions of the same thing
-into one variant's document (the same DID number, routine identifier, DTC code, flash session id
-or protocol name) are rejected. A row that names a scoped row of another table (a ComParam its
+into one variant's document (the same DID number, routine identifier, IO control item's DID, DTC
+code, flash session id or protocol name) are rejected. A row that names a scoped row of another table (a ComParam its
 protocol, an NRC its service, a flash segment its session, a variant pattern its service) must
 belong only to variants that the named row also belongs to; otherwise the name does not exist
 in some variant's document and the row is rejected (`CSV_UNKNOWN_REFERENCE`).
@@ -349,12 +355,12 @@ Any other combination, such as a `linear` conversion on an `ascii` field, is rej
 
 ### 4.6 `services.csv` (scoped)
 
-One `Service` per row, for any service the DID and routine tables do not generate.
+One `Service` per row, for any service the DID, routine and IO control tables do not generate.
 
 | Column | Type | Required | Meaning |
 |---|---|---|---|
 | `name` | name | yes | `Service.short_name`; must not contain `.` (reserved for generated services) |
-| `sid` | integer, 0x00 to 0xBF, not 0x3F | yes | Request SID; the positive response SID is `sid` + 0x40 |
+| `sid` | integer, 0x00 to 0xBF, not 0x3F or 0x2F | yes | Request SID; the positive response SID is `sid` + 0x40. 0x2F is rejected (`CSV_UNSUPPORTED`): an IO control is declared in `io_controls.csv` (4.16) |
 | `session` | integer, 0x00 to 0xFF | no | `required_session`, default 0 (none) |
 | `security` | integer, 0x00 to 0xFF | no | `required_security_level`, default 0 (none) |
 | `p2_ms` | integer, 1 to 2^32 - 1 | no | Default 50 |
@@ -572,6 +578,51 @@ none: its documents carry no identifier, and no vehicle definition can name them
 |---|---|---|---|
 | `id` | name | yes | The identifier, unique among the ECU definitions a vehicle definition is converted with |
 
+### 4.16 `io_controls.csv` (scoped)
+
+One IO control item per row (ISO 14229-1 (2026) 12.2): a DID of `dids.csv` whose signals a tester
+can take control of with InputOutputControlByIdentifier, and on what terms. The item uses the
+DID's identifier and its data record, container `did:<did>`.
+
+| Column | Type | Required | Meaning |
+|---|---|---|---|
+| `did` | name | yes | A DID in each of the row's variants' documents (`CSV_UNKNOWN_REFERENCE` otherwise). One item per DID and variant (`CSV_DUPLICATE`) |
+| `controls` | list of `reset`, `freeze`, `adjust` | yes | What a tester may ask: resetToDefault, freezeCurrentState, shortTermAdjustment. At least one |
+| `session` | integer, 0x02 to 0xFF | yes | `required_session` of every service of the item. 0 (none) and 1 (the default session) are not accepted |
+| `security` | integer, 0x00 to 0xFF | no | `required_security_level` of every service of the item, default 0 (none) |
+| `time_limit_ms` | integer, 1 to 2^32 - 1 | yes | `Service.control_time_limit_millis`: the longest the tool may hold control of the item. Set it no longer than the ECU's own timer for the control, if it has one |
+| `p2_ms`, `p2_star_ms` | as in 4.6 | no | All of the item's services |
+
+Each row generates these services (SID 0x2F, positive response SID 0x6F). Their constants are
+`did` (2 bytes) and `control` (1 byte, the inputOutputControlParameter):
+
+| Service | `control` | Request after the constants | Generated | `control_time_limit_millis` |
+|---|---|---|---|---|
+| `<did>.returnControl` | 0x00 (returnControlToECU) | mask | always | 0 |
+| `<did>.reset` | 0x01 (resetToDefault) | mask | with `reset` | `time_limit_ms` |
+| `<did>.freeze` | 0x02 (freezeCurrentState) | mask | with `freeze` | `time_limit_ms` |
+| `<did>.adjust` | 0x03 (shortTermAdjustment) | the record, then mask | with `adjust` | `time_limit_ms` |
+
+Every positive response echoes the two constants and then holds the record, which is decoded as
+the DID's read decodes it, from the byte after the control parameter. The record's fields are the
+same IR fields (same ids) as in the DID's services, one byte later.
+
+- **Enable mask.** A record of two or more fields gives every request of the item a last field
+  `mask`, a big-endian `uint` of as many whole bytes as hold one bit per field: the most
+  significant bit of its first byte is the first field, the next bit the second (12.2.2.3). A set
+  bit means the request acts on that field; the bits after the last field are not used. A record
+  of one field has no mask.
+- **The record.** It follows the rules of a record that is sent (5.5), whatever `controls` lists,
+  and holds no constant (`CSV_UNSUPPORTED`), no field named `control` or `mask` (`CSV_DUPLICATE`;
+  `did` is rejected in every record) and at most 56 fields (`CSV_UNSUPPORTED`): the mask is one
+  number, which the IR carries as a signed 64-bit value that must not be negative, so in a mask
+  of 8 bytes the bit of the first field could not be set. With `adjust` and
+  a mask, no field is `terminated`, since the mask follows the record (`CSV_UNSUPPORTED`). So
+  every field is whole bytes wide: a parameter narrower than a byte cannot be declared on its own.
+
+The DID keeps its `read` and `write` services as its row says (4.7). A table that names a service
+(4.2, 4.9, 4.13, 4.14) cannot name one of these; a variant-wide `nrcs.csv` row applies to them.
+
 ---
 
 ## 5. Fields
@@ -584,7 +635,7 @@ Every field row in `fields.csv` belongs to one container, named in its `containe
 |---|---|---|
 | `request:<service>` | a `services.csv` request | the byte after the SID |
 | `response:<service>` | a `services.csv` positive response | the byte after the SID |
-| `did:<did>` | a DID's data record | the byte after the DID |
+| `did:<did>` | a DID's data record | the byte after the DID; in an IO control service (4.16), the byte after the control parameter |
 | `routine:<routine>:<sub>:request` | a routine sub-function's request (`<sub>` is `start`, `stop` or `results`) | the byte after the routine identifier |
 | `routine:<routine>:<sub>:response` | its positive response | the byte after the routine identifier |
 | `layout:<layout>` | a nested layout | the layout's first byte |
@@ -640,8 +691,8 @@ item count, and a value that is negative or not a whole number fails decoding. T
 
 **Positions.** A row with `byte` set is `Absolute`: its IR `bit_offset` is
 `(base + byte) * 8 + bit`, where `base` is the number of bytes before the container's position 0
-in the message (1 for `request:` and `response:`, 3 for `did:`, 4 for `routine:`, 0 for
-`layout:`). A value above 2^32 - 1 is rejected (`CSV_BAD_VALUE`). A row without `byte` is `AfterPrevious` with `bit_offset` = `bit`.
+in the message (1 for `request:` and `response:`, 3 for `did:` and 4 for the same record in an IO
+control service, 4 for `routine:`, 0 for `layout:`). A value above 2^32 - 1 is rejected (`CSV_BAD_VALUE`). A row without `byte` is `AfterPrevious` with `bit_offset` = `bit`.
 
 **References.** `ref` names a field earlier in the same container; inside a repeated item it
 means the same item's occurrence (`ir.fbs`, `Field.length_field_id`). The IR also allows a field
@@ -663,7 +714,7 @@ default `byte_order` `big`, since constants are written big-endian; a constant w
 (`CSV_UNSUPPORTED`).
 
 The converter writes the constants, big-endian, into `Request.prefix` or
-`PositiveResponse.prefix`, after the generated constants of a DID or routine, and does not emit
+`PositiveResponse.prefix`, after the generated constants of a DID, routine or IO control service, and does not emit
 them as IR fields. Constants of a `did:` record go into the prefix of both the read response and
 the write request. The positions of the other fields are unaffected, since they count from the
 container's position 0 either way. The Starlark lowering builds a request's operand bytes as
@@ -686,7 +737,9 @@ every request constant appears in `params` with the same value and whose other r
 are exactly the other keys of `params`, no more and no fewer, so every parameter has a value;
 exactly one service must match. The generated DID services
 have one constant named `did`, so `diag.request(0x22, {"did": 0xF190})` selects `vin.read` in the
-example. `diag.routine(rid, sub, params)` considers only the services `routines.csv` generates,
+example. The IO control services (4.16) have two, `did` and `control`, so
+`diag.request(0x2F, {"did": 0xFD08, "control": 0, "mask": 0xC0})` selects `coolingFan.returnControl`.
+`diag.routine(rid, sub, params)` considers only the services `routines.csv` generates,
 and selects the one whose `rid` and `sub` constants have those values, with the same rule for the
 other keys of `params`; `diag.request` never selects a generated routine service. The IR keeps
 the constants only as prefix bytes, so the conversion hands the lowering an index of each
@@ -773,7 +826,8 @@ order once stored in `int64`; the same applies to `marker_lower` and `marker_upp
 
 A procedure supplies each non-constant request field as one value, which the Starlark lowering
 encodes at the field's position. The fields of a container that is sent (`request:`, a routine's
-`request` and the record of a DID with a write service) are limited to what has one encoding:
+`request` and the record of a DID with a write service or an IO control item) are limited to what
+has one encoding:
 
 | Field | Value | Encoding |
 |---|---|---|
@@ -889,7 +943,8 @@ is `CSV_BAD_VALUE`:
 
 The example directory defines a fictional ECU with two variants. Its DIDs, DTC read and routines
 are those `sim-ecu` answers, except the supply voltage and last reset reason DIDs, which `sim-ecu`
-does not have:
+does not have, and the cooling fan's, which `sim-ecu` has only when configured with an IO control
+item:
 
 - `variants.csv` and `variant_patterns.csv`: the variants are told apart by the first two
   characters of the software version (DID 0xF189).
@@ -900,7 +955,10 @@ does not have:
   `select` on the reason (`select_cases.csv`): no data, the `watchdogReset` layout, or a range of
   reasons without data; then, in both variants, a battery voltage (the supply voltage's 0.1 V
   linear conversion) and a boot time (the 10 ms linear conversion), which the end-to-end
-  procedure reads through their conversions.
+  procedure reads through their conversions; and last the cooling fan, a duty cycle and a relay.
+- `io_controls.csv`: the cooling fan as an IO control item, with all three controls in the
+  extended session behind security access, held for at most 30 seconds. Its two fields give its
+  requests an enable mask.
 - `services.csv`: three session controls told apart by their `sub` constant, and
   ReadDTCInformation by status mask, whose response repeats the `dtcRecord` layout to the end of
   the message; then the services the example write procedure sends (`examples/sequence.example.star`):

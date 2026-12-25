@@ -304,6 +304,19 @@ duration is an `int` computed at run time lowers to the code that pushes it, the
 which stops the run with `WaitOutOfRange` for a value outside the range; a run-time value of another type is
 rejected as a constant of that type is (`STAR_UNSUPPORTED_SYNTAX`).
 
+An IO control item (`csv-tables.md` 4.16) is controlled with `diag.request` of SID 0x2F:
+
+```python
+diag.request(0x2F, {"did": 0xFD08, "control": 0x03, "dutyCycle": 80, "relayOn": 1, "mask": 0xC0})
+diag.request(0x2F, {"did": 0xFD08, "control": 0x00, "mask": 0xC0})  # returnControlToECU
+```
+
+`did` and `control`, the inputOutputControlParameter, are the service's constants, so both are
+known at ingestion, and together they select one generated service. `control` 0x03 also takes the
+fields of the DID's record, and a record of two or more fields takes `mask` in every call. A
+`control` the item does not declare is `STAR_UNKNOWN_SERVICE`. The frontend does not apply the
+item's time limit or return control when the procedure ends.
+
 A request field's value of `diag.request` or `diag.routine` that is known only at run time is encoded when the
 call runs. The field must be a fixed-length `uint` (another field, `STAR_NOT_LOWERABLE`) and the value an `int`
 (another type, `STAR_UNSUPPORTED_SYNTAX`; one with several possible types, `STAR_NOT_LOWERABLE`). The rest of the

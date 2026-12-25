@@ -10,6 +10,7 @@ mod dry_run;
 mod dtcs_and_flash;
 mod flash_plan;
 mod idempotency;
+mod io_control;
 mod restart;
 mod services;
 

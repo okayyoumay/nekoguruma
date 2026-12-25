@@ -196,6 +196,50 @@ pub enum Generated {
     Stop,
     /// `<routine>.results`.
     Results,
+    /// `<did>.returnControl`, `.reset`, `.freeze` or `.adjust` (4.16). No table refers to
+    /// these, so [`service_name`] does not read them.
+    IoControl(IoControl),
+}
+
+/// What a generated InputOutputControlByIdentifier service asks of the ECU (4.16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IoControl {
+    ReturnControl,
+    Reset,
+    Freeze,
+    Adjust,
+}
+
+impl IoControl {
+    /// Every one, in the order their services are generated in (section 3).
+    pub const ALL: [Self; 4] = [Self::ReturnControl, Self::Reset, Self::Freeze, Self::Adjust];
+
+    /// The inputOutputControlParameter byte (ISO 14229-1 (2026) Annex E).
+    pub fn parameter(self) -> u8 {
+        match self {
+            Self::ReturnControl => 0x00,
+            Self::Reset => 0x01,
+            Self::Freeze => 0x02,
+            Self::Adjust => 0x03,
+        }
+    }
+}
+
+impl Generated {
+    /// What follows the DID's or routine's name and `.` in the service's name.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Results => "results",
+            Self::IoControl(IoControl::ReturnControl) => "returnControl",
+            Self::IoControl(IoControl::Reset) => "reset",
+            Self::IoControl(IoControl::Freeze) => "freeze",
+            Self::IoControl(IoControl::Adjust) => "adjust",
+        }
+    }
 }
 
 /// A service name: a name, or a DID or routine name with the generated service's suffix.

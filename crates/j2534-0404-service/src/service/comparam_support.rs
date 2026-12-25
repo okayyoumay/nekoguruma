@@ -2481,7 +2481,7 @@ mod tests {
     }
 
     #[test]
-    fn tester_present_for_can_and_kwp_not_sci() {
+    fn tester_present_is_a_service_param_on_can_kwp_j1850_and_sci_but_not_honda_diagh() {
         check_param_allowed(ChannelProtocol::CAN, PARAM_TESTER_PRESENT_MSG, None).unwrap();
         check_param_allowed(ChannelProtocol::ISO14230, PARAM_TESTER_PRESENT_MSG, None).unwrap();
         check_param_allowed(ChannelProtocol::J1850PWM, PARAM_TESTER_PRESENT_MSG, None).unwrap();
@@ -2491,6 +2491,15 @@ mod tests {
             None,
         )
         .unwrap();
+        // Honda DIAG-H's closed parameter list has no tester-present message.
+        assert!(
+            check_param_allowed(
+                ChannelProtocol::HONDA_DIAGH_PS,
+                PARAM_TESTER_PRESENT_MSG,
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -3663,186 +3672,39 @@ mod tests {
     /// ever crossed this boundary, `is_param_allowed`'s vendor early return
     /// would silently admit it on every protocol, bypassing that id's own
     /// protocol-specific exclusion.
+    ///
+    /// The ids are read from `service_params.rs`'s own source, so a newly
+    /// minted one is covered without being listed here.
     #[test]
     fn all_service_minted_comparam_ids_are_below_vendor_boundary() {
-        let all_service_params: &[ComParamId] = &[
-            PARAM_TESTER_PRESENT_MSG,
-            PARAM_TESTER_PRESENT_INTERVAL_US,
-            PARAM_TESTER_PRESENT_ADDR_MODE,
-            PARAM_TESTER_PRESENT_EXP_POS_RESP,
-            PARAM_TESTER_PRESENT_EXP_NEG_RESP,
-            PARAM_TESTER_PRESENT_HANDLING,
-            PARAM_TESTER_PRESENT_REQ_RSP,
-            PARAM_TESTER_PRESENT_SEND_TYPE,
-            PARAM_TESTER_PRESENT_TIME_ECU,
-            PARAM_CYCLIC_RESP_TIMEOUT,
-            PARAM_P2_STAR,
-            PARAM_P2_STAR_ECU,
-            PARAM_P2_MAX_ECU,
-            PARAM_MODIFY_TIMING,
-            PARAM_SESSION_TIMING_ECU,
-            PARAM_SESSION_TIMING_OVERRIDE,
-            PARAM_CAN_TRANSMISSION_TIME,
-            PARAM_MESSAGE_INDICATION_RATE,
-            PARAM_CHANGE_SPEED_TX_DELAY,
-            PARAM_RC21_COMPLETION_TIMEOUT,
-            PARAM_RC21_HANDLING,
-            PARAM_RC21_REQUEST_TIME,
-            PARAM_RC23_COMPLETION_TIMEOUT,
-            PARAM_RC23_HANDLING,
-            PARAM_RC23_REQUEST_TIME,
-            PARAM_RC78_COMPLETION_TIMEOUT,
-            PARAM_RC78_HANDLING,
-            PARAM_RC_BYTE_OFFSET,
-            PARAM_REPEAT_REQ_COUNT_APP,
-            PARAM_SUSPEND_QUEUE_ON_ERROR,
-            PARAM_CHANGE_SPEED_CTRL,
-            PARAM_CHANGE_SPEED_MSG,
-            PARAM_CHANGE_SPEED_RATE,
-            PARAM_CHANGE_SPEED_RES_CTRL,
-            PARAM_ENABLE_PERFORMANCE_TEST,
-            PARAM_START_MSG_IND_ENABLE,
-            PARAM_TRANSMIT_IND_ENABLE,
-            PARAM_SW_CAN_HIGH_VOLTAGE,
-            PARAM_N_AR,
-            PARAM_N_AR_ECU,
-            PARAM_N_AS,
-            PARAM_N_AS_ECU,
-            PARAM_N_BR,
-            PARAM_N_BR_ECU,
-            PARAM_N_BS,
-            PARAM_N_BS_ECU,
-            PARAM_N_CR,
-            PARAM_N_CR_ECU,
-            PARAM_N_CS,
-            PARAM_N_CS_ECU,
-            PARAM_ST_MIN_ECU,
-            PARAM_BLOCK_SIZE_ECU,
-            PARAM_ACCESS_TIMING_ECU,
-            PARAM_ACCESS_TIMING_OVERRIDE,
-            PARAM_EXTENDED_TIMING,
-            PARAM_J1939_ADDR_CLAIM_TIMEOUT,
-            PARAM_REPEAT_REQ_COUNT_TRANS,
-            PARAM_CAN_PHYS_REQ_EXT_ADDR,
-            PARAM_CAN_PHYS_REQ_FORMAT,
-            PARAM_CAN_PHYS_REQ_ID,
-            PARAM_CAN_RESP_USDT_EXT_ADDR,
-            PARAM_CAN_RESP_USDT_FORMAT,
-            PARAM_CAN_RESP_USDT_ID,
-            PARAM_CAN_RESP_UUDT_EXT_ADDR,
-            PARAM_CAN_RESP_UUDT_FORMAT,
-            PARAM_CAN_RESP_UUDT_ID,
-            PARAM_CAN_FUNC_REQ_EXT_ADDR,
-            PARAM_CAN_FUNC_REQ_FORMAT,
-            PARAM_CAN_FUNC_REQ_ID,
-            PARAM_CAN_DATA_SIZE_OFFSET,
-            PARAM_CAN_FILLER_BYTE,
-            PARAM_CAN_FILLER_BYTE_HANDLING,
-            PARAM_CAN_FIRST_CF_VALUE,
-            PARAM_ECU_RESP_SOURCE_ADDR,
-            PARAM_FUNC_REQ_FORMAT_PRIORITY,
-            PARAM_FUNC_REQ_TARGET_ADDR,
-            PARAM_FUNC_RESP_FORMAT_PRIORITY,
-            PARAM_FUNC_RESP_TARGET_ADDR,
-            PARAM_PHYS_REQ_FORMAT_PRIORITY,
-            PARAM_PHYS_REQ_TARGET_ADDR,
-            PARAM_PHYS_RESP_FORMAT_PRIORITY,
-            PARAM_REQUEST_ADDR_MODE,
-            PARAM_HEADER_FORMAT_J1850,
-            PARAM_HEADER_FORMAT_KW,
-            PARAM_ENABLE_CONCATENATION,
-            PARAM_FILLER_BYTE,
-            PARAM_FILLER_BYTE_HANDLING,
-            PARAM_FILLER_BYTE_LENGTH,
-            PARAM_5BAUD_ADDR_FUNC,
-            PARAM_5BAUD_ADDR_PHYS,
-            PARAM_SEND_REMOTE_FRAME,
-            PARAM_TP_CONNECTION_MGMT,
-            PARAM_MESSAGE_PRIORITY,
-            PARAM_MID_REQ_ID,
-            PARAM_MID_RESP_ID,
-            PARAM_J1939_ADDR_NEG_RULE,
-            PARAM_J1939_DATA_PAGE,
-            PARAM_J1939_MAX_PACKET_TX,
-            PARAM_J1939_PDU_FORMAT,
-            PARAM_J1939_PDU_SPECIFIC,
-            PARAM_J1939_SOURCE_ADDRESS,
-            PARAM_J1939_TARGET_ADDRESS,
-            PARAM_INIT_SETTINGS,
-            PARAM_SCI_TRANSMIT_MODE,
-            PARAM_J1939_PREFERRED_ADDRESS,
-            PARAM_J1939_PREFERRED_ADDRESS_ECU,
-            PARAM_J1939_NAME,
-            PARAM_J1939_NAME_ECU,
-            PARAM_J1939_SOURCE_NAME,
-            PARAM_J1939_TARGET_NAME,
-            PARAM_BIT_SAMPLE_POINT_ECU,
-            PARAM_SAMPLES_PER_BIT,
-            PARAM_SAMPLES_PER_BIT_ECU,
-            PARAM_SYNC_JUMP_WIDTH_ECU,
-            PARAM_LISTEN_ONLY,
-            PARAM_CAN_BAUDRATE_RECORD,
-            PARAM_K_L_LINE_INIT,
-            PARAM_K_LINE_PULLUP,
-            PARAM_TERMINATION_TYPE,
-            PARAM_TERMINATION_TYPE_ECU,
-            PARAM_CANFD_BAUDRATE,
-            PARAM_CANFD_BIT_SAMPLE_POINT,
-            PARAM_CANFD_SYNC_JUMP_WIDTH,
-            PARAM_J1850_IFR_CTRL,
-            PARAM_DISABLE_TRANSPORT_CHECKSUM_CHECK,
-            PARAM_TEST_MODE,
-            PARAM_ENABLE_INIT_SEQ_REPETITION,
-            PARAM_TESTER_PRESENT_IMMED,
-            PARAM_NUM_HEADER_BYTES_START_COMM_KW,
-            PARAM_P3_FUNC,
-            PARAM_P3_PHYS,
-            PARAM_5BAUD_COMM_BAUDRATE_OVERRIDE,
-            PARAM_5BAUD_INIT_BAUDRATE,
-            PARAM_ISO_KEYBYTE_COUNT,
-            PARAM_IGNORE_CHECKSUM,
-            PARAM_CAN_MIXED_FORMAT,
-            PARAM_CANFD_TX_MAX_DATA_LENGTH,
-            PARAM_ESCAPE_SEQUENCE_HANDLING,
-            PARAM_MAX_DATA_LENGTH_ECU,
-            PARAM_MAX_CTS_REQ,
-            PARAM_COLLISION_TEST_MODE,
-            PARAM_SCI_SET_PROG_VOLTAGE,
-            PARAM_SCI_ECU_SIMULATOR,
-            PARAM_ANALOG_SAMPLE_RATE,
-            PARAM_W1_MIN,
-            PARAM_W2_MIN,
-            PARAM_W3_MIN,
-            PARAM_W4_MAX,
-            PARAM_TP20_CHANNEL_SETUP_CAN_ID,
-            PARAM_TP20_DESTINATION_ADDRESS,
-            PARAM_TP20_TX_ID_PROPOSAL,
-            PARAM_TP20_RX_ID_PROPOSAL,
-            PARAM_TP20_APPLICATION_TYPE,
-            PARAM_TP20_PASSIVE_IDENTIFIER,
-            PARAM_TP20_PASSIVE_RX_ID,
-            PARAM_TP20_BROADCAST_ADDRESS,
-            PARAM_TP20_BROADCAST_INTERVAL,
-            PARAM_NDIS_PIN_OPTION,
-            PARAM_ANALOG_ACTIVE_CHANNELS,
-            PARAM_ANALOG_SAMPLES_PER_READING,
-            PARAM_ANALOG_READINGS_PER_MSG,
-            PARAM_ANALOG_AVERAGING_METHOD,
-            PARAM_ANALOG_SAMPLE_RESOLUTION,
-            PARAM_ANALOG_INPUT_RANGE_LOW,
-            PARAM_ANALOG_INPUT_RANGE_HIGH,
-            PARAM_UEB_T0_MIN,
-            PARAM_UEB_T1_MAX,
-            PARAM_UEB_T2_MAX,
-            PARAM_UEB_T3_MAX,
-            PARAM_UEB_T4_MIN,
-            PARAM_UEB_T5_MAX,
-            PARAM_UEB_T6_MAX,
-            PARAM_UEB_T7_MIN,
-            PARAM_UEB_T7_MAX,
-            PARAM_UEB_T9_MIN,
-        ];
-        for id in all_service_params {
+        let code: String = include_str!("service_params.rs")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ids: Vec<ComParamId> = code
+            .split(';')
+            .filter_map(|statement| statement.split_once(": ComParamId ="))
+            .map(|(name, value)| {
+                let value = value.trim();
+                let digits = value
+                    .strip_prefix("ComParamId(0x")
+                    .and_then(|v| v.strip_suffix(')'))
+                    .unwrap_or_else(|| panic!("unreadable id `{value}` after `{name}`"));
+                ComParamId(
+                    u32::from_str_radix(&digits.replace('_', ""), 16)
+                        .unwrap_or_else(|err| panic!("unreadable id `{value}`: {err}")),
+                )
+            })
+            .collect();
+        // Every id the file constructs must have been read: one declared in a
+        // shape the parse above skips would otherwise go unchecked.
+        assert_eq!(ids.len(), code.matches("ComParamId(").count());
+        assert!(
+            ids.contains(&PARAM_TESTER_PRESENT_MSG) && ids.contains(&PARAM_UEB_T9_MIN),
+            "the parse must reach both ends of the table"
+        );
+        for id in &ids {
             assert!(
                 !id.is_vendor(),
                 "service-minted ComParamId {:#010x} must stay below the 0x10000 vendor boundary",

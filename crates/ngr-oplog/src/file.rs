@@ -500,9 +500,28 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let settings = settings(temp.path(), 4, u32::MAX);
         let mut file = RotatingFile::open(settings.clone()).unwrap();
-        file.write_entry(b"one\n").unwrap();
-        file.write_entry(b"two\n").unwrap();
-        assert_eq!(read(&settings.rotated_path(1)), "one\n");
+        // Each entry fills the file, so every write after the first rotates: two rotations more
+        // than the cap, which drops the two oldest entries.
+        let cap = FileSettings::MAX_FILES_LIMIT;
+        for i in 0..cap + 3 {
+            file.write_entry(format!("{i:03}\n").as_bytes()).unwrap();
+        }
+        assert_eq!(read(&settings.path), format!("{:03}\n", cap + 2));
+        for n in 1..=cap {
+            assert_eq!(
+                read(&settings.rotated_path(n)),
+                format!("{:03}\n", cap + 2 - n),
+                "rotated file {n}"
+            );
+        }
+        let files = std::fs::read_dir(settings.path.parent().unwrap())
+            .unwrap()
+            .count();
+        assert_eq!(
+            files,
+            cap as usize + 1,
+            "the current file and {cap} rotated"
+        );
         const { assert!(FileSettings::MAX_FILES_LIMIT >= FileSettings::DEFAULT_MAX_FILES) };
     }
 

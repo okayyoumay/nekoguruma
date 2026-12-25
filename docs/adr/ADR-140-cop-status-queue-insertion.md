@@ -168,7 +168,7 @@ not a new cycle. See `J2534Service::logical_links`'s doc comment
   `sendrecv_error_event_carries_the_failing_cops_own_handle_not_a_concurrent_sibling`
   already established for the analogous `send_error_event` case. No
   production behavior was changed by these test fixes.
-- `ioctl_set_event_queue_properties_atomic_trim_tests::policy_change_and_trim_are_atomic_so_a_push_right_after_never_exceeds_the_new_cap`
+- `ioctl_set_event_queue_properties_atomic_trim_tests::set_event_queue_properties_trims_the_backlog_to_the_new_cap_and_a_later_push_stays_within_it`
   (`rpc_misc.rs`) seeds a queue over a newly-lowered cap, runs the real
   `SET_EVENT_QUEUE_PROPERTIES` handler, and asserts a subsequent push still
   conforms to the new cap. **Caveat (`edge-case-hunter` review), resolved:**

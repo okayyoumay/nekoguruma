@@ -725,13 +725,32 @@ fn run_waits_for_the_vci_lock(name: &str, installed: bool) {
 
     let temp = TempDir::new(name);
     let definitions = write_definitions(&temp.0, None);
+    let program = read_vin(&temp.0);
     let locks = temp.0.join("locks");
-    let mut agent = ngr_agent();
-    if installed {
+    let installation = installed.then(|| {
         installation_file::make_installer_dir(&locks);
-        let file = installation_with_lock_dir(&temp.0.join("install"), &locks);
-        installation_file::point(&mut agent, &file);
-    }
+        installation_with_lock_dir(&temp.0.join("install"), &locks)
+    });
+    let spawn = |vci: &str| {
+        let mut agent = ngr_agent();
+        if let Some(file) = &installation {
+            installation_file::point(&mut agent, file);
+        }
+        agent
+            .args(["run", "--vci", vci, "--mode", "user", "--document"])
+            .arg(&program)
+            .arg("--workers")
+            .arg(&temp.0);
+        if !installed {
+            agent.arg("--locks").arg(&locks);
+        }
+        agent
+            .env("NGR_J2534_DEFINITION_DIR", &definitions)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("ngr-agent should start")
+    };
     let held = JobGuards::take_vci_only(
         &GuardSetup {
             dir: locks.clone(),
@@ -741,20 +760,17 @@ fn run_waits_for_the_vci_lock(name: &str, installed: bool) {
         &AtomicBool::new(false),
     )
     .expect("the test takes the VCI lock");
-    agent
-        .args(["run", "--vci", "test-vci", "--mode", "user", "--document"])
-        .arg(read_vin(&temp.0))
-        .arg("--workers")
-        .arg(&temp.0);
-    if !installed {
-        agent.arg("--locks").arg(&locks);
-    }
-    let mut child = agent
-        .env("NGR_J2534_DEFINITION_DIR", &definitions)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("ngr-agent should start");
+    // The one file in the directory so far is the lock the test holds.
+    #[cfg(target_os = "linux")]
+    let lock_file = only_entry(&locks);
+    let mut child = spawn("test-vci");
+    #[cfg(target_os = "linux")]
+    wait_for_open_file(&mut child, &lock_file);
+    // A run on another VCI, started later, goes through everything the first run would if it
+    // did not wait: once it has ended, the first had the time to end too, however slow the
+    // machine is.
+    let other = output_within(spawn("other-vci"), "the run on another VCI");
+    assert_fails_with(&other, "cannot resolve the library of VCI \"other-vci\"");
     std::thread::sleep(Duration::from_millis(300));
     assert!(
         child.try_wait().expect("the run's status").is_none(),
@@ -762,8 +778,64 @@ fn run_waits_for_the_vci_lock(name: &str, installed: bool) {
     );
     drop(held);
     // With the lock free, the run goes on and fails at the VCI, which no definition names.
-    let output = child.wait_with_output().expect("ngr-agent should end");
+    let output = output_within(child, "the run after the lock was released");
     assert_fails_with(&output, "cannot resolve the library of VCI \"test-vci\"");
+}
+
+/// The output of `child` once it has ended. A child that does not end in a minute is killed and
+/// the test panics, naming it as `what`.
+#[cfg(debug_assertions)]
+fn output_within(mut child: std::process::Child, what: &str) -> Output {
+    let started = std::time::Instant::now();
+    while child.try_wait().expect("the run's status").is_none() {
+        if started.elapsed() >= std::time::Duration::from_secs(60) {
+            child.kill().expect("the run should be killed");
+            let output = child.wait_with_output().expect("ngr-agent should end");
+            panic!("{what} did not end within 60 s: {output:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    child.wait_with_output().expect("ngr-agent should end")
+}
+
+/// The path, links resolved, of the one entry of `dir`.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn only_entry(dir: &Path) -> PathBuf {
+    let entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("the directory should be readable")
+        .map(|entry| entry.expect("a directory entry").path())
+        .collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    std::fs::canonicalize(&entries[0]).expect("the entry should resolve")
+}
+
+/// Waits until `child` has `file` open, which for a lock file means it has reached that lock.
+/// Panics if the child ends first.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn wait_for_open_file(child: &mut std::process::Child, file: &Path) {
+    let descriptors = PathBuf::from(format!("/proc/{}/fd", child.id()));
+    let started = std::time::Instant::now();
+    loop {
+        // A descriptor, or the whole directory, may go away while it is read.
+        let open = std::fs::read_dir(&descriptors).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| std::fs::read_link(entry.path()).is_ok_and(|target| target == file))
+        });
+        if open {
+            return;
+        }
+        let status = child.try_wait().expect("the run's status");
+        assert!(
+            status.is_none(),
+            "the run ended without waiting at {file:?}: {status:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "the run did not open {file:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// A writing `ngr-agent run` also takes the device's reprogramming slot before it resolves the
@@ -789,22 +861,42 @@ fn a_writing_run_waits_for_the_reprogramming_slot() {
     )
     .expect("the test takes the slot on another VCI");
     // WriteDataByIdentifier is outside the read-only policy.
-    let program = write_program(
+    let writing = write_program(
         &temp.0,
         vec![Op::PushBytes(0), Op::ServiceRequest { service: 0x2E }],
     );
-    let mut child = ngr_agent()
-        .args(["run", "--vci", "test-vci", "--mode", "user", "--document"])
-        .arg(program)
-        .arg("--workers")
-        .arg(&temp.0)
-        .arg("--locks")
-        .arg(&locks)
-        .env("NGR_J2534_DEFINITION_DIR", &definitions)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("ngr-agent should start");
+    // A directory of its own: both documents have the same file name.
+    let read_dir = temp.0.join("read");
+    std::fs::create_dir_all(&read_dir).expect("program directory should be writable");
+    let reading = read_vin(&read_dir);
+    let spawn = |vci: &str, program: &Path| {
+        ngr_agent()
+            .args(["run", "--vci", vci, "--mode", "user", "--document"])
+            .arg(program)
+            .arg("--workers")
+            .arg(&temp.0)
+            .arg("--locks")
+            .arg(&locks)
+            .env("NGR_J2534_DEFINITION_DIR", &definitions)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("ngr-agent should start")
+    };
+    #[cfg(target_os = "linux")]
+    let slot_file = std::fs::canonicalize(locks.join("reprogramming.lock"))
+        .expect("the held slot's lock file should resolve");
+    let mut child = spawn("test-vci", &writing);
+    #[cfg(target_os = "linux")]
+    wait_for_open_file(&mut child, &slot_file);
+    // A run that only reads takes no slot, so it goes on to its end. Started later, it goes
+    // through everything the writing run would if that did not wait: once it has ended, the
+    // writing run had the time to end too, however slow the machine is.
+    let reader = output_within(
+        spawn("third-vci", &reading),
+        "the reading run on another VCI",
+    );
+    assert_fails_with(&reader, "cannot resolve the library of VCI \"third-vci\"");
     std::thread::sleep(Duration::from_millis(300));
     assert!(
         child.try_wait().expect("the run's status").is_none(),
@@ -812,6 +904,6 @@ fn a_writing_run_waits_for_the_reprogramming_slot() {
     );
     drop(held);
     // With the slot free, the run goes on and fails at the VCI, which no definition names.
-    let output = child.wait_with_output().expect("ngr-agent should end");
+    let output = output_within(child, "the run after the slot was released");
     assert_fails_with(&output, "cannot resolve the library of VCI \"test-vci\"");
 }

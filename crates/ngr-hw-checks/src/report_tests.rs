@@ -216,7 +216,28 @@ fn the_data_directory_follows_the_platform() {
                 .map(|(_, v)| std::ffi::OsString::from(v))
         }
     };
-    if cfg!(unix) && !cfg!(target_os = "macos") {
+    #[cfg(windows)]
+    {
+        let local = env(&[("LOCALAPPDATA", r"C:\x\local"), ("HOME", r"C:\home\u")]);
+        assert_eq!(data_dir(local), Some(PathBuf::from(r"C:\x\local")));
+        let relative = env(&[("LOCALAPPDATA", "rel")]);
+        assert_eq!(data_dir(relative), None);
+        let other = env(&[("XDG_DATA_HOME", r"C:\x\data"), ("HOME", r"C:\home\u")]);
+        assert_eq!(data_dir(other), None);
+        assert_eq!(data_dir(env(&[])), None);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = env(&[("XDG_DATA_HOME", "/x/data"), ("HOME", "/home/u")]);
+        assert_eq!(
+            data_dir(home),
+            Some(PathBuf::from("/home/u/Library/Application Support"))
+        );
+        assert_eq!(data_dir(env(&[("HOME", "rel")])), None);
+        assert_eq!(data_dir(env(&[])), None);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
         let xdg = env(&[("XDG_DATA_HOME", "/x/data"), ("HOME", "/home/u")]);
         assert_eq!(data_dir(xdg), Some(PathBuf::from("/x/data")));
         let home = env(&[("HOME", "/home/u")]);

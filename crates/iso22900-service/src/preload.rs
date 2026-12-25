@@ -86,7 +86,9 @@ fn check_library_with(
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
 
     use ngr_library_resolver::iso22900::Implementation;
     use tonic::Code;
@@ -137,6 +139,21 @@ mod tests {
         assert!(status.success(), "icacls failed: {status}");
     }
 
+    /// What was logged while the subscriber writing here was installed.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     fn policy() -> Policy {
         Policy::system().trusting_current_user()
     }
@@ -174,8 +191,27 @@ mod tests {
     fn user_mode_accepts_a_writable_library() {
         let (_tmp, resolved) = fixture();
         make_writable_by_regular_users(&library(&resolved));
-        let checked = check_library_with(&resolved, OperatingMode::User, &policy());
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let checked = tracing::subscriber::with_default(subscriber, || {
+            check_library_with(&resolved, OperatingMode::User, &policy())
+        });
         assert!(checked.is_ok(), "{checked:?}");
+        // Loading it is not silent: the findings are reported as a warning.
+        let text = String::from_utf8_lossy(&log.0.lock().expect("log buffer")).into_owned();
+        let (before, report) = text
+            .split_once("loading the library in user mode although it failed the pre-load checks")
+            .unwrap_or_else(|| panic!("no report of the failed checks in {text:?}"));
+        assert!(before.contains("WARN"), "{text}");
+        let (_, findings) = report.split_once("findings=").expect("findings field");
+        assert!(
+            findings.contains("lib.bin (library): writable by regular users"),
+            "{text}"
+        );
     }
 
     #[test]

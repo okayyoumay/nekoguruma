@@ -4058,23 +4058,142 @@ async fn i_the_delay_resets_only_when_the_connection_lived_from_hello_to_its_las
 // ---------------------------------------------------------------------------------------------
 // J. Clocks
 
+/// The full paths the tree of one `use` declaration imports, however it is braced.
+fn imported(prefix: &str, tree: &str, paths: &mut Vec<String>) {
+    let tree = tree.trim();
+    let Some(open) = tree.find('{') else {
+        // Without its `as` alias.
+        let path = tree.split_whitespace().next().unwrap_or_default();
+        if !path.is_empty() {
+            paths.push(format!("{prefix}{path}"));
+        }
+        return;
+    };
+    let prefix = format!("{prefix}{}", tree[..open].trim());
+    let inner = &tree[open + 1..];
+    let inner = &inner[..inner.rfind('}').unwrap_or(inner.len())];
+    let (mut depth, mut start) = (0_u32, 0);
+    for (at, c) in inner.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                imported(&prefix, &inner[start..at], paths);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    imported(&prefix, &inner[start..], paths);
+}
+
+/// Whether `code` has `word` with no identifier character on either side.
+fn has_word(code: &str, word: &str) -> bool {
+    let in_identifier = |c: char| c.is_alphanumeric() || c == '_';
+    code.match_indices(word).any(|(at, _)| {
+        !code[..at].ends_with(in_identifier) && !code[at + word.len()..].starts_with(in_identifier)
+    })
+}
+
+/// The clocks that a paused runtime does not drive which `source` reaches, each named once:
+/// the wall clock, or `std`'s `Instant`, by its path or through any `use` of it, or
+/// `std::time` imported as a whole. Comment lines are not looked at.
+fn clock_uses(source: &str) -> Vec<&'static str> {
+    let code = source
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut found: std::collections::BTreeSet<&'static str> =
+        ["SystemTime", "UNIX_EPOCH", "std::time::Instant"]
+            .into_iter()
+            .filter(|word| code.contains(word))
+            .collect();
+    if has_word(&code, "chrono") {
+        found.insert("chrono");
+    }
+    for (at, keyword) in code.match_indices("use ") {
+        if code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let tree = code[at + keyword.len()..].split(';').next().unwrap_or("");
+        let mut paths = Vec::new();
+        imported("", tree, &mut paths);
+        for path in paths {
+            match path.trim_start_matches("::") {
+                "std::time::Instant" => found.insert("std::time::Instant"),
+                "std::time" | "std::time::self" | "std::time::*" => found.insert("std::time"),
+                _ => false,
+            };
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// The `.rs` files under `dir` that are not test modules.
+fn session_sources(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            session_sources(&path, files);
+        } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("tests.rs") {
+            files.push(path);
+        }
+    }
+}
+
 #[test]
 fn j_the_session_reads_no_wall_clock() {
+    // The search itself sees the forms an import can take.
     for source in [
-        include_str!("../control.rs"),
-        include_str!("backoff.rs"),
-        include_str!("channel.rs"),
-        include_str!("dial.rs"),
-        include_str!("exchange.rs"),
+        "use std::time::Instant;",
+        "use std::time::{Duration, Instant};",
+        "use std::{\n    io,\n    time::{Duration, Instant as Clock},\n};",
+        "use std::{time::Instant};",
+        "use std::time;",
+        "use std::time::{self, Duration};",
+        "pub(crate) use ::std::time::*;",
+        "fn f() { let _ = std::time::Instant::now(); }",
+        "use std::time::SystemTime;",
+        "fn f() { let _ = std::time::UNIX_EPOCH.elapsed(); }",
     ] {
-        let code = source
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        for wall in ["SystemTime", "std::time::Instant", "chrono"] {
-            assert!(!code.contains(wall), "the library reads {wall}");
-        }
+        assert!(!clock_uses(source).is_empty(), "not seen: {source}");
+    }
+    for source in [
+        "use std::time::Duration;",
+        "use tokio::time::Instant;",
+        "fn synchronous() { let chronological = 1; }",
+        "use std::{io, time::Duration};\nuse tokio::time::{self, Instant};",
+        "// use std::time::Instant;",
+    ] {
+        assert_eq!(clock_uses(source), Vec::<&str>::new(), "{source}");
+    }
+    // One use is one finding, however it is imported.
+    for source in [
+        "use std::time::Instant;",
+        "use std::time::Duration;\nuse std::time::Instant;",
+        "use std::time::{Duration, Instant};\nfn f() { let _ = std::time::Instant::now(); }",
+    ] {
+        assert_eq!(clock_uses(source), ["std::time::Instant"], "{source}");
+    }
+    assert_eq!(clock_uses("use chrono::Utc;"), ["chrono"]);
+
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = vec![src.join("control.rs")];
+    session_sources(&src.join("control"), &mut files);
+    // The debug-only network fault layer (ADR-522), which a release agent does not build, times
+    // its file reads and delays on `std`'s monotonic `Instant`; no other clock is allowed it.
+    let fault = src.join("control").join("dial").join("fault.rs");
+    assert!(files.contains(&fault), "{files:?}");
+    assert!(files.len() > 5, "{files:?}");
+    for file in files {
+        let found = clock_uses(&std::fs::read_to_string(&file).unwrap());
+        let allowed: &[&str] = if file == fault {
+            &["std::time::Instant"]
+        } else {
+            &[]
+        };
+        assert_eq!(found, allowed, "the library reads a clock in {file:?}");
     }
 }
 

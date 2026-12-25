@@ -1861,6 +1861,21 @@ mod tests {
     fn gm_uart_uart_seeds_no_non_zero_defaults() {
         let p = bustype_default_params("GM_UART_UART").unwrap();
         assert_eq!(p.unum32[&ComParamId(j2534_0404::DATA_RATE)], 0);
+        for (id, value) in &p.unum32 {
+            assert_eq!(
+                *value, 0,
+                "non-zero unum32 default for ComParam {:#06x}",
+                id.0
+            );
+        }
+        for (id, value) in &p.bytes {
+            assert!(
+                value.iter().all(|&byte| byte == 0),
+                "non-zero byte field default {value:?} for ComParam {:#06x}",
+                id.0
+            );
+        }
+        assert!(p.structfield.is_empty(), "{:?}", p.structfield);
     }
 
     /// ADR-194/Phase 16: clause 24 defines no baud rate/loopback/timing

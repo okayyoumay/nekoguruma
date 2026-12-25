@@ -1521,6 +1521,10 @@ async fn a_completion_that_loses_the_upload_to_a_race_reads_the_object_if_it_is_
         .complete(&upload(), digest(&content), 2)
         .await
         .unwrap();
+    assert_eq!(
+        fake.ops(),
+        ["list-parts", "complete", "head-object", "get-object"]
+    );
 }
 
 #[tokio::test]

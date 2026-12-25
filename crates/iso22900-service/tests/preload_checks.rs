@@ -8,7 +8,9 @@
 
 #![cfg(debug_assertions)]
 
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use iso22900_service::service::Iso22900Service;
 use serial_test::serial;
@@ -82,6 +84,21 @@ async fn start(mode: &str) -> Result<Iso22900Service, Box<dyn std::error::Error>
     .await
 }
 
+/// What was logged while the subscriber writing here was installed.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("log buffer").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[tokio::test]
 #[serial]
 async fn device_mode_refuses_a_library_that_fails_a_check() {
@@ -109,8 +126,32 @@ async fn device_mode_refuses_a_library_that_fails_a_check() {
 #[tokio::test]
 #[serial]
 async fn user_mode_reports_and_loads_a_library_that_fails_a_check() {
-    let _mock = WritableMock::new();
+    let mock = WritableMock::new();
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    // The test's runtime is single-threaded, so the startup logs on this thread.
+    let _guard = tracing::subscriber::set_default(subscriber);
     start("user")
         .await
         .expect("user mode should load the library despite the findings");
+
+    let text = String::from_utf8_lossy(&log.0.lock().expect("log buffer")).into_owned();
+    let (before, report) = text
+        .split_once("loading the library in user mode although it failed the pre-load checks")
+        .unwrap_or_else(|| panic!("no report of the failed checks in {text:?}"));
+    assert!(
+        before.lines().last().is_some_and(|l| l.contains("WARN")),
+        "{text}"
+    );
+    let name = mock.library.file_name().expect("library file name");
+    let finding = format!(
+        "{} (library): writable by regular users",
+        name.to_string_lossy()
+    );
+    let (_, findings) = report.split_once("findings=").expect("findings field");
+    assert!(findings.contains(&finding), "{text}");
 }

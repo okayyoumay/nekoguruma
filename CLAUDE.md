@@ -337,8 +337,8 @@ job and the maintainer decides; an `ignore` in `deny.toml` carries a reason and 
 The browser UI in `web/` (TypeScript, Lit, Vite; ADR-566) is an npm project with its own
 commands (`web/README.md`): `npm ci`, `npm run build`, `npm run licences` (every npm package's
 licence against `deny.toml`'s allow-list) and `npm run e2e`, the Playwright tests in Chromium
-against a real server that `ngr-e2e-server` (`ngr-server-harness`) starts with PostgreSQL, RustFS
-and the built UI. The `web-e2e` job of `ci.yml` runs them on pull requests that change `web/`,
+against a real server that `ngr-e2e-server` (`ngr-server-harness`) starts with PostgreSQL, RustFS,
+the built UI and a real debug agent with the simulators (ADR-572). The `web-e2e` job of `ci.yml` runs them on pull requests that change `web/`,
 `crates/`, `api/`, `Cargo.lock`, `deny.toml`, `scripts/fetch-rustfs.sh` or `ci.yml`, and on
 every push to main. The Rust build does not need npm.
 

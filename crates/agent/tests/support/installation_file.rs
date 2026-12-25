@@ -3,7 +3,7 @@
 //! `register.rs`, `connect.rs` and `cli.rs`, the server's
 //! `crates/server/tests/postgres/agent_register.rs` and `agent_connect.rs`, and the worker crates'
 //! tests that run the agent binary (`crates/j2534-0404-service/tests/ngr_agent_end_to_end.rs`,
-//! `crates/iso22900-service/tests/ngr_agent_*.rs`).
+//! `crates/iso22900-service/tests/ngr_agent_*.rs`), and `ngr-server-harness` (`agent`).
 //!
 //! A debug `ngr-agent` reads the file where `NGR_AGENT_INSTALLATION_FILE` points and then trusts
 //! the user it runs as to own it, so a test writes the file in a temporary directory it owns.

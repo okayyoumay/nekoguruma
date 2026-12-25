@@ -39,6 +39,39 @@ pub fn log_tail(log: &str) -> String {
     lines[lines.len().saturating_sub(30)..].join("\n")
 }
 
+/// Sends SIGTERM to `child`, which must not have been reaped, so that its id is still its own.
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "libc FFI with no safe std equivalent: `kill` sends a signal (ADR-502)"
+)]
+pub(crate) fn send_sigterm(child: &Child) {
+    let Ok(pid) = libc::pid_t::try_from(child.id()) else {
+        return;
+    };
+    // SAFETY: `kill` reads no memory of ours.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+}
+
+/// Sends SIGKILL to the process group `child` leads. A group with no member left is not an
+/// error; its id stays taken while it has one, so no stranger's group is signalled.
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "libc FFI with no safe std equivalent: `killpg` sends a signal (ADR-502)"
+)]
+pub(crate) fn kill_group(child: &Child) {
+    let Ok(group) = libc::pid_t::try_from(child.id()) else {
+        return;
+    };
+    // SAFETY: `killpg` takes a process group id and a signal number and touches no memory.
+    unsafe {
+        libc::killpg(group, libc::SIGKILL);
+    }
+}
+
 /// Kills and reaps the child when dropped, so that a failed assertion leaves none running.
 #[derive(Debug)]
 pub struct KillOnDrop(Child);
@@ -55,24 +88,9 @@ impl KillOnDrop {
 
     /// Ends the child the way a service manager does (SIGTERM; elsewhere a kill) and waits up to
     /// 30 seconds for it.
-    #[cfg_attr(
-        unix,
-        expect(
-            unsafe_code,
-            reason = "libc FFI with no safe std equivalent: `kill` sends a signal (ADR-502)"
-        )
-    )]
     pub fn stop_with_sigterm(&mut self) -> ExitStatus {
         #[cfg(unix)]
-        {
-            let pid = libc::pid_t::try_from(self.0.id())
-                .unwrap_or_else(|_| panic!("process id {} fits no pid_t", self.0.id()));
-            // SAFETY: `kill` reads no memory of ours; it signals the test's own child, which is
-            // not reaped yet (only `Drop` and the waits below reap it), so its id is not reused.
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
-        }
+        send_sigterm(&self.0);
         #[cfg(not(unix))]
         let _ = self.0.kill();
         wait_exit(&mut self.0, Duration::from_secs(30))

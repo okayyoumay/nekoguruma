@@ -12,14 +12,15 @@ const rows = (page: Page) => page.getByRole('table', { name: 'Agents' }).getByRo
 const listAnswer = (page: Page) =>
   page.waitForResponse((answer) => answer.url().endsWith('/api/v1/agents'));
 
-// The agents are those `ngr-e2e-server` creates: two that list the operator and one that does not.
+// The agents are those `ngr-e2e-server` creates: the real one it connects and two rows that are
+// never online, which list the operator, and one row that does not.
 test('after signing in the agents that list the operator are shown, and no other', async ({
   page,
 }) => {
   await page.goto('/');
   await signIn(page, USERNAME, PASSWORD);
 
-  await expect(rows(page)).toHaveCount(3);
+  await expect(rows(page)).toHaveCount(4);
   await expect(rows(page).nth(0).getByRole('columnheader')).toHaveText([
     'Name',
     'Status',
@@ -28,7 +29,8 @@ test('after signing in the agents that list the operator are shown, and no other
   ]);
   for (const [index, name, cells] of [
     [1, 'E2E Bay Device', ['Offline', 'Device', 'Shared, remote use allowed']],
-    [2, 'E2E Workstation', ['Offline', 'User', 'Personal, remote use not allowed']],
+    [2, 'E2E Bench Agent', ['Online', 'User', 'Personal, remote use not allowed']],
+    [3, 'E2E Workstation', ['Offline', 'User', 'Personal, remote use not allowed']],
   ] as const) {
     await expect(rows(page).nth(index).getByRole('rowheader')).toHaveText(name);
     await expect(rows(page).nth(index).getByRole('cell')).toHaveText([...cells]);
@@ -38,19 +40,19 @@ test('after signing in the agents that list the operator are shown, and no other
 test('Refresh reads the list again and keeps the focus', async ({ page }) => {
   await page.goto('/');
   await signIn(page, USERNAME, PASSWORD);
-  await expect(rows(page)).toHaveCount(3);
+  await expect(rows(page)).toHaveCount(4);
 
   const answer = listAnswer(page);
   await refreshButton(page).click();
   expect((await answer).status()).toBe(200);
   await expect(refreshButton(page)).toBeFocused();
-  await expect(rows(page)).toHaveCount(3);
+  await expect(rows(page)).toHaveCount(4);
 });
 
 test('Refresh after the session is gone returns to the sign-in form', async ({ page }) => {
   await page.goto('/');
   await signIn(page, USERNAME, PASSWORD);
-  await expect(rows(page)).toHaveCount(3);
+  await expect(rows(page)).toHaveCount(4);
 
   await page.context().clearCookies();
   await refreshButton(page).click();
@@ -72,7 +74,7 @@ test('a failed read says so and can be tried again', async ({ page }) => {
   ]);
   await page.getByRole('button', { name: 'Try again' }).click();
 
-  await expect(rows(page)).toHaveCount(3);
+  await expect(rows(page)).toHaveCount(4);
   await expect(refreshButton(page)).toBeFocused();
 });
 

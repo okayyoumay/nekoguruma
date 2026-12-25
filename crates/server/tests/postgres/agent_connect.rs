@@ -119,15 +119,7 @@ impl Fixture {
             .unwrap();
         // The installation file names the server (ADR-494); `connect` reads it too.
         env.install(server.addr.port());
-        let args: Vec<String> = [
-            "register",
-            "--mode",
-            "user",
-            "--server-key",
-            &issued.server_key_id,
-        ]
-        .map(str::to_owned)
-        .to_vec();
+        let args = ngr_server_harness::agent::register_args(&issued.server_key_id);
         let output = run(env.command(&args), issued.code.as_str().to_owned()).await;
         assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
         let agent_id = world.sql("SELECT id::text FROM agents").await;

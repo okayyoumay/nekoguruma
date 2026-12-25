@@ -555,12 +555,13 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-563](ADR-563-a-failed-object-server-answer-keeps-its-error-code-and-request-id.md) | A Failed Object-Server Answer Keeps Its Error Code and Request ID | Accepted | `crates/server` (`storage`, `storage/s3`), `crates/server/docs/ngr-server.md`; revises ADR-492 items 9 and 10 |
 | [ADR-564](ADR-564-agent-on-site-approval-hold.md) | The Agent Holds a Job for On-Site Approval Before It Looks Up the VCI, and Records the Decision Before It Reports It | Accepted (Decision item 3 amended by ADR-568: a cancel also queues a waiting job) | design 5.1, 5.3, 5.6, 6.3, 6.7, 11.1, `api/asyncapi.yaml`, `crates/shared-proto`, `crates/server` (`jobs`), `crates/agent`, `crates/ngr-oplog`; amends ADR-559 item 4, ADR-560 items 1 and 4, ADR-511 item 2 and ADR-513 items 3 and 14; details ADR-559 and ADR-562 |
 | [ADR-565](ADR-565-an-actuator-test-may-not-carry-a-flash-plan.md) | An Actuator Test May Not Carry a Flash Plan | Accepted | design 5.1, `crates/diag-frontend`, `crates/diag-ir`; details ADR-558 item 2 |
-| [ADR-566](ADR-566-the-web-ui-is-typescript-and-lit-served-from-a-configured-directory-under-a-strict-csp.md) | The Web UI Is TypeScript and Lit, Served From a Configured Directory Under a Strict CSP | Accepted | design 9.6, `web/`, `crates/server`, `crates/ngr-server-harness`, `.claude/rules/web-ui.md`, `ci.yml`; details ADR-490, ADR-506 |
+| [ADR-566](ADR-566-the-web-ui-is-typescript-and-lit-served-from-a-configured-directory-under-a-strict-csp.md) | The Web UI Is TypeScript and Lit, Served From a Configured Directory Under a Strict CSP | Accepted (Decision item 7 extended by ADR-572) | design 9.6, `web/`, `crates/server`, `crates/ngr-server-harness`, `.claude/rules/web-ui.md`, `ci.yml`; details ADR-490, ADR-506 |
 | [ADR-567](ADR-567-reading-a-job-back.md) | A Job Is Read Back by the Operators Its Agent Lists, and a Replay Follows the Same Rule | Accepted | design 6.8, `api/openapi.yaml`, `crates/server`; revises ADR-477 |
 | [ADR-568](ADR-568-an-operator-cancels-a-job.md) | An Operator Cancels a Job Through the Server, and the Agent's Report Ends a Delivered One | Accepted (Decision items 1, 3 and 9 amended by ADR-569: permission, repeats, reopened jobs and live-run cancels) | design 5.3, 5.6, `api/`, `crates/agent` (`intake`, `control`, `job_report`), `crates/server`; amends ADR-461, ADR-475, ADR-511, ADR-513, ADR-564; relies on ADR-330, ADR-337, ADR-504, ADR-567 |
 | [ADR-569](ADR-569-a-job-frame-follows-its-committed-mark-so-a-cancel-ends-only-what-was-never-held.md) | A Job Frame Follows Its Committed Mark, and a Cancel Ends Only What the Agent Cannot Hold | Accepted | design 5.3, 5.6, 6.3, 6.8, 8.8, `db/`, `api/`, `crates/server`, `crates/agent`; amends ADR-475, ADR-476, ADR-481, ADR-520, ADR-562, ADR-568 |
 | [ADR-570](ADR-570-listing-a-tenants-ir-documents.md) | Listing a Tenant's IR Documents | Accepted | design 6.8, 8.2.6; `api/openapi.yaml`, `crates/server`; extends ADR-500 |
 | [ADR-571](ADR-571-reading-a-jobs-result.md) | A Job's Result Is the Current Generation's Uploaded Object, Read Under the Job's Rule and Verified Before It Is Sent | Accepted | design 6.8, `api/openapi.yaml`, `crates/server` |
+| [ADR-572](ADR-572-the-browser-tests-server-runs-a-real-agent-with-the-simulators.md) | The Browser Tests' Server Runs a Real Agent With the Simulators | Accepted | design 13.4, `crates/ngr-server-harness`, `crates/server/tests`, `web/`, `ci.yml`; extends ADR-566 item 7 and ADR-514 |
 
 ## Status Legend
 
@@ -912,7 +913,7 @@ the predecessor repository these ADRs came from.
 - ADR-555 (item 2 superseded by ADR-561, which also raises item 1's level to `debug`)
 - ADR-561
 - ADR-563
-- ADR-566
+- ADR-566 (Decision item 7 extended by ADR-572)
 - ADR-570
 
 ### vci-service-manager Process Startup
@@ -1001,6 +1002,7 @@ the predecessor repository these ADRs came from.
 - ADR-542
 - ADR-554
 - ADR-556
+- ADR-572
 
 ### Timestamps / Clock
 - ADR-057 (amended by ADR-102)

@@ -1,6 +1,6 @@
 //! A read-only job document for the simulated ECU and the worker layout the agent selects from,
-//! shared through `#[path]` by `agent_intake_end_to_end.rs`, `ngr_agent_end_to_end.rs` and the
-//! server's `job_end_to_end.rs`.
+//! shared through `#[path]` by `agent_intake_end_to_end.rs`, `ngr_agent_end_to_end.rs` and
+//! `ngr-server-harness`, whose `sim_worker` module the server's `job_end_to_end.rs` uses.
 
 use std::path::Path;
 

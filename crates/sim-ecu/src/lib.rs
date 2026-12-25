@@ -188,6 +188,39 @@ pub struct EcuConfig {
     /// extended session. ReadDataByIdentifier reads each one's current state.
     #[serde(default)]
     pub io_controls: Vec<IoControlConfig>,
+    /// Routines beyond the built-in FF00 and FF01 that RoutineControl (clause 13.2) runs.
+    #[serde(default)]
+    pub routines: Vec<RoutineConfig>,
+    /// The engine is running: a configured routine with
+    /// [`RoutineConfig::requires_engine_stopped`] then refuses to start with NRC 0x83. It is
+    /// not tied to any data identifier a configuration declares.
+    #[serde(default)]
+    pub engine_running: bool,
+}
+
+/// A configured routine (clause 13.2). It takes startRoutine, stopRoutine and
+/// requestRoutineResults and does nothing but remember that it was started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutineConfig {
+    /// The routineIdentifier, written as [`DidConfig::did`] is.
+    #[serde(deserialize_with = "number_form::u16")]
+    pub rid: u16,
+    /// The only session the routine exists in.
+    pub session: Session,
+    /// The security level that must be unlocked. Only 1 is valid. Absent: no security check.
+    #[serde(default)]
+    pub security_level: Option<u8>,
+    /// Length in bytes of the routineControlOptionRecord startRoutine takes. Its content is
+    /// not looked at.
+    #[serde(default)]
+    pub start_option_length: u16,
+    /// The routineStatusRecord requestRoutineResults answers with.
+    #[serde(deserialize_with = "number_form::bytes")]
+    pub results: Vec<u8>,
+    /// startRoutine is refused while [`EcuConfig::engine_running`] is set.
+    #[serde(default)]
+    pub requires_engine_stopped: bool,
 }
 
 /// An IO control item (clause 12.2): the signals behind one data identifier, which a tester can
@@ -505,8 +538,39 @@ impl EcuConfig {
                 return Err(format!("{name} time_limit_ms must not be 0"));
             }
         }
+        for (i, routine) in self.routines.iter().enumerate() {
+            let name = format!("routines[{i}] ({:#06X})", routine.rid);
+            if is_builtin_routine(routine.rid) {
+                return Err(format!("{name} is a built-in routine"));
+            }
+            if self.routines[..i]
+                .iter()
+                .any(|other| other.rid == routine.rid)
+            {
+                return Err(format!("{name} is declared more than once"));
+            }
+            // The positive response carries four bytes beside the status record.
+            let longest = MAX_RESPONSE_LENGTH - 4;
+            if routine.results.is_empty() || routine.results.len() > longest {
+                return Err(format!("{name} results must be 1 to {longest} bytes"));
+            }
+            if routine.security_level.is_some_and(|level| level != 1) {
+                return Err(format!("{name} security_level must be 1"));
+            }
+            if routine.security_level.is_some() && routine.session == Session::Default {
+                return Err(format!(
+                    "{name} needs a non-default session for its security level"
+                ));
+            }
+        }
         Ok(())
     }
+}
+
+/// Whether `rid` is a routine the simulator runs itself, which a configured routine cannot
+/// replace.
+pub(crate) fn is_builtin_routine(rid: u16) -> bool {
+    matches!(rid, RID_ERASE_MEMORY | RID_CHECK_PROGRAMMING_DEPENDENCIES)
 }
 
 /// Whether `did` is one the simulator answers itself, which a configured DID cannot replace.
@@ -677,6 +741,14 @@ struct HeldIo {
     secured: bool,
 }
 
+/// A configured routine started since the session began.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct StartedRoutine {
+    rid: u16,
+    /// Not stopped yet: stopRoutine needs this, requestRoutineResults does not.
+    active: bool,
+}
+
 #[derive(Debug)]
 struct IoControl {
     held: HeldIo,
@@ -717,6 +789,8 @@ pub struct SimEcu {
     image: Vec<u8>,
     /// The IO control items a tester controls now, one entry per DID.
     io_controls: Vec<IoControl>,
+    /// The configured routines started since the session began, one entry per identifier.
+    routines: Vec<StartedRoutine>,
     /// Set by `drop_at_block` and [`Fault::PowerLoss`]: the ECU answers nothing until
     /// [`SimEcu::reconnect`].
     silent: bool,
@@ -765,6 +839,8 @@ pub struct EcuSnapshot {
     /// The IO controls in force, each with the time left of its limit.
     #[serde(default)]
     io_controls: Vec<(HeldIo, Option<Duration>)>,
+    #[serde(default)]
+    routines: Vec<StartedRoutine>,
     silent: bool,
     armed: Vec<Fault>,
     #[serde(default)]
@@ -837,6 +913,16 @@ impl EcuSnapshot {
                 return invalid("IO control of another length than its item");
             }
         }
+        for started in &self.routines {
+            let in_session = self
+                .config
+                .routines
+                .iter()
+                .any(|r| r.rid == started.rid && r.session == self.session);
+            if !in_session {
+                return invalid("a started routine the session does not have");
+            }
+        }
         Ok(())
     }
 }
@@ -866,6 +952,7 @@ pub enum Nrc {
     ResponsePending = 0x78,
     SubFunctionNotSupportedInActiveSession = 0x7E,
     ServiceNotSupportedInActiveSession = 0x7F,
+    EngineIsRunning = 0x83,
 }
 
 impl Nrc {
@@ -985,6 +1072,7 @@ impl SimEcu {
             download: None,
             image: Vec::new(),
             io_controls: Vec::new(),
+            routines: Vec::new(),
             silent: false,
             armed: Vec::new(),
             armed_for_request: Vec::new(),
@@ -1004,7 +1092,8 @@ impl SimEcu {
     }
 
     /// Simulates reconnection after a power loss or communication loss.
-    /// The session, the unlock state and IO control are lost, but flash progress is retained. Gateway
+    /// The session, the unlock state, IO control and started routines are lost, but flash progress
+    /// is retained. Gateway
     /// authentication is the gateway's state and is kept.
     pub fn reconnect(&mut self) {
         self.silent = false;
@@ -1110,6 +1199,7 @@ impl SimEcu {
                 .iter()
                 .map(|control| (control.held.clone(), control.until.map(left)))
                 .collect(),
+            routines: self.routines.clone(),
             silent: self.silent,
             armed: self.armed.clone(),
             armed_for_request: self.armed_for_request.clone(),
@@ -1158,6 +1248,7 @@ impl SimEcu {
                 until: left.map(at),
             })
             .collect();
+        ecu.routines = snapshot.routines;
         ecu.silent = snapshot.silent;
         ecu.armed = snapshot.armed;
         ecu.armed_for_request = snapshot.armed_for_request;
@@ -1494,6 +1585,7 @@ impl SimEcu {
     }
 
     /// What every start of a session does, a restart of the active one included (clause 9.2.1):
+    /// the configured routines are no longer started;
     /// security is relocked, which ends the IO controls that needed it; the other IO controls
     /// go on only in the extended session, the one that has the service; and a running download
     /// stops when the new session does not support it, or when it was opened behind the
@@ -1501,6 +1593,7 @@ impl SimEcu {
     fn enter_session(&mut self, target: Session) {
         self.security_unlocked = false;
         self.pending_seed = None;
+        self.routines.clear();
         if target == Session::Extended {
             self.io_controls.retain(|control| !control.held.secured);
         } else {

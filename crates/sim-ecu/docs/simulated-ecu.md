@@ -50,7 +50,7 @@ General behaviour (clause 7.7):
 | 27 | SecurityAccess | extended, programming | 01 requestSeed, 02 sendKey |
 | 2E | WriteDataByIdentifier | all (VIN: extended, programming) | F190 and the configured DIDs that declare a write (below) |
 | 2F | InputOutputControlByIdentifier | extended | the configured IO control items; inputOutputControlParameter 00 to 03 (below) |
-| 31 | RoutineControl | all (routines: programming) | 01 startRoutine on FF00, FF01 |
+| 31 | RoutineControl | all (FF00, FF01: programming; configured routines: their own) | 01 on FF00, FF01; 01, 02, 03 on the configured routines (below) |
 | 34 | RequestDownload | programming | no compression or encryption |
 | 36 | TransferData | programming | |
 | 37 | RequestTransferExit | programming | no parameter record |
@@ -73,7 +73,8 @@ response goes out (after its delay), also when that response is then lost (`Faul
 or from the request when no response is sent; when responses overtake each other, it runs from
 the last one to go out. A request lost on the bus does not restart it.
 Timers keep running while the ECU is powered off or silent. When it expires, the ECU falls back to the default session as
-for a change to it: security is relocked, IO control returns to the ECU and a running download is
+for a change to it: security is relocked, IO control returns to the ECU, no configured routine is
+started any more and a running download is
 interrupted. The default
 session has no timer. An ECU reset or `reconnect()` also ends a non-default session. `hold_session()` stops the timer of a non-default session that has not timed out until the
 next request reaches the ECU, which is handled in that session and restarts the timer as usual;
@@ -81,7 +82,8 @@ the hold is kept in the state file, so a test harness can hold the session betwe
 two processes. A power cycle ends a hold.
 
 Every DiagnosticSessionControl request relocks security, including a restart of the active
-session, and ends IO control as described under "IO control" below. A running download is interrupted (see below) by any session other than programming,
+session, ends IO control as described under "IO control" below and forgets the started
+configured routines. A running download is interrupted (see below) by any session other than programming,
 and also by a restart of the programming session when the download was opened (or resumed)
 with `EcuConfig::require_security_access` set, since it then depends on the security access the
 relock takes away. A download opened with the flag unset keeps running across a restart of the
@@ -279,6 +281,47 @@ when an earlier SecurityAccess failed on a single false key; the simulator does 
   without storing the data twice, also after the last block. The same counter with different data
   gets NRC 73.
 
+### Configured routines
+
+`EcuConfig::routines` adds routines beyond FF00 and FF01, which a configuration cannot replace.
+There are none by default. A routine does nothing: the ECU only remembers that it was started.
+Each entry has:
+
+| Field | Meaning |
+|---|---|
+| `rid` | the routineIdentifier, written as a DID of `dids` is |
+| `session` | the only session the routine exists in: `default`, `programming` or `extended` |
+| `security_level` | optional: the level that must be unlocked (only 1 exists), whatever `require_security_access` says |
+| `start_option_length` | optional: the length in bytes of the routineControlOptionRecord startRoutine takes, default 0; its content is not looked at |
+| `results` | the routineStatusRecord requestRoutineResults answers with, written as a DID's `value` |
+| `requires_engine_stopped` | optional: startRoutine is refused with NRC 83 while `EcuConfig::engine_running` is set |
+
+`EcuConfig::engine_running` (default false) is a switch of the configuration: the simulator has no
+engine model, and the flag does not follow or change a configured data identifier that reports the
+engine state.
+
+```json
+{"engine_running": false,
+ "routines": [{"rid": "0x0210", "session": "extended", "security_level": 1,
+               "start_option_length": 1, "results": "02", "requires_engine_stopped": true}]}
+```
+
+`EcuConfig::validate` refuses FF00 and FF01, an identifier declared twice, an empty `results` or
+one too long for a response (4091 bytes), a `security_level` other than 1, and one in the default
+session. A routine is checked in this order, after gateway authentication (NRC 34): a request
+shorter than 4 bytes (NRC 13), another session (NRC 31), security (NRC 33), a SubFunction other
+than 01, 02 or 03 (NRC 12), the length (01: 4 bytes plus `start_option_length`; 02 and 03: 4
+bytes; NRC 13), then:
+
+| SubFunction | Refused | Positive response after `71`, the SubFunction and the identifier |
+|---|---|---|
+| 01 startRoutine | NRC 83 (engine running, above); starting a started routine again is accepted | nothing |
+| 02 stopRoutine | NRC 24 unless the routine was started and not stopped since | nothing |
+| 03 requestRoutineResults | NRC 24 unless the routine was started (stopped or not) | `results` |
+
+What was started is forgotten on every session start, a restart of the active session included, on
+the S3 timeout and on a power cycle. A snapshot keeps it.
+
 ## Interruption and resume
 
 `EcuConfig::drop_at_block = Some(n)` makes the ECU drop block `n` (counted from 1 over the whole
@@ -295,7 +338,7 @@ directly.
 `SimEcu::snapshot()` records the whole ECU as an `EcuSnapshot` (serde), and
 `SimEcu::restore(snapshot, clock, elapsed)` rebuilds it on another clock, as it was `elapsed`
 after the snapshot: running timers have that much less to go, and one that has run out takes
-effect at once. It refuses (`InvalidSnapshot`) a snapshot that holds IO control outside the extended session, of a DID the configuration does not declare as an IO control item, or of another length than its item, and one whose download, image and block
+effect at once. It refuses (`InvalidSnapshot`) a snapshot that holds IO control outside the extended session, of a DID the configuration does not declare as an IO control item, or of another length than its item, a started routine that the configuration does not declare for the session, and one whose download, image and block
 numbers contradict each other or exceed the flash window, which the ECU itself never produces. The snapshot holds the configuration, so a value written to a configured DID and the key mask survive with it, and the IO control in force (above), so it goes on as the session does. `sim-vci` uses this to keep the ECU across worker processes (ADR-241). The `persist` module holds the files that start an ECU, shared by `sim-vci` and `ngr-stand-in-ecu`: `read_ecu_config` reads and checks a JSON `EcuConfig`, `default_ecu_config` is the configuration used when none is given, and `load_ecu_state` and `save_ecu_state` read and write the state file (postcard, a version number first, the snapshot, and the wall-clock time of the write, which counts against the ECU's timers when the next process reads it). A state file is written through a temporary file renamed over it, and one of another version is refused.
 
 ## Fault injection

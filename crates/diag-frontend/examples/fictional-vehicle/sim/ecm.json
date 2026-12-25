@@ -21,6 +21,35 @@
       "write": { "session": "extended", "security_level": 1 }
     }
   ],
+  "io_controls": [
+    {
+      "did": "0x1100",
+      "value": "0000",
+      "default_state": "0000",
+      "parameters": [8, 8],
+      "security_level": 1,
+      "time_limit_ms": 30000
+    },
+    { "did": "0x1101", "value": "0320", "security_level": 1, "time_limit_ms": 30000 },
+    {
+      "did": "0x1102",
+      "value": "00",
+      "default_state": "00",
+      "security_level": 1,
+      "time_limit_ms": 10000
+    }
+  ],
+  "engine_running": false,
+  "routines": [
+    {
+      "rid": "0x0210",
+      "session": "extended",
+      "security_level": 1,
+      "start_option_length": 1,
+      "results": "02",
+      "requires_engine_stopped": true
+    }
+  ],
   "fail_checksum": false,
   "dtcs": [
     {

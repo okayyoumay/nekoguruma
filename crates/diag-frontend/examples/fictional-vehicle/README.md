@@ -24,7 +24,8 @@ Each ECU is one ECU definition directory in the CSV format of `../../docs/csv-ta
 `crates/diag-frontend/tests/fictional_vehicle.rs` converts every directory, checks the vehicle-wide
 rules below and runs the identification against `sim-ecu`. `write-coding.star` is the engine
 controller's coding change (section 11); only the engine controller's tables declare the
-`requestSeed` and `sendKey` services it needs.
+`requestSeed` and `sendKey` services it needs. `actuator-test.star` is the engine controller's
+actuator test (section 11), and only its tables declare IO control items.
 
 ## 1. Vehicle Identification
 
@@ -121,6 +122,7 @@ Every ECU supports these services. A service not listed gets NRC `0x11`.
 | `0x22` | ReadDataByIdentifier (10.2) | up to 8 DIDs per request | all | none | allowed |
 | `0x27` | SecurityAccess (9.4) | `01` requestSeed, `02` sendKey | extended, programming | - | allowed |
 | `0x2E` | WriteDataByIdentifier (10.7) | writable DIDs (section 6) | per DID (extended for every writable DID) | per DID | refused |
+| `0x2F` | InputOutputControlByIdentifier (12.2, Annex E) | ECM only: `1100` to `1102` (section 6.3) | extended | level 1 | refused |
 | `0x31` | RoutineControl (13.2) | per routine (section 6) | per routine | per routine | refused |
 | `0x34` | RequestDownload (14.2) | ECM, TCM | programming | level 1 | refused |
 | `0x36` | TransferData (14.4) | ECM, TCM | programming | level 1 | refused |
@@ -198,6 +200,9 @@ endian. "Raw" gives the conversion from the transmitted value.
 | `1005` | batteryVoltage | uint16, raw / 100 V |
 | `1006` | engineRunning | uint8: 0 no, 1 yes |
 | `1010` | fuelRailPressure | uint16, raw × 10 kPa; `ecmV2` only |
+| `1100` | coolingFan | 2 bytes: duty cycle (uint8, %), relay (uint8: 0 off, 1 on); IO control |
+| `1101` | idleSpeedTarget | uint16, rpm; IO control |
+| `1102` | fuelPumpRelay | uint8: 0 off, 1 on; IO control |
 | `0120` | engineCoding | 4 bytes: market (uint8: 0 domestic, 1 export), options (uint8 bit mask: bit 0 start-stop, bit 1 cruise control, the other bits reserved), target idle speed (uint16, rpm); both variants; writable (extended session, level 1) |
 
 The coding DID `0120` is the vehicle's configuration data of the engine controller: ReadDataByIdentifier
@@ -206,10 +211,38 @@ the extended session after security access level 1 (section 7), like the VIN, an
 (section 4), only while the gateway is unlocked (section 5). The options are one byte because the
 definition format takes a writable record's fields as whole bytes.
 
+`1100` to `1102` are the engine controller's IO control items (InputOutputControlByIdentifier,
+ISO 14229-1 (2026) 12.2; the control parameter values are in Annex E). Both variants have them,
+and each DID is read in every session with ReadDataByIdentifier. Control needs the extended
+session and security level 1, and, as every change (section 4), an unlocked gateway.
+returnControlToECU is available for each item.
+
+| DID | Item | Controls besides returnControlToECU | Time limit |
+|---|---|---|---|
+| `1100` | coolingFan | resetToDefault, freezeCurrentState, shortTermAdjustment | 30 s |
+| `1101` | idleSpeedTarget | freezeCurrentState, shortTermAdjustment | 30 s |
+| `1102` | fuelPumpRelay | resetToDefault, shortTermAdjustment | 10 s |
+
+The record of `1100` has two fields, so every request for it ends with a one-byte enable mask,
+bit 7 for the duty cycle and bit 6 for the relay (12.2.2.3). The other items have one field and no
+mask. The record follows the control parameter in a request and in a response.
+
+Control returns to the engine controller:
+
+- on returnControlToECU, for the fields its mask selects;
+- when the extended session ends, by a change to another session or by S3server without a
+  request (ISO 14229-1 (2026) 9.2.1; section 3);
+- when security is relocked, which every session change does, a restart of the extended session
+  included, and an ECU reset (section 7);
+- when the item's time limit has passed since the last request that took control of it. The
+  simulator enforces the limit; the definition gives it to the tool as the longest it may hold
+  control, and the agent does not enforce it.
+
 | Routine | Name | Sub-functions | Session | Security | Result |
 |---|---|---|---|---|---|
 | `0201` | throttleAdaptationReset | start | extended | level 1 | 1 byte: 0 completed, else failed; NRC `0x83` while the engine runs |
 | `0202` | idleSpeedLearn | start, results | extended | none | results: 0 not started, 1 running, 2 completed, 3 aborted; NRC `0x88` while moving |
+| `0210` | purgeValveTest | start, stop, results | extended | level 1 | start: duration in s (1 byte); results: state as `0202`; NRC `0x83` while the engine runs |
 | `FF00` | eraseMemory | start | programming | level 1 | |
 | `FF01` | checkProgrammingDependencies | start | programming | none | 1 byte: 0 image correct, else incorrect |
 
@@ -388,10 +421,17 @@ The vehicle definition of ADR-326 (design 8.8.2), which has no supply format yet
 grade body controller), with a few stored DTCs; the ECUs behind the gateway set
 `require_gateway_auth`. `sim-ecu` answers what all of them have in common: the sessions, ECUReset,
 the DTC services, `F186`, `F187`, `F189`, `F190`, `FD00`, security access with the ECM's mask,
-and the reprogramming of section 8 with the routines `FF00` and `FF01`. None of these files
-configures an IO control item, so `sim-ecu` answers InputOutputControlByIdentifier (0x2F)
-with NRC 0x7F outside the extended session and 0x31 in it (0x34 first behind the locked
-gateway), not with the 0x11 of section 4.
+and the reprogramming of section 8 with the routines `FF00` and `FF01`. Only `sim/ecm.json`
+configures IO control items and a further routine; the other ECUs' simulators answer
+InputOutputControlByIdentifier (`0x2F`) with NRC `0x7F` outside the extended session and `0x31`
+in it (`0x34` first behind the locked gateway), not with the `0x11` of section 4.
+
+`sim/ecm.json` configures the IO control items `1100` to `1102` of section 6.3, with the same
+security level and time limits, at rest (fan off, idle speed target 800 rpm, pump relay off), and
+the routine `0210`, whose results report it completed. The simulator refuses its start with NRC
+`0x83` when the configuration's `engine_running` is set, which the file leaves unset; that flag is
+separate from the value of DID `1006`. With the gateway locked the engine controller answers
+`0x2F` and `0x31` with NRC `0x34`.
 
 `sim/ecm.json` also declares the engine controller's own DIDs of section 6.3 as configured data
 identifiers (`crates/sim-ecu/docs/simulated-ecu.md`): `1000` to `1006` with the readings of a
@@ -490,3 +530,29 @@ variants, checks its shape and dry-runs every path with scripted answers; the jo
 simulators (gateway not authenticated, authenticated, repeated) is
 `crates/j2534-0404-service/tests/agent_write_coding.rs`. The roll-back path is not run against the
 simulators yet.
+
+### Actuator Test
+
+`actuator-test.star` declares itself an actuator test (`# @actuatorTest`, ADR-558), so it runs as
+a job of that kind, after on-site approval. It is converted with the ECM definition (both
+variants); the gateway's authentication (section 5) is a prerequisite it does not establish.
+
+1. Open the extended session (`SESSION` when refused).
+2. Unlock security level 1 with the raw `0x27` requests of `write-coding.star` (`SECURITY`).
+3. Adjust the cooling fan (`1100`, enable mask `C0`) to 80 % with the relay on, wait 3 s and
+   return control to the engine controller (mask `C0`). A refused adjustment returns control
+   and ends as `FAN_ADJUST`; a refused return ends as `FAN_RETURN`.
+4. Start the purge valve test (`0210`, 5 s) and request its results up to 20 times, 500 ms
+   apart, until they report it completed. A refused start (`PURGE_START`), results that cannot
+   be read (`PURGE_RESULTS`), a state that is neither running nor completed (`PURGE_ABORTED`)
+   and a test still running after the last request (`PURGE_TIMEOUT`) each stop the routine before
+   the procedure fails.
+
+Step 3 and step 4 are each one `# @section uninterruptible` function, so a cancel is held until
+control is returned and until the routine is over. A failure the procedure does not handle (a lost
+answer, a crash of the agent or the worker) ends the job without returning control or stopping the
+routine: the engine controller's own conditions (section 6.3) then end the control, and the agent
+neither returns it nor enforces the time limit.
+
+`crates/diag-frontend/tests/fictional_vehicle.rs` converts it for both variants, dry-runs the
+successful path and each failure, and runs its requests against `sim-ecu`.

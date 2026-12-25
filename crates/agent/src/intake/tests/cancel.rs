@@ -92,6 +92,76 @@ async fn a_cancelled_run_is_waited_for_and_reported_cancelled() {
     assert!(took >= held, "the run was not cut short: {took:?}");
 }
 
+/// A run that the cancel stopped at an interruptible point ends `cancelled`, or asks for someone
+/// at the vehicle when its journal had reached a flash plan, also where a resume could only have
+/// refused to go on from that journal (ADR-569). Any other refusal of the journal keeps its own
+/// ending, and so does a run that had not begun.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_live_run_does_not_end_on_site_only_for_what_a_resume_could_not_do() {
+    use crate::journal::StepRef;
+    use crate::restart::NotResumableCause;
+
+    let unconfirmed = || OnSiteReason::UnconfirmedRequest {
+        at: StepRef { pc: 1, steps: 1 },
+    };
+    let not_resumable = || OnSiteReason::NotResumable {
+        cause: NotResumableCause::NoIdentity,
+    };
+    let cases = [
+        (unconfirmed(), false, "cancelled"),
+        (not_resumable(), false, "cancelled"),
+        (unconfirmed(), true, "needsOnSiteRecovery"),
+        (not_resumable(), true, "needsOnSiteRecovery"),
+        (OnSiteReason::MissingJournal, false, "needsOnSiteRecovery"),
+    ];
+    for (reason, reached_flash_plan, expected) in cases {
+        let standing = JournalStanding::OnSite {
+            reason: reason.clone(),
+            reached_flash_plan,
+        };
+        let (events, _) = cancelled_run(standing, Duration::ZERO).await;
+        assert_eq!(
+            events,
+            vec![state("running", None), state(expected, None)],
+            "{reason:?}, reached {reached_flash_plan}"
+        );
+    }
+
+    // A resume that the cancel ends before its first step ran nothing, so the journal's ending
+    // stands.
+    let rig = Rig::new();
+    let (worker, _stop) = rig.worker();
+    let key = held_job_one(&rig);
+    intake_over(&rig, &worker).cancel(&job_id(1));
+    let (watched, ..) = watch_of(&worker, &key, 600);
+    let standing = JournalStanding::OnSite {
+        reason: unconfirmed(),
+        reached_flash_plan: false,
+    };
+    let after = standing.clone();
+    let ending = worker
+        .supervise(
+            &key,
+            async {
+                Ok(ShellRun::<()> {
+                    result: Err(JobError::Cancelled),
+                    comm_log: CommLogStatus::None,
+                    worker_end: WorkerEnd::Exited,
+                })
+            },
+            watched,
+            &begun(standing),
+            move || after,
+            |(): &()| Ok(String::new()),
+        )
+        .await;
+    worker.finish(&key, ending).await;
+    assert_eq!(
+        rig.events(1).await,
+        vec![state("needsOnSiteRecovery", None)]
+    );
+}
+
 /// Which journal a run of a program with a flash plan left behind.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Left {
@@ -332,7 +402,10 @@ async fn a_cancel_leaves_a_journals_own_end() {
     let key = held_job_one(&rig);
     intake_over(&rig, &worker).cancel(&job_id(1));
     let (watched, ..) = watch_of(&worker, &key, 600);
-    let standing = JournalStanding::OnSite(OnSiteReason::MissingJournal);
+    let standing = JournalStanding::OnSite {
+        reason: OnSiteReason::MissingJournal,
+        reached_flash_plan: false,
+    };
     let ending = worker
         .supervise(
             &key,

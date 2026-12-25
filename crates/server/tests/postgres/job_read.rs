@@ -11,16 +11,16 @@ use crate::session::Up;
 
 /// A digest `hold_named` stores for the tenant.
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const OTHER_TENANT: &str = "00000000-0000-4000-8000-000000000002";
+pub(crate) const OTHER_TENANT: &str = "00000000-0000-4000-8000-000000000002";
 
-async fn exec(u: &Up, sql: String) {
+pub(crate) async fn exec(u: &Up, sql: String) {
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
         .execute(&u.w.pool)
         .await
         .unwrap();
 }
 
-fn path(job: &str) -> String {
+pub(crate) fn path(job: &str) -> String {
     format!("/api/v1/jobs/{job}")
 }
 
@@ -30,7 +30,7 @@ async fn get(u: &Up, target: &str, cookie: Option<&str>) -> Reply {
 
 /// Creates an acquisition job for the agent as `creator`, after storing what it names; the
 /// answer.
-async fn create(u: &Up, creator: &Who) -> Reply {
+pub(crate) async fn create(u: &Up, creator: &Who) -> Reply {
     hold_named(&u.w.pool, &u.id).await;
     post(u, creator).await
 }
@@ -55,7 +55,7 @@ async fn send(u: &Up, creator: &Who) -> Reply {
 }
 
 /// The header lines of an answer, without the one that differs from answer to answer.
-fn headers(r: &Reply) -> Vec<String> {
+pub(crate) fn headers(r: &Reply) -> Vec<String> {
     let mut lines: Vec<String> = r
         .head
         .lines()
@@ -67,12 +67,12 @@ fn headers(r: &Reply) -> Vec<String> {
     lines
 }
 
-fn created_id(r: &Reply) -> String {
+pub(crate) fn created_id(r: &Reply) -> String {
     json(r)["jobId"].as_str().expect("a job ID").to_owned()
 }
 
 /// Puts `operator` on the allow-list of the agent.
-async fn allow(u: &Up, operator: &Who) {
+pub(crate) async fn allow(u: &Up, operator: &Who) {
     exec(
         u,
         format!(
@@ -113,7 +113,7 @@ async fn assert_not_found(u: &Up, who: &Who, job: &str, what: &str) {
     assert_eq!(headers(&r), headers(&unknown), "{what}");
 }
 
-async fn other_tenant(u: &Up) {
+pub(crate) async fn other_tenant(u: &Up) {
     exec(
         u,
         format!("INSERT INTO tenants (id, name) VALUES ('{OTHER_TENANT}', 'other')"),

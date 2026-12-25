@@ -247,7 +247,7 @@ async fn a_take_skips_the_rows_another_take_holds_and_a_marked_row_is_not_taken_
     for n in 0..8 {
         add_job(&u.w, &u.id, n, b"x").await;
     }
-    type Row = (String, String, String, Vec<u8>, i32, Option<String>);
+    type Row = (String, String, String, Vec<u8>, i32);
     let take = |limit: i64| {
         let (va, vci, sa, sv) = allowing(&[u.id.as_str()]);
         sqlx::query_as::<_, Row>(TAKE_SQL)
@@ -326,6 +326,65 @@ async fn a_take_skips_the_rows_another_take_holds_and_a_marked_row_is_not_taken_
     let plan: String = plan.into_iter().map(|(l,)| l + "\n").collect();
     assert!(plan.contains("jobs_pending"), "{plan}");
     drop(tx);
+    u.finish().await;
+}
+
+// A cancel that commits after the take read the row and before it locks it: the conditions checked
+// on the locked row leave it (ADR-568, ADR-569).
+#[tokio::test]
+async fn a_take_leaves_a_job_whose_cancel_was_committed_after_it_read_the_rows() {
+    let u = Up::new().await;
+    let job = add_job(&u.w, &u.id, 1, b"x").await;
+    // The take reads `ir_documents` for a job that names a document; a view of it that waits on an
+    // advisory lock holds the take after its snapshot and before its row locks.
+    u.w.pg
+        .execute("ALTER TABLE ir_documents RENAME TO ir_documents_stored")
+        .await;
+    u.w.pg
+        .execute(
+            "CREATE FUNCTION test_gate() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$ \
+             BEGIN PERFORM pg_advisory_xact_lock_shared(42); RETURN true; END $$",
+        )
+        .await;
+    u.w.pg
+        .execute(
+            "CREATE VIEW ir_documents AS \
+             SELECT tenant_id, repeat('a', 64) AS digest, 1 AS schema_version FROM jobs \
+             WHERE test_gate()",
+        )
+        .await;
+    u.w.pg
+        .execute("UPDATE jobs SET ir_digests = ARRAY[repeat('a', 64)]")
+        .await;
+    let mut gate = u.w.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(42)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let take = async { take(&u, &[u.id.as_str()], &[], 16).await };
+    let cancel = async {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while u
+            .w
+            .sql("SELECT count(*)::text FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")
+            .await
+            == "0"
+        {
+            assert!(Instant::now() < deadline, "the take is not held");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        sqlx::query(
+            "UPDATE jobs SET cancel_requested_at = now(), cancel_requested_by = operator_id \
+             WHERE id = $1::uuid",
+        )
+        .bind(&job)
+        .execute(&u.w.pool)
+        .await
+        .unwrap();
+        gate.commit().await.unwrap();
+    };
+    let (taken, ()) = tokio::join!(take, cancel);
+    assert_eq!(taken, Vec::<Taken>::new());
     u.finish().await;
 }
 
@@ -666,7 +725,7 @@ fn dropped_message() -> Message {
 }
 
 /// A row as the take returns it.
-type Taken = (String, String, String, Vec<u8>, i32, Option<String>);
+type Taken = (String, String, String, Vec<u8>, i32);
 
 async fn take(u: &Up, agents: &[&str], in_flight: &[&String], limit: i64) -> Vec<Taken> {
     let (va, vci, sa, sv) = allowing(agents);
@@ -971,21 +1030,19 @@ async fn a_stale_flights_rejection_and_acknowledgement_do_not_touch_a_newer_mark
 }
 
 /// Makes the commit of a transaction that changes a job's mark fail, as a lost connection would.
-async fn refuse_marks(u: &Up) {
-    u.w.pg
-        .execute(
-            "CREATE OR REPLACE FUNCTION test_commit_refused() RETURNS trigger LANGUAGE plpgsql \
-             AS $$ BEGIN RAISE EXCEPTION 'test: commit refused'; END $$",
-        )
-        .await;
-    u.w.pg
-        .execute(
-            "CREATE CONSTRAINT TRIGGER test_marks_refused AFTER UPDATE ON jobs DEFERRABLE \
-             INITIALLY DEFERRED FOR EACH ROW \
-             WHEN (NEW.delivery_sent_at IS DISTINCT FROM OLD.delivery_sent_at) \
-             EXECUTE FUNCTION test_commit_refused()",
-        )
-        .await;
+pub(crate) async fn refuse_marks(w: &World) {
+    w.pg.execute(
+        "CREATE OR REPLACE FUNCTION test_commit_refused() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN RAISE EXCEPTION 'test: commit refused'; END $$",
+    )
+    .await;
+    w.pg.execute(
+        "CREATE CONSTRAINT TRIGGER test_marks_refused AFTER UPDATE ON jobs DEFERRABLE \
+         INITIALLY DEFERRED FOR EACH ROW \
+         WHEN (NEW.delivery_sent_at IS DISTINCT FROM OLD.delivery_sent_at) \
+         EXECUTE FUNCTION test_commit_refused()",
+    )
+    .await;
 }
 
 /// Makes the commit of a transaction that settles a job's delivery fail.
@@ -1014,159 +1071,76 @@ pub(crate) async fn until_logged(log: &crate::redeem::Captured, what: &str) {
     }
 }
 
-/// A delivery whose mark's commit failed after the frame was queued, then the agent's answer. The
-/// row had no mark before (`old` false) or an expired one from an earlier delivery.
-async fn answer_after_an_uncommitted_mark(old: bool, rejection: bool) {
+// ADR-569: a frame is queued only after its mark has committed, so a pass that cannot commit
+// sends nothing, and the next one that can delivers the job once.
+#[tokio::test]
+async fn a_pass_that_cannot_commit_queues_nothing_and_a_later_pass_delivers_the_job() {
     let u = up(LONG).await;
     let (log, _guard) = capture();
     let job = add_job(&u.w, &u.id, 1, b"a").await;
-    if old {
-        sqlx::query(
-            "UPDATE jobs SET delivery_attempts = 1, delivery_sent_at = now() - interval '1 hour' \
-             WHERE id = $1::uuid",
-        )
-        .bind(&job)
-        .execute(&u.w.pool)
-        .await
-        .unwrap();
-    }
-    let before = mark_of(&u.w, &job).await;
-    refuse_marks(&u).await;
+    refuse_marks(&u.w).await;
     let mut client = open(u.s.addr, &token(&u).await).await;
-    let (id, _) = command(&mut client).await;
+    // Several passes fail; the first warns.
     until_logged(&log, "could not mark deliveries").await;
+    quiet_for(&mut client, 300).await;
+    assert_eq!(row(&u.w, &job).await, FRESH);
     u.w.pg
         .execute("DROP TRIGGER test_marks_refused ON jobs")
         .await;
-    // The row is as it was before the send.
-    assert_eq!(mark_of(&u.w, &job).await, before);
-    if rejection {
-        reject(&mut client, &id, "badSignature").await;
-        let attempts = u32::from(old);
-        let sent = old;
-        let expected =
-            format!("failed|{attempts}|{sent}|false|instructionRejected|badSignature|true");
-        until_row(&u.w, &job, &expected).await;
-    } else {
-        ack(&mut client, &id).await;
-        let expected = if old {
-            "received|2|true|true|||false"
-        } else {
-            "received|1|false|true|||false"
-        };
-        until_row(&u.w, &job, expected).await;
-    }
+    assert_eq!(command(&mut client).await.1, b"a");
+    until_row(&u.w, &job, SENT).await;
+    quiet_for(&mut client, 200).await;
     u.finish().await;
 }
 
-// The acknowledgement's raising of the attempts
+// ADR-569: a commit that went through though it was reported as failed leaves a mark with no
+// frame; the job is delivered once the lease is over.
 #[tokio::test]
-async fn an_acknowledgement_after_a_mark_that_was_not_committed_raises_the_attempts() {
-    answer_after_an_uncommitted_mark(false, false).await;
-}
-
-#[tokio::test]
-async fn an_acknowledgement_after_a_mark_that_was_not_committed_settles_a_row_with_an_old_mark() {
-    answer_after_an_uncommitted_mark(true, false).await;
-}
-
-#[tokio::test]
-async fn a_rejection_after_a_mark_that_was_not_committed_ends_a_row_with_no_mark() {
-    answer_after_an_uncommitted_mark(false, true).await;
-}
-
-#[tokio::test]
-async fn a_rejection_after_a_mark_that_was_not_committed_ends_a_row_with_an_old_mark() {
-    answer_after_an_uncommitted_mark(true, true).await;
-}
-
-/// Like [`refuse_marks`], and the refused mark's time is kept in a sequence (which a rollback does
-/// not undo), so that a test can stage the row as a commit that went through though it was
-/// reported as failed would have left it.
-async fn refuse_marks_keeping_the_stamp(u: &Up) {
-    u.w.pg
-        .execute("CREATE SEQUENCE test_mark_stamp MINVALUE 0")
-        .await;
-    u.w.pg
-        .execute(
-            "CREATE OR REPLACE FUNCTION test_commit_refused() RETURNS trigger LANGUAGE plpgsql \
-             AS $$ BEGIN \
-               PERFORM setval('test_mark_stamp', \
-                 (extract(epoch FROM NEW.delivery_sent_at)::numeric * 1000000)::bigint); \
-               RAISE EXCEPTION 'test: commit refused'; END $$",
-        )
-        .await;
-    u.w.pg
-        .execute(
-            "CREATE CONSTRAINT TRIGGER test_marks_refused AFTER UPDATE ON jobs DEFERRABLE \
-             INITIALLY DEFERRED FOR EACH ROW \
-             WHEN (NEW.delivery_sent_at IS DISTINCT FROM OLD.delivery_sent_at) \
-             EXECUTE FUNCTION test_commit_refused()",
-        )
-        .await;
-}
-
-/// A delivery whose mark's commit was reported as failed, though it went through: the row carries
-/// the mark the database returned, and one more attempt, when the agent's answer comes. The row
-/// had no mark before (`old` false) or an expired one.
-async fn answer_after_a_mark_that_was_reported_failed(old: bool, rejection: bool) {
-    let u = up(LONG).await;
-    let (log, _guard) = capture();
+async fn a_mark_with_no_frame_is_delivered_after_the_lease() {
+    let lease = Duration::from_secs(1);
+    let u = up(lease).await;
     let job = add_job(&u.w, &u.id, 1, b"a").await;
-    if old {
-        sqlx::query(
-            "UPDATE jobs SET delivery_attempts = 1, delivery_sent_at = now() - interval '1 hour' \
-             WHERE id = $1::uuid",
-        )
-        .bind(&job)
-        .execute(&u.w.pool)
-        .await
-        .unwrap();
-    }
-    refuse_marks_keeping_the_stamp(&u).await;
-    let mut client = open(u.s.addr, &token(&u).await).await;
-    let (id, _) = command(&mut client).await;
-    until_logged(&log, "could not mark deliveries").await;
-    u.w.pg
-        .execute("DROP TRIGGER test_marks_refused ON jobs")
-        .await;
-    // The commit "went through": the row carries the returned mark and the next attempt.
     sqlx::query(
-        "UPDATE jobs SET delivery_attempts = delivery_attempts + 1, \
-             delivery_sent_at = 'epoch'::timestamptz \
-                 + (SELECT last_value FROM test_mark_stamp) * interval '1 microsecond' \
-         WHERE id = $1::uuid",
+        "UPDATE jobs SET delivery_attempts = 1, delivery_sent_at = now(), \
+             delivery_marked_at = now() WHERE id = $1::uuid",
     )
     .bind(&job)
     .execute(&u.w.pool)
     .await
     .unwrap();
-    let attempts = if old { 2 } else { 1 };
-    if rejection {
-        reject(&mut client, &id, "badSignature").await;
-        let expected =
-            format!("failed|{attempts}|true|false|instructionRejected|badSignature|true");
-        until_row(&u.w, &job, &expected).await;
-    } else {
-        ack(&mut client, &id).await;
-        until_row(
-            &u.w,
-            &job,
-            &format!("received|{attempts}|true|true|||false"),
-        )
-        .await;
-    }
+    let mut client = open(u.s.addr, &token(&u).await).await;
+    assert_eq!(command(&mut client).await.1, b"a");
+    until_row(&u.w, &job, "received|2|true|false|||false").await;
     u.finish().await;
 }
 
+/// The mark kept for the reconcile's end (ADR-569) stays when a release clears the mark.
 #[tokio::test]
-async fn an_acknowledgement_settles_a_row_that_carries_the_mark_of_a_commit_reported_as_failed() {
-    answer_after_a_mark_that_was_reported_failed(false, false).await;
-}
-
-#[tokio::test]
-async fn a_rejection_ends_a_row_that_carries_the_mark_of_a_commit_reported_as_failed_and_old() {
-    answer_after_a_mark_that_was_reported_failed(true, true).await;
+async fn a_release_keeps_the_time_of_the_latest_mark() {
+    let u = up(LONG).await;
+    let t = token(&u).await;
+    let job = add_job(&u.w, &u.id, 1, b"a").await;
+    let mut client = open(u.s.addr, &t).await;
+    command(&mut client).await;
+    until_row(&u.w, &job, SENT).await;
+    let same: bool = sqlx::query_scalar(
+        "SELECT delivery_marked_at = delivery_sent_at FROM jobs WHERE id = $1::uuid",
+    )
+    .bind(&job)
+    .fetch_one(&u.w.pool)
+    .await
+    .unwrap();
+    assert!(same);
+    drop(client);
+    until_row(&u.w, &job, "received|1|false|false|||false").await;
+    let kept: bool =
+        sqlx::query_scalar("SELECT delivery_marked_at IS NOT NULL FROM jobs WHERE id = $1::uuid")
+            .bind(&job)
+            .fetch_one(&u.w.pool)
+            .await
+            .unwrap();
+    assert!(kept);
+    u.finish().await;
 }
 
 // The carry: an answer that could not be written is kept, retried, and its job stays out of the take
@@ -1254,7 +1228,7 @@ async fn the_inbox_is_still_read_while_a_pass_waits_for_a_lock_on_the_jobs_table
     u.finish().await;
 }
 
-/// `Server::start` turns the queue on, `Server::bind` leaves it off.
+/// `Server::start` turns the queue and the cancel delivery on, `Server::bind` leaves them off.
 #[tokio::test]
 async fn start_turns_the_queue_on_and_bind_leaves_it_off() {
     let pg = TestPostgres::start();
@@ -1275,11 +1249,13 @@ async fn start_turns_the_queue_on_and_bind_leaves_it_off() {
     };
     let started = Server::start(&config).await.unwrap();
     assert!(started.job_queue_enabled());
+    assert!(started.cancel_requests_enabled());
     Running::spawn(started).finish().await;
     let bound = Server::bind(&config.http, pg.pool_connected().await, instruction_key())
         .await
         .unwrap();
     assert!(!bound.job_queue_enabled());
+    assert!(!bound.cancel_requests_enabled());
 }
 
 // ---------------------------------------------------------------------------------------------

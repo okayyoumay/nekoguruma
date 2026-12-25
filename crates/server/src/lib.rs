@@ -15,6 +15,7 @@ pub mod agents;
 pub(crate) mod answer_proof;
 pub mod approval_tokens;
 pub(crate) mod audit;
+pub mod cancel_requests;
 pub mod comm_log_requests;
 pub mod comm_log_uploads;
 pub mod config;
@@ -38,6 +39,7 @@ pub mod problem;
 pub(crate) mod reconcile;
 pub mod register;
 pub mod registration;
+mod resend;
 pub(crate) mod revocation;
 pub mod session;
 pub mod storage;
@@ -223,6 +225,15 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
             operator_session::require_session,
         )),
     );
+    let jobs = mounts.mount(
+        jobs,
+        Method::POST,
+        jobs::CANCEL_PATH,
+        post(jobs::cancel).route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            operator_session::require_session,
+        )),
+    );
     let jobs = mounts
         .mount(
             jobs,
@@ -236,6 +247,7 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
         .with_state(jobs::Jobs::new(
             state.pool.clone(),
             Arc::clone(&state.instruction_key),
+            state.hub.clone(),
         ));
     // The approval token route takes the same layer and has its own state.
     let approval_tokens = mounts
@@ -473,6 +485,9 @@ pub struct Server {
     /// The communication-log delivery task's settings; `None` leaves it off (`bind`, which tests
     /// use). It needs the delivery queue, which hands it the agents' answers.
     comm_log_requests: Option<comm_log_requests::Settings>,
+    /// The cancel delivery task's settings (ADR-568); `None` leaves it off (`bind`, which tests
+    /// use).
+    cancel_requests: Option<cancel_requests::Settings>,
     /// The data channel's backend, which the router was built from: the completion pass takes its
     /// store, period and registry.
     uploads: uploads::Backend,
@@ -586,6 +601,7 @@ impl Server {
         server.job_queue = Some(job_queue::Settings::default());
         server.job_expiry = Some(job_expiry::Settings::default());
         server.comm_log_requests = Some(comm_log_requests::Settings::default());
+        server.cancel_requests = Some(cancel_requests::Settings::default());
         Ok(server)
     }
 
@@ -599,6 +615,12 @@ impl Server {
     #[doc(hidden)]
     pub fn job_expiry_enabled(&self) -> bool {
         self.job_expiry.is_some()
+    }
+
+    /// Whether the cancel delivery task is on (ADR-568). Tests only.
+    #[doc(hidden)]
+    pub fn cancel_requests_enabled(&self) -> bool {
+        self.cancel_requests.is_some()
     }
 
     /// Whether the communication-log delivery task is on (ADR-508). Tests only.
@@ -698,6 +720,7 @@ impl Server {
             job_queue: None,
             job_expiry: None,
             comm_log_requests: None,
+            cancel_requests: None,
             uploads,
             completions,
         })
@@ -724,6 +747,14 @@ impl Server {
     #[doc(hidden)]
     pub fn with_comm_log_requests(mut self, settings: comm_log_requests::Settings) -> Server {
         self.comm_log_requests = Some(settings);
+        self
+    }
+
+    /// Turns the cancel delivery task on with `settings` (ADR-568); `start` does so with the
+    /// defaults. Tests only.
+    #[doc(hidden)]
+    pub fn with_cancel_requests(mut self, settings: cancel_requests::Settings) -> Server {
+        self.cancel_requests = Some(settings);
         self
     }
 
@@ -789,6 +820,7 @@ impl Server {
             job_queue,
             job_expiry,
             comm_log_requests,
+            cancel_requests,
             uploads,
             completions,
         } = self;
@@ -848,6 +880,15 @@ impl Server {
                 }
                 None => tracing::warn!("the hub's inbox is taken; no job is delivered"),
             }
+        }
+        // The cancel delivery task sends the operators' cancels to the agents (ADR-568).
+        if let Some(settings) = cancel_requests {
+            hub.adopt(cancel_requests::run(
+                hub.clone(),
+                pool.clone(),
+                hub.stopping(),
+                settings,
+            ));
         }
         // The job expiry task is a third (ADR-487): it too ends before the pool closes.
         if let Some(settings) = job_expiry {

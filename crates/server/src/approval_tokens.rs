@@ -44,7 +44,8 @@ const JOB_SQL: &str = concat!(
     "SELECT j.agent_id::text, a.revoked_at IS NULL AND ",
     db::on_allow_list!("j.tenant_id", "j.agent_id", "$2::uuid"),
     ", j.confirmation_level = 'onSiteApproval' AND j.state IN ('received', 'precheck', 'ready') \
-         AND j.start_deadline > now() AND j.on_site_approved_at IS NULL, ",
+         AND j.start_deadline > now() AND j.on_site_approved_at IS NULL \
+         AND j.cancel_requested_at IS NULL, ",
     db::active_key!("$4"),
     ", floor(extract(epoch FROM now()))::bigint, \
      to_char(to_timestamp(floor(extract(epoch FROM now())) + $5::float8) AT TIME ZONE 'UTC', \

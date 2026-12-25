@@ -20,6 +20,7 @@ mod control;
 mod documents;
 mod downloads;
 mod instruction_key;
+mod job_cancel;
 #[cfg(debug_assertions)]
 mod job_end_to_end;
 mod job_expiry;

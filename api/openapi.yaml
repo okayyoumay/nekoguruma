@@ -277,7 +277,7 @@ paths:
         agent is not revoked and lists the caller among its allowed operators (no role is needed,
         and the caller need not be the job's creator); **409** unless the job's confirmation level
         is `onSiteApproval`, its state is `received`, `precheck` or `ready`, its start deadline
-        has not been reached and no approval is recorded for it; **503** when the
+        has not been reached, no approval is recorded for it and no cancel was asked for (ADR-569); **503** when the
         server's instruction key is not the active one. The request has no body. Issuing a token
         writes no audit record; the decision the agent reports does.
 
@@ -326,16 +326,72 @@ paths:
 
   /v1/jobs/{jobId}/cancel:
     post:
-      x-ngr-status: planned
       tags: [jobs]
-      summary: Request cancellation
+      summary: Request cancellation (6.8)
       description: |
-        Does not take effect immediately. In an uninterruptible section (8.10.1) the request is held,
-        and the job transitions to cancelled once it reaches an interruptible point.
+        Asks for a job to be cancelled (ADR-568). It does not always take effect at once. A job
+        the server never sent to its agent is ended `cancelled` by the server itself and is never
+        sent. Any other open job shows `cancelRequested` until its agent's report ends it: the
+        server sends `cancelCommand` to the agent, again after a reconnect and periodically, and
+        does not send the job itself again. The agent holds the request through an uninterruptible
+        section (8.10.1), and a run that ends as it would anyway reports that end, `completed`
+        included. A job that was sent and never acknowledged, and that a later connection's
+        `reconcile` does not name, ends `cancelled`; without one it ends `expired` at its start
+        deadline. A report that reopens a `needsOnSiteRecovery` job clears the request.
+
+        The permission is the role `worker` and a place on the allowed-user list of the job's
+        agent, for every job kind (an actuator test needs no `actuatorTester`); the caller need
+        not be the creator, and a revoked agent's jobs can be cancelled (ADR-569). The first rule
+        that applies answers: **404** as `GET /v1/jobs/{jobId}` answers it (the caller can read no
+        job of this ID); **403** for a caller who reads the job and lacks the role; **409** with
+        the code `JOB_FINISHED` for a job that has ended, except one that is `cancelled` with its
+        request recorded, whose repeat answers 202. An accepted request and every repeat of
+        it while the job is open answer **202** with the job. The first accepted request is
+        recorded in the audit log. The request has no body.
+
+        Like every operator route the request needs a live session and, as a POST, the pinned
+        Origin (**403**) before the cookie is read (**401**).
+      security:
+        - operatorSession: []
       parameters:
         - $ref: '#/components/parameters/JobId'
       responses:
-        '202': { description: Cancellation request accepted }
+        '202':
+          description: The request is accepted, or repeats one; not cached
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+            Location: { schema: { type: string }, description: '`/api/v1/jobs/{jobId}` of the job' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '401':
+          description: No live session; a presented `ngr_session` is cleared
+          headers:
+            WWW-Authenticate: { schema: { type: string }, description: '`Ngr-Session`' }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '403':
+          description: The Origin is not the pinned one, or the caller lacks the role
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: The caller can read no job of this ID (one document for every reason)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '405':
+          description: A method other than POST
+          headers:
+            Allow: { schema: { type: string }, description: '`POST`' }
+        '409':
+          description: The job has ended (`code` `JOB_FINISHED`)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 
   /v1/jobs/{jobId}/hmi/{requestId}:
     post:
@@ -2097,7 +2153,8 @@ components:
           type: string
           description: |
             `expired` is also the server's end of a job still `received` at its start deadline
-            (5.3, ADR-487), which has no `failure`.
+            (5.3, ADR-487), which has no `failure`. An unfinished job whose cancel was asked
+            for is shown as `cancelRequested`, whatever its agent last reported (ADR-568).
           enum:
             [received, precheck, ready, running, verifying, awaitingHmi,
              cancelRequested, completed, failed, cancelled, expired,

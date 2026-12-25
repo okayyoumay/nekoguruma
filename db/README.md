@@ -26,6 +26,13 @@ their first insert no longer fails for want of a partition.
 `migrations/0021_actuator_test.sql` adds the job kind `actuatorTest`, the role `actuatorTester`,
 the kind's row of `confirmation_defaults` and `ir_documents.actuator_test` (design 5.1, 6.3, 6.8,
 ADR-558).
+`migrations/0022_job_cancel.sql` adds `jobs.cancel_requested_at` and `jobs.cancel_requested_by`
+(set together by an operator's first accepted cancel, cleared only when a report reopens a
+`needsOnSiteRecovery` job, ADR-569) and the partial index
+`jobs_cancel_open`. `jobs.state` keeps the agent's report; an unfinished job with a request is
+shown as `cancelRequested` (design 5.3, 5.6, ADR-568).
+`migrations/0023_job_delivery_marked.sql` adds `jobs.delivery_marked_at`, the time of the latest
+delivery mark, which no release clears, and backfills it from `delivery_sent_at` (ADR-569).
 
 ## How migrations are applied
 
@@ -200,15 +207,20 @@ agent-side duplicate detection (5.3) simple.
 `jobs_pending` and `jobs_open` are partial indexes. They find delivery targets and
 reconciliation targets on reconnection without scanning all jobs (15.1).
 
-**Delivery is recorded in three columns of jobs, and `state` stays the 5.6 state**
+**Delivery is recorded in four columns of jobs, and `state` stays the 5.6 state**
 `delivery_attempts`, `delivery_sent_at` and `delivered_at` (migration 0007, ADR-476) say how often
 the stored instruction was put on a connection, when the latest mark was made and when the agent
-acknowledged one. A job is `received` until the agent reports a state, whatever its delivery.
+acknowledged one. `delivery_marked_at` (migration 0023, ADR-569) holds the time of the latest mark as
+`delivery_sent_at` does, and no release clears it: a `reconcile` ends a cancelled job that was never
+acknowledged only where it is before the connection began. Rows released before the migration keep
+NULL and are never ended that way. A job is `received` until the agent reports a state, whatever its delivery.
 The server's queue takes a job with `FOR UPDATE SKIP LOCKED`, joined to its agent (not revoked),
-and marks it in the transaction that queued the frame; an instance takes only the jobs of agents
-connected to it, the oldest jobs of each agent ranked within the agent and 64 in all by rank (every agent's first job before any agent's second), and two instances never hold one row at once (a commit
-that fails after the frame was queued leaves the row as it was before the send, or at the new mark if it went through though it was reported as failed, so it can be sent again). `delivery_sent_at`
-is the time of the mark statement; the answer's writes and a release match the row against the marks the delivery expects (the earlier value, with the earlier attempts, or its own, with one more, as a failed commit may or may not have happened). A mark that is not acknowledged is released when its connection is no longer
+takes a place for its frame on the connection, marks it, and queues the frame only after that
+transaction committed (ADR-569); an instance takes only the jobs of agents
+connected to it, the oldest jobs of each agent ranked within the agent and 64 in all by rank (every agent's first job before any agent's second), and two instances never hold one row at once. A commit that fails queues nothing; one that went
+through though it was reported as failed leaves a mark with no frame, and the job is sent after the
+lease. `delivery_sent_at`
+is the time of the mark statement; the answer's writes and a release match the row against the delivery's own mark and attempt number. A mark that is not acknowledged is released when its connection is no longer
 current, and a mark older than the lease (90 seconds) makes the job takeable again: delivery is
 at least once, and a resend carries the same stored bytes under a new command ID.
 
@@ -270,7 +282,8 @@ expiry task ends a `received` job whose delivery was acknowledged only once `run
 passed, and a job that a report reopens after the expiry task ended it takes its lock again with
 `run_until` as `expires_at` (ADR-520 items 5 and 6). A row whose `expires_at` has passed is
 replaced by the next take for the VIN; no sweeper deletes expired rows. The job's end deletes its own row, whether the server writes it (the delivery queue's ends, ADR-480, and the
-expiry of a job past its start deadline, ADR-487) or the agent reports it (ADR-481); a reopened needsOnSiteRecovery job holds no row, and a reopened deadline end holds one only when no other job's unexpired row holds the VIN. A new job
+expiry of a job past its start deadline, ADR-487, the cancel of a job it never sent, ADR-568, and the
+end of a job a `reconcile` no longer names, ADR-520 and ADR-569) or the agent reports it (ADR-481); a reopened needsOnSiteRecovery job holds no row, and a reopened deadline end holds one only when no other job's unexpired row holds the VIN. A new job
 kind that the route creates needs a `confirmation_defaults` row from a migration and its
 `Kind::lock_secs` arm.
 The columns hold no foreign keys and a stale row keeps its VIN until a take replaces it.
@@ -289,6 +302,13 @@ is the job's level; `on_site_approved` and `agent_reported_at` are NULL for `job
 is JSON that never holds a VIN or a value derived from it. Nothing enforces that rows are never
 updated or deleted; the server only writes them. The actions written today:
 
+- `jobCancelRequested` (`POST /api/v1/jobs/{jobId}/cancel`, ADR-568; one row for the first
+  accepted request of a job, in the transaction that records or applies it, none for a repeat or a
+  refusal): `operator_id` is the one who cancelled; `agent_id`, `job_id`, `vin` and
+  `confirmation_level` are the job's, and `detail` has `endedByServer` (whether the request's own
+  transaction ended the job, as it does for one the server never sent; a job that a later
+  `reconcile` ends `cancelled` keeps `false`). `on_site_approved` and `agent_reported_at`
+  are NULL. A job reopened after a recovery request can be cancelled again and gets another row.
 - `jobCreated` (`POST /api/v1/jobs`, one row per created job, none for a replay or a refusal):
   `detail` has `kind`, `irDigests` (the sorted unique hex digests), `artifactDigest` when the job
   has one and `signingKeyId`. It holds no request hash, idempotency key or VCI ID.

@@ -156,7 +156,7 @@ dir = "/opt/nekoguruma/ui"   # absolute; holds index.html
    most `shutdown_grace_secs`, and exit 0. A second signal during the grace period ends the wait
    at once (still exit 0). What is still open then is aborted: the HTTP connections first, then
    the hub's tasks (the control channel sessions, the revocation pass, the completion pass, the delivery queue, the
-   job expiry task and the communication-log task), then the object server is stopped (SIGTERM, at most 10 seconds, then SIGKILL;
+   job expiry task, the communication-log task and the cancel delivery task), then the object server is stopped (SIGTERM, at most 10 seconds, then SIGKILL;
    a second signal kills it at once), then the database pool is closed (see "The control channel"
    below). The tasks are started by `Server::run` before it accepts a request, and each one ends
    at the stop, so none runs against a closed pool. A connection that has not delivered a complete
@@ -839,6 +839,44 @@ ngr-server user disable --config <file> --username alice
   key that is not the active one, a locked vehicle, a 503 and a 500 have their own gate, once a minute. The body,
   the idempotency key, the VCI ID and the VIN are never logged.
 
+## Cancelling a job
+
+`jobs.rs` (the route) and `cancel_requests.rs` (the delivery); design 5.3, ADR-568.
+
+- **`POST /api/v1/jobs/{jobId}/cancel`**, behind the session layer. The path's ID and the read
+  rule as for `GET` (the same 404), then the role `worker` with an empty scope, whatever the job's kind (403, logged once
+  a minute as `not_worker`), then one row lock on the job (`FOR UPDATE`, in a read committed
+  transaction with the 5 second timeouts). A finished job is 409 `JOB_FINISHED`, except one that
+  is `cancelled` with its request recorded, which is a repeat. A request that is
+  already recorded writes nothing. Otherwise a job that was never put on a connection (`received`,
+  `delivery_attempts` 0, no mark, no delivery time) is set `cancelled` with its end time and loses
+  its vehicle lock in one statement; any other job gets only `cancel_requested_at` and
+  `cancel_requested_by`. Both cases set those two columns and write one `audit_log` row,
+  `jobCancelRequested`, whose detail `endedByServer` tells them apart. 202 with the `Job`, as a
+  creation's, for the first request and every repeat.
+- **What a recorded request changes.** The `Job` shows `cancelRequested` while the job is
+  unfinished, while the `state` column keeps the agent's reports, so a later report cannot take
+  it back and the expiry task and the retired-key sweep judge the row as before. A `reconcile`
+  ends a sent, unacknowledged one as `cancelled` (see the delivery queue below), and a report that
+  reopens a `needsOnSiteRecovery` job clears the request.
+  The delivery queue's take leaves the job out, and no on-site approval token is issued for it.
+- **The delivery task** is one of the hub's tasks, on with `Server::start`. A pass reads the
+  unfinished jobs with a request whose agent is connected and unrevoked, at most 16 of each agent
+  and 100 in all, and queues `cancelCommand` on the current connection. A due job this process
+  never sent goes before any it sent, and those go the longest-unsent first, so more open cancels
+  than a pass sends are all reached in turn; that order also ranks an agent's own jobs. Among jobs
+  equal in it, each agent's first goes before any agent's second, the oldest request first. For
+  the order it remembers, past the lease, the pass that last sent each job, and drops the jobs
+  that are no longer open cancels. It
+  remembers in memory the connection that took each one, and leaves it out while that connection
+  is current and 90 seconds have not passed. A pass runs every 10 seconds, at once when a request
+  is recorded, and after the delivery queue applies an agent's `reconcile`, which also makes that
+  agent's jobs due, as does a job frame the delivery queue has just queued for an agent. In both
+  cases only the commands queued before the reconcile was applied or the job frame was queued are
+  forgotten: the hub numbers these wakes and each send, so a command queued since is not sent twice
+  because the task acted on the wake late. After a restart of the server the memory is empty, so every open request is
+  due. A failed pass is logged at most once a minute.
+
 ## Routes
 
 Every route is mounted through `Mounts::mount` in `lib.rs`, which records its method and path.
@@ -882,10 +920,12 @@ also refuses a route mounted any other way.
   rule (ADR-567). A failed read is 503 (500 for a fault of
   the query or its row), each logged at most once a minute. Nothing is written, the audit log
   included.
+- `POST /api/v1/jobs/{jobId}/cancel` (`api/openapi.yaml`; `jobs.rs`; design 5.3, ADR-568): asks
+  for a job to be cancelled, behind the operator session. See "Cancelling a job" above.
 - `POST /api/v1/jobs/{jobId}/on-site-approval-token` (`api/openapi.yaml`; `approval_tokens.rs`;
   ADR-559, ADR-562): gives an operator on the agent's allow-list the token for a job that waits
   for on-site approval (level `onSiteApproval`, not started, start deadline not reached, no
-  approval recorded), behind the operator session. One read judges 404 (no such job in the
+  approval recorded, no cancel asked for), behind the operator session. One read judges 404 (no such job in the
   tenant), 403 (agent revoked or caller not listed; logged once a minute), 409
   `NOT_AWAITING_APPROVAL` and 503 (the instruction key is not the active one), in that order.
   Nothing is written. The `onSiteApproved` or `onSiteRefused` audit row is written when the
@@ -1203,6 +1243,8 @@ connection with hyper's `with_upgrades()`.
   encodes the frame outside the lock and queues it on the agent's current connection, whose
   queue holds 16 frames and which the task drains after `hello`, each write within
   `WRITE_TIMEOUT`. `Delivery { connection, command_id }` means queued, not written;
+  `Hub::reserve_job_command_on` takes the place and encodes the frame without queuing it, and
+  the `Reservation` it returns queues it (`send`) or gives the place back when dropped;
   `SendError::NotConnected` (no current connection, or it is closing), `Busy` and `TooLarge`
   (the frame over 131072 bytes with the widest command ID, `c-` and the 20 digits of `u64::MAX`, so that the verdict does not depend on the counter; judged before the connection is looked at). A frame queued on a
   connection that has been told to close, or at a stop, is not written. `Hub::send_log_upload_command(agent, job_id,
@@ -1251,8 +1293,8 @@ connection with hyper's `with_upgrades()`.
   job is held: it stays `received`, gets no attempt and no mark, and the sweep expires it at its
   start deadline. A held job is logged once per job and connection at info, with whether the VCI
   or a schema version was missing (at most 64 jobs looked at per pass, leaving out those already logged on the current connection, so a later pass reaches the next ones); the record of logged
-  pairs drops a connection once it is gone. The instruction is queued with
-  `Hub::send_job_command_on(agent, connection, report, signed_job)`, which answers
+  pairs drops a connection once it is gone. The queue reserves the instruction's place with
+  `Hub::reserve_job_command_on(agent, connection, report, signed_job)`, which answers
   `NotConnected`, leaving the job for a later pass, when the agent's current connection or its
   latest report is no longer the one that allowed the job.
 - **The delivery queue (`job_queue.rs`, ADR-476).** One task of the hub's set, spawned by
@@ -1262,9 +1304,12 @@ connection with hyper's `with_upgrades()`.
   inbox, settles what it holds and releases the deliveries of connections that are no longer
   current, then, on a tick, runs a pass: one transaction that ends the jobs of a retired key
   (`failed`, `instructionKeyRetired`), takes the `received` rows of the connected, unrevoked
-  agents that its connection's capabilities report allows (above) `FOR UPDATE SKIP LOCKED`, queues each stored instruction (base64 of the stored bytes)
-  through `Hub::send_job_command_on` and marks the rows queued (`delivery_attempts`, and `delivery_sent_at`
-  as the time of the mark statement, which the flight keeps as the token of that delivery). The
+  agents that its connection's capabilities report allows (above) `FOR UPDATE SKIP LOCKED`, reserves a place for each stored instruction (base64 of the stored bytes) on the queue of
+  that connection (`Hub::reserve_job_command_on`), marks the reserved rows (`delivery_attempts`,
+  and `delivery_sent_at` and `delivery_marked_at` as the time of the mark statement, which the
+  flight keeps as the token of that delivery) and commits. Only then are the frames queued, in the
+  order reserved, and registered; a pass that fails drops the places and queues nothing
+  (ADR-569). The
   take reads, for each connected agent, a lateral select of its oldest rows (at most the outbound
   queue's 16), ranks them within the agent and keeps the first 64 of all by (rank, creation time,
   ID): every agent with work gets its oldest job into the pass before any agent gets its second,
@@ -1290,20 +1335,22 @@ connection with hyper's `with_upgrades()`.
   the 5 second lock timeout that pass fails and the next tick retries.
   While a pass or a write waits for the database the task keeps reading the inbox into a buffer
   (4096 messages at most, applied by the next iteration), and an answer that could not be
-  written is kept and written again on the next tick (not on every message); what was buffered during a write is applied right after it, and at the latest on the next tick. Two instances never hold one row at once; a commit that
-  fails after a frame was queued leaves the row as it was before the send (or, if it went through though it was reported as failed, at the new mark), so it can be sent again. An
+  written is kept and written again on the next tick (not on every message); what was buffered during a write is applied right after it, and at the latest on the next tick. Two instances never hold one row at once; a commit that went through
+  though it was reported as failed leaves a mark with no frame, and the job is sent after the lease. An
   acknowledgement sets `delivered_at`; a rejection ends the job
   (`failed`, `instructionRejected`, the agent's reason as the detail); both, and a release, write only while the
-  job is neither finished nor delivered and still carries a mark that delivery expects (see above)
-  with the attempts that go with it. `logUploadAnswer` messages are handed to the communication-log task
+  job is neither finished nor delivered and still carries that delivery's mark and attempt
+  number. `logUploadAnswer` messages are handed to the communication-log task
   (below) and `progress` messages are dropped with a debug line. A `reconcile` (ADR-520 item 4,
   `reconcile.rs`) waits until the iteration's events are stored, and only each agent's latest
   one on its current connection waits; it ends, in one transaction, every open job of the agent
   in its tenant whose `delivered_at` is before the connection's start and that `heldJobs` does
   not name (an ID that is not a canonical UUID is left out): `acquire`, `identify`,
   `monitorSession` and `monitorCapture` end `failed`, every other kind `needsOnSiteRecovery`,
-  both with `failure_code = 'notHeldByAgent'`, which makes the end final, and the job's own
-  vehicle lock is deleted in the same statement. Each ended job is one `warn`. A failed write
+  both with `failure_code = 'notHeldByAgent'`, which makes the end final. It also ends, as
+  `cancelled` with no failure code, a `received` job with a recorded cancel and no `delivered_at`
+  whose `delivery_marked_at` is before the connection's start and that `heldJobs` does not name
+  (ADR-569). The job's own vehicle lock is deleted in the same statement. Each ended job is one log line: `info` for a `cancelled` end, `warn` for the others. A failed write
   keeps the message for the next tick. The connection's start is the database's time of the
   connect stamp, which the hub keeps with the connection (`Hub::connected_since`); a
   `reconcile` whose connection is no longer current, or whose stamp failed, ends nothing. The numbered `agentEvent`s are split out of the buffered messages before the
@@ -1466,7 +1513,7 @@ connection with hyper's `with_upgrades()`.
   number and a word for the end; no token and no message text.
 - **Scope.** The hub holds no job state and writes no table of its own: the connection tasks
   write `agents.last_seen_at` through the stamp, the revocation pass reads `agents`, the delivery
-  queue reads and marks `jobs`, the communication-log task reads and writes `comm_log_requests`,
+  queue reads and marks `jobs`, the cancel task reads `jobs`, the communication-log task reads and writes `comm_log_requests`,
   and everything else the agent says goes to the inbox, which the queue takes.
 
 Any other path answers 404 with a problem body, after the guard.
@@ -1577,6 +1624,9 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   `jobs_pending`), a dropped take, a server that goes away and the lease, a dropped socket and a
   replacement, a rejection, answers that write nothing, a retired or missing key, a revoked
   agent, a past deadline, the stop, a failing pass, and `Server::start` turning the queue on.
+  `job_cancel.rs` covers the cancel route and its delivery (design 5.3, ADR-568, ADR-569): who
+  may ask and on what job, the server's own end and the one a `reconcile` makes, repeats, a
+  reopened job, the audit row, the `cancelCommand` passes and a cancel racing the delivery pass.
   `documents.rs` covers the document store route (the case names in its comments are the rows of
   ADR-500's table): the order of the refusals, with bodies announced and never sent where a
   refusal must not read them, the permission cases, two held stores turning a third away, a body
@@ -1634,7 +1684,8 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   `writeSettings` job, both created through the route, on the real agent, the real worker and the
   simulators with the bundled object server: each job's stored events and result object, one
   `jobCreated` audit row each, the second job created only after the first's lock is freed, and
-  the coding the write job changed in the simulated ECU. A second `writeSettings` job, whose
+  the coding the write job changed in the simulated ECU. A job cancelled through the Web API
+  while it runs, its program having no safe sections, ends `cancelled`. A second `writeSettings` job, whose
   read-back of the new coding the ECU refuses, rolls back: the procedure writes the saved coding
   back and reads it again, the ECU keeps its old coding, and the job ends `failed` with the
   procedure code `CODING_ROLLED_BACK`, no result object, its one `jobCreated` row and its lock

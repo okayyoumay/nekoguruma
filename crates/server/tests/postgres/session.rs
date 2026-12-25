@@ -361,7 +361,7 @@ impl Up {
         Up::with_world(
             World::new().await,
             grace_secs,
-            (queue, expiry, None),
+            (queue, expiry, None, None),
             backend,
         )
         .await
@@ -377,7 +377,21 @@ impl Up {
         Up::with_world(
             World::new().await,
             grace_secs,
-            (Some(queue), None, Some(comm_log)),
+            (Some(queue), None, Some(comm_log), None),
+            Default::default(),
+        )
+        .await
+    }
+
+    /// Like [`Up::with_queue`], with the cancel delivery task on.
+    pub(crate) async fn with_cancels(
+        queue: Settings,
+        cancels: server::cancel_requests::Settings,
+    ) -> Up {
+        Up::with_world(
+            World::new().await,
+            2,
+            (Some(queue), None, None, Some(cancels)),
             Default::default(),
         )
         .await
@@ -397,7 +411,7 @@ impl Up {
             fail: Arc::clone(&fail),
         })));
         let w = World::with_key(key).await;
-        let up = Up::with_world(w, 2, (None, None, None), backend).await;
+        let up = Up::with_world(w, 2, (None, None, None, None), backend).await;
         (up, fail)
     }
 
@@ -408,10 +422,11 @@ impl Up {
             Option<Settings>,
             Option<server::job_expiry::Settings>,
             Option<server::comm_log_requests::Settings>,
+            Option<server::cancel_requests::Settings>,
         ),
         backend: server::uploads::Backend,
     ) -> Up {
-        let (queue, expiry, comm_log) = tasks;
+        let (queue, expiry, comm_log, cancels) = tasks;
         w.add_operator("alice").await;
         let agent = Agent::new();
         let id = w.register(&agent).await;
@@ -437,6 +452,10 @@ impl Up {
         };
         let server = match comm_log {
             Some(settings) => server.with_comm_log_requests(settings),
+            None => server,
+        };
+        let server = match cancels {
+            Some(settings) => server.with_cancel_requests(settings),
             None => server,
         };
         let sessions = server.sessions();

@@ -6,17 +6,22 @@
 //! rows of the agents connected to this instance (the oldest few of each, at most one connection's
 //! worth, ranked within the agent, and in all at most [`PASS_LIMIT`] rows, the lowest ranks first,
 //! so that every agent with work gets its oldest job into the pass before any agent gets its
-//! second, and there is no state between passes), locks them with `FOR UPDATE SKIP LOCKED`, queues
-//! a frame for each through the hub (which never waits) and marks the rows it queued, so that two
-//! instances never hold one row at once. A mark that is not acknowledged is released when its
-//! connection is no longer current, and expires after the lease: delivery is at least once (a
-//! commit that fails after the frame was queued leaves the row as it was before the send, or, when
-//! the commit went through though it was reported as failed, at the new mark; either way it can
-//! be sent again), and a resend carries the same stored bytes under a new command ID. The agent's
-//! answers settle a delivery by connection and command ID, and write only while the row still
-//! carries a mark token the delivery expects (the one the row had when it was taken, and the one
-//! the mark returned, until the commit is known); a rejection ends the job, and nothing is resent
-//! after it.
+//! second, and there is no state between passes), locks them with `FOR UPDATE SKIP LOCKED`, takes
+//! a place for a frame on each agent's connection through the hub (which never waits) and marks
+//! the rows that got one, so that two instances never hold one row at once. The frames are queued
+//! only after the commit succeeded (ADR-569): a pass that fails or stops before that queues
+//! nothing and leaves the rows as they were, so a row with no attempt and no mark has had no frame
+//! queued by any instance. A commit that went through though it was reported as failed leaves a
+//! mark with no frame, which expires after the lease like any other. A mark that is not
+//! acknowledged is released when its connection is no longer current, and expires after the
+//! lease: delivery is at least once, and a resend carries the same stored bytes under a new
+//! command ID. The agent's answers settle a delivery by connection and command ID, and write only
+//! while the row still carries the delivery's mark and attempt number; a rejection ends the job,
+//! and nothing is resent after it.
+//!
+//! A job an operator has asked to cancel is not taken, so that it is not put on a connection
+//! again (ADR-568); an applied `reconcile`, and a queued job frame, wake the task that sends the
+//! cancel.
 //!
 //! A pass takes only the jobs a connection's capabilities report allows (ADR-521 item 6): the
 //! report must list the job's VCI as loadable and the schema version of each IR document it names.
@@ -38,8 +43,8 @@
 //! agent's current one; one whose write fails is kept and tried again on the next tick. `progress`
 //! messages are dropped.
 //!
-//! The task ends when the stop begins, in its waits and in the pass's read; once a frame has been
-//! queued the pass finishes its mark. While a pass or a write waits on the database the inbox is
+//! The task ends when the stop begins, in its waits and in the pass's read; once the pass holds
+//! places for frames it finishes its mark. While a pass or a write waits on the database the inbox is
 //! still read into a buffer, so that the database never fills it, and an answer that could not be
 //! written is kept for the next attempt. The steps that need no database ([`dispatch`],
 //! [`Queue::step`] and [`draining`]) are plain functions, so they are tested without one.
@@ -60,7 +65,7 @@ use crate::agent_events::{self, Cause, Event, Stored};
 use crate::comm_log_requests::Answer;
 use crate::db::{delete_own_lock, failure, statement_timeouts};
 use crate::health::may_log;
-use crate::hub::{ConnectionId, Delivery, Hub, Inbound, OUTBOUND_CAPACITY};
+use crate::hub::{ConnectionId, Hub, Inbound, OUTBOUND_CAPACITY, Reservation};
 use crate::reconcile;
 use crate::session::now;
 
@@ -150,6 +155,7 @@ macro_rules! deliverable {
            OR t.delivery_sent_at < now() - make_interval(secs => $2::float8)) \
          AND t.start_deadline > now() \
          AND t.signing_key_id = (SELECT key_id FROM instruction_keys WHERE retired_at IS NULL) \
+         AND t.cancel_requested_at IS NULL \
          AND t.id <> ALL($3::uuid[])"
     };
 }
@@ -169,8 +175,7 @@ macro_rules! deliverable {
 /// then drops. The last step locks only the chosen rows, skipping those another pass holds (that
 /// pass commits, so the rows are free again by the next pass; two instances cannot skip each
 /// other's rows for good), and checks the conditions again on the row it locked, as the row may
-/// have changed since it was read. The last column is the row's mark before the send (null, or an
-/// expired one), the token a delivery whose mark does not commit still expects.
+/// have changed since it was read.
 #[doc(hidden)]
 pub const TAKE_SQL: &str = concat!(
     "\
@@ -192,12 +197,11 @@ WITH ranked AS ( \
 ), chosen AS ( \
   SELECT tenant_id, id, created_at, pos FROM ranked ORDER BY pos, created_at, id LIMIT $5 \
 ) \
-SELECT j.tenant_id::text, j.id::text, j.agent_id::text, j.signed_job, j.delivery_attempts, \
-       j.delivery_sent_at::text \
+SELECT j.tenant_id::text, j.id::text, j.agent_id::text, j.signed_job, j.delivery_attempts \
 FROM chosen c JOIN jobs j ON j.tenant_id = c.tenant_id AND j.id = c.id \
 WHERE j.state = 'received' AND j.finished_at IS NULL AND j.delivered_at IS NULL \
   AND (j.delivery_sent_at IS NULL OR j.delivery_sent_at < now() - make_interval(secs => $2::float8)) \
-  AND j.start_deadline > now() \
+  AND j.start_deadline > now() AND j.cancel_requested_at IS NULL \
 ORDER BY c.pos, c.created_at, c.id \
 FOR UPDATE OF j SKIP LOCKED"
 );
@@ -246,10 +250,12 @@ SELECT count(*) FROM ended"
 );
 
 /// The mark is the time of the statement, not of the transaction, so that the lease counts from
-/// the moment the frame was queued; it is returned, and kept in the flight as the token the
-/// answer's writes check once the commit has succeeded.
+/// just before the frame was queued; it is returned, and kept in the flight as the token the
+/// answer's writes check. `delivery_marked_at` keeps the time of the latest mark when a release
+/// clears `delivery_sent_at`: the reconcile's end rests on it (ADR-569).
 const MARK_SQL: &str = "\
-UPDATE jobs SET delivery_attempts = delivery_attempts + 1, delivery_sent_at = statement_timestamp() \
+UPDATE jobs SET delivery_attempts = delivery_attempts + 1, delivery_sent_at = statement_timestamp(), \
+    delivery_marked_at = statement_timestamp() \
 WHERE tenant_id = $1::uuid AND id = $2::uuid \
 RETURNING delivery_sent_at::text";
 
@@ -264,46 +270,29 @@ WITH ended AS ( \
     delete_own_lock!()
 );
 
-/// The condition on the row's mark and attempts that the answer's writes share, with the numbers of
-/// the parameters it uses: the attempt number this delivery recorded (n + 1), the mark the row had
-/// when it was taken (null for none), the mark the database returned (null when none came), and
-/// whether the prior mark still counts.
-///
-/// A mark whose commit is not known leaves the row in one of two states: untouched, with the
-/// prior mark and n attempts, or marked, with the returned mark and n + 1 attempts. So the prior
-/// mark goes with n (one less than the delivery's number) and the returned mark with n + 1; each
-/// pair alone would accept a row another delivery has since marked (the same mark under a later
-/// attempt, or the same attempt under a later mark). Once the commit is known to have succeeded the
-/// prior mark no longer counts, as a row whose mark was cleared must not match it.
+/// The condition on the row that the answer's writes share: it still carries the delivery's mark
+/// and attempt number (the numbers of the parameters), so a row that was released or that another
+/// delivery has marked since is not touched.
 macro_rules! mark_guard {
-    ($attempts:literal, $prior:literal, $returned:literal, $prior_counts:literal) => {
+    ($attempts:literal, $mark:literal) => {
         concat!(
-            "AND ((",
-            $prior_counts,
-            "::bool AND delivery_sent_at IS NOT DISTINCT FROM ",
-            $prior,
+            "AND delivery_sent_at = ",
+            $mark,
             "::timestamptz AND delivery_attempts = ",
             $attempts,
-            "::int4 - 1) \
-              OR (delivery_sent_at = ",
-            $returned,
-            "::timestamptz AND delivery_attempts = ",
-            $attempts,
-            "::int4))"
+            "::int4"
         )
     };
 }
 
-/// The attempts are raised to the answered delivery's, in case its mark's commit failed. `$3` is
-/// the delivery's attempt number, `$4` to `$6` the tokens of [`mark_guard`]: a row that carries one
-/// of them is settled, a row another delivery has marked since is not touched.
+/// `$3` is the delivery's attempt number and `$4` its mark ([`mark_guard`]).
 const DELIVERED_SQL: &str = concat!(
-    "UPDATE jobs SET delivered_at = now(), delivery_attempts = GREATEST(delivery_attempts, $3) \
+    "UPDATE jobs SET delivered_at = now() \
      WHERE tenant_id = $1::uuid AND id = $2::uuid AND finished_at IS NULL AND delivered_at IS NULL ",
-    mark_guard!("$3", "$4", "$5", "$6")
+    mark_guard!("$3", "$4")
 );
 
-/// `$3` is the reason, `$4` the delivery's attempt number, `$5` to `$7` the tokens. A job it ends
+/// `$3` is the reason, `$4` the delivery's attempt number and `$5` its mark. A job it ends
 /// releases the vehicle lock it holds (design 8.8); a job it does not end releases nothing.
 const REJECTED_SQL: &str = concat!(
     "WITH ended AS ( \
@@ -311,20 +300,20 @@ const REJECTED_SQL: &str = concat!(
            failure_detail = $3, finished_at = now() \
        WHERE tenant_id = $1::uuid AND id = $2::uuid AND state = 'received' \
          AND finished_at IS NULL AND delivered_at IS NULL ",
-    mark_guard!("$4", "$5", "$6", "$7"),
+    mark_guard!("$4", "$5"),
     " RETURNING tenant_id, id, vin) ",
     delete_own_lock!()
 );
 
-/// Clears the mark only while it is still this delivery's (attempt number and tokens, as above).
+/// Clears the mark only while it is still this delivery's (attempt number and mark, as above).
 const RELEASE_SQL: &str = concat!(
     "UPDATE jobs SET delivery_sent_at = NULL \
      WHERE tenant_id = $1::uuid AND id = $2::uuid AND delivered_at IS NULL AND finished_at IS NULL ",
-    mark_guard!("$3", "$4", "$5", "$6")
+    mark_guard!("$3", "$4")
 );
 
 /// A row as the take returns it.
-type TakenRow = (String, String, String, Vec<u8>, i32, Option<String>);
+type TakenRow = (String, String, String, Vec<u8>, i32);
 
 /// A row the take returned.
 #[derive(Debug)]
@@ -339,21 +328,20 @@ struct Taken {
     signed_job: Vec<u8>,
     /// The attempts recorded before this one.
     attempts: i32,
-    /// The row's mark (text) when it was taken: null, or an expired one.
-    prior_mark: Option<String>,
 }
 
 /// What [`dispatch`] did with the taken rows.
 #[derive(Debug, Default)]
 struct Dispatched {
-    sent: Vec<(Taken, Delivery)>,
+    /// The rows with a place for their frame, which is queued once the marks are committed.
+    reserved: Vec<(Taken, Reservation)>,
     too_large: Vec<Taken>,
 }
 
-/// Queues the taken rows, in the order given, each on the connection whose report allowed it. An
-/// agent whose queue is full or whose current connection is not that one gets nothing more this
-/// pass, so its later jobs keep their place; a frame
-/// over the limit can never be sent and ends its job. `stopped` is asked before each send.
+/// Takes a place for each taken row's frame, in the order given, each on the connection whose
+/// report allowed it. An agent whose queue is full or whose current connection is not that one
+/// gets nothing more this pass, so its later jobs keep their place; a frame over the limit can
+/// never be sent and ends its job. `stopped` is asked before each.
 fn dispatch(hub: &Hub, taken: Vec<Taken>, stopped: impl Fn() -> bool) -> Dispatched {
     let mut out = Dispatched::default();
     let settled = Hub::send_in_order(
@@ -361,7 +349,7 @@ fn dispatch(hub: &Hub, taken: Vec<Taken>, stopped: impl Fn() -> bool) -> Dispatc
         |job| &job.agent,
         stopped,
         |job| {
-            hub.send_job_command_on(
+            hub.reserve_job_command_on(
                 &job.agent,
                 job.connection,
                 &job.report,
@@ -371,13 +359,16 @@ fn dispatch(hub: &Hub, taken: Vec<Taken>, stopped: impl Fn() -> bool) -> Dispatc
     );
     for (job, result) in settled {
         match result {
-            Ok(delivery) => out.sent.push((job, delivery)),
+            Ok(reservation) => out.reserved.push((job, reservation)),
             // Anything else the helper settles is a frame that can never be sent.
             Err(_) => out.too_large.push(job),
         }
     }
     out
 }
+
+/// A row whose mark has committed, with the place its frame takes and the mark (text).
+type Marked = (Taken, Reservation, String);
 
 /// A delivery that has been queued and is not settled yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -388,14 +379,8 @@ struct Flight {
     /// The attempt number this delivery recorded.
     attempts: i32,
     sent_at: std::time::Instant,
-    /// The mark (text) the row had when it was taken: null, or an expired one. The row carries it
-    /// while the mark's commit has not gone through.
-    prior: Option<String>,
-    /// The mark the database returned, when it returned one: the row carries it once the commit
-    /// has gone through, which a commit that was reported as failed may have done.
-    returned: Option<String>,
-    /// The mark's commit succeeded, so the row carries `returned` and `prior` no longer counts.
-    committed: bool,
+    /// The mark (text) the database gave the row, which the answer's writes check.
+    mark: String,
 }
 
 /// What an answer or a departure asks the database to write.
@@ -437,39 +422,26 @@ struct Queue {
 }
 
 impl Queue {
-    /// Remembers what a pass queued, before its mark is committed: a commit that fails leaves
-    /// the row as it was, and the entry keeps it from being taken again here.
-    fn register(&mut self, sent: &[(Taken, Delivery)], at: std::time::Instant) {
-        for (job, delivery) in sent {
+    /// Queues the frames of the rows whose marks committed, in the order given, and remembers each
+    /// delivery. Answers the agents that got a frame.
+    fn send(&mut self, marked: Vec<Marked>, at: std::time::Instant) -> HashSet<AgentId> {
+        let mut agents = HashSet::new();
+        for (job, reservation, mark) in marked {
+            let delivery = reservation.send();
+            agents.insert(job.agent.clone());
             self.flights.insert(
-                (delivery.connection, delivery.command_id.clone()),
+                (delivery.connection, delivery.command_id),
                 Flight {
-                    tenant: job.tenant.clone(),
-                    id: job.id.clone(),
-                    agent: job.agent.clone(),
+                    tenant: job.tenant,
+                    id: job.id,
+                    agent: job.agent,
                     attempts: job.attempts + 1,
                     sent_at: at,
-                    prior: job.prior_mark.clone(),
-                    returned: None,
-                    committed: false,
+                    mark,
                 },
             );
         }
-    }
-
-    /// Records the marks the database returned (job, attempt number, mark). When the commit
-    /// succeeded only the returned mark counts from then on; when it failed the row may have gone
-    /// either way (a failure can be reported for a commit that happened), and both are kept.
-    fn set_marks(&mut self, marks: &[(String, i32, String)], committed: bool) {
-        for flight in self.flights.values_mut() {
-            if let Some((_, _, mark)) = marks
-                .iter()
-                .find(|(id, attempts, _)| *id == flight.id && *attempts == flight.attempts)
-            {
-                flight.returned = Some(mark.clone());
-                flight.committed = committed;
-            }
-        }
+        agents
     }
 
     /// The jobs in flight, which the take leaves out.
@@ -691,11 +663,21 @@ async fn apply_reconciles(
         .await;
         match ended {
             Ok(ended) => {
+                // Its cancel requests go again, now that the server knows what it holds.
+                hub.wake_cancels_for(&next.agent);
                 for (job_id, state) in &ended {
-                    tracing::warn!(
-                        agent_id = %next.agent.0, job_id, state,
-                        "the agent no longer holds a job delivered to it; the server ended the job"
-                    );
+                    // A cancelled end is what the operator asked for; the others are not.
+                    if state == "cancelled" {
+                        tracing::info!(
+                            agent_id = %next.agent.0, job_id, state,
+                            "the agent never took a cancelled job; the server ended the job"
+                        );
+                    } else {
+                        tracing::warn!(
+                            agent_id = %next.agent.0, job_id, state,
+                            "the agent does not hold a job that was sent to it; the server ended the job"
+                        );
+                    }
                 }
             }
             Err(error) => {
@@ -905,7 +887,6 @@ pub(crate) async fn run(
     let mut reconcile_failed = false;
     // The connections closed with 1002 for a bad event, while the hub still shows them.
     let mut ended: HashSet<(AgentId, ConnectionId)> = HashSet::new();
-    let mut marks: Vec<(String, i32, String)> = Vec::new();
     // The reports stored on the agents' rows, and the held jobs logged, by connection.
     let mut stored_reports: HashMap<AgentId, Arc<CapabilitiesReport>> = HashMap::new();
     let mut logged_held: HashSet<(String, ConnectionId)> = HashSet::new();
@@ -1045,33 +1026,29 @@ pub(crate) async fn run(
         match read {
             Ok((tx, taken, held_back)) => {
                 log_held(&held_back, &reports, &mut logged_held);
-                // From here the pass is not cancelled: a frame that is queued gets its mark.
+                // From here the pass is not cancelled: it marks what it has a place for, and
+                // queues the frames only once that has committed.
                 let dispatched = dispatch(&hub, taken, || *stopping.borrow());
-                queue.register(&dispatched.sent, now());
-                marks.clear();
-                let marked = draining(
-                    &mut inbox,
-                    &mut held,
-                    events.len(),
-                    mark(tx, &dispatched, &mut marks),
-                )
-                .await;
+                let marked =
+                    draining(&mut inbox, &mut held, events.len(), mark(tx, dispatched)).await;
                 match marked {
-                    Ok(()) => {
-                        queue.set_marks(&marks, true);
+                    Ok(marked) => {
+                        // No await from here: what is queued is registered before any answer is
+                        // read.
+                        for agent in queue.send(marked, now()) {
+                            hub.wake_cancels_for(&agent);
+                        }
                         if let Some(passes) = &settings.passes {
                             passes.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    Err(error) => {
-                        // The commit may have happened though it failed: keep both tokens.
-                        queue.set_marks(&marks, false);
-                        warn(
-                            &gate,
-                            &error,
-                            "the delivery queue could not mark deliveries",
-                        );
-                    }
+                    // The places are given back and nothing is queued. The commit may have
+                    // happened though it failed: the marks then expire after the lease.
+                    Err(error) => warn(
+                        &gate,
+                        &error,
+                        "the delivery queue could not mark deliveries; nothing was sent",
+                    ),
                 }
             }
             Err(error) => warn(&gate, &error, "the delivery pass failed; nothing was sent"),
@@ -1185,7 +1162,7 @@ async fn read(
     };
     let taken = rows
         .into_iter()
-        .filter_map(|(tenant, id, agent, signed_job, attempts, prior_mark)| {
+        .filter_map(|(tenant, id, agent, signed_job, attempts)| {
             let (connection, report) = report_of(&agent)?;
             Some(Taken {
                 connection,
@@ -1195,7 +1172,6 @@ async fn read(
                 agent: AgentId(agent),
                 signed_job,
                 attempts,
-                prior_mark,
             })
         })
         .collect();
@@ -1268,23 +1244,22 @@ async fn store_reports(
     Ok(())
 }
 
-/// The second half of a pass: marks what was queued, ends what could not be, commits. The marks
-/// the database gave are added to `marks` as they come; the caller keeps them whether or not the
-/// commit succeeded, and records which.
+/// The second half of a pass: marks the rows that have a place for their frame, ends those whose
+/// frame cannot be sent, commits, and only then gives the marked rows back to be queued. A
+/// failure drops the places and queues nothing.
 async fn mark(
     mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
-    dispatched: &Dispatched,
-    marks: &mut Vec<(String, i32, String)>,
-) -> Result<(), sqlx::Error> {
-    for (job, _) in &dispatched.sent {
-        let stamp: Option<(String,)> = sqlx::query_as(MARK_SQL)
+    dispatched: Dispatched,
+) -> Result<Vec<Marked>, sqlx::Error> {
+    let mut marked = Vec::with_capacity(dispatched.reserved.len());
+    for (job, reservation) in dispatched.reserved {
+        // The take holds the row's lock, so it is there.
+        let (stamp,): (String,) = sqlx::query_as(MARK_SQL)
             .bind(&job.tenant)
             .bind(&job.id)
-            .fetch_optional(&mut *tx)
+            .fetch_one(&mut *tx)
             .await?;
-        if let Some((stamp,)) = stamp {
-            marks.push((job.id.clone(), job.attempts + 1, stamp));
-        }
+        marked.push((job, reservation, stamp));
     }
     for job in &dispatched.too_large {
         tracing::warn!(job_id = %job.id, "a job's instruction is over the frame limit; the job is ended");
@@ -1294,7 +1269,8 @@ async fn mark(
             .execute(&mut *tx)
             .await?;
     }
-    tx.commit().await
+    tx.commit().await?;
+    Ok(marked)
 }
 
 /// Writes the answers and releases of one iteration in one transaction. Each statement is
@@ -1309,9 +1285,7 @@ async fn write(pool: &PgPool, step: &Step) -> Result<(), sqlx::Error> {
             .bind(&flight.tenant)
             .bind(&flight.id)
             .bind(flight.attempts)
-            .bind(&flight.prior)
-            .bind(&flight.returned)
-            .bind(!flight.committed)
+            .bind(&flight.mark)
             .execute(&mut *conn)
             .await?;
     }
@@ -1321,9 +1295,7 @@ async fn write(pool: &PgPool, step: &Step) -> Result<(), sqlx::Error> {
             .bind(&flight.id)
             .bind(reason)
             .bind(flight.attempts)
-            .bind(&flight.prior)
-            .bind(&flight.returned)
-            .bind(!flight.committed)
+            .bind(&flight.mark)
             .execute(&mut *conn)
             .await?;
     }
@@ -1332,9 +1304,7 @@ async fn write(pool: &PgPool, step: &Step) -> Result<(), sqlx::Error> {
             .bind(&flight.tenant)
             .bind(&flight.id)
             .bind(flight.attempts)
-            .bind(&flight.prior)
-            .bind(&flight.returned)
-            .bind(!flight.committed)
+            .bind(&flight.mark)
             .execute(&mut *conn)
             .await?;
     }
@@ -1348,7 +1318,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::hub::Registration;
+    use crate::hub::{Delivery, Registration};
 
     fn agent(name: &str) -> AgentId {
         AgentId(name.to_owned())
@@ -1363,7 +1333,6 @@ mod tests {
             report: report(),
             signed_job: vec![n.to_le_bytes()[0]; 4],
             attempts: 0,
-            prior_mark: None,
         }
     }
 
@@ -1401,8 +1370,23 @@ mod tests {
         dispatch(hub, taken, stopped)
     }
 
-    fn ids(sent: &[(Taken, Delivery)]) -> Vec<String> {
-        sent.iter().map(|(job, _)| job.id.clone()).collect()
+    fn ids(reserved: &[(Taken, Reservation)]) -> Vec<String> {
+        reserved.iter().map(|(job, _)| job.id.clone()).collect()
+    }
+
+    /// What a committed mark of `reserved` queues, each row with the mark `m`, and the delivery of
+    /// each in order.
+    fn committed(queue: &mut Queue, reserved: Vec<(Taken, Reservation)>) -> Vec<Delivery> {
+        let deliveries = reserved
+            .iter()
+            .map(|(_, reservation)| reservation.delivery().clone())
+            .collect();
+        let marked = reserved
+            .into_iter()
+            .map(|(job, reservation)| (job, reservation, "m".to_owned()))
+            .collect();
+        queue.send(marked, at());
+        deliveries
     }
 
     fn at() -> std::time::Instant {
@@ -1484,8 +1468,7 @@ mod tests {
     fn one_flight(hub: &Hub, queue: &mut Queue, a: &AgentId) -> (Registration, Delivery) {
         let reg = hub.register(a).unwrap();
         let out = send(hub, vec![job(&a.0, 1)], || false);
-        queue.register(&out.sent, at());
-        let delivery = out.sent[0].1.clone();
+        let delivery = committed(queue, out.reserved).remove(0);
         (reg, delivery)
     }
 
@@ -1495,17 +1478,17 @@ mod tests {
         let hub = Hub::new();
         let mut queue = Queue::default();
         let out = send(&hub, vec![job("a", 1)], || false);
-        assert!(out.sent.is_empty() && out.too_large.is_empty());
+        assert!(out.reserved.is_empty() && out.too_large.is_empty());
         let _reg = hub.register(&agent("b")).unwrap();
         assert!(hub.close_agent(&agent("b"), 4002));
         let out = send(&hub, vec![job("b", 1)], || false);
-        assert!(out.sent.is_empty() && out.too_large.is_empty());
-        queue.register(&out.sent, at());
+        assert!(out.reserved.is_empty() && out.too_large.is_empty());
+        committed(&mut queue, out.reserved);
         assert!(queue.in_flight().is_empty());
         // The stop has begun: no connection takes a frame.
         let _reg = hub.register(&agent("c")).unwrap();
         let _tasks = hub.begin_stop();
-        assert!(send(&hub, vec![job("c", 1)], || false).sent.is_empty());
+        assert!(send(&hub, vec![job("c", 1)], || false).reserved.is_empty());
     }
 
     // Case 4
@@ -1518,7 +1501,7 @@ mod tests {
         let mut taken: Vec<Taken> = (0..OUTBOUND_CAPACITY + 3).map(|n| job("a", n)).collect();
         taken.push(job("b", 0));
         let out = send(&hub, taken, || false);
-        let sent = ids(&out.sent);
+        let sent = ids(&out.reserved);
         assert_eq!(sent.len(), OUTBOUND_CAPACITY + 1);
         assert_eq!(
             sent[OUTBOUND_CAPACITY], "job-b-0",
@@ -1526,13 +1509,14 @@ mod tests {
         );
         assert!(!sent.contains(&format!("job-a-{OUTBOUND_CAPACITY}")));
         // The agent's queue drains; the rest goes in created order.
+        committed(&mut Queue::default(), out.reserved);
         while reg_a.outbound.try_recv().is_ok() {}
         let later: Vec<Taken> = (OUTBOUND_CAPACITY..OUTBOUND_CAPACITY + 3)
             .map(|n| job("a", n))
             .collect();
         let out = send(&hub, later, || false);
         assert_eq!(
-            ids(&out.sent),
+            ids(&out.reserved),
             [16, 17, 18].map(|n| format!("job-a-{n}")).to_vec()
         );
     }
@@ -1548,7 +1532,7 @@ mod tests {
         let out = send(&hub, vec![big, job("a", 1)], || false);
         assert_eq!(out.too_large.len(), 1);
         assert_eq!(out.too_large[0].id, "job-a-0");
-        assert_eq!(ids(&out.sent), ["job-a-1"]);
+        assert_eq!(ids(&out.reserved), ["job-a-1"]);
     }
 
     // ADR-521 item 6: a job goes only on the connection whose report allowed it.
@@ -1563,7 +1547,7 @@ mod tests {
         let mut second = hub.register(&a).unwrap();
         assert!(hub.set_capabilities(&a, second.id, Arc::clone(&taken.report)));
         let out = dispatch(&hub, vec![taken], || false);
-        assert!(out.sent.is_empty() && out.too_large.is_empty());
+        assert!(out.reserved.is_empty() && out.too_large.is_empty());
         assert!(second.outbound.try_recv().is_err(), "nothing was queued");
     }
 
@@ -1578,11 +1562,11 @@ mod tests {
         assert!(hub.set_capabilities(&a, reg.id, Arc::clone(&taken.report)));
         assert!(hub.set_capabilities(&a, reg.id, report()));
         let out = dispatch(&hub, vec![taken], || false);
-        assert!(out.sent.is_empty() && out.too_large.is_empty());
+        assert!(out.reserved.is_empty() && out.too_large.is_empty());
         assert!(reg.outbound.try_recv().is_err(), "nothing was queued");
         // Under the latest report it goes.
         let out = send(&hub, vec![job("a", 0)], || false);
-        assert_eq!(ids(&out.sent), ["job-a-0"]);
+        assert_eq!(ids(&out.reserved), ["job-a-0"]);
     }
 
     // The stop is asked before each send (20b's pure half)
@@ -1595,24 +1579,44 @@ mod tests {
             asked.set(asked.get() + 1);
             asked.get() > 1
         });
-        assert_eq!(ids(&out.sent), ["job-a-0"]);
+        assert_eq!(ids(&out.reserved), ["job-a-0"]);
     }
 
-    // Case 8
+    // ADR-569: nothing is on the connection until the mark has committed.
     #[test]
-    fn a_flight_stays_when_the_commit_failed_and_its_answer_still_settles_the_attempt() {
+    fn frames_wait_for_the_commit_and_then_go_out_in_the_order_taken() {
         let hub = Hub::new();
         let a = agent("a");
+        let mut reg = hub.register(&a).unwrap();
+        let out = send(&hub, vec![job("a", 1), job("a", 2)], || false);
+        assert!(reg.outbound.try_recv().is_err(), "nothing was queued");
         let mut queue = Queue::default();
-        let (_reg, delivery) = one_flight(&hub, &mut queue, &a);
-        // The mark's commit failed: nothing is written, but the job is not taken again here.
-        assert_eq!(queue.in_flight(), ["job-a-1"]);
-        let snapshot = hub.connected();
-        let step = queue.step(&snapshot, vec![ack(&a, &delivery)], at(), LEASE);
-        assert_eq!(step.delivered.len(), 1);
-        assert_eq!(step.delivered[0].attempts, 1);
-        assert!(step.released.is_empty() && step.rejected.is_empty());
-        assert!(queue.in_flight().is_empty());
+        let deliveries = committed(&mut queue, out.reserved);
+        for delivery in &deliveries {
+            let frame = reg.outbound.try_recv().expect("a frame was queued");
+            assert!(frame.contains(&delivery.command_id), "{frame}");
+        }
+        let mut waiting = queue.in_flight();
+        waiting.sort();
+        assert_eq!(waiting, ["job-a-1", "job-a-2"]);
+    }
+
+    // A commit that fails drops the places: nothing is queued and the queue has them again.
+    #[test]
+    fn dropped_places_queue_nothing_and_are_free_again() {
+        let hub = Hub::new();
+        let a = agent("a");
+        let mut reg = hub.register(&a).unwrap();
+        let taken = || (0..OUTBOUND_CAPACITY).map(|n| job("a", n)).collect();
+        let out = send(&hub, taken(), || false);
+        assert_eq!(out.reserved.len(), OUTBOUND_CAPACITY);
+        assert!(send(&hub, vec![job("a", 99)], || false).reserved.is_empty());
+        drop(out);
+        assert!(reg.outbound.try_recv().is_err(), "nothing was queued");
+        assert_eq!(
+            send(&hub, taken(), || false).reserved.len(),
+            OUTBOUND_CAPACITY
+        );
     }
 
     // Case 12
@@ -1801,57 +1805,18 @@ mod tests {
     }
 
     #[test]
-    fn after_a_commit_only_the_mark_the_database_gave_is_kept_in_the_flight() {
+    fn a_flight_keeps_the_mark_the_database_gave_and_a_release_carries_it() {
         let hub = Hub::new();
         let a = agent("a");
         let mut queue = Queue::default();
         let (_reg, delivery) = one_flight(&hub, &mut queue, &a);
-        queue.set_marks(&[("job-a-1".to_owned(), 1, "m".to_owned())], true);
-        let step = queue.step(&hub.connected(), vec![ack(&a, &delivery)], at(), LEASE);
-        let flight = &step.delivered[0];
-        assert_eq!(flight.returned.as_deref(), Some("m"));
-        assert!(flight.committed, "the prior mark no longer counts");
-    }
-
-    #[test]
-    fn a_flight_whose_mark_commit_failed_keeps_both_tokens_and_each_answer_settles_it() {
-        let hub = Hub::new();
-        let a = agent("a");
-        let mut queue = Queue::default();
-        let _reg = hub.register(&a).unwrap();
-        let mut taken = job("a", 1);
-        taken.attempts = 2;
-        taken.prior_mark = Some("p".to_owned());
-        let out = send(&hub, vec![taken], || false);
-        queue.register(&out.sent, at());
-        let delivery = out.sent[0].1.clone();
-        // The mark returned a token, and then the commit reported a failure.
-        queue.set_marks(&[("job-a-1".to_owned(), 3, "m".to_owned())], false);
-        let reject = inbound(
-            &a,
-            delivery.connection,
-            AgentMessage::CommandRejected {
-                command_id: delivery.command_id.clone(),
-                reason: InstructionRejectReason::BadSignature,
-            },
-        );
-        let kept = queue.flights.clone();
-        let step = queue.step(&hub.connected(), vec![ack(&a, &delivery)], at(), LEASE);
-        let flight = &step.delivered[0];
-        assert_eq!(flight.attempts, 3);
-        assert_eq!(flight.prior.as_deref(), Some("p"));
-        assert_eq!(flight.returned.as_deref(), Some("m"));
-        assert!(!flight.committed, "the prior mark still counts");
-        // A rejection settles it with the same tokens.
-        queue.flights = kept.clone();
-        let step = queue.step(&hub.connected(), vec![reject], at(), LEASE);
-        assert_eq!(step.rejected.len(), 1);
-        assert_eq!(step.rejected[0].0, *flight);
-        // So does the release when the connection leaves.
-        queue.flights = kept;
-        let step = queue.step(&[], vec![], at(), LEASE);
-        assert_eq!(step.released.len(), 1);
-        assert_eq!(step.released[0], *flight);
+        let (_reg_b, _unanswered) = one_flight(&hub, &mut queue, &agent("b"));
+        // With no connection left in the snapshot, the flight that was not answered is released.
+        let step = queue.step(&[], vec![ack(&a, &delivery)], at(), LEASE);
+        assert_eq!(step.delivered[0].mark, "m");
+        assert_eq!(step.delivered[0].attempts, 1);
+        assert_eq!(step.released[0].mark, "m");
+        assert_eq!(step.released[0].attempts, 1);
     }
 
     // Case 22, store case E20

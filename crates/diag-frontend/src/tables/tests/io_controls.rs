@@ -170,9 +170,9 @@ fn an_enable_mask_cannot_follow_a_value_that_runs_to_the_end() {
 
 #[test]
 fn an_item_s_record_has_no_more_fields_than_a_mask_has_bits() {
-    let fields: Vec<String> = (0..65).map(|i| format!("f{i},,,uint,8,,,,,,,,,")).collect();
+    let fields: Vec<String> = (0..57).map(|i| format!("f{i},,,uint,8,,,,,,,,,")).collect();
     let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
-    assert_eq!(record_errors("freeze", &fields[..64]), []);
+    assert_eq!(record_errors("freeze", &fields[..56]), []);
     assert_eq!(
         record_errors("freeze", &fields),
         field_error(Unsupported, "name")

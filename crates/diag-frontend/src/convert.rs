@@ -11,7 +11,7 @@
 //! Each document carries its header (`schema_version`, `source_format`, `source_digest`), the
 //! variant's own data (4.1), its variant patterns (4.2), its protocols with their ComParams
 //! (4.3), and its services with their fields and NRCs and the nested layouts those fields reach
-//! (4.5 to 4.10, section 5; [`services`]), and its DTCs and flash sessions (4.11, 4.12;
+//! (4.5 to 4.10, 4.16, section 5; [`services`]), and its DTCs and flash sessions (4.11, 4.12;
 //! [`dtcs_and_flash`]), and the program of its procedure, if it has one.
 
 mod dtcs_and_flash;

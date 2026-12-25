@@ -131,7 +131,7 @@ fn a_request_that_takes_no_state_sends_only_the_mask() {
 #[test]
 fn the_mask_has_a_bit_for_each_field_in_whole_bytes() {
     // Parameters of the record, and the mask bytes that follow it.
-    for (parameters, mask_bytes) in [(1, 0), (2, 1), (8, 1), (9, 2)] {
+    for (parameters, mask_bytes) in [(1, 0), (2, 1), (8, 1), (9, 2), (56, 7)] {
         let fields: Vec<String> = (0..parameters)
             .map(|i| format!("did:item,f{i},,,uint,8,,,,,,,,,"))
             .collect();

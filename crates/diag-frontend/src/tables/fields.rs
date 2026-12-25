@@ -55,8 +55,10 @@ fn string_like(ty: FieldType) -> bool {
     )
 }
 
-/// The most parameters one controlEnableMaskRecord has a bit for here: it is one `uint` field.
-const MAX_MASKED_FIELDS: usize = 64;
+/// The most parameters one controlEnableMaskRecord has a bit for here: it is one `uint` field
+/// of whole bytes whose first bit is the first parameter's, and the value of a request parameter
+/// is a non-negative `i64`, so a mask of 8 bytes could not have that bit set.
+const MAX_MASKED_FIELDS: usize = 56;
 
 /// The number of bytes before a container's position 0 in the message (5.2).
 fn base(container: &Container) -> u64 {

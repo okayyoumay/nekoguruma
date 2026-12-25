@@ -614,7 +614,9 @@ same IR fields (same ids) as in the DID's services, one byte later.
   of one field has no mask.
 - **The record.** It follows the rules of a record that is sent (5.5), whatever `controls` lists,
   and holds no constant (`CSV_UNSUPPORTED`), no field named `control` or `mask` (`CSV_DUPLICATE`;
-  `did` is rejected in every record) and at most 64 fields (`CSV_UNSUPPORTED`). With `adjust` and
+  `did` is rejected in every record) and at most 56 fields (`CSV_UNSUPPORTED`): the mask is one
+  number, which the IR carries as a signed 64-bit value that must not be negative, so in a mask
+  of 8 bytes the bit of the first field could not be set. With `adjust` and
   a mask, no field is `terminated`, since the mask follows the record (`CSV_UNSUPPORTED`). So
   every field is whole bytes wide: a parameter narrower than a byte cannot be declared on its own.
 
@@ -712,7 +714,7 @@ default `byte_order` `big`, since constants are written big-endian; a constant w
 (`CSV_UNSUPPORTED`).
 
 The converter writes the constants, big-endian, into `Request.prefix` or
-`PositiveResponse.prefix`, after the generated constants of a DID or routine, and does not emit
+`PositiveResponse.prefix`, after the generated constants of a DID, routine or IO control service, and does not emit
 them as IR fields. Constants of a `did:` record go into the prefix of both the read response and
 the write request. The positions of the other fields are unaffected, since they count from the
 container's position 0 either way. The Starlark lowering builds a request's operand bytes as

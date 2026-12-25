@@ -12,8 +12,8 @@
 //! The write job is checked on the simulator's side too: the request trace shows the session, the
 //! seed, the key, the write and the read-back, and the ECU's state file holds the new coding.
 //!
-//! Two tests cancel a job through `POST /api/v1/jobs/{jobId}/cancel` (ADR-568): one that runs, and
-//! one that waits for on-site approval.
+//! Some tests cancel a job through `POST /api/v1/jobs/{jobId}/cancel` (ADR-568): one that runs, one
+//! that runs inside an uninterruptible section, and one that waits for on-site approval.
 //!
 //! A third test stops the server under the agent, as a restart does, and starts it again on the
 //! same port (design 5.3; ADR-520): the agent's reconnection waits and an acquisition job and a
@@ -42,9 +42,9 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use diag_ir::{Value, VmState};
+use diag_ir::{Op, Value, VmState};
 use ngr_server_harness::agent::{self, Layout};
-use ngr_server_harness::http::{document_name, post_job, put_document};
+use ngr_server_harness::http::{document_name, exchange, post_job, put_document};
 use ngr_server_harness::sim_worker;
 use server::Server;
 use server::config::Http;
@@ -57,6 +57,8 @@ use sim_ecu::persist::load_ecu_state;
 use crate::agent_connect::Agent;
 use crate::agent_register::ngr_agent_binary::cargo_artifact::{Artifact, build_artifact_isolated};
 use crate::agent_register::{AgentEnv, fingerprint, run, text};
+use crate::comm_log_uploads::raw_get;
+use crate::job_read;
 use crate::jobs::{add_user, login, password};
 use crate::redeem::{World, json};
 use crate::serving::Running;
@@ -158,6 +160,24 @@ impl Sim {
             .filter(|line| !line.starts_with("uds 3E"))
             .map(str::to_owned)
             .collect()
+    }
+
+    /// Has the ECU answer the next request that starts with `request` only after `pending`
+    /// response-pending answers, 300 ms apart. `name` is the control file's, which must be unused.
+    fn delay_answer(&self, name: &str, request: &[u8], pending: u32) {
+        let command = serde_json::json!({
+            "command": "inject_fault",
+            "request": request,
+            "fault": {"response_pending": {"count": pending, "interval_ms": 300}},
+        });
+        fictional_ecm::send(&self.control_dir(), name, &command.to_string());
+    }
+
+    /// Whether a worker has sent the request the trace writes as `line`.
+    fn sent(&self, line: &str) -> bool {
+        self.requests()
+            .iter()
+            .any(|sent| sent.eq_ignore_ascii_case(line))
     }
 
     /// The coding the ECU in the state file reads out now.
@@ -271,6 +291,16 @@ impl Lab {
             .stdout(Stdio::null())
             .stderr(stderr);
         Agent::leading_group(command.spawn().unwrap(), log)
+    }
+
+    /// [`Lab::start_agent`], then waits until the server holds its connection.
+    async fn connected_agent(&self, sim: &Sim) -> Agent {
+        let mut agent = self.start_agent(sim);
+        self.until("the agent to connect", &mut agent, || async {
+            self.is_connected().await
+        })
+        .await;
+        agent
     }
 
     /// Polls `ready` every 20 ms until it holds, panicking after [`LIMIT`] or when the agent
@@ -496,6 +526,17 @@ impl Lab {
         serde_json::from_slice(&stored).expect("the result is the job's final state")
     }
 
+    /// How many rows the job has for a `result` object, in any state of its upload.
+    async fn result_rows(&self, job: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM job_objects WHERE job_id = $1::uuid AND kind = 'result'",
+        )
+        .bind(job)
+        .fetch_one(&self.world.pool)
+        .await
+        .unwrap()
+    }
+
     async fn created_rows(&self, job: &str) -> String {
         self.world
             .sql(&format!(
@@ -687,11 +728,7 @@ async fn an_acquisition_job_and_a_write_job_created_through_the_web_api_run_on_t
         let reply = put_document(addr, &cookie, bytes).await;
         assert_eq!(reply.status / 100, 2, "{} {}", reply.head, reply.body);
     }
-    let mut agent = lab.start_agent(&sim);
-    lab.until("the agent to connect", &mut agent, || async {
-        lab.is_connected().await
-    })
-    .await;
+    let mut agent = lab.connected_agent(&sim).await;
 
     // The acquisition job reads the VIN and a DID the ECU does not know.
     let first = create(
@@ -807,11 +844,7 @@ async fn a_write_job_created_through_the_web_api_rolls_back_when_its_read_back_i
         "002",
         r#"{"command": "inject_fault", "fault": {"negative_response": {"nrc": "conditions_not_correct"}}, "request": [34, 1, 32], "occurrence": 2}"#,
     );
-    let mut agent = lab.start_agent(&sim);
-    lab.until("the agent to connect", &mut agent, || async {
-        lab.is_connected().await
-    })
-    .await;
+    let mut agent = lab.connected_agent(&sim).await;
 
     let job = create(
         &lab,
@@ -849,14 +882,7 @@ async fn a_write_job_created_through_the_web_api_rolls_back_when_its_read_back_i
     );
     assert_eq!(sim.coding(), CODING_BEFORE);
     // Only a completed run uploads its result (`crates/agent/src/intake.rs`).
-    let results: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM job_objects WHERE job_id = $1::uuid AND kind = 'result'",
-    )
-    .bind(&job)
-    .fetch_one(&lab.world.pool)
-    .await
-    .unwrap();
-    assert_eq!(results, 0);
+    assert_eq!(lab.result_rows(&job).await, 0);
     assert_eq!(lab.created_rows(&job).await, "1");
 
     let status = agent.stop().await;
@@ -899,17 +925,8 @@ async fn cancel_while_waiting_for_the_vin(acquisition: Vec<u8>) {
     assert_eq!(reply.status / 100, 2, "{} {}", reply.head, reply.body);
     // The read of the VIN is answered only after a few seconds of response-pending answers,
     // within which the cancel arrives.
-    fictional_ecm::send(
-        &sim.control_dir(),
-        "001",
-        r#"{"command": "inject_fault", "request": [34, 241, 144],
-            "fault": {"response_pending": {"count": 20, "interval_ms": 300}}}"#,
-    );
-    let mut agent = lab.start_agent(&sim);
-    lab.until("the agent to connect", &mut agent, || async {
-        lab.is_connected().await
-    })
-    .await;
+    sim.delay_answer("001", &[0x22, 0xF1, 0x90], 20);
+    let mut agent = lab.connected_agent(&sim).await;
     let job = create(
         &lab,
         &cookie,
@@ -918,11 +935,7 @@ async fn cancel_while_waiting_for_the_vin(acquisition: Vec<u8>) {
     )
     .await;
     lab.until("the run to wait for the VIN", &mut agent, || async {
-        lab.event_states(&job).await == ["received", "running"]
-            && sim
-                .requests()
-                .iter()
-                .any(|line| line.eq_ignore_ascii_case("uds 22 F190"))
+        lab.event_states(&job).await == ["received", "running"] && sim.sent("uds 22 F190")
     })
     .await;
 
@@ -936,14 +949,96 @@ async fn cancel_while_waiting_for_the_vin(acquisition: Vec<u8>) {
         ["received", "running", "cancelled"]
     );
     assert_eq!(sim.requests().len(), 1, "{:?}", sim.requests());
-    let results: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM job_objects WHERE job_id = $1::uuid AND kind = 'result'",
+    assert_eq!(lab.result_rows(&job).await, 0);
+
+    let status = agent.stop().await;
+    assert_eq!(status, Some(0), "{}", agent.log_text());
+    lab.finish().await;
+}
+
+/// A cancel that reaches the agent inside an uninterruptible section is held until the section
+/// ends (design 5.6, 8.10.1, ADR-330): the section's second read is still sent while the server
+/// has the job in `cancelRequested`, and the job then ends `cancelled` without the read after the
+/// section. Both reads of the section are kept pending by the ECU, so the cancel arrives during
+/// the first and the job is looked at during the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_inside_an_uninterruptible_section_ends_the_job_only_after_the_section() {
+    let sim = Sim::new().await;
+    let lab = Lab::new().await;
+    let addr = lab.addr();
+    let cookie = login(addr, "alice").await;
+    // Reads the VIN and the coding in the section, then a DID the ECU does not know after it.
+    let mut program = sim_worker::program();
+    program.code.truncate(2);
+    program.code.extend([
+        Op::PushBytes(2),
+        Op::ServiceRequest { service: 0x22 },
+        Op::PushBytes(1),
+        Op::ServiceRequest { service: 0x22 },
+    ]);
+    program.constants.push(vec![0x01, 0x20]);
+    program.sections = vec![diag_ir::Section {
+        start_pc: 0,
+        end_pc: 4,
+        interruptible: diag_ir::Interruptible::No,
+        idempotency: diag_ir::Idempotency::Safe,
+        expected_millis: 0,
+    }];
+    let acquisition = sim_worker::document(&program);
+    let reply = put_document(addr, &cookie, &acquisition).await;
+    assert_eq!(reply.status / 100, 2, "{} {}", reply.head, reply.body);
+    sim.delay_answer("001", &[0x22, 0xF1, 0x90], 20);
+    sim.delay_answer("002", &[0x22, 0x01, 0x20], 20);
+    // The agent's log says when it has the cancel.
+    sim.log_attempts();
+    let mut agent = lab.connected_agent(&sim).await;
+    let job = create(
+        &lab,
+        &cookie,
+        "acquire",
+        &request("acquire", &lab.agent_id, &acquisition),
     )
-    .bind(&job)
-    .fetch_one(&lab.world.pool)
-    .await
-    .unwrap();
-    assert_eq!(results, 0);
+    .await;
+    lab.until("the run to wait for the VIN", &mut agent, || async {
+        lab.event_states(&job).await == ["received", "running"] && sim.sent("uds 22 F190")
+    })
+    .await;
+
+    cancel(&lab, &cookie, &job).await;
+    let log = agent.log.clone();
+    lab.until("the agent to take the cancel", &mut agent, || async {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("the operator cancelled the job")
+    })
+    .await;
+    assert_eq!(
+        sim.requests(),
+        ["uds 22 F190"],
+        "the cancel reached the agent after the section's first read"
+    );
+
+    lab.until(
+        "the section's second read to be sent",
+        &mut agent,
+        || async { sim.sent("uds 22 0120") },
+    )
+    .await;
+    let read = exchange(addr, &raw_get(addr, &job_read::path(&job), Some(&cookie))).await;
+    assert_eq!(read.status, 200, "{} {}", read.head, read.body);
+    assert_eq!(json(&read)["state"], "cancelRequested", "{}", read.body);
+    assert_eq!(lab.event_states(&job).await, ["received", "running"]);
+
+    assert_eq!(
+        lab.until_failed(&job, &mut agent).await,
+        ("cancelled".to_owned(), String::new(), String::new())
+    );
+    assert_eq!(
+        lab.event_states(&job).await,
+        ["received", "running", "cancelled"]
+    );
+    assert_eq!(sim.requests(), ["uds 22 F190", "uds 22 0120"]);
+    assert_eq!(lab.result_rows(&job).await, 0);
 
     let status = agent.stop().await;
     assert_eq!(status, Some(0), "{}", agent.log_text());
@@ -967,11 +1062,7 @@ async fn a_job_waiting_for_on_site_approval_cancelled_through_the_web_api_ends_c
         .unwrap();
     // The agent's log says when the job waits.
     sim.log_attempts();
-    let mut agent = lab.start_agent(&sim);
-    lab.until("the agent to connect", &mut agent, || async {
-        lab.is_connected().await
-    })
-    .await;
+    let mut agent = lab.connected_agent(&sim).await;
     let job = create(
         &lab,
         &cookie,
@@ -1036,17 +1127,8 @@ async fn an_acquisition_job_goes_on_from_its_journal_when_the_agent_is_killed_an
     let reply = put_document(addr, &cookie, &acquisition).await;
     assert_eq!(reply.status / 100, 2, "{} {}", reply.head, reply.body);
     // The next read of the VIN gets a long run of response-pending answers.
-    fictional_ecm::send(
-        &sim.control_dir(),
-        "001",
-        r#"{"command": "inject_fault", "request": [34, 241, 144],
-            "fault": {"response_pending": {"count": 300, "interval_ms": 300}}}"#,
-    );
-    let mut agent = lab.start_agent(&sim);
-    lab.until("the agent to connect", &mut agent, || async {
-        lab.is_connected().await
-    })
-    .await;
+    sim.delay_answer("001", &[0x22, 0xF1, 0x90], 300);
+    let mut agent = lab.connected_agent(&sim).await;
     let job = create(
         &lab,
         &cookie,
@@ -1057,11 +1139,7 @@ async fn an_acquisition_job_goes_on_from_its_journal_when_the_agent_is_killed_an
     // The run has begun and is waiting for the VIN: the server has `running`, and the worker has
     // sent the read.
     lab.until("the run to wait for the VIN", &mut agent, || async {
-        lab.event_states(&job).await == ["received", "running"]
-            && sim
-                .requests()
-                .iter()
-                .any(|line| line.eq_ignore_ascii_case("uds 22 F190"))
+        lab.event_states(&job).await == ["received", "running"] && sim.sent("uds 22 F190")
     })
     .await;
     let state = lab.env.state.path();
@@ -1159,11 +1237,7 @@ async fn an_agent_comes_back_after_jittered_waits_and_its_jobs_cut_off_end_once(
 
     // The waits: three refused attempts, then the server is back for the fourth.
     sim.log_attempts();
-    let mut agent = lab.start_agent(&sim);
-    lab.until("the agent to connect", &mut agent, || async {
-        lab.is_connected().await
-    })
-    .await;
+    let mut agent = lab.connected_agent(&sim).await;
     let (stopped, stand_in) = lab.stop_server().await;
     lab.until("three refused attempts", &mut agent, || async {
         stand_in.arrivals().len() >= 3
@@ -1216,17 +1290,8 @@ async fn an_agent_comes_back_after_jittered_waits_and_its_jobs_cut_off_end_once(
     assert_eq!(agent.stop().await, Some(0), "{}", agent.log_text());
 
     // The acquisition: the ECU answers the VIN read pending for about 4.5 s.
-    fictional_ecm::send(
-        &sim.control_dir(),
-        "001",
-        r#"{"command": "inject_fault", "request": [34, 241, 144],
-            "fault": {"response_pending": {"count": 15, "interval_ms": 300}}}"#,
-    );
-    let mut agent = lab.start_agent(&sim);
-    lab.until("the agent to connect", &mut agent, || async {
-        lab.is_connected().await
-    })
-    .await;
+    sim.delay_answer("001", &[0x22, 0xF1, 0x90], 15);
+    let mut agent = lab.connected_agent(&sim).await;
     // A restart ends the operator's sessions.
     let cookie = login(addr, "alice").await;
     let first = create(
@@ -1237,8 +1302,7 @@ async fn an_agent_comes_back_after_jittered_waits_and_its_jobs_cut_off_end_once(
     )
     .await;
     lab.until("the run to wait for the VIN", &mut agent, || async {
-        lab.event_states(&first).await == ["received", "running"]
-            && sim.requests().iter().any(|line| line == "uds 22 F190")
+        lab.event_states(&first).await == ["received", "running"] && sim.sent("uds 22 F190")
     })
     .await;
     let (_, stand_in) = lab.stop_server().await;
@@ -1271,18 +1335,9 @@ async fn an_agent_comes_back_after_jittered_waits_and_its_jobs_cut_off_end_once(
         "002",
         r#"{"command": "set_gateway_authentication", "authenticated": true}"#,
     );
-    fictional_ecm::send(
-        &sim.control_dir(),
-        "003",
-        r#"{"command": "inject_fault", "request": [46, 1, 32],
-            "fault": {"response_pending": {"count": 15, "interval_ms": 300}}}"#,
-    );
+    sim.delay_answer("003", &[0x2E, 0x01, 0x20], 15);
     let before_write = sim.requests().len();
-    let mut agent = lab.start_agent(&sim);
-    lab.until("the agent to connect", &mut agent, || async {
-        lab.is_connected().await
-    })
-    .await;
+    let mut agent = lab.connected_agent(&sim).await;
     let cookie = login(addr, "alice").await;
     let second = create(
         &lab,
@@ -1353,17 +1408,8 @@ async fn an_acquisition_job_and_a_write_job_run_once_across_a_cut_and_a_slow_lin
     assert_ne!(server_port, lab.object_port());
 
     // The acquisition: the ECU answers the VIN read pending for about 4.5 s.
-    fictional_ecm::send(
-        &sim.control_dir(),
-        "001",
-        r#"{"command": "inject_fault", "request": [34, 241, 144],
-            "fault": {"response_pending": {"count": 15, "interval_ms": 300}}}"#,
-    );
-    let mut agent = lab.start_agent(&sim);
-    lab.until("the agent to connect", &mut agent, || async {
-        lab.is_connected().await
-    })
-    .await;
+    sim.delay_answer("001", &[0x22, 0xF1, 0x90], 15);
+    let mut agent = lab.connected_agent(&sim).await;
     sim.set_faults(slow);
     let first = create(
         &lab,
@@ -1373,8 +1419,7 @@ async fn an_acquisition_job_and_a_write_job_run_once_across_a_cut_and_a_slow_lin
     )
     .await;
     lab.until("the run to wait for the VIN", &mut agent, || async {
-        lab.event_states(&first).await == ["received", "running"]
-            && sim.requests().iter().any(|line| line == "uds 22 F190")
+        lab.event_states(&first).await == ["received", "running"] && sim.sent("uds 22 F190")
     })
     .await;
     sim.set_faults(&cut);
@@ -1409,12 +1454,7 @@ async fn an_acquisition_job_and_a_write_job_run_once_across_a_cut_and_a_slow_lin
         "002",
         r#"{"command": "set_gateway_authentication", "authenticated": true}"#,
     );
-    fictional_ecm::send(
-        &sim.control_dir(),
-        "003",
-        r#"{"command": "inject_fault", "request": [46, 1, 32],
-            "fault": {"response_pending": {"count": 15, "interval_ms": 300}}}"#,
-    );
+    sim.delay_answer("003", &[0x2E, 0x01, 0x20], 15);
     let before_write = sim.requests().len();
     sim.set_faults(slow);
     let second = create(

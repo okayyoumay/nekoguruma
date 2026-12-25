@@ -7,6 +7,8 @@ const EMPTY =
   'No agents are available to you. Ask an administrator to register one, or to add you to its ' +
   'allowed-user list.';
 
+// The page also holds the job form, whose messages these tests are not about.
+const agentList = (page: Page) => page.locator('ngr-agent-list');
 const refreshButton = (page: Page) => page.getByRole('button', { name: 'Refresh' });
 const rows = (page: Page) => page.getByRole('table', { name: 'Agents' }).getByRole('row');
 const listAnswer = (page: Page) =>
@@ -68,10 +70,9 @@ test('a failed read says so and can be tried again', async ({ page }) => {
   await page.goto('/');
   await signIn(page, USERNAME, PASSWORD);
 
-  await expect(page.getByRole('alert')).toHaveText([
-    '',
+  await expect(agentList(page).getByRole('alert')).toHaveText(
     'Loading the agents failed (HTTP status 503).',
-  ]);
+  );
   await page.getByRole('button', { name: 'Try again' }).click();
 
   await expect(rows(page)).toHaveCount(4);
@@ -83,6 +84,6 @@ test('an empty list says how to get an agent', async ({ page }) => {
   await page.goto('/');
   await signIn(page, USERNAME, PASSWORD);
 
-  await expect(page.getByRole('status')).toHaveText(EMPTY);
+  await expect(agentList(page).getByRole('status')).toHaveText(EMPTY);
   await expect(page.getByRole('table')).toHaveCount(0);
 });

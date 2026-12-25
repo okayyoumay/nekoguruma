@@ -1,7 +1,7 @@
 /**
  * The routes of the server's Web API that the UI calls (design 13.3; `api/openapi.yaml`: login,
- * logout, me, agents). The types are written by hand from the `Operator`, `LoginRequest` and
- * `Agent` schemas. Requests are same-origin, so the browser sends the session cookie and the `Origin` header.
+ * logout, me, agents, documents, jobs). The types are written by hand from the schemas of the same
+ * names. Requests are same-origin, so the browser sends the session cookie and the `Origin` header.
  */
 
 export type Role =
@@ -33,8 +33,73 @@ export interface Agent {
   mode: 'user' | 'device';
   allowRemote: boolean;
   preset: 'personal' | 'personalRemote' | 'shared';
-  /** The agent's stored capability report (design 9.5), which the UI does not read yet. */
+  /** The agent's stored capability report (design 9.5); read through `vcisOf`. */
   capabilities?: unknown;
+}
+
+/** A VCI of an agent's capability report. */
+export interface Vci {
+  vciId: string;
+  loadable: boolean;
+}
+
+/** The VCIs of the agent's capability report; none when there is no report to read. */
+export function vcisOf(agent: Agent): Vci[] {
+  const report = agent.capabilities as { vcis?: unknown } | undefined;
+  if (!Array.isArray(report?.vcis)) return [];
+  return (report.vcis as unknown[]).flatMap((entry) => {
+    const vci = entry as { vciId?: unknown; loadable?: unknown } | null;
+    return typeof vci?.vciId === 'string'
+      ? [{ vciId: vci.vciId, loadable: vci.loadable === true }]
+      : [];
+  });
+}
+
+/** A stored IR document (ADR-570). */
+export interface DocumentSummary {
+  digest: string;
+  variantName: string;
+  partNumbers: string[];
+  swVersions: string[];
+  actuatorTest: boolean;
+}
+
+export type JobState =
+  | 'received'
+  | 'precheck'
+  | 'ready'
+  | 'running'
+  | 'verifying'
+  | 'awaitingHmi'
+  | 'cancelRequested'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'expired'
+  | 'preconditionFailed'
+  | 'needsOnSiteRecovery';
+
+export interface Job {
+  jobId: string;
+  kind: string;
+  state: JobState;
+  progressPermille?: number;
+  failure?: { code: string; procedureCode?: string };
+}
+
+/** The body of `POST /api/v1/jobs` for the jobs the UI creates (acquisitions). */
+export interface AcquireRequest {
+  kind: 'acquire';
+  agentId: string;
+  vciId: string;
+  irDigests: string[];
+  vin?: string;
+}
+
+/** A request the server answered with a problem document (RFC 9457), or did not answer. */
+export interface Refusal extends Failure {
+  title: string | null;
+  code: string | null;
 }
 
 /** A request that got no usable answer. `status` is null when no response arrived. */
@@ -83,6 +148,24 @@ async function fromBody<Body, Result>(
 const signedIn = (response: Response): Promise<SignedIn | Failure> =>
   fromBody(response, (operator: Operator) => ({ kind: 'signedIn', operator }));
 
+/** The problem document of an error answer, as far as it can be read. */
+async function refused(response: Response | null): Promise<Refusal> {
+  const refusal: Refusal = {
+    kind: 'failed',
+    status: response?.status ?? null,
+    title: null,
+    code: null,
+  };
+  try {
+    const body = (await response?.json()) as { title?: unknown; code?: unknown } | undefined;
+    if (typeof body?.title === 'string') refusal.title = body.title;
+    if (typeof body?.code === 'string') refusal.code = body.code;
+  } catch {
+    // No problem document; the status says what is known.
+  }
+  return refusal;
+}
+
 /** What an answer other than 200 means to a route that needs a session. */
 function notAnswered(response: Response | null): { kind: 'signedOut' } | Failure {
   if (response?.status === 401) return { kind: 'signedOut' };
@@ -102,6 +185,95 @@ export async function agents(): Promise<AgentsResult> {
     return fromBody(response, (list: Agent[]) => ({ kind: 'listed', agents: list }));
   }
   return notAnswered(response);
+}
+
+/** The most document pages read, 200 documents each. */
+const DOCUMENT_PAGES = 5;
+
+export type DocumentsResult =
+  | { kind: 'listed'; documents: DocumentSummary[]; truncated: boolean }
+  | { kind: 'signedOut' }
+  | Refusal;
+
+/** The tenant's stored IR documents, up to `DOCUMENT_PAGES` pages of them. */
+export async function documents(): Promise<DocumentsResult> {
+  const listed: DocumentSummary[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < DOCUMENT_PAGES; page += 1) {
+    const query = new URLSearchParams({ limit: '200' });
+    if (cursor !== undefined) query.set('cursor', cursor);
+    const response = await send(`/api/v1/documents?${query}`);
+    if (response?.status === 401) return { kind: 'signedOut' };
+    if (response?.status !== 200) return refused(response);
+    const body = await fromBody(
+      response,
+      (body: { documents: DocumentSummary[]; nextCursor?: string }) => ({
+        kind: 'page' as const,
+        body,
+      }),
+    );
+    if (body.kind === 'failed') return { ...body, title: null, code: null };
+    listed.push(...body.body.documents);
+    cursor = body.body.nextCursor;
+    if (cursor === undefined) return { kind: 'listed', documents: listed, truncated: false };
+  }
+  return { kind: 'listed', documents: listed, truncated: true };
+}
+
+export type JobResponse = { kind: 'job'; job: Job } | { kind: 'signedOut' } | Refusal;
+
+/** The `Job` of an answer with the status `expected`. */
+async function jobOf(response: Response | null, expected: number): Promise<JobResponse> {
+  if (response?.status === 401) return { kind: 'signedOut' };
+  if (response?.status !== expected) return refused(response);
+  const body = await fromBody(response, (job: Job) => ({ kind: 'job' as const, job }));
+  return body.kind === 'failed' ? { ...body, title: null, code: null } : body;
+}
+
+/**
+ * Creates a job. A repeat with the same `idempotencyKey` and request answers the job the first
+ * one created, so a request whose answer was lost can be sent again (ADR-477).
+ */
+export async function createJob(
+  request: AcquireRequest,
+  idempotencyKey: string,
+): Promise<JobResponse> {
+  const response = await send('/api/v1/jobs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey },
+    body: JSON.stringify(request),
+  });
+  return jobOf(response, 202);
+}
+
+export async function job(jobId: string): Promise<JobResponse> {
+  return jobOf(await send(`/api/v1/jobs/${encodeURIComponent(jobId)}`), 200);
+}
+
+export async function cancelJob(jobId: string): Promise<JobResponse> {
+  const path = `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`;
+  return jobOf(await send(path, { method: 'POST' }), 202);
+}
+
+/** The path of a job's result, which the browser can also download from. */
+export const resultPath = (jobId: string): string =>
+  `/api/v1/jobs/${encodeURIComponent(jobId)}/result`;
+
+export type JobResultResponse =
+  | { kind: 'result'; text: string }
+  | { kind: 'signedOut' }
+  | Refusal;
+
+/** The text of a job's result, as the agent uploaded it (ADR-571). */
+export async function jobResult(jobId: string): Promise<JobResultResponse> {
+  const response = await send(resultPath(jobId));
+  if (response?.status === 401) return { kind: 'signedOut' };
+  if (response?.status !== 200) return refused(response);
+  try {
+    return { kind: 'result', text: await response.text() };
+  } catch {
+    return { kind: 'failed', status: response.status, title: null, code: null };
+  }
 }
 
 export async function login(request: LoginRequest): Promise<LoginResult> {
@@ -126,8 +298,9 @@ export async function logout(): Promise<LogoutResult> {
 }
 
 /** The message for a request that failed for a reason the view has no wording of its own for. */
-export function failureMessage(action: string, failure: Failure): string {
-  return failure.status === null
-    ? `${action} failed: the server could not be reached.`
-    : `${action} failed (HTTP status ${failure.status}).`;
+export function failureMessage(action: string, failure: Failure | Refusal): string {
+  if (failure.status === null) return `${action} failed: the server could not be reached.`;
+  const title = 'title' in failure && failure.title !== null ? `: ${failure.title}` : '';
+  const code = 'code' in failure && failure.code !== null ? `, ${failure.code}` : '';
+  return `${action} failed${title} (HTTP status ${failure.status}${code}).`;
 }

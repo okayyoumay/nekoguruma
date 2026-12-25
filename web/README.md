@@ -2,12 +2,17 @@
 
 The browser UI of Nekoguruma (design 9.6), built with TypeScript, [Lit](https://lit.dev/) and
 Vite. It signs a local operator in and out against the server's operator API
-(`api/openapi.yaml`: `/api/v1/login`, `/api/v1/logout`, `/api/v1/me`), and lists the operator's
-agents (`/api/v1/agents`), on the same origin. The server serves the built `dist/` directory at
-`/`.
+(`api/openapi.yaml`: `/api/v1/login`, `/api/v1/logout`, `/api/v1/me`), lists the operator's
+agents (`/api/v1/agents`), creates an acquisition job from a stored IR document
+(`/api/v1/documents`, `/api/v1/jobs`), follows or cancels it, and shows its result, all on the
+same origin. The server serves the built `dist/` directory at `/`.
+
+The URL fragment `#job=<id>` shows one job (`src/route.ts`), so that a reload finds it again.
 
 The agent list is read when it appears and when the user presses Refresh, never on a timer, so
-that an unattended screen does not keep the session alive (design 9.6).
+that an unattended screen does not keep the session alive (design 9.6). The job view does read
+its job every 2 seconds until the job has ended, but not while the page is hidden and not after
+15 minutes without user input, until Resume is pressed (`src/poller.ts`, ADR-573).
 
 ## Commands
 
@@ -45,7 +50,8 @@ PostgreSQL and object server, one test operator (role `worker`), one stored acqu
 a real agent with the simulators (online, its VCI `sim-vci` a simulated J2534 device with the
 fictional vehicle's ECM behind it) and three more test agents that are always offline (two list the
 operator as an allowed user) (ADR-572). The tests that create jobs for the one real agent run one
-at a time. You need:
+at a time. A test that needs a job which stays unfinished creates it for one of the offline
+agents, which the server never sends it to. You need:
 
 - PostgreSQL's server binaries, found as for the Rust tests (`NGR_TEST_PG_BIN` or `PATH`, among
   others; see the repository's `CLAUDE.md`)

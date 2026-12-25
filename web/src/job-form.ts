@@ -1,0 +1,233 @@
+import { css, html, LitElement, type PropertyValues, type TemplateResult } from 'lit';
+import { repeat } from 'lit/directives/repeat.js';
+
+import {
+  createJob,
+  documents,
+  failureMessage,
+  vcisOf,
+  type AcquireRequest,
+  type Agent,
+  type DocumentSummary,
+  type Refusal,
+} from './api.ts';
+import { controlStyles } from './styles.ts';
+
+function documentLabel(document: DocumentSummary): string {
+  const parts = document.partNumbers.join(', ') || 'no part number';
+  const software = document.swVersions.join(', ');
+  const version = software === '' ? '' : `, software ${software}`;
+  return `${document.variantName} (${parts}${version}) ${document.digest.slice(0, 8)}`;
+}
+
+/**
+ * The form that creates an acquisition job on an online agent's VCI from one stored IR document
+ * (design 9.6). `agents` is the list the agent list read. The documents are read when the form
+ * appears, and again on request. Fires `ngr-job-created` with the job's ID, and `ngr-signed-out`
+ * when the server answers that there is no session.
+ */
+class NgrJobForm extends LitElement {
+  static override styles = [
+    controlStyles,
+    css`
+      form {
+        display: grid;
+        gap: 0.5rem;
+        max-inline-size: 32rem;
+      }
+
+      select {
+        inline-size: 100%;
+      }
+
+      input:user-invalid,
+      select:user-invalid {
+        border-width: 0.1875rem;
+        border-style: dashed;
+      }
+
+      button {
+        justify-self: start;
+      }
+    `,
+  ];
+
+  static override properties = {
+    agents: { attribute: false },
+    agentId: { state: true },
+    listed: { state: true },
+    truncated: { state: true },
+    documentsFailure: { state: true },
+    pending: { state: true },
+    message: { state: true },
+  };
+
+  declare agents: Agent[];
+  /** The chosen agent, whose VCIs the next control offers. */
+  declare private agentId: string;
+  /** The documents a job of this form can name; null before they are read. */
+  declare private listed: DocumentSummary[] | null;
+  declare private truncated: boolean;
+  declare private documentsFailure: Refusal | null;
+  declare private pending: boolean;
+  declare private message: string;
+
+  /** The key of the last request that may have created a job without the answer arriving. */
+  private unanswered: { body: string; key: string } | null = null;
+
+  constructor() {
+    super();
+    this.agents = [];
+    this.agentId = '';
+    this.listed = null;
+    this.truncated = false;
+    this.documentsFailure = null;
+    this.pending = false;
+    this.message = '';
+  }
+
+  override connectedCallback(): void {
+    super.connectedCallback();
+    void this.loadDocuments();
+  }
+
+  override willUpdate(changed: PropertyValues): void {
+    const online = this.agents.some((agent) => agent.agentId === this.agentId && agent.online);
+    if (changed.has('agents') && !online) this.agentId = '';
+  }
+
+  private async loadDocuments(): Promise<void> {
+    this.documentsFailure = null;
+    const result = await documents();
+    if (!this.isConnected) return;
+    switch (result.kind) {
+      case 'listed':
+        // An acquisition may not name an actuator test's document (ADR-558).
+        this.listed = result.documents.filter((document) => !document.actuatorTest);
+        this.truncated = result.truncated;
+        break;
+      case 'signedOut':
+        this.dispatchEvent(new CustomEvent('ngr-signed-out'));
+        break;
+      case 'failed':
+        this.documentsFailure = result;
+        break;
+    }
+  }
+
+  private readonly onAgent = (event: Event): void => {
+    this.agentId = (event.target as HTMLSelectElement).value;
+  };
+
+  private readonly onSubmit = async (event: SubmitEvent): Promise<void> => {
+    event.preventDefault();
+    if (this.pending) return;
+    const form = new FormData(event.target as HTMLFormElement);
+    const value = (name: string): string => String(form.get(name) ?? '');
+    const vin = value('vin');
+    const request: AcquireRequest = {
+      kind: 'acquire',
+      agentId: value('agent'),
+      vciId: value('vci'),
+      irDigests: [value('document')],
+      ...(vin === '' ? {} : { vin }),
+    };
+    // A disabled option, which an agent that went offline now is, is left out of the form data.
+    if (request.agentId === '' || request.vciId === '') {
+      this.message = 'Choose an online agent and one of its VCIs.';
+      return;
+    }
+    const body = JSON.stringify(request);
+    const key = this.unanswered?.body === body ? this.unanswered.key : crypto.randomUUID();
+    this.pending = true;
+    this.message = '';
+    const result = await createJob(request, key);
+    this.pending = false;
+    if (result.kind === 'job') {
+      this.unanswered = null;
+      this.dispatchEvent(new CustomEvent<string>('ngr-job-created', { detail: result.job.jobId }));
+      return;
+    }
+    if (result.kind === 'signedOut') {
+      this.dispatchEvent(new CustomEvent('ngr-signed-out'));
+      return;
+    }
+    const lost = result.status === null || result.status >= 500 || result.status === 202;
+    this.unanswered = lost ? { body, key } : null;
+    this.message = failureMessage('Creating the job', result);
+  };
+
+  private documentsStatus(): string {
+    if (this.documentsFailure) return '';
+    if (this.listed === null) return 'Loading documents…';
+    if (this.truncated) return 'There are more documents than are offered here.';
+    return this.listed.length === 0 ? 'No document is stored for acquisitions.' : '';
+  }
+
+  override render(): TemplateResult {
+    const agent = this.agents.find(({ agentId }) => agentId === this.agentId);
+    return html`
+      <h2 id="title">New acquisition job</h2>
+      <form method="post" aria-labelledby="title" @submit=${this.onSubmit}>
+        <label for="agent">Agent</label>
+        <select id="agent" name="agent" required @change=${this.onAgent}>
+          <option value="">Choose an online agent</option>
+          ${repeat(
+            this.agents,
+            ({ agentId }) => agentId,
+            ({ agentId, displayName, online }) =>
+              html`<option value=${agentId} ?disabled=${!online}>
+                ${displayName}${online ? '' : ' (offline)'}
+              </option>`,
+          )}
+        </select>
+        <label for="vci">VCI</label>
+        <select id="vci" name="vci" required>
+          <option value="">Choose a VCI</option>
+          ${repeat(
+            agent ? vcisOf(agent) : [],
+            ({ vciId }) => `${this.agentId} ${vciId}`,
+            ({ vciId, loadable }) =>
+              html`<option value=${vciId} ?disabled=${!loadable}>
+                ${vciId}${loadable ? '' : ' (not loadable)'}
+              </option>`,
+          )}
+        </select>
+        <label for="document">IR document</label>
+        <select id="document" name="document" required>
+          <option value="">Choose a document</option>
+          ${repeat(
+            this.listed ?? [],
+            ({ digest }) => digest,
+            (document) =>
+              html`<option value=${document.digest}>${documentLabel(document)}</option>`,
+          )}
+        </select>
+        <p role="status">${this.documentsStatus()}</p>
+        <p class="error" role="alert">
+          ${this.documentsFailure
+            ? failureMessage('Loading the documents', this.documentsFailure)
+            : ''}
+        </p>
+        <button type="button" @click=${() => void this.loadDocuments()}>Reload documents</button>
+        <label for="vin">VIN (optional)</label>
+        <input
+          id="vin"
+          name="vin"
+          type="text"
+          maxlength="17"
+          pattern="[A-HJ-NPR-Z0-9]{17}"
+          title="17 digits and upper-case letters other than I, O and Q"
+          autocomplete="off"
+          autocapitalize="characters"
+          autocorrect="off"
+          spellcheck="false"
+        />
+        <p class="error" role="alert">${this.message}</p>
+        <button type="submit" aria-disabled=${this.pending ? 'true' : 'false'}>Create job</button>
+      </form>
+    `;
+  }
+}
+
+customElements.define('ngr-job-form', NgrJobForm);

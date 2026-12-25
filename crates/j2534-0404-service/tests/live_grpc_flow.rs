@@ -14,8 +14,8 @@
 //!
 //! # This test is not part of the automated suite
 //!
-//! It is skipped unless `J2534_LIVE_SERVICE_TEST=1` is set, and further
-//! requires selecting a connection target at runtime via one of:
+//! It is `#[ignore]`d, so it runs only when asked for with `--ignored`, and
+//! then requires selecting a connection target at runtime via one of:
 //!
 //! - `J2534_DLL_PATH` — a filesystem path to a real vendor J2534 DLL/`.so`.
 //!   The test writes a temporary registration definition naming it (the
@@ -28,7 +28,8 @@
 //!   registration definition on Linux), used as-is with no override. Ignored if
 //!   `J2534_DLL_PATH` is also set.
 //!
-//! If neither is set the test is skipped even when the opt-in flag is on.
+//! If neither is set the test fails. It also fails when either request gets no
+//! response, so a run that passes has talked to the configured ECU.
 //!
 //! # Scope
 //!
@@ -59,9 +60,8 @@
 //! # Example invocation
 //!
 //! ```sh
-//! J2534_LIVE_SERVICE_TEST=1 \
 //! J2534_DLL_PATH="C:\Program Files\Drew Technologies\J2534\op20pt32.dll" \
-//! cargo test -p j2534-0404-service --test live_grpc_flow -- --nocapture
+//! cargo test -p j2534-0404-service --test live_grpc_flow -- --ignored --nocapture
 //! ```
 //!
 //! Defaults target ECU #1 on UDS-on-CAN (`ISO_14229_3_on_ISO_15765_2`) with a
@@ -107,12 +107,6 @@ use vci_service_interface::{
 use vci_service_launcher::vci_server::VciServer;
 
 use j2534_0404_service::service::J2534Service;
-
-fn env_flag(name: &str) -> bool {
-    std::env::var(name)
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
 
 fn env_string(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
@@ -177,7 +171,7 @@ async fn comparam_object_id(
 
 /// Resolves the connection target from the environment into a `library_name`
 /// for the service startup argument. Returns `None` when nothing is
-/// configured (the caller should skip the test in that case).
+/// configured (the caller fails the test in that case).
 #[allow(
     unsafe_code,
     reason = "`std::env::set_var`/`remove_var` are unsafe (edition 2024) and have no safe form; the calls exist only in debug builds (ADR-502)"
@@ -222,8 +216,7 @@ fn resolve_library_name() -> Option<String> {
         println!("target: J2534_DLL_PATH={dll_path:?} (via temporary registration definition)");
         return Some("live-target".to_string());
     }
-    // Fail loudly rather than silently falling through to the name mode (or
-    // skipping) when the caller asked for a mode this profile cannot honor.
+    // Fail loudly rather than silently falling through to the name mode when the caller asked for a mode this profile cannot honor.
     #[cfg(not(debug_assertions))]
     if std::env::var("J2534_DLL_PATH").is_ok() {
         panic!(
@@ -321,19 +314,12 @@ async fn wait_for_send_recv_response(
 
 #[tokio::test]
 #[serial_test::serial]
+#[ignore = "needs a J2534 device on a vehicle; run by hand with `--ignored` (module docs)"]
 async fn manual_typical_grpc_flow_against_real_device() {
-    if !env_flag("J2534_LIVE_SERVICE_TEST") {
-        eprintln!("skipping: set J2534_LIVE_SERVICE_TEST=1 to run this manual test");
-        return;
-    }
-    let Some(library_name) = resolve_library_name() else {
-        eprintln!(
-            "skipping: set J2534_DLL_PATH (a vendor DLL/.so path) or \
-             J2534_LIVE_LIBRARY_NAME (an already-registered library name) \
-             to select the connection target"
-        );
-        return;
-    };
+    let library_name = resolve_library_name().expect(
+        "set J2534_DLL_PATH (a vendor DLL/.so path) or J2534_LIVE_LIBRARY_NAME (an \
+         already-registered library name) to select the connection target",
+    );
 
     let protocol_name = env_string("J2534_LIVE_PROTOCOL_NAME", "ISO_14229_3_on_ISO_15765_2"); // UDS on CAN
     let bus_type_name = env_string("J2534_LIVE_BUS_TYPE_NAME", "ISO_11898_2_DWCAN");
@@ -722,10 +708,10 @@ async fn manual_typical_grpc_flow_against_real_device() {
 
     match wait_for_send_recv_response(&mut events, response_timeout_ms + 500).await {
         Some(bytes) => println!("ECU response received: {bytes:02x?}"),
-        None => println!(
-            "WARNING: no response received within {response_timeout_ms} ms \
-             (this can be expected if the configured ECU/address is not present \
-             on this vehicle — check J2534_LIVE_PHYS_REQ_ID / J2534_LIVE_RESP_ID)"
+        None => panic!(
+            "no response received within {response_timeout_ms} ms: the configured ECU or \
+             address is not present on this vehicle (check J2534_LIVE_PHYS_REQ_ID / \
+             J2534_LIVE_RESP_ID / J2534_LIVE_FUNC_REQ_ID)"
         ),
     }
 
@@ -764,10 +750,10 @@ async fn manual_typical_grpc_flow_against_real_device() {
 
     match wait_for_send_recv_response(&mut events, response_timeout_ms + 500).await {
         Some(bytes) => println!("ECU response received: {bytes:02x?}"),
-        None => println!(
-            "WARNING: no response received within {response_timeout_ms} ms \
-             (this can be expected if the configured ECU/address is not present \
-             on this vehicle — check J2534_LIVE_PHYS_REQ_ID / J2534_LIVE_RESP_ID)"
+        None => panic!(
+            "no response received within {response_timeout_ms} ms: the configured ECU or \
+             address is not present on this vehicle (check J2534_LIVE_PHYS_REQ_ID / \
+             J2534_LIVE_RESP_ID / J2534_LIVE_FUNC_REQ_ID)"
         ),
     }
 

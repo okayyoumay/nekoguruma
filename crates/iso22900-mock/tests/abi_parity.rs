@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
 
-use iso22900_sys::bindings::{DPduApiSys, T_PDU_IT, UNUM32};
+use iso22900_sys::bindings::DPduApiSys;
 
 /// The type of the `DPduApiSys` field that `field` reads.
 fn field_type<F>(_field: fn(&DPduApiSys) -> F) -> PhantomData<F> {
@@ -87,26 +87,11 @@ fn every_exported_function_matches_its_binding() {
         PDUModuleConnect,
         PDUModuleDisconnect,
         PDUGetTimestamp,
+        PDUIoCtl,
     );
     let listed: BTreeSet<&str> = checked.iter().copied().collect();
     assert_eq!(listed.len(), checked.len(), "a name is listed twice");
-    // Every function the header declares is checked, `PDUIoCtl` by the next
-    // test, so a new entry point cannot be left out.
-    let mut covered = listed;
-    covered.insert("PDUIoCtl");
-    assert_eq!(covered, header_functions());
-}
-
-/// `PDUIoCtl` is the one export that differs from its binding: the header
-/// (`crates/iso22900-sys/src/bindings/d_pdu_api_func.h`), and so the
-/// bindings, declare the IOCTL command ID as `UNUM32`, while the mock takes
-/// it as `T_PDU_IT`. Both are 32-bit integers (`T_PDU_IT` is a
-/// `repr(transparent)` wrapper), so the call still passes the same value the
-/// same way; this test pins that, until the mock's parameter type matches the
-/// binding and `PDUIoCtl` can join the list above.
-#[test]
-fn pdu_ioctl_differs_only_in_a_same_layout_command_id_type() {
-    use std::mem::{align_of, size_of};
-    assert_eq!(size_of::<T_PDU_IT>(), size_of::<UNUM32>());
-    assert_eq!(align_of::<T_PDU_IT>(), align_of::<UNUM32>());
+    // Every function the header declares is checked, so a new entry point
+    // cannot be left out.
+    assert_eq!(listed, header_functions());
 }

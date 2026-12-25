@@ -434,15 +434,18 @@ mod tests {
         );
     }
 
-    // K6. Runs only as root: a chown to another account needs it, so under an ordinary account
-    // (and in the CI runner's) the test returns at once; the same owner rule is judged on
-    // synthetic metadata for the object server's binary in `object_server.rs`.
+    // K6. Needs root, since a chown to another account does, so it is ignored and run by hand as
+    // root. The owner rule it relies on is judged on synthetic metadata in `fs_guard`'s tests,
+    // which CI runs.
     #[cfg(unix)]
     #[test]
+    #[ignore = "needs root to give a file to another account; run as root with `--run-ignored=only`"]
     fn a_file_or_directory_of_another_account_is_refused() {
-        if crate::fs_guard::euid() != 0 {
-            return; // chown to another account needs root
-        }
+        assert_eq!(
+            crate::fs_guard::euid(),
+            0,
+            "this test gives files to another account, which needs root"
+        );
         let other = 4_242_424;
         let dir = tempfile::tempdir().unwrap();
         Credentials::load_or_create(dir.path()).unwrap();

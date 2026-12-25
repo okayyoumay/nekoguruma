@@ -17,7 +17,7 @@ use std::ptr::{self, NonNull};
 use std::sync::Mutex;
 
 use iso22900_mock::{PDUDestroyItem, PDUIoCtl};
-use iso22900_sys::bindings::{E_PDU_ERROR, E_PDU_IT, PDU_DATA_ITEM, PDU_ITEM};
+use iso22900_sys::bindings::{E_PDU_ERROR, E_PDU_IT, PDU_DATA_ITEM, PDU_ITEM, UNUM32};
 
 /// What the tracking allocator saw while it was on.
 #[derive(Default)]
@@ -111,7 +111,7 @@ fn run(id: E_PDU_IT, input: Option<E_PDU_IT>) -> Outcome {
     TRACKING.with(|t| t.set(true));
     // SAFETY: `input_ptr` is null or points to the live `input_item`, and `output` is a live
     // local valid for one pointer write.
-    let ioctl = unsafe { PDUIoCtl(1001, 3001, id, input_ptr, &mut output) };
+    let ioctl = unsafe { PDUIoCtl(1001, 3001, id.0 as UNUM32, input_ptr, &mut output) };
     // An output counts only when the call succeeded and stored a pointer; a refusal leaves it
     // null, which the refusal tests check through `output_type`.
     let stored = NonNull::new(output);

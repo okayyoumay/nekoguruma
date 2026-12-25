@@ -1398,10 +1398,13 @@ mod foreign_files {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs root to give a file to another account; run as root with `--run-ignored=only`"]
     async fn a_staging_file_of_another_account_is_refused() {
-        if fs_guard::euid() != 0 {
-            return; // chown to another account needs root
-        }
+        assert_eq!(
+            fs_guard::euid(),
+            0,
+            "this test gives files to another account, which needs root"
+        );
         let root = tempfile::tempdir().unwrap();
         let store = open_at(&root);
         let key = store.begin().await.unwrap();

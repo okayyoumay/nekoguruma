@@ -2992,13 +2992,13 @@ J2534-1 reserves `0x10000`-`0xFFFFFFFF` as tool-manufacturer-specific for both `
 
 ### Layer 2 Integration Tests
 
-Set `J2534_DLL_PATH` to the target DLL path. Tests auto-skip when the variable is unset.
+These tests need a real J2534 device, so they are `#[ignore]`d and CI never runs them. Run them by hand with `J2534_DLL_PATH` set to the target DLL path, e.g. `cargo test -p j2534-0404 --test live_channel -- --ignored`; a test run without the variable fails rather than passing.
 
 | Test File | Required Env Vars | Coverage |
 |-----------|-------------------|---------|
 | `tests/live_smoke.rs` | `J2534_DLL_PATH` | DLL load, device open, version read |
-| `tests/live_channel.rs` | `J2534_DLL_PATH`, `J2534_RUN_CHANNEL_TEST=1` | Full connect → read/write → disconnect cycle |
-| `tests/live_iso15765.rs` | `J2534_DLL_PATH`, `J2534_RUN_ISO15765_TEST=1` | ISO-TP helper frame build and send |
+| `tests/live_channel.rs` | `J2534_DLL_PATH` | Full connect → read/write → disconnect cycle |
+| `tests/live_iso15765.rs` | `J2534_DLL_PATH` | ISO-TP helper frame build and send |
 
 **Optional configuration for `live_channel.rs`:**
 
@@ -3038,13 +3038,12 @@ The suite's `cop_ctrl_cycles.rs` module pins the `PDU_COP_CTRL_DATA` cycle seman
 
 ### Layer 3 — Manual Live gRPC Integration Test
 
-`j2534-0404-service/tests/live_grpc_flow.rs` drives the full "Typical gRPC Client Flow" (§11 below) against a **real** J2534 device and vehicle, through the actual gRPC surface (`VciServiceClient` → `J2534Service`), rather than against `j2534-0404-mock`. It is opt-in and excluded from normal/CI runs: it no-ops unless `J2534_LIVE_SERVICE_TEST=1` is set, and further requires a connection target via `J2534_DLL_PATH` (writes a temporary registration definition naming it and points `NGR_J2534_DEFINITION_DIR` at it, the same mechanism as the `grpc_mock` suite; debug builds only, since that override is compiled out of release builds — ADR-282) or `J2534_LIVE_LIBRARY_NAME` (an already-registered library name; works in both profiles).
+`j2534-0404-service/tests/live_grpc_flow.rs` drives the full "Typical gRPC Client Flow" (§11 below) against a **real** J2534 device and vehicle, through the actual gRPC surface (`VciServiceClient` → `J2534Service`), rather than against `j2534-0404-mock`. It is `#[ignore]`d, so normal and CI runs leave it out and it runs only with `--ignored`; it then requires a connection target via `J2534_DLL_PATH` (writes a temporary registration definition naming it and points `NGR_J2534_DEFINITION_DIR` at it, the same mechanism as the `grpc_mock` suite; debug builds only, since that override is compiled out of release builds — ADR-282) or `J2534_LIVE_LIBRARY_NAME` (an already-registered library name; works in both profiles).
 
 Primarily targets CAN-family protocols, since its `SetUniqueRespIdTable` addressing uses `CP_CanFuncReqId`/`CP_CanPhysReqId`/`CP_CanRespUSDTId`, which are `PDU_PC_UNIQUE_ID`-class only for the CAN protocol family (ADR-042). K-line (ISO9141/ISO14230) is also driven, with reduced coverage: each `SetComParam` call that uses a CAN-class ComParam falls back to the equivalent KWP-class one (`CP_FuncReqTargetAddr`, `CP_PhysReqTargetAddr` — ADR-050/ADR-054) when the CAN-class call is rejected, so the same flow drives either family given the right `J2534_LIVE_*` overrides below. `SetUniqueRespIdTable`'s `CP_CanRespUSDTId` has no KWP fallback in this harness, so a K-line `SetUniqueRespIdTable` call is rejected and the harness leaves the table empty (no-table "deliver unconditionally" mode) rather than installing a `CP_EcuRespSourceAddress`-only entry. As of [ADR-203](adr/ADR-203-kwp-j1850-source-address-rx-routing.md), `events_rx_routing.rs::route_frame` RX routing DOES have a real matching tier for `CP_EcuRespSourceAddress` on KWP (ISO9141/ISO14230) and J1850 (VPW/PWM), in addition to `CP_CanRespUSDTId`/`CP_CanRespUUDTId`/`CP_J1939SourceAddress` — before that ADR, `build_cll_rx_entries` unconditionally filtered a `CP_EcuRespSourceAddress`-only entry out of `unique_resp_ids` entirely (so RX routing fell back to the same no-table wildcard delivery either way, and such an entry could never cause a drop); now such an entry is retained and routed for real on a KWP/J1850 CLL, restricting delivery to frames whose source address matches. This harness still leaves the table empty on a K-line rejection rather than installing an SA-keyed entry — a simplification (the no-table wildcard already exercises the flow end-to-end without needing to know the target ECU's real K-line source address up front), not a workaround for a routing gap that no longer exists. TX addressing is unaffected, since it falls back to `CP_PhysReqTargetAddr` when no table entry sets `CP_EcuRespSourceAddress`. SCI still uses different addressing ComParams and is not covered.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `J2534_LIVE_SERVICE_TEST` | (unset = skip) | Opt-in flag; must be `1`/`true` to run |
 | `J2534_DLL_PATH` | — | Vendor DLL/`.so` path (config override target; debug builds only, ADR-073) |
 | `J2534_LIVE_LIBRARY_NAME` | — | Pre-registered library name (used as-is if `J2534_DLL_PATH` unset) |
 | `J2534_LIVE_PROTOCOL_NAME` | `ISO_14229_3_on_ISO_15765_2` | Protocol name passed to `GetResourceIds` |
@@ -3064,8 +3063,8 @@ Primarily targets CAN-family protocols, since its `SetUniqueRespIdTable` address
 Defaults target ECU #1 on UDS-on-CAN (`ISO_14229_3_on_ISO_15765_2`): the run first sends a functionally addressed, legislated OBD-II request (`CP_RequestAddrMode` set to functional, `temp_param_update = 1`, default CAN ID `0x7DF`, Mode 1 PID 0), which runs unmodified against nearly any OBD-II-legislated vehicle, then a physically addressed UDS `ReadDataByIdentifier` request for DID `0xF190`/VIN (request `0x7E0`, response `0x7E8`), which requires UDS support on the target ECU — override `J2534_LIVE_REQUEST_DATA`/`J2534_LIVE_PROTOCOL_NAME` for a legacy-OBD-only ECU:
 
 ```sh
-J2534_LIVE_SERVICE_TEST=1 J2534_DLL_PATH=/path/to/vendor.dll \
-cargo test -p j2534-0404-service --test live_grpc_flow -- --nocapture
+J2534_DLL_PATH=/path/to/vendor.dll \
+cargo test -p j2534-0404-service --test live_grpc_flow -- --ignored --nocapture
 ```
 
 ---

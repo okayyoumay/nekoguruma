@@ -46,18 +46,10 @@ fn parse_data_bytes_env(name: &str) -> Result<Vec<u8>, String> {
 }
 
 #[test]
+#[ignore = "needs a J2534 device and J2534_DLL_PATH; run by hand with `--ignored`"]
 fn open_connect_write_read_with_env_configuration() {
-    let enabled = std::env::var("J2534_RUN_CHANNEL_TEST")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    if !enabled {
-        return;
-    }
-
-    let dll_path = match std::env::var("J2534_DLL_PATH") {
-        Ok(path) => path,
-        Err(_) => return,
-    };
+    let dll_path = std::env::var("J2534_DLL_PATH")
+        .expect("J2534_DLL_PATH must name the vendor J2534 library this test loads");
 
     let protocol_id = parse_u32_env("J2534_PROTOCOL_ID", j2534_0404::ISO15765)
         .expect("J2534_PROTOCOL_ID must be a valid u32 (decimal or 0x-prefixed hex)");

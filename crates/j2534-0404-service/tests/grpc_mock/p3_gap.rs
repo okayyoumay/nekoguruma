@@ -668,16 +668,10 @@ async fn tester_present_reqrsp_live_flip_takes_effect_on_next_due_send() {
         .await
         .expect("start_com_primitive(CoptUpdateparam) should succeed");
 
-    // ResolvedTesterPresent::same_wire_behavior excludes expects_response, so
-    // this CoptUpdateparam must not have re-armed/resent tester-present --
-    // written_count must be unchanged immediately after the call returns (a
-    // re-arm's own send happens synchronously, before CoptUpdateparam
-    // completes, same as every other arm/re-arm site in this service).
-    assert_eq!(
-        server.backdoor.written_count(MOCK_CHANNEL_ID),
-        3,
-        "a CP_TesterPresentReqRsp-only CoptUpdateparam must not re-arm/resend tester-present"
-    );
+    // That this CoptUpdateparam does not re-arm/resend tester-present is
+    // checked by `tester_present_reqrsp_due_snapshot_reads_live_not_frozen_resolved`
+    // below: at this CLL's 50ms cadence a due send cannot be told from a
+    // re-arm's send once the update has run.
 
     // The very next due-triggered send may straddle the flip (a race by
     // construction, per the design brief) -- wait for it, but assert nothing
@@ -802,7 +796,7 @@ async fn tester_present_reqrsp_due_snapshot_reads_live_not_frozen_resolved() {
     // (not via promote_via_update_param's own settling sleep), well ahead of
     // the 500ms CP_TesterPresentTime interval elapsing again.
     set_com_param_unum32(&mut client, cll_handle, CP_TESTER_PRESENT_REQ_RSP, 1).await;
-    client
+    let update = client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
             cll_handle: Some(cll_handle),
@@ -811,10 +805,17 @@ async fn tester_present_reqrsp_due_snapshot_reads_live_not_frozen_resolved() {
             cop_ctrl_data: None,
         })
         .await
-        .expect("start_com_primitive(CoptUpdateparam) should succeed");
+        .expect("start_com_primitive(CoptUpdateparam) should succeed")
+        .into_inner()
+        .cop_handle
+        .expect("start_com_primitive should return the COP handle");
 
     // same_wire_behavior excludes expects_response, so this CoptUpdateparam
-    // must not have re-armed/resent tester-present.
+    // must not have re-armed/resent tester-present. The poll task runs the
+    // update after the RPC returns, and a re-arm sends before the update
+    // finishes, so the count is read once it has finished: still well inside
+    // the 500ms CP_TesterPresentTime interval, before the next due send.
+    wait_for_cop_finished(&mut client, update).await;
     assert_eq!(
         server.backdoor.written_count(MOCK_CHANNEL_ID),
         2,

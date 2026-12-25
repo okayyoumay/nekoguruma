@@ -14,6 +14,9 @@ struct Fake<'a> {
     last_request: Instant,
     sent: Vec<Vec<u8>>,
     events: Vec<&'static str>,
+    /// When each request was taken and each message sent, in order.
+    taken_at: Vec<Instant>,
+    sent_at: Vec<Instant>,
     saved_at_send: Vec<Option<Session>>,
     state: Option<PathBuf>,
     stop: &'a AtomicBool,
@@ -27,6 +30,8 @@ impl<'a> Fake<'a> {
             last_request: Instant::now(),
             sent: Vec::new(),
             events: Vec::new(),
+            taken_at: Vec::new(),
+            sent_at: Vec::new(),
             saved_at_send: Vec::new(),
             state: state.map(Path::to_path_buf),
             stop,
@@ -39,6 +44,7 @@ impl Transport for Fake<'_> {
         if let Some(next) = self.requests.pop_front() {
             self.events.push("request");
             self.last_request = Instant::now();
+            self.taken_at.push(self.last_request);
             return Ok(Some(next));
         }
         if self.last_request.elapsed() < self.linger {
@@ -50,6 +56,7 @@ impl Transport for Fake<'_> {
     }
 
     fn send(&mut self, message: &[u8]) -> io::Result<()> {
+        self.sent_at.push(Instant::now());
         self.sent.push(message.to_vec());
         self.events.push("send");
         let session = self
@@ -78,12 +85,37 @@ fn serve_lingering(
     requests: &[(Addressing, &[u8])],
     linger: Duration,
 ) -> (Vec<Vec<u8>>, Vec<&'static str>) {
+    let (sent, events, _) = serve_timed(config, state, requests, linger);
+    (sent, events)
+}
+
+/// As [`serve_lingering`], and also returns, for each message sent, how long after the request
+/// taken last before it it went out.
+fn serve_timed(
+    config: Option<&Path>,
+    state: Option<&Path>,
+    requests: &[(Addressing, &[u8])],
+    linger: Duration,
+) -> (Vec<Vec<u8>>, Vec<&'static str>, Vec<Duration>) {
     let stop = AtomicBool::new(false);
     let mut station = Station::start(config, state).expect("the station should start");
     let mut fake = Fake::new(&stop, state, requests);
     fake.linger = linger;
     station.run(&mut fake, &stop).expect("the run should end");
-    (fake.sent, fake.events)
+    let after_request = fake
+        .sent_at
+        .iter()
+        .map(|sent| {
+            let taken = fake
+                .taken_at
+                .iter()
+                .rev()
+                .find(|taken| *taken <= sent)
+                .expect("a message is sent only after a request was taken");
+            sent.duration_since(*taken)
+        })
+        .collect();
+    (fake.sent, fake.events, after_request)
 }
 
 fn write_config(dir: &Path, config: &EcuConfig) -> PathBuf {
@@ -144,15 +176,19 @@ fn a_response_waits_for_the_delay_the_ecu_gives() {
             ..default_ecu_config()
         },
     );
-    let started = Instant::now();
-    let (sent, _) = serve_lingering(
+    let (sent, _, after_request) = serve_timed(
         Some(&config),
         None,
         &[(PHYSICAL, &READ_VIN)],
         Duration::from_millis(400),
     );
     assert_eq!(sent.len(), 1);
-    assert!(started.elapsed() >= Duration::from_millis(120));
+    // Measured from the request to the send, not over the whole run, which the fake transport
+    // keeps going for its linger whether the response waited or not.
+    assert!(
+        after_request[0] >= Duration::from_millis(120),
+        "{after_request:?}"
+    );
 }
 
 #[test]

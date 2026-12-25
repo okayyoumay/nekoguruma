@@ -210,13 +210,20 @@ pub(crate) fn open_private(path: &Path) -> Result<Option<File>, FileFault> {
 #[cfg(unix)]
 fn check_private_meta(meta: &std::fs::Metadata) -> Result<(), FileFault> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    if !meta.is_file() {
+    check_private_parts(meta.is_file(), meta.uid(), meta.permissions().mode())
+}
+
+/// The decision of [`check_private_meta`] on what the metadata says, so that a test can judge an
+/// owner it cannot create.
+#[cfg(unix)]
+fn check_private_parts(is_file: bool, uid: u32, mode: u32) -> Result<(), FileFault> {
+    if !is_file {
         return Err(FileFault::NotRegular);
     }
-    if meta.uid() != euid() {
+    if uid != euid() {
         return Err(FileFault::NotOwned);
     }
-    if meta.permissions().mode() & 0o077 != 0 {
+    if mode & 0o077 != 0 {
         return Err(FileFault::TooOpen);
     }
     Ok(())
@@ -291,5 +298,45 @@ pub(crate) fn create_by_link(
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(error) => Err(LinkFault::Io { op: "link", error }),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_private_file_is_a_regular_file_of_the_servers_account_with_no_group_or_other_bit() {
+        let me = euid();
+        let other = me.wrapping_add(1);
+        assert_eq!(check_private_parts(true, me, 0o100_600), Ok(()));
+        assert_eq!(check_private_parts(true, me, 0o100_400), Ok(()));
+        assert_eq!(
+            check_private_parts(true, other, 0o100_600),
+            Err(FileFault::NotOwned)
+        );
+        // Unlike a directory, a file of root's is not the server's own unless the server is root.
+        if me != 0 {
+            assert_eq!(
+                check_private_parts(true, 0, 0o100_600),
+                Err(FileFault::NotOwned)
+            );
+        }
+        for bit in [0o040, 0o020, 0o010, 0o004, 0o002, 0o001] {
+            assert_eq!(
+                check_private_parts(true, me, 0o100_600 | bit),
+                Err(FileFault::TooOpen),
+                "mode bit {bit:o}"
+            );
+        }
+        assert_eq!(
+            check_private_parts(false, me, 0o040_700),
+            Err(FileFault::NotRegular)
+        );
+        // The owner is judged before the mode: another account's file is not "too open".
+        assert_eq!(
+            check_private_parts(true, other, 0o100_644),
+            Err(FileFault::NotOwned)
+        );
     }
 }

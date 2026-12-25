@@ -699,10 +699,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "needs root to give a file to another account; run as root with `--run-ignored=only`"]
     fn a_file_or_directory_of_another_account_is_refused() {
-        if euid() != 0 {
-            return; // chown to another account needs root
-        }
+        assert_eq!(
+            euid(),
+            0,
+            "this test gives files to another account, which needs root"
+        );
         let other = 4_242_424;
         let dir = tempfile::tempdir().unwrap();
         let path = key_path(&dir);

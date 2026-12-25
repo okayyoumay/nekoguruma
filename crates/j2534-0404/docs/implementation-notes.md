@@ -37,12 +37,14 @@ Safe Rust wrapper for SAE J2534-1 04.04 APIs from j2534-0404-sys.
 	- Build normal/extended single-frame messages.
 	- Optional frame padding helper for classic CAN payload length.
 - Safe example in examples/read_version_0404.rs using this wrapper instead of raw sys calls.
+- The live tests below need a real device, so they are `#[ignore]`d and run only by hand with
+  `--ignored`. Each needs J2534_DLL_PATH and fails, rather than passing, without it.
+
 - Live integration smoke test in tests/live_smoke.rs:
 	- Uses J2534_DLL_PATH environment variable.
-	- Auto-skips if environment variable is not set.
 
 - Live channel integration test in tests/live_channel.rs:
-	- Requires J2534_RUN_CHANNEL_TEST=1 (or true) and J2534_DLL_PATH.
+	- Requires J2534_DLL_PATH.
 	- Supports optional configuration through:
 		- J2534_PROTOCOL_ID (default ISO15765)
 		- J2534_CONNECT_FLAGS (default 0)
@@ -53,7 +55,7 @@ Safe Rust wrapper for SAE J2534-1 04.04 APIs from j2534-0404-sys.
 	- Read path accepts either a successful message receive or ERR_BUFFER_EMPTY timeout.
 
 - Live ISO15765 helper integration test in tests/live_iso15765.rs:
-	- Requires J2534_RUN_ISO15765_TEST=1 (or true) and J2534_DLL_PATH.
+	- Requires J2534_DLL_PATH.
 	- Uses safe helper builders from src/iso15765.rs for request framing.
 	- Optional mode setting via J2534_ISO15765_MODE:
 		- normal11 (default): single_frame()

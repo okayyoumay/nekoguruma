@@ -152,15 +152,22 @@ fn restrict_file(file: &File) -> io::Result<()> {
     let meta = file.metadata()?;
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
-    // Root owns what an administrator prepared; any other owner keeps access to the file.
-    if meta.uid() != me && meta.uid() != 0 {
-        return Err(foreign_owner());
-    }
-    let mode = meta.permissions().mode();
-    if mode & 0o077 != 0 {
-        file.set_permissions(std::fs::Permissions::from_mode(mode & 0o700))?;
+    if let Some(mode) = narrowed_mode(meta.uid(), me, meta.permissions().mode())? {
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
     Ok(())
+}
+
+/// The decision of [`restrict_file`] on what the metadata says, so that a test can judge an owner
+/// it cannot create: the mode to set, `None` when the file is already private, or the refusal of
+/// a file another account owns.
+#[cfg(unix)]
+fn narrowed_mode(uid: u32, me: u32, mode: u32) -> io::Result<Option<u32>> {
+    // Root owns what an administrator prepared; any other owner keeps access to the file.
+    if uid != me && uid != 0 {
+        return Err(foreign_owner());
+    }
+    Ok((mode & 0o077 != 0).then_some(mode & 0o700))
 }
 
 #[cfg(windows)]
@@ -402,18 +409,39 @@ mod tests {
         assert_eq!(mode(&path), 0o600);
     }
 
-    /// An existing file another account owns is refused: narrowing its mode would still leave
-    /// that account access. Only root can give a file away, so the test runs only as root.
+    /// The owner decides before the mode: the server's own file and root's (an administrator's)
+    /// are narrowed to the owner's bits, another account's is refused whatever its mode.
     #[test]
+    fn a_file_of_another_account_is_refused_and_an_own_or_roots_file_is_narrowed() {
+        let me = 1000;
+        assert_eq!(narrowed_mode(me, me, 0o100_600).unwrap(), None);
+        assert_eq!(narrowed_mode(me, me, 0o100_644).unwrap(), Some(0o600));
+        assert_eq!(narrowed_mode(0, me, 0o100_664).unwrap(), Some(0o600));
+        assert_eq!(narrowed_mode(me, me, 0o104_777).unwrap(), Some(0o700));
+        for mode in [0o100_600, 0o100_644] {
+            assert_eq!(
+                narrowed_mode(1001, me, mode).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+    }
+
+    /// An existing file another account owns is refused: narrowing its mode would still leave
+    /// that account access. Only root can give a file away, so the test is ignored and run by
+    /// hand as root.
+    #[test]
+    #[ignore = "needs root to give a file to another account; run as root with `--run-ignored=only`"]
     #[expect(
         unsafe_code,
         reason = "libc FFI with no safe std equivalent: `geteuid` reads the effective user id (ADR-502)"
     )]
     fn a_file_another_account_owns_is_refused() {
         // SAFETY: `geteuid` has no preconditions.
-        if unsafe { libc::geteuid() } != 0 {
-            return;
-        }
+        let euid = unsafe { libc::geteuid() };
+        assert_eq!(
+            euid, 0,
+            "this test gives a file to another account, which needs root"
+        );
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("agent.log");
         std::fs::write(&path, b"").unwrap();

@@ -22,45 +22,55 @@ pub(crate) fn spawn(
     reader: impl AsyncRead + Unpin + Send + 'static,
     secret: Arc<Zeroizing<String>>,
 ) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(reader);
-        let mut line: Vec<u8> = Vec::new();
-        let mut cut = false;
-        loop {
-            let (used, ended_line) = {
-                let chunk = match reader.fill_buf().await {
-                    Ok([]) => break,
-                    Ok(chunk) => chunk,
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        // Keep emptying the pipe, so that a child that goes on writing never
-                        // blocks on a full one.
-                        drain(&mut reader).await;
-                        break;
-                    }
-                };
-                let (part, ended_line) = match chunk.iter().position(|&b| b == b'\n') {
-                    Some(at) => (&chunk[..at], true),
-                    None => (chunk, false),
-                };
-                let room = MAX_RAW_LINE.saturating_sub(line.len());
-                if part.len() > room {
-                    cut = true;
+    tokio::spawn(forward(reader, secret, move |text| {
+        tracing::info!(target: "object_server", stream, line = %text, "object server output");
+    }))
+}
+
+/// The work of [`spawn`]'s task: hands each line's log text ([`sanitize`]) to `emit`, so that a
+/// test can see what reaches the log.
+async fn forward(
+    reader: impl AsyncRead + Unpin,
+    secret: Arc<Zeroizing<String>>,
+    mut emit: impl FnMut(String),
+) {
+    let mut reader = BufReader::new(reader);
+    let mut line: Vec<u8> = Vec::new();
+    let mut cut = false;
+    loop {
+        let (used, ended_line) = {
+            let chunk = match reader.fill_buf().await {
+                Ok([]) => break,
+                Ok(chunk) => chunk,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    // Keep emptying the pipe, so that a child that goes on writing never
+                    // blocks on a full one.
+                    drain(&mut reader).await;
+                    break;
                 }
-                line.extend_from_slice(&part[..part.len().min(room)]);
-                (part.len() + usize::from(ended_line), ended_line)
             };
-            reader.consume(used);
-            if ended_line {
-                emit(stream, &line, cut, secret.as_str());
-                line.clear();
-                cut = false;
+            let (part, ended_line) = match chunk.iter().position(|&b| b == b'\n') {
+                Some(at) => (&chunk[..at], true),
+                None => (chunk, false),
+            };
+            let room = MAX_RAW_LINE.saturating_sub(line.len());
+            if part.len() > room {
+                cut = true;
             }
+            line.extend_from_slice(&part[..part.len().min(room)]);
+            (part.len() + usize::from(ended_line), ended_line)
+        };
+        reader.consume(used);
+        if ended_line {
+            emit(sanitize(&line, cut, secret.as_str()));
+            line.clear();
+            cut = false;
         }
-        if !line.is_empty() {
-            emit(stream, &line, cut, secret.as_str());
-        }
-    })
+    }
+    if !line.is_empty() {
+        emit(sanitize(&line, cut, secret.as_str()));
+    }
 }
 
 /// Reads and discards to the end of the stream (or to a second error).
@@ -74,11 +84,6 @@ async fn drain(reader: &mut (impl AsyncBufRead + Unpin)) {
             Err(_) => break,
         }
     }
-}
-
-fn emit(stream: &'static str, raw: &[u8], cut: bool, secret: &str) {
-    let text = sanitize(raw, cut, secret);
-    tracing::info!(target: "object_server", stream, line = %text, "object server output");
 }
 
 /// The text of one line for the log: invalid UTF-8 replaced, every occurrence of `secret`
@@ -146,11 +151,38 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_secret_cut_by_the_raw_bound_is_not_logged_in_part() {
-        // The raw bound (8 KiB) is above the log bound, so what the forwarder drops never reaches
-        // the log, and a secret that straddles the raw bound sits past the log bound too.
-        const { assert!(MAX_RAW_LINE > MAX_LOG_LINE + 40) };
+    /// The lines `forward` hands to the log for `data`.
+    async fn forwarded(data: Vec<u8>) -> Vec<String> {
+        let mut lines = Vec::new();
+        forward(
+            std::io::Cursor::new(data),
+            Arc::new(Zeroizing::new(SECRET.to_owned())),
+            |text| lines.push(text),
+        )
+        .await;
+        lines
+    }
+
+    #[tokio::test]
+    async fn a_secret_cut_by_the_raw_bound_is_not_logged_in_part() {
+        // A line of nothing but secrets, long enough that one secret straddles the raw bound: the
+        // forwarder keeps only its first part, which the redaction cannot recognise. What reaches
+        // the log must still be redactions only.
+        let count = MAX_RAW_LINE / SECRET.len() + 2;
+        assert_ne!(
+            MAX_RAW_LINE % SECRET.len(),
+            0,
+            "no secret straddles the bound"
+        );
+        let mut data = SECRET.repeat(count).into_bytes();
+        data.push(b'\n');
+        let lines = forwarded(data).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let shown = lines[0]
+            .strip_suffix("...")
+            .expect("the line is marked as cut");
+        // The log bound may cut the last redaction, but nothing of a secret shows.
+        assert!("[redacted]".repeat(count).starts_with(shown), "{shown:?}");
     }
 
     #[tokio::test]
@@ -159,14 +191,13 @@ mod tests {
         data.extend_from_slice(b"first\nsecond");
         data.extend(std::iter::repeat_n(b'y', MAX_RAW_LINE * 3));
         data.extend_from_slice(b"\nlast no newline");
-        let task = spawn(
-            "stdout",
-            std::io::Cursor::new(data),
-            Arc::new(Zeroizing::new(SECRET.to_owned())),
-        );
-        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        let lines = tokio::time::timeout(std::time::Duration::from_secs(5), forwarded(data))
             .await
-            .expect("the forwarder ends at the end of the stream")
-            .unwrap();
+            .expect("the forwarder ends at the end of the stream");
+        let second = format!("second{}...", "y".repeat(MAX_LOG_LINE - "second".len()));
+        assert_eq!(
+            lines,
+            ["first".to_owned(), second, "last no newline".to_owned()]
+        );
     }
 }

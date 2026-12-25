@@ -27,9 +27,14 @@ pub fn program() -> Program {
     }
 }
 
-/// A variant's document whose procedure is `procedure`: UDS over ISO 15765 at 500 kbit/s on
-/// 7E0 / 7E8, the link the job opens (ADR-324).
+/// The variant `sim`'s document whose procedure is `procedure` (see [`document_named`]).
 pub fn document(procedure: &Program) -> Vec<u8> {
+    document_named("sim", procedure)
+}
+
+/// A variant's document, the variant named `name`, whose procedure is `procedure`: UDS over
+/// ISO 15765 at 500 kbit/s on 7E0 / 7E8, the link the job opens (ADR-324).
+pub fn document_named(name: &str, procedure: &Program) -> Vec<u8> {
     use diag_ir::declaration::{EcuDocumentT, EcuVariantT, ProtocolT, encode_ecu_document};
     let mut protocol = ProtocolT::default();
     protocol.short_name = Some("ISO15765".into());
@@ -39,7 +44,7 @@ pub fn document(procedure: &Program) -> Vec<u8> {
     protocol.rx_id = 0x7E8;
     let mut variant = EcuVariantT::default();
     variant.id = 1;
-    variant.short_name = Some("sim".into());
+    variant.short_name = Some(name.into());
     variant.protocols = Some(vec![protocol]);
     let mut document = EcuDocumentT::default();
     document.schema_version = IR_SCHEMA_VERSION;

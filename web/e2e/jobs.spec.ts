@@ -1,6 +1,6 @@
 import { text } from 'node:stream/consumers';
 
-import { expect, test, type Page, type Request } from '@playwright/test';
+import { expect, test, type Page, type Request, type Route } from '@playwright/test';
 
 import { ecuVin } from './ecu.ts';
 import { PASSWORD, USERNAME } from './operator.ts';
@@ -21,12 +21,19 @@ async function signedIn(page: Page): Promise<void> {
   await expect(page.getByRole('table', { name: 'Agents' })).toBeVisible();
 }
 
-/** Chooses the real agent, its VCI and the stored document in the job form. */
-async function fillForm(page: Page): Promise<void> {
+/**
+ * Chooses the real agent, its VCI and the stored document of the variant `variant` in the job
+ * form.
+ */
+async function fillForm(page: Page, variant = 'sim'): Promise<void> {
   await page.getByLabel('Agent', { exact: true }).selectOption({ label: ONLINE_AGENT });
   await page.getByLabel('VCI', { exact: true }).selectOption('sim-vci');
-  // The one stored document; the first option is the prompt to choose.
-  await page.getByLabel('IR document').selectOption({ index: 1 });
+  // The option's label starts with the variant name, followed by " (".
+  const documents = page.getByLabel('IR document');
+  const name = variant.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const option = documents.locator('option', { hasText: new RegExp(`^\\s*${name} \\(`) });
+  const digest = await option.getAttribute('value');
+  await documents.selectOption(digest);
 }
 
 /**
@@ -129,6 +136,88 @@ test('a job that no agent has taken is cancelled from its view', async ({ page }
 
   await expect(stateOf(page)).toHaveText('cancelled');
   await expect(cancelButton(page)).toHaveCount(0);
+});
+
+/** The states of a job that has ended. */
+const ENDED_STATES = [
+  'completed',
+  'failed',
+  'cancelled',
+  'expired',
+  'preconditionFailed',
+  'needsOnSiteRecovery',
+];
+
+test.describe('a job the agent is running', () => {
+  /** The job the test created, to be ended should the test leave it running. */
+  let jobId: string | undefined;
+
+  // The one real agent runs one job at a time, so a job left waiting would hold up later tests.
+  test.afterEach(async ({ page }) => {
+    const id = jobId;
+    if (id === undefined) return;
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    const open = () =>
+      page.evaluate(
+        async ({ id, ended }) => {
+          const answer = await fetch(`/api/v1/jobs/${id}`);
+          const { state } = (await answer.json()) as { state: string };
+          return !ended.includes(state);
+        },
+        { id, ended: ENDED_STATES },
+      );
+    if (!(await open())) return;
+    await page.evaluate(async (id) => {
+      await fetch(`/api/v1/jobs/${id}/cancel`, { method: 'POST' });
+    }, id);
+    await expect.poll(open, { timeout: 30_000 }).toBe(false);
+  });
+
+  test('is cancelled from its view, as cancelRequested until the agent reports', async ({
+    page,
+  }) => {
+    // Above the waits below, so that a failure reports which wait it was.
+    test.setTimeout(90_000);
+    jobId = undefined;
+    await signedIn(page);
+    await fillForm(page, 'sim-wait');
+    // Taken from the server's answer, so that the teardown can end the job even if a later step
+    // fails.
+    const creation = page.waitForResponse(
+      (answer) =>
+        answer.request().method() === 'POST' && new URL(answer.url()).pathname === '/api/v1/jobs',
+    );
+    await createButton(page).click();
+    jobId = ((await (await creation).json()) as { jobId: string }).jobId;
+    await expect(page).toHaveURL(new RegExp(`#job=${jobId}$`));
+    await expect(stateOf(page), 'the agent runs the job').toHaveText('running', {
+      timeout: 30_000,
+    });
+
+    // Reads are held back, so that the view shows the answer to the cancel however soon the agent
+    // reports the job's end.
+    const held: Route[] = [];
+    let holding = true;
+    await page.route(`**/api/v1/jobs/${jobId}`, async (route) => {
+      if (holding && route.request().method() === 'GET') held.push(route);
+      else await route.continue();
+    });
+    await cancelButton(page).click();
+
+    await expect(stateOf(page)).toHaveText('cancelRequested');
+    await expect(page.getByRole('button', { name: 'Cancel requested' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    holding = false;
+    for (const route of held) await route.continue();
+
+    await expect(stateOf(page), 'the agent ends the job').toHaveText('cancelled', {
+      timeout: 30_000,
+    });
+    await expect(cancelButton(page)).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Cancel requested' })).toHaveCount(0);
+  });
 });
 
 test('a job is read again and again, but not while the page is hidden', async ({ page }) => {

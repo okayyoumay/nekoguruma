@@ -1,7 +1,7 @@
 # ADR-572: The Browser Tests' Server Runs a Real Agent With the Simulators
 
 **Date:** 2026-12-25
-**Status:** Accepted
+**Status:** Accepted (Decision items 3 and 4 extended by ADR-575: a second stored document, and the bounded waits before the ready line)
 **Affects:** `crates/ngr-server-harness` (`ngr-e2e-server`, `agent`, `sim_worker`), `crates/server/tests/postgres/`, `web/` (`playwright.config.ts`, `e2e/`), `.github/workflows/ci.yml` (`web-e2e`), design 13.4; extends ADR-566 item 7 and ADR-514
 
 ## Context

@@ -1239,3 +1239,529 @@ fn w10_a_refused_write_whose_coding_cannot_be_read_is_rolled_back() {
         );
     }
 }
+
+// ------------------------------------------------------------------------- actuator-test.star
+
+/// The actuator test of the ECM (README 11), attached to the ECM here only.
+const ACTUATOR_TEST: &str = "actuator-test.star";
+
+/// The IO control items of README 6.3: the DID, its name, the controls it takes besides
+/// returnControlToECU and its time limit in ms.
+const IO_ITEMS: [(u16, &str, &[&str], u32); 3] = [
+    (0x1100, "coolingFan", &["reset", "freeze", "adjust"], 30_000),
+    (0x1101, "idleSpeedTarget", &["freeze", "adjust"], 30_000),
+    (0x1102, "fuelPumpRelay", &["reset", "adjust"], 10_000),
+];
+
+fn convert_actuator_test() -> Converted {
+    convert(&vehicle().join("ecm"), Some(ACTUATOR_TEST))
+}
+
+#[test]
+fn both_ecm_variants_declare_the_io_control_items_the_routine_and_the_actuator_test_mark() {
+    let converted = convert_actuator_test();
+    assert_eq!(
+        by_variant(&converted).keys().copied().collect::<Vec<_>>(),
+        ECM_VARIANTS
+    );
+    let sim = sim_config("ecm");
+    for (variant, bytes) in by_variant(&converted) {
+        let program = coding_program(&converted, variant);
+        assert!(program.actuator_test, "{variant}");
+        let loaded = load_ecu_document(bytes).expect("the document loads");
+        let declared: Vec<&str> = loaded
+            .variant()
+            .expect("a variant")
+            .services()
+            .into_iter()
+            .flatten()
+            .filter_map(|service| service.short_name())
+            .collect();
+        for (did, name, controls, limit) in IO_ITEMS {
+            load_service(&loaded, &format!("{name}.read"));
+            for control in ["returnControl", "reset", "freeze", "adjust"] {
+                let service_name = format!("{name}.{control}");
+                let expected = control == "returnControl" || controls.contains(&control);
+                assert_eq!(
+                    declared.contains(&service_name.as_str()),
+                    expected,
+                    "{variant} {service_name}"
+                );
+                if !expected {
+                    continue;
+                }
+                let service = load_service(&loaded, &service_name);
+                assert_eq!(service.request().expect("a request").sid(), 0x2F);
+                assert_eq!(
+                    (
+                        service.required_session(),
+                        service.required_security_level(),
+                        service.control_time_limit_millis()
+                    ),
+                    (
+                        0x03,
+                        0x01,
+                        if control == "returnControl" { 0 } else { limit }
+                    ),
+                    "{variant} {service_name}"
+                );
+            }
+            // The simulator ends each control on the terms the definition states.
+            let simulated = sim
+                .io_controls
+                .iter()
+                .find(|item| item.did == did)
+                .unwrap_or_else(|| panic!("the sim file has no item {did:04X}"));
+            assert_eq!(
+                (simulated.security_level, simulated.time_limit_ms),
+                (Some(1), Some(limit)),
+                "{name}"
+            );
+        }
+        for (name, sub) in [("start", 0x01), ("stop", 0x02), ("results", 0x03)] {
+            let service = load_service(&loaded, &format!("purgeValveTest.{name}"));
+            assert_eq!(
+                (
+                    service.required_session(),
+                    service.required_security_level()
+                ),
+                (0x03, 0x01),
+                "{variant} {name}"
+            );
+            let request = service.request().expect("a request");
+            let values = if name == "start" {
+                HashMap::from([("durationSeconds", ParamValue::Int(5))])
+            } else {
+                HashMap::new()
+            };
+            let mut message = vec![request.sid()];
+            message.extend(encode_request(&request, &values).expect("the request encodes"));
+            assert_eq!(message[..4], [0x31, sub, 0x02, 0x10], "{variant} {name}");
+            // The simulator runs the routine on the terms the definition states.
+            let simulated = sim
+                .routines
+                .iter()
+                .find(|routine| routine.rid == 0x0210)
+                .expect("the sim file has no routine 0210");
+            assert_eq!(
+                (simulated.session.code(), simulated.security_level),
+                (
+                    service.required_session(),
+                    Some(service.required_security_level())
+                ),
+                "{variant} {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_converted_io_control_item_of_two_fields_works_against_the_simulated_ecm() {
+    let converted = convert_actuator_test();
+    let loaded = load_ecu_document(by_variant(&converted)["ecmV1"]).expect("the document loads");
+    let layouts = loaded.variant().expect("a variant").layouts();
+    let adjust = load_service(&loaded, "coolingFan.adjust");
+    let give_back = load_service(&loaded, "coolingFan.returnControl");
+    let message = |service: &diag_ir::declaration::Service<'_>, values: &[(&str, i64)]| {
+        let request = service.request().expect("a request");
+        let values: HashMap<&str, ParamValue> = values
+            .iter()
+            .map(|&(name, value)| (name, ParamValue::Int(value)))
+            .collect();
+        let mut message = vec![request.sid()];
+        message.extend(encode_request(&request, &values).expect("the request encodes"));
+        message
+    };
+    let fields = |service: &diag_ir::declaration::Service<'_>, response: &[u8]| {
+        let positive = service.positive().expect("a positive response");
+        let fields = decode_positive_response(&positive, layouts, response)
+            .unwrap_or_else(|e| panic!("{response:02X?}: {e:?}"));
+        ["dutyCycle", "relay"].map(|name| {
+            fields
+                .iter()
+                .find(|field| field.short_name == name)
+                .unwrap_or_else(|| panic!("no field {name}"))
+                .value
+                .clone()
+        })
+    };
+    let read = |ecu: &mut SimEcu| answer(ecu, &[0x22, 0x11, 0x00])[3..].to_vec();
+    let unsigned = |duty, relay| {
+        [
+            PhysicalValue::Unsigned(duty),
+            PhysicalValue::Unsigned(relay),
+        ]
+    };
+
+    let mut ecu = authenticated_ecm();
+    unlock(&mut ecu);
+    assert_eq!(read(&mut ecu), [0, 0]);
+    let give_all_back = message(&give_back, &[("mask", 0xC0)]);
+    assert_eq!(give_all_back, [0x2F, 0x11, 0x00, 0x00, 0xC0]);
+
+    // Bit 7 of the mask is the first field, bit 6 the second.
+    for (mask, expected) in [(0x80, [80, 0]), (0x40, [0, 1])] {
+        let request = message(
+            &adjust,
+            &[("dutyCycle", 80), ("relay", 1), ("mask", mask.into())],
+        );
+        // The record follows the control parameter, the mask follows the record.
+        assert_eq!(request, [0x2F, 0x11, 0x00, 0x03, 80, 1, mask]);
+        let response = answer(&mut ecu, &request);
+        assert_eq!(response[..4], [0x6F, 0x11, 0x00, 0x03]);
+        assert_eq!(response[4..], expected, "mask {mask:02X}");
+        assert_eq!(
+            fields(&adjust, &response),
+            unsigned(expected[0].into(), expected[1].into())
+        );
+        assert_eq!(read(&mut ecu), expected);
+
+        let response = answer(&mut ecu, &give_all_back);
+        assert_eq!(response[..4], [0x6F, 0x11, 0x00, 0x00]);
+        assert_eq!(fields(&give_back, &response), unsigned(0, 0));
+        assert_eq!(read(&mut ecu), [0, 0]);
+    }
+}
+
+#[test]
+fn the_locked_gateway_refuses_io_control_and_the_routine_on_the_simulated_ecm() {
+    let mut ecu = SimEcu::new(sim_config("ecm"));
+    unlock(&mut ecu);
+    for request in [
+        &[0x2F, 0x11, 0x02, 0x03, 0x01][..],
+        &[0x31, 0x01, 0x02, 0x10, 0x05],
+    ] {
+        assert_eq!(refusal(&mut ecu, request), Nrc::AuthenticationRequired);
+    }
+}
+
+#[test]
+fn the_simulated_ecm_refuses_the_purge_valve_test_while_the_engine_runs() {
+    let mut config = sim_config("ecm");
+    config.engine_running = true;
+    let mut ecu = SimEcu::new(config);
+    ecu.gateway_authenticated = true;
+    unlock(&mut ecu);
+    assert_eq!(
+        refusal(&mut ecu, &[0x31, 0x01, 0x02, 0x10, 0x05]),
+        Nrc::EngineIsRunning
+    );
+}
+
+const ADJUST_FAN: [u8; 7] = [0x2F, 0x11, 0x00, 0x03, 80, 1, 0xC0];
+const RETURN_FAN: [u8; 5] = [0x2F, 0x11, 0x00, 0x00, 0xC0];
+const START_PURGE: [u8; 5] = [0x31, 0x01, 0x02, 0x10, 5];
+const STOP_PURGE: [u8; 4] = [0x31, 0x02, 0x02, 0x10];
+const PURGE_RESULTS: [u8; 4] = [0x31, 0x03, 0x02, 0x10];
+const DEFAULT_SESSION: [u8; 2] = [0x10, 0x01];
+
+/// The answers a dry run of the actuator test is scripted with, one list per service name, each
+/// repeating its last answer.
+struct ActuatorAnswers {
+    session: Vec<u8>,
+    seed: Vec<u8>,
+    key: Vec<u8>,
+    adjust: Vec<u8>,
+    give_back: Vec<u8>,
+    start: Vec<u8>,
+    stop: Vec<u8>,
+    results: Vec<Vec<u8>>,
+}
+
+impl ActuatorAnswers {
+    /// Every step accepted, the routine completed at the first request for its results.
+    fn accepted() -> Self {
+        let coding = Answers::new(&[], &[]);
+        Self {
+            session: coding.session,
+            seed: coding.seed,
+            key: coding.key,
+            adjust: vec![0x6F, 0x11, 0x00, 0x03, 80, 1],
+            give_back: vec![0x6F, 0x11, 0x00, 0x00, 0, 0],
+            start: vec![0x71, 0x01, 0x02, 0x10],
+            stop: vec![0x71, 0x02, 0x02, 0x10],
+            results: vec![purge_state(0x02)],
+        }
+    }
+
+    fn run(&self, variant: &str) -> DryRunReport {
+        let mut script = Script::new()
+            .response("extendedSession", self.session.clone())
+            .response("defaultSession", vec![0x50, 0x01, 0x00, 0x32, 0x01, 0xF4])
+            .response("requestSeed", self.seed.clone())
+            .response("sendKey", self.key.clone())
+            .response("coolingFan.adjust", self.adjust.clone())
+            .response("coolingFan.returnControl", self.give_back.clone())
+            .response("purgeValveTest.start", self.start.clone())
+            .response("purgeValveTest.stop", self.stop.clone());
+        for results in &self.results {
+            script = script.response("purgeValveTest.results", results.clone());
+        }
+        let converted = convert_actuator_test();
+        let loaded =
+            load_ecu_document(by_variant(&converted)[variant]).expect("the document loads");
+        dry_run(
+            &coding_program(&converted, variant),
+            &loaded.variant().expect("a variant"),
+            &script,
+            MAX_STEPS,
+        )
+    }
+}
+
+fn purge_state(state: u8) -> Vec<u8> {
+    vec![0x71, 0x03, 0x02, 0x10, state]
+}
+
+/// The session, the seed and the key, then `tail`.
+fn after_unlock(tail: &[&[u8]]) -> Vec<Vec<u8>> {
+    let mut requests = unlock_requests()[1..].to_vec();
+    requests.extend(tail.iter().map(|request| request.to_vec()));
+    requests
+}
+
+#[test]
+fn the_actuator_test_returns_the_fan_after_its_wait_and_then_runs_the_routine() {
+    for variant in ECM_VARIANTS {
+        let mut answers = ActuatorAnswers::accepted();
+        answers.results = vec![purge_state(0x01), purge_state(0x02)];
+        let report = answers.run(variant);
+        assert_eq!(report.end, DryRunEnd::Finished, "{variant}: {report:#?}");
+        assert_eq!(
+            sent(&report),
+            after_unlock(&[
+                &ADJUST_FAN,
+                &RETURN_FAN,
+                &START_PURGE,
+                &PURGE_RESULTS,
+                &PURGE_RESULTS
+            ]),
+            "{variant}"
+        );
+        // The fan is driven for three seconds between the two requests.
+        let at = |request: &[u8]| {
+            report
+                .events
+                .iter()
+                .position(|event| {
+                    matches!(event, DryRunEvent::Request { request: sent, .. } if sent == request)
+                })
+                .expect("sent")
+        };
+        let waits: Vec<u32> = report.events[at(&ADJUST_FAN)..at(&RETURN_FAN)]
+            .iter()
+            .filter_map(|event| match event {
+                DryRunEvent::Wait { millis } => Some(*millis),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(waits, [3000], "{variant}");
+    }
+}
+
+#[test]
+fn the_actuator_test_takes_no_control_when_the_session_or_the_unlock_is_refused() {
+    for variant in ECM_VARIANTS {
+        type Change = fn(&mut ActuatorAnswers);
+        let cases: [(Change, &str, usize); 4] = [
+            (|a| a.session = negative(0x10, 0x22), "SESSION", 1),
+            (|a| a.seed = negative(0x27, 0x37), "SECURITY", 2),
+            (|a| a.seed = vec![0x67, 0x01, 0x12], "SECURITY", 2),
+            (|a| a.key = negative(0x27, 0x35), "SECURITY", 3),
+        ];
+        for (change, code, requests) in cases {
+            let mut answers = ActuatorAnswers::accepted();
+            change(&mut answers);
+            let report = answers.run(variant);
+            assert_eq!(failed_with(&report), code, "{variant}");
+            assert_eq!(
+                sent(&report),
+                after_unlock(&[])[..requests],
+                "{variant} {code}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_refused_fan_step_returns_control_before_the_actuator_test_fails() {
+    for variant in ECM_VARIANTS {
+        let mut answers = ActuatorAnswers::accepted();
+        answers.adjust = negative(0x2F, 0x22);
+        let report = answers.run(variant);
+        assert_eq!(failed_with(&report), "FAN_ADJUST", "{variant}");
+        assert_eq!(
+            sent(&report),
+            after_unlock(&[&ADJUST_FAN, &RETURN_FAN]),
+            "{variant}"
+        );
+
+        let mut answers = ActuatorAnswers::accepted();
+        answers.give_back = negative(0x2F, 0x22);
+        let report = answers.run(variant);
+        assert_eq!(failed_with(&report), "FAN_RETURN", "{variant}");
+        assert_eq!(
+            sent(&report),
+            after_unlock(&[&ADJUST_FAN, &RETURN_FAN, &DEFAULT_SESSION]),
+            "{variant}"
+        );
+
+        answers.adjust = negative(0x2F, 0x22);
+        let report = answers.run(variant);
+        assert_eq!(failed_with(&report), "FAN_ADJUST", "{variant}");
+        assert_eq!(
+            sent(&report),
+            after_unlock(&[&ADJUST_FAN, &RETURN_FAN, &DEFAULT_SESSION]),
+            "{variant}"
+        );
+    }
+}
+
+#[test]
+fn each_failure_of_the_routine_stops_it_before_the_actuator_test_fails() {
+    for variant in ECM_VARIANTS {
+        // A refused stop is followed by the default session, which ends the routine.
+        for (stop, fallback) in [
+            (ActuatorAnswers::accepted().stop, None),
+            (negative(0x31, 0x22), Some(&DEFAULT_SESSION[..])),
+        ] {
+            let accepted = || {
+                let mut answers = ActuatorAnswers::accepted();
+                answers.stop = stop.clone();
+                answers
+            };
+            let stopped = |mut requests: Vec<Vec<u8>>| {
+                requests.push(STOP_PURGE.to_vec());
+                requests.extend(fallback.map(<[u8]>::to_vec));
+                requests
+            };
+
+            let mut answers = accepted();
+            answers.start = negative(0x31, 0x83);
+            let report = answers.run(variant);
+            assert_eq!(failed_with(&report), "PURGE_START", "{variant}");
+            assert_eq!(
+                sent(&report),
+                stopped(after_unlock(&[&ADJUST_FAN, &RETURN_FAN, &START_PURGE])),
+                "{variant}"
+            );
+
+            for (results, code) in [
+                (negative(0x31, 0x22), "PURGE_RESULTS"),
+                (vec![0x71, 0x03, 0x02, 0x10], "PURGE_RESULTS"),
+                (purge_state(0x00), "PURGE_ABORTED"),
+                (purge_state(0x03), "PURGE_ABORTED"),
+            ] {
+                let mut answers = accepted();
+                answers.results = vec![results.clone()];
+                let report = answers.run(variant);
+                assert_eq!(failed_with(&report), code, "{variant} {results:02X?}");
+                assert_eq!(
+                    sent(&report),
+                    stopped(after_unlock(&[
+                        &ADJUST_FAN,
+                        &RETURN_FAN,
+                        &START_PURGE,
+                        &PURGE_RESULTS
+                    ])),
+                    "{variant} {results:02X?}"
+                );
+            }
+
+            let mut answers = accepted();
+            answers.results = vec![purge_state(0x01)];
+            let report = answers.run(variant);
+            assert_eq!(failed_with(&report), "PURGE_TIMEOUT", "{variant}");
+            let mut expected = after_unlock(&[&ADJUST_FAN, &RETURN_FAN, &START_PURGE]);
+            expected.extend(std::iter::repeat_n(PURGE_RESULTS.to_vec(), 20));
+            assert_eq!(sent(&report), stopped(expected), "{variant}");
+            // The test waits between two requests for the results and not after the last.
+            let polled: Vec<_> = report
+                .events
+                .iter()
+                .skip_while(|event| {
+                    !matches!(event, DryRunEvent::Request { request, .. } if request == &PURGE_RESULTS)
+                })
+                .collect();
+            let waits = polled
+                .iter()
+                .filter(|event| matches!(event, DryRunEvent::Wait { .. }))
+                .count();
+            assert_eq!(waits, 19, "{variant}");
+        }
+    }
+}
+
+#[test]
+fn a_cancel_is_held_while_the_fan_is_controlled_and_the_routine_runs() {
+    let converted = convert_actuator_test();
+    for variant in ECM_VARIANTS {
+        let program = coding_program(&converted, variant);
+        let held = held(&program);
+        let mut actuator_steps = 0;
+        for (pc, op) in program.code.iter().enumerate() {
+            let actuates = matches!(
+                op,
+                Op::ServiceRequest { service: 0x2F } | Op::RoutineControl { .. }
+            );
+            if actuates {
+                actuator_steps += 1;
+                assert!(held[pc], "{variant}: pc {pc} is interruptible");
+            }
+        }
+        assert!(actuator_steps > 0, "{variant}");
+        // Only the session change that opens the test is outside a section: the fallback to
+        // the default session is held like the request it follows.
+        let interruptible_sessions = program
+            .code
+            .iter()
+            .zip(&held)
+            .filter(|(op, held)| matches!(op, Op::ServiceRequest { service: 0x10 }) && !**held)
+            .count();
+        assert_eq!(interruptible_sessions, 1, "{variant}");
+    }
+}
+
+#[test]
+fn the_simulated_ecm_accepts_every_request_of_the_actuator_test() {
+    let mut ecu = authenticated_ecm();
+    let session = answer(&mut ecu, &[0x10, 0x03]);
+    let seed = answer(&mut ecu, &[0x27, 0x01]);
+    let mut key_request = vec![0x27, 0x02];
+    let value = u32::from_be_bytes(seed[2..6].try_into().expect("four bytes"));
+    key_request.extend_from_slice(&(value ^ ECM_KEY_MASK).to_be_bytes());
+    let key = answer(&mut ecu, &key_request);
+    let adjust = answer(&mut ecu, &ADJUST_FAN);
+    assert_eq!(answer(&mut ecu, &[0x22, 0x11, 0x00])[3..], [80, 1]);
+    let give_back = answer(&mut ecu, &RETURN_FAN);
+    assert_eq!(answer(&mut ecu, &[0x22, 0x11, 0x00])[3..], [0, 0]);
+    let start = answer(&mut ecu, &START_PURGE);
+    let results = answer(&mut ecu, &PURGE_RESULTS);
+    let stop = answer(&mut ecu, &STOP_PURGE);
+    let answers = ActuatorAnswers {
+        session,
+        seed,
+        key,
+        adjust,
+        give_back,
+        start,
+        stop,
+        results: vec![results],
+    };
+    for variant in ECM_VARIANTS {
+        let report = answers.run(variant);
+        assert_eq!(report.end, DryRunEnd::Finished, "{variant}: {report:#?}");
+        let sent = sent(&report);
+        assert_eq!(sent[2], key_request, "{variant}");
+        assert_eq!(
+            sent[3..],
+            [
+                ADJUST_FAN.to_vec(),
+                RETURN_FAN.to_vec(),
+                START_PURGE.to_vec(),
+                PURGE_RESULTS.to_vec()
+            ],
+            "{variant}"
+        );
+    }
+}

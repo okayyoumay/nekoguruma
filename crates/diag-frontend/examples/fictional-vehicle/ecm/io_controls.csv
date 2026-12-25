@@ -1,0 +1,4 @@
+did,controls,session,security,time_limit_ms
+coolingFan,reset;freeze;adjust,0x03,0x01,30000
+idleSpeedTarget,freeze;adjust,0x03,0x01,30000
+fuelPumpRelay,reset;adjust,0x03,0x01,10000

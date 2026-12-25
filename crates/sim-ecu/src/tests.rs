@@ -3923,3 +3923,169 @@ fn restore_refuses_io_control_the_ecu_could_not_be_holding() {
         );
     }
 }
+
+// ---------------------------------------------------------------- configured routines (13.2)
+
+fn routines_config() -> EcuConfig {
+    let routine = r#"{"rid": "0x0210", "session": "extended", "security_level": 1,
+        "start_option_length": 1, "results": "02", "requires_engine_stopped": true}"#;
+    EcuConfig {
+        routines: vec![serde_json::from_str(routine).expect("the routine parses")],
+        ..config()
+    }
+}
+
+const START: [u8; 5] = [0x31, 0x01, 0x02, 0x10, 0x05];
+const STOP: [u8; 4] = [0x31, 0x02, 0x02, 0x10];
+const RESULTS: [u8; 4] = [0x31, 0x03, 0x02, 0x10];
+
+fn routines_ecu() -> SimEcu {
+    let mut ecu = SimEcu::new(routines_config());
+    enter(&mut ecu, Session::Extended);
+    unlock(&mut ecu);
+    ecu
+}
+
+#[test]
+fn a_configured_routine_starts_stops_and_reports_its_results() {
+    let mut ecu = routines_ecu();
+    assert_eq!(ecu.request(&START), pos(&[0x71, 0x01, 0x02, 0x10]));
+    let results = pos(&[0x71, 0x03, 0x02, 0x10, 0x02]);
+    assert_eq!(ecu.request(&RESULTS), results);
+    assert_eq!(ecu.request(&STOP), pos(&[0x71, 0x02, 0x02, 0x10]));
+    // Results stay available once stopped; there is nothing left to stop.
+    assert_eq!(ecu.request(&RESULTS), results);
+    assert_eq!(ecu.request(&STOP), neg(0x31, Nrc::RequestSequenceError));
+    assert_eq!(ecu.request(&START), pos(&[0x71, 0x01, 0x02, 0x10]));
+    assert_eq!(ecu.request(&STOP), pos(&[0x71, 0x02, 0x02, 0x10]));
+}
+
+#[test]
+fn a_configured_routine_that_was_not_started_has_no_stop_and_no_results() {
+    let mut ecu = routines_ecu();
+    for request in [STOP, RESULTS] {
+        assert_eq!(ecu.request(&request), neg(0x31, Nrc::RequestSequenceError));
+    }
+}
+
+#[test]
+fn a_session_start_or_a_power_cycle_forgets_a_started_routine() {
+    let ends: [fn(&mut SimEcu); 3] = [
+        |ecu| enter(ecu, Session::Extended),
+        |ecu| enter(ecu, Session::Default),
+        |ecu| ecu.reconnect(),
+    ];
+    for end in ends {
+        let mut ecu = routines_ecu();
+        ecu.request(&START);
+        end(&mut ecu);
+        enter(&mut ecu, Session::Extended);
+        unlock(&mut ecu);
+        assert_eq!(ecu.request(&RESULTS), neg(0x31, Nrc::RequestSequenceError));
+    }
+}
+
+#[test]
+fn an_unsecured_routine_stays_started_only_across_a_restart_of_its_session() {
+    let started = || {
+        let mut config = routines_config();
+        config.routines[0].security_level = None;
+        let mut ecu = SimEcu::new(config);
+        enter(&mut ecu, Session::Extended);
+        assert_eq!(ecu.request(&START), pos(&[0x71, 0x01, 0x02, 0x10]));
+        ecu
+    };
+    let mut ecu = started();
+    enter(&mut ecu, Session::Extended);
+    assert_eq!(ecu.request(&STOP), pos(&[0x71, 0x02, 0x02, 0x10]));
+
+    for other in [Session::Default, Session::Programming] {
+        let mut ecu = started();
+        enter(&mut ecu, other);
+        enter(&mut ecu, Session::Extended);
+        assert_eq!(ecu.request(&RESULTS), neg(0x31, Nrc::RequestSequenceError));
+    }
+}
+
+#[test]
+fn a_configured_routine_checks_session_security_sub_function_and_length() {
+    let mut ecu = SimEcu::new(routines_config());
+    assert_eq!(ecu.request(&START), neg(0x31, Nrc::RequestOutOfRange));
+    enter(&mut ecu, Session::Extended);
+    assert_eq!(ecu.request(&START), neg(0x31, Nrc::SecurityAccessDenied));
+    unlock(&mut ecu);
+    assert_eq!(
+        ecu.request(&[0x31, 0x04, 0x02, 0x10]),
+        neg(0x31, Nrc::SubFunctionNotSupported)
+    );
+    for request in [
+        &START[..4],
+        &[0x31, 0x01, 0x02, 0x10, 0x05, 0x00],
+        &[0x31, 0x02, 0x02, 0x10, 0x00],
+        &[0x31, 0x03, 0x02, 0x10, 0x00],
+    ] {
+        assert_eq!(
+            ecu.request(request),
+            neg(0x31, Nrc::IncorrectMessageLengthOrInvalidFormat),
+            "{request:02X?}"
+        );
+    }
+    // The suppress bit suppresses the positive response of a start that happens.
+    assert_eq!(
+        ecu.request(&[0x31, 0x81, 0x02, 0x10, 0x05]),
+        SimResponse::NoResponse
+    );
+    assert_eq!(ecu.request(&STOP), pos(&[0x71, 0x02, 0x02, 0x10]));
+}
+
+#[test]
+fn only_a_routine_that_needs_a_stopped_engine_refuses_to_start_while_it_runs() {
+    let mut ecu = routines_ecu();
+    ecu.config.engine_running = true;
+    assert_eq!(ecu.request(&START), neg(0x31, Nrc::EngineIsRunning));
+    assert_eq!(ecu.request(&RESULTS), neg(0x31, Nrc::RequestSequenceError));
+    ecu.config.routines[0].requires_engine_stopped = false;
+    assert_eq!(ecu.request(&START), pos(&[0x71, 0x01, 0x02, 0x10]));
+}
+
+#[test]
+fn validate_refuses_bad_routines() {
+    assert_eq!(routines_config().validate(), Ok(()));
+    let changes: [fn(&mut RoutineConfig); 5] = [
+        |r| r.rid = 0xFF00,
+        |r| r.rid = 0xFF01,
+        |r| r.results.clear(),
+        |r| r.security_level = Some(2),
+        |r| r.session = Session::Default,
+    ];
+    for change in changes {
+        let mut config = routines_config();
+        change(&mut config.routines[0]);
+        assert!(config.validate().is_err(), "{:?}", config.routines[0]);
+    }
+    let mut twice = routines_config();
+    twice.routines.push(twice.routines[0].clone());
+    assert!(twice.validate().is_err());
+}
+
+#[test]
+fn restore_keeps_a_started_routine_and_refuses_one_the_session_does_not_have() {
+    let mut ecu = routines_ecu();
+    ecu.request(&START);
+    let snapshot = ecu.snapshot();
+    let mut restored = SimEcu::restore(snapshot.clone(), ManualClock::default(), Duration::ZERO)
+        .expect("the snapshot is valid");
+    assert_eq!(restored.request(&STOP), pos(&[0x71, 0x02, 0x02, 0x10]));
+
+    let mut json = serde_json::to_value(&snapshot).expect("serializes");
+    json["config"]["routines"] = serde_json::json!([]);
+    let changed: EcuSnapshot = serde_json::from_value(json).expect("deserializes");
+    SimEcu::restore(changed, ManualClock::default(), Duration::ZERO)
+        .expect_err("a started routine the configuration does not declare");
+
+    let mut json = serde_json::to_value(&snapshot).expect("serializes");
+    json["security_unlocked"] = serde_json::json!(false);
+    let locked: EcuSnapshot = serde_json::from_value(json).expect("deserializes");
+    SimEcu::restore(locked, ManualClock::default(), Duration::ZERO)
+        .expect_err("a started secured routine while security is locked");
+}

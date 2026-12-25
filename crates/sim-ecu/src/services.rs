@@ -11,7 +11,8 @@ use crate::{
     FLASH_START, Fault, FlashPhase, HeldIo, IoControl, MAX_BLOCK_LENGTH, MAX_DIDS_PER_READ,
     MAX_RESPONSE_LENGTH, MAX_SECURITY_ATTEMPTS, Nrc, PART_NUMBER_LENGTH, POSITIVE_RESPONSE_OFFSET,
     RID_CHECK_PROGRAMMING_DEPENDENCIES, RID_ERASE_MEMORY, SUPPRESS_POS_RSP, SW_VERSION_LENGTH,
-    ServiceResult, Session, SimEcu, fixed_width, is_builtin_did,
+    ServiceResult, Session, SimEcu, StartedRoutine, fixed_width, is_builtin_did,
+    is_builtin_routine,
 };
 
 const SID_DIAGNOSTIC_SESSION_CONTROL: u8 = 0x10;
@@ -559,6 +560,14 @@ impl SimEcu {
             suppress: message[1] & SUPPRESS_POS_RSP != 0,
         };
         let rid = u16::from_be_bytes([message[2], message[3]]);
+        if let Some(index) = self
+            .config
+            .routines
+            .iter()
+            .position(|r| r.rid == rid && !is_builtin_routine(rid))
+        {
+            return self.configured_routine(index, &sf, message);
+        }
         // Both routines exist only in the programming session.
         let known = matches!(rid, RID_ERASE_MEMORY | RID_CHECK_PROGRAMMING_DEPENDENCIES);
         if !known || self.session != Session::Programming {
@@ -617,6 +626,63 @@ impl SimEcu {
                 )
             }
         }
+    }
+
+    /// A routine of `EcuConfig::routines`, checked in the order of clause 13.2.4's figure:
+    /// session, security, SubFunction, length, then the conditions of a start or the sequence
+    /// of a stop or a request for results. startRoutine starts a started routine again.
+    fn configured_routine(
+        &mut self,
+        index: usize,
+        sf: &SubFunction,
+        message: &[u8],
+    ) -> ServiceResult {
+        let routine = &self.config.routines[index];
+        let rid = routine.rid;
+        if routine.session != self.session {
+            return Err(Nrc::RequestOutOfRange);
+        }
+        if routine.security_level.is_some() && !self.security_unlocked {
+            return Err(Nrc::SecurityAccessDenied);
+        }
+        // startRoutine, stopRoutine, requestRoutineResults.
+        if !matches!(sf.value, 0x01..=0x03) {
+            return Err(Nrc::SubFunctionNotSupported);
+        }
+        let option_length = if sf.value == 0x01 {
+            usize::from(routine.start_option_length)
+        } else {
+            0
+        };
+        if message.len() != 4 + option_length {
+            return Err(Nrc::IncorrectMessageLengthOrInvalidFormat);
+        }
+        let started = self.routines.iter().position(|r| r.rid == rid);
+        let mut data = vec![sf.value];
+        data.extend_from_slice(&rid.to_be_bytes());
+        match sf.value {
+            0x01 => {
+                if routine.requires_engine_stopped && self.config.engine_running {
+                    return Err(Nrc::EngineIsRunning);
+                }
+                let entry = StartedRoutine { rid, active: true };
+                match started {
+                    Some(at) => self.routines[at] = entry,
+                    None => self.routines.push(entry),
+                }
+            }
+            0x02 => match started {
+                Some(at) if self.routines[at].active => self.routines[at].active = false,
+                _ => return Err(Nrc::RequestSequenceError),
+            },
+            _ => {
+                if started.is_none() {
+                    return Err(Nrc::RequestSequenceError);
+                }
+                data.extend_from_slice(&routine.results);
+            }
+        }
+        reply(sf, positive(SID_ROUTINE_CONTROL, &data))
     }
 
     // ------------------------------------------------------------ 0x34 (clause 14.2)

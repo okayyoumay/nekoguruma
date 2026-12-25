@@ -2,7 +2,9 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use super::*;
-use crate::{DidConfig, DidWrite, Fault, IoControlConfig, ManualClock, Session, SimResponse};
+use crate::{
+    DidConfig, DidWrite, Fault, IoControlConfig, ManualClock, RoutineConfig, Session, SimResponse,
+};
 
 /// A state file path in a fresh temporary directory, removed when dropped.
 struct StateDir(tempfile::TempDir);
@@ -195,6 +197,37 @@ fn a_configuration_file_is_read_and_checked() {
     )
     .expect("file should be writable");
     assert!(read_ecu_config(&file).unwrap_err().contains("invalid"));
+}
+
+#[test]
+fn the_state_file_keeps_configured_routines_and_a_started_one() {
+    let dir = StateDir::new();
+    let config = EcuConfig {
+        routines: vec![RoutineConfig {
+            rid: 0x0210,
+            session: Session::Extended,
+            security_level: None,
+            start_option_length: 1,
+            results: vec![0x02],
+            requires_engine_stopped: true,
+        }],
+        ..default_ecu_config()
+    };
+    let mut ecu = SimEcu::new(config);
+    ecu.request(&[0x10, 0x03]);
+    assert_eq!(
+        ecu.request(&[0x31, 0x01, 0x02, 0x10, 0x05]),
+        SimResponse::Positive(vec![0x71, 0x01, 0x02, 0x10])
+    );
+    save_ecu_state(&dir.file(), &mut ecu).expect("the state should be written");
+    let mut loaded = load_ecu_state(&dir.file())
+        .expect("the state should load")
+        .expect("the file exists");
+    assert_eq!(loaded.config.routines, ecu.config.routines);
+    assert_eq!(
+        loaded.request(&[0x31, 0x02, 0x02, 0x10]),
+        SimResponse::Positive(vec![0x71, 0x02, 0x02, 0x10])
+    );
 }
 
 #[test]

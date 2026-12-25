@@ -1711,7 +1711,9 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   simulators with the bundled object server: each job's stored events and result object, one
   `jobCreated` audit row each, the second job created only after the first's lock is freed, and
   the coding the write job changed in the simulated ECU. A job cancelled through the Web API
-  while it runs, its program having no safe sections, ends `cancelled`. A second `writeSettings` job, whose
+  while it runs, its program having no safe sections, ends `cancelled`. One cancelled while it is inside an uninterruptible section, the ECU keeping
+  the section's reads pending, still sends the section's second read while it is
+  `cancelRequested`, then ends `cancelled` without the read after the section. A second `writeSettings` job, whose
   read-back of the new coding the ECU refuses, rolls back: the procedure writes the saved coding
   back and reads it again, the ECU keeps its old coding, and the job ends `failed` with the
   procedure code `CODING_ROLLED_BACK`, no result object, its one `jobCreated` row and its lock

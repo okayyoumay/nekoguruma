@@ -8352,6 +8352,103 @@ pub(crate) mod tests {
             outcome_name(&Err(JobError::CommLogMismatch)),
             "CommLogMismatch"
         );
+
+        let errors = one_of_every_job_error();
+        let mut names = std::collections::BTreeSet::new();
+        let count = errors.len();
+        for error in errors {
+            let debug = format!("{error:?}");
+            let variant = debug
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap();
+            // The variant's name and nothing else, so none of what the error carries.
+            assert_eq!(outcome_name(&Err(error)), variant, "{debug}");
+            names.insert(variant.to_owned());
+        }
+        // No variant has two samples standing in for another.
+        assert_eq!(names.len(), count);
+    }
+
+    /// One sample of every [`JobError`] variant, with data wherever the variant carries some.
+    fn one_of_every_job_error() -> Vec<JobError> {
+        macro_rules! one_of_every {
+            ($($variant:pat => $sample:expr,)+) => {{
+                // No wildcard arm: a new variant does not compile until it is listed here, and
+                // listing it takes a sample.
+                let _listed = |error: &JobError| match error {
+                    $($variant => (),)+
+                };
+                vec![$($sample,)+]
+            }};
+        }
+        let text = || "data-of-the-job".to_owned();
+        let identity = diag_ir::IdentityKind::Vin;
+        one_of_every! {
+            JobError::CurrentThreadRuntime => JobError::CurrentThreadRuntime,
+            JobError::Link(_) => JobError::Link(crate::host::HostError::EventStreamEnded),
+            JobError::Vm { .. } => JobError::Vm { pc: 7, source: diag_ir::VmError::StepLimit },
+            JobError::Program(_) => {
+                JobError::Program(diag_ir::ProgramError::ActuatorTestWithFlash)
+            },
+            JobError::Host { .. } => JobError::Host { pc: 7, source: crate::host::HostError::EventStreamEnded },
+            JobError::Unanswerable(_) => JobError::Unanswerable(diag_ir::WaitingOn::Hmi),
+            JobError::StepLimit(_) => JobError::StepLimit(7),
+            JobError::Refused { .. } => {
+                JobError::Refused { pc: 7, source: crate::host::HostError::EventStreamEnded }
+            },
+            JobError::Cancelled => JobError::Cancelled,
+            JobError::StartDeadlinePassed => JobError::StartDeadlinePassed,
+            JobError::SeveralTargets { .. } => JobError::SeveralTargets { count: 2 },
+            JobError::Journal(_) => {
+                JobError::Journal(crate::journal::JournalError::InvalidJobId(text()))
+            },
+            JobError::IdentityUnreadable { .. } => {
+                JobError::IdentityUnreadable { pc: 7, identity }
+            },
+            JobError::IdentityRead { .. } => JobError::IdentityRead {
+                pc: 7,
+                identity,
+                source: crate::host::HostError::EventStreamEnded,
+            },
+            JobError::IdentityMismatch { .. } => JobError::IdentityMismatch { identity },
+            JobError::OnSiteInterventionRequired(_) => JobError::OnSiteInterventionRequired(
+                crate::restart::OnSiteReason::UnreadableJournal(text()),
+            ),
+            JobError::ProcedureFailed { .. } => {
+                JobError::ProcedureFailed { pc: 7, code: text(), detail: text() }
+            },
+            JobError::NoReprogrammingSlot => JobError::NoReprogrammingSlot,
+            JobError::LinkUnconfirmed => JobError::LinkUnconfirmed,
+            JobError::Panicked => JobError::Panicked,
+            JobError::NoDeclarations => JobError::NoDeclarations,
+            JobError::Sources(_) => JobError::Sources(crate::inputs::TableError::Document {
+                service_id: 1,
+                field_id: 2,
+                reason: text(),
+            }),
+            JobError::NoArtifact => JobError::NoArtifact,
+            JobError::ArtifactDiffersFromJournal => JobError::ArtifactDiffersFromJournal,
+            JobError::ArtifactMismatch { .. } => {
+                JobError::ArtifactMismatch { named: text(), actual: text() }
+            },
+            JobError::SegmentOutsideArtifact { .. } => JobError::SegmentOutsideArtifact {
+                pc: 7,
+                session: 1,
+                segment: 2,
+                end: 9,
+                artifact_len: 8,
+            },
+            JobError::Undeclared { .. } => {
+                JobError::Undeclared { pc: 7, source: diag_ir::VmError::StepLimit }
+            },
+            JobError::VehicleLock(_) => {
+                JobError::VehicleLock(crate::guards::GuardError::InvalidVci(text()))
+            },
+            JobError::GuardsMissing => JobError::GuardsMissing,
+            JobError::CommLogMismatch => JobError::CommLogMismatch,
+            JobError::NoCommLogDir => JobError::NoCommLogDir,
+        }
     }
 
     // ---- exchange entries (design 8.11 "Exchange entry") ----

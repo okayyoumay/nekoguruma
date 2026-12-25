@@ -11457,6 +11457,17 @@ mod tests {
         }
         assert_eq!(service_name(0x38), Some("RequestFileTransfer"));
         assert_eq!(service_name(0x3D), Some("WriteMemoryByAddress"));
+        // Every name of both tables is one word: no space, hyphen or punctuation.
+        for code in 0..=u8::MAX {
+            for (table, name) in [("nrc", nrc_name(code)), ("service", service_name(code))] {
+                if let Some(name) = name {
+                    assert!(
+                        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric()),
+                        "{table} {code:#04x}: {name:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

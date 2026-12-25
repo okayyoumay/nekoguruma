@@ -12,11 +12,16 @@
 
 #![cfg(debug_assertions)]
 
+use std::collections::BTreeMap;
+use std::fmt::Debug;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use j2534_0404_service::service::J2534Service;
 use serial_test::serial;
 use tonic::{Code, Status};
+use tracing::field::{Field, Visit};
+use tracing::{Event, Level, Metadata, span};
 use vci_service_interface::{GetModuleIdsRequest, vci_service_server::VciService};
 use vci_service_launcher::{ConfigFile, vci_server::VciServer};
 
@@ -94,6 +99,45 @@ async fn start_with(
     J2534Service::new(config, config_file, tokio::sync::watch::channel(false).1).await
 }
 
+/// The fields of each warning logged while this subscriber is installed.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<BTreeMap<&'static str, String>>>>);
+
+struct Fields(BTreeMap<&'static str, String>);
+
+impl Visit for Fields {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+        self.0.insert(field.name(), format!("{value:?}"));
+    }
+}
+
+/// Spans are not followed: only the events are looked at.
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        if *event.metadata().level() == Level::WARN {
+            let mut fields = Fields(BTreeMap::new());
+            event.record(&mut fields);
+            self.0.lock().expect("warnings").push(fields.0);
+        }
+    }
+
+    fn enter(&self, _: &span::Id) {}
+
+    fn exit(&self, _: &span::Id) {}
+}
+
 #[tokio::test]
 #[serial]
 async fn device_mode_refuses_a_library_that_fails_a_check() {
@@ -126,9 +170,31 @@ async fn device_mode_refuses_a_library_that_fails_a_check() {
 async fn user_mode_reports_and_loads_a_library_that_fails_a_check() {
     let test_library = TestLibrary::new("");
     make_writable_by_regular_users(&test_library.library);
+    let warnings = Warnings::default();
+    // The test's runtime is single-threaded, so the startup logs on this thread.
+    let _guard = tracing::subscriber::set_default(warnings.clone());
     start("user")
         .await
         .expect("user mode should load the library despite the findings");
+
+    let warnings = warnings.0.lock().expect("warnings");
+    let report = warnings
+        .iter()
+        .find(|fields| {
+            fields.get("message").is_some_and(|m| {
+                m == "loading the library in user mode although it failed the pre-load checks"
+            })
+        })
+        .unwrap_or_else(|| panic!("no report of the failed checks in {warnings:?}"));
+    let name = test_library.library.file_name().expect("library file name");
+    let finding = format!(
+        "{} (library): writable by regular users",
+        name.to_string_lossy()
+    );
+    assert!(
+        report.get("findings").is_some_and(|f| f.contains(&finding)),
+        "{report:?}"
+    );
 }
 
 #[tokio::test]

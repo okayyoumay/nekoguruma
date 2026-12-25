@@ -1694,7 +1694,13 @@ async fn stopcomm_serializes_against_a_racing_repeat_message_start() {
 
     let mut client_start = client.clone();
     let mut client_stop = client.clone();
-    let start_fut = io_ctl_cll(&mut client_start, cll_handle, start_id, Some(setup), true);
+    let start_fut = io_ctl_cll(
+        &mut client_start,
+        cll_handle,
+        start_id,
+        Some(setup.clone()),
+        true,
+    );
     let stop_fut = client_stop.start_com_primitive(StartComPrimitiveRequest {
         cop_tag: None,
         cll_handle: Some(cll_handle),
@@ -1715,23 +1721,46 @@ async fn stopcomm_serializes_against_a_racing_repeat_message_start() {
         "CoptStopcomm should finish"
     );
 
-    if let Ok(output) = start_result {
-        let msg_id = match output.and_then(|d| d.data) {
-            Some(data_item::Data::Unum32Value(msg_id)) => msg_id,
-            other => panic!(
-                "PDU_IOCTL_START_REPEAT_MESSAGE should return a Unum32Value MsgId, got {other:?}"
-            ),
-        };
+    // A START that loses the race finds no established connection to take a
+    // TX-ID from.
+    let assert_refused_without_connection = |status: tonic::Status| {
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
         assert!(
-            !server
-                .backdoor
-                .repeat_message_exists(MOCK_CHANNEL_ID, msg_id),
-            "a repeat slot that won its race against a racing CoptStopcomm's connection \
-             teardown must still be stopped by StopComm's own repeat-slot sweep -- never left \
-             autonomously retransmitting the connection's now-stale established TX-ID after \
-             native teardown"
+            status
+                .message()
+                .contains("requires an established connection"),
+            "the START must be refused for want of an established TP2.0 connection, got \
+             {status:?}"
         );
+    };
+    match start_result {
+        Ok(output) => {
+            let msg_id = match output.and_then(|d| d.data) {
+                Some(data_item::Data::Unum32Value(msg_id)) => msg_id,
+                other => panic!(
+                    "PDU_IOCTL_START_REPEAT_MESSAGE should return a Unum32Value MsgId, got \
+                     {other:?}"
+                ),
+            };
+            assert!(
+                !server
+                    .backdoor
+                    .repeat_message_exists(MOCK_CHANNEL_ID, msg_id),
+                "a repeat slot that won its race against a racing CoptStopcomm's connection \
+                 teardown must still be stopped by StopComm's own repeat-slot sweep -- never \
+                 left autonomously retransmitting the connection's now-stale established TX-ID \
+                 after native teardown"
+            );
+        }
+        Err(status) => assert_refused_without_connection(status),
     }
+
+    // Which side wins above is up to the scheduler, so the refusal is also
+    // checked in the one order that is fixed: a START after the stop finished.
+    let late_start = io_ctl_cll(&mut client, cll_handle, start_id, Some(setup), true).await;
+    assert_refused_without_connection(
+        late_start.expect_err("a START after CoptStopcomm finished must be refused"),
+    );
 
     drop(events);
     server.shutdown().await;

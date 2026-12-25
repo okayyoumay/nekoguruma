@@ -8559,16 +8559,12 @@ impl J2534Service {
 /// acquisition, not the write followed by a separately-locked trim -- the
 /// crux of the fix (see that handler's own doc comment).
 ///
-/// **Correction (edge-case-hunter review):** the sequential test below
-/// (`policy_change_and_trim_are_atomic_so_a_push_right_after_never_exceeds_the_new_cap`)
-/// does NOT actually prove the one-critical-section property despite its
-/// name -- it calls the IOCTL handler to completion, then checks state
-/// afterward, so nothing ever races during the test. It passes identically
-/// whether the write and the trim share one `rx_buf` lock acquisition or two
-/// separate ones (confirmed by temporarily re-splitting the real handler and
-/// re-running it: still passed). It is kept as a basic end-state sanity
-/// check (e.g. it would still catch the trim being dropped entirely), but
-/// the genuine concurrency proof is
+/// The sequential test below
+/// (`set_event_queue_properties_trims_the_backlog_to_the_new_cap_and_a_later_push_stays_within_it`)
+/// checks only the end state: the handler has returned before anything looks,
+/// so it passes whether the write and the trim share one `rx_buf` lock
+/// acquisition or two. It catches the trim being dropped. The
+/// one-critical-section property is checked by
 /// `concurrent_push_racing_the_gap_between_write_and_trim_never_leaks_pre_trim_backlog_live`
 /// below -- see its own doc comment for the mechanism and for why a bare
 /// final-state check can never distinguish split from atomic here, even
@@ -8698,7 +8694,8 @@ mod ioctl_set_event_queue_properties_atomic_trim_tests {
     }
 
     #[tokio::test]
-    async fn policy_change_and_trim_are_atomic_so_a_push_right_after_never_exceeds_the_new_cap() {
+    async fn set_event_queue_properties_trims_the_backlog_to_the_new_cap_and_a_later_push_stays_within_it()
+     {
         // Seeded well over the new cap, at the pre-existing default cap
         // (RX_BUF_CAPACITY), same shape as a CLL that has been quietly
         // accumulating backlog under the old, larger policy.
@@ -8727,15 +8724,12 @@ mod ioctl_set_event_queue_properties_atomic_trim_tests {
         assert_eq!(
             rx_buf.lock().await.items.len(),
             new_cap,
-            "the trim must already have applied by the time the IOCTL call returns -- the \
-             write and the trim are one critical section, not write-then-separately-trim"
+            "the trim must already have applied by the time the IOCTL call returns"
         );
 
-        // One more push through a REAL `deliver_or_enqueue` producer: no
-        // timing race needed to make this deterministic, because the policy
-        // write and the trim above already happened atomically -- this push
-        // reads the already-lowered cap fresh under the queue's own lock, the
-        // same lock the IOCTL handler just released.
+        // One more push through a REAL `deliver_or_enqueue` producer, after
+        // the IOCTL has returned: it reads the lowered cap under the queue's
+        // own lock.
         events::send_cll_status(
             &service.subscriptions,
             &service.logical_links,
@@ -8752,8 +8746,8 @@ mod ioctl_set_event_queue_properties_atomic_trim_tests {
     }
 
     /// Genuine concurrent regression test for the one-critical-section
-    /// property the sequential test above cannot actually exercise (see
-    /// this module's own doc comment for edge-case-hunter's finding).
+    /// property the sequential test above cannot exercise (see this module's
+    /// own doc comment).
     ///
     /// **Mechanism**: `tokio::sync::Mutex` grants its lock to queued waiters
     /// strictly FIFO. The test holds `rx_buf` itself first, spawns the IOCTL

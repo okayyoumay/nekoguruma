@@ -9401,7 +9401,16 @@ def main():
     /// An ECU that refuses the reset and leaves the confirmation unanswered.
     #[test]
     fn an_ecu_that_refuses_the_reset_and_cannot_be_confirmed_needs_on_site_intervention() {
-        for reset in [ResetAnswer::Refuse(0x22), ResetAnswer::NoAnswer] {
+        for (reset, cause) in [
+            (
+                ResetAnswer::Refuse(0x22),
+                restart::PassiveCause::ResetRefused { nrc: 0x22 },
+            ),
+            (
+                ResetAnswer::NoAnswer,
+                restart::PassiveCause::ResetOutcomeUnknown,
+            ),
+        ] {
             let (result, host, _) = restart_after(
                 &flash_program(),
                 |host| host.lose_routine = Some(0xFF00),
@@ -9410,17 +9419,8 @@ def main():
                     host.session = SessionAnswer::Other(0x03);
                 },
             );
-            assert!(
-                matches!(
-                    not_confirmed_of(&result),
-                    restart::Teardown::Passive(
-                        restart::PassiveCause::ResetRefused { .. }
-                            | restart::PassiveCause::ResetOutcomeUnknown
-                    )
-                ),
-                "{result:?}"
-            );
-            assert_eq!(host.session_reads.len(), 1);
+            assert_eq!(not_confirmed_of(&result), passive(cause), "{reset:?}");
+            assert_eq!(host.session_reads.len(), 1, "{reset:?}");
         }
     }
 
@@ -14874,28 +14874,47 @@ def main():
     /// A restart that does not establish the vehicle, or finds another, takes no vehicle lock.
     #[test]
     fn a_restart_without_a_matching_vin_takes_no_vehicle_lock() {
+        let not_established = |result: &Result<VmState, JobError>| {
+            matches!(
+                result,
+                Err(JobError::OnSiteInterventionRequired(
+                    OnSiteReason::IdentityNotEstablished {
+                        identity: IdentityKind::Vin,
+                        teardown: restart::Teardown::Passive(restart::PassiveCause::Gate(
+                            restart::PassiveReason::VinNotEstablished
+                        )),
+                        ..
+                    }
+                ))
+            )
+        };
+        // The case, the job's VIN, the ECU's answer, whether the program names a VIN source,
+        // and how often the restart reads the VIN.
         let cases = [
             (
                 "mismatch",
                 Some(TARGET_VIN),
                 Some(b"WDB99999999999999".to_vec()),
                 true,
+                1,
             ),
-            ("unread", Some(TARGET_VIN), None, true),
+            ("unread", Some(TARGET_VIN), None, true, 2),
             (
                 "no-target",
                 None,
                 Some(TARGET_VIN.as_bytes().to_vec()),
                 true,
+                0,
             ),
             (
                 "no-source",
                 Some(TARGET_VIN),
                 Some(TARGET_VIN.as_bytes().to_vec()),
                 false,
+                0,
             ),
         ];
-        for (tag, vin, answer, has_source) in cases {
+        for (tag, vin, answer, has_source, vin_reads) in cases {
             let mut program = flash_program();
             if !has_source {
                 program.identity.vin = None;
@@ -14905,9 +14924,35 @@ def main():
             let slot: GuardSlot = Arc::new(Mutex::new(Some(take_guards(&dir))));
             let mut host = FlashHost::new(Rc::new(Cell::new(0)));
             host.vin = answer;
-            let _ = resume_in(&program, &dir, &mut host, false, vin, &slot);
+            let result = resume_in(&program, &dir, &mut host, false, vin, &slot);
+            if tag == "mismatch" {
+                assert!(
+                    matches!(
+                        result,
+                        Err(JobError::IdentityMismatch {
+                            identity: IdentityKind::Vin
+                        })
+                    ),
+                    "{tag}: {result:?}"
+                );
+            } else {
+                assert!(not_established(&result), "{tag}: {result:?}");
+            }
+            assert_eq!(host.vin_reads, vin_reads, "{tag}");
             let guards = slot.lock().unwrap().take().unwrap();
             assert!(!guards.holds_vehicle(), "{tag}");
+            // Taking a vehicle lock sweeps the `vehicle-*.lock` files into the lock directory,
+            // so none there means none was taken and let go either.
+            let vehicle_files: Vec<_> = std::fs::read_dir(guard_setup(&dir).dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().starts_with("vehicle-"))
+                .collect();
+            assert!(
+                vehicle_files.is_empty(),
+                "{tag}: {} vehicle lock files",
+                vehicle_files.len()
+            );
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
@@ -23025,12 +23070,23 @@ def main():
     fn a_continuation_of_a_job_with_no_vin_reads_none() {
         let program = plain_steps(&[(0x22, Safe), (0x3E, Safe)]);
         let dir = journal_dir("loss-no-vin");
+        let mirror = Arc::new(Mutex::new(Vec::new()));
         let result = first_run_for(&program, &dir, after_loss_limits(), None, |host| {
             host.fail_service = Some((0x3E, [vci_lost()].into()));
             host.reopen_script = [ReopenAttempt::Opened].into();
+            host.mirror = Some(Arc::clone(&mirror));
         });
         result.expect("the run completes");
         assert_eq!(plain_resumes(&dir), 1);
+        // Only the procedure's own requests: no read of the VIN (0xF190) on the new link.
+        assert_eq!(
+            *mirror.lock().unwrap(),
+            [
+                Sent::Service(0x22, vec![1]),
+                Sent::Service(0x3E, vec![1]),
+                Sent::Service(0x3E, vec![1]),
+            ]
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

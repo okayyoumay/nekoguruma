@@ -322,6 +322,7 @@ pub(super) fn ioctl_output_to_data_item(output: &BorrowedDataItem) -> Result<Dat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iso22900::E_PDU_IT;
     use tonic::Code;
 
     #[test]
@@ -352,7 +353,15 @@ mod tests {
         let result = ioctl_input_to_owned(DataItem {
             data: Some(DataItemData::Unum32Value(42)),
         });
-        result.unwrap();
+        let owned = result.unwrap();
+        assert_eq!(owned.as_ref().item_type(), E_PDU_IT::PDU_IT_IO_UNUM32);
+        // Read back through the output conversion, which reads the item's payload.
+        assert_eq!(
+            ioctl_output_to_data_item(owned.as_ref()).unwrap(),
+            DataItem {
+                data: Some(DataItemData::Unum32Value(42)),
+            }
+        );
     }
 
     #[test]
@@ -364,6 +373,17 @@ mod tests {
                 },
             )),
         });
-        result.unwrap();
+        let owned = result.unwrap();
+        assert_eq!(owned.as_ref().item_type(), E_PDU_IT::PDU_IT_IO_BYTEARRAY);
+        assert_eq!(
+            ioctl_output_to_data_item(owned.as_ref()).unwrap(),
+            DataItem {
+                data: Some(DataItemData::BytearrayData(
+                    vci_service_interface::IoBytearray {
+                        data: vec![9, 8, 7],
+                    },
+                )),
+            }
+        );
     }
 }

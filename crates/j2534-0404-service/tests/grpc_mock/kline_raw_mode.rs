@@ -313,19 +313,14 @@ async fn raw_mode_kline_tx_rejects_cop_data_outside_size_range() {
     server.shutdown().await;
 }
 
-/// A `StartComPrimitive(CoptStartcomm)` with a SID 0x83 Access Timing
-/// Parameter request (ADR-146) at a RawMode=ON K-line CLL: verifies
-/// `AccessTimingConfig::with_request`'s `tx_prefix`-anchored SID/TPI
-/// capture (ADR-198 Phase 2, extending ADR-196 Decision item 3b) does not
-/// crash or misclassify a genuine SID 0x83 request whose bytes sit after
-/// the client's own KWP header, by confirming the COP completes and the
-/// service applies no unexpected rejection. `service.rs`'s
-/// `timing_change_config_with_request_extracts_tpi_at_nonzero_tx_prefix`
-/// and `events_bind_frame_tests.rs`'s `observe_timing_response_tpi2_*`/
-/// `bind_frame_recognizes_tpi2_response_at_nonzero_raw_prefix` unit tests
-/// cover the actual anchor-rebasing logic directly, against the exact
-/// production call chain -- this test is the end-to-end confirmation that
-/// the whole COP completes normally through the real RPC surface.
+/// A `StartComPrimitive(CoptSendrecv)` carrying a SID 0x83 Access Timing
+/// Parameter request (ADR-146) at a RawMode=ON K-line CLL, answered by the
+/// ECU's positive response: both the request's SID/TPI and the response's sit
+/// after the frame's own KWP header (ADR-198 Phase 2, extending ADR-196
+/// Decision item 3b), and the service must classify them there. The request
+/// reaches the wire unchanged, the response is delivered whole and flagged
+/// `ECU_TIMING_CHANGE`, the COP finishes, and `CP_ModifyTiming` adopts the
+/// response's timing values.
 #[tokio::test]
 #[serial]
 async fn raw_mode_kline_access_timing_request_completes_without_misclassification() {
@@ -345,26 +340,68 @@ async fn raw_mode_kline_access_timing_request_completes_without_misclassificatio
     // genuine SID 0x83 TPI=2 (read active values) request -- tx_prefix
     // resolves to 3 for this frame shape.
     let cop_data = vec![0x40, 0x6A, 0xF1, 0x83, 0x02];
-    client
+    // The positive response behind the same header shape, carrying the five
+    // timing bytes: P2Min, P2Max, P3Min, P3Max, P4Min.
+    let response = vec![0x48, 0x6B, 0x10, 0xC3, 0x02, 20, 100, 110, 40, 10];
+    server
+        .backdoor
+        .arm_write_rx_injection(MOCK_CHANNEL_ID, &response, j2534_0404::ISO14230, 0);
+    let cop_handle = client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
             cll_handle: Some(cll_handle),
             cop_type: vci_service_interface::ComOperationType::CoptSendrecv as i32,
-            cop_data,
+            cop_data: cop_data.clone(),
             cop_ctrl_data: Some(ComPrimitiveCtrlData {
                 time: 0,
                 num_send_cycles: 1,
-                num_receive_cycles: 0,
+                num_receive_cycles: 1,
                 temp_param_update: 0,
-                expected_response_array: Vec::<ExpectedResponseData>::new(),
+                expected_response_array: vec![ExpectedResponseData {
+                    response_type: 0,
+                    acceptance_id: 0,
+                    mask_data: vec![],
+                    pattern_data: vec![],
+                    unique_resp_ids: vec![],
+                }],
                 tx_flag: None,
             }),
         })
         .await
         .expect(
             "a genuine SID 0x83 Access Timing Parameter request at a RawMode K-line CLL must \
-             be accepted and complete, not panic or be misclassified",
+             be accepted",
+        )
+        .into_inner()
+        .cop_handle
+        .expect("start_com_primitive should return the COP handle");
+
+    let result = wait_for_result_data(&mut client, cll_handle).await;
+    assert_result_data_with_rx_flag(&result, &[], &[], &response, &[0x00, 0x02, 0x00, 0x00]);
+    wait_for_cop_finished(&mut client, cop_handle).await;
+
+    assert_eq!(server.backdoor.written_count(MOCK_CHANNEL_ID), 1);
+    assert_eq!(server.backdoor.written_data(MOCK_CHANNEL_ID, 0), cop_data);
+
+    // The adopted values are stored after the response is delivered, once the
+    // hardware push returns, so poll for them. P3Max's byte maps to
+    // CP_P2Star at 250 ms per unit, P2Max's to CP_P2Max at 0.5 ms per unit.
+    let mut adopted = (0, 0);
+    for _ in 0..200 {
+        adopted = (
+            get_com_param_by_name_unum32(&mut client, cll_handle, "CP_P2Star").await,
+            get_com_param_unum32(&mut client, cll_handle, j2534_0404::P2_MAX).await,
         );
+        if adopted == (10_000_000, 50_000) {
+            break;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        adopted,
+        (10_000_000, 50_000),
+        "CP_ModifyTiming must adopt (CP_P2Star, CP_P2Max) from the 0xC3 response"
+    );
 
     server.shutdown().await;
 }

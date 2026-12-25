@@ -66,9 +66,8 @@ mod tests {
             DOWNLOAD_RESULTS,
         ] {
             assert!(!table.is_empty());
-            let mut sorted = table.to_vec();
-            sorted.dedup();
-            assert_eq!(sorted, table);
+            let unique: std::collections::BTreeSet<u16> = table.iter().copied().collect();
+            assert_eq!(unique.len(), table.len(), "{table:?}");
             // A 4xx is listed only where the route promises it (begin's and completion's 409).
             assert!(table.iter().all(|s| (100..=299).contains(s) || *s == 409));
         }

@@ -562,6 +562,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-570](ADR-570-listing-a-tenants-ir-documents.md) | Listing a Tenant's IR Documents | Accepted | design 6.8, 8.2.6; `api/openapi.yaml`, `crates/server`; extends ADR-500 |
 | [ADR-571](ADR-571-reading-a-jobs-result.md) | A Job's Result Is the Current Generation's Uploaded Object, Read Under the Job's Rule and Verified Before It Is Sent | Accepted | design 6.8, `api/openapi.yaml`, `crates/server` |
 | [ADR-572](ADR-572-the-browser-tests-server-runs-a-real-agent-with-the-simulators.md) | The Browser Tests' Server Runs a Real Agent With the Simulators | Accepted | design 13.4, `crates/ngr-server-harness`, `crates/server/tests`, `web/`, `ci.yml`; extends ADR-566 item 7 and ADR-514 |
+| [ADR-573](ADR-573-the-job-screens-poll-with-an-idle-stop-and-keep-the-job-in-the-url-fragment.md) | The Job Screens Poll With an Idle Stop, Keep the Job ID in the URL Fragment and Show a Result as Its Values | Accepted | design 9.6, 13.4, `web/` |
 
 ## Status Legend
 
@@ -915,6 +916,7 @@ the predecessor repository these ADRs came from.
 - ADR-563
 - ADR-566 (Decision item 7 extended by ADR-572)
 - ADR-570
+- ADR-573
 
 ### vci-service-manager Process Startup
 - ADR-073

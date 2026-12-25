@@ -14,7 +14,8 @@ const PRESETS: Record<Agent['preset'], string> = {
 /**
  * The operator's agents (design 6.6), read when the element appears and when the user asks, never
  * on a timer: a request would keep an unattended screen's session alive (design 9.6, ADR-469).
- * Fires `ngr-signed-out` when the server answers that there is no session.
+ * Fires `ngr-agents-listed` with each list it reads, empty after a failed read, and
+ * `ngr-signed-out` when the server answers that there is no session.
  */
 class NgrAgentList extends LitElement {
   static override styles = [
@@ -82,6 +83,7 @@ class NgrAgentList extends LitElement {
     switch (result.kind) {
       case 'listed':
         this.listed = result.agents;
+        this.announce(result.agents);
         break;
       case 'signedOut':
         this.dispatchEvent(new CustomEvent('ngr-signed-out'));
@@ -89,8 +91,13 @@ class NgrAgentList extends LitElement {
       case 'failed':
         this.listed = null;
         this.failure = result;
+        this.announce([]);
         break;
     }
+  }
+
+  private announce(listed: Agent[]): void {
+    this.dispatchEvent(new CustomEvent<Agent[]>('ngr-agents-listed', { detail: listed }));
   }
 
   private status(): string {

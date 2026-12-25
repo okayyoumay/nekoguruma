@@ -1,87 +1,540 @@
-import { expect, test, type Page } from '@playwright/test';
+import { text } from 'node:stream/consumers';
+
+import { expect, test, type Page, type Request } from '@playwright/test';
 
 import { ecuVin } from './ecu.ts';
 import { PASSWORD, USERNAME } from './operator.ts';
 import { signIn } from './session.ts';
 
-/** The answer of one request the page sends to its own origin. */
-interface Answer {
-  status: number;
-  body: unknown;
-}
+/** The real agent `ngr-e2e-server` connects, and one of its rows that are never online. */
+const ONLINE_AGENT = 'E2E Bench Agent';
+const OFFLINE_AGENT = 'E2E Workstation';
 
-/**
- * Sends a request from the page, so that the session cookie and the `Origin` header are the
- * browser's own.
- */
-function send(
-  page: Page,
-  path: string,
-  init: { method?: string; headers?: Record<string, string>; body?: string } = {},
-): Promise<Answer> {
-  return page.evaluate(
-    async ([path, init]) => {
-      const response = await fetch(path, init);
-      const text = await response.text();
-      return { status: response.status, body: text === '' ? null : (JSON.parse(text) as unknown) };
-    },
-    [path, init] as const,
-  );
-}
+const stateOf = (page: Page) => page.getByRole('definition').getByRole('status');
+const cancelButton = (page: Page) => page.getByRole('button', { name: 'Cancel job' });
+const resumeButton = (page: Page) => page.getByRole('button', { name: 'Resume' });
+const createButton = (page: Page) => page.getByRole('button', { name: 'Create job' });
 
-test('an acquisition job created in the browser completes and its result holds the VIN', async ({
-  page,
-}) => {
-  // Above the two waits below, 30 s each, so that a job that hangs fails with its wait's message.
-  test.setTimeout(90_000);
+async function signedIn(page: Page): Promise<void> {
   await page.goto('/');
   await signIn(page, USERNAME, PASSWORD);
   await expect(page.getByRole('table', { name: 'Agents' })).toBeVisible();
+}
 
-  const agents = (await send(page, '/api/v1/agents')).body as {
-    agentId: string;
-    online: boolean;
-  }[];
-  const agent = agents.find(({ online }) => online);
-  const documents = (await send(page, '/api/v1/documents')).body as {
-    documents: { digest: string }[];
-  };
-  expect(agent).toBeDefined();
-  expect(documents.documents).toHaveLength(1);
+/** Chooses the real agent, its VCI and the stored document in the job form. */
+async function fillForm(page: Page): Promise<void> {
+  await page.getByLabel('Agent', { exact: true }).selectOption({ label: ONLINE_AGENT });
+  await page.getByLabel('VCI', { exact: true }).selectOption('sim-vci');
+  // The one stored document; the first option is the prompt to choose.
+  await page.getByLabel('IR document').selectOption({ index: 1 });
+}
 
-  const created = await send(page, '/api/v1/jobs', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
-    body: JSON.stringify({
-      kind: 'acquire',
-      agentId: agent?.agentId,
-      vciId: 'sim-vci',
-      irDigests: [documents.documents[0]?.digest],
-    }),
+/**
+ * Creates a job for an agent that is never online, through the page's own `fetch` (the form does
+ * not offer such an agent). The server never sends it, so it stays `received` until someone
+ * cancels it. Opens its view.
+ */
+async function openWaitingJob(page: Page): Promise<string> {
+  const jobId = await page.evaluate(async (name) => {
+    const agents = (await (await fetch('/api/v1/agents')).json()) as {
+      agentId: string;
+      displayName: string;
+    }[];
+    const { documents } = (await (await fetch('/api/v1/documents')).json()) as {
+      documents: { digest: string }[];
+    };
+    const created = await fetch('/api/v1/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
+      body: JSON.stringify({
+        kind: 'acquire',
+        agentId: agents.find(({ displayName }) => displayName === name)?.agentId,
+        vciId: 'sim-vci',
+        irDigests: [documents[0]?.digest],
+      }),
+    });
+    return ((await created.json()) as { jobId: string }).jobId;
+  }, OFFLINE_AGENT);
+  await page.evaluate((jobId) => {
+    location.hash = `job=${jobId}`;
+  }, jobId);
+  await expect(stateOf(page)).toHaveText('received');
+  return jobId;
+}
+
+/** Counts the reads of jobs the page sends from now on. */
+function countJobReads(page: Page): () => number {
+  let reads = 0;
+  page.on('request', (request: Request) => {
+    if (request.method() === 'GET' && /\/api\/v1\/jobs\/[^/]+$/.test(request.url())) reads += 1;
   });
-  expect(created.status).toBe(202);
-  const { jobId } = created.body as { jobId: string };
+  return () => reads;
+}
 
-  await expect
-    .poll(async () => ((await send(page, `/api/v1/jobs/${jobId}`)).body as { state: string }).state, {
-      message: 'the job completes',
-      timeout: 30_000,
-    })
-    .toBe('completed');
+/** Waits for an answer to a request of the page, behind which earlier events have arrived. */
+const roundTrip = (page: Page) =>
+  page.evaluate(async () => (await fetch('/api/v1/me')).status);
 
-  // The result is uploaded after the job's end, so it may not be there yet (404).
-  let result: Answer = { status: 0, body: null };
-  await expect
-    .poll(
-      async () => {
-        result = await send(page, `/api/v1/jobs/${jobId}/result`);
-        return result.status;
-      },
-      { message: "the job's result is stored", timeout: 30_000 },
-    )
-    .toBe(200);
+const setVisibility = (page: Page, state: 'hidden' | 'visible') =>
+  page.evaluate((state) => {
+    Object.defineProperty(document, 'visibilityState', { value: state, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, state);
+
+/**
+ * Lets ten seconds of the page's faked clock pass, in steps that each let a read in flight finish
+ * first: the next read's timer is set only when an answer has arrived.
+ */
+async function passTime(page: Page): Promise<void> {
+  for (let step = 0; step < 4; step += 1) {
+    await roundTrip(page);
+    await page.clock.runFor(2_500);
+  }
+  await roundTrip(page);
+}
+
+test('a job created in the form completes, and its result shows the VIN', async ({ page }) => {
+  // Above the two waits below, 30 s each, so that a job that hangs fails with its wait's message.
+  test.setTimeout(90_000);
+  await signedIn(page);
+  await expect(
+    page.getByLabel('Agent', { exact: true }).locator('option', { hasText: OFFLINE_AGENT }),
+  ).toBeDisabled();
+  await fillForm(page);
+  await createButton(page).click();
+
+  await expect(page.getByRole('heading', { name: 'Job' })).toBeFocused();
+  await expect(page).toHaveURL(/#job=[0-9a-f-]{36}$/);
+  await expect(stateOf(page), 'the job completes').toHaveText('completed', { timeout: 30_000 });
+  await expect(cancelButton(page)).toHaveCount(0);
 
   // The first request of the procedure reads the VIN (DID 0xF190), answered 0x62 F1 90 and the VIN.
-  const { stack } = result.body as { stack: { Bytes: number[] }[] };
-  expect(String.fromCharCode(...(stack[0]?.Bytes.slice(3) ?? []))).toBe(ecuVin());
+  const values = page.getByRole('table', { name: 'Final values' });
+  await expect(values, "the job's result is shown").toContainText(ecuVin(), { timeout: 30_000 });
+  await expect(values).toContainText('62 F1 90');
+  await expect(page.locator('details')).not.toHaveAttribute('open', /.*/);
+
+  // The address alone finds the job again.
+  await page.reload();
+  await expect(values).toContainText(ecuVin());
+  await page.getByRole('link', { name: 'Back to agents and new job' }).click();
+  await expect(page.getByRole('table', { name: 'Agents' })).toBeVisible();
+});
+
+test('a job that no agent has taken is cancelled from its view', async ({ page }) => {
+  await signedIn(page);
+  await openWaitingJob(page);
+
+  await cancelButton(page).click();
+
+  await expect(stateOf(page)).toHaveText('cancelled');
+  await expect(cancelButton(page)).toHaveCount(0);
+});
+
+test('a job is read again and again, but not while the page is hidden', async ({ page }) => {
+  await page.clock.install();
+  await signedIn(page);
+  await openWaitingJob(page);
+  const reads = countJobReads(page);
+  await expect.poll(reads).toBeGreaterThan(1);
+
+  await setVisibility(page, 'hidden');
+  await roundTrip(page);
+  const before = reads();
+  await passTime(page);
+  expect(reads()).toBe(before);
+
+  await setVisibility(page, 'visible');
+  await expect.poll(reads).toBeGreaterThan(before);
+});
+
+test('reading stops after 15 minutes without input until Resume is pressed', async ({ page }) => {
+  await page.clock.install();
+  await signedIn(page);
+  await openWaitingJob(page);
+  const reads = countJobReads(page);
+
+  await page.clock.fastForward('14:00');
+  await expect.poll(reads).toBeGreaterThan(1);
+  await expect(resumeButton(page)).toHaveCount(0);
+
+  await page.clock.fastForward('02:00');
+  await expect(resumeButton(page)).toBeVisible();
+  await roundTrip(page);
+  const stopped = reads();
+  await passTime(page);
+  // Input alone does not start it again.
+  await page.getByRole('heading', { name: 'Job' }).click();
+  await passTime(page);
+  expect(reads()).toBe(stopped);
+
+  await resumeButton(page).click();
+  await expect.poll(reads).toBeGreaterThan(stopped);
+  await expect(resumeButton(page)).toHaveCount(0);
+});
+
+// The answers below are faked in the browser: the real server does not give them on demand.
+const FAKE_JOB = '01900000-0000-7000-8000-000000000001';
+const FAKE_JOB_URL = `**/api/v1/jobs/${FAKE_JOB}`;
+
+interface FakeState {
+  state: string;
+  failure?: { code: string };
+}
+
+const fakeJob = ({ state, failure }: FakeState) => ({
+  jobId: FAKE_JOB,
+  kind: 'acquire',
+  state,
+  failure,
+});
+
+/** Answers every read of the fake job with what `current` then says. */
+async function fakeReads(page: Page, current: () => FakeState): Promise<void> {
+  await page.route(FAKE_JOB_URL, (route) => route.fulfill({ json: fakeJob(current()) }));
+}
+
+const openFakeJob = (page: Page) => page.goto(`/#job=${FAKE_JOB}`);
+
+async function fakeCompletedJob(page: Page, result: unknown): Promise<void> {
+  await fakeReads(page, () => ({ state: 'completed' }));
+  await page.route(`${FAKE_JOB_URL}/result`, (route) => route.fulfill({ json: result }));
+  await page.route(
+    `${FAKE_JOB_URL}/result`,
+    (route) =>
+      route.fulfill({
+        status: 404,
+        json: { title: 'Result not available', code: 'RESULT_NOT_AVAILABLE' },
+      }),
+    { times: 1 },
+  );
+  await signedIn(page);
+  await openFakeJob(page);
+}
+
+test('a job that a later report reopens is read on until it completes', async ({ page }) => {
+  let current: FakeState = { state: 'needsOnSiteRecovery' };
+  await fakeReads(page, () => current);
+  await page.route(`${FAKE_JOB_URL}/result`, (route) =>
+    route.fulfill({ json: { stack: [{ I64: 7 }], globals: [], locals: [] } }),
+  );
+  await signedIn(page);
+  await openFakeJob(page);
+  await expect(stateOf(page)).toHaveText('needsOnSiteRecovery');
+  await expect(cancelButton(page)).toHaveCount(0);
+
+  current = { state: 'running' };
+  await expect(stateOf(page)).toHaveText('running');
+  current = { state: 'completed' };
+  await expect(stateOf(page)).toHaveText('completed');
+  await expect(page.getByRole('table', { name: 'Final values' })).toContainText('stack 0');
+});
+
+const ENDS: [string, FakeState, boolean][] = [
+  ['a completed job', { state: 'completed' }, false],
+  ['a cancelled job', { state: 'cancelled' }, false],
+  [
+    'a job the agent no longer held',
+    { state: 'needsOnSiteRecovery', failure: { code: 'notHeldByAgent' } },
+    false,
+  ],
+  ['a job the agent reported as expired', { state: 'expired', failure: { code: 'other' } }, false],
+  ['a job expired at its start deadline', { state: 'expired' }, true],
+  [
+    'a job the agent left needing recovery',
+    { state: 'needsOnSiteRecovery', failure: { code: 'other' } },
+    true,
+  ],
+];
+
+for (const [name, end, readOn] of ENDS) {
+  test(`${name} is ${readOn ? 'read on' : 'not read again'}`, async ({ page }) => {
+    await page.clock.install();
+    await fakeReads(page, () => end);
+    await page.route(`${FAKE_JOB_URL}/result`, (route) => route.fulfill({ json: {} }));
+    await signedIn(page);
+    const reads = countJobReads(page);
+    await openFakeJob(page);
+    await expect(stateOf(page)).toHaveText(end.state);
+
+    await passTime(page);
+
+    if (readOn) expect(reads()).toBeGreaterThan(1);
+    else expect(reads()).toBe(1);
+  });
+}
+
+test('a job view whose session has ended shows the login and reads no more', async ({ page }) => {
+  await page.clock.install();
+  await fakeReads(page, () => ({ state: 'running' }));
+  await signedIn(page);
+  const reads = countJobReads(page);
+  await openFakeJob(page);
+  await expect(stateOf(page)).toHaveText('running');
+
+  await page.route(FAKE_JOB_URL, (route) => route.fulfill({ status: 401 }));
+  await page.clock.runFor(2_500);
+  await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible();
+  await roundTrip(page);
+  const stopped = reads();
+  await passTime(page);
+  expect(reads()).toBe(stopped);
+});
+
+test('signing out forgets the job in the address', async ({ page }) => {
+  await fakeReads(page, () => ({ state: 'cancelled' }));
+  await signedIn(page);
+  await openFakeJob(page);
+  await expect(stateOf(page)).toHaveText('cancelled');
+
+  await page.getByRole('button', { name: 'Sign out' }).click();
+
+  await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible();
+  expect(new URL(page.url()).hash).toBe('');
+});
+
+test('a cancel that comes after the job ended says so', async ({ page }) => {
+  await fakeReads(page, () => ({ state: 'running' }));
+  await page.route(`${FAKE_JOB_URL}/cancel`, (route) =>
+    route.fulfill({
+      status: 409,
+      contentType: 'application/problem+json',
+      body: JSON.stringify({ title: 'The job has ended', status: 409, code: 'JOB_FINISHED' }),
+    }),
+  );
+  await signedIn(page);
+  await openFakeJob(page);
+
+  await cancelButton(page).click();
+
+  await expect(page.getByRole('alert').filter({ hasText: 'cancel' })).toHaveText(
+    'The job has already ended, so it cannot be cancelled.',
+  );
+});
+
+test('an address that names no job sends no request and says so', async ({ page }) => {
+  await signedIn(page);
+  const sent: string[] = [];
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/jobs')) sent.push(request.url());
+  });
+
+  await page.evaluate(() => {
+    location.hash = 'job=../x';
+  });
+
+  await expect(page.getByRole('alert').filter({ hasText: 'job' })).toHaveText(
+    'This address names no job.',
+  );
+  await roundTrip(page);
+  expect(sent).toEqual([]);
+});
+
+test('a page shown again after 15 minutes hidden waits for Resume', async ({ page }) => {
+  await page.clock.install();
+  await fakeReads(page, () => ({ state: 'running' }));
+  await signedIn(page);
+  const reads = countJobReads(page);
+  await openFakeJob(page);
+  await expect(stateOf(page)).toHaveText('running');
+  await setVisibility(page, 'hidden');
+  await roundTrip(page);
+  const before = reads();
+
+  await page.clock.fastForward('16:00');
+  await setVisibility(page, 'visible');
+
+  await expect(resumeButton(page)).toBeVisible();
+  await passTime(page);
+  expect(reads()).toBe(before);
+});
+
+test('only the first values are shown, and the download holds the whole result', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    document.addEventListener('securitypolicyviolation', (event) => {
+      document.documentElement.dataset.violation = event.violatedDirective;
+    });
+  });
+  const result = {
+    stack: Array.from({ length: 205 }, (_, index) => ({ I64: index })),
+    globals: [],
+    locals: [],
+  };
+  await fakeCompletedJob(page, result);
+  const values = page.getByRole('table', { name: 'Final values' });
+  await expect(values.getByRole('row')).toHaveCount(201);
+  await expect(page.getByText('5 more values; download the result for all.')).toBeVisible();
+
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'Download the result' }).click(),
+  ]);
+
+  expect(download.suggestedFilename()).toBe('result.json');
+  expect(await text(await download.createReadStream())).toBe(JSON.stringify(result));
+  await expect(page.locator('html')).not.toHaveAttribute('data-violation', /.*/);
+});
+
+test('a download that fails says why, and one without a session shows the login', async ({
+  page,
+}) => {
+  await fakeCompletedJob(page, {});
+  const button = page.getByRole('button', { name: 'Download the result' });
+  await expect(button).toBeVisible();
+
+  await page.route(`${FAKE_JOB_URL}/result`, (route) => route.fulfill({ status: 500 }));
+  await button.click();
+  await expect(page.getByRole('alert').filter({ hasText: 'Downloading' })).toHaveText(
+    'Downloading the result failed (HTTP status 500).',
+  );
+
+  await page.route(`${FAKE_JOB_URL}/result`, (route) => route.fulfill({ status: 401 }));
+  await button.click();
+  await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible();
+});
+
+test('a result of another shape is asked for until it is there and shown as JSON only', async ({
+  page,
+}) => {
+  await fakeCompletedJob(page, { report: '<img src=x onerror=alert(1)>' });
+
+  await page.getByText('Result as JSON').click();
+  await expect(page.locator('pre')).toHaveText('{"report":"<img src=x onerror=alert(1)>"}');
+  await expect(page.getByRole('table', { name: 'Final values' })).toHaveCount(0);
+  await expect(page.locator('ngr-job-view img')).toHaveCount(0);
+});
+
+test('a number too large to show exactly leaves the result to its JSON', async ({ page }) => {
+  await fakeCompletedJob(page, { stack: [{ I64: 2 ** 60 }], locals: [], globals: [] });
+
+  await expect(page.getByText('Result as JSON')).toBeVisible();
+  await expect(page.getByRole('table', { name: 'Final values' })).toHaveCount(0);
+});
+
+test('a refused creation says why', async ({ page }) => {
+  await page.route('**/api/v1/jobs', (route) =>
+    route.fulfill({
+      status: 409,
+      contentType: 'application/problem+json',
+      body: JSON.stringify({ title: 'Vehicle locked', status: 409, code: 'VEHICLE_LOCKED' }),
+    }),
+  );
+  await signedIn(page);
+  await fillForm(page);
+  await createButton(page).click();
+
+  await expect(page.locator('ngr-job-form').getByRole('alert').last()).toHaveText(
+    'Creating the job failed: Vehicle locked (HTTP status 409, VEHICLE_LOCKED).',
+  );
+});
+
+const resendButton = (page: Page) =>
+  page.getByRole('button', { name: 'Send the same request again' });
+const creationAlert = (page: Page) => page.locator('ngr-job-form').getByRole('alert').last();
+
+/** A creation as the page sent it. */
+interface Sent {
+  key: string | undefined;
+  body: string | null;
+}
+
+/** Answers creations with what `answer` says, or drops the connection where it says nothing. */
+async function fakeCreations(
+  page: Page,
+  answer: (sent: Sent) => { status: number; json: unknown } | undefined,
+): Promise<Sent[]> {
+  const all: Sent[] = [];
+  await page.route('**/api/v1/jobs', async (route) => {
+    const request = route.request();
+    const sent = { key: request.headers()['idempotency-key'], body: request.postData() };
+    all.push(sent);
+    const response = answer(sent);
+    await (response ? route.fulfill(response) : route.abort());
+  });
+  return all;
+}
+
+test('after a lost answer every request goes under the same key until the job is found', async ({
+  page,
+}) => {
+  let answering = false;
+  let first: Sent | undefined;
+  const sent = await fakeCreations(page, (request) => {
+    first ??= request;
+    if (!answering) return undefined;
+    return request.body === first.body
+      ? { status: 202, json: fakeJob({ state: 'received' }) }
+      : { status: 422, json: { title: 'The idempotency key belongs to another request' } };
+  });
+  await fakeReads(page, () => ({ state: 'received' }));
+  await signedIn(page);
+  await fillForm(page);
+  await expect(resendButton(page)).toHaveCount(0);
+
+  await createButton(page).click();
+  await expect(creationAlert(page)).toHaveText(
+    'Creating the job failed: the server could not be reached.',
+  );
+  await expect(page.locator('ngr-job-form')).toContainText('a job may already have been created');
+  await page.getByLabel('VIN (optional)').fill(ecuVin());
+  await createButton(page).click();
+  await expect.poll(() => sent.length).toBe(2);
+
+  answering = true;
+  await createButton(page).click();
+  await expect(creationAlert(page)).toContainText('Send the same request again to find that job.');
+  await resendButton(page).click();
+
+  await expect(page).toHaveURL(new RegExp(`#job=${FAKE_JOB}$`));
+  expect(sent.map(({ key }) => key)).toEqual(Array(4).fill(sent[0]?.key));
+  expect(sent[3]?.body).toBe(sent[0]?.body);
+  expect(sent[1]?.body).not.toBe(sent[0]?.body);
+});
+
+test('a definitive refusal of the request sent again frees its key', async ({ page }) => {
+  const answers = [
+    { status: 503, json: {} },
+    { status: 409, json: { title: 'Vehicle locked', code: 'VEHICLE_LOCKED' } },
+  ];
+  const sent = await fakeCreations(page, () => answers.shift());
+  await signedIn(page);
+  await fillForm(page);
+  await createButton(page).click();
+  await resendButton(page).click();
+
+  await expect(creationAlert(page)).toContainText('VEHICLE_LOCKED');
+  await expect(resendButton(page)).toHaveCount(0);
+  await createButton(page).click();
+  await expect.poll(() => sent.length).toBe(3);
+  expect(sent[1]?.key).toBe(sent[0]?.key);
+  expect(sent[2]?.key).not.toBe(sent[0]?.key);
+});
+
+test('an agent that went offline is no longer chosen after a refresh', async ({ page }) => {
+  let online = true;
+  await page.route('**/api/v1/agents', (route) =>
+    route.fulfill({
+      json: [
+        {
+          agentId: FAKE_JOB,
+          displayName: ONLINE_AGENT,
+          online,
+          mode: 'user',
+          allowRemote: false,
+          preset: 'personal',
+        },
+      ],
+    }),
+  );
+  await signedIn(page);
+  const agent = page.getByLabel('Agent', { exact: true });
+  await agent.selectOption({ label: ONLINE_AGENT });
+
+  online = false;
+  await page.getByRole('button', { name: 'Refresh' }).click();
+
+  await expect(agent.locator('option', { hasText: 'offline' })).toBeDisabled();
+  await expect(agent).toHaveValue('');
 });

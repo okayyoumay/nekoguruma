@@ -83,7 +83,7 @@ pub(crate) enum Fail {
 }
 
 /// A call held inside the fake until the test lets it go: `entered` says it arrived.
-struct Hold {
+pub(crate) struct Hold {
     entered: Notify,
     gate: Semaphore,
 }
@@ -101,13 +101,13 @@ impl Hold {
         self.gate.acquire().await.unwrap().forget();
     }
 
-    async fn entered(&self) {
+    pub(crate) async fn entered(&self) {
         tokio::time::timeout(Duration::from_secs(20), self.entered.notified())
             .await
             .expect("the call reaches the store");
     }
 
-    fn release(&self) {
+    pub(crate) fn release(&self) {
         self.gate.add_permits(1000);
     }
 }
@@ -168,6 +168,8 @@ pub(crate) struct Wrap {
     complete_panics: std::sync::atomic::AtomicBool,
     /// Holds every `complete` before it answers.
     complete_hold: Mutex<Option<Arc<Hold>>>,
+    /// Holds every `get` before it reads.
+    get_hold: Mutex<Option<Arc<Hold>>>,
     /// Holds every `list_parts` before it lists.
     list_hold: Mutex<Option<Arc<Hold>>>,
     /// Awaited by every `begin` after the upload exists and before it returns.
@@ -193,6 +195,13 @@ impl Wrap {
     /// The calls of `complete`.
     pub(crate) fn completes(&self) -> usize {
         self.completes.load(Ordering::SeqCst)
+    }
+
+    /// Makes every later `get` wait until the returned hold is released.
+    pub(crate) fn hold_gets(&self) -> Arc<Hold> {
+        let hold = Hold::new();
+        *self.get_hold.lock().unwrap() = Some(Arc::clone(&hold));
+        hold
     }
 
     /// The keys `begin` issued, in order.
@@ -365,10 +374,16 @@ impl MultipartStore for Wrap {
     }
 
     fn get<'a>(&'a self, key: &'a ObjectKey) -> StoreFuture<'a, ObjectBody> {
-        match &self.inner {
-            Some(inner) => inner.get(key),
-            None => Box::pin(async { Err(StoreError::Unavailable) }),
-        }
+        Box::pin(async move {
+            let hold = self.get_hold.lock().unwrap().clone();
+            if let Some(hold) = hold {
+                hold.wait().await;
+            }
+            match &self.inner {
+                Some(inner) => inner.get(key).await,
+                None => Err(StoreError::Unavailable),
+            }
+        })
     }
 
     fn delete<'a>(&'a self, key: &'a ObjectKey) -> StoreFuture<'a, ()> {
@@ -862,7 +877,7 @@ impl Fx {
     }
 
     /// A row written by hand, for the cases the routes do not reach by themselves.
-    async fn row(
+    pub(crate) async fn row(
         &self,
         job: &str,
         generation: i64,

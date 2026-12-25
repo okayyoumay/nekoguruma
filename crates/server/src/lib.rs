@@ -29,6 +29,7 @@ pub mod hub;
 pub mod instruction_key;
 pub mod job_expiry;
 pub mod job_queue;
+pub mod job_results;
 pub(crate) mod job_state;
 pub mod jobs;
 pub mod local_guard;
@@ -249,6 +250,22 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
             Arc::clone(&state.instruction_key),
             state.hub.clone(),
         ));
+    // The job's result takes the same layer; its state reads the object store and holds its own
+    // slots (ADR-571).
+    let job_results = mounts
+        .mount(
+            Router::new(),
+            Method::GET,
+            job_results::PATH,
+            get(job_results::read).route_layer(middleware::from_fn_with_state(
+                auth.clone(),
+                operator_session::require_session,
+            )),
+        )
+        .with_state(job_results::JobResults::new(
+            state.pool.clone(),
+            &state.uploads,
+        ));
     // The approval token route takes the same layer and has its own state.
     let approval_tokens = mounts
         .mount(
@@ -415,6 +432,7 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
         .merge(operator)
         .merge(agents)
         .merge(jobs)
+        .merge(job_results)
         .merge(approval_tokens)
         .merge(comm_log_uploads)
         .merge(documents)

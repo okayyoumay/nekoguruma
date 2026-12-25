@@ -920,6 +920,17 @@ also refuses a route mounted any other way.
   rule (ADR-567). A failed read is 503 (500 for a fault of
   the query or its row), each logged at most once a minute. Nothing is written, the audit log
   included.
+- `GET /api/v1/jobs/{jobId}/result` (`api/openapi.yaml`; `job_results.rs`; design 6.8, ADR-571):
+  answers the bytes of the job's `finished` `result` object of the ownership generation its stored
+  instruction names, as `application/json` with `Cache-Control: no-store`, behind the operator
+  session and under the job read's rule (the same 404). A readable job without such an object is
+  404 `RESULT_NOT_AVAILABLE`, whatever its state. The object is read whole, at most 64 MiB, and
+  its length and SHA-256 compared with the row before anything is sent: a mismatch, a larger
+  recorded size, or a row or instruction that does not parse is 500. A failed object-store read,
+  or a server without a store, is 503. Two reads at most hold a result in memory, from the store
+  read until the answer's bytes are dropped; one more is 503 with `Retry-After`. A warning names
+  the job and the cause, at most once a minute per reason, never the content, digest or key.
+  Nothing is written.
 - `POST /api/v1/jobs/{jobId}/cancel` (`api/openapi.yaml`; `jobs.rs`; design 5.3, ADR-568): asks
   for a job to be cancelled, behind the operator session. See "Cancelling a job" above.
 - `POST /api/v1/jobs/{jobId}/on-site-approval-token` (`api/openapi.yaml`; `approval_tokens.rs`;

@@ -560,6 +560,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-568](ADR-568-an-operator-cancels-a-job.md) | An Operator Cancels a Job Through the Server, and the Agent's Report Ends a Delivered One | Accepted (Decision items 1, 3 and 9 amended by ADR-569: permission, repeats, reopened jobs and live-run cancels) | design 5.3, 5.6, `api/`, `crates/agent` (`intake`, `control`, `job_report`), `crates/server`; amends ADR-461, ADR-475, ADR-511, ADR-513, ADR-564; relies on ADR-330, ADR-337, ADR-504, ADR-567 |
 | [ADR-569](ADR-569-a-job-frame-follows-its-committed-mark-so-a-cancel-ends-only-what-was-never-held.md) | A Job Frame Follows Its Committed Mark, and a Cancel Ends Only What the Agent Cannot Hold | Accepted | design 5.3, 5.6, 6.3, 6.8, 8.8, `db/`, `api/`, `crates/server`, `crates/agent`; amends ADR-475, ADR-476, ADR-481, ADR-520, ADR-562, ADR-568 |
 | [ADR-570](ADR-570-listing-a-tenants-ir-documents.md) | Listing a Tenant's IR Documents | Accepted | design 6.8, 8.2.6; `api/openapi.yaml`, `crates/server`; extends ADR-500 |
+| [ADR-571](ADR-571-reading-a-jobs-result.md) | A Job's Result Is the Current Generation's Uploaded Object, Read Under the Job's Rule and Verified Before It Is Sent | Accepted | design 6.8, `api/openapi.yaml`, `crates/server` |
 
 ## Status Legend
 
@@ -1196,6 +1197,7 @@ the predecessor repository these ADRs came from.
 
 ### Acquired Data & Monitoring
 - ADR-236
+- ADR-571
 
 ### Regulatory Scope
 - ADR-237

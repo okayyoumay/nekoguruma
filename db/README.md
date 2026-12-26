@@ -131,6 +131,19 @@ count of a slot's rows in every state: a begin that would start a ninth upload f
 generation and kind (the first and every replacement, whatever became of them) is refused with
 409 and writes nothing.
 
+**The dataset of a job's result (migration 0025, ADR-583)**
+`datasets.kind` also allows `procedure`, the final state of a completed procedure run, with a
+partial unique index on `(tenant_id, job_id)` for that kind only (the same job can have
+datasets of other kinds). Such a dataset has one chunk, `seq` 0, of the format `vmstate/1`, whose
+`storage_key`, `digest` and `size_bytes` are those of the job's `result` row in `job_objects`: two
+rows name one object, and whatever removes it removes both and clears `jobs.dataset_id`.
+`job_objects.verdict` (`ok`, `malformed` or `unknownSchemaVersion`) is written with `finished` on a
+`result` the server judged; it is empty on every other row (a CHECK). A job never has both
+`dataset_id` and `dataset_error` (a CHECK). `jobs.dataset_id` is set, or
+`jobs.dataset_error` to `malformed` or `unknownSchemaVersion`, by whichever of the job's
+`completed` end and the result's `finished` write commits second, each under the job's row lock.
+Both stay empty for every other job.
+
 **Requests for a communication log: `comm_log_requests` (migration 0016, ADR-508)**
 One row per job and ownership generation: an operator's request for the job's communication log,
 with the agent the job belongs to, the operator who asked (`requested_by`) and a state:
@@ -201,6 +214,7 @@ keeps the upload ID `begin()` returned (a bearer of access to the upload: never 
 `chunk_format` carries a format version. The first version, `records/1`, stores the
 responses received from the vehicle with their timestamps (ADR-236); a columnar format for
 longer recordings can be added later as a new version without migrating existing chunks.
+`vmstate/1` is the final state of a run as JSON (ADR-583).
 
 **Store signed instructions in jobs**
 Do not re-sign on every delivery. Resends carry the same bytes, which keeps

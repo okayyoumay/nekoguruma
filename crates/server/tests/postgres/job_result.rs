@@ -18,7 +18,7 @@ fn result_path(job: &str) -> String {
     format!("{}/result", path(job))
 }
 
-async fn get(fx: &Fx, target: &str, cookie: Option<&str>) -> Reply {
+pub(crate) async fn get(fx: &Fx, target: &str, cookie: Option<&str>) -> Reply {
     exchange(fx.u.s.addr, &raw_get(fx.u.s.addr, target, cookie)).await
 }
 
@@ -27,20 +27,27 @@ async fn result(fx: &Fx, who: &Who, job: &str) -> Reply {
 }
 
 /// An operator without a role who is on the allow-list of the fixture's agent.
-async fn reader(fx: &Fx) -> Who {
+pub(crate) async fn reader(fx: &Fx) -> Who {
     let reader = who(&fx.u, "rita", &[]).await;
     allow(&fx.u, &reader).await;
     reader
 }
 
-/// Uploads `bytes` as the object of `kind` of `job` through the agent's routes, to the end.
-async fn upload(fx: &Fx, job: &str, kind: &str, bytes: &[u8]) {
+/// Begins the upload of `bytes` as the object of `kind` of `job` through the agent's routes and
+/// sends its one part; its ID.
+pub(crate) async fn sent(fx: &Fx, job: &str, kind: &str, bytes: &[u8]) -> String {
     let body = decl(job, 1, kind, bytes.len() as u64, &sha_of(bytes));
     let begun = fx.begin(&body).await;
     assert_eq!(begun.status, 201, "{} {}", begun.head, begun.body);
     let id = json(&begun)["uploadId"].as_str().unwrap().to_owned();
     let part = fx.part(&id, "1").await;
     assert_eq!(put_answer(&part, bytes.to_vec()).await.0, 200);
+    id
+}
+
+/// [`sent`], to the end.
+pub(crate) async fn upload(fx: &Fx, job: &str, kind: &str, bytes: &[u8]) {
+    let id = sent(fx, job, kind, bytes).await;
     let done = fx.complete(&id).await;
     assert_eq!(done.status, 200, "{} {}", done.head, done.body);
 }

@@ -268,7 +268,8 @@ paths:
         Answers the job's `result` object byte for byte as its agent uploaded it (5.2): for a
         procedure run the final state of the run as JSON, for an identification job its report.
         The result is the one of the job's current ownership generation whose upload is
-        finished, whatever the job's state. The server does not read or change its content.
+        finished, whatever the job's state. The server answers the bytes unchanged; it reads the
+        content only to judge it for the job's dataset when the upload completes (ADR-583).
 
         Who may read it is who may read the job (`GET /v1/jobs/{jobId}`, ADR-567), and a caller
         who may not gets that route's **404**. A caller who may, for a job with no finished
@@ -1358,7 +1359,8 @@ paths:
         store or database error ends the task with no outcome to answer: the answer is **503**
         (**500** where the complete route answers 500) and the row is as the task left it,
         `completing` once its first step was made, for a repeat, a request to complete or the
-        server's pass to finish. The status is thus not free of effects: it can start a
+        server's pass to finish. For a `result` that task also judges the object and can settle
+        the job's dataset, as described for the complete route (ADR-583). The status is thus not free of effects: it can start a
         completion and write the row. `HEAD` is answered like `GET`, without a body.
 
         The shape step ends with the proof's request: when the request carries `Ngr-Nonce`
@@ -1424,7 +1426,11 @@ paths:
         row from `open` to `completing` by a compare-and-set, runs the store's completion (it
         checks the parts, completes the upload, reads the object back and compares its length
         and SHA-256 with the row's) and then writes the result; the row becomes `finished` only
-        after the verification. The task outlives the request, and every request for the
+        after the verification. A `result` is then read back a second time and judged for the job's
+        dataset (ADR-583): a read that fails, or a digest that differs, answers **503** and
+        leaves the row `completing` (the store's own completion mismatch, by contrast, makes it
+        `failed`). The write that makes the row `finished` can also create the job's dataset or
+        set its `datasetError`. The task outlives the request, and every request for the
         upload waits for it up to 20 seconds: **200** `finished` when it is done, else **202**
         `completing`, and the agent repeats the request. A part problem (the parts are not as
         expected, or add up to another length) returns the row to `open` and answers **409**
@@ -1800,9 +1806,29 @@ paths:
   # ------------------------------------------------------------ Acquired data
   /v1/datasets/{datasetId}:
     get:
-      x-ngr-status: planned
       tags: [data]
-      summary: Return metadata for acquired data (4.5)
+      summary: Return acquired data with its metadata (4.5, ADR-583)
+      description: |
+        Answers the dataset with its metadata and its values. The one kind served is `procedure`:
+        the final state of a completed procedure run, whose `values` are the job's result as its
+        agent uploaded it (`GET /v1/jobs/{jobId}/result`). A dataset cannot be edited. A job
+        gets one when it has ended `completed` and its result's upload has finished, in either
+        order; `Job.datasetId` names it.
+
+        Who may read it is who may read its job (`GET /v1/jobs/{jobId}`, ADR-567). Everything
+        else is that route's **404**: no dataset of this ID, an ID that is not a lowercase UUID,
+        a dataset of no job, another tenant's dataset and a caller who cannot read the job.
+
+        The server reads the whole object and checks its length and SHA-256 before it sends any
+        of it: an object that does not match, or that the object store no longer holds, is
+        **500**. It shares the slots of the job result's reads: at most two results are held in
+        memory at once, and a further request is **503** with `Retry-After`. Reading writes
+        nothing and makes no audit record.
+
+        Like every operator route on the local deployment it needs a live session, as `GET /v1/me`
+        does.
+      security:
+        - operatorSession: []
       parameters:
         - name: datasetId
           in: path
@@ -1810,9 +1836,37 @@ paths:
           schema: { type: string }
       responses:
         '200':
+          description: The dataset; not cached
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+            Content-Security-Policy: { schema: { type: string }, description: "`default-src 'none'; sandbox`" }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Dataset' }
+        '401':
+          description: No live session; a presented `ngr_session` is cleared
+          headers:
+            WWW-Authenticate: { schema: { type: string }, description: '`Ngr-Session`' }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: The caller can read no dataset of this ID (the document `GET /v1/jobs/{jobId}` answers for no job)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '405':
+          description: A method other than GET or HEAD
+          headers:
+            Allow: { schema: { type: string }, description: '`GET,HEAD`' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503':
+          description: The database or the object store is unavailable, or too many results are being read (then with `Retry-After`)
+          headers:
+            Retry-After: { schema: { type: integer }, description: Only for too many reads at once }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
 
   /v1/datasets/{datasetId}/series:
     get:
@@ -2355,7 +2409,22 @@ components:
           properties:
             code: { type: string, description: The failure code's name (5.6); one the agent sent that the server does not know is other }
             procedureCode: { type: string, description: With code procedure only, the code the procedure gave (1 to 128 bytes) }
-        datasetId: { type: string }
+        datasetId:
+          type: string
+          description: |
+            The dataset of the job's result (ADR-583), once the job has ended `completed` and the
+            upload of its result has finished. Absent for an identification job, and for good for
+            a job that did not end `completed`. A `completed` job with neither this nor
+            `datasetError` has no dataset yet: the server cannot tell a result that has not
+            arrived from one that never will, or from one it did not judge (finished before the
+            server ingested results, or over 64 MiB).
+        datasetError:
+          type: string
+          enum: [malformed, unknownSchemaVersion]
+          description: |
+            Why the completed job's finished result made no dataset (ADR-583): it is not a run's
+            final state, or it is one of another schema version than the server's. It is not
+            judged again; the bytes stay readable at `GET /v1/jobs/{jobId}/result`.
         lastSeenAt: { type: string, format: date-time, description: Treated as running while disconnected }
 
     OnSiteApprovalTokenRequest:
@@ -2529,28 +2598,37 @@ components:
 
     Dataset:
       type: object
+      description: |
+        Acquisition metadata (4.5) and the values. A metadata property the server does not know
+        is null; for a `procedure` dataset it knows `vin` (the job's) and `versions.ir` (only for
+        a job of one IR document).
       properties:
         datasetId: { type: string }
         jobId: { type: string }
-        vin: { type: string }
+        kind: { type: string, enum: [procedure] }
+        vin: { type: [string, 'null'] }
         ecu:
           type: object
           properties:
-            address: { type: string }
-            partNumber: { type: string }
-            swVersion: { type: string }
+            address: { type: [string, 'null'] }
+            partNumber: { type: [string, 'null'] }
+            swVersion: { type: [string, 'null'] }
         vci:
           type: object
           properties:
-            model: { type: string }
-            serial: { type: string }
+            model: { type: [string, 'null'] }
+            serial: { type: [string, 'null'] }
         versions:
           type: object
           properties:
-            library: { type: string }
-            ir: { type: string }
-            agent: { type: string }
-        clockOffsetMillis: { type: integer }
+            library: { type: [string, 'null'] }
+            ir: { type: [string, 'null'], description: The IR document's SHA-256 }
+            agent: { type: [string, 'null'] }
+        clockOffsetMillis: { type: [integer, 'null'] }
+        capturedAt: { type: string, format: date-time, description: The server's time of the job's end }
+        values:
+          type: object
+          description: For `procedure`, the run's final state as the agent uploaded it
         capturedFromMonitor:
           type: object
           description: Only for capture (4.6)

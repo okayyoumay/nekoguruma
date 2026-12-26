@@ -452,10 +452,9 @@ async fn hold_key(
 
 /// Waits until a statement whose text starts with `prefix` waits for a lock, as the database
 /// reports it.
-async fn wait_for_lock(lab: &Lab, prefix: &str) {
+pub(crate) async fn wait_for_lock(w: &World, prefix: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while lab
-        .w
+    while w
         .sql(&format!(
             "SELECT count(*) FROM pg_stat_activity \
              WHERE wait_event_type = 'Lock' AND query LIKE '{prefix}%'"
@@ -470,7 +469,7 @@ async fn wait_for_lock(lab: &Lab, prefix: &str) {
 
 /// Waits until a statement that inserts a job waits for a lock, as the database reports it.
 async fn wait_for_insert_lock(lab: &Lab) {
-    wait_for_lock(lab, "INSERT INTO jobs").await;
+    wait_for_lock(&lab.w, "INSERT INTO jobs").await;
 }
 
 fn spawn_post(
@@ -1246,7 +1245,7 @@ async fn a_revocation_held_uncommitted_is_seen_by_the_agent_lock_and_the_job_is_
         .unwrap();
     // The permission read does not see the uncommitted revocation; the lock waits for it.
     let waiting = spawn_post(lab.addr(), &cookie, "k", &body);
-    wait_for_lock(&lab, "SELECT 1 FROM agents").await;
+    wait_for_lock(&lab.w, "SELECT 1 FROM agents").await;
     revoke.commit().await.unwrap();
     let r = waiting.await.unwrap();
     assert_problem(&r, 403, "revoked while creating");
@@ -1792,7 +1791,7 @@ async fn a_lock_held_by_an_uncommitted_take_is_decided_when_it_ends_and_blocks_n
 
     let tx = lab.hold_lock_uncommitted(VIN).await;
     let waiting = spawn_post(lab.addr(), &cookie, "k-commit", &body);
-    wait_for_lock(&lab, "INSERT INTO vehicle_locks").await;
+    wait_for_lock(&lab.w, "INSERT INTO vehicle_locks").await;
     let stamp = format!(
         "UPDATE agents SET last_seen_at = now() WHERE id = '{}'::uuid",
         lab.agent_id
@@ -1810,7 +1809,7 @@ async fn a_lock_held_by_an_uncommitted_take_is_decided_when_it_ends_and_blocks_n
         .await;
     let tx = lab.hold_lock_uncommitted(VIN).await;
     let waiting = spawn_post(lab.addr(), &cookie, "k-rollback", &body);
-    wait_for_lock(&lab, "INSERT INTO vehicle_locks").await;
+    wait_for_lock(&lab.w, "INSERT INTO vehicle_locks").await;
     tx.rollback().await.unwrap();
     let id = job_id(&waiting.await.unwrap());
     assert_eq!(lab.locks().await, format!("{VIN}>{id}"));
@@ -1899,7 +1898,7 @@ async fn an_audit_log_locked_for_five_seconds_is_a_503_that_creates_no_job_and_b
         .await
         .unwrap();
     let waiting = spawn_post(lab.addr(), &cookie, "k", &body);
-    wait_for_lock(&lab, "INSERT INTO audit_log").await;
+    wait_for_lock(&lab.w, "INSERT INTO audit_log").await;
     // The agent's connect stamp is not blocked by the creation that waits.
     let stamp = format!(
         "UPDATE agents SET last_seen_at = now() WHERE id = '{}'::uuid",
@@ -1942,7 +1941,7 @@ async fn a_creation_waiting_on_the_audit_log_holds_no_vehicle_lock() {
         .await
         .unwrap();
     let waiting = spawn_post(lab.addr(), &cookie, "k", &body);
-    wait_for_lock(&lab, "INSERT INTO audit_log").await;
+    wait_for_lock(&lab.w, "INSERT INTO audit_log").await;
     let take = tokio::time::timeout(Duration::from_secs(2), lab.hold_take(VIN))
         .await
         .expect(
@@ -2020,7 +2019,7 @@ async fn a_creation_waiting_on_an_uncommitted_replacement_of_an_expired_lock_is_
 
     let tx = lab.hold_take(VIN).await;
     let waiting = spawn_post(lab.addr(), &cookie, "k-commit", &body);
-    wait_for_lock(&lab, "INSERT INTO vehicle_locks").await;
+    wait_for_lock(&lab.w, "INSERT INTO vehicle_locks").await;
     assert!(!waiting.is_finished(), "the creation ended early");
     tx.commit().await.unwrap();
     assert_problem(&waiting.await.unwrap(), 409, "replacement committed");
@@ -2031,7 +2030,7 @@ async fn a_creation_waiting_on_an_uncommitted_replacement_of_an_expired_lock_is_
     lab.age_lock(VIN, "interval '1 day'").await;
     let tx = lab.hold_take(VIN).await;
     let waiting = spawn_post(lab.addr(), &cookie, "k-rollback", &body);
-    wait_for_lock(&lab, "INSERT INTO vehicle_locks").await;
+    wait_for_lock(&lab.w, "INSERT INTO vehicle_locks").await;
     tx.rollback().await.unwrap();
     let id = job_id(&waiting.await.unwrap());
     assert_eq!(lab.locks().await, format!("{VIN}>{id}"));
@@ -2053,7 +2052,7 @@ async fn an_end_of_the_old_job_waits_for_an_uncommitted_take_and_then_deletes_no
 
     let tx = lab.hold_take(VIN).await;
     reject(&mut client, &command_id, "badSignature").await;
-    wait_for_lock(&lab, "WITH ended AS").await;
+    wait_for_lock(&lab.w, "WITH ended AS").await;
     tx.commit().await.unwrap();
     until_row(
         &lab.w,

@@ -16,6 +16,9 @@
 //! their read's slot until they are dropped, which bounds the memory they take, a client that is
 //! slow to receive them included.
 //!
+//! `GET /api/v1/datasets/{datasetId}` ([`crate::datasets`]) reads a result the same way and takes
+//! its slots from the same ones.
+//!
 //! Never logged: the content, a digest or an object key.
 
 use std::sync::{Arc, Mutex};
@@ -27,16 +30,16 @@ use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::http::header::{self, HeaderValue};
 use axum::response::{IntoResponse, Response};
-use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use tokio::io::AsyncReadExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::health::may_log;
 use crate::jobs::{no_such_job, path_job_id, read_listed};
 use crate::operator_session::SessionOperator;
 use crate::problem::{Problem, database_failure};
-use crate::storage::{MultipartStore, ObjectKey, StoreError};
+use crate::storage::{
+    MultipartStore, ObjectKey, ReadWholeError, StoreError, has_digest, read_whole,
+};
 use crate::uploads::{
     Backend, FinishedObject, MAX_RESULT_SIZE, StoredInstruction, finished_result, parse_sha256,
     store_error_response, stored_instruction,
@@ -52,8 +55,6 @@ pub const RETRY_AFTER_SECS: u64 = 5;
 const LOG_EVERY: Duration = Duration::from_secs(60);
 /// The answer's policy: a browser that opens the bytes as a page runs and loads nothing of them.
 const POLICY: &str = "default-src 'none'; sandbox";
-/// The spare room `read_to_end` asks for before each read, the one that finds the end included.
-const READ_SPARE: usize = 32;
 
 /// The route's state: the pool, the object store, the slots and the log gates of this router.
 #[derive(Clone)]
@@ -104,12 +105,6 @@ impl Inner {
             tracing::warn!(job_id = %job, why, "job result: {what}");
         }
     }
-
-    /// The answer for a stored value that cannot be right: 500, with the cause in the log.
-    fn damaged(&self, job: &str, what: &str, why: &str) -> Response {
-        self.warn(Warning::Damaged, job, what, why);
-        Problem::new(StatusCode::INTERNAL_SERVER_ERROR, "The request failed").into_response()
-    }
 }
 
 fn store_unavailable() -> Response {
@@ -155,13 +150,12 @@ pub async fn read(
     Extension(operator): Extension<SessionOperator>,
     job_id: Result<Path<String>, PathRejection>,
 ) -> Response {
-    let inner = &*results.0;
     let job_id = match path_job_id(job_id) {
         Ok(job_id) => job_id,
         Err(problem) => return problem.into_response(),
     };
-    match lookup(&inner.pool, &operator, &job_id).await {
-        Ok(Found::Result(object)) => serve(inner, &job_id, object).await,
+    match lookup(results.pool(), &operator, &job_id).await {
+        Ok(Found::Result(object)) => serve(&results, &job_id, object).await,
         Ok(Found::NoSuchJob) => no_such_job().into_response(),
         Ok(Found::NoResult) => Problem::with_code(
             StatusCode::NOT_FOUND,
@@ -170,13 +164,13 @@ pub async fn read(
         )
         .into_response(),
         Ok(Found::Undecodable) => {
-            inner.damaged(&job_id, "the stored job instruction does not decode", "")
+            results.damaged(&job_id, "the stored job instruction does not decode", "")
         }
         Err(error) => database_failure(
             &error,
             "job result read",
             ["Job result unavailable", "The request failed"],
-            inner.database_gates.each_ref(),
+            results.database_gates(),
             Instant::now(),
             LOG_EVERY,
         )
@@ -197,123 +191,17 @@ impl AsRef<[u8]> for Held {
 }
 
 /// Reads the object, checks it against its row and answers with it.
-async fn serve(inner: &Inner, job: &str, object: FinishedObject) -> Response {
-    if object.size > MAX_RESULT_SIZE {
-        return inner.damaged(
-            job,
-            "the recorded result is too large to serve",
-            &format!("{} bytes", object.size),
-        );
+async fn serve(results: &JobResults, job: &str, object: FinishedObject) -> Response {
+    match results.read_verified(job, object, Vec::new(), b"").await {
+        Ok(bytes) => json_bytes_response(bytes),
+        Err(refusal) => refusal,
     }
-    let key = match ObjectKey::parse(&object.storage_key) {
-        Ok(key) => key,
-        Err(error) => {
-            return inner.damaged(
-                job,
-                "the stored object key does not parse",
-                &error.to_string(),
-            );
-        }
-    };
-    let Some(digest) = parse_sha256(&object.digest) else {
-        return inner.damaged(job, "the recorded digest does not parse", "");
-    };
-    let Some(store) = inner.store.as_deref() else {
-        return store_unavailable();
-    };
-    let Ok(slot) = Arc::clone(&inner.slots).try_acquire_owned() else {
-        inner.warn(
-            Warning::Busy,
-            job,
-            "refused: too many results are being read",
-            "",
-        );
-        let mut response = Problem::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Too many results are being read",
-        )
-        .into_response();
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from(RETRY_AFTER_SECS));
-        return response;
-    };
-    let body = match store.get(&key).await {
-        Ok(body) => body,
-        // The row says the object is finished, so no later request can find it either.
-        Err(error @ (StoreError::NotFound | StoreError::NotFinished)) => {
-            return inner.damaged(
-                job,
-                "the store does not hold the recorded result",
-                &error.to_string(),
-            );
-        }
-        Err(error) => {
-            // The store's messages are fixed text: no key or URL.
-            inner.warn(
-                Warning::Store,
-                job,
-                "the object store failed",
-                &error.to_string(),
-            );
-            return store_error_response(&error);
-        }
-    };
-    // One byte more than recorded shows an object that is longer than its row says.
-    let mut bytes = match usize::try_from(object.size) {
-        Ok(size) => Vec::with_capacity(size + READ_SPARE),
-        Err(error) => {
-            return inner.damaged(job, "the recorded size does not fit", &error.to_string());
-        }
-    };
-    if let Err(error) = body
-        .reader
-        .take(object.size + 1)
-        .read_to_end(&mut bytes)
-        .await
-    {
-        inner.warn(
-            Warning::Store,
-            job,
-            "the object could not be read to its end",
-            &error.to_string(),
-        );
-        return store_unavailable();
-    }
-    if bytes.len() as u64 != object.size {
-        return inner.damaged(
-            job,
-            "the stored result does not match its record",
-            &format!(
-                "the object has {} bytes or more, the row records {}",
-                bytes.len(),
-                object.size
-            ),
-        );
-    }
-    // Hashing up to 64 MiB is CPU work: off the runtime's threads.
-    // The slot goes with the buffer: a request dropped meanwhile does not free it while the
-    // task still holds the bytes.
-    let hashed = tokio::task::spawn_blocking(move || {
-        let hash: [u8; 32] = Sha256::digest(&bytes).into();
-        (Held { bytes, _slot: slot }, hash)
-    })
-    .await;
-    let (held, hash) = match hashed {
-        Ok(hashed) => hashed,
-        Err(error) => {
-            return inner.damaged(job, "the result could not be hashed", &error.to_string());
-        }
-    };
-    if hash != digest {
-        return inner.damaged(
-            job,
-            "the stored result does not match its record",
-            "the SHA-256 differs",
-        );
-    }
-    let body = Body::from(Bytes::from_owner(held));
-    let mut response = (StatusCode::OK, body).into_response();
+}
+
+/// A 200 of JSON bytes that are partly or wholly the agent's: not cached, and a browser that opens
+/// them as a page runs and loads nothing of them.
+pub(crate) fn json_bytes_response(bytes: Bytes) -> Response {
+    let mut response = (StatusCode::OK, Body::from(bytes)).into_response();
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
@@ -325,4 +213,128 @@ async fn serve(inner: &Inner, job: &str, object: FinishedObject) -> Response {
         HeaderValue::from_static(POLICY),
     );
     response
+}
+
+impl JobResults {
+    /// The verified bytes of `object`, between `prefix` and `suffix`, which hold one of the
+    /// [`MAX_CONCURRENT`] slots until they are dropped. `Err` is the answer to give instead: 500
+    /// for what the server holds wrongly, 503 for the store or the slots.
+    pub(crate) async fn read_verified(
+        &self,
+        job: &str,
+        object: FinishedObject,
+        prefix: Vec<u8>,
+        suffix: &'static [u8],
+    ) -> Result<Bytes, Response> {
+        let inner = &*self.0;
+        if object.size > MAX_RESULT_SIZE {
+            return Err(self.damaged(
+                job,
+                "the recorded result is too large to serve",
+                &format!("{} bytes", object.size),
+            ));
+        }
+        let key = ObjectKey::parse(&object.storage_key).map_err(|error| {
+            self.damaged(
+                job,
+                "the stored object key does not parse",
+                &error.to_string(),
+            )
+        })?;
+        let Some(digest) = parse_sha256(&object.digest) else {
+            return Err(self.damaged(job, "the recorded digest does not parse", ""));
+        };
+        let Some(store) = inner.store.as_deref() else {
+            return Err(store_unavailable());
+        };
+        let Ok(slot) = Arc::clone(&inner.slots).try_acquire_owned() else {
+            inner.warn(
+                Warning::Busy,
+                job,
+                "refused: too many results are being read",
+                "",
+            );
+            let mut response = Problem::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Too many results are being read",
+            )
+            .into_response();
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(RETRY_AFTER_SECS));
+            return Err(response);
+        };
+        let start = prefix.len();
+        let mut bytes = read_whole(store, &key, object.size, prefix, suffix.len())
+            .await
+            .map_err(|error| match error {
+                // The row says the object is finished, so no later request can find it either.
+                ReadWholeError::Get(error @ (StoreError::NotFound | StoreError::NotFinished)) => {
+                    self.damaged(
+                        job,
+                        "the store does not hold the recorded result",
+                        &error.to_string(),
+                    )
+                }
+                ReadWholeError::Get(error) => {
+                    // The store's messages are fixed text: no key or URL.
+                    inner.warn(
+                        Warning::Store,
+                        job,
+                        "the object store failed",
+                        &error.to_string(),
+                    );
+                    store_error_response(&error)
+                }
+                ReadWholeError::Read(error) => {
+                    inner.warn(
+                        Warning::Store,
+                        job,
+                        "the object could not be read to its end",
+                        &error.to_string(),
+                    );
+                    store_unavailable()
+                }
+                error @ (ReadWholeError::Length { .. } | ReadWholeError::Size(_)) => self.damaged(
+                    job,
+                    "the stored result does not match its record",
+                    &error.to_string(),
+                ),
+            })?;
+        // Hashing up to 64 MiB is CPU work: off the runtime's threads.
+        // The slot goes with the buffer: a request dropped meanwhile does not free it while the
+        // task still holds the bytes.
+        let hashed = tokio::task::spawn_blocking(move || {
+            let matches = has_digest(&bytes[start..], &digest);
+            bytes.extend_from_slice(suffix);
+            (Held { bytes, _slot: slot }, matches)
+        })
+        .await;
+        let (held, matches) = hashed.map_err(|error| {
+            self.damaged(job, "the result could not be hashed", &error.to_string())
+        })?;
+        if !matches {
+            return Err(self.damaged(
+                job,
+                "the stored result does not match its record",
+                "the SHA-256 differs",
+            ));
+        }
+        Ok(Bytes::from_owner(held))
+    }
+
+    /// The answer for a stored value that cannot be right: 500, with the cause in the log.
+    pub(crate) fn damaged(&self, job: &str, what: &str, why: &str) -> Response {
+        self.0.warn(Warning::Damaged, job, what, why);
+        Problem::new(StatusCode::INTERNAL_SERVER_ERROR, "The request failed").into_response()
+    }
+
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.0.pool
+    }
+
+    /// The log gates of the database failures: unavailable, then internal.
+    pub(crate) fn database_gates(&self) -> [&Mutex<Option<Instant>>; 2] {
+        self.0.database_gates.each_ref()
+    }
 }

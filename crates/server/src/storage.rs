@@ -34,7 +34,8 @@ use std::io;
 use std::pin::Pin;
 use std::time::SystemTime;
 
-use tokio::io::AsyncRead;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub(crate) mod local;
 pub mod s3;
@@ -395,6 +396,58 @@ pub const PART_URL_EXPIRY: std::time::Duration = std::time::Duration::from_secs(
 /// How long a presigned download URL is valid. A reader starts its GET at once, so the window is
 /// short; whether a transfer that is already running outlives it is the object server's rule.
 pub const GET_URL_EXPIRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The spare room [`read_whole`] asks for before each read, the one that finds the end included.
+const READ_SPARE: usize = 32;
+
+/// Why [`read_whole`] could not give an object's bytes.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ReadWholeError {
+    /// The store did not give the object.
+    #[error(transparent)]
+    Get(StoreError),
+    #[error("the object could not be read to its end: {0}")]
+    Read(#[source] io::Error),
+    #[error("the object has {read} bytes or more, the row records {recorded}")]
+    Length { read: u64, recorded: u64 },
+    #[error("the recorded size does not fit: {0}")]
+    Size(#[source] std::num::TryFromIntError),
+}
+
+/// Appends the whole object under `key`, which its row records as `size` bytes, to `into`, with
+/// spare room for `room` more bytes. One byte more than recorded is asked for, so that an object
+/// longer than its row says is told. The caller bounds `size`.
+pub(crate) async fn read_whole(
+    store: &dyn MultipartStore,
+    key: &ObjectKey,
+    size: u64,
+    mut into: Vec<u8>,
+    room: usize,
+) -> Result<Vec<u8>, ReadWholeError> {
+    let body = store.get(key).await.map_err(ReadWholeError::Get)?;
+    let start = into.len();
+    let expected = usize::try_from(size).map_err(ReadWholeError::Size)?;
+    into.reserve_exact(expected + READ_SPARE + room);
+    body.reader
+        .take(size + 1)
+        .read_to_end(&mut into)
+        .await
+        .map_err(ReadWholeError::Read)?;
+    let read = (into.len() - start) as u64;
+    if read != size {
+        return Err(ReadWholeError::Length {
+            read,
+            recorded: size,
+        });
+    }
+    Ok(into)
+}
+
+/// Whether the SHA-256 of `bytes` is `digest`. Hashing a large object is CPU work: a caller on
+/// the runtime calls it from a blocking task.
+pub(crate) fn has_digest(bytes: &[u8], digest: &[u8; 32]) -> bool {
+    <[u8; 32]>::from(Sha256::digest(bytes)) == *digest
+}
 
 /// An object store whose writer sends the bytes itself, in parts, to presigned URLs. Calls on one
 /// key that complete or delete it are serialised (in this process only); the others run

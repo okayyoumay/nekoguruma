@@ -17,6 +17,7 @@ mod binary;
 mod comm_log_requests;
 mod comm_log_uploads;
 mod control;
+mod datasets;
 mod documents;
 mod downloads;
 mod instruction_key;

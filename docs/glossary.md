@@ -436,6 +436,9 @@ The `0x0000PPSS`-packed `u32` bitmask `j2534-0404-service` computes from a calle
 **`_PS` protocol variant**  
 A SAE J2534-2 protocol ID (e.g. `PROTOCOL_CAN_PS`) representing a base protocol (e.g. `CAN`) connected with caller-selected DLC pins that are left unassigned at connect time until a **pin_select** `CONFIG_J1962_PINS` `SET_CONFIG` call binds them. `j2534-0404-service` resolves to a `_PS` variant automatically when **Pin Selection** applies (`resources.rs::ps_protocol_id`) — the common case. A caller may also name a `_PS` ID directly (e.g. `protocol_id = PROTOCOL_CAN_PS`), which `names.rs::resolve_pin_selection` normalizes back to its base id via `resources::base_protocol_id` before resolution; such a request always requires `dlc_pin_data` to assign the pins with, since a `_PS` ID has none by default (rejected `INVALID_ARGUMENT` otherwise). Scoped, for now, to the seven protocols SAE J2534-2 clause 6.3.1 Table 1 lists (ADR-156).
 
+**Procedure dataset** (design 4.3, ADR-583)  
+The acquired data of one completed procedure run: a `datasets` row of the kind `procedure` with one chunk of the format `vmstate/1`, which names the job's `result` **Job object** instead of copying it. A job has at most one, read by whoever reads the job and kept as long as the job's result.
+
 **Proto** — Protocol Buffers  
 Serialization format used for gRPC messages. Schema lives in `vci-service-interface/src/proto/service.proto`.
 

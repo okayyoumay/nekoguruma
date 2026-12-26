@@ -19,6 +19,9 @@
 //! write, and the one that ends the job deletes the job's own vehicle lock in the same statement. A
 //! report that is not applied is stored and acknowledged all the same.
 //!
+//! A report that ends a job as `completed` also makes the dataset of the job's result, in the same
+//! transaction, when that result is already there ([`crate::datasets`], ADR-583).
+//!
 //! A stored `onSiteDecision` event about the sender's own job writes its audit row in the same
 //! transaction, and an approval stamps the job's `on_site_approved_at` (design 6.3, ADR-562). The
 //! server records what the agent reports and judges neither the operator nor the job's state.
@@ -29,6 +32,7 @@ use shared_proto::{AgentEventKind, AgentId, AgentMessage, JobState, is_canonical
 use sqlx::PgPool;
 
 use crate::audit;
+use crate::datasets::{self, Settled};
 use crate::db::{delete_own_lock, statement_timeouts};
 use crate::hub::{ConnectionId, Inbound};
 use crate::job_state::{Current, Decision, Report, decide};
@@ -305,6 +309,8 @@ pub(crate) struct Stored {
     /// The jobs a report reopened without their vehicle lock, which another job held (ADR-520
     /// item 6): each one's ID and the holder's, logged by the caller after the commit.
     pub(crate) lock_conflicts: Vec<(String, String)>,
+    /// The jobs a report completed, each with what became of its dataset (ADR-583).
+    datasets: Vec<(String, Settled)>,
 }
 
 /// A report that was stored and not applied to its job, as the caller logs it: names only, never
@@ -424,7 +430,11 @@ pub(crate) async fn store(
     agent: &AgentId,
     events: &[Event],
 ) -> Result<Stored, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    // Read committed, so that the settlement of a completed job's dataset sees the upload that
+    // committed while this transaction waited for the job's row (ADR-583).
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
     statement_timeouts(&mut tx).await?;
     let tenant: Option<(String,)> = sqlx::query_as(TENANT_SQL)
         .bind(&agent.0)
@@ -509,6 +519,9 @@ pub(crate) async fn store(
             .await?;
     }
     tx.commit().await?;
+    for (job, settled) in &out.datasets {
+        settled.log(job);
+    }
     Ok(out)
 }
 
@@ -559,13 +572,24 @@ async fn apply(
             out.applied += 1;
             return Ok(());
         }
-        Decision::End => sqlx::query(END_SQL)
-            .bind(tenant)
-            .bind(job)
-            .bind(state)
-            .bind(report.failure_code)
-            .bind(&report.procedure_code)
-            .bind(&report.detail),
+        Decision::End => {
+            sqlx::query(END_SQL)
+                .bind(tenant)
+                .bind(job)
+                .bind(state)
+                .bind(report.failure_code)
+                .bind(&report.procedure_code)
+                .bind(&report.detail)
+                .execute(&mut *tx)
+                .await?;
+            // A statement of its own: the end's own statement would not see its update.
+            if matches!(report.state, Some(JobState::Completed)) {
+                let settled = datasets::settle_dataset(tx, tenant, job).await?;
+                out.datasets.push((job.to_owned(), settled));
+            }
+            out.applied += 1;
+            return Ok(());
+        }
     };
     query.execute(&mut *tx).await?;
     out.applied += 1;

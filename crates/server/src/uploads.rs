@@ -25,6 +25,10 @@
 //! of the state the store's answer decides, ADR-493 items 6 and 19 to 21), whether a request or
 //! the completion pass started the task; the request handlers of the other routes only read.
 //!
+//! Before the final write of a `result` as `finished`, the task reads the object back and judges it
+//! for the dataset ingest; that write runs under the job's row lock and makes the job's dataset
+//! when the job has completed ([`crate::datasets`], ADR-583).
+//!
 //! The completion of an upload is one task per upload in this process (`Uploads::completion`),
 //! adopted by the hub so that the stop ends it, which outlives the request that started it: the
 //! requests only wait for its outcome (ADR-493 items 20 and 21). The completion pass
@@ -57,6 +61,7 @@ use tokio::sync::{oneshot, watch};
 use crate::agent_caller::{self, Caller, Refusal};
 use crate::answer_proof::{Asked, Prover};
 use crate::control::unauthorized;
+use crate::datasets::{self, DatasetVerdict, Settled};
 use crate::db;
 use crate::health::may_log;
 use crate::hub::Hub;
@@ -65,6 +70,7 @@ use crate::register::{bounded_body_within, closing, is_json};
 use crate::session::{Sessions, now};
 use crate::storage::{
     MAX_PARTS, MultipartStore, ObjectKey, PART_URL_EXPIRY, Part, StoreError, Upload, UploadId,
+    has_digest, read_whole,
 };
 use crate::upload_cleanup;
 
@@ -96,6 +102,8 @@ pub const PART_BYTES: u64 = 5 * 1024 * 1024;
 pub const COMPLETE_WAIT: Duration = Duration::from_secs(20);
 /// The time between two completion passes; the first runs at the start (ADR-493 item 29).
 pub const PASS_PERIOD: Duration = Duration::from_secs(60);
+/// The `kind` of a job's result object.
+const RESULT_KIND: &str = "result";
 /// The most `completing` rows one completion pass takes.
 const PASS_BATCH: i64 = 100;
 /// A failure is logged at most this often.
@@ -151,7 +159,12 @@ pub struct Backend {
 /// pass of that server hold the same one, so that a request and the pass for one upload join one
 /// task (ADR-493 item 20); another server has its own.
 #[derive(Clone, Default)]
-pub struct Completions(Registry);
+pub struct Completions {
+    registry: Registry,
+    /// Held while one finished `result` is read back and judged, which bounds the memory that
+    /// judging takes to one result at a time (ADR-583).
+    judging: Arc<tokio::sync::Mutex<()>>,
+}
 
 impl fmt::Debug for Completions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -567,6 +580,10 @@ enum CompletionWarning {
     Read,
     /// A stored upload does not parse.
     Unparsable,
+    /// A finished result could not be read back to be judged.
+    Judge,
+    /// A finished result makes no dataset.
+    NotIngestible,
 }
 
 #[derive(Default)]
@@ -576,6 +593,8 @@ struct CompletionGates {
     row_gone: Gate,
     read: Gate,
     unparsable: Gate,
+    judge: Gate,
+    not_ingestible: Gate,
 }
 
 impl CompletionGates {
@@ -586,6 +605,8 @@ impl CompletionGates {
             CompletionWarning::RowGone => &self.row_gone,
             CompletionWarning::Read => &self.read,
             CompletionWarning::Unparsable => &self.unparsable,
+            CompletionWarning::Judge => &self.judge,
+            CompletionWarning::NotIngestible => &self.not_ingestible,
         }
     }
 }
@@ -638,7 +659,11 @@ impl Completer {
     ) -> watch::Receiver<Option<Outcome>> {
         let key = (tenant.to_owned(), id.to_owned());
         let (sender, receiver) = {
-            let mut registry = self.completions.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut registry = self
+                .completions
+                .registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(running) = registry.get(&key) {
                 return running.clone();
             }
@@ -649,7 +674,7 @@ impl Completer {
         // Built here, not in the task: a future the hub drops without polling (it is stopping)
         // still removes the entry, and a closed channel tells the waiters.
         let registered = Registered {
-            registry: Arc::clone(&self.completions.0),
+            registry: Arc::clone(&self.completions.registry),
             key,
         };
         let mut stopping = self.hub.stopping();
@@ -722,17 +747,96 @@ impl Completer {
         let Some(to) = outcome.written_state() else {
             return Some(outcome);
         };
-        Some(
-            match transition(&self.pool, tenant, id, "completing", to).await {
-                Err(error) => self.db_failure_outcome(&error),
-                Ok(true) => outcome,
-                // The row left `completing` meanwhile: the state it is in is the answer.
-                Ok(false) => match self.state_outcome(tenant, id).await {
-                    Ok(Some(outcome)) | Err(outcome) => outcome,
-                    Ok(None) => Outcome::StoreUnavailable,
-                },
+        let written = if outcome == Outcome::Finished && job.kind == RESULT_KIND {
+            let verdict = match self.judge(tenant, store, job).await {
+                Ok(verdict) => verdict,
+                // Nothing is written: the row stays `completing`.
+                Err(outcome) => return Some(outcome),
+            };
+            finish_result(&self.pool, tenant, id, &job.job_id, verdict).await
+        } else {
+            transition(&self.pool, tenant, id, "completing", to).await
+        };
+        Some(match written {
+            Err(error) => self.db_failure_outcome(&error),
+            Ok(true) => outcome,
+            // The row left `completing` meanwhile: the state it is in is the answer.
+            Ok(false) => match self.state_outcome(tenant, id).await {
+                Ok(Some(outcome)) | Err(outcome) => outcome,
+                Ok(None) => Outcome::StoreUnavailable,
             },
-        )
+        })
+    }
+
+    /// What the finished `result` object is to the dataset ingest (ADR-583): read back, checked
+    /// against its row and judged, or `None` for one the server does not judge. `Err` is the
+    /// outcome of a read that failed, after which nothing is written.
+    async fn judge(
+        &self,
+        tenant: &str,
+        store: &dyn MultipartStore,
+        job: &CompletionJob,
+    ) -> Result<Option<DatasetVerdict>, Outcome> {
+        if job.size > MAX_RESULT_SIZE {
+            self.warn(
+                CompletionWarning::NotIngestible,
+                "a result is too large to be ingested",
+                &format!("job {}: {} bytes", job.job_id, job.size),
+            );
+            return Ok(None);
+        }
+        match job_kind(&self.pool, tenant, &job.job_id).await {
+            Err(error) => return Err(self.db_failure_outcome(&error)),
+            Ok(kind) if kind.as_deref() == Some("identify") => return Ok(None),
+            Ok(_) => {}
+        }
+        let slot = Arc::clone(&self.completions.judging).lock_owned().await;
+        let bytes = read_whole(store, &job.upload.key, job.size, Vec::new(), 0)
+            .await
+            .map_err(|error| {
+                self.warn(
+                    CompletionWarning::Judge,
+                    "a finished result could not be read back",
+                    &format!("job {}: {error}", job.job_id),
+                );
+                Outcome::StoreUnavailable
+            })?;
+        let digest = job.sha256;
+        // Hashing and parsing up to 64 MiB is CPU work: off the runtime's threads. The slot goes
+        // with the buffer, so a stop meanwhile does not free it while the bytes are held.
+        let judged = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            has_digest(&bytes, &digest).then(|| datasets::judge(&bytes))
+        })
+        .await;
+        match judged {
+            Ok(Some((verdict, cause))) => {
+                if let Some(cause) = cause {
+                    self.warn(
+                        CompletionWarning::NotIngestible,
+                        "a result makes no dataset",
+                        &format!("job {}: {cause}", job.job_id),
+                    );
+                }
+                Ok(Some(verdict))
+            }
+            Ok(None) => {
+                self.warn(
+                    CompletionWarning::Judge,
+                    "a finished result could not be read back",
+                    &format!("job {}: the SHA-256 differs", job.job_id),
+                );
+                Err(Outcome::StoreUnavailable)
+            }
+            Err(error) => {
+                self.warn(
+                    CompletionWarning::Judge,
+                    "a finished result could not be judged",
+                    &format!("job {}: {error}", job.job_id),
+                );
+                Err(Outcome::Internal)
+            }
+        }
     }
 
     /// The outcome a row's current state answers: `Ok(None)` for `completing`.
@@ -836,11 +940,11 @@ async fn completing_rows(pool: &PgPool) -> Result<Vec<(String, Option<Row>)>, sq
     Ok(raw
         .into_iter()
         .map(
-            |(tenant, id, agent, key, upload, part, size, digest, state)| {
-                (
-                    tenant,
-                    Row::from_raw((id, agent, key, upload, part, size, digest, state)),
-                )
+            |(tenant, id, agent, key, upload, part, size, digest, state, job, kind, verdict)| {
+                let row = (
+                    id, agent, key, upload, part, size, digest, state, job, kind, verdict,
+                );
+                (tenant, Row::from_raw(row))
             },
         )
         .collect())
@@ -848,6 +952,8 @@ async fn completing_rows(pool: &PgPool) -> Result<Vec<(String, Option<Row>)>, sq
 
 /// What the completion task needs of the row.
 struct CompletionJob {
+    job_id: String,
+    kind: String,
     upload: Upload,
     sha256: [u8; 32],
     size: u64,
@@ -943,9 +1049,25 @@ struct Row {
     size_bytes: u64,
     digest: String,
     state: String,
+    job_id: String,
+    kind: String,
+    /// What the server made of a finished `result` (ADR-583).
+    verdict: Option<String>,
 }
 
-type RawRow = (String, String, String, String, i64, i64, String, String);
+type RawRow = (
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+);
 /// A [`RawRow`] with its tenant in front.
 type TenantRow = (
     String,
@@ -957,10 +1079,13 @@ type TenantRow = (
     i64,
     String,
     String,
+    String,
+    String,
+    Option<String>,
 );
 
-const ROW_COLUMNS: &str =
-    "id::text, agent_id::text, storage_key, upload_id, part_bytes, size_bytes, digest, state";
+const ROW_COLUMNS: &str = "id::text, agent_id::text, storage_key, upload_id, part_bytes, \
+     size_bytes, digest, state, job_id::text, kind, verdict";
 
 impl Row {
     fn from_raw(raw: RawRow) -> Option<Row> {
@@ -973,6 +1098,9 @@ impl Row {
             size_bytes: u64::try_from(raw.5).ok()?,
             digest: raw.6,
             state: raw.7,
+            job_id: raw.8,
+            kind: raw.9,
+            verdict: raw.10,
         })
     }
 
@@ -1011,6 +1139,8 @@ impl Row {
     /// handle does not parse, which is the server's fault.
     fn completion_job(&self) -> Option<CompletionJob> {
         Some(CompletionJob {
+            job_id: self.job_id.clone(),
+            kind: self.kind.clone(),
             upload: self.upload()?,
             sha256: parse_sha256(&self.digest)?,
             size: self.size_bytes,
@@ -1051,7 +1181,7 @@ enum JobLookup {
     NotRequested,
     /// The begin would start an upload over [`MAX_UPLOADS`] for the job, generation and kind.
     OverCap,
-    Found(Option<Row>),
+    Found(Option<Box<Row>>),
 }
 
 /// What the job's stored instruction is, for the routes that judge a job by it.
@@ -1141,7 +1271,7 @@ async fn lookup_job(
             return Ok(JobLookup::OverCap);
         }
     }
-    Ok(JobLookup::Found(row))
+    Ok(JobLookup::Found(row.map(Box::new)))
 }
 
 /// Whether the agent has a request for the declared job's communication log at the declared
@@ -1256,6 +1386,8 @@ pub(crate) struct FinishedObject {
     pub(crate) storage_key: String,
     pub(crate) size: u64,
     pub(crate) digest: String,
+    /// What the completion judged it to be, if it judged it (ADR-583).
+    pub(crate) verdict: Option<String>,
 }
 
 /// The `result` object of the job's ownership generation, if its upload is `finished`.
@@ -1265,13 +1397,14 @@ pub(crate) async fn finished_result(
     job: &str,
     generation: u64,
 ) -> Result<Option<FinishedObject>, sqlx::Error> {
-    let row = live_row(tx, tenant, job, generation, "result").await?;
+    let row = live_row(tx, tenant, job, generation, RESULT_KIND).await?;
     Ok(row
         .filter(|row| row.state == "finished")
         .map(|row| FinishedObject {
             storage_key: row.storage_key,
             size: row.size_bytes,
             digest: row.digest,
+            verdict: row.verdict,
         }))
 }
 
@@ -1429,8 +1562,22 @@ async fn transition(
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     db::statement_timeouts(&mut tx).await?;
+    let done = move_row(&mut tx, tenant, id, from, to, None).await?;
+    tx.commit().await?;
+    Ok(done)
+}
+
+/// [`transition`]'s write, in the caller's transaction, with the row's verdict.
+async fn move_row(
+    tx: &mut sqlx::PgConnection,
+    tenant: &str,
+    id: &str,
+    from: &str,
+    to: &str,
+    verdict: Option<DatasetVerdict>,
+) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
-        "UPDATE job_objects SET state = $4::text, \
+        "UPDATE job_objects SET state = $4::text, verdict = $5, \
              finished_at = CASE WHEN $4::text = 'finished' THEN now() END \
          WHERE tenant_id = $1::uuid AND id = $2::uuid AND state = $3::text",
     )
@@ -1438,10 +1585,49 @@ async fn transition(
     .bind(id)
     .bind(from)
     .bind(to)
-    .execute(&mut *tx)
+    .bind(verdict.map(DatasetVerdict::name))
+    .execute(tx)
     .await?;
-    tx.commit().await?;
     Ok(done.rows_affected() == 1)
+}
+
+/// The final write of a verified `result` upload: under the job's row lock, the row becomes
+/// `finished` with its verdict and, if the job has completed, the dataset is made (ADR-583).
+/// `false` as [`transition`].
+async fn finish_result(
+    pool: &PgPool,
+    tenant: &str,
+    id: &str,
+    job: &str,
+    verdict: Option<DatasetVerdict>,
+) -> Result<bool, sqlx::Error> {
+    // Read committed, so that the settlement sees what the job's end committed while this
+    // transaction waited for the lock.
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    db::statement_timeouts(&mut tx).await?;
+    datasets::lock_job(&mut tx, tenant, job).await?;
+    let done = move_row(&mut tx, tenant, id, "completing", "finished", verdict).await?;
+    let settled = if done {
+        datasets::settle_dataset(&mut tx, tenant, job).await?
+    } else {
+        Settled::Done
+    };
+    tx.commit().await?;
+    settled.log(job);
+    Ok(done)
+}
+
+/// The kind of the job, if the tenant has it.
+async fn job_kind(pool: &PgPool, tenant: &str, job: &str) -> Result<Option<String>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    db::statement_timeouts(&mut tx).await?;
+    sqlx::query_scalar("SELECT kind FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid")
+        .bind(tenant)
+        .bind(job)
+        .fetch_optional(&mut *tx)
+        .await
 }
 
 /// The state of a row by its ID, whoever owns it.
@@ -1743,7 +1929,7 @@ async fn begin_answer(u: &Uploads, caller: &Arc<Caller>, declared: Arc<Declared>
             return problem(StatusCode::INTERNAL_SERVER_ERROR, "The request failed");
         }
         Ok(JobLookup::Found(Some(row))) => match row.verdict(agent, &declared) {
-            Verdict::Replace => Some(row),
+            Verdict::Replace => Some(*row),
             verdict => return answer_for(&row, verdict),
         },
         Ok(JobLookup::Found(None)) => None,

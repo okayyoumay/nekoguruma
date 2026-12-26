@@ -36,7 +36,13 @@ servers:
     pathname: /ws/v1
     protocol: wss
   localOffline:
-    host: 127.0.0.1:8099
+    host: 127.0.0.1:{port}
+    variables:
+      port:
+        default: '8099'
+        description: |
+          The port the agent registered: `local_port` of `agent.toml` at registration, 8099 by
+          default. Offline work and on-site approval share it (ADR-577).
     pathname: /local/v1
     protocol: ws
     description: |

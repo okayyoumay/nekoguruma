@@ -109,9 +109,9 @@ impl Record {
         })
     }
 
-    /// The port the server holds for the agent's loopback listener: the one sent at
-    /// registration, else [`DEFAULT_LOCAL_PORT`], which the server takes for an agent that sent
-    /// none (ADR-577).
+    /// The port of the agent's loopback listener, which is the one the server holds: the one sent
+    /// at registration, else [`DEFAULT_LOCAL_PORT`], which the server takes for an agent that
+    /// sent none (ADR-577). The installation file's present `local_port` does not change it.
     pub fn registered_local_port(&self) -> u16 {
         self.approval_port.unwrap_or(DEFAULT_LOCAL_PORT)
     }

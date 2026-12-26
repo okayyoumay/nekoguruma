@@ -104,6 +104,12 @@ impl Env {
     #[cfg(debug_assertions)]
     /// Writes a record for `fingerprint` naming a loopback origin on `port`.
     fn register(&self, fingerprint: &str, port: u16) {
+        self.register_with_listener_port(fingerprint, port, None);
+    }
+
+    #[cfg(debug_assertions)]
+    /// As [`Env::register`], with the listener's port the record holds (ADR-577).
+    fn register_with_listener_port(&self, fingerprint: &str, port: u16, listener: Option<u16>) {
         let instruction = SigningKey::generate().unwrap().public_key();
         let record = Record {
             agent_id: AGENT_ID.to_owned(),
@@ -114,7 +120,7 @@ impl Env {
             instruction_key_pem: instruction.to_spki_pem(),
             instruction_key_id: instruction.fingerprint_hex(),
             agent_key_fingerprint: fingerprint.to_owned(),
-            approval_port: None,
+            approval_port: listener,
         };
         let dir = self.state.path().join("registration");
         make_private_dir(self.state.path());
@@ -329,23 +335,29 @@ fn a_local_port_that_is_not_the_registered_one_is_warned_about() {
     let env = Env::new();
     let missing = env.home.path().join("no-locks");
     let closed = ClosedPort::new();
-    env.register(&"ab".repeat(32), closed.port());
     let file = installation_file::text_with_lock_dir(
         "user",
         &format!("http://127.0.0.1:{}", closed.port()),
         &missing,
     );
-    // The record carries no port, so the server holds the default for it.
-    for (line, warned) in [
-        ("", false),
-        ("local_port = 8099\n", false),
-        ("local_port = 8100\n", true),
+    // A record with no port stands for the default, which the server holds for it.
+    for (registered, line, warned) in [
+        (None, "", false),
+        (None, "local_port = 8099\n", false),
+        (None, "local_port = 8100\n", true),
+        (Some(8100), "", true),
+        (Some(8100), "local_port = 8100\n", false),
     ] {
+        env.register_with_listener_port(&"ab".repeat(32), closed.port(), registered);
         installation_file::write(env.home.path(), &format!("{file}{line}"));
         let output = run(env.connect());
         assert_exit(&output, 1, "the installation file's lock_dir");
         let stderr = self::text(&output.stderr);
-        assert_eq!(stderr.contains(WARNING), warned, "{line:?}: {stderr}");
+        assert_eq!(
+            stderr.contains(WARNING),
+            warned,
+            "{registered:?} {line:?}: {stderr}"
+        );
     }
 }
 

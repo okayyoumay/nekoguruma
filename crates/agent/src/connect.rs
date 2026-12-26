@@ -522,8 +522,8 @@ async fn run_session<S: WorkerSupply>(
             tracing::warn!(
                 configured = local_port,
                 registered,
-                "the installation file's local_port is not the registered one; register again \
-                 with --replace to change it"
+                "the installation file's local_port is not the registered one and is not in \
+                 effect until `register --replace`"
             );
         }
     }

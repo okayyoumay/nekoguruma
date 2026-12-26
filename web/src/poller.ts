@@ -18,7 +18,8 @@ export type Tick = (stale: () => boolean) => Promise<boolean>;
  * Calls `tick` when its element appears and every two seconds after that, under the rules that
  * keep an unattended screen from holding the operator's session open (design 9.6, ADR-573): no
  * call while the page is hidden (it goes on when the page is shown again), and none after 15
- * minutes without user input until `resume` is called.
+ * minutes without user input until `resume` is called. The job view reads its job through one, and
+ * the on-site approval sends a person's choice to the agent through another (ADR-582).
  */
 export class Poller implements ReactiveController {
   /** Whether polling has stopped for want of user input. */

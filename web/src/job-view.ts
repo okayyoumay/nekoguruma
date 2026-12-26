@@ -9,6 +9,7 @@ import {
   type JobState,
   type Refusal,
 } from './api.ts';
+import './on-site-approval.ts';
 import { Poller } from './poller.ts';
 import { decodeResult, type DecodedValue } from './result.ts';
 import { controlStyles } from './styles.ts';
@@ -24,6 +25,17 @@ const ENDED: ReadonlySet<JobState> = new Set<JobState>([
   'preconditionFailed',
   'needsOnSiteRecovery',
 ]);
+
+/** The states of a job that has not started. */
+const NOT_STARTED: ReadonlySet<JobState> = new Set<JobState>(['received', 'precheck', 'ready']);
+
+/**
+ * Whether `job` waits for a person at the vehicle, as far as its state tells: a job with a cancel
+ * requested shows `cancelRequested` (ADR-568).
+ */
+function awaitsApproval({ state, confirmation }: Job): boolean {
+  return confirmation?.level === 'onSiteApproval' && NOT_STARTED.has(state);
+}
 
 /**
  * Whether the server changes `job` no more. Two ends are not final: a later report of the agent
@@ -56,7 +68,8 @@ interface Result {
 
 /**
  * One job (design 9.6): its state, read every two seconds until the server changes it no more
- * (see `Poller`), a button that asks to cancel it, and the result of a completed job. Everything the server sends
+ * (see `Poller`), a button that asks to cancel it, Approve and Refuse while it waits for on-site
+ * approval (`ngr-on-site-approval`), and the result of a completed job. Everything the server sends
  * is put into the page as text. Fires `ngr-signed-out` when the server answers that there is no
  * session. With `takefocus` the heading has the focus when the view appears.
  */
@@ -401,6 +414,12 @@ class NgrJobView extends LitElement {
       <h2 tabindex="-1">Job</h2>
       <p class="error" role="alert">${this.readFailure}</p>
       ${job === null ? '' : this.details(job)}
+      ${job !== null && awaitsApproval(job)
+        ? html`<ngr-on-site-approval
+            .jobId=${this.jobId}
+            @ngr-signed-out=${this.signedOut}
+          ></ngr-on-site-approval>`
+        : ''}
       <p role="status">
         ${this.poller.idle ? 'Updates stopped after 15 minutes without input.' : ''}
       </p>

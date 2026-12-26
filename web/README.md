@@ -7,6 +7,11 @@ agents (`/api/v1/agents`), creates an acquisition job from a stored IR document
 (`/api/v1/documents`, `/api/v1/jobs`), follows or cancels it, and shows its result, all on the
 same origin. The server serves the built `dist/` directory at `/`.
 
+While a job waits for on-site approval, its view has Approve and Refuse (`src/on-site-approval.ts`,
+ADR-582): the choice gets a token from the server, which the page sends to the listener of the
+agent on the same device, `http://127.0.0.1:<approvalPort>`, the one request that leaves the
+server's origin.
+
 The URL fragment `#job=<id>` shows one job (`src/route.ts`), so that a reload finds it again.
 
 The agent list is read when it appears and when the user presses Refresh, never on a timer, so
@@ -32,8 +37,9 @@ Dependencies are pinned to exact versions.
 
 ## Content-Security-Policy
 
-The server sends a policy that allows scripts, styles, images, fonts, connections, manifests and
-media from its own origin only. The UI therefore has no inline script, no inline style (neither a `<style>` element
+The server sends a policy that allows scripts, styles, images, fonts, manifests and media from its
+own origin only, and connections to that origin and to `http://127.0.0.1` on any port (for the
+agent's listener, ADR-582). The UI therefore has no inline script, no inline style (neither a `<style>` element
 nor a `style` attribute) and no `data:` URL. Components style their shadow roots with Lit's
 `css`, which uses constructed stylesheets; page styles are in `src/style.css`. The build settings
 that keep the output this way are in `vite.config.ts`.
@@ -47,9 +53,11 @@ browser code (ADR-490).
 ## End-to-end tests
 
 The tests run in Chromium against a real server, which `ngr-e2e-server` sets up with a throwaway
-PostgreSQL and object server, one test operator (role `worker`), two stored acquisition documents
+PostgreSQL and object server, one test operator (roles `worker` and `actuatorTester`), two stored acquisition documents
 (`sim`, which ends once it has read the VIN and one unknown identifier, and `sim-wait`, which reads
-the VIN and then waits two minutes, for a test to cancel while the agent runs it; ADR-575),
+the VIN and then waits two minutes, for a test to cancel while the agent runs it; ADR-575), an
+actuator-test document `sim-actuator` with the reads of `sim`, whose job needs on-site approval
+(ADR-582),
 a real agent with the simulators (online, its VCI `sim-vci` a simulated J2534 device with the
 fictional vehicle's ECM behind it) and three more test agents that are always offline (two list the
 operator as an allowed user) (ADR-572). The tests that create jobs for the one real agent run one

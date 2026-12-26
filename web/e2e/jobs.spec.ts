@@ -37,34 +37,48 @@ async function fillForm(page: Page, variant = 'sim'): Promise<void> {
 }
 
 /**
- * Creates a job for an agent that is never online, through the page's own `fetch` (the form does
- * not offer such an agent). The server never sends it, so it stays `received` until someone
- * cancels it. Opens its view.
+ * Creates a job through the page's own `fetch`, of the kind `kind`, for the agent `agent` and the
+ * stored document of the variant `variant` (the form offers neither an agent that is never online
+ * nor an actuator test's document). Answers the job's ID.
  */
-async function openWaitingJob(page: Page): Promise<string> {
-  const jobId = await page.evaluate(async (name) => {
-    const agents = (await (await fetch('/api/v1/agents')).json()) as {
-      agentId: string;
-      displayName: string;
-    }[];
-    const { documents } = (await (await fetch('/api/v1/documents')).json()) as {
-      documents: { digest: string }[];
-    };
-    const created = await fetch('/api/v1/jobs', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
-      body: JSON.stringify({
-        kind: 'acquire',
-        agentId: agents.find(({ displayName }) => displayName === name)?.agentId,
-        vciId: 'sim-vci',
-        irDigests: [documents[0]?.digest],
-      }),
-    });
-    return ((await created.json()) as { jobId: string }).jobId;
-  }, OFFLINE_AGENT);
-  await page.evaluate((jobId) => {
+const createThroughPage = (page: Page, agent: string, kind: string, variant: string) =>
+  page.evaluate(
+    async ({ agent, kind, variant }) => {
+      const agents = (await (await fetch('/api/v1/agents')).json()) as {
+        agentId: string;
+        displayName: string;
+      }[];
+      const { documents } = (await (await fetch('/api/v1/documents')).json()) as {
+        documents: { digest: string; variantName: string }[];
+      };
+      const created = await fetch('/api/v1/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
+        body: JSON.stringify({
+          kind,
+          agentId: agents.find(({ displayName }) => displayName === agent)?.agentId,
+          vciId: 'sim-vci',
+          irDigests: [documents.find(({ variantName }) => variantName === variant)?.digest],
+        }),
+      });
+      return ((await created.json()) as { jobId: string }).jobId;
+    },
+    { agent, kind, variant },
+  );
+
+/** Shows the view of the job `jobId`. */
+const openJob = (page: Page, jobId: string) =>
+  page.evaluate((jobId) => {
     location.hash = `job=${jobId}`;
   }, jobId);
+
+/**
+ * Creates a job for an agent that is never online. The server never sends it, so it stays
+ * `received` until someone cancels it. Opens its view.
+ */
+async function openWaitingJob(page: Page): Promise<string> {
+  const jobId = await createThroughPage(page, OFFLINE_AGENT, 'acquire', 'sim');
+  await openJob(page, jobId);
   await expect(stateOf(page)).toHaveText('received');
   return jobId;
 }
@@ -148,7 +162,12 @@ const ENDED_STATES = [
   'needsOnSiteRecovery',
 ];
 
-test.describe('a job the agent is running', () => {
+const approvalHeading = (page: Page) =>
+  page.getByRole('heading', { name: 'Waiting for on-site approval' });
+const approveButton = (page: Page) => page.getByRole('button', { name: 'Approve' });
+const refuseButton = (page: Page) => page.getByRole('button', { name: 'Refuse' });
+
+test.describe('a job of the real agent', () => {
   /** The job the test created, to be ended should the test leave it running. */
   let jobId: string | undefined;
 
@@ -218,6 +237,43 @@ test.describe('a job the agent is running', () => {
     await expect(cancelButton(page)).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Cancel requested' })).toHaveCount(0);
   });
+
+  const DECIDED = [
+    { button: approveButton, verb: 'approved', end: 'completed' },
+    { button: refuseButton, verb: 'refused', end: 'cancelled' },
+  ];
+
+  for (const { button, verb, end } of DECIDED) {
+    test(`that waits for on-site approval is ${verb} from its view and ends ${end}`, async ({
+      page,
+    }) => {
+      // Above the waits below, so that a failure reports which wait it was.
+      test.setTimeout(90_000);
+      jobId = undefined;
+      await signedIn(page);
+      jobId = await createThroughPage(page, ONLINE_AGENT, 'actuatorTest', 'sim-actuator');
+      await openJob(page, jobId);
+      await expect(approvalHeading(page)).toBeVisible();
+
+      // The agent's own answer, on the port the server's token answer names. It may come after
+      // attempts that found the agent not yet waiting for the job.
+      const taken = page.waitForResponse(
+        (answer) =>
+          answer.request().method() === 'POST' &&
+          answer.url().endsWith(`/v1/jobs/${jobId}/on-site-decision`) &&
+          answer.status() === 204,
+        { timeout: 30_000 },
+      );
+      await button(page).click();
+      expect(new URL((await taken).url()).hostname).toBe('127.0.0.1');
+
+      await expect(stateOf(page), 'the server has the outcome').toHaveText(end, {
+        timeout: 30_000,
+      });
+      await expect(approvalHeading(page)).toHaveCount(0);
+      await expect(approveButton(page)).toHaveCount(0);
+    });
+  }
 });
 
 test('a job is read again and again, but not while the page is hidden', async ({ page }) => {
@@ -626,4 +682,191 @@ test('an agent that went offline is no longer chosen after a refresh', async ({ 
 
   await expect(agent.locator('option', { hasText: 'offline' })).toBeDisabled();
   await expect(agent).toHaveValue('');
+});
+
+/** The port the faked token answers give; nothing needs to listen on it. */
+const FAKE_PORT = 18098;
+
+interface Sends {
+  /** The decision of each token asked of the server, in order. */
+  asked: string[];
+  /** The token of each request to the agent, in order. */
+  sent: string[];
+}
+
+/**
+ * Shows the view of a job that waits for on-site approval, both the server's token route and the
+ * agent's listener faked: the n-th token says its decision and n, and `listener` answers each
+ * request to the agent, undefined for none.
+ */
+async function openFakeApproval(
+  page: Page,
+  current: () => FakeState,
+  listener: (token: string) => { status: number; code?: string } | undefined,
+): Promise<Sends> {
+  const sends: Sends = { asked: [], sent: [] };
+  await page.route(FAKE_JOB_URL, (route) =>
+    route.fulfill({
+      json: { ...fakeJob(current()), confirmation: { level: 'onSiteApproval' } },
+    }),
+  );
+  await page.route(`${FAKE_JOB_URL}/on-site-approval-token`, async (route) => {
+    const { decision } = route.request().postDataJSON() as { decision: string };
+    sends.asked.push(decision);
+    await route.fulfill({
+      json: {
+        token: `${decision}-${sends.asked.length}`,
+        expiresAt: '2030-01-01T00:00:00Z',
+        approvalPort: FAKE_PORT,
+      },
+    });
+  });
+  await page.route(
+    `http://127.0.0.1:${FAKE_PORT}/v1/jobs/${FAKE_JOB}/on-site-decision`,
+    async (route) => {
+      const { token } = route.request().postDataJSON() as { token: string };
+      sends.sent.push(token);
+      const answer = listener(token);
+      if (answer === undefined) {
+        await route.abort('connectionrefused');
+        return;
+      }
+      const headers = { 'Access-Control-Allow-Origin': new URL(page.url()).origin };
+      await route.fulfill(
+        answer.status === 204
+          ? { status: 204, headers }
+          : {
+              status: answer.status,
+              headers,
+              contentType: 'application/problem+json',
+              body: JSON.stringify({ title: 'Not taken', code: answer.code }),
+            },
+      );
+    },
+  );
+  await signedIn(page);
+  await openFakeJob(page);
+  await expect(approvalHeading(page)).toBeVisible();
+  return sends;
+}
+
+const approvalStatus = (page: Page) => page.locator('ngr-on-site-approval').getByRole('status');
+
+test('a decision is sent again until the agent takes it, with a new token for an expired one', async ({
+  page,
+}) => {
+  const answers = [
+    undefined,
+    { status: 409, code: 'NOT_WAITING' },
+    { status: 403, code: 'TOKEN_EXPIRED' },
+    { status: 204 },
+  ];
+  await page.clock.install();
+  const sends = await openFakeApproval(
+    page,
+    () => ({ state: 'ready' }),
+    () => answers.shift(),
+  );
+
+  await approveButton(page).click();
+  await expect(approvalStatus(page)).toContainText('not accepting it yet');
+  await passTime(page);
+
+  await expect(approvalStatus(page)).toHaveText(
+    'Approval sent. Waiting for the server to confirm it.',
+  );
+  expect(sends.asked).toEqual(['approve', 'approve']);
+  expect(sends.sent).toEqual(['approve-1', 'approve-1', 'approve-1', 'approve-2']);
+  // The job's state is the server's, whatever the agent's listener answered.
+  await expect(stateOf(page)).toHaveText('ready');
+});
+
+test('a changed choice gets a token of its own, and a job that no longer waits gets none', async ({
+  page,
+}) => {
+  let state = 'received';
+  await page.clock.install();
+  const sends = await openFakeApproval(
+    page,
+    () => ({ state }),
+    () => undefined,
+  );
+  await approveButton(page).click();
+  await expect.poll(() => sends.sent).toContain('approve-1');
+
+  await refuseButton(page).click();
+  await passTime(page);
+  expect(sends.asked).toEqual(['approve', 'refuse']);
+  expect(sends.sent.at(-1)).toBe('refuse-2');
+
+  state = 'running';
+  await passTime(page);
+  await expect(approvalHeading(page)).toHaveCount(0);
+  const stopped = sends.sent.length;
+  await passTime(page);
+  expect(sends.sent).toHaveLength(stopped);
+});
+
+test('a token the agent refuses is not sent again, and the reason is shown', async ({ page }) => {
+  await page.clock.install();
+  const sends = await openFakeApproval(
+    page,
+    () => ({ state: 'ready' }),
+    () => ({ status: 403, code: 'TOKEN_REFUSED' }),
+  );
+
+  await refuseButton(page).click();
+
+  await expect(page.locator('ngr-on-site-approval').getByRole('alert')).toHaveText(
+    'Sending it to the agent failed: Not taken (HTTP status 403, TOKEN_REFUSED).',
+  );
+  await passTime(page);
+  expect(sends.sent).toEqual(['refuse-1']);
+});
+
+test('a server that gives no token says why, and nothing goes to the agent', async ({ page }) => {
+  const sends = await openFakeApproval(
+    page,
+    () => ({ state: 'ready' }),
+    () => undefined,
+  );
+  await page.route(`${FAKE_JOB_URL}/on-site-approval-token`, (route) =>
+    route.fulfill({
+      status: 403,
+      contentType: 'application/problem+json',
+      body: JSON.stringify({ title: 'Not permitted to approve this job', status: 403 }),
+    }),
+  );
+
+  await approveButton(page).click();
+
+  await expect(page.locator('ngr-on-site-approval').getByRole('alert')).toHaveText(
+    'Asking the server for approval failed: Not permitted to approve this job (HTTP status 403).',
+  );
+  expect(sends.sent).toEqual([]);
+});
+
+test('sending stops after 15 minutes without input until a choice is made again', async ({
+  page,
+}) => {
+  await page.clock.install();
+  const sends = await openFakeApproval(
+    page,
+    () => ({ state: 'ready' }),
+    () => undefined,
+  );
+  await approveButton(page).click();
+  await expect.poll(() => sends.sent.length).toBeGreaterThan(0);
+
+  await page.clock.fastForward('16:00');
+  await expect(approvalStatus(page)).toHaveText(
+    'Sending stopped after 15 minutes without input. Choose again.',
+  );
+  const stopped = sends.sent.length;
+  await passTime(page);
+  expect(sends.sent).toHaveLength(stopped);
+
+  await approveButton(page).click();
+  await expect.poll(() => sends.sent.length).toBeGreaterThan(stopped);
+  expect(sends.asked).toEqual(['approve', 'approve']);
 });

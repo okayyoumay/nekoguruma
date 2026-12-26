@@ -324,22 +324,28 @@ paths:
   /v1/jobs/{jobId}/on-site-approval-token:
     post:
       tags: [jobs]
-      summary: Get the token for the on-site approval of a job (6.3, ADR-559, ADR-562)
+      summary: Get the token for the on-site approval of a job (6.3, ADR-559, ADR-562, ADR-580)
       description: |
         Answers a token with which the operator approves or refuses the job on the agent's
-        device: the browser there hands it to the agent over loopback (6.8 axis 3). The token is
-        one signed envelope (a format byte, the instruction key's fingerprint, the signature and a
-        postcard payload that names the tenant, the operator, the agent, the job and the times of
-        issue and expiry), signed under a domain tag of its own (11.1). It is accepted for 5
-        minutes; the browser asks again when it has expired.
+        device: the browser there hands it to the agent over loopback (6.8 axis 3). The token
+        names which of the two it says, so the browser asks for it when the person chooses, and
+        asks again for the other decision or after expiry. The token is one signed envelope (a
+        format byte, the instruction key's fingerprint, the signature and a postcard payload,
+        version 2, that names the tenant, the operator, the agent, the job, the decision and the
+        times of issue and expiry), signed under a domain tag of its own (11.1). It is accepted
+        for 5 minutes.
 
-        The first rule that applies answers: **404** when the caller's tenant has no job of this
+        After the session, the body is judged before the job is looked up: read within 5 seconds
+        (**408**) and at most 4 KiB (**413**), then **400** unless it is sent as
+        `Content-Type: application/json` and is an object of exactly the property below. A job ID
+        that is not UTF-8 once decoded is **404** before the body is read. Then the first rule
+        that applies answers: **404** when the caller's tenant has no job of this
         ID (a malformed ID and another tenant's job are the same answer); **403** unless the job's
         agent is not revoked and lists the caller among its allowed operators (no role is needed,
         and the caller need not be the job's creator); **409** unless the job's confirmation level
         is `onSiteApproval`, its state is `received`, `precheck` or `ready`, its start deadline
         has not been reached, no approval is recorded for it and no cancel was asked for (ADR-569); **503** when the
-        server's instruction key is not the active one. The request has no body. Issuing a token
+        server's instruction key is not the active one. Issuing a token
         writes no audit record; the decision the agent reports does.
 
         Like every operator route the request needs a live session and, as a POST, the pinned
@@ -348,6 +354,11 @@ paths:
         - operatorSession: []
       parameters:
         - $ref: '#/components/parameters/JobId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OnSiteApprovalTokenRequest' }
       responses:
         '200':
           description: The token and its expiry; not cached
@@ -356,6 +367,11 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/OnSiteApprovalToken' }
+        '400':
+          description: The body is not the expected JSON object, its Content-Type is not `application/json`, or it broke while it was read
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '401':
           description: No live session; a presented `ngr_session` is cleared
           headers:
@@ -377,11 +393,13 @@ paths:
           description: A method other than POST
           headers:
             Allow: { schema: { type: string }, description: '`POST`' }
+        '408': { $ref: '#/components/responses/Problem' }
         '409':
           description: The job does not wait for on-site approval (`code` `NOT_AWAITING_APPROVAL`)
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
         '500': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
 
@@ -2339,6 +2357,16 @@ components:
             procedureCode: { type: string, description: With code procedure only, the code the procedure gave (1 to 128 bytes) }
         datasetId: { type: string }
         lastSeenAt: { type: string, format: date-time, description: Treated as running while disconnected }
+
+    OnSiteApprovalTokenRequest:
+      type: object
+      additionalProperties: false
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [approve, refuse]
+          description: What the token says of the job (ADR-580)
 
     OnSiteApprovalToken:
       type: object

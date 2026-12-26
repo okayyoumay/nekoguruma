@@ -1,4 +1,4 @@
-//! The body of an on-site approval token (ADR-559, ADR-562).
+//! The body of an on-site approval token (ADR-559, ADR-562, ADR-580).
 //!
 //! Design document sections: 6.3 confirmation levels / 6.8 authorization / 11.1 signatures
 //!
@@ -12,7 +12,7 @@ use crate::{AgentId, JobId, MAX_STRING_LEN, is_canonical_uuid};
 use serde::{Deserialize, Serialize};
 
 /// The layout version this crate writes and the only one it reads.
-pub const APPROVAL_TOKEN_VERSION: u32 = 1;
+pub const APPROVAL_TOKEN_VERSION: u32 = 2;
 
 /// Longest token payload, in bytes.
 pub const MAX_APPROVAL_TOKEN_LEN: usize = 4 * 1024;
@@ -21,7 +21,15 @@ pub const MAX_APPROVAL_TOKEN_LEN: usize = 4 * 1024;
 /// 5.2, 6.7), which the server also takes for an agent that registered none (ADR-578).
 pub const DEFAULT_LOCAL_PORT: u16 = 8099;
 
-/// Which operator may approve which job on which agent, and until when. Times are Unix seconds.
+/// What a person at the vehicle decides of a job (design 6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OnSiteDecision {
+    Approve,
+    Refuse,
+}
+
+/// Which operator approves or refuses which job on which agent, and until when. Times are Unix
+/// seconds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalToken {
     /// [`APPROVAL_TOKEN_VERSION`].
@@ -34,6 +42,9 @@ pub struct ApprovalToken {
     pub agent_id: AgentId,
     /// The job, as a canonical UUID text.
     pub job_id: JobId,
+    /// Whether the operator approves the job or refuses it. It is part of the signed bytes, so
+    /// the holder of a token cannot turn one into the other.
+    pub decision: OnSiteDecision,
     /// When the server issued the token.
     pub issued_at: u64,
     /// The token is not accepted from this time on.
@@ -76,7 +87,7 @@ impl From<LayoutError> for ApprovalTokenError {
     }
 }
 
-/// Why a well-formed token does not allow an approval.
+/// Why a well-formed token does not allow its decision to be taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ApprovalRefusal {
     /// The token's `expires_at` has been reached.
@@ -177,6 +188,7 @@ mod tests {
             operator_id: "operator".to_owned(),
             agent_id: AgentId("agent".to_owned()),
             job_id: JobId(JOB.to_owned()),
+            decision: OnSiteDecision::Approve,
             issued_at: 1_000,
             expires_at: 1_300,
         }
@@ -193,14 +205,51 @@ mod tests {
     #[test]
     fn a_sealed_token_reads_back_after_its_signature_is_verified() {
         let key = SigningKey::generate().unwrap();
-        let blob = envelope::seal(&key, &token().encode().unwrap()).unwrap();
+        for decision in [OnSiteDecision::Approve, OnSiteDecision::Refuse] {
+            let sealed = ApprovalToken {
+                decision,
+                ..token()
+            };
+            let blob = envelope::seal(&key, &sealed.encode().unwrap()).unwrap();
+            let env = Envelope::split(&blob).unwrap();
+            envelope::verify(&key.public_key(), env.payload(), &env.signature().unwrap()).unwrap();
+            let read = ApprovalToken::decode(env.payload()).unwrap();
+            assert_eq!(read, sealed);
+            read.check(&agent(), &job(), Some("operator"), 1_000)
+                .unwrap();
+            read.check(&agent(), &job(), None, 1_299).unwrap();
+        }
+    }
+
+    /// A holder of a refusal cannot make an approval of it: the decision is signed.
+    #[test]
+    fn a_changed_decision_does_not_verify() {
+        let key = SigningKey::generate().unwrap();
+        let refusal = ApprovalToken {
+            decision: OnSiteDecision::Refuse,
+            ..token()
+        };
+        let mut blob = envelope::seal(&key, &refusal.encode().unwrap()).unwrap();
+        let approval = token().encode().unwrap();
+        let start = blob.len() - approval.len();
+        assert_ne!(&blob[start..], &approval[..]);
+        blob[start..].copy_from_slice(&approval);
         let env = Envelope::split(&blob).unwrap();
-        envelope::verify(&key.public_key(), env.payload(), &env.signature().unwrap()).unwrap();
-        let read = ApprovalToken::decode(env.payload()).unwrap();
-        assert_eq!(read, token());
-        read.check(&agent(), &job(), Some("operator"), 1_000)
-            .unwrap();
-        read.check(&agent(), &job(), None, 1_299).unwrap();
+        assert_eq!(ApprovalToken::decode(env.payload()), Ok(token()));
+        envelope::verify(&key.public_key(), env.payload(), &env.signature().unwrap()).unwrap_err();
+        envelope::open(&key.public_key(), &blob).unwrap_err();
+    }
+
+    /// Version 1 named no decision.
+    #[test]
+    fn a_token_of_version_1_is_refused() {
+        let first_layout = (
+            1_u32, "tenant", "operator", "agent", JOB, 1_000_u64, 1_300_u64,
+        );
+        assert_eq!(
+            ApprovalToken::decode(&postcard::to_allocvec(&first_layout).unwrap()),
+            Err(ApprovalTokenError::UnsupportedVersion { found: 1 })
+        );
     }
 
     #[test]
@@ -268,10 +317,10 @@ mod tests {
             ApprovalToken::decode(&bytes),
             Err(ApprovalTokenError::TrailingBytes(1))
         );
-        bytes[0] = 2;
+        bytes[0] = 3;
         assert_eq!(
             ApprovalToken::decode(&bytes),
-            Err(ApprovalTokenError::UnsupportedVersion { found: 2 })
+            Err(ApprovalTokenError::UnsupportedVersion { found: 3 })
         );
         let unbounded = ApprovalToken {
             operator_id: String::new(),

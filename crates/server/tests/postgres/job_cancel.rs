@@ -972,13 +972,16 @@ async fn a_cancelled_job_is_given_no_on_site_approval_token() {
     )
     .await;
     let token = || async {
+        let body = r#"{"decision":"approve"}"#;
         let raw = format!(
             "POST {}/on-site-approval-token HTTP/1.1\r\n{}\r\nOrigin: {}\r\nCookie: {}\r\n\
-             Connection: close\r\nContent-Length: 0\r\n\r\n",
+             Content-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n\
+             {body}",
             path(&job),
             host_header(u.s.addr),
             pinned_origin(u.s.addr.port()),
-            creator.cookie
+            creator.cookie,
+            body.len(),
         );
         exchange(u.s.addr, &raw).await
     };

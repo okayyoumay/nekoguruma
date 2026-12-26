@@ -3,7 +3,7 @@
 
 use std::sync::atomic::AtomicU64;
 
-use shared_proto::{APPROVAL_TOKEN_VERSION, ApprovalRefusal, ApprovalToken};
+use shared_proto::{APPROVAL_TOKEN_VERSION, ApprovalRefusal, ApprovalToken, OnSiteDecision};
 
 use super::*;
 use crate::outbox::Step;
@@ -43,6 +43,7 @@ pub(super) fn actuator_test(job: u32) -> Spec {
 /// What an approval token of a test says.
 pub(super) struct Token {
     job: u32,
+    pub(super) decision: OnSiteDecision,
     agent: &'static str,
     operator: &'static str,
     issued_at: u64,
@@ -50,14 +51,27 @@ pub(super) struct Token {
 }
 
 impl Token {
+    /// An approval of `job`.
     pub(super) fn of(job: u32) -> Token {
         Token {
             job,
+            decision: OnSiteDecision::Approve,
             agent: AGENT_ID,
             operator: "operator",
             issued_at: NOW,
             expires_at: NOW + 300,
         }
+    }
+
+    pub(super) fn deciding(job: u32, decision: OnSiteDecision) -> Token {
+        Token {
+            decision,
+            ..Token::of(job)
+        }
+    }
+
+    pub(super) fn refusal(job: u32) -> Token {
+        Token::deciding(job, OnSiteDecision::Refuse)
     }
 
     fn payload(&self) -> Vec<u8> {
@@ -67,6 +81,7 @@ impl Token {
             operator_id: self.operator.to_owned(),
             agent_id: AgentId(self.agent.to_owned()),
             job_id: JobId(job_id(self.job)),
+            decision: self.decision,
             issued_at: self.issued_at,
             expires_at: self.expires_at,
         }
@@ -109,16 +124,9 @@ impl Rig {
         );
     }
 
-    pub(super) async fn decide(
-        &self,
-        job: u32,
-        token: &Token,
-        decision: Decision,
-    ) -> Result<(), DecideError> {
+    pub(super) async fn decide(&self, job: u32, token: &Token) -> Result<(), DecideError> {
         let token = token.seal(&self.signer);
-        self.intake
-            .decide(&JobId(job_id(job)), &token, decision)
-            .await
+        self.intake.decide(&JobId(job_id(job)), &token).await
     }
 
     /// The `onSiteDecision` events of the job.
@@ -198,9 +206,7 @@ async fn an_approved_job_is_reported_and_then_runs() {
     rig.deliver_recorded(&actuator_test(1)).await;
     rig.waits(1, 1).await;
     clock.set(NOW + 1);
-    rig.decide(1, &Token::of(1), Decision::Approve)
-        .await
-        .unwrap();
+    rig.decide(1, &Token::of(1)).await.unwrap();
     assert_eq!(rig.ended(1).await, ran());
     assert_eq!(rig.events(1).await, vec![approved(true), ran()]);
     assert_eq!(rig.vci_lookups(), 1);
@@ -216,9 +222,7 @@ async fn a_refused_job_is_reported_and_then_cancelled_without_a_run() {
     let rig = Rig::new();
     rig.deliver_recorded(&actuator_test(1)).await;
     rig.waits(1, 1).await;
-    rig.decide(1, &Token::of(1), Decision::Refuse)
-        .await
-        .unwrap();
+    rig.decide(1, &Token::refusal(1)).await.unwrap();
     assert_eq!(rig.ended(1).await, state("cancelled", None));
     assert_eq!(
         rig.events(1).await,
@@ -234,25 +238,23 @@ async fn a_refused_job_is_reported_and_then_cancelled_without_a_run() {
 async fn a_decision_on_a_job_that_does_not_wait_is_not_waiting() {
     let rig = Rig::new();
     // Unknown.
-    assert_not_waiting(&rig.decide(9, &Token::of(9), Decision::Approve).await);
+    assert_not_waiting(&rig.decide(9, &Token::of(9)).await);
     // Queued behind a job that holds the queue.
     rig.objects.then(Answer::Held);
     rig.deliver_recorded(&Spec::new(1, JobKind::Acquire, &[&reading_document()]))
         .await;
     rig.deliver_recorded(&actuator_test(2)).await;
-    assert_not_waiting(&rig.decide(2, &Token::of(2), Decision::Approve).await);
+    assert_not_waiting(&rig.decide(2, &Token::of(2)).await);
     rig.objects.release();
     rig.waits(2, 1).await;
     // Ended.
     rig.ended(1).await;
-    assert_not_waiting(&rig.decide(1, &Token::of(1), Decision::Approve).await);
+    assert_not_waiting(&rig.decide(1, &Token::of(1)).await);
     // Decided already.
-    rig.decide(2, &Token::of(2), Decision::Refuse)
-        .await
-        .unwrap();
-    assert_not_waiting(&rig.decide(2, &Token::of(2), Decision::Approve).await);
+    rig.decide(2, &Token::refusal(2)).await.unwrap();
+    assert_not_waiting(&rig.decide(2, &Token::of(2)).await);
     assert_eq!(rig.ended(2).await, state("cancelled", None));
-    assert_not_waiting(&rig.decide(2, &Token::of(2), Decision::Approve).await);
+    assert_not_waiting(&rig.decide(2, &Token::of(2)).await);
     assert_eq!(rig.decision_events(2).await.len(), 1);
 }
 
@@ -267,16 +269,13 @@ async fn a_token_for_another_agent_job_or_operator_is_refused() {
     agent.agent = "0194f0a2-7c3e-7d11-8a52-ffffffffffff";
     let mut operator = Token::of(1);
     operator.operator = "someone-else";
+    assert_refused(&rig.decide(1, &agent).await, ApprovalRefusal::OtherAgent);
     assert_refused(
-        &rig.decide(1, &agent, Decision::Approve).await,
-        ApprovalRefusal::OtherAgent,
-    );
-    assert_refused(
-        &rig.decide(1, &Token::of(2), Decision::Approve).await,
+        &rig.decide(1, &Token::of(2)).await,
         ApprovalRefusal::OtherJob,
     );
     assert_refused(
-        &rig.decide(1, &operator, Decision::Approve).await,
+        &rig.decide(1, &operator).await,
         ApprovalRefusal::OtherOperator,
     );
     rig.waits(1, 1).await;
@@ -290,7 +289,7 @@ async fn on_the_shared_preset_any_operator_the_server_chose_may_decide() {
     rig.waits(1, 1).await;
     let mut token = Token::of(1);
     token.operator = "someone-else";
-    rig.decide(1, &token, Decision::Approve).await.unwrap();
+    rig.decide(1, &token).await.unwrap();
     assert_eq!(rig.ended(1).await, ran());
     assert_eq!(
         rig.decision_events(1).await[0]["operatorId"],
@@ -313,20 +312,14 @@ async fn a_token_that_does_not_open_or_read_is_a_bad_token() {
         envelope::seal(&rig.signer, &Token::of(1).payload()).unwrap(),
     ];
     for token in tokens {
-        let result = rig
-            .intake
-            .decide(&JobId(job_id(1)), &token, Decision::Approve)
-            .await;
+        let result = rig.intake.decide(&JobId(job_id(1)), &token).await;
         assert!(
             matches!(result, Err(DecideError::BadToken(TokenFault::Envelope(_)))),
             "{result:?}"
         );
     }
     let junk = shared_crypto::approval::seal(&rig.signer, b"junk").unwrap();
-    let result = rig
-        .intake
-        .decide(&JobId(job_id(1)), &junk, Decision::Approve)
-        .await;
+    let result = rig.intake.decide(&JobId(job_id(1)), &junk).await;
     assert!(
         matches!(result, Err(DecideError::BadToken(TokenFault::Body(_)))),
         "{result:?}"
@@ -342,13 +335,11 @@ async fn a_token_expires_at_exactly_its_expiry() {
     rig.waits(1, 1).await;
     clock.set(NOW + 300);
     assert_refused(
-        &rig.decide(1, &Token::of(1), Decision::Approve).await,
+        &rig.decide(1, &Token::of(1)).await,
         ApprovalRefusal::Expired,
     );
     clock.set(NOW + 299);
-    rig.decide(1, &Token::of(1), Decision::Approve)
-        .await
-        .unwrap();
+    rig.decide(1, &Token::of(1)).await.unwrap();
 }
 
 /// A device clock behind the highest issue time does not keep an expired token alive, and a
@@ -360,13 +351,13 @@ async fn a_token_is_judged_against_the_issue_mark_and_may_be_issued_later_than_n
     rig.waits(1, 1).await;
     rig.marks.raise(NOW + 300);
     assert_refused(
-        &rig.decide(1, &Token::of(1), Decision::Approve).await,
+        &rig.decide(1, &Token::of(1)).await,
         ApprovalRefusal::Expired,
     );
     let mut later = Token::of(1);
     later.issued_at = NOW + 500;
     later.expires_at = NOW + 599;
-    rig.decide(1, &later, Decision::Approve).await.unwrap();
+    rig.decide(1, &later).await.unwrap();
     assert_eq!(rig.marks.highest(), NOW + 300, "a token raises no mark");
 }
 
@@ -390,7 +381,7 @@ async fn a_decision_at_the_start_deadline_is_not_waiting_and_the_job_expires() {
     rig.deliver_recorded(&spec).await;
     rig.waits(1, 1).await;
     clock.set(NOW + 30);
-    assert_not_waiting(&rig.decide(1, &Token::of(1), Decision::Approve).await);
+    assert_not_waiting(&rig.decide(1, &Token::of(1)).await);
     assert_eq!(rig.ended(1).await, state("expired", None));
     assert!(rig.decision_events(1).await.is_empty());
 }
@@ -402,7 +393,7 @@ async fn a_decision_that_is_not_recorded_can_be_given_again() {
     rig.deliver_recorded(&actuator_test(1)).await;
     rig.waits(1, 1).await;
     *rig.decisions_fail.lock().unwrap() = Some(Step::BeforeWrite);
-    let result = rig.decide(1, &Token::of(1), Decision::Approve).await;
+    let result = rig.decide(1, &Token::of(1)).await;
     assert!(
         matches!(
             result,
@@ -413,9 +404,7 @@ async fn a_decision_that_is_not_recorded_can_be_given_again() {
     rig.waits(1, 1).await;
     assert!(rig.events(1).await.is_empty());
     *rig.decisions_fail.lock().unwrap() = None;
-    rig.decide(1, &Token::of(1), Decision::Approve)
-        .await
-        .unwrap();
+    rig.decide(1, &Token::of(1)).await.unwrap();
     assert_eq!(rig.ended(1).await, ran());
 }
 
@@ -427,13 +416,13 @@ async fn a_decision_that_reached_the_file_stands_against_a_later_one() {
     rig.deliver_recorded(&actuator_test(1)).await;
     rig.waits(1, 1).await;
     *rig.decisions_fail.lock().unwrap() = Some(Step::AfterRename);
-    let result = rig.decide(1, &Token::of(1), Decision::Refuse).await;
+    let result = rig.decide(1, &Token::refusal(1)).await;
     assert!(
         matches!(result, Err(DecideError::Unavailable(_))),
         "{result:?}"
     );
     *rig.decisions_fail.lock().unwrap() = None;
-    assert_not_waiting(&rig.decide(1, &Token::of(1), Decision::Approve).await);
+    assert_not_waiting(&rig.decide(1, &Token::of(1)).await);
     assert_eq!(rig.ended(1).await, state("cancelled", None));
     assert_eq!(
         rig.events(1).await,
@@ -450,9 +439,7 @@ async fn a_decision_the_outbox_did_not_take_is_owed_and_appended_later() {
     rig.deliver_recorded(&actuator_test(1)).await;
     rig.waits(1, 1).await;
     rig.outbox_fails.store(true, Ordering::SeqCst);
-    rig.decide(1, &Token::of(1), Decision::Approve)
-        .await
-        .unwrap();
+    rig.decide(1, &Token::of(1)).await.unwrap();
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(rig.vci_lookups(), 1, "the job went on");
     assert!(rig.events(1).await.is_empty());
@@ -471,7 +458,7 @@ async fn a_decision_during_a_stop_is_unavailable() {
     rig.waits(1, 1).await;
     rig.handle.stop();
     rig.handle.stopped().await;
-    let result = rig.decide(1, &Token::of(1), Decision::Approve).await;
+    let result = rig.decide(1, &Token::of(1)).await;
     assert!(
         matches!(
             result,
@@ -499,9 +486,7 @@ async fn a_waiting_job_waits_again_after_every_restart() {
             .all(|event| *event == state("received", None))
     );
     assert_eq!(rig.attempts.count(&job_id(1), 1, None), 0);
-    rig.decide(1, &Token::of(1), Decision::Approve)
-        .await
-        .unwrap();
+    rig.decide(1, &Token::of(1)).await.unwrap();
     assert_eq!(rig.ended(1).await, ran());
     assert_eq!(rig.attempts.count(&job_id(1), 1, None), 1);
 }
@@ -598,7 +583,7 @@ async fn a_newer_generation_takes_the_place_of_a_waiting_job() {
     spec.generation = 2;
     rig.deliver_recorded(&spec).await;
     assert_eq!(rig.intake.approvals.waiting_generation(&job_id(1)), None);
-    assert_not_waiting(&rig.decide(1, &Token::of(1), Decision::Approve).await);
+    assert_not_waiting(&rig.decide(1, &Token::of(1)).await);
     rig.objects.release();
     rig.waits(1, 2).await;
     assert!(rig.events(1).await.is_empty());
@@ -621,10 +606,10 @@ async fn decisions_racing_each_other_and_the_deadline_give_one_outcome() {
         rig.waits(job, 1).await;
         let decide = |decision| {
             let rig = Arc::clone(&rig);
-            tokio::spawn(async move { rig.decide(job, &Token::of(job), decision).await })
+            tokio::spawn(async move { rig.decide(job, &Token::deciding(job, decision)).await })
         };
-        let first = decide(Decision::Approve);
-        let second = decide(Decision::Refuse);
+        let first = decide(OnSiteDecision::Approve);
+        let second = decide(OnSiteDecision::Refuse);
         if job % 2 == 0 {
             clock.set(NOW + 30);
         }
@@ -685,9 +670,9 @@ async fn a_job_whose_dequeue_never_reaches_the_wait_is_ended_by_the_attempt_boun
 #[tokio::test(start_paused = true)]
 async fn a_decision_that_reached_the_file_is_followed_without_a_second_one() {
     for (decision, events) in [
-        (Decision::Approve, vec![approved(true), ran()]),
+        (OnSiteDecision::Approve, vec![approved(true), ran()]),
         (
-            Decision::Refuse,
+            OnSiteDecision::Refuse,
             vec![approved(false), state("cancelled", None)],
         ),
     ] {
@@ -695,7 +680,7 @@ async fn a_decision_that_reached_the_file_is_followed_without_a_second_one() {
         rig.deliver_recorded(&actuator_test(1)).await;
         rig.waits(1, 1).await;
         *rig.decisions_fail.lock().unwrap() = Some(Step::AfterRename);
-        let result = rig.decide(1, &Token::of(1), decision).await;
+        let result = rig.decide(1, &Token::deciding(1, decision)).await;
         assert!(
             matches!(result, Err(DecideError::Unavailable(_))),
             "{result:?}"
@@ -719,7 +704,7 @@ async fn a_decision_on_a_generation_the_ledger_has_passed_is_not_waiting() {
     rig.ledger
         .record(&job_id(1), 2, &spec.seal(&rig.signer))
         .unwrap();
-    assert_not_waiting(&rig.decide(1, &Token::of(1), Decision::Approve).await);
+    assert_not_waiting(&rig.decide(1, &Token::of(1)).await);
     assert_eq!(rig.intake.approvals.waiting_generation(&job_id(1)), None);
     assert_eq!(rig.decisions.get(&job_id(1), 1), None);
     assert!(rig.events(1).await.is_empty());
@@ -732,11 +717,6 @@ async fn on_the_personal_remote_preset_only_the_owner_may_decide() {
     rig.waits(1, 1).await;
     let mut other = Token::of(1);
     other.operator = "someone-else";
-    assert_refused(
-        &rig.decide(1, &other, Decision::Approve).await,
-        ApprovalRefusal::OtherOperator,
-    );
-    rig.decide(1, &Token::of(1), Decision::Approve)
-        .await
-        .unwrap();
+    assert_refused(&rig.decide(1, &other).await, ApprovalRefusal::OtherOperator);
+    rig.decide(1, &Token::of(1)).await.unwrap();
 }

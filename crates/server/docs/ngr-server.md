@@ -939,9 +939,13 @@ also refuses a route mounted any other way.
 - `POST /api/v1/jobs/{jobId}/cancel` (`api/openapi.yaml`; `jobs.rs`; design 5.3, ADR-568): asks
   for a job to be cancelled, behind the operator session. See "Cancelling a job" above.
 - `POST /api/v1/jobs/{jobId}/on-site-approval-token` (`api/openapi.yaml`; `approval_tokens.rs`;
-  ADR-559, ADR-562): gives an operator on the agent's allow-list the token for a job that waits
-  for on-site approval (level `onSiteApproval`, not started, start deadline not reached, no
-  approval recorded, no cancel asked for), behind the operator session. One read judges 404 (no such job in the
+  ADR-559, ADR-562, ADR-580): gives an operator on the agent's allow-list the token for a job that
+  waits for on-site approval (level `onSiteApproval`, not started, start deadline not reached, no
+  approval recorded, no cancel asked for), behind the operator session. The body,
+  `{"decision":"approve"}` or `{"decision":"refuse"}`, is signed into the token. It is read within
+  the small-body bounds (408, 413) and judged before the job is looked up: 400 unless it is sent as
+  `application/json` and is an object of exactly that string (`register::json_strings`, which the
+  login route uses too). One read then judges 404 (no such job in the
   tenant), 403 (agent revoked or caller not listed; logged once a minute), 409
   `NOT_AWAITING_APPROVAL` and 503 (the instruction key is not the active one), in that order.
   The 200 holds `token`, `expiresAt` and `approvalPort`, the agent's `approval_port` or 8099 when
@@ -1751,8 +1755,8 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   round in both orders, a refused commit retried), `progress` and `reconcile` not stored, and
   a re-registered agent's own cursor, and an on-site decision's audit row (an approval, a
   refusal, a repeat, a report about no job of the sender's).
-  `approval_tokens.rs` covers the approval token route: the signed token and its expiry, each
-  refusal, and no audit row for the issue.
+  `approval_tokens.rs` covers the approval token route: the signed token with its decision and
+  expiry, the body's shape, each refusal, and no audit row for the issue.
   `jobs.rs` (unit tests in `src/jobs.rs` for the shape rules, the request hash, the job ID, the
   largest request, the deadline's bounds and the pure decisions; the parser's are in
   `src/agent_events.rs`) covers `POST /api/v1/jobs` over PostgreSQL: the layer

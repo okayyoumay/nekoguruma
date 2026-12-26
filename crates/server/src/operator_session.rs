@@ -49,7 +49,7 @@ use crate::db;
 use crate::health::may_log;
 use crate::local_user::{self, Hasher, LOCAL_TENANT_ID, MAX_LOGIN_USERNAME, MAX_PASSWORD_BYTES};
 use crate::problem::{Problem, database_failure};
-use crate::register::{Admission, Limiter, bounded_body, is_json, strict_strings};
+use crate::register::{Admission, Limiter, bounded_body, json_strings};
 use crate::session::{self, too_many};
 
 /// The login route's path.
@@ -544,19 +544,10 @@ pub async fn login(State(auth): State<OperatorAuth>, request: Request) -> Respon
         Ok(bytes) => bytes,
         Err(response) => return response,
     };
-    if !is_json(&parts.headers) {
-        return Problem::new(
-            StatusCode::BAD_REQUEST,
-            "Content-Type must be application/json",
-        )
-        .into_response();
-    }
-    let Some([username, password]) = strict_strings(&bytes, ["username", "password"]) else {
-        return Problem::new(
-            StatusCode::BAD_REQUEST,
-            "The body is not the expected JSON object",
-        )
-        .into_response();
+    let [username, password] = match json_strings(&parts.headers, &bytes, ["username", "password"])
+    {
+        Ok(fields) => fields,
+        Err(problem) => return problem.into_response(),
     };
     if username.is_empty()
         || username.len() > MAX_LOGIN_USERNAME

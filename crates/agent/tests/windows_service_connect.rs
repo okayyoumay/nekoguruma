@@ -72,7 +72,7 @@ impl Fixture {
             service: name.clone(),
             dirs: vec![dir.clone(), own.clone()],
         };
-        let executable = dir.join("ngr-agent.exe");
+        let executable = dir.join(windows_service_support::AGENT_COPY);
         fs::copy(env!("CARGO_BIN_EXE_ngr-agent"), &executable).unwrap();
         // The worker directory the session looks for beside the executable.
         fs::create_dir(dir.join("workers")).unwrap();
@@ -174,7 +174,7 @@ impl Fixture {
     /// installation file and the profile directory, which are the test account's own, in the
     /// directory beside the service's (see [`Fixture::new`]): its log directory must not take the service's.
     fn agent(&self) -> Command {
-        let mut command = Command::new(self.dir.join("ngr-agent.exe"));
+        let mut command = Command::new(self.dir.join(windows_service_support::AGENT_COPY));
         command
             .env("NGR_AGENT_KEY_STORE", "file")
             .stdin(Stdio::null());

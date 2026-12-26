@@ -39,6 +39,10 @@ use worker_host::service::OperatingMode;
 
 #[path = "support/installation_file.rs"]
 mod installation_file;
+#[path = "support/windows_service.rs"]
+mod windows_service_support;
+
+use windows_service_support::AGENT_COPY;
 
 const GATE: &str = "NGR_TEST_WINDOWS_SERVICE_ACCOUNT";
 
@@ -279,7 +283,7 @@ fn the_device_key_is_created_once_and_found_again_as_a_service_account() {
         service: service.clone(),
         dir: dir.clone(),
     };
-    fs::copy(env!("CARGO_BIN_EXE_ngr-agent"), dir.join("ngr-agent.exe")).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_ngr-agent"), dir.join(AGENT_COPY)).unwrap();
     fs::write(
         dir.join("agent.toml"),
         installation_file::text("device", "http://127.0.0.1:1"),
@@ -287,17 +291,19 @@ fn the_device_key_is_created_once_and_found_again_as_a_service_account() {
     .unwrap();
     fs::write(
         dir.join("run.cmd"),
-        "@echo off\r\n\
-         set NGR_AGENT_INSTALLATION_FILE=%~dp0agent.toml\r\n\
-         set NGR_AGENT_KEY_STORE=dpapi\r\n\
-         set NGR_AGENT_STATE_DIR=\r\n\
-         set > \"%~dp0env.txt\"\r\n\
-         \"%~dp0ngr-agent.exe\" > \"%~dp0version.txt\" 2>&1\r\n\
-         whoami /user > \"%~dp0whoami.txt\" 2>&1\r\n\
-         echo %errorlevel% > \"%~dp0whoami_exit.txt\"\r\n\
-         \"%~dp0ngr-agent.exe\" identity --mode device > \"%~dp0stdout.txt\" 2> \"%~dp0stderr.txt\"\r\n\
-         echo %errorlevel% > \"%~dp0exit.txt\"\r\n\
-         echo done > \"%~dp0done.txt\"\r\n",
+        format!(
+            "@echo off\r\n\
+             set NGR_AGENT_INSTALLATION_FILE=%~dp0agent.toml\r\n\
+             set NGR_AGENT_KEY_STORE=dpapi\r\n\
+             set NGR_AGENT_STATE_DIR=\r\n\
+             set > \"%~dp0env.txt\"\r\n\
+             \"%~dp0{AGENT_COPY}\" > \"%~dp0version.txt\" 2>&1\r\n\
+             whoami /user > \"%~dp0whoami.txt\" 2>&1\r\n\
+             echo %errorlevel% > \"%~dp0whoami_exit.txt\"\r\n\
+             \"%~dp0{AGENT_COPY}\" identity --mode device > \"%~dp0stdout.txt\" 2> \"%~dp0stderr.txt\"\r\n\
+             echo %errorlevel% > \"%~dp0exit.txt\"\r\n\
+             echo done > \"%~dp0done.txt\"\r\n"
+        ),
     )
     .unwrap();
 

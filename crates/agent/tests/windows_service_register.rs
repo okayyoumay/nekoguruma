@@ -71,7 +71,7 @@ impl Fixture {
             service: name.clone(),
             dirs: vec![dir.clone()],
         };
-        let executable = dir.join("ngr-agent.exe");
+        let executable = dir.join(windows_service_support::AGENT_COPY);
         fs::copy(env!("CARGO_BIN_EXE_ngr-agent"), &executable).unwrap();
         fs::create_dir(dir.join("state")).unwrap();
         fs::create_dir(dir.join("local")).unwrap();

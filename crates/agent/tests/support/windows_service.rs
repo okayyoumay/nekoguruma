@@ -1,7 +1,8 @@
 //! What the tests that create a Windows service share, included through `#[path]`
-//! (`crates/agent/tests/windows_service_connect.rs`, `windows_service_register.rs` and
-//! `windows_installer.rs`): the gate, running a program, a service directory only the service's account and the administrators may
-//! use, and the cleanup.
+//! (`crates/agent/tests/windows_service_account.rs`, `windows_service_connect.rs`,
+//! `windows_service_register.rs` and `windows_installer.rs`): the gate, the file name of the
+//! service tests' copy of the agent, running a program, a service directory only the service's
+//! account and the administrators may use, and the cleanup.
 
 // Not `expect`: each including test package uses a different part of this file, and an `expect`
 // would be unfulfilled in the ones that use all of it.
@@ -24,6 +25,13 @@ pub const GATE: &str = "NGR_TEST_WINDOWS_SERVICE_ACCOUNT";
 pub fn enabled() -> bool {
     std::env::var_os(GATE).is_some_and(|value| value == "1")
 }
+
+/// The file name the service tests other than `windows_installer.rs` give their copy of the
+/// agent. CI runs those tests beside `windows_installer.rs`, whose `-Uninstall` refuses while a
+/// process named `ngr-agent.exe` runs from the installed binary, and counts one whose path it
+/// cannot read as such: a copy of these tests by that name, starting or ending as the uninstall
+/// looks, made it refuse.
+pub const AGENT_COPY: &str = "ngr-agent-under-test.exe";
 
 /// How long `run` waits before it says which call it is still waiting on, and how often after.
 const STILL_WAITING: Duration = Duration::from_secs(30);

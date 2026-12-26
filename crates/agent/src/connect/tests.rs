@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use shared_crypto::{Signer, SigningKey};
 use tokio::time::Instant;
-use tracing_subscriber::fmt::MakeWriter;
 
 use super::*;
 use crate::identity::load_or_create;
@@ -18,44 +17,6 @@ use crate::log_upload::NoLogUploads;
 use crate::registration::record;
 
 const AGENT_ID: &str = "0194f0a2-7c3e-7d11-8a52-3f6f9b1c2d4e";
-
-/// A captured operational log.
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for Log {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for Log {
-    type Writer = Log;
-
-    fn make_writer(&'a self) -> Log {
-        self.clone()
-    }
-}
-
-impl Log {
-    fn capture(&self) -> tracing::subscriber::DefaultGuard {
-        tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_writer(self.clone())
-                .with_ansi(false)
-                .finish(),
-        )
-    }
-
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-    }
-}
 
 /// The origin the fixture's record names, which the installation file names too.
 const RECORD_ORIGIN: &str = "http://127.0.0.1:1";
@@ -301,8 +262,7 @@ fn a_local_fault_is_exit_3_with_its_reason() {
 /// A creation lock held past its wait is tried again, and the warning names a fixed class.
 #[tokio::test(start_paused = true)]
 async fn a_busy_creation_lock_is_tried_again_and_the_class_is_named() {
-    let log = Log::default();
-    let _guard = log.capture();
+    let log = crate::test_log::capture(tracing::Level::INFO);
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&calls);
     let key = some_key();
@@ -328,8 +288,7 @@ async fn a_busy_creation_lock_is_tried_again_and_the_class_is_named() {
 /// A stop during the key retry ends the command with 0 and both locks free again.
 #[tokio::test(start_paused = true)]
 async fn a_stop_during_the_key_retry_is_ok_and_frees_the_locks() {
-    let log = Log::default();
-    let _guard = log.capture();
+    let log = crate::test_log::capture(tracing::Level::INFO);
     let dirs = Dirs::new(&some_key());
     let opened = dirs.open().unwrap();
     let result = run_opened(
@@ -416,8 +375,7 @@ async fn a_session_that_ends_on_its_own_is_exit_1() {
 #[tokio::test(start_paused = true)]
 async fn an_uploader_that_ends_on_its_own_does_not_end_the_session() {
     use crate::upload_ledger::Step;
-    let log = Log::default();
-    let _guard = log.capture();
+    let log = crate::test_log::capture(tracing::Level::INFO);
     let key = existing_key();
     let dirs = Dirs::new(&key);
     let opened = dirs.open().unwrap();
@@ -505,8 +463,7 @@ async fn a_record_or_key_the_session_refuses_starts_neither_task() {
 /// lock is free afterwards.
 #[tokio::test(start_paused = true)]
 async fn a_stop_stops_the_uploader_and_frees_its_ledger() {
-    let log = Log::default();
-    let _guard = log.capture();
+    let log = crate::test_log::capture(tracing::Level::INFO);
     let key = existing_key();
     let dirs = Dirs::new(&key);
     let opened = dirs.open().unwrap();
@@ -534,8 +491,7 @@ async fn a_stop_stops_the_uploader_and_frees_its_ledger() {
 #[tokio::test]
 async fn an_uploader_that_does_not_stop_is_waited_for_at_most_the_bound() {
     use crate::upload_ledger::Step;
-    let log = Log::default();
-    let _guard = log.capture();
+    let log = crate::test_log::capture(tracing::Level::INFO);
     let key = existing_key();
     let dirs = Dirs::new(&key);
     let opened = dirs.open().unwrap();
@@ -935,8 +891,7 @@ async fn the_end_of_the_windows_session_stops_and_is_held_until_the_stop_is_done
         }
     }
 
-    let log = Log::default();
-    let _guard = log.capture();
+    let log = crate::test_log::capture(tracing::Level::INFO);
     let key = existing_key();
     let dirs = Dirs::new(&key);
     let opened = dirs.open().unwrap();

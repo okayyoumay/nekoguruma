@@ -14,7 +14,8 @@
 //! again (ADR-576).
 //!
 //! A job that needs on-site approval waits, with nothing sent to the vehicle, until a person at the
-//! vehicle decides ([`JobIntake::decide`]) or its start deadline passes (ADR-564).
+//! vehicle decides ([`JobIntake::decide`]) or its start deadline passes (ADR-564). The decision
+//! comes over the loopback listener ([`listener`], ADR-579).
 //!
 //! An operator's cancel ([`crate::control::Intake::cancel`]) ends a job the agent holds as
 //! `cancelled`, at the run's next interruptible point once it runs ([`cancel`], ADR-568).
@@ -2012,6 +2013,7 @@ use approval::Approvals;
 pub use approval::{DecideError, TokenFault, Unavailability};
 
 mod cancel;
+pub mod listener;
 
 mod resume;
 use resume::RunMode;

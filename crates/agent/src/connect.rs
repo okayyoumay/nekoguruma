@@ -11,7 +11,8 @@
 //!    record, whose origin must be the installed one (a record for another server is exit 1,
 //!    "register again"). A missing record ends the command before the key store is touched.
 //!    A `local_port` that differs from the registered one is logged as a warning and changes
-//!    nothing else (ADR-578).
+//!    nothing else (ADR-578). The on-site approval listener takes the registered one while a job
+//!    waits ([`crate::intake::listener`], ADR-579).
 //! 2. The agent's outbox ([`crate::outbox::Outbox::open`], ADR-478): the file of the record's
 //!    agent ID, created when missing. One that does not read back is corrupt, and the owner
 //!    registers again (exit 1); another process holding it, or a directory that cannot be used,
@@ -516,7 +517,7 @@ async fn run_session<S: WorkerSupply>(
     // Both locks and the record first: no record ends the command with the key store untouched.
     let opened = control::open(mode, installed).map_err(|error| control_error(&error))?;
     // The browser learns the port from the server, which holds the registered one (ADR-578).
-    if let Some(local_port) = local_port {
+    let listener_port = local_port.map(|local_port| {
         let registered = opened.record().registered_local_port();
         if local_port != registered {
             tracing::warn!(
@@ -526,7 +527,8 @@ async fn run_session<S: WorkerSupply>(
                  effect until `register --replace`"
             );
         }
-    }
+        registered
+    });
     // After the record (it names the agent ID) and before the key store, which a corrupt outbox
     // need not wait for. Dropping `opened` on the error releases both locks.
     let outbox =
@@ -609,6 +611,10 @@ async fn run_session<S: WorkerSupply>(
                 clock: Arc::new(SystemClock),
                 outcomes,
             });
+            // Independent of the session: it opens while a job waits, connected or not (ADR-579).
+            if let Some(port) = listener_port {
+                job_intake.listen_for_decisions(port, opened.record().server_origin.clone());
+            }
             let session = opened.start(
                 key,
                 Collaborators {

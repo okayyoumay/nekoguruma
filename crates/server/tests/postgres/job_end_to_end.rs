@@ -1097,7 +1097,9 @@ async fn a_job_waiting_for_on_site_approval_cancelled_through_the_web_api_ends_c
 
 /// A job that waits for on-site approval is approved as the page at the vehicle does it (design
 /// 6.3, ADR-559, ADR-579): the token and the port come from the server, the decision goes to the
-/// agent's loopback listener with the server's origin, and the job then runs.
+/// agent's loopback listener with the server's origin, and the job then runs. The installation
+/// file's `local_port` is changed after registration, and the listener stays on the registered
+/// one (ADR-578).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_approved_on_site_through_the_agents_listener_completes() {
     let sim = Sim::new().await;
@@ -1111,6 +1113,14 @@ async fn a_job_approved_on_site_through_the_agents_listener_completes() {
         .execute(&lab.world.pool)
         .await
         .unwrap();
+    let registered: u16 = lab
+        .world
+        .sql("SELECT approval_port::text FROM agents")
+        .await
+        .parse()
+        .unwrap();
+    let installed = agent::install(lab.env.home.path(), addr.port());
+    assert_ne!(installed, registered);
     let mut agent = lab.connected_agent(&sim).await;
     let job = create(
         &lab,
@@ -1144,6 +1154,17 @@ async fn a_job_approved_on_site_through_the_agents_listener_completes() {
     assert_eq!(issued.status, 200, "{} {}", issued.head, issued.body);
     let issued = json(&issued);
     let port = u16::try_from(issued["approvalPort"].as_u64().unwrap()).unwrap();
+    assert_eq!(port, registered);
+    assert!(
+        agent
+            .log_text()
+            .contains("local_port is not the registered one")
+    );
+    // The listener is up, on the registered port alone.
+    let unused = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, installed));
+    tokio::net::TcpStream::connect(unused)
+        .await
+        .expect_err("nothing listens on the installation file's present port");
     let listener = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
     let body = serde_json::json!({ "token": issued["token"] }).to_string();
     let reply = exchange(

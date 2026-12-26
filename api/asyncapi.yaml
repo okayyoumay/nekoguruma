@@ -52,19 +52,21 @@ servers:
 
       **On-site approval** (ADR-579) is plain HTTP on the same host and port, not under this
       pathname: `POST /v1/jobs/{jobId}/on-site-decision`, served only while a job waits for a
-      decision before its start deadline. The body is at most 8 KiB of JSON, exactly
-      `{"token": <base64 token of the server's on-site-approval-token answer>}`; the token names
-      the decision, approve or refuse (ADR-580). The request needs `Host` `127.0.0.1:{port}`
-      (`localhost:{port}` is answered 307), an `Origin` equal to the server's origin the agent is
-      registered with, and the header `Ngr-Request: 1`. A preflight (`OPTIONS`) of that origin is
-      answered 204 allowing `POST` with `content-type` and `ngr-request`, with no credentials, and
-      every response to that origin names it in `Access-Control-Allow-Origin`. Answers: 204 the
-      decision is taken; 409 `NOT_WAITING`; 403 `TOKEN_EXPIRED`; 403 `TOKEN_REFUSED`; 503
+      decision before its start deadline. The body is at most 8 KiB of JSON, exactly `{"token":
+      <base64 token of the server's on-site-approval-token answer>}`; the token names the
+      decision, approve or refuse (ADR-580). The request needs `Host` `127.0.0.1:{port}` (the page
+      must use `127.0.0.1`: `localhost:{port}` is answered 307, which a preflighted request does
+      not follow), an `Origin` equal to the server's origin the agent is registered with, and the
+      header `Ngr-Request: 1`. A preflight (`OPTIONS`) of that origin is answered 204 allowing
+      `POST` with `content-type` and `ngr-request`, with no credentials, and every response to
+      that origin names it in `Access-Control-Allow-Origin`. Answers: 204 the decision is taken;
+      409 `NOT_WAITING` (also for a token that names another agent, since the agents of several
+      accounts can share the port: ask again); 403 `TOKEN_EXPIRED`; 403 `TOKEN_REFUSED`; 503
       `UNAVAILABLE` (the decision could not be recorded or the agent is stopping; give it again);
-      500 (it may or may not stand); 400, 403 (no `Ngr-Request: 1`, or the Origin refused), 404,
-      405, 413 and 421 for a request that is refused before it. Error bodies are
-      `application/problem+json` as the server's (`type`, `title`, `status`, `code` where named
-      above).
+      500 (it may or may not stand); 400, 403 (no `Ngr-Request: 1`, or the Origin refused), 404
+      (also for a `jobId` that is not a canonical UUID), 405, 413 and 421 for a request that is
+      refused before it. Error bodies are `application/problem+json` as the server's (`type`,
+      `title`, `status`, `code` where named above).
 
 channels:
   agentControl:

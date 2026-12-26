@@ -11,11 +11,12 @@
 //! 1. a body over [`MAX_BODY`] bytes: 413 (400 for one that does not arrive);
 //! 2. the guard of [`ngr_local_guard::decide`], with the listener's port, the server's origin as
 //!    the one allowed and an `Origin` required;
-//! 3. another path: 404; `OPTIONS`: the preflight's answer; another method than `POST`: 405;
+//! 3. another path, or a job ID that is not a canonical UUID: 404; `OPTIONS`: the preflight's answer; another method than `POST`: 405;
 //! 4. no `Ngr-Request: 1`: 403;
 //! 5. a body that is not `{"token": <base64>}`: 400;
-//! 6. the decision the token names (ADR-580), [`JobIntake::decide`]: 204 when it is taken, 409 `NOT_WAITING`, 403
-//!    `TOKEN_EXPIRED` or `TOKEN_REFUSED`, 503 `UNAVAILABLE` or 500.
+//! 6. the decision the token names (ADR-580), [`JobIntake::decide`]: 204 when it is taken, 409
+//!    `NOT_WAITING` (also for a token that names another agent), 403 `TOKEN_EXPIRED` or
+//!    `TOKEN_REFUSED`, 503 `UNAVAILABLE` or 500.
 //!
 //! Errors are problem documents as the server's. A response to the allowed origin carries the
 //! CORS header that lets its page read it. The token is never logged.
@@ -55,12 +56,31 @@ const MAX_CONNECTIONS: usize = 16;
 /// The request header a page of another origin can send only after a preflight.
 const REQUEST_HEADER: &str = "ngr-request";
 
+/// The listener's bounds. A test shortens them.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Limits {
+    pub(super) bind_retry: Duration,
+    pub(super) read_timeout: Duration,
+    pub(super) max_connections: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            bind_retry: BIND_RETRY,
+            read_timeout: READ_TIMEOUT,
+            max_connections: MAX_CONNECTIONS,
+        }
+    }
+}
+
 /// What a listener judges requests with.
 struct Listener {
     intake: Arc<JobIntake>,
     port: u16,
     /// The origin of the server the agent is registered with, in canonical form.
     origin: String,
+    limits: Limits,
 }
 
 /// The body of the request.
@@ -76,10 +96,16 @@ impl JobIntake {
     /// Listens on `127.0.0.1:port` for the decisions of the pages of `origin` while a job waits
     /// for one, until the intake stops (ADR-579). Needs a tokio runtime.
     pub fn listen_for_decisions(self: &Arc<Self>, port: u16, origin: String) {
+        self.listen_within(port, origin, Limits::default());
+    }
+
+    /// [`JobIntake::listen_for_decisions`] with the bounds `limits`.
+    pub(super) fn listen_within(self: &Arc<Self>, port: u16, origin: String, limits: Limits) {
         let listener = Arc::new(Listener {
             intake: Arc::clone(self),
             port,
             origin,
+            limits,
         });
         tokio::spawn(async move {
             tokio::select! {
@@ -122,7 +148,7 @@ impl Listener {
                              waits"
                         );
                     }
-                    tokio::time::sleep(BIND_RETRY).await;
+                    tokio::time::sleep(self.limits.bind_retry).await;
                 }
             }
         }
@@ -131,7 +157,7 @@ impl Listener {
     /// Accepts connections until no job waits. A request that is being answered then is answered
     /// all the same.
     async fn serve(self: &Arc<Self>, socket: TcpListener) {
-        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let connections = Arc::new(Semaphore::new(self.limits.max_connections));
         let mut poll = tokio::time::interval(POLL);
         loop {
             tokio::select! {
@@ -163,13 +189,14 @@ impl Listener {
     }
 
     async fn connection(self: Arc<Self>, stream: TcpStream) {
+        let read_timeout = self.limits.read_timeout;
         let service = service_fn(move |request| {
             let listener = Arc::clone(&self);
             async move { Ok::<_, Infallible>(listener.respond(request).await) }
         });
         let served = http1::Builder::new()
             .timer(TokioTimer::new())
-            .header_read_timeout(READ_TIMEOUT)
+            .header_read_timeout(read_timeout)
             .keep_alive(false)
             .serve_connection(TokioIo::new(stream), service)
             .await;
@@ -201,7 +228,10 @@ impl Listener {
         let (parts, body) = request.into_parts();
         // Read before anything is judged: a connection closed with unread input can be reset,
         // and the answer lost with it.
-        let collected = tokio::time::timeout(READ_TIMEOUT, Limited::new(body, MAX_BODY).collect());
+        let collected = tokio::time::timeout(
+            self.limits.read_timeout,
+            Limited::new(body, MAX_BODY).collect(),
+        );
         let body = match collected.await {
             Ok(Ok(body)) => body.to_bytes(),
             Ok(Err(error)) if error.is::<LengthLimitError>() => {
@@ -235,7 +265,7 @@ impl Listener {
             .path()
             .strip_prefix("/v1/jobs/")
             .and_then(|rest| rest.strip_suffix("/on-site-decision"))
-            .filter(|job_id| !job_id.is_empty() && !job_id.contains('/'))
+            .filter(|job_id| is_canonical_uuid(job_id))
         else {
             return problem(StatusCode::NOT_FOUND, "No such route", None);
         };
@@ -266,10 +296,6 @@ impl Listener {
 
     /// Hands the decision to the intake and says what became of it.
     async fn take(&self, job_id: &str, body: &DecisionBody) -> Answer {
-        // Checked before it is logged or looked up: the path is the caller's text.
-        if !is_canonical_uuid(job_id) {
-            return not_waiting();
-        }
         let Ok(token) = STANDARD.decode(&body.token) else {
             tracing::info!(job_id, "an approval token that is not base64 was refused");
             return token_refused();
@@ -277,7 +303,11 @@ impl Listener {
         let outcome = self.intake.decide(&JobId(job_id.to_owned()), &token).await;
         let answer = match outcome {
             Ok(()) => empty(StatusCode::NO_CONTENT),
-            Err(DecideError::NotWaiting) => not_waiting(),
+            // Another agent's token: where the agents of several accounts share the port, the
+            // page is to ask again and reach its own agent (ADR-579).
+            Err(DecideError::NotWaiting | DecideError::Refused(ApprovalRefusal::OtherAgent)) => {
+                not_waiting()
+            }
             Err(DecideError::Refused(ApprovalRefusal::Expired)) => problem(
                 StatusCode::FORBIDDEN,
                 "The approval token has expired",

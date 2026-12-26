@@ -1,7 +1,7 @@
 # ADR-559: On-Site Approval Reaches the Agent Over a Loopback Listener Open Only While a Job Waits for It
 
 **Date:** 2026-12-22
-**Status:** Accepted (Decision item 4 amended by ADR-564; detailed by ADR-562, ADR-578 and ADR-579)
+**Status:** Accepted (Decision item 4 amended by ADR-564; Decision item 2 amended by ADR-579: the listener opens once the job waits for the decision, not when it is delivered; detailed by ADR-562 and ADR-578)
 **Affects:** design 2 (principle 2 and the diagram), 3.1, 3.3, 5.2, 5.7.1, 6.3, 6.6, 6.8 axis 3, 11.1, 16.3, R17; `docs/glossary.md`, `api/asyncapi.yaml`; `crates/agent` (the hold, the listener, the token check, the journal and the report), `crates/server` (the approval token, the audit row), the Web UI; details ADR-558 (actuator tests) and the on-site approval of ECU firmware writes
 
 ## Context

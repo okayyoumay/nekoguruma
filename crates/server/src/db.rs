@@ -98,16 +98,45 @@ macro_rules! delete_own_lock {
 pub(crate) use delete_own_lock;
 
 /// The SQL expression, as a string literal, for whether the operator (`$2`) of the tenant (`$1`)
-/// holds the role `worker` with an empty scope: the permission job creation and the document store
-/// share (design 6.8).
+/// holds the role `$role` with an empty scope (design 6.8).
+macro_rules! unscoped_role {
+    ($role:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM operator_roles r WHERE r.tenant_id = $1::uuid \
+             AND r.operator_id = $2::uuid AND r.role = '",
+            $role,
+            "' AND r.scope = '{}'::jsonb)"
+        )
+    };
+}
+pub(crate) use unscoped_role;
+
+/// [`unscoped_role`] of `worker`: the permission job creation and the document store share
+/// (design 6.8).
 macro_rules! worker_unscoped {
     () => {
-        "EXISTS (SELECT 1 FROM operator_roles r WHERE r.tenant_id = $1::uuid \
-                 AND r.operator_id = $2::uuid AND r.role = 'worker' \
-                 AND r.scope = '{}'::jsonb)"
+        crate::db::unscoped_role!("worker")
     };
 }
 pub(crate) use worker_unscoped;
+
+/// Reads one [`unscoped_role`] permission in a transaction of its own: `query` is a `SELECT` of
+/// that expression.
+pub(crate) async fn holds_role(
+    pool: &PgPool,
+    query: &'static str,
+    tenant: &str,
+    operator: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    statement_timeouts(&mut tx).await?;
+    let (holds,): (bool,) = sqlx::query_as(query)
+        .bind(tenant)
+        .bind(operator)
+        .fetch_one(&mut *tx)
+        .await?;
+    Ok(holds)
+}
 
 /// The SQL expression, as a string literal, for whether the allow-list of the agent (design 6.8
 /// axis 2) names the operator: the three arguments are SQL expressions for the tenant, the agent

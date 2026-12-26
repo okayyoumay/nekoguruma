@@ -1731,6 +1731,127 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
 
+  # ------------------------------------------------------------ Record templates
+  /v1/record-templates:
+    get:
+      tags: [data]
+      summary: List record templates (4.3.1, ADR-584)
+      description: |
+        The latest version of each template of the caller's tenant, in the byte order of their
+        IDs. Any signed-in operator of the tenant may list them; no role is needed. The answer is
+        not paged.
+      security:
+        - operatorSession: []
+      responses:
+        '200':
+          description: The templates
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [templates]
+                properties:
+                  templates:
+                    type: array
+                    items: { $ref: '#/components/schemas/RecordTemplateVersion' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '405':
+          description: A method other than GET, HEAD or POST
+          headers:
+            Allow: { schema: { type: string }, description: '`GET,HEAD,POST`' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      tags: [data]
+      summary: Store a record template (4.3.1, ADR-584)
+      description: |
+        The body is one template as `schemas/record-template.schema.json` describes it, at most
+        64 KiB (**413**), read within 5 seconds (**408**). The server assigns the version: 1 for
+        a new `id`, one more than the latest for a body that differs from the latest one's, and
+        **200** with the latest version, nothing written, for the same bytes again. Earlier
+        versions are kept and the body is stored as sent.
+
+        The request needs a live session, the pinned Origin (**403**) and the role `admin` with
+        no scope (**403**), judged before the body is read. **400** for another Content-Type
+        than `application/json`; **400** with the `code` `INVALID_RECORD_TEMPLATE` for a body
+        that the schema refuses, or whose item IDs or an item's choice values are not unique, or
+        whose choice value holds a control character, or whose
+        `allowManualOverrideAsSeparateItem` names no other item. An item ID and the template ID
+        are 1 to 128 of `A-Z a-z 0-9 . _ -`, the first a letter or digit. No problem repeats a
+        value of the request. A stored version has one audit record.
+      security:
+        - operatorSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RecordTemplate' }
+      responses:
+        '200':
+          description: The latest version holds these bytes; nothing was written
+          headers:
+            Location: { schema: { type: string }, description: The version's path }
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecordTemplateVersion' }
+        '201':
+          description: The version was stored
+          headers:
+            Location: { schema: { type: string }, description: The version's path }
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecordTemplateVersion' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '405':
+          description: A method other than GET, HEAD or POST
+          headers:
+            Allow: { schema: { type: string }, description: '`GET,HEAD,POST`' }
+        '408': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+
+  /v1/record-templates/{templateId}/versions/{version}:
+    get:
+      tags: [data]
+      summary: Read one version of a record template (4.3.1, ADR-584)
+      description: |
+        The template as it was stored, byte for byte. Any signed-in operator of the tenant may
+        read it. Every path that names no version of the tenant's is the same **404**.
+      security:
+        - operatorSession: []
+      parameters:
+        - name: templateId
+          in: path
+          required: true
+          schema: { type: string, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*$' }
+        - name: version
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1, maximum: 2147483647 }
+      responses:
+        '200':
+          description: The template
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecordTemplate' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '405':
+          description: A method other than GET or HEAD
+          headers:
+            Allow: { schema: { type: string }, description: '`GET,HEAD`' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+
   # ------------------------------------------------------------ Artifacts and extensions
   /v1/artifacts:
     post:
@@ -2655,6 +2776,49 @@ components:
         text: { type: string }
         verdict: { type: string, enum: [ok, needsCheck, ng] }
         author: { type: string }
+        createdAt: { type: string, format: date-time }
+
+    RecordTemplate:
+      description: |
+        Design 4.3.1; the full shape is `schemas/record-template.schema.json`. The server
+        further requires unique item IDs and choice values (ADR-584).
+      type: object
+      required: [schemaVersion, id, items]
+      additionalProperties: false
+      properties:
+        schemaVersion: { type: integer, const: 1 }
+        id: { type: string, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*$' }
+        titleId: { type: integer }
+        appliesTo:
+          type: object
+          additionalProperties: false
+          properties:
+            partNumbers: { type: array, items: { type: string } }
+            models: { type: array, items: { type: string } }
+        items:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [id, type]
+            additionalProperties: false
+            properties:
+              id: { type: string, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*$' }
+              labelId: { type: integer }
+              type: { type: string, enum: [number, choice, boolean, text, attachment] }
+              required: { type: boolean }
+              unitId: { type: integer }
+              choices: { type: array, items: { type: object } }
+              criteria: { type: object }
+              autoFill: { type: object }
+
+    RecordTemplateVersion:
+      type: object
+      required: [id, version, digest, createdAt]
+      properties:
+        id: { type: string }
+        version: { type: integer, minimum: 1 }
+        digest: { type: string, pattern: '^[0-9a-f]{64}$', description: SHA-256 of the body as stored }
         createdAt: { type: string, format: date-time }
 
     RecordUpdate:

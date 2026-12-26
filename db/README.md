@@ -36,6 +36,8 @@ delivery mark, which no release clears, and backfills it from `delivery_sent_at`
 `migrations/0024_agent_approval_port.sql` adds `agents.approval_port`, the port of the agent's
 loopback listener as its registration sent it (1 to 65535, ADR-578). It is null for an agent that
 sent none, and the on-site approval token then carries the default, 8099.
+`migrations/0026_record_templates.sql` adds `record_templates` and makes
+`work_records.template_version` an integer (design 4.3.1, ADR-584).
 
 ## How migrations are applied
 
@@ -347,10 +349,21 @@ updated or deleted; the server only writes them. The actions written today:
   the device's time of the decision, NULL when the report's is not a strict date-time; `detail`
   is empty. An approval also sets `jobs.on_site_approved_at` to the database's `now()`, which a
   later approval keeps. Issuing an approval token writes no row.
+- `recordTemplateStored` (`POST /api/v1/record-templates`, ADR-584; one row per stored version,
+  in the insert's transaction, none for the same bytes again or a refusal): `tenant_id` and
+  `operator_id` name the caller; `detail` has `templateId`, `version` and `digest`. The other
+  columns are NULL.
 - `documentStored` (`PUT /api/v1/documents/{sha256}`, ADR-500; one row per stored document, in the
   insert's transaction, none for a second store or a refusal): `tenant_id` and `operator_id`
   name the caller; `detail` has `digest` and `size` (bytes). `agent_id`, `job_id`, `vin`,
   `confirmation_level`, `on_site_approved` and `agent_reported_at` are NULL.
+
+**Record templates (migration 0026, ADR-584)**
+`record_templates` has one row per stored version, keyed `(tenant_id, id, version)`. The server
+assigns `version` (from 1); rows are not updated or deleted. `body` is the JSON text as sent and
+`digest` its SHA-256, 64 lowercase hex digits. It is not a part of `extensions`, whose rows
+describe signed packages. `work_records.template_version` names a version of it. Work records and
+annotations are to be removed with their dataset (ADR-584).
 
 **Version work records per item**
 The unit of 3-way merge (4.4) is the item, so `work_record_items.version` exists.

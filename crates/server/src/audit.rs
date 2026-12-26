@@ -6,7 +6,8 @@
 //! transaction of the row's insert. An operator's cancel writes one in the transaction that
 //! records or applies it (ADR-568). A job reopened without its vehicle lock gets one in the
 //! transaction that stores the report (ADR-520 item 6). An agent's report of an on-site approval or
-//! refusal writes one in that same transaction (ADR-562).
+//! refusal writes one in that same transaction (ADR-562). A stored version of a record template
+//! writes one in the transaction of its insert (ADR-584).
 
 use sqlx::PgConnection;
 
@@ -66,6 +67,33 @@ pub(crate) async fn document_stored(
     .bind(operator_id)
     .bind(digest)
     .bind(i64::try_from(size).unwrap_or(i64::MAX))
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// Writes the `recordTemplateStored` row of a record-template version inserted in this
+/// transaction (ADR-584). The detail holds the template's ID, the version and the body's digest;
+/// the row has no job, agent or VIN. A store that finds the same bytes stored writes none.
+pub(crate) async fn record_template_stored(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    operator_id: &str,
+    template_id: &str,
+    version: i32,
+    digest: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, operator_id, action, detail) \
+         VALUES ($1::uuid, $2::uuid, 'recordTemplateStored', \
+                 jsonb_build_object('templateId', $3::text, 'version', $4::integer, \
+                     'digest', $5::text))",
+    )
+    .bind(tenant_id)
+    .bind(operator_id)
+    .bind(template_id)
+    .bind(version)
+    .bind(digest)
     .execute(tx)
     .await?;
     Ok(())

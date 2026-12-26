@@ -34,6 +34,7 @@ mod migrations;
 mod object_server;
 mod object_server_rustfs;
 mod object_server_tls;
+mod record_templates;
 mod redeem;
 mod registration;
 mod serving;

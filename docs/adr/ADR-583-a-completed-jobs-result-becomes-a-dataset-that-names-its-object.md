@@ -1,7 +1,7 @@
 # ADR-583: A Completed Job's Result Becomes a Dataset That Names Its Object
 
 **Date:** 2026-12-26
-**Status:** Accepted
+**Status:** Accepted (item 8 complemented by ADR-584: work records and annotations go with their dataset)
 **Affects:** design 4.3 and 4.5; `crates/server` (`datasets`, `uploads`, `agent_events`, `job_results`, `jobs`), `db/migrations/0025_dataset_ingest.sql`, `db/README.md`, `api/openapi.yaml`; amends ADR-557 item 2; extends ADR-493 items 19 and 20 and ADR-571
 
 ## Context

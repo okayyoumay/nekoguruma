@@ -981,6 +981,10 @@ also refuses a route mounted any other way.
   the last document's variant name and digest, both held to what a row may hold before they reach
   the database. A refused query is logged at `debug`; the 403 and the database failures share the
   gates of "Storing a document". Nothing is written.
+- `POST /api/v1/record-templates`, `GET /api/v1/record-templates` and
+  `GET /api/v1/record-templates/{templateId}/versions/{version}` (`api/openapi.yaml`;
+  `record_templates.rs`; design 4.3.1, ADR-584): the record-template store, behind the operator
+  session. See "Record templates" below.
 - `GET /api/v1/comm-log-uploads/scope` and `POST /api/v1/comm-log-uploads` (`api/openapi.yaml`;
   `comm_log_uploads.rs`; ADR-508): show the scope of a request for jobs' communication logs and
   write the request for the scope shown, behind the operator session. See "The communication-log
@@ -1197,6 +1201,24 @@ store set after the router is built does not reach it; its slots and log gates a
   role (the operator's ID), the database unavailable, a statement that failed, the store, a key
   another table holds and an object that could not be deleted. `document stored` is logged at
   info with the operator's ID. The body, the digest, a key and an upload ID are never logged.
+
+## Record templates
+
+`record_templates.rs`, with the shape and rules of a template in `record_templates/template.rs`
+(design 4.3.1, ADR-584).
+
+- **`POST /api/v1/record-templates`, in this order, the first step that applies answers.** The
+  request guard, the method (405), the session layer (403 for the Origin, 401, 503, 500); the
+  permission (the role `admin` with an empty scope, else 403, logged once a minute, before the
+  body is read); the body (at most `record_templates::MAX_BODY`, 64 KiB, 413; within 5 seconds,
+  408; broken, 400); the Content-Type (`application/json`, else 400); the template
+  (`template::judge`, 400 `INVALID_RECORD_TEMPLATE`, the cause logged at `debug`); then one
+  READ COMMITTED transaction (503, 500): an advisory lock on the tenant and ID, the latest
+  version, and either 200 with it when it holds the same bytes, or the insert of the next version
+  with its `recordTemplateStored` audit row and 201.
+- **The reads** ask for no role. `GET /api/v1/record-templates` answers the latest version of
+  each ID of the tenant, in byte order, without bodies and unpaged. The version read answers the
+  stored text as it is; a path that names no version of the tenant's is one 404.
 
 ## The agent's connection proof
 

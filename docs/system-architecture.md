@@ -266,6 +266,10 @@ Work record field definitions are embedded in neither IR nor screen definitions,
 - **Reference from screen definitions**: The same template can also be used for records without a procedure
 - **Storage format**: Stored as template ID, field ID, value, and edit history
 
+**Where templates are kept**: the server holds them in a table of their own, per tenant, not as extension packages yet. An administrator registers a template (`POST /v1/record-templates`); the server checks it against `schemas/record-template.schema.json` and assigns its version: 1 for a new ID, one more for a changed body, and the latest version again for the same bytes. Versions are never changed or removed, since a work record names the one it was made from. Every signed-in operator of the tenant lists and reads them (ADR-584).
+
+**Records and their data**: a work record is bound to one `procedure` dataset and an annotation to one dataset, and both are removed with it; they have no retention period of their own (ADR-584).
+
 **Auto-fill from acquired values**: Values from acquired data may be filled into record fields automatically. Auto-filled values are **non-editable because they come from the vehicle**, and values the operator re-measures by hand are **recorded as a separate field**. Both are kept, and which one came from the vehicle is clear.
 
 **Procedure results**: the result of a completed procedure run (the run's final state) is acquired data of its own kind, `procedure`, with no time series: a dataset whose one chunk, of the format `vmstate/1`, names the job's `result` object without copying it. The server makes it once the job has ended `completed` and the result's upload has finished, in whichever order; a finished result that is no state of the server's schema version makes none, and the job records why. A job has at most one `procedure` dataset, beside any time-series datasets of the same job. It is read by whoever reads the job, and follows the job result's retention: whatever removes the result removes the dataset with it (ADR-583).
@@ -656,7 +660,7 @@ Permissions consist of three axes, **evaluated in the order role -> agent accept
 | Actuator Tester | Actuator tests, held in addition to Operator (ADR-558) |
 | Remote Operator | Execution while not on site |
 | Approver | Approving side of two-person approval |
-| Administrator | Publishing artifacts, policy settings, agent registration, fetching agents' operational logs and raising an agent's log level for a while (12.2), reading the SOVD `logs` resource (8.7) |
+| Administrator | Publishing artifacts, policy settings, agent registration, fetching agents' operational logs and raising an agent's log level for a while (12.2), reading the SOVD `logs` resource (8.7), registering record templates (4.3.1, ADR-584; with no scope) |
 
 Roles are granted per organization and can be scoped by vehicle model or OEM (e.g. Reprogrammer for a specific OEM).
 

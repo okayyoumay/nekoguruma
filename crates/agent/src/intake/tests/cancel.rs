@@ -544,10 +544,7 @@ async fn a_cancel_during_a_decisions_failing_write_refuses_the_next_decision() {
         intake.cancel(&job_id(1));
         release_tx.send(()).unwrap();
     };
-    let (first, ()) = tokio::join!(
-        intake.decide(&id, &token, Decision::Approve),
-        cancel_meanwhile
-    );
+    let (first, ()) = tokio::join!(intake.decide(&id, &token), cancel_meanwhile);
     holder.join().unwrap();
     assert!(
         matches!(first, Err(DecideError::Unavailable(_))),
@@ -557,7 +554,7 @@ async fn a_cancel_during_a_decisions_failing_write_refuses_the_next_decision() {
     *rig.decisions_fail.lock().unwrap() = None;
     // No serving task runs here: the job is still in the waiting set for the decision to find.
     assert_eq!(worker.approvals.waiting_generation(&job_id(1)), Some(1));
-    assert_not_waiting(&intake.decide(&id, &token, Decision::Approve).await);
+    assert_not_waiting(&intake.decide(&id, &token).await);
     assert!(rig.decisions.owed().is_empty());
 }
 
@@ -695,7 +692,7 @@ async fn a_cancel_ends_a_job_that_waits_for_approval() {
     rig.waits(1, 1).await;
     rig.intake.cancel(&job_id(1));
     rig.intake.cancel(&job_id(1));
-    let late = rig.decide(1, &Token::of(1), Decision::Approve).await;
+    let late = rig.decide(1, &Token::of(1)).await;
     assert_not_waiting(&late);
     // Well before the start deadline, which would end the waiting too.
     tokio::time::sleep(Duration::from_secs(5)).await;

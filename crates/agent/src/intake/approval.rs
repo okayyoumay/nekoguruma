@@ -2,15 +2,15 @@
 //!
 //! A job that needs on-site approval ([`needs_on_site_approval`]) and has no decision on record
 //! leaves the queue for the waiting set, after every check that comes before the VCI, and nothing
-//! of it reaches the vehicle. [`Approvals::decide`] takes a person's decision, with the approval
-//! token the server signed for them; the decision is made durable, its `onSiteDecision` event is
-//! appended to the outbox, and the job is queued again as a held job, so it passes the checks of a
-//! held job once more ([`super::resume`]). The start deadline queues it too, and it then ends
-//! `expired`. A job is in one place at a time: the queue, being served, waiting to be queued
-//! again, or the waiting set. While its decision is written it keeps its place in the waiting
-//! set, where nothing else takes it.
+//! of it reaches the vehicle. [`Approvals::decide`] takes a person's decision, which the approval
+//! token the server signed for them names (ADR-580); the decision is made durable, its
+//! `onSiteDecision` event is appended to the outbox, and the job is queued again as a held job, so
+//! it passes the checks of a held job once more ([`super::resume`]). The start deadline queues it
+//! too, and it then ends `expired`. A job is in one place at a time: the queue, being served,
+//! waiting to be queued again, or the waiting set. While its decision is written it keeps its
+//! place in the waiting set, where nothing else takes it.
 
-use shared_proto::{ApprovalRefusal, ApprovalToken, ApprovalTokenError};
+use shared_proto::{ApprovalRefusal, ApprovalToken, ApprovalTokenError, OnSiteDecision};
 
 use super::*;
 use crate::control::EventError;
@@ -21,13 +21,6 @@ use crate::operator_policy::OperatorPolicy;
 /// test, which waits whatever the level says (ADR-558).
 fn needs_on_site_approval(level: ConfirmationLevel, kind: JobKind) -> bool {
     level == ConfirmationLevel::OnSiteApproval || kind == JobKind::ActuatorTest
-}
-
-/// What a person at the vehicle decides of a job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Decision {
-    Approve,
-    Refuse,
 }
 
 /// Why an approval token is not one the agent accepts.
@@ -252,16 +245,15 @@ impl Approvals {
         self.queue.ready.notify_one();
     }
 
-    /// Takes the decision of `job` that `token` allows. On `Ok` the decision is on record and the
+    /// Takes the decision on `job` that `token` names. On `Ok` the decision is on record and the
     /// job is queued; its event is appended, or owed when the outbox did not take it. The work goes
     /// on when the caller drops the future. Needs a tokio runtime.
     pub(super) async fn decide(
         self: Arc<Self>,
         job: JobId,
         token: Vec<u8>,
-        decision: Decision,
     ) -> Result<(), DecideError> {
-        tokio::spawn(self.decide_to_the_end(job, token, decision))
+        tokio::spawn(self.decide_to_the_end(job, token))
             .await
             .unwrap_or_else(|error| {
                 tracing::error!(
@@ -276,12 +268,11 @@ impl Approvals {
         self: Arc<Self>,
         job: JobId,
         token: Vec<u8>,
-        decision: Decision,
     ) -> Result<(), DecideError> {
         let job_id = job.0.clone();
         let approvals = Arc::clone(&self);
-        let (held, recorded) =
-            tokio::task::spawn_blocking(move || approvals.take_decision(&job, &token, decision))
+        let (held, decision, recorded) =
+            tokio::task::spawn_blocking(move || approvals.take_decision(&job, &token))
                 .await
                 .unwrap_or_else(|error| {
                     tracing::error!(
@@ -318,7 +309,7 @@ impl Approvals {
         }
         self.enqueue(held);
         // A decision whose write had reported a failure stands as it was first given.
-        if approved == (decision == Decision::Approve) {
+        if approved == (decision == OnSiteDecision::Approve) {
             Ok(())
         } else {
             Err(not_waiting(&job_id, "an earlier decision stands"))
@@ -331,8 +322,7 @@ impl Approvals {
         &self,
         job: &JobId,
         token: &[u8],
-        decision: Decision,
-    ) -> Result<(HeldJob, RecordedDecision), DecideError> {
+    ) -> Result<(HeldJob, OnSiteDecision, RecordedDecision), DecideError> {
         let token = self.open_token(token).map_err(|fault| {
             tracing::warn!(
                 error = &fault as &dyn std::error::Error,
@@ -357,7 +347,7 @@ impl Approvals {
             .record(RecordedDecision {
                 job_id: job.0.clone(),
                 generation: deciding.generation,
-                approved: decision == Decision::Approve,
+                approved: token.decision == OnSiteDecision::Approve,
                 operator_id: token.operator_id,
                 decided_at: self.clock.now_unix(),
             })
@@ -371,7 +361,7 @@ impl Approvals {
         let held = deciding
             .decided()
             .ok_or_else(|| not_waiting(&job.0, "another decision took it"))?;
-        Ok((held, recorded))
+        Ok((held, token.decision, recorded))
     }
 
     /// Takes the job `job_id` out of reach of everything else while its decision is written.

@@ -222,6 +222,24 @@ pub(crate) fn strict_strings<const N: usize>(
     strict_object(body, names, None).map(|(values, _)| values)
 }
 
+/// The fields of a request body that must be a JSON object of exactly the strings `names`
+/// ([`strict_strings`]) sent as `application/json`, or the 400 that says which of the two it is
+/// not.
+pub(crate) fn json_strings<const N: usize>(
+    headers: &HeaderMap,
+    body: &[u8],
+    names: [&'static str; N],
+) -> Result<[String; N], Problem> {
+    if !is_json(headers) {
+        return Err(Problem::new(
+            StatusCode::BAD_REQUEST,
+            ShapeError::ContentType.title(),
+        ));
+    }
+    strict_strings(body, names)
+        .ok_or_else(|| Problem::new(StatusCode::BAD_REQUEST, ShapeError::Json.title()))
+}
+
 /// [`strict_strings`] with one more field, `optional`, that may be absent or hold any JSON
 /// value, at most once; the caller judges the value.
 fn strict_object<const N: usize>(

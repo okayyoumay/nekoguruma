@@ -307,15 +307,11 @@ impl Intake for JobIntake {
 
 impl JobIntake {
     /// Takes the decision of a person at the vehicle on `job`, which waits for one, with the
-    /// approval token the server signed for them (design 6.3, ADR-564). Needs a tokio runtime.
-    pub async fn decide(
-        &self,
-        job: &JobId,
-        token: &[u8],
-        decision: Decision,
-    ) -> Result<(), DecideError> {
+    /// approval token the server signed for them, which names the decision (design 6.3, ADR-564,
+    /// ADR-580). Needs a tokio runtime.
+    pub async fn decide(&self, job: &JobId, token: &[u8]) -> Result<(), DecideError> {
         Arc::clone(&self.approvals)
-            .decide(job.clone(), token.to_vec(), decision)
+            .decide(job.clone(), token.to_vec())
             .await
     }
 }
@@ -2013,7 +2009,7 @@ impl Ending {
 
 mod approval;
 use approval::Approvals;
-pub use approval::{DecideError, Decision, TokenFault, Unavailability};
+pub use approval::{DecideError, TokenFault, Unavailability};
 
 mod cancel;
 

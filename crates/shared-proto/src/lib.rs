@@ -16,7 +16,7 @@ pub use answer_proof::{
 };
 pub use approval::{
     APPROVAL_TOKEN_VERSION, ApprovalRefusal, ApprovalToken, ApprovalTokenError, DEFAULT_LOCAL_PORT,
-    MAX_APPROVAL_TOKEN_LEN,
+    MAX_APPROVAL_TOKEN_LEN, OnSiteDecision,
 };
 mod control;
 pub use control::{

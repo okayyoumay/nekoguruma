@@ -1,12 +1,15 @@
 //! `POST /api/v1/jobs/{jobId}/on-site-approval-token`: the token with which an operator approves or
 //! refuses, on the agent's device, a job that waits for on-site approval (design 6.3, 6.8,
-//! ADR-559, ADR-562).
+//! ADR-559, ADR-562, ADR-580).
 //!
-//! One statement reads the job of the caller's tenant, and the first rule that applies answers:
-//! 404 when the tenant has no such job; 403 unless the job's agent is not revoked and its
-//! allow-list names the caller; 409 `NOT_AWAITING_APPROVAL` unless the job's confirmation level is
-//! `onSiteApproval`, it has not started (`received`, `precheck` or `ready`), its start deadline
-//! has not been reached and no approval is recorded for it; 503 when the
+//! The body, `{"decision":"approve"|"refuse"}`, names which of the two the token says. It is
+//! judged before the job is looked up: a body that is not that object, or not sent as
+//! `application/json`, is a 400 whatever the job. Then one statement reads the job of the caller's
+//! tenant, and the first rule that applies answers: 404 when the tenant has no such job; 403
+//! unless the job's agent is not revoked and its allow-list names the caller; 409
+//! `NOT_AWAITING_APPROVAL` unless the job's confirmation level is `onSiteApproval`, it has not
+//! started (`received`, `precheck` or `ready`), its start deadline has not been reached, no
+//! approval is recorded for it and no cancel has been asked for it (ADR-569); 503 when the
 //! process's instruction key is not the active one. The answer holds the signed envelope, its
 //! expiry, [`LIFETIME_SECS`] after the database's time, and the port of the agent's loopback
 //! listener, the registered one or [`DEFAULT_LOCAL_PORT`] (ADR-578). Nothing is written: issuing
@@ -16,14 +19,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::rejection::PathRejection;
-use axum::extract::{Extension, Path, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::extract::{Extension, Path, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::json;
 use shared_proto::{
-    APPROVAL_TOKEN_VERSION, AgentId, ApprovalToken, DEFAULT_LOCAL_PORT, JobId, is_canonical_uuid,
+    APPROVAL_TOKEN_VERSION, AgentId, ApprovalToken, DEFAULT_LOCAL_PORT, JobId, OnSiteDecision,
+    is_canonical_uuid,
 };
 use sqlx::PgPool;
 
@@ -33,6 +37,7 @@ use crate::instruction_key::InstructionKey;
 use crate::jobs::{JobError, no_such_job, path_job_id};
 use crate::operator_session::SessionOperator;
 use crate::problem::Problem;
+use crate::register::{bounded_body, json_strings};
 
 /// The route's path.
 pub const PATH: &str = "/api/v1/jobs/{jobId}/on-site-approval-token";
@@ -131,7 +136,12 @@ impl Inner {
         may_log(&self.gates[gate as usize], Instant::now(), LOG_EVERY)
     }
 
-    async fn run(&self, operator: &SessionOperator, job_id: String) -> Result<Issued, Stop> {
+    async fn run(
+        &self,
+        operator: &SessionOperator,
+        job_id: String,
+        decision: OnSiteDecision,
+    ) -> Result<Issued, Stop> {
         if !is_canonical_uuid(&job_id) {
             return Err(Stop::NoSuchJob);
         }
@@ -168,6 +178,7 @@ impl Inner {
                 operator_id: operator.operator_id.clone(),
                 agent_id: AgentId(agent_id),
                 job_id: JobId(job_id),
+                decision,
                 issued_at,
                 expires_at: issued_at + LIFETIME_SECS,
             })
@@ -223,6 +234,19 @@ impl Inner {
     }
 }
 
+/// The decision the body names.
+fn decision_of(headers: &HeaderMap, body: &[u8]) -> Result<OnSiteDecision, Problem> {
+    let [decision] = json_strings(headers, body, ["decision"])?;
+    match decision.as_str() {
+        "approve" => Ok(OnSiteDecision::Approve),
+        "refuse" => Ok(OnSiteDecision::Refuse),
+        _ => Err(Problem::new(
+            StatusCode::BAD_REQUEST,
+            "The decision must be approve or refuse",
+        )),
+    }
+}
+
 fn unavailable() -> Problem {
     Problem::new(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -231,18 +255,28 @@ fn unavailable() -> Problem {
 }
 
 /// `POST /api/v1/jobs/{jobId}/on-site-approval-token`: 200 with the token, its expiry and the
-/// agent's listener port. The request has no body.
+/// agent's listener port.
 pub async fn issue(
     State(tokens): State<ApprovalTokens>,
     Extension(operator): Extension<SessionOperator>,
     job_id: Result<Path<String>, PathRejection>,
+    request: Request,
 ) -> Response {
     let inner = &*tokens.0;
     let job_id = match path_job_id(job_id) {
         Ok(job_id) => job_id,
         Err(problem) => return problem.into_response(),
     };
-    match inner.run(&operator, job_id).await {
+    let (parts, body) = request.into_parts();
+    let bytes = match bounded_body(body).await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    let decision = match decision_of(&parts.headers, &bytes) {
+        Ok(decision) => decision,
+        Err(problem) => return problem.into_response(),
+    };
+    match inner.run(&operator, job_id, decision).await {
         Ok(issued) => {
             let body = json!({
                 "token": issued.token,

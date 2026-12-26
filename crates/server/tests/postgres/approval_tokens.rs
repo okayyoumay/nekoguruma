@@ -8,7 +8,7 @@ use ngr_local_guard::pinned_origin;
 use ngr_server_harness::http::{Reply, exchange, host_header};
 use shared_crypto::instruction::Envelope;
 use shared_crypto::{approval, instruction};
-use shared_proto::{AgentId, ApprovalToken, JobId};
+use shared_proto::{AgentId, ApprovalToken, JobId, OnSiteDecision};
 
 use crate::agent_events::own_job;
 use crate::comm_log_uploads::{Who, alice, set, who};
@@ -22,14 +22,44 @@ async fn waiting_job(u: &Up) -> String {
     job
 }
 
+const APPROVE: &str = r#"{"decision":"approve"}"#;
+
 async fn post(u: &Up, who: Option<&Who>, job: &str) -> Reply {
+    post_body(u, who, job, Some("application/json"), APPROVE).await
+}
+
+async fn post_body(
+    u: &Up,
+    who: Option<&Who>,
+    job: &str,
+    content_type: Option<&str>,
+    body: &str,
+) -> Reply {
     let addr = u.s.addr;
     let cookie = who.map_or_else(String::new, |who| format!("Cookie: {}\r\n", who.cookie));
+    let content_type =
+        content_type.map_or_else(String::new, |value| format!("Content-Type: {value}\r\n"));
     let raw = format!(
         "POST /api/v1/jobs/{job}/on-site-approval-token HTTP/1.1\r\n{}\r\nOrigin: {}\r\n{cookie}\
-         Connection: close\r\nContent-Length: 0\r\n\r\n",
+         {content_type}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
         host_header(addr),
         pinned_origin(addr.port()),
+        body.len(),
+    );
+    exchange(addr, &raw).await
+}
+
+/// A request whose head is `framing` after the session's headers, followed by `rest` and nothing
+/// else, so that a body may be left unfinished.
+async fn post_raw(u: &Up, who: &Who, job: &str, framing: &str, rest: &str) -> Reply {
+    let addr = u.s.addr;
+    let raw = format!(
+        "POST /api/v1/jobs/{job}/on-site-approval-token HTTP/1.1\r\n{}\r\nOrigin: {}\r\n\
+         Cookie: {}\r\nContent-Type: application/json\r\nConnection: close\r\n{framing}\r\n\
+         \r\n{rest}",
+        host_header(addr),
+        pinned_origin(addr.port()),
+        who.cookie,
     );
     exchange(addr, &raw).await
 }
@@ -72,10 +102,15 @@ async fn an_allowed_operator_gets_a_signed_token_for_the_job_that_expires_in_fiv
             "SELECT tenant_id::text FROM jobs WHERE id = '{job}'"
         ))
         .await;
-    for state in ["received", "precheck", "ready"] {
+    for (state, decision, named) in [
+        ("received", "approve", OnSiteDecision::Approve),
+        ("precheck", "refuse", OnSiteDecision::Refuse),
+        ("ready", "approve", OnSiteDecision::Approve),
+    ] {
         set(&u, &job, &format!("state = '{state}'")).await;
         let before = now(&u).await;
-        let r = post(&u, Some(&bob), &job).await;
+        let request = format!(r#"{{"decision":"{decision}"}}"#);
+        let r = post_body(&u, Some(&bob), &job, Some("application/json"), &request).await;
         let after = now(&u).await;
         assert_eq!(r.status, 200, "{state}: {} {}", r.head, r.body);
         assert_eq!(r.header("cache-control"), Some("no-store"));
@@ -93,6 +128,8 @@ async fn an_allowed_operator_gets_a_signed_token_for_the_job_that_expires_in_fiv
         assert_eq!(token.operator_id, bob.id);
         assert_eq!(token.agent_id, AgentId(u.id.clone()));
         assert_eq!(token.job_id, JobId(job.clone()));
+        assert_eq!(token.version, 2);
+        assert_eq!(token.decision, named, "{state}");
         assert!((before..=after).contains(&token.issued_at), "{token:?}");
         assert_eq!(token.expires_at, token.issued_at + 300);
         let expires_at =
@@ -115,6 +152,82 @@ async fn an_allowed_operator_gets_a_signed_token_for_the_job_that_expires_in_fiv
     assert_eq!(json(&r)["approvalPort"], 8100, "{}", r.body);
     // Issuing is not recorded (ADR-562).
     assert_eq!(u.w.sql("SELECT count(*) FROM audit_log").await, "0");
+    u.finish().await;
+}
+
+#[tokio::test]
+async fn a_request_that_does_not_name_one_decision_is_400() {
+    let u = Up::with_queue(2, None).await;
+    let job = waiting_job(&u).await;
+    let caller = alice(&u).await;
+    let json_type = Some("application/json");
+    const SHAPE: &str = "The body is not the expected JSON object";
+    const VALUE: &str = "The decision must be approve or refuse";
+    const TYPE: &str = "Content-Type must be application/json";
+    for (content_type, body, title) in [
+        (json_type, "", SHAPE),
+        (json_type, "{}", SHAPE),
+        (json_type, "approve", SHAPE),
+        (json_type, r#""approve""#, SHAPE),
+        (json_type, r#"["approve"]"#, SHAPE),
+        (json_type, r#"{"decision":"maybe"}"#, VALUE),
+        (json_type, r#"{"decision":"Approve"}"#, VALUE),
+        (json_type, r#"{"decision":true}"#, SHAPE),
+        (json_type, r#"{"decision":null}"#, SHAPE),
+        (json_type, r#"{"decision":"approve","x":1}"#, SHAPE),
+        (
+            json_type,
+            r#"{"decision":"refuse","decision":"approve"}"#,
+            SHAPE,
+        ),
+        (json_type, r#"{"decision":"approve"} {}"#, SHAPE),
+        (None, APPROVE, TYPE),
+        (Some("text/plain"), APPROVE, TYPE),
+    ] {
+        let r = post_body(&u, Some(&caller), &job, content_type, body).await;
+        let what = format!("{content_type:?} {body}");
+        assert_refused(&r, 400, None, &what);
+        assert_eq!(json(&r)["title"].as_str(), Some(title), "{what}");
+    }
+    // The body is judged before the job is looked up.
+    let unknown = "0194f0a2-7c3e-7d11-8a52-3f6f9b1c2d4f";
+    let r = post_body(&u, Some(&caller), unknown, json_type, "{}").await;
+    assert_refused(&r, 400, None, "an unknown job");
+    u.finish().await;
+}
+
+#[tokio::test]
+async fn a_json_content_type_with_a_charset_is_accepted() {
+    let u = Up::with_queue(2, None).await;
+    let job = waiting_job(&u).await;
+    let caller = alice(&u).await;
+    let content_type = Some("application/json; charset=utf-8");
+    let r = post_body(&u, Some(&caller), &job, content_type, APPROVE).await;
+    assert_eq!(r.status, 200, "{} {}", r.head, r.body);
+    u.finish().await;
+}
+
+#[tokio::test]
+async fn a_body_over_the_limit_is_413_and_one_that_does_not_arrive_is_408() {
+    let u = Up::with_queue(2, None).await;
+    let job = waiting_job(&u).await;
+    let caller = alice(&u).await;
+    // Declared over the limit and never sent: answered from the head alone.
+    let declared = post_raw(&u, &caller, &job, "Content-Length: 4097", "").await;
+    assert_refused(&declared, 413, None, "declared");
+    // No declared length: one chunk just over the limit, with no terminating chunk.
+    let chunk = format!("1001\r\n{}", "x".repeat(4097));
+    let grown = post_raw(&u, &caller, &job, "Transfer-Encoding: chunked", &chunk).await;
+    assert_refused(&grown, 413, None, "grown");
+    // The head promises ten bytes and none follow.
+    let started = std::time::Instant::now();
+    let late = post_raw(&u, &caller, &job, "Content-Length: 10", "").await;
+    assert_refused(&late, 408, None, "late");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
     u.finish().await;
 }
 

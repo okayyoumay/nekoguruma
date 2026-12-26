@@ -615,7 +615,7 @@ async fn a_valid_registration_writes_one_transaction_and_signs_what_it_assigned(
     w.finish().await;
 }
 
-/// The port goes outside the signed transcript (ADR-577): a proof made without it holds, and the
+/// The port goes outside the signed transcript (ADR-578): a proof made without it holds, and the
 /// agent's row keeps the port, or null when the request names none.
 #[tokio::test]
 async fn the_approval_port_of_a_registration_is_stored_and_null_when_absent() {

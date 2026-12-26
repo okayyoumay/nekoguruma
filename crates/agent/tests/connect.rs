@@ -108,7 +108,7 @@ impl Env {
     }
 
     #[cfg(debug_assertions)]
-    /// As [`Env::register`], with the listener's port the record holds (ADR-577).
+    /// As [`Env::register`], with the listener's port the record holds (ADR-578).
     fn register_with_listener_port(&self, fingerprint: &str, port: u16, listener: Option<u16>) {
         let instruction = SigningKey::generate().unwrap().public_key();
         let record = Record {
@@ -327,7 +327,7 @@ fn a_missing_installed_lock_dir_is_exit_1_before_the_key_store() {
 }
 
 /// A `local_port` other than the registered one is warned about and does not stop the command
-/// (ADR-577). The missing `lock_dir` ends it just after the warning, so nothing connects.
+/// (ADR-578). The missing `lock_dir` ends it just after the warning, so nothing connects.
 #[cfg(debug_assertions)]
 #[test]
 fn a_local_port_that_is_not_the_registered_one_is_warned_about() {

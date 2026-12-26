@@ -1,0 +1,126 @@
+name: ADR number reservation
+
+# Reserves the next ADR number by creating the adr-reservation/{NNN} branch
+# through the REST API's ref creation, which refuses an existing ref with 422
+# (ADR-119, ADR-577). Sessions cannot create refs through the API themselves,
+# so they start this workflow (scripts/reserve-adr-number.sh) and read the
+# number back from the run; a person can start it from the Actions tab.
+# It never uses `git push` to create the branch: a push that fast-forwards an
+# existing ref of the same name succeeds and would overwrite a reservation.
+#
+# The protocol and its namespace (refs/heads/adr-reservation/{NNN}, the same
+# digits as the ADR file name) are shared with
+# .claude/skills/adr-number-reservation/SKILL.md and adr-reservation-cleanup.yml.
+
+on:
+  workflow_dispatch:
+    inputs:
+      holder:
+        description: "Who asks for the number (a unique label; the run is named after it)"
+        required: true
+        type: string
+
+run-name: "ADR number for ${{ inputs.holder }}"
+
+permissions:
+  contents: write
+
+jobs:
+  reserve:
+    runs-on: ubuntu-latest
+    steps:
+      # Always main: workflow_dispatch can target any ref.
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Reserve the next ADR number
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HOLDER: ${{ inputs.holder }}
+        run: |
+          set -uo pipefail
+          case "$HOLDER" in
+            ''|*[!A-Za-z0-9._/-]*)
+              echo "holder must be 1-100 characters of A-Z a-z 0-9 . _ / -" >&2
+              exit 1 ;;
+          esac
+          if [ "${#HOLDER}" -gt 100 ]; then
+            echo "holder must be 1-100 characters of A-Z a-z 0-9 . _ / -" >&2
+            exit 1
+          fi
+          main_sha="$(git rev-parse HEAD)"
+
+          max_file=0
+          for f in docs/adr/ADR-*.md; do
+            [ -e "$f" ] || continue
+            n="$(basename "$f" | sed -n 's/^ADR-\([0-9][0-9]*\)-.*/\1/p')"
+            [ -n "$n" ] || continue
+            v="$((10#$n))"
+            [ "$v" -gt "$max_file" ] && max_file="$v"
+          done
+
+          max_branch=0
+          if ! heads="$(git ls-remote --heads origin 'adr-reservation/*')"; then
+            echo "could not list the reservation branches" >&2
+            exit 1
+          fi
+          while read -r _sha ref; do
+            [ -n "${ref:-}" ] || continue
+            n="${ref#refs/heads/adr-reservation/}"
+            case "$n" in *[!0-9]*|'') continue ;; esac
+            v="$((10#$n))"
+            [ "$v" -gt "$max_branch" ] && max_branch="$v"
+          done <<< "$heads"
+
+          candidate=$(( (max_file > max_branch ? max_file : max_branch) + 1 ))
+
+          reserved=""
+          for _ in $(seq 1 25); do
+            num="$(printf '%03d' "$candidate")"
+            if gh api "repos/${REPO}/git/refs" \
+                 -f "ref=refs/heads/adr-reservation/${num}" \
+                 -f "sha=${main_sha}" > /dev/null 2> err.log; then
+              # ADR-119 item 4: an ADR may have merged between the reads
+              # above, so check main again. Only a fetch and listing that
+              # succeed count; on failure stop rather than trust old state.
+              if ! git fetch --quiet origin main; then
+                echo "could not refresh main to check adr-reservation/${num}" >&2
+                exit 1
+              fi
+              if ! tree_files="$(git ls-tree -r --name-only FETCH_HEAD -- docs/adr)"; then
+                echo "could not list docs/adr on main to check adr-reservation/${num}" >&2
+                exit 1
+              fi
+              if printf '%s\n' "$tree_files" | grep -q "^docs/adr/ADR-${num}-"; then
+                echo "ADR-${num} merged while it was being reserved; trying the next number"
+                candidate=$((candidate + 1))
+                continue
+              fi
+              reserved="$num"
+              break
+            fi
+            if grep -q "Reference already exists" err.log; then
+              echo "adr-reservation/${num} is taken; trying the next number"
+              candidate=$((candidate + 1))
+              continue
+            fi
+            echo "creating adr-reservation/${num} failed:" >&2
+            cat err.log >&2
+            exit 1
+          done
+
+          if [ -z "$reserved" ]; then
+            echo "no number reserved after 25 attempts" >&2
+            exit 1
+          fi
+
+          # scripts/reserve-adr-number.sh reads this annotation back.
+          echo "::notice title=ADR number reserved::ADR-${reserved} for ${HOLDER}"
+          {
+            echo "## ADR-${reserved} reserved for \`${HOLDER}\`"
+            echo
+            echo "Branch \`adr-reservation/${reserved}\` was created from \`main\` (${main_sha})."
+            echo "Write \`docs/adr/ADR-${reserved}-{short-slug}.md\` and its \`docs/adr/INDEX.md\` lines."
+          } >> "$GITHUB_STEP_SUMMARY"

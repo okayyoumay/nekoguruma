@@ -150,7 +150,7 @@ pub struct Request {
     /// `--server-key`, as bytes.
     pub server_key: [u8; 32],
     pub replace: bool,
-    /// The installation file's `local_port` (ADR-577), sent to the server and recorded.
+    /// The installation file's `local_port` (ADR-578), sent to the server and recorded.
     pub local_port: u16,
 }
 
@@ -270,7 +270,7 @@ pub fn register_in(
         "publicKey": agent_public.to_spki_pem(),
         "mode": registration_mode(request.mode).as_str(),
         "proof": STANDARD.encode(proof.to_bytes()),
-        // Outside the signed transcript: it only tells a browser where to look (ADR-577).
+        // Outside the signed transcript: it only tells a browser where to look (ADR-578).
         "approvalPort": request.local_port,
     })
     .to_string()

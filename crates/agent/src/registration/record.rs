@@ -55,7 +55,7 @@ pub struct Record {
     pub instruction_key_id: String,
     /// The fingerprint of the agent key, in lowercase hex.
     pub agent_key_fingerprint: String,
-    /// The loopback listener's port sent with the registration (ADR-577); absent in a record
+    /// The loopback listener's port sent with the registration (ADR-578); absent in a record
     /// written before the agent sent one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_port: Option<u16>,
@@ -111,7 +111,7 @@ impl Record {
 
     /// The port of the agent's loopback listener, which is the one the server holds: the one sent
     /// at registration, else [`DEFAULT_LOCAL_PORT`], which the server takes for an agent that
-    /// sent none (ADR-577). The installation file's present `local_port` does not change it.
+    /// sent none (ADR-578). The installation file's present `local_port` does not change it.
     pub fn registered_local_port(&self) -> u16 {
         self.approval_port.unwrap_or(DEFAULT_LOCAL_PORT)
     }
@@ -294,7 +294,7 @@ mod tests {
         }
     }
 
-    /// The record has the fields of ADR-470 and ADR-577 and no mode.
+    /// The record has the fields of ADR-470 and ADR-578 and no mode.
     #[test]
     fn the_record_has_exactly_its_nine_fields() {
         let json = serde_json::to_value(sample()).unwrap();

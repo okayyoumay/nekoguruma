@@ -21,7 +21,7 @@
 //! | `startup` | optional: `explicit` or `auto`; `auto` for a device, `explicit` for a user; `explicit` with `device` is refused; logged only, the start-up artifacts act on it (design 6.5) |
 //! | `lock_dir` | optional: an absolute path with no `..` component; the directory of the VCI locks, which must exist when a command resolves it, owned by the system under directories no regular user can change (ADR-532, ADR-535) |
 //! | `lock_owners` | optional: an array of accounts, each a decimal user id on Unix or a SID in text form on Windows; the accounts besides the system and the agent's own that may own a lock file (design 8.8) |
-//! | `local_port` | optional: an integer from 1 to 65535, [`DEFAULT_LOCAL_PORT`] by default, and not `server_url`'s port; the port of the agent's loopback listener (design 5.2), which `register` sends to the server; the listener takes the registered value (ADR-577) |
+//! | `local_port` | optional: an integer from 1 to 65535, [`DEFAULT_LOCAL_PORT`] by default, and not `server_url`'s port; the port of the agent's loopback listener (design 5.2), which `register` sends to the server; the listener takes the registered value (ADR-578) |
 //!
 //! An unknown key is refused. The first problem found decides, in this order: the syntax, an
 //! unknown key, then `mode`, `server_url`, `distribution_root_pem`, `profile`, `startup`,
@@ -143,7 +143,7 @@ impl Installation {
     }
 
     /// The file's port for the agent's loopback listener (design 5.2), which `register` sends to
-    /// the server; the listener takes the registered one (ADR-577). Never the port of
+    /// the server; the listener takes the registered one (ADR-578). Never the port of
     /// [`Installation::server`].
     pub fn local_port(&self) -> u16 {
         self.local_port

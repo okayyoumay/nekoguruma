@@ -797,7 +797,7 @@ paths:
                   minimum: 1
                   maximum: 65535
                   description: |
-                    The port of the agent's loopback listener on its device (5.2, ADR-577). Not
+                    The port of the agent's loopback listener on its device (5.2, ADR-578). Not
                     part of the transcript that `proof` signs. The server keeps it and returns it
                     with an on-site approval token
       responses:
@@ -2351,7 +2351,7 @@ components:
           minimum: 1
           maximum: 65535
           description: |
-            The port of the agent's loopback listener (ADR-577): the one it registered, or 8099
+            The port of the agent's loopback listener (ADR-578): the one it registered, or 8099
             when it registered none
 
     OfflinePackage:

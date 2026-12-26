@@ -161,7 +161,7 @@ fn a_registration_is_sent_once_and_stored() {
         Signature::from_bytes(&STANDARD.decode(body["proof"].as_str().unwrap()).unwrap()).unwrap();
     let transcript = RegistrationTranscript::new(&code, &public, Mode::User, request.server_key);
     verify_registration(&public, &transcript, &proof).unwrap();
-    // The port goes beside the signed fields (ADR-577) and into the record.
+    // The port goes beside the signed fields (ADR-578) and into the record.
     assert_eq!(body["approvalPort"], 8100);
 
     let stored = Record::read(&dir.path().join(RECORD_FILE)).unwrap();

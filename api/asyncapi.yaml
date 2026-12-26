@@ -42,7 +42,7 @@ servers:
         default: '8099'
         description: |
           The port the agent registered: `local_port` of `agent.toml` at registration, 8099 by
-          default. Offline work and on-site approval share it (ADR-577).
+          default. Offline work and on-site approval share it (ADR-578).
     pathname: /local/v1
     protocol: ws
     description: |

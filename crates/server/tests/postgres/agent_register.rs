@@ -243,7 +243,7 @@ async fn an_agent_registers_with_a_code_and_stores_the_record() {
     assert!(!record.allow_remote);
     assert_eq!(record.agent_key_fingerprint, fingerprint);
     assert_eq!(record.instruction_key_id, server_key);
-    // The installation file sets no local_port, so the default was sent and stored (ADR-577).
+    // The installation file sets no local_port, so the default was sent and stored (ADR-578).
     assert_eq!(record.approval_port, 8099);
     assert_eq!(
         world.sql("SELECT approval_port::text FROM agents").await,

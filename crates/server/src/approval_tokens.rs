@@ -9,7 +9,7 @@
 //! has not been reached and no approval is recorded for it; 503 when the
 //! process's instruction key is not the active one. The answer holds the signed envelope, its
 //! expiry, [`LIFETIME_SECS`] after the database's time, and the port of the agent's loopback
-//! listener, the registered one or [`DEFAULT_LOCAL_PORT`] (ADR-577). Nothing is written: issuing
+//! listener, the registered one or [`DEFAULT_LOCAL_PORT`] (ADR-578). Nothing is written: issuing
 //! has no audit row, the decision reported by the agent has.
 
 use std::sync::{Arc, Mutex};

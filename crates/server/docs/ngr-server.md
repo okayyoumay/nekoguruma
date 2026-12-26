@@ -476,7 +476,7 @@ answers:
 4. `Content-Type` and shape, with no database lookup: 400 unless there is one `Content-Type` of
    `application/json` (parameters allowed), a JSON object with `code`, `publicKey`, `mode` and
    `proof` exactly once each as strings, at most one `approvalPort`, an integer from 1 to 65535
-   (the port of the agent's loopback listener, which the proof does not cover, ADR-577), and no
+   (the port of the agent's loopback listener, which the proof does not cover, ADR-578), and no
    other field, a code of at most 64 characters that
    `RegistrationCode::parse` accepts (case, `I`, `L`, `O` and outer whitespace are normalized
    before hashing), a `publicKey` of at most 512 characters that is an SPKI PEM, a `mode` that is
@@ -945,7 +945,7 @@ also refuses a route mounted any other way.
   tenant), 403 (agent revoked or caller not listed; logged once a minute), 409
   `NOT_AWAITING_APPROVAL` and 503 (the instruction key is not the active one), in that order.
   The 200 holds `token`, `expiresAt` and `approvalPort`, the agent's `approval_port` or 8099 when
-  it registered none (ADR-577). Nothing is written. The `onSiteApproved` or `onSiteRefused` audit row is written when the
+  it registered none (ADR-578). Nothing is written. The `onSiteApproved` or `onSiteRefused` audit row is written when the
   agent's `onSiteDecision` event is stored ("The control channel" below, `agent_events.rs`).
 - `PUT /api/v1/documents/{sha256}` (`api/openapi.yaml`; `documents.rs`; ADR-500): stores an IR
   document for the caller's tenant behind the operator session. See "Storing a document" below.

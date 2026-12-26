@@ -1,4 +1,4 @@
-# ADR-577: The Loopback Listener's Port Is One Installation Key, Sent at Registration and Returned With the Approval Token
+# ADR-578: The Loopback Listener's Port Is One Installation Key, Sent at Registration and Returned With the Approval Token
 
 **Date:** 2026-12-26
 **Status:** Accepted

@@ -11,7 +11,7 @@
 //!    record, whose origin must be the installed one (a record for another server is exit 1,
 //!    "register again"). A missing record ends the command before the key store is touched.
 //!    A `local_port` that differs from the registered one is logged as a warning and changes
-//!    nothing else (ADR-577).
+//!    nothing else (ADR-578).
 //! 2. The agent's outbox ([`crate::outbox::Outbox::open`], ADR-478): the file of the record's
 //!    agent ID, created when missing. One that does not read back is corrupt, and the owner
 //!    registers again (exit 1); another process holding it, or a directory that cannot be used,
@@ -515,7 +515,7 @@ async fn run_session<S: WorkerSupply>(
 ) -> Result<(), ConnectError> {
     // Both locks and the record first: no record ends the command with the key store untouched.
     let opened = control::open(mode, installed).map_err(|error| control_error(&error))?;
-    // The browser learns the port from the server, which holds the registered one (ADR-577).
+    // The browser learns the port from the server, which holds the registered one (ADR-578).
     if let Some(local_port) = local_port {
         let registered = opened.record().registered_local_port();
         if local_port != registered {

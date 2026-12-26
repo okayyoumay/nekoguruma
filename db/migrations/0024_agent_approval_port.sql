@@ -1,4 +1,4 @@
--- The port of the agent's loopback listener (design 5.2, 6.3, ADR-577), sent at registration and
+-- The port of the agent's loopback listener (design 5.2, 6.3, ADR-578), sent at registration and
 -- returned with an on-site approval token. Null for an agent that registered without one; the
 -- server then takes the default port.
 ALTER TABLE agents

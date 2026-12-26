@@ -201,7 +201,7 @@ struct Shaped {
     key: PublicKey,
     mode: Mode,
     proof: Vec<u8>,
-    /// The agent's loopback listener port, when the request names one (ADR-577).
+    /// The agent's loopback listener port, when the request names one (ADR-578).
     approval_port: Option<u16>,
 }
 
@@ -325,7 +325,7 @@ fn shape(headers: &HeaderMap, body: &[u8]) -> Result<Shaped, ShapeError> {
         .ok()
         .filter(|bytes| bytes.len() == PROOF_BYTES)
         .ok_or(ShapeError::Proof)?;
-    // Not part of the signed transcript: the port only tells a browser where to look (ADR-577).
+    // Not part of the signed transcript: the port only tells a browser where to look (ADR-578).
     let approval_port = approval_port
         .map(|value| {
             value

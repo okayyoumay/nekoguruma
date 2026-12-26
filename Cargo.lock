@@ -17,6 +17,7 @@ dependencies = [
  "j2534-0404-registry",
  "libc",
  "ngr-library-resolver",
+ "ngr-local-guard",
  "ngr-oplog",
  "ngr-pinned-tls",
  "postcard",

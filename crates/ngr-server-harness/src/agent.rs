@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 
+use crate::ports::free_port;
 use crate::{make_owner_only, sim_worker};
 
 #[path = "../../agent/tests/support/installation_file.rs"]
@@ -41,12 +42,14 @@ pub fn fingerprint_of(stdout: &[u8]) -> String {
         .to_owned()
 }
 
-/// Writes the installation file in `home`: user mode, the server on the loopback `port`.
-pub fn install(home: &Path, port: u16) {
-    installation_file::write(
-        home,
-        &installation_file::text("user", &format!("http://127.0.0.1:{port}")),
-    );
+/// Writes the installation file in `home`: user mode, the server on the loopback `port`, and a
+/// free `local_port` of the agent's own, which it returns, so that agents running side by side
+/// do not take each other's approval listener (ADR-579).
+pub fn install(home: &Path, port: u16) -> u16 {
+    let local_port = free_port();
+    let text = installation_file::text("user", &format!("http://127.0.0.1:{port}"));
+    installation_file::write(home, &format!("{text}local_port = {local_port}\n"));
+    local_port
 }
 
 /// Variables of the caller's environment that the agent, or a worker it starts, would act on and

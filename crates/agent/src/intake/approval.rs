@@ -208,6 +208,24 @@ impl Approvals {
         !self.waiting().is_empty()
     }
 
+    /// Whether a job waits that a decision can still be taken of: one before its start deadline
+    /// that no operator cancelled.
+    pub(super) fn awaits_decision(&self) -> bool {
+        let waiting = self.waiting();
+        if waiting.is_empty() {
+            return false;
+        }
+        let now = self.marks.now(&*self.clock);
+        waiting.iter().any(|(job_id, parked)| {
+            now < parked.deadline && !self.queue.is_cancel_noted(job_id, parked.generation)
+        })
+    }
+
+    /// Resolves once the intake is asked to stop.
+    pub(super) async fn stopped(&self) {
+        self.stop.requested().await;
+    }
+
     /// Queues every waiting job whose start deadline has passed or that the operator cancelled,
     /// which the checks of a held job then end, and every one whose decision reached the file
     /// although its write reported a failure.

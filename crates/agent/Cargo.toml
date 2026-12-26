@@ -24,6 +24,7 @@ diag-ir.workspace = true
 worker-host.workspace = true
 j2534-0404-registry.workspace = true
 ngr-library-resolver.workspace = true
+ngr-local-guard.workspace = true
 vci-service-config.workspace = true
 ngr-oplog.workspace = true
 ngr-pinned-tls.workspace = true
@@ -42,8 +43,9 @@ sha2.workspace = true
 tracing.workspace = true
 base64.workspace = true
 # The registration command's HTTP/1 client (ADR-470): hyper's client connection over a TCP stream
-# the agent opens itself, with no pool, no name resolution and no redirect handling.
-hyper = { version = "1", features = ["client", "http1"] }
+# the agent opens itself, with no pool, no name resolution and no redirect handling. The server
+# half serves the on-site approval listener (ADR-579).
+hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 # The control channel session library's WebSocket client (ADR-466, ADR-471): the handshake and the

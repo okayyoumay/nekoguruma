@@ -45,7 +45,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use diag_ir::{Op, Value, VmState};
 use ngr_server_harness::agent::{self, Layout};
-use ngr_server_harness::http::{document_name, exchange, post_job, put_document};
+use ngr_server_harness::http::{document_name, exchange, host_header, post_job, put_document};
 use ngr_server_harness::sim_worker;
 use server::Server;
 use server::config::Http;
@@ -1089,6 +1089,76 @@ async fn a_job_waiting_for_on_site_approval_cancelled_through_the_web_api_ends_c
     );
     assert_eq!(lab.event_states(&job).await, ["received", "cancelled"]);
     assert_eq!(sim.requests(), Vec::<String>::new());
+
+    let status = agent.stop().await;
+    assert_eq!(status, Some(0), "{}", agent.log_text());
+    lab.finish().await;
+}
+
+/// A job that waits for on-site approval is approved as the page at the vehicle does it (design
+/// 6.3, ADR-559, ADR-579): the token and the port come from the server, the decision goes to the
+/// agent's loopback listener with the server's origin, and the job then runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_approved_on_site_through_the_agents_listener_completes() {
+    let sim = Sim::new().await;
+    let lab = Lab::new().await;
+    let addr = lab.addr();
+    let cookie = login(addr, "alice").await;
+    let acquisition = sim_worker::document(&sim_worker::program());
+    let reply = put_document(addr, &cookie, &acquisition).await;
+    assert_eq!(reply.status / 100, 2, "{} {}", reply.head, reply.body);
+    sqlx::query("UPDATE confirmation_defaults SET level = 'onSiteApproval' WHERE kind = 'acquire'")
+        .execute(&lab.world.pool)
+        .await
+        .unwrap();
+    let mut agent = lab.connected_agent(&sim).await;
+    let job = create(
+        &lab,
+        &cookie,
+        "acquire",
+        &request("acquire", &lab.agent_id, &acquisition),
+    )
+    .await;
+    let log = agent.log.clone();
+    lab.until("the agent to listen for approval", &mut agent, || async {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("listening for on-site approval")
+    })
+    .await;
+    assert_eq!(sim.requests(), Vec::<String>::new());
+
+    let origin = ngr_local_guard::pinned_origin(addr.port());
+    let choice = serde_json::json!({ "decision": "approve" }).to_string();
+    let issued = exchange(
+        addr,
+        &format!(
+            "POST /api/v1/jobs/{job}/on-site-approval-token HTTP/1.1\r\n{}\r\nOrigin: {origin}\r\n\
+             Cookie: {cookie}\r\nContent-Type: application/json\r\nConnection: close\r\n\
+             Content-Length: {}\r\n\r\n{choice}",
+            host_header(addr),
+            choice.len()
+        ),
+    )
+    .await;
+    assert_eq!(issued.status, 200, "{} {}", issued.head, issued.body);
+    let issued = json(&issued);
+    let port = u16::try_from(issued["approvalPort"].as_u64().unwrap()).unwrap();
+    let listener = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    let body = serde_json::json!({ "token": issued["token"] }).to_string();
+    let reply = exchange(
+        listener,
+        &format!(
+            "POST /v1/jobs/{job}/on-site-decision HTTP/1.1\r\n{}\r\nOrigin: {origin}\r\n\
+             Ngr-Request: 1\r\nContent-Type: application/json\r\nConnection: close\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            host_header(listener),
+            body.len()
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, 204, "{} {}", reply.head, reply.body);
+    lab.until_completed(&job, &mut agent).await;
 
     let status = agent.stop().await;
     assert_eq!(status, Some(0), "{}", agent.log_text());

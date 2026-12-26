@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-26
 **Status:** Accepted
-**Affects:** `.github/workflows/adr-reserve-number.yml`, `scripts/reserve-adr-number.sh`, `.claude/skills/adr-number-reservation/`, `.github/workflows/adr-reservation-cleanup.yml` (comment), `CLAUDE.md`; amends ADR-119 items 1 and 6 and its Consequences
+**Affects:** `.github/workflows/adr-reserve-number.yml`, `scripts/reserve-adr-number.sh`, `.claude/skills/adr-number-reservation/`, `.github/workflows/adr-reservation-cleanup.yml` (comment), `CLAUDE.md`; amends ADR-119 items 1, 4 and 6 and its Consequences
 
 ## Context
 

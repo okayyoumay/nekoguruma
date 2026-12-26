@@ -30,6 +30,7 @@ echo "started ${workflow} for ${holder}" >&2
 
 deadline=$(( $(date +%s) + timeout ))
 run_id=""
+finished=""
 while [ "$(date +%s)" -lt "$deadline" ]; do
   sleep 5
   if [ -z "$run_id" ]; then
@@ -39,24 +40,27 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   fi
   status="$(gh api "repos/${repo}/actions/runs/${run_id}" --jq '.status + " " + (.conclusion // "")')" || status=""
   case "$status" in
-    "completed success") break ;;
+    "completed success") finished=1; break ;;
     completed*)
       echo "the run ended as ${status#completed }: https://github.com/${repo}/actions/runs/${run_id}" >&2
       exit 1 ;;
   esac
 done
 
-if [ -z "$run_id" ] || [ "$(date +%s)" -ge "$deadline" ]; then
+if [ -z "$finished" ]; then
   echo "no finished run after ${timeout} s${run_id:+: https://github.com/${repo}/actions/runs/${run_id}}" >&2
   exit 1
 fi
 
-check_run="$(gh api "repos/${repo}/actions/runs/${run_id}/jobs" --jq '.jobs[0].check_run_url')"
-message="$(gh api "${check_run#https://api.github.com/}/annotations" \
-  --jq '.[] | select(.title == "ADR number reserved") | .message' | head -n1)"
+check_run="$(gh api "repos/${repo}/actions/runs/${run_id}/jobs" --jq '.jobs[0].check_run_url')" || check_run=""
+message=""
+if [ -n "$check_run" ]; then
+  message="$(gh api "${check_run#https://api.github.com/}/annotations" \
+    --jq '.[] | select(.title == "ADR number reserved") | .message' | head -n1)" || message=""
+fi
 number="$(printf '%s' "$message" | sed -n "s|^ADR-\([0-9][0-9]*\) for ${holder}\$|\1|p")"
 if [ -z "$number" ]; then
-  echo "the run succeeded but named no number: https://github.com/${repo}/actions/runs/${run_id}" >&2
+  echo "the run succeeded but no number could be read from it: https://github.com/${repo}/actions/runs/${run_id}" >&2
   exit 1
 fi
 echo "$number"

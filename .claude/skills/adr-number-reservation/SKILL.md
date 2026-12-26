@@ -35,9 +35,11 @@ successful create checks `main` again for an `ADR-{NNN}-*.md` that merged in
 between.
 
 - Exit 0: the printed number is yours.
-- Exit 1: the run failed, timed out or named no number. The script prints the
-  run's address. Look at the run before trying again: a run that created the
-  branch and then failed has still used the number.
+- Exit 1: the run failed or timed out, or its number could not be read. The
+  script prints the run's address when it found the run. Look at the run (the
+  Actions tab, "ADR number reservation", the run named after the holder) before
+  trying again: a run that created the branch has used the number, and its
+  summary names it.
 - Exit 2: the workflow could not be started. Use the fallback below.
 
 Rules:

@@ -1008,3 +1008,45 @@ fn without_the_override_only_the_systems_owners_are_trusted() {
         "{refused}"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// local_port (ADR-577)
+
+#[test]
+fn the_local_port_is_8099_unless_the_file_sets_one() {
+    assert_eq!(ok(&device()).local_port(), 8099);
+    for port in [1, 8100, 65535] {
+        assert_eq!(
+            ok(&with(&device(), &format!("local_port = {port}"))).local_port(),
+            port
+        );
+    }
+}
+
+#[test]
+fn a_local_port_outside_1_to_65535_or_of_another_type_is_refused() {
+    for (value, rule) in [
+        ("0", "must be from 1 to 65535"),
+        ("65536", "must be from 1 to 65535"),
+        ("-1", "must be from 1 to 65535"),
+        ("\"8100\"", "must be an integer"),
+        ("8100.0", "must be an integer"),
+    ] {
+        let error = err(&with(&device(), &format!("local_port = {value}")));
+        assert!(is_invalid(&error, "local_port", rule), "{value}: {error}");
+    }
+}
+
+/// The server's port cannot also be the listener's, whether the file sets the local port or
+/// leaves the default.
+#[test]
+fn a_local_port_equal_to_the_server_urls_port_is_refused() {
+    const RULE: &str = "must differ from the port of server_url";
+    let set = with(&device(), "local_port = 8080");
+    let by_default = minimal("device", "http://127.0.0.1:8099");
+    let port_80 = with(&minimal("device", "http://127.0.0.1"), "local_port = 80");
+    for text in [set, by_default, port_80] {
+        let error = err(&text);
+        assert!(is_invalid(&error, "local_port", RULE), "{error}\n{text}");
+    }
+}

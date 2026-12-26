@@ -114,6 +114,7 @@ impl Env {
             instruction_key_pem: instruction.to_spki_pem(),
             instruction_key_id: instruction.fingerprint_hex(),
             agent_key_fingerprint: fingerprint.to_owned(),
+            approval_port: None,
         };
         let dir = self.state.path().join("registration");
         make_private_dir(self.state.path());
@@ -317,6 +318,35 @@ fn a_missing_installed_lock_dir_is_exit_1_before_the_key_store() {
     // Without a record the earlier step decides, as it does without a lock_dir.
     std::fs::remove_file(env.state.path().join("registration").join(RECORD_FILE)).unwrap();
     assert_exit(&run(env.connect()), 1, "not registered");
+}
+
+/// A `local_port` other than the registered one is warned about and does not stop the command
+/// (ADR-577). The missing `lock_dir` ends it just after the warning, so nothing connects.
+#[cfg(debug_assertions)]
+#[test]
+fn a_local_port_that_is_not_the_registered_one_is_warned_about() {
+    const WARNING: &str = "local_port is not the registered one";
+    let env = Env::new();
+    let missing = env.home.path().join("no-locks");
+    let closed = ClosedPort::new();
+    env.register(&"ab".repeat(32), closed.port());
+    let file = installation_file::text_with_lock_dir(
+        "user",
+        &format!("http://127.0.0.1:{}", closed.port()),
+        &missing,
+    );
+    // The record carries no port, so the server holds the default for it.
+    for (line, warned) in [
+        ("", false),
+        ("local_port = 8099\n", false),
+        ("local_port = 8100\n", true),
+    ] {
+        installation_file::write(env.home.path(), &format!("{file}{line}"));
+        let output = run(env.connect());
+        assert_exit(&output, 1, "the installation file's lock_dir");
+        let stderr = self::text(&output.stderr);
+        assert_eq!(stderr.contains(WARNING), warned, "{line:?}: {stderr}");
+    }
 }
 
 /// H3 (ADR-494): a record for another server than the installation file names is exit 1 with the

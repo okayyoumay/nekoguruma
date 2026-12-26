@@ -235,8 +235,9 @@ What the installation decides for this device (design 6.2, 6.5, 6.7; ADR-494) is
 | `startup` | Optional: `explicit` or `auto`; `auto` for a device and `explicit` for a user by default; `explicit` with `device` is refused. The agent only logs it: the start-up artifacts act on it (design 6.5) |
 | `lock_dir` | Optional: an absolute path with no `..` component. When set, `run`, `identify` and `connect` take their VCI locks and the reprogramming slot in it; it must already be a directory, which the installation creates and the agent never does (the Linux steps under "Installation (Linux)" and the Windows script under "Installation (Windows)" do), owned by the system under directories no regular user can change ("Lock directory" under "Job guards", ADR-532, ADR-535) |
 | `lock_owners` | Optional: an array of strings, each a decimal uid on Unix or a SID (`S-1-...`) on Windows. The accounts, besides the system's and the agent's own, that may own a lock file in the lock directory: list every account an agent of the device runs as. A value of another form is refused when the file is read ("Lock file owners" under "Job guards", ADR-540) |
+| `local_port` | Optional: an integer from 1 to 65535, 8099 by default, and not the port of `server_url`. The port of the loopback listener (design 5.2), which `register` sends to the server; after changing it, register again with `register --replace` (ADR-577) |
 
-An unknown key is refused. The first problem found decides, in a fixed order: the syntax, an unknown key, then `mode`, `server_url`, `distribution_root_pem`, `profile`, `startup`, `lock_dir` and `lock_owners`.
+An unknown key is refused. The first problem found decides, in a fixed order: the syntax, an unknown key, then `mode`, `server_url`, `distribution_root_pem`, `profile`, `startup`, `lock_dir`, `lock_owners` and `local_port`.
 
 **The order in `main`.** The command line is parsed (exit 2), the operational log starts, `register`'s terminal check on standard input runs (exit 2), and then the file is read, once, before the key, a lock, a worker, the communication log directory or a connection. `--mode` stays required and must equal the file's `mode` (exit 1 on a difference, with both modes named: they are fixed words). `run` and `identify` use the installed mode (no server check), which they pass to the worker; they and `connect` use the installed `lock_dir`. The other commands use the installed mode and origin: `register` takes the server from the file (`--server` is optional and must be the same origin), and `connect` compares the record's origin with the installed one (below).
 
@@ -429,6 +430,9 @@ as the registration record. `registration.rs` holds the flow, the record and the
   - 5 seconds to connect, and 30 seconds in all from the start of the connect;
   - a head of at most 16 KiB and 64 fields;
   - a body of at most 4096 bytes.
+
+  Its body is a JSON object with `code`, `publicKey`, `mode`, `proof` and `approvalPort`. The last
+  is the installation file's `local_port`, which the proof does not cover (ADR-577).
 - **A 201** is read strictly (`AgentRegistration`, no other field) and checked in order:
   1. the instruction key is a canonical P-256 SPKI PEM;
   2. its fingerprint is `--server-key`;
@@ -441,7 +445,9 @@ as the registration record. `registration.rs` holds the flow, the record and the
 - **The record** is `<state>/registration/registration.v1.json`, one snake_case JSON object:
   - `agent_id`, `owner_id`, `preset`, `allow_remote`;
   - `server_origin`, `instruction_key_pem`, `instruction_key_id`;
-  - `agent_key_fingerprint`.
+  - `agent_key_fingerprint`;
+  - `approval_port`, the port sent in `approvalPort`. A record written before the agent sent one
+    has no such field, and stands for 8099 (ADR-577).
 
   It is written to a temporary file created before the request, synced, renamed over the final
   name, and the directory synced; on Unix mode 0600, on Windows the profile's inherited
@@ -497,7 +503,9 @@ printed, as `register` prints no argument value.
      the mark, the ledger or the key store are touched; a record that cannot be read for an I/O
      reason
      (permission, a device error) is exit 3 with the error kind, since registering again would not
-     help;
+     help. Then, when the installation file's `local_port` is not the registered one (the record's
+     `approval_port`, or 8099 without one), one warning says to register again with `--replace`,
+     and the command goes on: the server still gives the browser the registered port (ADR-577);
   4. the outbox of the record's agent ID (`Outbox::open`, below), created when missing. A file that
      does not read back is corrupt and ends the command with exit 1 and the advice to register
      again (`register --replace` gives a new agent ID and a new outbox); an outbox open in another

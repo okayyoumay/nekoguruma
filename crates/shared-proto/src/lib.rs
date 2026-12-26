@@ -15,7 +15,7 @@ pub use answer_proof::{
     PROOF_HEADER, SESSION_RESULTS, STATUS_RESULTS, UPGRADE_RESULTS,
 };
 pub use approval::{
-    APPROVAL_TOKEN_VERSION, ApprovalRefusal, ApprovalToken, ApprovalTokenError,
+    APPROVAL_TOKEN_VERSION, ApprovalRefusal, ApprovalToken, ApprovalTokenError, DEFAULT_LOCAL_PORT,
     MAX_APPROVAL_TOKEN_LEN,
 };
 mod control;

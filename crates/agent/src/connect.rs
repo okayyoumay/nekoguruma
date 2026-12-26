@@ -10,6 +10,8 @@
 //! 1. [`crate::control::open`]: the connection lock, the registration lock and the registration
 //!    record, whose origin must be the installed one (a record for another server is exit 1,
 //!    "register again"). A missing record ends the command before the key store is touched.
+//!    A `local_port` that differs from the registered one is logged as a warning and changes
+//!    nothing else (ADR-577).
 //! 2. The agent's outbox ([`crate::outbox::Outbox::open`], ADR-478): the file of the record's
 //!    agent ID, created when missing. One that does not read back is corrupt, and the owner
 //!    registers again (exit 1); another process holding it, or a directory that cannot be used,
@@ -420,6 +422,7 @@ pub async fn run(
     installed: &ServerOrigin,
     lock_dir: Option<&Path>,
     lock_owners: &[TrustedOwner],
+    local_port: u16,
     stop: impl Future<Output = ()>,
 ) -> Result<(), ConnectError> {
     // The lookup is made after the registration state is opened, where the lookup of a hardware
@@ -432,7 +435,16 @@ pub async fn run(
             lock_owners,
         )?))
     };
-    run_session(mode, installed, stop, Arc::new(LaunchedWorkers), vcis, None).await
+    run_session(
+        mode,
+        installed,
+        Some(local_port),
+        stop,
+        Arc::new(LaunchedWorkers),
+        vcis,
+        None,
+    )
+    .await
 }
 
 /// The lookup of [`run`]: the lock directory of `mode` ([`resolve_lock_dir`]) and the worker
@@ -479,6 +491,7 @@ pub async fn run_with<S: WorkerSupply>(
     run_session(
         mode,
         installed,
+        None,
         stop,
         workers,
         move || Ok(vcis),
@@ -489,10 +502,12 @@ pub async fn run_with<S: WorkerSupply>(
 
 /// The session of [`run`] and [`run_with`]. `vcis` gives the lookup at the point where the
 /// agent's own lookup locates its directories, so a failure there ends the session in the same
-/// order as before the lookup became a parameter.
+/// order as before the lookup became a parameter. `local_port` is the installation file's, and
+/// `None` for a hardware check, which opens no listener.
 async fn run_session<S: WorkerSupply>(
     mode: OperatingMode,
     installed: &ServerOrigin,
+    local_port: Option<u16>,
     stop: impl Future<Output = ()>,
     workers: Arc<S>,
     vcis: impl FnOnce() -> Result<Arc<dyn VciLookup + Send + Sync>, ConnectError>,
@@ -500,6 +515,18 @@ async fn run_session<S: WorkerSupply>(
 ) -> Result<(), ConnectError> {
     // Both locks and the record first: no record ends the command with the key store untouched.
     let opened = control::open(mode, installed).map_err(|error| control_error(&error))?;
+    // The browser learns the port from the server, which holds the registered one (ADR-577).
+    if let Some(local_port) = local_port {
+        let registered = opened.record().registered_local_port();
+        if local_port != registered {
+            tracing::warn!(
+                configured = local_port,
+                registered,
+                "the installation file's local_port is not the registered one; register again \
+                 with --replace to change it"
+            );
+        }
+    }
     // After the record (it names the agent ID) and before the key store, which a corrupt outbox
     // need not wait for. Dropping `opened` on the error releases both locks.
     let outbox =

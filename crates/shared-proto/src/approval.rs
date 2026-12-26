@@ -17,6 +17,10 @@ pub const APPROVAL_TOKEN_VERSION: u32 = 1;
 /// Longest token payload, in bytes.
 pub const MAX_APPROVAL_TOKEN_LEN: usize = 4 * 1024;
 
+/// The port of the agent's loopback listener when the installation file does not set one (design
+/// 5.2, 6.7), which the server also takes for an agent that registered none (ADR-577).
+pub const DEFAULT_LOCAL_PORT: u16 = 8099;
+
 /// Which operator may approve which job on which agent, and until when. Times are Unix seconds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalToken {

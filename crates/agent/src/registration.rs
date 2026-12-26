@@ -150,6 +150,8 @@ pub struct Request {
     /// `--server-key`, as bytes.
     pub server_key: [u8; 32],
     pub replace: bool,
+    /// The installation file's `local_port` (ADR-577), sent to the server and recorded.
+    pub local_port: u16,
 }
 
 /// A registration that is stored.
@@ -268,6 +270,8 @@ pub fn register_in(
         "publicKey": agent_public.to_spki_pem(),
         "mode": registration_mode(request.mode).as_str(),
         "proof": STANDARD.encode(proof.to_bytes()),
+        // Outside the signed transcript: it only tells a browser where to look (ADR-577).
+        "approvalPort": request.local_port,
     })
     .to_string()
     .into_bytes();
@@ -302,6 +306,7 @@ pub fn register_in(
         instruction_key_pem: verified.instruction_key_pem,
         instruction_key_id: verified.instruction_key_id,
         agent_key_fingerprint: agent_public.fingerprint_hex(),
+        approval_port: Some(request.local_port),
     };
     let durability = pending.commit(&record).map_err(|error| {
         fail(

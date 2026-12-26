@@ -103,7 +103,16 @@ async fn an_allowed_operator_gets_a_signed_token_for_the_job_that_expires_in_fiv
             ))
             .await;
         assert_eq!(body["expiresAt"].as_str(), Some(expires_at.as_str()));
+        // The agent registered no port.
+        assert_eq!(body["approvalPort"], 8099);
     }
+    sqlx::query("UPDATE agents SET approval_port = 8100 WHERE id = $1::uuid")
+        .bind(&u.id)
+        .execute(&u.w.pool)
+        .await
+        .unwrap();
+    let r = post(&u, Some(&bob), &job).await;
+    assert_eq!(json(&r)["approvalPort"], 8100, "{}", r.body);
     // Issuing is not recorded (ADR-562).
     assert_eq!(u.w.sql("SELECT count(*) FROM audit_log").await, "0");
     u.finish().await;

@@ -409,6 +409,7 @@ impl Rig {
             instruction_key_pem: instruction.public_key().to_spki_pem(),
             instruction_key_id: String::new(),
             agent_key_fingerprint: agent_key.public_key().fingerprint_hex(),
+            approval_port: None,
         };
         let seams = if real_port.is_some() {
             Seams {

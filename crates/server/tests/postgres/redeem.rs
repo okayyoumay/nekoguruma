@@ -106,6 +106,13 @@ impl Agent {
     }
 }
 
+/// `body` with `approvalPort` set to `port`.
+fn with_port(body: &str, port: serde_json::Value) -> String {
+    let mut body: serde_json::Value = serde_json::from_str(body).unwrap();
+    body["approvalPort"] = port;
+    body.to_string()
+}
+
 fn plain(code: &RegistrationCode) -> &str {
     code.as_str()
 }
@@ -353,6 +360,9 @@ async fn each_shape_rule_is_a_400_even_with_the_database_down() {
             serde_json::json!({"code": plain(&code), "publicKey": "x", "mode": "user", "proof": proof})
                 .to_string(),
         ),
+        ("port 0", with_port(&good, serde_json::json!(0))),
+        ("port 70000", with_port(&good, serde_json::json!(70000))),
+        ("port as a string", with_port(&good, serde_json::json!("8099"))),
     ];
     for (name, body) in &bodies {
         cases.push((name, send(&s, body).await));
@@ -601,6 +611,35 @@ async fn a_valid_registration_writes_one_transaction_and_signs_what_it_assigned(
     {
         // The message names the value by its position only, so a failure prints no secret.
         assert!(!text.contains(secret), "the log holds forbidden value #{i}");
+    }
+    w.finish().await;
+}
+
+/// The port goes outside the signed transcript (ADR-577): a proof made without it holds, and the
+/// agent's row keeps the port, or null when the request names none.
+#[tokio::test]
+async fn the_approval_port_of_a_registration_is_stored_and_null_when_absent() {
+    let w = World::new().await;
+    w.add_operator("alice").await;
+    for (port, stored) in [(None, "none"), (Some(1), "1"), (Some(65535), "65535")] {
+        let agent = Agent::new();
+        let code = w.issue("alice", &agent).await;
+        let body = agent.body(plain(&code), &code, Mode::User, &w.key.public_key());
+        let mut body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if let Some(port) = port {
+            body["approvalPort"] = port.into();
+        }
+        let r = send(&w.server, &body.to_string()).await;
+        assert_eq!(r.status, 201, "{port:?}: {} {}", r.head, r.body);
+        let agent_id = json(&r)["agentId"].as_str().unwrap().to_owned();
+        assert_eq!(
+            w.sql(&format!(
+                "SELECT coalesce(approval_port::text, 'none') FROM agents \
+                 WHERE id = '{agent_id}'"
+            ))
+            .await,
+            stored
+        );
     }
     w.finish().await;
 }

@@ -158,6 +158,7 @@ pub enum ShapeError {
     },
     Mode,
     Proof,
+    ApprovalPort,
 }
 
 impl ShapeError {
@@ -169,6 +170,7 @@ impl ShapeError {
             ShapeError::PublicKey { .. } => "Invalid public key",
             ShapeError::Mode => "Invalid mode",
             ShapeError::Proof => "Invalid proof",
+            ShapeError::ApprovalPort => "Invalid approval port",
         }
     }
 }
@@ -184,9 +186,11 @@ impl std::error::Error for ShapeError {
         match self {
             ShapeError::Code { source } => source.as_ref().map(|e| e as _),
             ShapeError::PublicKey { source } => source.as_ref().map(|e| e as _),
-            ShapeError::ContentType | ShapeError::Json | ShapeError::Mode | ShapeError::Proof => {
-                None
-            }
+            ShapeError::ContentType
+            | ShapeError::Json
+            | ShapeError::Mode
+            | ShapeError::Proof
+            | ShapeError::ApprovalPort => None,
         }
     }
 }
@@ -197,6 +201,8 @@ struct Shaped {
     key: PublicKey,
     mode: Mode,
     proof: Vec<u8>,
+    /// The agent's loopback listener port, when the request names one (ADR-577).
+    approval_port: Option<u16>,
 }
 
 struct Fields {
@@ -213,27 +219,47 @@ pub(crate) fn strict_strings<const N: usize>(
     body: &[u8],
     names: [&'static str; N],
 ) -> Option<[String; N]> {
+    strict_object(body, names, None).map(|(values, _)| values)
+}
+
+/// [`strict_strings`] with one more field, `optional`, that may be absent or hold any JSON
+/// value, at most once; the caller judges the value.
+fn strict_object<const N: usize>(
+    body: &[u8],
+    names: [&'static str; N],
+    optional: Option<&'static str>,
+) -> Option<([String; N], Option<serde_json::Value>)> {
     use serde::de::Deserializer as _;
     let mut deserializer = serde_json::Deserializer::from_slice(body);
-    let values = deserializer.deserialize_map(StrictVisitor { names }).ok()?;
+    let values = deserializer
+        .deserialize_map(StrictVisitor { names, optional })
+        .ok()?;
     deserializer.end().ok()?;
     Some(values)
 }
 
 struct StrictVisitor<const N: usize> {
     names: [&'static str; N],
+    optional: Option<&'static str>,
 }
 
 impl<'de, const N: usize> Visitor<'de> for StrictVisitor<N> {
-    type Value = [String; N];
+    type Value = ([String; N], Option<serde_json::Value>);
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("an object with the expected string fields")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<[String; N], A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut slots: [Option<String>; N] = std::array::from_fn(|_| None);
+        let mut extra = None;
         while let Some(name) = map.next_key::<String>()? {
+            if self.optional == Some(name.as_str()) {
+                if extra.replace(map.next_value()?).is_some() {
+                    return Err(de::Error::custom("duplicate field"));
+                }
+                continue;
+            }
             let Some(index) = self.names.iter().position(|n| *n == name) else {
                 return Err(de::Error::custom("unknown field"));
             };
@@ -245,7 +271,7 @@ impl<'de, const N: usize> Visitor<'de> for StrictVisitor<N> {
         if slots.iter().any(Option::is_none) {
             return Err(de::Error::custom("missing field"));
         }
-        Ok(slots.map(Option::unwrap_or_default))
+        Ok((slots.map(Option::unwrap_or_default), extra))
     }
 }
 
@@ -268,8 +294,12 @@ fn shape(headers: &HeaderMap, body: &[u8]) -> Result<Shaped, ShapeError> {
     if !is_json(headers) {
         return Err(ShapeError::ContentType);
     }
-    let [code, public_key, mode, proof] =
-        strict_strings(body, ["code", "publicKey", "mode", "proof"]).ok_or(ShapeError::Json)?;
+    let ([code, public_key, mode, proof], approval_port) = strict_object(
+        body,
+        ["code", "publicKey", "mode", "proof"],
+        Some("approvalPort"),
+    )
+    .ok_or(ShapeError::Json)?;
     let fields = Fields {
         code,
         public_key,
@@ -295,11 +325,22 @@ fn shape(headers: &HeaderMap, body: &[u8]) -> Result<Shaped, ShapeError> {
         .ok()
         .filter(|bytes| bytes.len() == PROOF_BYTES)
         .ok_or(ShapeError::Proof)?;
+    // Not part of the signed transcript: the port only tells a browser where to look (ADR-577).
+    let approval_port = approval_port
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|port| *port != 0)
+                .ok_or(ShapeError::ApprovalPort)
+        })
+        .transpose()?;
     Ok(Shaped {
         code,
         key,
         mode,
         proof,
+        approval_port,
     })
 }
 
@@ -703,8 +744,9 @@ impl Inner {
         let allow_remote = false;
         let agent_id: String = sqlx::query_scalar(
             "INSERT INTO agents \
-                 (id, tenant_id, display_name, mode, public_key, preset, allow_remote, owner_id) \
-             VALUES (gen_random_uuid(), $1::uuid, $2, $3, $4, $5, $6, $7::uuid) \
+                 (id, tenant_id, display_name, mode, public_key, preset, allow_remote, owner_id, \
+                  approval_port) \
+             VALUES (gen_random_uuid(), $1::uuid, $2, $3, $4, $5, $6, $7::uuid, $8) \
              RETURNING id::text",
         )
         .bind(&tenant_id)
@@ -714,6 +756,7 @@ impl Inner {
         .bind(preset.as_str())
         .bind(allow_remote)
         .bind(&owner_id)
+        .bind(shaped.approval_port.map(i32::from))
         .fetch_one(&mut *tx)
         .await?;
 
@@ -1100,6 +1143,42 @@ mod tests {
         shape_of(&json_headers(), &spaced).unwrap();
     }
 
+    /// The request's fields with `approvalPort` written as `port`, raw JSON text.
+    fn with_port(p: &Parts, port: &str) -> Vec<u8> {
+        let mut text = String::from_utf8(body(&p.code, &p.public_key, "user", &p.proof)).unwrap();
+        assert_eq!(text.pop(), Some('}'));
+        format!("{text},\"approvalPort\":{port}}}").into_bytes()
+    }
+
+    #[test]
+    fn the_approval_port_is_an_optional_integer_from_1_to_65535() {
+        let p = parts();
+        let h = json_headers();
+        let port_of = |b: &[u8]| shape(&h, b).map(|shaped| shaped.approval_port);
+        let without = body(&p.code, &p.public_key, "user", &p.proof);
+        assert_eq!(port_of(&without).unwrap(), None);
+        for port in [1, 8099, 65535] {
+            assert_eq!(
+                port_of(&with_port(&p, &port.to_string())).unwrap(),
+                Some(port)
+            );
+        }
+        for port in [
+            "0", "65536", "70000", "-1", "8099.0", "\"8099\"", "null", "true", "[1]",
+        ] {
+            assert_shape_error(
+                shape_of(&h, &with_port(&p, port)),
+                &ShapeError::ApprovalPort,
+                port,
+            );
+        }
+        assert_shape_error(
+            shape_of(&h, &with_port(&p, "1,\"approvalPort\":2")),
+            &ShapeError::Json,
+            "twice",
+        );
+    }
+
     #[test]
     fn each_field_has_its_own_rule() {
         let p = parts();
@@ -1285,6 +1364,7 @@ mod tests {
             key: public,
             mode,
             proof,
+            approval_port: None,
         };
         let good = sign(&code, Mode::User, server);
         assert!(proof_holds(

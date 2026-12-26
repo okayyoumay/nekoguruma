@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use shared_crypto::PublicKey;
 use shared_crypto::proof::Audience;
 use shared_crypto::registration::{MAX_FIELD_LEN, Preset};
+use shared_proto::DEFAULT_LOCAL_PORT;
 
 use super::origin::ServerOrigin;
 
@@ -54,6 +55,10 @@ pub struct Record {
     pub instruction_key_id: String,
     /// The fingerprint of the agent key, in lowercase hex.
     pub agent_key_fingerprint: String,
+    /// The loopback listener's port sent with the registration (ADR-577); absent in a record
+    /// written before the agent sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_port: Option<u16>,
 }
 
 /// Why a record cannot be read.
@@ -104,6 +109,13 @@ impl Record {
         })
     }
 
+    /// The port the server holds for the agent's loopback listener: the one sent at
+    /// registration, else [`DEFAULT_LOCAL_PORT`], which the server takes for an agent that sent
+    /// none (ADR-577).
+    pub fn registered_local_port(&self) -> u16 {
+        self.approval_port.unwrap_or(DEFAULT_LOCAL_PORT)
+    }
+
     /// The rules every field of a record holds to.
     fn check(&self) -> Result<(), RecordError> {
         if !shared_proto::is_canonical_uuid(&self.agent_id) {
@@ -135,6 +147,9 @@ impl Record {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
             return Err(RecordError::Field("agent_key_fingerprint"));
+        }
+        if self.approval_port == Some(0) {
+            return Err(RecordError::Field("approval_port"));
         }
         Ok(())
     }
@@ -249,6 +264,7 @@ mod tests {
             instruction_key_pem: instruction.to_spki_pem(),
             instruction_key_id: instruction.fingerprint_hex(),
             agent_key_fingerprint: agent.fingerprint_hex(),
+            approval_port: Some(8100),
         }
     }
 
@@ -278,9 +294,9 @@ mod tests {
         }
     }
 
-    /// The record has the fields of ADR-470 and no mode.
+    /// The record has the fields of ADR-470 and ADR-577 and no mode.
     #[test]
-    fn the_record_has_exactly_its_eight_fields() {
+    fn the_record_has_exactly_its_nine_fields() {
         let json = serde_json::to_value(sample()).unwrap();
         let mut names: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
         names.sort();
@@ -290,6 +306,7 @@ mod tests {
                 "agent_id",
                 "agent_key_fingerprint",
                 "allow_remote",
+                "approval_port",
                 "instruction_key_id",
                 "instruction_key_pem",
                 "owner_id",
@@ -297,6 +314,18 @@ mod tests {
                 "server_origin"
             ]
         );
+    }
+
+    #[test]
+    fn a_record_without_a_port_is_read_and_stands_for_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = sample();
+        record.approval_port = None;
+        let path = write(dir.path(), &record);
+        assert!(!fs::read_to_string(&path).unwrap().contains("approval_port"));
+        let read = Record::read(&path).unwrap();
+        assert_eq!(read, record);
+        assert_eq!(read.registered_local_port(), DEFAULT_LOCAL_PORT);
     }
 
     #[test]
@@ -383,7 +412,8 @@ mod tests {
         );
 
         type Break = (&'static str, fn(&mut Record));
-        let breaks: [Break; 7] = [
+        let breaks: [Break; 8] = [
+            ("approval_port", |r| r.approval_port = Some(0)),
             ("agent_id", |r| r.agent_id = r.agent_id.to_uppercase()),
             ("owner_id", |r| r.owner_id.clear()),
             ("preset", |r| r.preset = "other".to_owned()),

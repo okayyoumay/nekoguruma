@@ -474,6 +474,7 @@ fn run_command(args: impl IntoIterator<Item = OsString>, stop: Option<StopFuture
                 installation.server(),
                 installation.lock_dir(),
                 installation.lock_owners(),
+                installation.local_port(),
                 stop,
             ));
             // A key load that a stop interrupted is a blocking task, which dropping the runtime
@@ -707,6 +708,7 @@ fn register(
         server: installation.server().clone(),
         server_key: args.server_key,
         replace: args.replace,
+        local_port: installation.local_port(),
     };
     match agent::registration::register(&request, source) {
         Ok(done) => {
@@ -760,6 +762,7 @@ async fn connect(
     server: &agent::registration::origin::ServerOrigin,
     lock_dir: Option<&Path>,
     lock_owners: &[ngr_library_resolver::TrustedOwner],
+    local_port: u16,
     stop: Option<StopFuture>,
 ) -> u8 {
     use std::io::Write;
@@ -778,7 +781,7 @@ async fn connect(
             }
         },
     };
-    match agent::connect::run(mode, server, lock_dir, lock_owners, stop).await {
+    match agent::connect::run(mode, server, lock_dir, lock_owners, local_port, stop).await {
         Ok(()) => 0,
         Err(error) => failed(
             service,

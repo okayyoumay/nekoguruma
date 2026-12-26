@@ -738,8 +738,9 @@ paths:
         lookup: a `Content-Type` other than `application/json` (parameters allowed; it is 400,
         not 415), a code whose prefix, length or alphabet is wrong, a `publicKey` that is not a
         parsable SPKI PEM, a `proof` that is not standard padded base64 or does not decode to
-        exactly 64 bytes, a `mode` outside the enum, a missing, unknown or duplicate field, a field
-        that is not a string, bytes after the JSON value, or a body that is not a JSON object.
+        exactly 64 bytes, a `mode` outside the enum, a missing, unknown or duplicate field, one of
+        `code`, `publicKey`, `mode` and `proof` that is not a string, an `approvalPort` that is not
+        an integer from 1 to 65535, bytes after the JSON value, or a body that is not a JSON object.
 
         **403** is the one uniform refusal for everything that needs the database or the
         signature check: an unknown, expired, used or revoked code, a key other than the one the
@@ -791,6 +792,14 @@ paths:
                     the registration transcript (the code's hash, the key's fingerprint, the mode
                     and the server key ID) under its own domain tag (`shared-crypto`'s
                     `registration` module)
+                approvalPort:
+                  type: integer
+                  minimum: 1
+                  maximum: 65535
+                  description: |
+                    The port of the agent's loopback listener on its device (5.2, ADR-578). Not
+                    part of the transcript that `proof` signs. The server keeps it and returns it
+                    with an on-site approval token
       responses:
         '201':
           description: Registered
@@ -2333,10 +2342,17 @@ components:
 
     OnSiteApprovalToken:
       type: object
-      required: [token, expiresAt]
+      required: [token, expiresAt, approvalPort]
       properties:
         token: { type: string, description: 'base64 of the signed token envelope (11.1, ADR-562)' }
         expiresAt: { type: string, format: date-time, description: The token is not accepted from this time on }
+        approvalPort:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: |
+            The port of the agent's loopback listener (ADR-578): the one it registered, or 8099
+            when it registered none
 
     OfflinePackage:
       type: object

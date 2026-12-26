@@ -114,6 +114,7 @@ impl Stub {
             server: ServerOrigin::parse(&format!("http://127.0.0.1:{}", self.port)).unwrap(),
             server_key: self.server.public_key().fingerprint(),
             replace,
+            local_port: 8100,
         }
     }
 }
@@ -160,10 +161,13 @@ fn a_registration_is_sent_once_and_stored() {
         Signature::from_bytes(&STANDARD.decode(body["proof"].as_str().unwrap()).unwrap()).unwrap();
     let transcript = RegistrationTranscript::new(&code, &public, Mode::User, request.server_key);
     verify_registration(&public, &transcript, &proof).unwrap();
+    // The port goes beside the signed fields (ADR-578) and into the record.
+    assert_eq!(body["approvalPort"], 8100);
 
     let stored = Record::read(&dir.path().join(RECORD_FILE)).unwrap();
     assert_eq!(stored, done.record);
     assert_eq!(stored.agent_id, AGENT_ID);
+    assert_eq!(stored.approval_port, Some(8100));
     assert_eq!(stored.server_origin, request.server.as_str());
     assert_eq!(
         stored.agent_key_fingerprint,
@@ -366,6 +370,7 @@ fn a_refused_connection_is_exit_3_with_nothing_sent() {
         server: ServerOrigin::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
         server_key: [1; 32],
         replace: false,
+        local_port: 8099,
     };
     let error = run(&request, &existing_key(), &code(), dir.path()).unwrap_err();
     assert_eq!(error.exit_code(), 3);

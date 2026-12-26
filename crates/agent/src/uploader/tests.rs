@@ -72,6 +72,7 @@ impl Rig {
             instruction_key_pem: sim.instruction_key().to_spki_pem(),
             instruction_key_id: String::new(),
             agent_key_fingerprint: key.public_key().fingerprint_hex(),
+            approval_port: None,
         };
         Rig {
             dir,
@@ -1455,6 +1456,7 @@ impl Real {
             instruction_key_pem: instruction_key.to_spki_pem(),
             instruction_key_id: String::new(),
             agent_key_fingerprint: key.public_key().fingerprint_hex(),
+            approval_port: None,
         };
         Real {
             dir,

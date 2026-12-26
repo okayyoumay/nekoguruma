@@ -80,6 +80,7 @@ impl Dirs {
             instruction_key_pem: instruction.to_spki_pem(),
             instruction_key_id: instruction.fingerprint_hex(),
             agent_key_fingerprint: key.public_key().fingerprint_hex(),
+            approval_port: None,
         };
         std::fs::write(
             dir.path().join("registration").join(record::RECORD_FILE),

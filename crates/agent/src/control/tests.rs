@@ -233,6 +233,7 @@ fn record_with(public: &PublicKey, origin: &str, instruction: &PublicKey) -> Rec
         instruction_key_pem: instruction.to_spki_pem(),
         instruction_key_id: instruction.fingerprint_hex(),
         agent_key_fingerprint: public.fingerprint_hex(),
+        approval_port: None,
     }
 }
 
@@ -1929,6 +1930,7 @@ async fn a10_register_during_a_session_exits_3_and_names_the_session() {
             server: ServerOrigin::parse(ORIGIN).unwrap(),
             server_key: shared_crypto::random_32().unwrap(),
             replace,
+            local_port: 8099,
         };
         let code = RegistrationCode::generate().unwrap();
         let error = register_in(

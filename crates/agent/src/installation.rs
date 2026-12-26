@@ -10,7 +10,7 @@
 //! installed. Only a debug build with the runtime location override also trusts the current user
 //! as owner, so tests can use files they own.
 //!
-//! The keys, all strings except `lock_owners`:
+//! The keys, all strings except `lock_owners` and `local_port`:
 //!
 //! | Key | Rule |
 //! |---|---|
@@ -21,10 +21,11 @@
 //! | `startup` | optional: `explicit` or `auto`; `auto` for a device, `explicit` for a user; `explicit` with `device` is refused; logged only, the start-up artifacts act on it (design 6.5) |
 //! | `lock_dir` | optional: an absolute path with no `..` component; the directory of the VCI locks, which must exist when a command resolves it, owned by the system under directories no regular user can change (ADR-532, ADR-535) |
 //! | `lock_owners` | optional: an array of accounts, each a decimal user id on Unix or a SID in text form on Windows; the accounts besides the system and the agent's own that may own a lock file (design 8.8) |
+//! | `local_port` | optional: an integer from 1 to 65535, [`DEFAULT_LOCAL_PORT`] by default, and not `server_url`'s port; the port of the agent's loopback listener (design 5.2), which `register` sends to the server; the listener takes the registered value (ADR-578) |
 //!
 //! An unknown key is refused. The first problem found decides, in this order: the syntax, an
 //! unknown key, then `mode`, `server_url`, `distribution_root_pem`, `profile`, `startup`,
-//! `lock_dir` and `lock_owners`.
+//! `lock_dir`, `lock_owners` and `local_port`.
 //!
 //! The file is read as bytes, at most [`MAX_SIZE`], checked as UTF-8 (a leading byte order mark
 //! is accepted) and parsed to a [`toml::Table`], which is validated by hand: no message repeats
@@ -37,6 +38,7 @@ use std::path::{Path, PathBuf};
 
 use ngr_library_resolver::{Policy, TrustedOwner};
 use shared_crypto::PublicKey;
+use shared_proto::DEFAULT_LOCAL_PORT;
 use worker_host::service::OperatingMode;
 
 use crate::registration::origin::ServerOrigin;
@@ -45,7 +47,7 @@ use crate::registration::origin::ServerOrigin;
 pub const MAX_SIZE: u64 = 64 * 1024;
 
 /// The keys the file may hold.
-const KEYS: [&str; 7] = [
+const KEYS: [&str; 8] = [
     "mode",
     "server_url",
     "distribution_root_pem",
@@ -53,6 +55,7 @@ const KEYS: [&str; 7] = [
     "startup",
     "lock_dir",
     "lock_owners",
+    "local_port",
 ];
 
 /// The longest key name a message repeats.
@@ -100,6 +103,7 @@ pub struct Installation {
     startup: Startup,
     lock_dir: Option<PathBuf>,
     lock_owners: Vec<TrustedOwner>,
+    local_port: u16,
 }
 
 impl Installation {
@@ -138,6 +142,13 @@ impl Installation {
         &self.lock_owners
     }
 
+    /// The file's port for the agent's loopback listener (design 5.2), which `register` sends to
+    /// the server; the listener takes the registered one (ADR-578). Never the port of
+    /// [`Installation::server`].
+    pub fn local_port(&self) -> u16 {
+        self.local_port
+    }
+
     /// Logs what the file decided, without the origin, which goes in `external` with the path
     /// (the origin is the operator's own text, ADR-348 item 6).
     fn log(&self, path: &Path) {
@@ -145,6 +156,7 @@ impl Installation {
             mode = %self.mode,
             profile = self.profile.as_str(),
             startup = self.startup.as_str(),
+            local_port = self.local_port,
             distribution_root_fingerprint = %self.distribution_root.fingerprint_hex(),
             external = %crate::oplog::External(format!(
                 "file {} server {}",
@@ -342,6 +354,7 @@ pub fn parse(bytes: &[u8]) -> Result<Installation, InstallationError> {
     let startup = parse_startup(&table, mode)?;
     let lock_dir = parse_lock_dir(&table)?;
     let lock_owners = parse_lock_owners(&table)?;
+    let local_port = parse_local_port(&table, &server)?;
     Ok(Installation {
         mode,
         server,
@@ -350,6 +363,7 @@ pub fn parse(bytes: &[u8]) -> Result<Installation, InstallationError> {
         startup,
         lock_dir,
         lock_owners,
+        local_port,
     })
 }
 
@@ -496,6 +510,24 @@ fn parse_lock_owners(table: &toml::Table) -> Result<Vec<TrustedOwner>, Installat
             })
         })
         .collect()
+}
+
+fn parse_local_port(table: &toml::Table, server: &ServerOrigin) -> Result<u16, InstallationError> {
+    const KEY: &str = "local_port";
+    let invalid = |rule| InstallationError::Invalid { key: KEY, rule };
+    let port = match table.get(KEY) {
+        None => DEFAULT_LOCAL_PORT,
+        Some(toml::Value::Integer(value)) => u16::try_from(*value)
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| invalid("must be from 1 to 65535"))?,
+        Some(_) => return Err(invalid("must be an integer")),
+    };
+    // The listener and the server are both on this device's loopback address.
+    if port == server.port() {
+        return Err(invalid("must differ from the port of server_url"));
+    }
+    Ok(port)
 }
 
 #[cfg(test)]

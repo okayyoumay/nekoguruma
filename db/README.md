@@ -33,6 +33,9 @@ ADR-558).
 shown as `cancelRequested` (design 5.3, 5.6, ADR-568).
 `migrations/0023_job_delivery_marked.sql` adds `jobs.delivery_marked_at`, the time of the latest
 delivery mark, which no release clears, and backfills it from `delivery_sent_at` (ADR-569).
+`migrations/0024_agent_approval_port.sql` adds `agents.approval_port`, the port of the agent's
+loopback listener as its registration sent it (1 to 65535, ADR-578). It is null for an agent that
+sent none, and the on-site approval token then carries the default, 8099.
 
 ## How migrations are applied
 

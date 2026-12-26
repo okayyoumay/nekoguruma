@@ -38,6 +38,7 @@ struct Record {
     instruction_key_pem: String,
     instruction_key_id: String,
     agent_key_fingerprint: String,
+    approval_port: u64,
 }
 
 impl Record {
@@ -45,7 +46,7 @@ impl Record {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let object = json.as_object().ok_or("not an object")?;
-        assert_eq!(object.len(), 8, "the record has its eight fields: {json}");
+        assert_eq!(object.len(), 9, "the record has its nine fields: {json}");
         let text = |name: &str| {
             json[name]
                 .as_str()
@@ -61,6 +62,7 @@ impl Record {
             instruction_key_pem: text("instruction_key_pem")?,
             instruction_key_id: text("instruction_key_id")?,
             agent_key_fingerprint: text("agent_key_fingerprint")?,
+            approval_port: json["approval_port"].as_u64().ok_or("approval_port")?,
         })
     }
 }
@@ -241,6 +243,12 @@ async fn an_agent_registers_with_a_code_and_stores_the_record() {
     assert!(!record.allow_remote);
     assert_eq!(record.agent_key_fingerprint, fingerprint);
     assert_eq!(record.instruction_key_id, server_key);
+    // The installation file sets no local_port, so the default was sent and stored (ADR-578).
+    assert_eq!(record.approval_port, 8099);
+    assert_eq!(
+        world.sql("SELECT approval_port::text FROM agents").await,
+        "8099"
+    );
     assert_eq!(
         record.server_origin,
         format!("http://127.0.0.1:{}", world.server.addr.port())

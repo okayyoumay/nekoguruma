@@ -380,6 +380,7 @@ fn plant_record(fixture: &Fixture, fingerprint: &str, port: u16) {
         instruction_key_pem: instruction.to_spki_pem(),
         instruction_key_id: instruction.fingerprint_hex(),
         agent_key_fingerprint: fingerprint.to_owned(),
+        approval_port: None,
     };
     let dir = fixture.state.join("registration");
     fs::create_dir_all(&dir).unwrap();

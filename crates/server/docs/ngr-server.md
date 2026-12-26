@@ -475,7 +475,9 @@ answers:
    sending after it can see the connection aborted instead.
 4. `Content-Type` and shape, with no database lookup: 400 unless there is one `Content-Type` of
    `application/json` (parameters allowed), a JSON object with `code`, `publicKey`, `mode` and
-   `proof` exactly once each as strings and no other field, a code of at most 64 characters that
+   `proof` exactly once each as strings, at most one `approvalPort`, an integer from 1 to 65535
+   (the port of the agent's loopback listener, which the proof does not cover, ADR-578), and no
+   other field, a code of at most 64 characters that
    `RegistrationCode::parse` accepts (case, `I`, `L`, `O` and outer whitespace are normalized
    before hashing), a `publicKey` of at most 512 characters that is an SPKI PEM, a `mode` that is
    exactly `user` or `device`, and a `proof` of at most 128 characters that is strict standard
@@ -490,7 +492,8 @@ answers:
    the transaction rolls back. Then a transaction-scoped `pg_advisory_xact_lock` (two-integer
    form, a fixed class and the first four bytes of the key's fingerprint) serialises registrations
    of one key; the key's unrevoked `agents` rows in every tenant are revoked; the agent row is
-   inserted (preset `personal` and remote use off are the values that are signed); the owner's
+   inserted (preset `personal` and remote use off are the values that are signed, and
+   `approval_port` is the request's `approvalPort` or null); the owner's
    `agent_allowed_operators` row is inserted; the agent ID is recorded on the code; the response is
    signed with the instruction key; then the commit. Any failure before the commit rolls back and
    leaves the code redeemable. No `audit_log` row is written.
@@ -941,7 +944,8 @@ also refuses a route mounted any other way.
   approval recorded, no cancel asked for), behind the operator session. One read judges 404 (no such job in the
   tenant), 403 (agent revoked or caller not listed; logged once a minute), 409
   `NOT_AWAITING_APPROVAL` and 503 (the instruction key is not the active one), in that order.
-  Nothing is written. The `onSiteApproved` or `onSiteRefused` audit row is written when the
+  The 200 holds `token`, `expiresAt` and `approvalPort`, the agent's `approval_port` or 8099 when
+  it registered none (ADR-578). Nothing is written. The `onSiteApproved` or `onSiteRefused` audit row is written when the
   agent's `onSiteDecision` event is stored ("The control channel" below, `agent_events.rs`).
 - `PUT /api/v1/documents/{sha256}` (`api/openapi.yaml`; `documents.rs`; ADR-500): stores an IR
   document for the caller's tenant behind the operator session. See "Storing a document" below.

@@ -1,7 +1,7 @@
 # ADR-564: The Agent Holds a Job for On-Site Approval Before It Looks Up the VCI, and Records the Decision Before It Reports It
 
 **Date:** 2026-12-23
-**Status:** Accepted (Decision item 3 amended by ADR-568: a cancel also queues a waiting job; the Consequence that an interrupted actuator test is resumed replaced by ADR-576)
+**Status:** Accepted (Decision item 3 amended by ADR-568: a cancel also queues a waiting job; the Consequence that an interrupted actuator test is resumed replaced by ADR-576; detailed by ADR-578)
 **Affects:** design 5.1, 5.3, 5.6, 6.3, 6.7, 11.1; `api/asyncapi.yaml`; `crates/shared-proto` (`ConfirmationLevel`, `JobInstruction` layout version 4), `crates/server` (`jobs`), `crates/agent` (`intake`, the on-site decisions file, `control`, `deadline`, `connect`), `crates/ngr-oplog` (`utc_seconds`), `crates/agent/docs/`; amends ADR-559 item 4, ADR-560 items 1 and 4, ADR-511 item 2 and ADR-513 items 3 and 14; details ADR-559 and ADR-562
 
 ## Context

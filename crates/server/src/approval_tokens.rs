@@ -7,9 +7,10 @@
 //! allow-list names the caller; 409 `NOT_AWAITING_APPROVAL` unless the job's confirmation level is
 //! `onSiteApproval`, it has not started (`received`, `precheck` or `ready`), its start deadline
 //! has not been reached and no approval is recorded for it; 503 when the
-//! process's instruction key is not the active one. The answer holds the signed envelope and its
-//! expiry, [`LIFETIME_SECS`] after the database's time. Nothing is written: issuing has no audit
-//! row, the decision reported by the agent has.
+//! process's instruction key is not the active one. The answer holds the signed envelope, its
+//! expiry, [`LIFETIME_SECS`] after the database's time, and the port of the agent's loopback
+//! listener, the registered one or [`DEFAULT_LOCAL_PORT`] (ADR-578). Nothing is written: issuing
+//! has no audit row, the decision reported by the agent has.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,7 +22,9 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::json;
-use shared_proto::{APPROVAL_TOKEN_VERSION, AgentId, ApprovalToken, JobId, is_canonical_uuid};
+use shared_proto::{
+    APPROVAL_TOKEN_VERSION, AgentId, ApprovalToken, DEFAULT_LOCAL_PORT, JobId, is_canonical_uuid,
+};
 use sqlx::PgPool;
 
 use crate::db;
@@ -49,14 +52,16 @@ const JOB_SQL: &str = concat!(
     db::active_key!("$4"),
     ", floor(extract(epoch FROM now()))::bigint, \
      to_char(to_timestamp(floor(extract(epoch FROM now())) + $5::float8) AT TIME ZONE 'UTC', \
-         'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+         'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+     a.approval_port \
      FROM jobs j JOIN agents a ON a.id = j.agent_id \
      WHERE j.tenant_id = $1::uuid AND j.id = $3::uuid"
 );
 
 /// What the read returns: the agent, whether the caller is allowed on it, whether the job waits
-/// for on-site approval, whether the key is active, the time and the expiry's text.
-type JobRow = (String, bool, bool, bool, i64, String);
+/// for on-site approval, whether the key is active, the time, the expiry's text and the port the
+/// agent registered.
+type JobRow = (String, bool, bool, bool, i64, String, Option<i32>);
 
 /// Why a request got no token.
 enum Stop {
@@ -114,10 +119,11 @@ impl ApprovalTokens {
     }
 }
 
-/// A token and its expiry, as the answer carries them.
+/// A token, its expiry and the agent's listener port, as the answer carries them.
 struct Issued {
     token: String,
     expires_at: String,
+    approval_port: i32,
 }
 
 impl Inner {
@@ -140,7 +146,7 @@ impl Inner {
             .fetch_optional(&mut *tx)
             .await?;
         // The transaction is dropped, which rolls it back: nothing is written.
-        let Some((agent_id, allowed, awaiting, key_active, now, expires_at)) = row else {
+        let Some((agent_id, allowed, awaiting, key_active, now, expires_at, port)) = row else {
             return Err(Stop::NoSuchJob);
         };
         if !allowed {
@@ -170,6 +176,7 @@ impl Inner {
         Ok(Issued {
             token: STANDARD.encode(sealed),
             expires_at,
+            approval_port: port.unwrap_or(i32::from(DEFAULT_LOCAL_PORT)),
         })
     }
 
@@ -223,8 +230,8 @@ fn unavailable() -> Problem {
     )
 }
 
-/// `POST /api/v1/jobs/{jobId}/on-site-approval-token`: 200 with the token and its expiry. The
-/// request has no body.
+/// `POST /api/v1/jobs/{jobId}/on-site-approval-token`: 200 with the token, its expiry and the
+/// agent's listener port. The request has no body.
 pub async fn issue(
     State(tokens): State<ApprovalTokens>,
     Extension(operator): Extension<SessionOperator>,
@@ -237,7 +244,11 @@ pub async fn issue(
     };
     match inner.run(&operator, job_id).await {
         Ok(issued) => {
-            let body = json!({ "token": issued.token, "expiresAt": issued.expires_at });
+            let body = json!({
+                "token": issued.token,
+                "expiresAt": issued.expires_at,
+                "approvalPort": issued.approval_port,
+            });
             let mut response = (StatusCode::OK, axum::Json(body)).into_response();
             response
                 .headers_mut()

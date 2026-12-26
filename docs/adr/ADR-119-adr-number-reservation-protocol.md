@@ -1,7 +1,7 @@
 # ADR-119: Atomic ADR Number Reservation via `adr-reservation/{NNN}` Branches
 
 **Date:** 2026-07-23 (brought into this repository on 2026-10-08, adapted to its tooling)
-**Status:** Accepted
+**Status:** Accepted (Decision items 1 and 6 and the Consequences on the GitHub MCP server and on the absence of a reservation workflow amended by ADR-577: the branch is created by a workflow that sessions start)
 **Affects:** `docs/adr/` numbering process, `.claude/skills/adr-number-reservation/`, `scripts/check-adr-index.sh`, `.github/workflows/repo-checks.yml`, `.github/workflows/adr-reservation-cleanup.yml`, `CLAUDE.md`
 
 ## Context
@@ -39,6 +39,9 @@ Alternatives considered:
    session git relay rejects for other refs. Ref creation is atomic on the server: a second
    attempt fails with `422 Reference already exists`, and the author then increments and
    retries. Once the branch exists, the number is final and is never renumbered.
+   Update (ADR-577): sessions can no longer create refs through the API, so the branch is
+   created by `.github/workflows/adr-reserve-number.yml`, which a session starts with
+   `scripts/reserve-adr-number.sh`.
 2. **The reservation branch points at `main` and never receives commits.** It is a lock, not a
    workspace, so deleting it later cannot lose any work.
 3. **Reservation branches are deleted once the ADR merges.**
@@ -59,7 +62,8 @@ Alternatives considered:
    catches any path that bypassed the reservation.
 6. The exact procedure (candidate, retry, check after creation, cleanup, the fallback without
    the GitHub MCP server) is packaged in the `adr-number-reservation` skill, which `CLAUDE.md`
-   points to.
+   points to. Update (ADR-577): the fallback applies when the reservation workflow cannot be
+   started.
 
 ## Consequences
 
@@ -69,7 +73,7 @@ Alternatives considered:
 - Sessions cannot delete branches, so an abandoned reservation (an ADR that never merges) leaves
   a branch the cleanup never removes. A person deletes it on GitHub; until then the number stays
   used. The skill says to tell the user when this happens.
-- Reservation needs the GitHub MCP server. Without it, the skill's fallback is max + 1, marked as
+- Reservation needs the GitHub MCP server (since ADR-577: the reservation workflow). Without it, the skill's fallback is max + 1, marked as
   unreserved in the PR, with a mandatory check before merge and the CI backstop.
 - The check after creation costs one fetch per reservation. It narrows the race to the short
   window between that fetch and the ADR file being written; with the CI backstop, no duplicate
@@ -77,7 +81,9 @@ Alternatives considered:
 - `adr-reservation/*` branches appear in the branch list while ADRs are in flight. They carry no
   commits and are short-lived; CI does not run on them.
 - Unlike the predecessor repository, this repository has no workflow that reserves a number
-  without an agent; a person reserves one by creating the branch in the GitHub UI. The
+  without an agent; a person reserves one by creating the branch in the GitHub UI. Update
+  (ADR-577): `adr-reserve-number.yml` now reserves for sessions and people alike, and the skill
+  calls it instead of implementing the procedure. The
   predecessor's version of this ADR therefore had a duty this one does not: keeping that
   workflow and the skill in sync. ADR-155's Status line and its Decision items 4 and 6 relax that
   duty (same pull request instead of same commit). Here only the skill implements the

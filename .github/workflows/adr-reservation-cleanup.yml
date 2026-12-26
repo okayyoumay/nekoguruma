@@ -1,7 +1,8 @@
 name: ADR reservation cleanup
 
 # adr-reservation/{NNN} branches are ADR number reservations created through
-# the GitHub API by sessions that cannot delete branches themselves
+# the GitHub API by adr-reserve-number.yml, which sessions start because they
+# cannot create or delete branches themselves
 # (.claude/skills/adr-number-reservation/SKILL.md). Once the ADR file is on
 # main the reservation has served its purpose, so delete it.
 

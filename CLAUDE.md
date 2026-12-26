@@ -101,7 +101,8 @@ without behaviour change need none.
 
 **Numbering:** reserve the number before writing it anywhere. Parallel sessions that compute
 "max + 1" pick the same number, and the duplicate merges silently because the slugs differ. Use
-the `adr-number-reservation` skill (it creates `adr-reservation/{NNN}` via the GitHub API).
+the `adr-number-reservation` skill (`scripts/reserve-adr-number.sh` starts a workflow that creates
+`adr-reservation/{NNN}` through the GitHub API, ADR-577).
 `scripts/check-adr-index.sh` (CI) fails on duplicate numbers or `INDEX.md` drift.
 
 **Index conflicts:** two pull requests that each add an ADR both append to the end of

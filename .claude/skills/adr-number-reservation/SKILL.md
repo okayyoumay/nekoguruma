@@ -1,11 +1,12 @@
 ---
 name: adr-number-reservation
-description: Atomically reserve a unique ADR number before writing any ADR in nekoguruma by creating the adr-reservation/{NNN} branch with the GitHub MCP create_branch tool (422 on collision means taken, so increment and retry). Use BEFORE creating an ADR file, adding its INDEX.md row, or writing its number into code or docs, including ADRs that supersede or amend earlier ones.
+description: Atomically reserve a unique ADR number before writing any ADR in nekoguruma by running scripts/reserve-adr-number.sh, which starts the adr-reserve-number workflow that creates the adr-reservation/{NNN} branch (422 on collision means taken, so it takes the next). Use BEFORE creating an ADR file, adding its INDEX.md row, or writing its number into code or docs, including ADRs that supersede or amend earlier ones.
 ---
 
 # ADR number reservation
 
-The design and its alternatives are recorded in ADR-119.
+The design and its alternatives are recorded in ADR-119; ADR-577
+moves the branch creation into a workflow.
 
 Two parallel sessions computing "max + 1 over `docs/adr/`" pick the same
 number, and the duplicate merges silently: the files have different slugs, so
@@ -13,31 +14,31 @@ git never conflicts on them. ADR numbers are cited from code and documents,
 so a merged duplicate cannot simply be renumbered. The number has to be
 exclusive before it is first written down.
 
-## Step 1: compute the candidate
+## Step 1: reserve the number
 
-Take the maximum of these two, then add 1:
+Sessions cannot create refs through the GitHub API (the session proxy
+refuses the write with 403) or push any branch but their own, so the
+reservation runs in a workflow (ADR-577):
 
-- the highest `ADR-{NNN}-*.md` on `origin/main` (run `git fetch origin main`
-  first; your working tree may be stale);
-- the highest existing `adr-reservation/{NNN}` branch
-  (`git ls-remote --heads origin 'adr-reservation/*'`, or the GitHub MCP
-  `list_branches` tool).
+```sh
+scripts/reserve-adr-number.sh
+```
 
-## Step 2: reserve it atomically
+The script starts `.github/workflows/adr-reserve-number.yml` on `main` with a
+holder label unique to this request, waits for the run named after that
+label (up to five minutes) and prints the reserved number. The workflow does
+what ADR-119 describes: it takes the maximum of the highest
+`docs/adr/ADR-{NNN}-*.md` on `main` and the highest `adr-reservation/{NNN}`
+branch, adds 1, creates `adr-reservation/{NNN}` from `main` through the REST
+API, takes the next number on `422 Reference already exists`, and after a
+successful create checks `main` again for an `ADR-{NNN}-*.md` that merged in
+between.
 
-Create the reservation branch through the GitHub API, never with `git push`
-(the session git relay only accepts the session's own branch):
-
-- `mcp__github__create_branch` with owner `okayyoumay`, repo `nekoguruma`,
-  `branch: adr-reservation/{NNN}`, `from_branch: main`.
-- Success: the number is yours.
-- `422 Reference already exists`: another session holds it. Increment and
-  retry.
-
-Right after a successful create, fetch `origin/main` again and confirm no
-`docs/adr/ADR-{NNN}-*.md` exists there. The two reads in Step 1 are not
-atomic, so an ADR may have merged in between. If the file exists, do not use
-the number; recompute and retry.
+- Exit 0: the printed number is yours.
+- Exit 1: the run failed, timed out or named no number. The script prints the
+  run's address. Look at the run before trying again: a run that created the
+  branch and then failed has still used the number.
+- Exit 2: the workflow could not be started. Use the fallback below.
 
 Rules:
 
@@ -45,8 +46,10 @@ Rules:
   zero-padded, until ADR-999).
 - Never commit to the reservation branch; it is only a lock.
 - One reservation per ADR.
+- A person can reserve a number from the Actions tab ("ADR number
+  reservation", Run workflow); the run's summary names the number.
 
-## Step 3: write the ADR
+## Step 2: write the ADR
 
 Create `docs/adr/ADR-{NNN}-{short-slug}.md` from `docs/adr/TEMPLATE.md`, add
 the `INDEX.md` row in numeric order and the theme-section entry (its own
@@ -66,12 +69,12 @@ sides' lines in numeric order, then run `scripts/check-adr-index.sh`.
   delete `adr-reservation/{NNN}` on GitHub. Until then the number stays
   used; never reuse a number you did not reserve yourself.
 
-## Fallback: GitHub MCP unavailable
+## Fallback: the workflow cannot be started
 
-Retry the tool once (ToolSearch can wait for a reconnecting server). If it is
-still unavailable and the work must go ahead:
+Run the script once more. If it still exits 2 and the work must go ahead:
 
-1. take max + 1 from a fresh `origin/main` fetch;
+1. take max + 1 from a fresh `origin/main` fetch and
+   `git ls-remote --heads origin 'adr-reservation/*'`;
 2. say prominently in the PR body that the number is UNRESERVED;
 3. just before merge, fetch `origin/main` and list `adr-reservation/*`
    again; if the number was taken, renumber within your own diff.

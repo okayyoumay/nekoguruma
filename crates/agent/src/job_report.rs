@@ -375,6 +375,15 @@ pub fn cancelled_in_section() -> JobState {
     }
 }
 
+/// How an actuator test ends that was interrupted after it began (ADR-576): it is not run
+/// again, and what it had taken control of may not have been returned to the ECU.
+pub fn actuator_test_interrupted() -> JobState {
+    JobState::NeedsOnSiteRecovery {
+        detail: "an actuator test was interrupted; outputs may still be under tester control"
+            .to_owned(),
+    }
+}
+
 /// How a job ends when a check refuses it before its run, as the journal stands (ADR-513 item 7):
 /// a job that has not begun is `preconditionFailed` with `code`; a begun one whose journal is
 /// clean, `failed` with it; a decided or unreadable journal gives its own ending; a resumable

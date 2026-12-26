@@ -1,7 +1,7 @@
 # ADR-566: The Web UI Is TypeScript and Lit, Served From a Configured Directory Under a Strict CSP
 
 **Date:** 2026-12-24
-**Status:** Accepted (Decision item 7 extended by ADR-572: the server for the browser tests also runs a real agent with the simulators)
+**Status:** Accepted (Decision item 7 extended by ADR-572: the server for the browser tests also runs a real agent with the simulators; Decision item 5 amended by ADR-582: the policy also allows connections to any port of `127.0.0.1`)
 **Affects:** design 9.6, `web/`, `crates/server` (`[ui] dir`, `docs/ngr-server.md`), `crates/ngr-server-harness` (`ngr-e2e-server`), `.claude/rules/web-ui.md`, `.github/workflows/ci.yml` (`web-e2e`), `.github/dependabot.yml`; details ADR-490 and ADR-506
 
 ## Context

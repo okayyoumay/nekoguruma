@@ -53,10 +53,10 @@ export default defineConfig({
     // The line the program prints once the agent is online with the simulated VCI. There is no
     // `url` beside it: Playwright takes whichever of the two comes first.
     wait: { stdout: /NGR_E2E_READY/ },
-    // Above the program's own bounded waits before that line, which add up to 545 s (the
-    // database, the server, its two commands, the login and two documents, the agent's two commands
+    // Above the program's own bounded waits before that line, which add up to 605 s (the
+    // database, the server, its two commands, the login and three documents, the agent's two commands
     // and its connection), so that a hang fails with the program's message.
-    timeout: 600_000,
+    timeout: 660_000,
     stdout: 'pipe',
     // Lets the program stop the processes it started; the default kills it outright.
     // Above the program's longest stop: 90 s for the agent, then 30 s for the server, then the

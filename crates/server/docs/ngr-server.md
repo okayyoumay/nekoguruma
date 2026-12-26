@@ -553,13 +553,15 @@ included, carries:
 
 ```text
 Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self';
-    font-src 'self'; connect-src 'self'; manifest-src 'self'; media-src 'self'; base-uri 'none';
-    form-action 'self'; frame-ancestors 'none'
+    font-src 'self'; connect-src 'self' http://127.0.0.1:*; manifest-src 'self';
+    media-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
 X-Content-Type-Options: nosniff
 Referrer-Policy: no-referrer
 ```
 
-(the policy is one header line). A file also carries `Cache-Control: no-cache`; the problem
+(the policy is one header line). Beside the server's own origin, `connect-src` allows every port
+of `127.0.0.1`, for the on-site approval the page hands to the agent's listener on the browser's
+device (ADR-582): each agent registers its own port. A file also carries `Cache-Control: no-cache`; the problem
 documents carry `no-store` as everywhere. Inline scripts and styles do not run, so the UI's
 build must emit them as files. The request guard below covers the UI's paths like every other,
 and it answers before the handler: its 307, 421, 400 and 403 answers carry

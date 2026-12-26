@@ -1,7 +1,7 @@
 # ADR-575: The Browser Tests Cancel a Job That a Stored Waiting Document Keeps Running
 
 **Date:** 2026-12-25
-**Status:** Accepted
+**Status:** Accepted (Decision item 3 extended by ADR-582: 605 seconds of bounded waits and 660 for Playwright, for a third document)
 **Affects:** `crates/ngr-server-harness` (`ngr-e2e-server`), `crates/j2534-0404-service/tests/common/sim_worker.rs`, `web/` (`playwright.config.ts`, `e2e/jobs.spec.ts`), design 13.4; extends ADR-572 items 3 and 4
 
 ## Context

@@ -555,21 +555,22 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-563](ADR-563-a-failed-object-server-answer-keeps-its-error-code-and-request-id.md) | A Failed Object-Server Answer Keeps Its Error Code and Request ID | Accepted | `crates/server` (`storage`, `storage/s3`), `crates/server/docs/ngr-server.md`; revises ADR-492 items 9 and 10 |
 | [ADR-564](ADR-564-agent-on-site-approval-hold.md) | The Agent Holds a Job for On-Site Approval Before It Looks Up the VCI, and Records the Decision Before It Reports It | Accepted (Decision item 3 amended by ADR-568: a cancel also queues a waiting job; the Consequence that an interrupted actuator test is resumed replaced by ADR-576; detailed by ADR-578 and ADR-579) | design 5.1, 5.3, 5.6, 6.3, 6.7, 11.1, `api/asyncapi.yaml`, `crates/shared-proto`, `crates/server` (`jobs`), `crates/agent`, `crates/ngr-oplog`; amends ADR-559 item 4, ADR-560 items 1 and 4, ADR-511 item 2 and ADR-513 items 3 and 14; details ADR-559 and ADR-562 |
 | [ADR-565](ADR-565-an-actuator-test-may-not-carry-a-flash-plan.md) | An Actuator Test May Not Carry a Flash Plan | Accepted | design 5.1, `crates/diag-frontend`, `crates/diag-ir`; details ADR-558 item 2 |
-| [ADR-566](ADR-566-the-web-ui-is-typescript-and-lit-served-from-a-configured-directory-under-a-strict-csp.md) | The Web UI Is TypeScript and Lit, Served From a Configured Directory Under a Strict CSP | Accepted (Decision item 7 extended by ADR-572) | design 9.6, `web/`, `crates/server`, `crates/ngr-server-harness`, `.claude/rules/web-ui.md`, `ci.yml`; details ADR-490, ADR-506 |
+| [ADR-566](ADR-566-the-web-ui-is-typescript-and-lit-served-from-a-configured-directory-under-a-strict-csp.md) | The Web UI Is TypeScript and Lit, Served From a Configured Directory Under a Strict CSP | Accepted (Decision item 7 extended by ADR-572; Decision item 5 amended by ADR-582) | design 9.6, `web/`, `crates/server`, `crates/ngr-server-harness`, `.claude/rules/web-ui.md`, `ci.yml`; details ADR-490, ADR-506 |
 | [ADR-567](ADR-567-reading-a-job-back.md) | A Job Is Read Back by the Operators Its Agent Lists, and a Replay Follows the Same Rule | Accepted | design 6.8, `api/openapi.yaml`, `crates/server`; revises ADR-477 |
 | [ADR-568](ADR-568-an-operator-cancels-a-job.md) | An Operator Cancels a Job Through the Server, and the Agent's Report Ends a Delivered One | Accepted (Decision items 1, 3 and 9 amended by ADR-569: permission, repeats, reopened jobs and live-run cancels; item 9 amended by ADR-576: a begun actuator test that is served again does not end `cancelled`) | design 5.3, 5.6, `api/`, `crates/agent` (`intake`, `control`, `job_report`), `crates/server`; amends ADR-461, ADR-475, ADR-511, ADR-513, ADR-564; relies on ADR-330, ADR-337, ADR-504, ADR-567 |
 | [ADR-569](ADR-569-a-job-frame-follows-its-committed-mark-so-a-cancel-ends-only-what-was-never-held.md) | A Job Frame Follows Its Committed Mark, and a Cancel Ends Only What the Agent Cannot Hold | Accepted | design 5.3, 5.6, 6.3, 6.8, 8.8, `db/`, `api/`, `crates/server`, `crates/agent`; amends ADR-475, ADR-476, ADR-481, ADR-520, ADR-562, ADR-568 |
 | [ADR-570](ADR-570-listing-a-tenants-ir-documents.md) | Listing a Tenant's IR Documents | Accepted | design 6.8, 8.2.6; `api/openapi.yaml`, `crates/server`; extends ADR-500 |
 | [ADR-571](ADR-571-reading-a-jobs-result.md) | A Job's Result Is the Current Generation's Uploaded Object, Read Under the Job's Rule and Verified Before It Is Sent | Accepted | design 6.8, `api/openapi.yaml`, `crates/server` |
-| [ADR-572](ADR-572-the-browser-tests-server-runs-a-real-agent-with-the-simulators.md) | The Browser Tests' Server Runs a Real Agent With the Simulators | Accepted (Decision items 3 and 4 extended by ADR-575) | design 13.4, `crates/ngr-server-harness`, `crates/server/tests`, `web/`, `ci.yml`; extends ADR-566 item 7 and ADR-514 |
+| [ADR-572](ADR-572-the-browser-tests-server-runs-a-real-agent-with-the-simulators.md) | The Browser Tests' Server Runs a Real Agent With the Simulators | Accepted (Decision items 3 and 4 extended by ADR-575; Decision items 1 and 4 extended by ADR-582) | design 13.4, `crates/ngr-server-harness`, `crates/server/tests`, `web/`, `ci.yml`; extends ADR-566 item 7 and ADR-514 |
 | [ADR-573](ADR-573-the-job-screens-poll-with-an-idle-stop-and-keep-the-job-in-the-url-fragment.md) | The Job Screens Poll With an Idle Stop, Keep the Job ID in the URL Fragment and Show a Result as Its Values | Accepted | design 9.6, 13.4, `web/` |
 | [ADR-574](ADR-574-io-control-items-are-declared-in-their-own-table-and-carry-a-time-limit.md) | IO Control Items Are Declared in Their Own Table and Carry a Time Limit | Accepted | `diag-ir` schema 24, `diag-frontend` `io_controls.csv` and Starlark subset, design 8.2.2; ADR-295 |
-| [ADR-575](ADR-575-the-browser-tests-cancel-a-job-that-a-stored-waiting-document-keeps-running.md) | The Browser Tests Cancel a Job That a Stored Waiting Document Keeps Running | Accepted | design 13.4, `crates/ngr-server-harness`, `web/`; extends ADR-572 |
+| [ADR-575](ADR-575-the-browser-tests-cancel-a-job-that-a-stored-waiting-document-keeps-running.md) | The Browser Tests Cancel a Job That a Stored Waiting Document Keeps Running | Accepted (Decision item 3 extended by ADR-582) | design 13.4, `crates/ngr-server-harness`, `web/`; extends ADR-572 |
 | [ADR-576](ADR-576-the-agent-compares-a-jobs-kind-with-its-programs-actuator-test-mark-and-ends-an-interrupted-actuator-test-on-site.md) | The Agent Compares a Job's Kind With Its Program's Actuator-Test Mark and Ends an Interrupted Actuator Test on Site | Accepted | design 5.1, 5.3, 5.5, 5.6, 6.8, 8.2.5, `crates/agent`; details ADR-558, amends ADR-513, ADR-560, ADR-564 and ADR-568 |
 | [ADR-577](ADR-577-a-workflow-creates-the-adr-reservation-branch.md) | A Workflow Creates the ADR Reservation Branch | Accepted | `adr-reserve-number.yml`, `scripts/reserve-adr-number.sh`, `adr-number-reservation` skill; amends ADR-119 items 1, 4 and 6 |
 | [ADR-578](ADR-578-the-loopback-listeners-port-is-one-installation-key-sent-at-registration.md) | The Loopback Listener's Port Is One Installation Key, Sent at Registration and Returned With the Approval Token | Accepted (detailed by ADR-579) | design 5.2, 6.3, 6.4, 6.7, `api/openapi.yaml`, `db/migrations`, `crates/shared-proto`, `crates/agent`, `crates/server`; details ADR-463, ADR-559 and ADR-564 |
 | [ADR-579](ADR-579-the-on-site-approval-listener-is-open-only-while-a-job-can-be-decided.md) | The On-Site Approval Listener Is Open Only While a Job Can Be Decided, and Answers One Route | Accepted | design 5.2, 5.7.1, 6.3, 6.8, 12, 16.3; `api/asyncapi.yaml`, `crates/agent`, `crates/ngr-server-harness`; amends ADR-559 item 2 and details ADR-564 and ADR-578; relies on ADR-580 |
 | [ADR-580](ADR-580-the-on-site-approval-token-names-the-decision.md) | The On-Site Approval Token Names the Decision | Accepted | design 6.3, 6.8, 11.1, `docs/glossary.md`, `api/openapi.yaml`, `crates/shared-proto`, `crates/server`, `crates/agent`; amends ADR-562 |
+| [ADR-582](ADR-582-the-page-sends-on-site-approval-to-the-agent-and-resends-while-the-job-waits.md) | The Page Sends On-Site Approval to the Agent, and Resends While the Job Waits | Accepted | design 6.3, 9.6, 16.3, `web/`, `crates/server`, `crates/ngr-server-harness`; amends ADR-566 item 5; uses ADR-559, ADR-579 and ADR-580 |
 
 ## Status Legend
 
@@ -921,7 +922,7 @@ the predecessor repository these ADRs came from.
 - ADR-555 (item 2 superseded by ADR-561, which also raises item 1's level to `debug`)
 - ADR-561
 - ADR-563
-- ADR-566 (Decision item 7 extended by ADR-572)
+- ADR-566 (Decision item 7 extended by ADR-572; Decision item 5 amended by ADR-582)
 - ADR-570
 - ADR-573
 
@@ -1011,8 +1012,8 @@ the predecessor repository these ADRs came from.
 - ADR-542
 - ADR-554
 - ADR-556
-- ADR-572 (Decision items 3 and 4 extended by ADR-575)
-- ADR-575
+- ADR-572 (Decision items 3 and 4 extended by ADR-575; Decision items 1 and 4 extended by ADR-582)
+- ADR-575 (Decision item 3 extended by ADR-582)
 - ADR-577
 
 ### Timestamps / Clock
@@ -1270,3 +1271,4 @@ the predecessor repository these ADRs came from.
 - ADR-578 (detailed by ADR-579)
 - ADR-579
 - ADR-580
+- ADR-582

@@ -115,7 +115,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-116](ADR-116-txflagraw-iso-22900-2-d21-layout.md) | `TxFlagRaw` Is the ISO 22900-2 D.2.1 Byte-Array Layout, Not a Native J2534 `TxFlags` u32 | Accepted | `j2534-0404-service` rpc_primitive, `vci-service-interface` proto, bindings |
 | [ADR-117](ADR-117-pdu-copst-idle-vs-waiting.md) | `PDU_COPST_IDLE` vs. `PDU_COPST_WAITING` — `CopEntry` Dispatch Tracking (Supersedes ADR-021) | Accepted (A2-24 SubscribeEvent gap closed by ADR-118) | `j2534-0404-service` service, events, rpc_primitive |
 | [ADR-118](ADR-118-cyclic-cop-status-events.md) | Cyclic CoptSendrecv Status Events — EXECUTING/WAITING on Every Cycle Boundary | Accepted | `j2534-0404-service` events, service, rpc_primitive |
-| [ADR-119](ADR-119-adr-number-reservation-protocol.md) | Atomic ADR Number Reservation via `adr-reservation/{NNN}` Branches | Accepted | `docs/adr/` numbering, `adr-number-reservation` skill, `scripts/check-adr-index.sh`, `adr-reservation-cleanup.yml` |
+| [ADR-119](ADR-119-adr-number-reservation-protocol.md) | Atomic ADR Number Reservation via `adr-reservation/{NNN}` Branches | Accepted (items 1, 4 and 6 amended by ADR-577: a workflow creates the branch) | `docs/adr/` numbering, `adr-number-reservation` skill, `scripts/check-adr-index.sh`, `adr-reservation-cleanup.yml` |
 | [ADR-120](ADR-120-synthetic-timestamp-clock-unification.md) | `j2534-0404-service` Synthetic Timestamps Move to a Single Boot-Relative Microsecond Clock (ISO 22900-2 §9.1.6.1) | Accepted | `j2534-0404-service` events, rpc_primitive, rpc_module, service |
 | [ADR-121](ADR-121-isotp-tx-n-wftmax-enforcement.md) | Software ISO-TP TX Driver Enforces N_WFTmax (`CP_CanMaxNumWaitFrames`) | **Superseded by ADR-124** | `j2534-0404-service` service, events, rpc_primitive |
 | [ADR-122](ADR-122-remove-zero-mask-pass-all-flow-control-filter.md) | Remove the Zero-Mask Pass-All FLOW_CONTROL_FILTER Fallback on ISO15765 Channels (amends ADR-039, ADR-048) | Accepted | `j2534-0404-service` service, rpc_link, rpc_misc |
@@ -566,6 +566,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-574](ADR-574-io-control-items-are-declared-in-their-own-table-and-carry-a-time-limit.md) | IO Control Items Are Declared in Their Own Table and Carry a Time Limit | Accepted | `diag-ir` schema 24, `diag-frontend` `io_controls.csv` and Starlark subset, design 8.2.2; ADR-295 |
 | [ADR-575](ADR-575-the-browser-tests-cancel-a-job-that-a-stored-waiting-document-keeps-running.md) | The Browser Tests Cancel a Job That a Stored Waiting Document Keeps Running | Accepted | design 13.4, `crates/ngr-server-harness`, `web/`; extends ADR-572 |
 | [ADR-576](ADR-576-the-agent-compares-a-jobs-kind-with-its-programs-actuator-test-mark-and-ends-an-interrupted-actuator-test-on-site.md) | The Agent Compares a Job's Kind With Its Program's Actuator-Test Mark and Ends an Interrupted Actuator Test on Site | Accepted | design 5.1, 5.3, 5.5, 5.6, 6.8, 8.2.5, `crates/agent`; details ADR-558, amends ADR-513, ADR-560, ADR-564 and ADR-568 |
+| [ADR-577](ADR-577-a-workflow-creates-the-adr-reservation-branch.md) | A Workflow Creates the ADR Reservation Branch | Accepted | `adr-reserve-number.yml`, `scripts/reserve-adr-number.sh`, `adr-number-reservation` skill; amends ADR-119 items 1, 4 and 6 |
 
 ## Status Legend
 
@@ -948,7 +949,7 @@ the predecessor repository these ADRs came from.
 - ADR-519
 
 ### Development Tooling & CI
-- ADR-119
+- ADR-119 (the reservation branch is created by a workflow, ADR-577)
 - ADR-149
 - ADR-155
 - ADR-163
@@ -1009,6 +1010,7 @@ the predecessor repository these ADRs came from.
 - ADR-556
 - ADR-572 (Decision items 3 and 4 extended by ADR-575)
 - ADR-575
+- ADR-577
 
 ### Timestamps / Clock
 - ADR-057 (amended by ADR-102)

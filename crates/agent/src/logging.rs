@@ -402,32 +402,9 @@ pub fn default_dir() -> Result<PathBuf, NoFile> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
     use super::*;
-
-    /// A writer that keeps what is written, standing in for stderr.
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for Captured {
-        type Writer = Captured;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
+    // A writer that keeps what is written, standing in for stderr.
+    use crate::test_log::Log as Captured;
 
     fn key() -> JobKey {
         JobKey {
@@ -454,7 +431,7 @@ mod tests {
             tracing::warn!(target: "agent::runner", pc = 7_u32, "could not close the link");
             tracing::debug!(target: "agent::runner", "not at the default level");
         });
-        let text = String::from_utf8(stderr.0.lock().unwrap().clone()).unwrap();
+        let text = stderr.text();
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(
             text.contains(
@@ -502,7 +479,7 @@ mod tests {
             subscriber(DEFAULT_LEVEL, Some(stderr.clone()), external, None),
             || warn_no_file(&no_file),
         );
-        let text = String::from_utf8(stderr.0.lock().unwrap().clone()).unwrap();
+        let text = stderr.text();
         assert!(
             text.contains("logging to stderr only error=\"no slot in the log directory: "),
             "{text}"
@@ -541,7 +518,7 @@ mod tests {
             let _job = job_span(&key(), "bench VCI").entered();
             tracing::warn!(external = "vendor text", "a worker said something");
         });
-        let text = String::from_utf8(stderr.0.lock().unwrap().clone()).unwrap();
+        let text = stderr.text();
         assert!(
             !text.contains("bench") && !text.contains("vendor"),
             "{text}"
@@ -562,7 +539,7 @@ mod tests {
 
     /// The text `stderr` holds.
     fn text(stderr: &Captured) -> String {
-        String::from_utf8(stderr.0.lock().unwrap().clone()).unwrap()
+        stderr.text()
     }
 
     /// A configuration file `contents` in a fresh directory, owned by the user the test runs as

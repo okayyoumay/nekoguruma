@@ -325,13 +325,15 @@ const FAKE_JOB_URL = `**/api/v1/jobs/${FAKE_JOB}`;
 interface FakeState {
   state: string;
   failure?: { code: string };
+  confirmation?: { level: string };
 }
 
-const fakeJob = ({ state, failure }: FakeState) => ({
+const fakeJob = ({ state, failure, confirmation }: FakeState) => ({
   jobId: FAKE_JOB,
   kind: 'acquire',
   state,
   failure,
+  confirmation,
 });
 
 /** Answers every read of the fake job with what `current` then says. */
@@ -697,12 +699,12 @@ interface Sends {
 /**
  * Shows the view of a job that waits for on-site approval, both the server's token route and the
  * agent's listener faked: the n-th token says its decision and n, and `listener` answers each
- * request to the agent, undefined for none.
+ * request to the agent, undefined for none and `'never'` to leave it unanswered.
  */
 async function openFakeApproval(
   page: Page,
   current: () => FakeState,
-  listener: (token: string) => { status: number; code?: string } | undefined,
+  listener: (token: string) => { status: number; code?: string } | 'never' | undefined,
 ): Promise<Sends> {
   const sends: Sends = { asked: [], sent: [] };
   await page.route(FAKE_JOB_URL, (route) =>
@@ -727,6 +729,7 @@ async function openFakeApproval(
       const { token } = route.request().postDataJSON() as { token: string };
       sends.sent.push(token);
       const answer = listener(token);
+      if (answer === 'never') return;
       if (answer === undefined) {
         await route.abort('connectionrefused');
         return;
@@ -751,6 +754,8 @@ async function openFakeApproval(
 }
 
 const approvalStatus = (page: Page) => page.locator('ngr-on-site-approval').getByRole('status');
+const approvalAlert = (page: Page) => page.locator('ngr-on-site-approval').getByRole('alert');
+const EARLIER_MAY_STAND = 'an earlier decision may already stand';
 
 test('a decision is sent again until the agent takes it, with a new token for an expired one', async ({
   page,
@@ -858,15 +863,211 @@ test('sending stops after 15 minutes without input until a choice is made again'
   await approveButton(page).click();
   await expect.poll(() => sends.sent.length).toBeGreaterThan(0);
 
+  const reads = countJobReads(page);
   await page.clock.fastForward('16:00');
   await expect(approvalStatus(page)).toHaveText(
     'Sending stopped after 15 minutes without input. Choose again.',
   );
+  await expect(resumeButton(page)).toBeVisible();
+  await roundTrip(page);
   const stopped = sends.sent.length;
+  const readBefore = reads();
   await passTime(page);
   expect(sends.sent).toHaveLength(stopped);
+  expect(reads()).toBe(readBefore);
 
   await approveButton(page).click();
   await expect.poll(() => sends.sent.length).toBeGreaterThan(stopped);
   expect(sends.asked).toEqual(['approve', 'approve']);
+  // The server's outcome is read again too.
+  await expect.poll(reads).toBeGreaterThan(readBefore);
+  await expect(resumeButton(page)).toHaveCount(0);
 });
+
+test('a new token refused as expired at once ends the attempts and names the clock', async ({
+  page,
+}) => {
+  const first = [undefined];
+  await page.clock.install();
+  const sends = await openFakeApproval(
+    page,
+    () => ({ state: 'ready' }),
+    () => (first.length > 0 ? first.shift() : { status: 403, code: 'TOKEN_EXPIRED' }),
+  );
+
+  await approveButton(page).click();
+  await expect.poll(() => sends.sent.length).toBe(1);
+  await passTime(page);
+
+  await expect(approvalAlert(page)).toContainText('this device’s clock may be wrong');
+  expect(sends.asked).toEqual(['approve', 'approve']);
+  expect(sends.sent).toEqual(['approve-1', 'approve-1', 'approve-2']);
+});
+
+test('a request the agent leaves unanswered is given up after 10 seconds and sent again', async ({
+  page,
+}) => {
+  await page.clock.install();
+  const sends = await openFakeApproval(
+    page,
+    () => ({ state: 'ready' }),
+    () => 'never',
+  );
+  await approveButton(page).click();
+  await expect.poll(() => sends.sent.length).toBe(1);
+
+  await page.clock.runFor(8_000);
+  await roundTrip(page);
+  expect(sends.sent).toHaveLength(1);
+  await page.clock.runFor(2_500);
+  await expect(approvalStatus(page)).toContainText('not accepting it yet');
+  await page.clock.runFor(2_500);
+  await expect.poll(() => sends.sent).toEqual(['approve-1', 'approve-1']);
+});
+
+test('a hidden page ends the request on its way and sends nothing until shown', async ({
+  page,
+}) => {
+  let answer: 'never' | { status: number; code: string } = 'never';
+  await page.clock.install();
+  const sends = await openFakeApproval(
+    page,
+    () => ({ state: 'ready' }),
+    () => answer,
+  );
+  const ended: string[] = [];
+  page.on('requestfailed', (request) => {
+    if (request.url().endsWith('/on-site-decision')) ended.push(request.method());
+  });
+  await approveButton(page).click();
+  await expect.poll(() => sends.sent.length).toBe(1);
+
+  await setVisibility(page, 'hidden');
+  await expect.poll(() => ended).toEqual(['POST']);
+  await passTime(page);
+  expect(sends.sent).toHaveLength(1);
+
+  // The agent may have taken what the page stopped waiting for.
+  answer = { status: 409, code: 'NOT_WAITING' };
+  await setVisibility(page, 'visible');
+  await expect.poll(() => sends.sent).toEqual(['approve-1', 'approve-1']);
+  await expect(approvalStatus(page)).toContainText(EARLIER_MAY_STAND);
+});
+
+const MAY_BE_TAKEN = [
+  { first: 'taken', listener: { status: 204 } },
+  { first: 'still on its way', listener: 'never' as const },
+];
+
+for (const { first, listener } of MAY_BE_TAKEN) {
+  test(`a choice changed after one ${first} says that the earlier may stand`, async ({ page }) => {
+    const answers = [listener];
+    const sends = await openFakeApproval(
+      page,
+      () => ({ state: 'ready' }),
+      () => answers.shift() ?? { status: 409, code: 'NOT_WAITING' },
+    );
+    await approveButton(page).click();
+    await expect.poll(() => sends.sent.length).toBe(1);
+    if (first === 'taken') await expect(approvalStatus(page)).toContainText('Approval sent');
+
+    await refuseButton(page).click();
+
+    await expect(approvalStatus(page)).toContainText(EARLIER_MAY_STAND);
+    expect(sends.sent[1]).toBe('refuse-2');
+  });
+}
+
+for (const [status, code] of [
+  [503, 'UNAVAILABLE'],
+  [500, 'INTERNAL'],
+] as const) {
+  test(`an agent that answers ${status} ends the attempts, and the reason is shown`, async ({
+    page,
+  }) => {
+    await page.clock.install();
+    const sends = await openFakeApproval(
+      page,
+      () => ({ state: 'ready' }),
+      () => ({ status, code }),
+    );
+
+    await approveButton(page).click();
+
+    await expect(approvalAlert(page)).toHaveText(
+      `Sending it to the agent failed: Not taken (HTTP status ${status}, ${code}).`,
+    );
+    await passTime(page);
+    expect(sends.sent).toEqual(['approve-1']);
+  });
+}
+
+test('a token answer without a port is a failure, and nothing goes to the agent', async ({
+  page,
+}) => {
+  await page.clock.install();
+  const sends = await openFakeApproval(
+    page,
+    () => ({ state: 'ready' }),
+    () => undefined,
+  );
+  let asked = 0;
+  await page.route(`${FAKE_JOB_URL}/on-site-approval-token`, async (route) => {
+    asked += 1;
+    await route.fulfill({ json: { token: 'approve', expiresAt: '2030-01-01T00:00:00Z' } });
+  });
+
+  await approveButton(page).click();
+
+  await expect(approvalAlert(page)).toHaveText(
+    'Asking the server for approval failed (HTTP status 200).',
+  );
+  await passTime(page);
+  expect(asked).toBe(1);
+  expect(sends.sent).toEqual([]);
+});
+
+test('a token the server does not answer for within 10 seconds is a failure', async ({ page }) => {
+  await page.clock.install();
+  const sends = await openFakeApproval(
+    page,
+    () => ({ state: 'ready' }),
+    () => undefined,
+  );
+  let asked = 0;
+  await page.route(`${FAKE_JOB_URL}/on-site-approval-token`, () => {
+    asked += 1;
+  });
+  await approveButton(page).click();
+  await expect.poll(() => asked).toBe(1);
+
+  await page.clock.runFor(10_500);
+
+  await expect(approvalAlert(page)).toHaveText(
+    'Asking the server for approval failed: the server could not be reached.',
+  );
+  await passTime(page);
+  expect(asked).toBe(1);
+  expect(sends.sent).toEqual([]);
+});
+
+const NOT_ASKED: [string, FakeState][] = [
+  [
+    'a job with a cancel asked for',
+    { state: 'cancelRequested', confirmation: { level: 'onSiteApproval' } },
+  ],
+  ['a job of another level', { state: 'ready', confirmation: { level: 'gracePeriod' } }],
+];
+
+for (const [name, fake] of NOT_ASKED) {
+  test(`${name} offers no approval`, async ({ page }) => {
+    await fakeReads(page, () => fake);
+    await signedIn(page);
+    await openFakeJob(page);
+    await expect(stateOf(page)).toHaveText(fake.state);
+
+    await expect(approvalHeading(page)).toHaveCount(0);
+    await expect(approveButton(page)).toHaveCount(0);
+    await expect(refuseButton(page)).toHaveCount(0);
+  });
+}

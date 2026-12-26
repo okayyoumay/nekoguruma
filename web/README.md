@@ -17,8 +17,8 @@ The URL fragment `#job=<id>` shows one job (`src/route.ts`), so that a reload fi
 The agent list is read when it appears and when the user presses Refresh, never on a timer, so
 that an unattended screen does not keep the session alive (design 9.6). The job view does read
 its job every 2 seconds until the server changes the job no more, but not while the page is hidden
-and not after 15 minutes without user input, until Resume is pressed or a cancel is asked for
-(`src/poller.ts`, ADR-573).
+and not after 15 minutes without user input, until Resume is pressed, a cancel is asked for or an on-site
+approval is chosen (`src/poller.ts`, ADR-573, ADR-582).
 
 ## Commands
 

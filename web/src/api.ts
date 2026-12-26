@@ -267,32 +267,68 @@ export type ApprovalTokenResponse =
   | { kind: 'signedOut' }
   | Refusal;
 
-/** A token that says `decision` of the job, signed by the server for the job's agent. */
+/** How long a request of on-site approval may take before it counts as unanswered. */
+const APPROVAL_LIMIT_MS = 10_000;
+
+/** What `request` resolves to, given a signal that aborts after the limit or when `cancel` does. */
+async function limited<Result>(
+  request: (signal: AbortSignal) => Promise<Result>,
+  cancel?: AbortSignal,
+): Promise<Result> {
+  const ending = new AbortController();
+  const end = (): void => ending.abort();
+  const timer = setTimeout(end, APPROVAL_LIMIT_MS);
+  cancel?.addEventListener('abort', end);
+  try {
+    return await request(ending.signal);
+  } finally {
+    clearTimeout(timer);
+    cancel?.removeEventListener('abort', end);
+  }
+}
+
+/**
+ * A token that says `decision` of the job, signed by the server for the job's agent. A request
+ * not answered within the limit fails as one the server did not answer.
+ */
 export async function onSiteApprovalToken(
   jobId: string,
   decision: Decision,
 ): Promise<ApprovalTokenResponse> {
   const path = `/api/v1/jobs/${encodeURIComponent(jobId)}/on-site-approval-token`;
-  const response = await send(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ decision }),
+  return limited(async (signal) => {
+    const response = await send(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision }),
+      signal,
+    });
+    if (response?.status === 401) return { kind: 'signedOut' };
+    if (response?.status !== 200) return refused(response);
+    const body = await fromBody(
+      response,
+      ({ token, approvalPort: port }: { token?: unknown; approvalPort?: unknown }) =>
+        typeof token === 'string' &&
+        token !== '' &&
+        typeof port === 'number' &&
+        Number.isInteger(port) &&
+        port >= 1 &&
+        port <= 65_535
+          ? { kind: 'token' as const, token, port }
+          : { kind: 'failed' as const, status: response.status },
+    );
+    return body.kind === 'failed' ? { ...body, title: null, code: null } : body;
   });
-  if (response?.status === 401) return { kind: 'signedOut' };
-  if (response?.status !== 200) return refused(response);
-  const body = await fromBody(response, (body: { token: string; approvalPort: number }) => ({
-    kind: 'token' as const,
-    token: body.token,
-    port: body.approvalPort,
-  }));
-  return body.kind === 'failed' ? { ...body, title: null, code: null } : body;
 }
 
 export type OnSiteDecisionResponse =
   /** The listener says it took the decision, which proves nothing of the job (ADR-580). */
   | { kind: 'taken' }
-  /** No answer: nothing listens, the browser blocked the request, or `signal` ended it. */
-  | { kind: 'unreached' }
+  /**
+   * No answer: nothing listens or the browser blocked the request; or, with `givenUp`, the page
+   * stopped waiting (the limit or `cancel`), so the listener may have taken the decision.
+   */
+  | { kind: 'unreached'; givenUp: boolean }
   | Refusal;
 
 /**
@@ -304,25 +340,27 @@ export async function sendOnSiteDecision(
   port: number,
   jobId: string,
   token: string,
-  signal: AbortSignal,
+  cancel: AbortSignal,
 ): Promise<OnSiteDecisionResponse> {
-  let response: Response;
-  try {
-    response = await fetch(
-      `http://127.0.0.1:${port}/v1/jobs/${encodeURIComponent(jobId)}/on-site-decision`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Ngr-Request': '1' },
-        body: JSON.stringify({ token }),
-        credentials: 'omit',
-        redirect: 'error',
-        signal,
-      },
-    );
-  } catch {
-    return { kind: 'unreached' };
-  }
-  return response.status === 204 ? { kind: 'taken' } : refused(response);
+  return limited(async (signal) => {
+    let response: Response;
+    try {
+      response = await fetch(
+        `http://127.0.0.1:${port}/v1/jobs/${encodeURIComponent(jobId)}/on-site-decision`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Ngr-Request': '1' },
+          body: JSON.stringify({ token }),
+          credentials: 'omit',
+          redirect: 'error',
+          signal,
+        },
+      );
+    } catch {
+      return { kind: 'unreached', givenUp: signal.aborted };
+    }
+    return response.status === 204 ? { kind: 'taken' } : refused(response);
+  }, cancel);
 }
 
 export type JobResultResponse =

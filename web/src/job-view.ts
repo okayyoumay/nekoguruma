@@ -163,7 +163,7 @@ class NgrJobView extends LitElement {
     this.resultGivenUp = false;
     this.downloading = false;
     this.downloadMessage = '';
-    this.poller = new Poller(this, (stale) => this.read(stale));
+    this.poller = new Poller(this, (signal) => this.read(signal));
   }
 
   override firstUpdated(): void {
@@ -175,14 +175,14 @@ class NgrJobView extends LitElement {
   }
 
   /** One poll: the job while it can still change, then the result of a completed one. */
-  private async read(stale: () => boolean): Promise<boolean> {
+  private async read(signal: AbortSignal): Promise<boolean> {
     if (!JOB_ID.test(this.jobId)) {
       this.readFailure = 'This address names no job.';
       return false;
     }
     if (this.current === null || !isFinal(this.current)) {
       const answer = await readJob(this.jobId);
-      if (stale()) return false;
+      if (signal.aborted) return false;
       if (answer.kind === 'signedOut') {
         this.signedOut();
         return false;
@@ -199,7 +199,7 @@ class NgrJobView extends LitElement {
       if (!isFinal(answer.job)) return true;
     }
     if (this.current?.state !== 'completed' || this.result !== null) return false;
-    return this.readResult(stale);
+    return this.readResult(signal);
   }
 
   private show(job: Job): void {
@@ -208,9 +208,9 @@ class NgrJobView extends LitElement {
     this.readFailure = '';
   }
 
-  private async readResult(stale: () => boolean): Promise<boolean> {
+  private async readResult(signal: AbortSignal): Promise<boolean> {
     const answer = await jobResult(this.jobId);
-    if (stale()) return false;
+    if (signal.aborted) return false;
     switch (answer.kind) {
       case 'signedOut':
         this.signedOut();
@@ -418,6 +418,7 @@ class NgrJobView extends LitElement {
         ? html`<ngr-on-site-approval
             .jobId=${this.jobId}
             @ngr-signed-out=${this.signedOut}
+            @ngr-decision-chosen=${() => this.poller.resume()}
           ></ngr-on-site-approval>`
         : ''}
       <p role="status">

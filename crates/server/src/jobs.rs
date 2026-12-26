@@ -518,7 +518,8 @@ const JOB_COLUMNS: &str = "id::text, kind, \
      CASE WHEN finished_at IS NULL AND cancel_requested_at IS NOT NULL THEN 'cancelRequested' \
           ELSE state END, \
      progress_permille, confirmation_level, \
-     operator_id::text, request_hash, failure_code, procedure_code, agent_id::text";
+     operator_id::text, request_hash, failure_code, procedure_code, agent_id::text, \
+     dataset_id::text, dataset_error";
 
 type StoredRow = (
     String,
@@ -531,6 +532,8 @@ type StoredRow = (
     Option<String>,
     Option<String>,
     String,
+    Option<String>,
+    Option<String>,
 );
 
 /// A job row, as far as the answer and the key's decision need it.
@@ -549,6 +552,10 @@ pub(crate) struct Stored {
     procedure_code: Option<String>,
     /// The job's agent. It is not in the `Job` document.
     pub(crate) agent_id: String,
+    /// The dataset made of the completed job's result (ADR-583).
+    dataset_id: Option<String>,
+    /// Why the completed job's result made no dataset.
+    dataset_error: Option<String>,
 }
 
 impl From<StoredRow> for Stored {
@@ -564,6 +571,8 @@ impl From<StoredRow> for Stored {
             failure_code: row.7,
             procedure_code: row.8,
             agent_id: row.9,
+            dataset_id: row.10,
+            dataset_error: row.11,
         }
     }
 }
@@ -587,6 +596,12 @@ impl Stored {
                 failure["procedureCode"] = Value::from(procedure.as_str());
             }
             document["failure"] = failure;
+        }
+        if let Some(dataset) = &self.dataset_id {
+            document["datasetId"] = Value::from(dataset.as_str());
+        }
+        if let Some(error) = &self.dataset_error {
+            document["datasetError"] = Value::from(error.as_str());
         }
         document
     }
@@ -1405,7 +1420,7 @@ pub(crate) async fn read_listed(
 
 /// The job `job_id` if `operator` may read it (ADR-567): of the operator's tenant, with an agent
 /// of that tenant, revoked or not, whose allow-list names the operator.
-async fn listed_job(
+pub(crate) async fn listed_job(
     tx: &mut PgConnection,
     operator: &SessionOperator,
     job_id: &str,
@@ -2134,6 +2149,8 @@ mod tests {
             failure_code: None,
             procedure_code: None,
             agent_id: "a".into(),
+            dataset_id: None,
+            dataset_error: None,
         };
         assert_eq!(
             stored.document(),
@@ -2158,6 +2175,8 @@ mod tests {
             failure_code: Some("procedure".into()),
             procedure_code: Some("P-17".into()),
             agent_id: "a".into(),
+            dataset_id: None,
+            dataset_error: None,
         };
         assert_eq!(
             stored.document()["failure"],

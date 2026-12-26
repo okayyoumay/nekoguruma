@@ -1,7 +1,7 @@
 # ADR-557: A Job's Result Is a Record Kind, and Its Objects Go With It by Retention or VIN Deletion
 
 **Date:** 2026-12-22
-**Status:** Accepted
+**Status:** Accepted (item 2 amended by ADR-583: the removal set includes the dataset of the job's result)
 **Affects:** design 4.3; `crates/server` (a retention pass and VIN-deletion handling for `job_objects` and `comm_log_requests`), `db/README.md`; details ADR-237, ADR-455 item 3 and ADR-508 item 6
 
 ## Context

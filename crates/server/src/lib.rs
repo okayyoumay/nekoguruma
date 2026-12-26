@@ -20,6 +20,7 @@ pub mod comm_log_requests;
 pub mod comm_log_uploads;
 pub mod config;
 pub mod control;
+pub mod datasets;
 pub mod db;
 pub mod documents;
 pub mod downloads;
@@ -252,12 +253,23 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
         ));
     // The job's result takes the same layer; its state reads the object store and holds its own
     // slots (ADR-571).
+    // The dataset of a job's result takes the same state, so that both routes share the slots
+    // (ADR-583).
+    let job_results = mounts.mount(
+        Router::new(),
+        Method::GET,
+        job_results::PATH,
+        get(job_results::read).route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            operator_session::require_session,
+        )),
+    );
     let job_results = mounts
         .mount(
-            Router::new(),
+            job_results,
             Method::GET,
-            job_results::PATH,
-            get(job_results::read).route_layer(middleware::from_fn_with_state(
+            datasets::PATH,
+            get(datasets::read).route_layer(middleware::from_fn_with_state(
                 auth.clone(),
                 operator_session::require_session,
             )),

@@ -267,6 +267,8 @@ Work record field definitions are embedded in neither IR nor screen definitions,
 
 **Auto-fill from acquired values**: Values from acquired data may be filled into record fields automatically. Auto-filled values are **non-editable because they come from the vehicle**, and values the operator re-measures by hand are **recorded as a separate field**. Both are kept, and which one came from the vehicle is clear.
 
+**Procedure results**: the result of a completed procedure run (the run's final state) is acquired data of its own kind, `procedure`, with no time series: a dataset whose one chunk, of the format `vmstate/1`, names the job's `result` object without copying it. The server makes it once the job has ended `completed` and the result's upload has finished, in whichever order; a finished result that is no state of the server's schema version makes none, and the job records why. A job has at most one `procedure` dataset, beside any time-series datasets of the same job. It is read by whoever reads the job, and follows the job result's retention: whatever removes the result removes the dataset with it (ADR-583).
+
 ### 4.4 Synchronization
 
 - The server is the source of truth; local storage is treated as "cache + outgoing queue"
@@ -277,6 +279,8 @@ Work record field definitions are embedded in neither IR nor screen definitions,
 ### 4.5 Acquisition Metadata
 
 VCI model and serial, VIN, ECU address, part number and software version, the version of configuration values at acquisition time, versions of the vendor library, IR and agent, and the vehicle clock and PC clock and their offset.
+
+A dataset holds what the server knows and leaves the rest empty. For a `procedure` dataset that is the job's VIN, the IR document's digest when the job has exactly one, and the server's time of the job's end as the acquisition time (ADR-583).
 
 The classification of acquired data corresponds to diagnostic data: time series are data streams (PID), snapshots are freeze frames and ECU identification, and self-diagnostic data are DTCs and self-test results. Making DTCs non-editable with annotations only fits their nature as diagnostic records.
 

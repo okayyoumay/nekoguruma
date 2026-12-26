@@ -943,6 +943,16 @@ also refuses a route mounted any other way.
   read until the answer's bytes are dropped; one more is 503 with `Retry-After`. A warning names
   the job and the cause, at most once a minute per reason, never the content, digest or key.
   Nothing is written.
+- `GET /api/v1/datasets/{datasetId}` (`api/openapi.yaml`; `datasets.rs`; design 4.3, ADR-583):
+  answers the dataset's metadata with `values`, the job's result as uploaded, behind the operator
+  session and under the job read's rule, judged on the dataset's job (the same 404, also for an
+  unknown dataset or one of no job). Only the kind `procedure` is served. The object is read and
+  verified as the result route does it (`JobResults::read_verified`), so a mismatch or a lost
+  object is 500, a failing store 503, and the two routes share the two read slots. A dataset is
+  made by `datasets::settle_dataset`, which the transaction that completes a job
+  (`agent_events`) and the one that finishes a `result` upload (`uploads`) both call with the
+  job's row locked; `jobs.dataset_id` or `jobs.dataset_error` is what it wrote, and both show in
+  the `Job` document. Nothing is written by the read.
 - `POST /api/v1/jobs/{jobId}/cancel` (`api/openapi.yaml`; `jobs.rs`; design 5.3, ADR-568): asks
   for a job to be cancelled, behind the operator session. See "Cancelling a job" above.
 - `POST /api/v1/jobs/{jobId}/on-site-approval-token` (`api/openapi.yaml`; `approval_tokens.rs`;
@@ -1085,6 +1095,21 @@ most `uploads::COMPLETE_WAIT` (20 seconds; the test override is `Backend::with_c
 and then answers 202 `{"state": "completing"}`; a task that ended with no outcome (a panic, the
 stop) answers 503 and the row stays as it was. The next request resumes a row the stop cut, and so
 does the completion pass.
+
+**The dataset of a result (ADR-583).** A store success for a `result` is not yet `finished`: the
+completion task first reads the object back (`storage::read_whole`), compares its SHA-256 with the
+row and judges it (`datasets::judge`), in a blocking task and one result at a time in the server,
+with no transaction open. A read that fails or a digest that differs writes nothing and answers
+503; the row stays `completing` for a repeat or the pass. An identification job's result and one
+over 64 MiB are not judged, and neither is a communication log. The final write then locks the
+job's row (`datasets::lock_job`), moves the object's row to `finished` with its `verdict` and, when
+that changed a row, runs `datasets::settle_dataset`, in one READ COMMITTED transaction. The store
+of the agent's events runs READ COMMITTED too and calls the same function after it ends a job as
+`completed`. `settle_dataset` writes only for a `completed` job that is no identification job and
+has neither `dataset_id` nor `dataset_error`, and whose instruction's generation has a `finished`
+result with a verdict: the dataset, its `vmstate/1` chunk and `dataset_id` for `ok`, else
+`dataset_error`. A stored instruction that does not decode writes nothing and is logged after the
+commit.
 
 **The completion pass (`uploads::run_completion_pass`, ADR-493 item 29).** One task of the hub's
 set, adopted by `Server::run` beside the revocation pass when the backend has a store. The routes'

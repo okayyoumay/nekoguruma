@@ -5,6 +5,7 @@
 //! and holds a call at a barrier where they do not. Tokens and keys are made at run time; no
 //! assertion message prints one.
 
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use std::time::Duration;
 use ngr_server_harness::http::{Reply, exchange};
 use server::Server;
 use server::config::Http;
+use server::job_queue::Settings;
 use server::object_server::ObjectServer;
 use server::storage::{
     GetUrl, MultipartStore, ObjectBody, ObjectKey, Part, PartUrl, S3Store, S3Tuning, StoreError,
@@ -28,6 +30,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{Barrier, Notify, Semaphore};
 
 use crate::control::{nonce_line, token};
+use crate::job_queue::settings;
 use crate::redeem::World;
 use crate::redeem::{Agent, bytes_of, capture, json};
 use crate::serving::Running;
@@ -38,8 +41,10 @@ use crate::support::{Answered, assert_unproved};
 const SMALL_LEN: usize = 512 * 1024;
 const SMALL: u64 = SMALL_LEN as u64;
 
+/// The SHA-256 of ten zero bytes: the digest of the rows and declarations of ten bytes that name
+/// no content, which the fake store's completed object of that length matches.
 fn digest() -> String {
-    "ab".repeat(32)
+    hex(&Sha256::digest([0u8; 10]))
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -171,6 +176,10 @@ pub(crate) struct Wrap {
     /// Holds every `complete` before it answers.
     complete_hold: Mutex<Option<Arc<Hold>>>,
     /// A failure of `get`.
+    /// The bytes every `get` gives in place of the stored object's.
+    get_bytes: Mutex<Option<Vec<u8>>>,
+    /// The length of each object a fake (no real store) has completed, by key. It holds zeros.
+    completed: Mutex<HashMap<String, u64>>,
     get_fail: Mutex<Option<Fail>>,
     /// Holds every `get` before it reads.
     get_hold: Mutex<Option<Arc<Hold>>>,
@@ -231,6 +240,11 @@ impl Wrap {
 
     pub(crate) fn fail_get(&self, fail: Option<Fail>) {
         Wrap::set(&self.get_fail, fail);
+    }
+
+    /// Makes every later `get` give `bytes` in place of the stored object's.
+    pub(crate) fn serve_get(&self, bytes: Option<Vec<u8>>) {
+        *self.get_bytes.lock().unwrap() = bytes;
     }
 
     pub(crate) fn fail_put(&self, fail: Option<Fail>) {
@@ -376,7 +390,11 @@ impl MultipartStore for Wrap {
             }
             match &self.inner {
                 Some(inner) => inner.complete(upload, sha256, length).await,
-                None => Ok(()),
+                None => {
+                    let key = upload.key.to_string();
+                    self.completed.lock().unwrap().insert(key, length);
+                    Ok(())
+                }
             }
         })
     }
@@ -390,9 +408,23 @@ impl MultipartStore for Wrap {
             if let Some(error) = Wrap::fail(&self.get_fail) {
                 return Err(error);
             }
+            let bytes = self.get_bytes.lock().unwrap().clone();
+            if let Some(bytes) = bytes {
+                return Ok(ObjectBody {
+                    length: bytes.len() as u64,
+                    reader: Box::pin(io::Cursor::new(bytes)),
+                });
+            }
             match &self.inner {
                 Some(inner) => inner.get(key).await,
-                None => Err(StoreError::Unavailable),
+                None => {
+                    let length = self.completed.lock().unwrap().get(key.as_str()).copied();
+                    let length = length.ok_or(StoreError::Unavailable)?;
+                    Ok(ObjectBody {
+                        length,
+                        reader: Box::pin(tokio::io::repeat(0).take(length)),
+                    })
+                }
             }
         })
     }
@@ -561,7 +593,15 @@ impl Fx {
 
     /// A fixture whose backend `tune` has changed.
     pub(crate) async fn tuned(with: With, tune: impl FnOnce(Backend) -> Backend) -> Fx {
-        Fx::assemble(with, tune, false, GRACE_SECS).await.0
+        Fx::assemble(with, tune, false, GRACE_SECS, None).await.0
+    }
+
+    /// [`Fx::new`] whose server stores the agent's events, by a delivery queue.
+    pub(crate) async fn queued(with: With) -> Fx {
+        let queue = settings(Duration::from_secs(600));
+        Fx::assemble(with, |backend| backend, false, GRACE_SECS, Some(queue))
+            .await
+            .0
     }
 
     /// [`Fx::tuned`] with a shutdown grace of `grace_secs`: a test that stops the server and
@@ -572,12 +612,12 @@ impl Fx {
         grace_secs: u64,
         tune: impl FnOnce(Backend) -> Backend,
     ) -> Fx {
-        Fx::assemble(with, tune, false, grace_secs).await.0
+        Fx::assemble(with, tune, false, grace_secs, None).await.0
     }
 
     /// A fixture whose instruction key stops signing while the returned flag is set.
     pub(crate) async fn flaky(with: With) -> (Fx, Arc<std::sync::atomic::AtomicBool>) {
-        let (fx, fail) = Fx::assemble(with, |backend| backend, true, GRACE_SECS).await;
+        let (fx, fail) = Fx::assemble(with, |backend| backend, true, GRACE_SECS, None).await;
         (fx, fail.expect("a flaky fixture has its flag"))
     }
 
@@ -586,6 +626,7 @@ impl Fx {
         tune: impl FnOnce(Backend) -> Backend,
         flaky: bool,
         grace_secs: u64,
+        queue: Option<Settings>,
     ) -> (Fx, Option<Arc<std::sync::atomic::AtomicBool>>) {
         let mut real = None;
         let mut wrap = Wrap::default();
@@ -624,7 +665,7 @@ impl Fx {
             (u, Some(fail))
         } else {
             (
-                Up::with_backend(grace_secs, None, None, backend).await,
+                Up::with_backend(grace_secs, queue, None, backend).await,
                 None,
             )
         };

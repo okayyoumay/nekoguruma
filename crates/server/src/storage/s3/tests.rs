@@ -437,6 +437,7 @@ fn fast() -> Tuning {
         max_error_bytes: 4 * 1024,
         min_part_bytes: 10,
         max_object_bytes: 1000,
+        complete_retry_delays: vec![Duration::from_millis(1), Duration::from_millis(2)],
     }
 }
 
@@ -1504,6 +1505,234 @@ async fn a_completion_of_an_upload_that_never_was_is_not_found() {
         .await
         .unwrap_err();
     assert!(matches!(error, StoreError::NotFound), "{error}");
+}
+
+/// An S3 error body with the code `InternalError`, as the object server answers a failure of its
+/// own.
+fn internal_error() -> Vec<u8> {
+    error_body("InternalError").into_bytes()
+}
+
+#[tokio::test]
+async fn a_completion_answered_internal_error_is_tried_again_from_the_listing() {
+    let content = b"0123456789abc".to_vec();
+    let inner = object_fake(vec![(1, 10), (2, 3)], content.clone());
+    let completions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_completions = Arc::clone(&completions);
+    let fake = Fake::start(move |seen, index| match seen.op() {
+        "complete" if seen_completions.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 => {
+            reply(500, internal_error())
+        }
+        _ => inner(seen, index),
+    })
+    .await;
+    store(&fake)
+        .complete(&upload(), digest(&content), 13)
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.ops(),
+        [
+            "list-parts",
+            "complete",
+            "list-parts",
+            "complete",
+            "list-parts",
+            "complete",
+            "get-object"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_completion_that_lands_before_its_internal_error_is_read_back_on_the_retry() {
+    // The first completion's answer is a 500, yet the object is there: the retry's listing finds
+    // the upload gone and reads the object back.
+    let content = b"hello".to_vec();
+    let object = content.clone();
+    let listings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_listings = Arc::clone(&listings);
+    let fake = Fake::start(move |seen, _| match seen.op() {
+        "list-parts" if seen_listings.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => {
+            reply(200, parts_xml(&[(1, 5)], None))
+        }
+        "list-parts" => reply(404, error_body("NoSuchUpload")),
+        "complete" => reply(500, internal_error()),
+        "head-object" => reply(200, ""),
+        "get-object" => reply(200, object.clone()),
+        _ => reply(204, ""),
+    })
+    .await;
+    store(&fake)
+        .complete(&upload(), digest(&content), 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.ops(),
+        [
+            "list-parts",
+            "complete",
+            "list-parts",
+            "head-object",
+            "get-object"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_third_internal_error_is_the_answer_and_other_errors_are_not_retried() {
+    let fake = Fake::start(|seen, _| match seen.op() {
+        "list-parts" => reply(200, parts_xml(&[(1, 5)], None)),
+        "complete" => reply(500, internal_error()),
+        _ => reply(204, ""),
+    })
+    .await;
+    let error = store(&fake)
+        .complete(&upload(), [0; 32], 5)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, StoreError::Server { status: 500, code: Some(code), .. } if code == "InternalError"),
+        "{error}"
+    );
+    assert_eq!(
+        fake.ops(),
+        [
+            "list-parts",
+            "complete",
+            "list-parts",
+            "complete",
+            "list-parts",
+            "complete"
+        ]
+    );
+    // (status, body) answers to the completion that are not a 500 `InternalError`: one attempt.
+    let others: Vec<(u16, Vec<u8>)> = vec![
+        (500, error_body("SlowDown").into_bytes()),
+        (500, Vec::new()),
+        (503, internal_error()),
+        (200, internal_error()),
+    ];
+    for (status, body) in others {
+        let answer = body.clone();
+        let fake = Fake::start(move |seen, _| match seen.op() {
+            "list-parts" => reply(200, parts_xml(&[(1, 5)], None)),
+            "complete" => reply(status, answer.clone()),
+            _ => reply(204, ""),
+        })
+        .await;
+        store(&fake)
+            .complete(&upload(), [0; 32], 5)
+            .await
+            .unwrap_err();
+        assert_eq!(fake.ops(), ["list-parts", "complete"], "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_completion_waits_its_pauses() {
+    let content = b"hello".to_vec();
+    let inner = object_fake(vec![(1, 5)], content.clone());
+    let completions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_completions = Arc::clone(&completions);
+    let fake = Fake::start(move |seen, index| match seen.op() {
+        "complete" if seen_completions.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 => {
+            reply(500, internal_error())
+        }
+        _ => inner(seen, index),
+    })
+    .await;
+    let tuning = Tuning {
+        complete_retry_delays: vec![Duration::from_millis(60), Duration::from_millis(60)],
+        ..fast()
+    };
+    let started = std::time::Instant::now();
+    store_with(fake.port, &fake.pin, tuning)
+        .complete(&upload(), digest(&content), 5)
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(120),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_repeat_that_finds_the_upload_changed_or_gone_answers_as_a_first_attempt_would() {
+    // The repeat's listing is missing the part the first one had.
+    let listings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_listings = Arc::clone(&listings);
+    let fake = Fake::start(move |seen, _| match seen.op() {
+        "list-parts" if seen_listings.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => {
+            reply(200, parts_xml(&[(1, 10), (2, 3)], None))
+        }
+        "list-parts" => reply(200, parts_xml(&[(2, 3)], None)),
+        "complete" => reply(500, internal_error()),
+        _ => reply(204, ""),
+    })
+    .await;
+    let error = store(&fake)
+        .complete(&upload(), [0; 32], 13)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, StoreError::MissingPart { part: 1 }),
+        "{error}"
+    );
+    assert_eq!(fake.ops(), ["list-parts", "complete", "list-parts"]);
+    // The repeated completion finds the upload gone and no object: not found.
+    let completions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_completions = Arc::clone(&completions);
+    let fake = Fake::start(move |seen, _| match seen.op() {
+        "list-parts" => reply(200, parts_xml(&[(1, 5)], None)),
+        "complete" if seen_completions.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => {
+            reply(500, internal_error())
+        }
+        "complete" => reply(404, error_body("NoSuchUpload")),
+        _ => reply(404, ""),
+    })
+    .await;
+    let error = store(&fake)
+        .complete(&upload(), [0; 32], 5)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StoreError::NotFound), "{error}");
+    assert_eq!(
+        fake.ops(),
+        [
+            "list-parts",
+            "complete",
+            "list-parts",
+            "complete",
+            "head-object"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_internal_error_of_another_step_is_not_repeated() {
+    for failing in ["list-parts", "get-object"] {
+        let inner = object_fake(vec![(1, 5)], b"hello".to_vec());
+        let fake = Fake::start(move |seen, index| {
+            if seen.op() == failing {
+                reply(500, internal_error())
+            } else {
+                inner(seen, index)
+            }
+        })
+        .await;
+        store(&fake)
+            .complete(&upload(), digest(b"hello"), 5)
+            .await
+            .unwrap_err();
+        let ops = fake.ops();
+        assert_eq!(
+            ops.iter().filter(|op| **op == failing).count(),
+            1,
+            "{failing}: {ops:?}"
+        );
+    }
 }
 
 #[tokio::test]

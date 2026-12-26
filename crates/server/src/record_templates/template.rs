@@ -372,6 +372,46 @@ mod tests {
     }
 
     #[test]
+    fn numbers_names_and_nesting_the_reader_does_not_take_are_refused() {
+        let body = |version: &str, item: &str| {
+            format!(r#"{{"schemaVersion":{version},"id":"t","items":[{{"id":"a",{item}}}]}}"#)
+        };
+        let text = r#""type":"text""#;
+        judge(body("1", text).as_bytes()).expect("the plain template");
+        for (what, body) in [
+            ("a fraction for the version", body("1.0", text)),
+            (
+                "an exponent for an integer",
+                body("1", r#""type":"text","labelId":1e3"#),
+            ),
+            (
+                "an integer past i64",
+                body("1", r#""type":"text","labelId":9223372036854775808"#),
+            ),
+            (
+                "a number past f64",
+                body("1", r#""type":"number","criteria":{"min":1e400}"#),
+            ),
+            (
+                "a repeated member",
+                body("1", r#""type":"text","type":"text""#),
+            ),
+        ] {
+            judge(body.as_bytes()).expect_err(what);
+        }
+        // The template, its items, the item, its criteria and the pass are five levels.
+        let nested = |depth: usize| {
+            let (open, close) = ("[".repeat(depth - 5), "]".repeat(depth - 5));
+            body(
+                "1",
+                &format!(r#""type":"text","criteria":{{"pass":{{"equals":{open}{close}}}}}"#),
+            )
+        };
+        judge(nested(127).as_bytes()).expect("127 levels");
+        judge(nested(128).as_bytes()).expect_err("128 levels");
+    }
+
+    #[test]
     fn ids_and_references_must_hold_together() {
         let text = |id: &str| json!({ "id": id, "type": "text" });
         assert!(matches!(
@@ -381,6 +421,9 @@ mod tests {
         let repeated = of(&json!([{ "id": "a", "type": "choice",
             "choices": [{ "value": "ok" }, { "value": "ok" }] }]));
         assert!(matches!(judged(&repeated), Err(Invalid::ChoiceValue(0))));
+        let control = of(&json!([{ "id": "a", "type": "choice",
+            "choices": [{ "value": "a\u{7}" }] }]));
+        assert!(matches!(judged(&control), Err(Invalid::ChoiceValue(0))));
         let override_of = |other: &str| {
             of(&json!([
                 { "id": "a", "type": "number", "autoFill": {

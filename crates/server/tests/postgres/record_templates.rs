@@ -2,7 +2,7 @@
 //! PostgreSQL. Operators are made by SQL and given a session in the server's table.
 
 use ngr_local_guard::pinned_origin;
-use ngr_server_harness::http::{Reply, exchange, host_header};
+use ngr_server_harness::http::{Reply, exchange, exchange_bytes, host_header};
 use serde_json::{Value, json};
 use server::record_templates::MAX_BODY;
 
@@ -134,6 +134,8 @@ async fn a_changed_body_is_the_next_version_and_the_same_bytes_are_the_latest_on
     let two = stored(&lab.store(&second).await, 201);
     assert_eq!(two["version"], 2);
     assert_ne!(two["digest"], one["digest"]);
+    // The times have one fixed form, so their text is in their order.
+    assert!(two["createdAt"].as_str() >= one["createdAt"].as_str());
     // The bytes of an earlier version that is not the latest are a new version.
     let three = stored(&lab.store(&first).await, 201);
     assert_eq!(three["version"], 3);
@@ -147,6 +149,7 @@ async fn a_changed_body_is_the_next_version_and_the_same_bytes_are_the_latest_on
             .await;
         assert_eq!(r.status, 200, "{} {}", r.head, r.body);
         assert_eq!(r.header("content-type"), Some("application/json"));
+        assert_eq!(r.header("cache-control"), Some("no-store"));
         assert_eq!(&r.body, body);
     }
     let audit = lab
@@ -174,6 +177,19 @@ async fn only_an_unscoped_administrator_stores_and_only_the_signed_in_read() {
         let r = lab.post(Some(who), "application/json", &body).await;
         problem(&r, 403, None, what);
     }
+    // A body over the limit is announced and never sent: the permission is judged first.
+    let addr = lab.u.s.addr;
+    let head = format!(
+        "POST {PATH} HTTP/1.1\r\n{}\r\nConnection: close\r\nOrigin: {}\r\nCookie: {}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        host_header(addr),
+        pinned_origin(addr.port()),
+        scoped.cookie,
+        MAX_BODY + 1
+    );
+    let r = exchange_bytes(addr, &head, b"", false).await;
+    problem(&r, 403, None, "a scoped admin's oversized body");
+    assert_eq!(r.header("connection"), Some("close"));
     let r = lab.post(None, "application/json", &body).await;
     problem(&r, 401, None, "no session");
     for path in [PATH.to_owned(), version_path("t", 1)] {
@@ -213,6 +229,15 @@ async fn a_body_that_is_no_template_stores_nothing() {
             "an ID that is no path segment",
             json!({ "schemaVersion": 1, "id": "a/b", "items": [item] }).to_string(),
         ),
+        (
+            "a fraction for the schema version",
+            r#"{"schemaVersion":1.0,"id":"t","items":[{"id":"a","type":"text"}]}"#.to_owned(),
+        ),
+        (
+            "a fraction for a label ID",
+            r#"{"schemaVersion":1,"id":"t","items":[{"id":"a","type":"text","labelId":1002.0}]}"#
+                .to_owned(),
+        ),
     ] {
         problem(&lab.store(&body).await, 400, invalid, what);
     }
@@ -240,10 +265,19 @@ async fn concurrent_stores_of_one_id_take_distinct_versions() {
     let mut replies = futures_util::future::join_all(bodies.iter().map(|body| lab.store(body)))
         .await
         .iter()
-        .map(|r| stored(r, 201)["version"].as_i64().unwrap())
+        .map(|r| {
+            let value = stored(r, 201);
+            (
+                value["version"].as_i64().unwrap(),
+                value["createdAt"].as_str().unwrap().to_owned(),
+            )
+        })
         .collect::<Vec<_>>();
     replies.sort_unstable();
-    assert_eq!(replies, (1..=8).collect::<Vec<i64>>());
+    let versions: Vec<i64> = replies.iter().map(|(version, _)| *version).collect();
+    assert_eq!(versions, (1..=8).collect::<Vec<i64>>());
+    // A later version has no earlier time, however long its store waited for its turn.
+    assert!(replies.is_sorted_by_key(|(_, at)| at), "{replies:?}");
 
     // The same bytes many times at once are one version.
     let same = template("u", 1);

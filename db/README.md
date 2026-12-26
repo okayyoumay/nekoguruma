@@ -400,8 +400,8 @@ in that range, so those rows are moved out of it before the range partition is a
   `actuatorTester` runs actuator tests, held in addition to `worker` (ADR-558);
   `remote` executes while not on site (with the agent's own remote permission); `approver` is the
   approving side of two-person approval; `admin` publishes artifacts, sets policy, registers
-  agents, fetches agents' operational logs, raises an agent's log level for a while and reads
-  the SOVD `logs` resource.
+  agents, stores record templates, fetches agents' operational logs, raises an agent's log level
+  for a while and reads the SOVD `logs` resource.
 - The preset default is the column default of `agents.preset`, `personal` (design 6.6, 13.3); the
   other presets are `personalRemote` and `shared`. Relaxing a preset needs action on the device.
 

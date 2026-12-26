@@ -137,7 +137,7 @@ async fn insert(
     .await?;
     let version = match latest {
         Some(latest) if latest.digest == digest => return Ok((latest, false)),
-        // A version past the column's range is refused by the database.
+        // At the column's maximum this stays the latest, and the primary key refuses it.
         Some(latest) => latest.version.saturating_add(1),
         None => 1,
     };

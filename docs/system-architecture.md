@@ -268,7 +268,7 @@ Work record field definitions are embedded in neither IR nor screen definitions,
 
 **Where templates are kept**: the server holds them in a table of their own, per tenant, not as extension packages yet. An administrator registers a template (`POST /v1/record-templates`); the server checks it against `schemas/record-template.schema.json` and assigns its version: 1 for a new ID, one more for a changed body, and the latest version again for the same bytes. Versions are never changed or removed, since a work record names the one it was made from. Every signed-in operator of the tenant lists and reads them (ADR-584).
 
-**Records and their data**: a work record is bound to one `procedure` dataset and an annotation to one dataset, and both are removed with it; they have no retention period of their own (ADR-584).
+**Records and their data**: a work record made for a `procedure` dataset, and an annotation of a dataset, go with that dataset and have no retention period of their own (ADR-584). The database constraint that removes them comes with the routes that write them. Work records bound to no dataset (intake inspection, customer complaints, overall findings) are not stored yet; their retention, who may read them and how a VIN deletion reaches them are decided with them.
 
 **Auto-fill from acquired values**: Values from acquired data may be filled into record fields automatically. Auto-filled values are **non-editable because they come from the vehicle**, and values the operator re-measures by hand are **recorded as a separate field**. Both are kept, and which one came from the vehicle is clear.
 

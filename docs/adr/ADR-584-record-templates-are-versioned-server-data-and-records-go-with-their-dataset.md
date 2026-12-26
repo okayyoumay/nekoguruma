@@ -33,12 +33,20 @@ records made about it has to be decided before they can be written. Extension pa
    are 1 to 128 of `A-Z a-z 0-9 . _ -` starting with a letter or digit, so they are path
    segments as they are; item IDs and an item's choice values are unique; a choice item has at
    least one choice; a choice value holds no control character; a manual override names another
-   item. A body is at most 64 KiB.
-5. **Work records and annotations are removed with their dataset.** A work record is bound to one
-   `procedure` dataset and an annotation to one dataset, and both are deleted by the cascade of
-   the dataset's removal. They follow the dataset's retention (ADR-583 item 8). Where a
-   maintenance record has a statutory retention period, the dataset's retention is lengthened to
-   it; records are not detached from their data and kept.
+   item. A body is at most 64 KiB. The server also refuses what the schema would pass but its
+   reader does not take: a number written with a fraction or an exponent (`1.0`, `1e3`) for an
+   integer member, an integer member outside the signed 64-bit range, a number outside the range
+   of a 64-bit float, a member name repeated in an object the schema describes, and arrays and
+   objects nested 128 deep or more.
+5. **Work records and annotations are removed with their dataset.** A work record made for a
+   `procedure` dataset, and an annotation of a dataset, are to be deleted by a cascade of the
+   dataset's removal, which comes with the migration of the routes that write them. They follow
+   the dataset's retention (ADR-583 item 8). Where a maintenance record has a statutory
+   retention period, the dataset's retention is lengthened to it; records are not detached from
+   their data and kept. This decision covers only work records bound to a `procedure` dataset.
+   The records design 4.3.1 ties to no procedure (intake inspection, customer complaints,
+   overall findings) are not stored yet; their retention, read rule and VIN deletion are decided
+   with them.
 6. **How records are written** (binding on the routes that write them):
    - Writing needs the role `worker` and the job's read rule (ADR-567).
    - Record and annotation IDs are UUIDv7 made by the client, and creation is idempotent

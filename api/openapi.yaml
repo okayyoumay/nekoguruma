@@ -1781,6 +1781,12 @@ paths:
         `allowManualOverrideAsSeparateItem` names no other item. An item ID and the template ID
         are 1 to 128 of `A-Z a-z 0-9 . _ -`, the first a letter or digit. No problem repeats a
         value of the request. A stored version has one audit record.
+
+        **400** `INVALID_RECORD_TEMPLATE` also answers a body that the schema would pass but that
+        writes a number with a fraction or an exponent (`1.0`, `1e3`) for an integer member,
+        holds an integer member outside the signed 64-bit range or a number outside the range of
+        a 64-bit float, repeats a member name in an object the schema describes, or nests arrays
+        and objects 128 deep or more.
       security:
         - operatorSession: []
       requestBody:

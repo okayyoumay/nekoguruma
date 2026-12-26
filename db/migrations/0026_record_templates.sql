@@ -13,7 +13,9 @@ CREATE TABLE record_templates (
     body            text NOT NULL,
     digest          text NOT NULL,
     created_by      uuid NOT NULL REFERENCES operators(id),
-    created_at      timestamptz NOT NULL DEFAULT now(),
+    -- The time of the insert, not of the transaction's start: a store waits for the one before
+    -- it, and a later version must not carry an earlier time.
+    created_at      timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (tenant_id, id, version)
 );
 

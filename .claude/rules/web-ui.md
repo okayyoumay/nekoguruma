@@ -34,7 +34,8 @@ Chrome, Edge, Firefox and MDN teams (https://github.com/GoogleChrome/modern-web-
   the tool's default. Say in the pull request when code relies on anything newer, and give it a
   fallback.
 - The server serves the UI under a strict Content Security Policy (design 9.6): no inline
-  script or style, no `eval`, and connections to the server's own origin only.
+  script or style, no `eval`, and connections to the server's own origin and to
+  `http://127.0.0.1` on any port, for the agent's on-site approval listener (ADR-582).
 - Cite a guide by its ID in comments and pull requests and paraphrase it; do not paste guide
   text into the repository.
 - The guidance covers browser code only. Server routes, the Web API (`api/openapi.yaml`) and

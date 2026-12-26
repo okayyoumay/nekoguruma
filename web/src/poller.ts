@@ -8,17 +8,18 @@ const IDLE_LIMIT_MS = 15 * 60_000;
 const INPUT_EVENTS = ['pointerdown', 'pointermove', 'keydown', 'wheel'] as const;
 
 /**
- * One read of what is polled. `stale` answers true once a later `resume`, or the element's
- * removal, has replaced this read, whose answer is then to be dropped. Resolves to false when
+ * One read of what is polled. `signal` aborts when the page is hidden, a later `resume` replaces
+ * this read or the element is removed: the answer is then to be dropped. Resolves to false when
  * there is nothing more to poll.
  */
-export type Tick = (stale: () => boolean) => Promise<boolean>;
+export type Tick = (signal: AbortSignal) => Promise<boolean>;
 
 /**
  * Calls `tick` when its element appears and every two seconds after that, under the rules that
  * keep an unattended screen from holding the operator's session open (design 9.6, ADR-573): no
  * call while the page is hidden (it goes on when the page is shown again), and none after 15
- * minutes without user input until `resume` is called.
+ * minutes without user input until `resume` is called. The job view reads its job through one, and
+ * the on-site approval sends a person's choice to the agent through another (ADR-582).
  */
 export class Poller implements ReactiveController {
   /** Whether polling has stopped for want of user input. */
@@ -27,7 +28,8 @@ export class Poller implements ReactiveController {
   private readonly host: ReactiveControllerHost;
   private readonly tick: Tick;
   private lastInput = 0;
-  private generation = 0;
+  /** Aborts the read on its way; replaced then, for the reads after it. */
+  private current = new AbortController();
   private finished = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -64,7 +66,8 @@ export class Poller implements ReactiveController {
   }
 
   private cancelPending(): void {
-    this.generation += 1;
+    this.current.abort();
+    this.current = new AbortController();
     clearTimeout(this.timer);
     this.timer = undefined;
   }
@@ -95,10 +98,9 @@ export class Poller implements ReactiveController {
       this.host.requestUpdate();
       return;
     }
-    const generation = this.generation;
-    const stale = (): boolean => generation !== this.generation;
-    const more = await this.tick(stale);
-    if (stale()) return;
+    const { signal } = this.current;
+    const more = await this.tick(signal);
+    if (signal.aborted) return;
     if (!more) {
       this.finished = true;
       return;

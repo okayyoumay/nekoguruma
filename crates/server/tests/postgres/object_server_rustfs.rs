@@ -435,9 +435,14 @@ fn alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists() && !is_zombie(pid)
 }
 
-/// The ID of the child process of `parent` (Windows), as the process table reports it.
+/// The ID of the RustFS child of `parent` (Windows), as the process table reports it.
+///
+/// Windows keeps a process's parent ID after the parent ends and reuses process IDs, so a
+/// process that an earlier holder of `parent`'s ID started also names `parent` as its parent.
+/// Only a process with RustFS's image name, created no earlier than `parent`, is the child.
 #[cfg(windows)]
 fn rustfs_pid_of(parent: u32) -> u32 {
+    let image = rustfs_image();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let out = std::process::Command::new("powershell")
@@ -446,7 +451,10 @@ fn rustfs_pid_of(parent: u32) -> u32 {
                 "-NonInteractive",
                 "-Command",
                 &format!(
-                    "(Get-CimInstance Win32_Process -Filter 'ParentProcessId={parent}').ProcessId"
+                    "$p = Get-CimInstance Win32_Process -Filter 'ProcessId={parent}'; \
+                     Get-CimInstance Win32_Process -Filter \"ParentProcessId={parent} AND Name='{image}'\" \
+                     | Where-Object {{ $p -and $_.CreationDate -ge $p.CreationDate }} \
+                     | ForEach-Object {{ $_.ProcessId }}"
                 ),
             ])
             .output()
@@ -457,16 +465,36 @@ fn rustfs_pid_of(parent: u32) -> u32 {
         {
             return pid;
         }
-        assert!(Instant::now() < deadline, "the server has no child");
+        assert!(
+            Instant::now() < deadline,
+            "the server {parent} has no child named {image}"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
-/// Whether `pid` still runs (Windows): `tasklist` lists it.
+/// The image name of the pinned RustFS binary, as the process table lists it (Windows).
+#[cfg(windows)]
+fn rustfs_image() -> String {
+    let bin = rustfs_bin();
+    bin.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_else(|| panic!("the RustFS binary {} has no UTF-8 file name", bin.display()))
+        .to_owned()
+}
+
+/// Whether `pid` still runs as RustFS (Windows): `tasklist` lists it under RustFS's image
+/// name, so a process that reuses the ID after RustFS ends is not taken for it.
 #[cfg(windows)]
 fn alive(pid: u32) -> bool {
     let out = std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .args([
+            "/FI",
+            &format!("PID eq {pid}"),
+            "/FI",
+            &format!("IMAGENAME eq {}", rustfs_image()),
+            "/NH",
+        ])
         .output()
         .expect("run tasklist");
     String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())

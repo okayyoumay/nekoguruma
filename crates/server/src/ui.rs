@@ -18,10 +18,13 @@ use crate::problem::Problem;
 pub const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The Content-Security-Policy of every answer to a UI path: scripts, styles, images, fonts,
-/// connections, manifests and media from the server's own origin only, and no framing (ADR-566).
+/// manifests and media from the server's own origin only, connections to that origin and to any
+/// port of `127.0.0.1`, where the listener of the agent on the browser's device takes on-site
+/// approval on a port that differs from agent to agent (ADR-579, ADR-582), and no framing
+/// (ADR-566).
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; \
-                   font-src 'self'; connect-src 'self'; manifest-src 'self'; media-src 'self'; \
-                   base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+                   font-src 'self'; connect-src 'self' http://127.0.0.1:*; manifest-src 'self'; \
+                   media-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 /// The file served for `/` and for a path that ends in `/`.
 const INDEX: &str = "index.html";
@@ -406,6 +409,8 @@ mod tests {
             "default-src 'none'",
             "script-src 'self'",
             "frame-ancestors 'none'",
+            // The page reaches the agent's listener on the browser's own device (ADR-582).
+            "connect-src 'self' http://127.0.0.1:*;",
         ] {
             assert!(csp.contains(directive), "{what}: {csp}");
         }

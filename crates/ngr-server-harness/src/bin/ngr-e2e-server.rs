@@ -1,13 +1,14 @@
 //! A whole server for the browser tests: a throwaway PostgreSQL, `ngr-server` with the pinned
-//! RustFS as its object server and a UI directory, one operator with the worker role to sign in
-//! as, a real agent with the simulators, two stored documents and three more agents (ADR-572,
-//! ADR-575).
+//! RustFS as its object server and a UI directory, one operator with the roles `worker` and
+//! `actuatorTester` to sign in as, a real agent with the simulators, three stored documents and
+//! three more agents (ADR-572, ADR-575, ADR-582).
 //!
 //! The real agent is a debug `ngr-agent` registered and connected as a process, whose J2534
-//! worker loads `sim-vci` with a simulated ECU behind it. The stored documents are acquisitions,
-//! told apart by variant name: `sim` reads the ECU's VIN and one other identifier and ends, and
-//! `sim-wait` reads the VIN and then waits two minutes, so that a test can cancel a job the agent
-//! is running. The three other agents are rows written
+//! worker loads `sim-vci` with a simulated ECU behind it. The stored documents are told apart by
+//! variant name. Two are acquisitions: `sim` reads the ECU's VIN and one other identifier and
+//! ends, and `sim-wait` reads the VIN and then waits two minutes, so that a test can cancel a job
+//! the agent is running. `sim-actuator` has the program of `sim` marked an actuator test, so that
+//! a job of it waits for on-site approval. The three other agents are rows written
 //! straight into the database, with no agent process behind them, so all offline. Two list the
 //! operator as an allowed user and one does not (design 6.6).
 //!
@@ -42,14 +43,16 @@ const USAGE: &str = "usage: ngr-e2e-server --server-bin <ngr-server> --ui-dir <d
 const PASSWORD_VARIABLE: &str = "NGR_E2E_PASSWORD";
 const USERNAME: &str = "e2e-operator";
 const DISPLAY_NAME: &str = "E2E Operator";
-/// The role that may create jobs and list documents (design 6.8).
-const ROLE: &str = "worker";
+/// The roles that may create jobs, actuator tests included, and list documents (design 6.8).
+const ROLES: [&str; 2] = ["worker", "actuatorTester"];
 /// The name the real agent is registered under.
 const AGENT_NAME: &str = "E2E Bench Agent";
 /// The VCI name of the simulated VCI's registration definition.
 const VCI_NAME: &str = "sim-vci";
 /// The variant name of the document whose job stays running until it is cancelled.
 const WAITING_VARIANT: &str = "sim-wait";
+/// The variant name of the actuator-test document, whose job waits for on-site approval.
+const ACTUATOR_VARIANT: &str = "sim-actuator";
 /// How long that job waits after its read, far longer than a test takes to cancel it.
 const WAIT_MILLIS: u32 = 120_000;
 /// An agent row for the agent list to show.
@@ -92,11 +95,11 @@ const START_LIMIT: Duration = Duration::from_secs(120);
 const COMMAND_LIMIT: Duration = Duration::from_secs(30);
 /// How long the connected agent may take to be listed online with the simulated VCI.
 ///
-/// The Playwright configuration of `web/` waits 600 seconds for the ready line, more than the
+/// The Playwright configuration of `web/` waits 660 seconds for the ready line, more than the
 /// bounded waits before it add up to: 60 for the database's start, [`START_LIMIT`] (120) for the
 /// server, 60 each for the `user add` and `registration-code` commands, 10 for the login, 60 for
-/// each of the two documents, [`COMMAND_LIMIT`] (30) each for the agent's `identity` and
-/// `register`, and this limit plus the 10 seconds of its last request (55): 545 seconds.
+/// each of the three documents, [`COMMAND_LIMIT`] (30) each for the agent's `identity` and
+/// `register`, and this limit plus the 10 seconds of its last request (55): 605 seconds.
 const ONLINE_LIMIT: Duration = Duration::from_secs(45);
 /// How long after the server's end a stop signal still explains it. A signal sent to the process
 /// group reaches the server too, which may end before this program has seen its own.
@@ -401,11 +404,21 @@ fn waiting_program() -> Program {
     }
 }
 
-/// Stores the two acquisition documents through the server at `addr`.
+/// The procedure of [`ACTUATOR_VARIANT`]: the reads of [`sim_worker::program`], marked an
+/// actuator test (ADR-558).
+fn actuator_program() -> Program {
+    Program {
+        actuator_test: true,
+        ..sim_worker::program()
+    }
+}
+
+/// Stores the three documents through the server at `addr`.
 async fn add_documents(addr: SocketAddr, cookie: &str) -> Result<(), String> {
     for bytes in [
         sim_worker::document(&sim_worker::program()),
         sim_worker::document_named(WAITING_VARIANT, &waiting_program()),
+        sim_worker::document_named(ACTUATOR_VARIANT, &actuator_program()),
     ] {
         let reply = put_document(addr, cookie, &bytes).await;
         if reply.status / 100 != 2 {
@@ -430,8 +443,8 @@ async fn run(arguments: Arguments, password: String) -> Result<(), String> {
     let mut server =
         KillOnDrop::new(binary.start_on(dir.path(), &database, arguments.port, START_LIMIT));
     let config = dir.path().join("ngr-server.toml");
-    let operator = binary.add_user(&config, USERNAME, DISPLAY_NAME, &[ROLE], &password);
-    eprintln!("ngr-e2e-server: the user {USERNAME} has the role {ROLE}");
+    let operator = binary.add_user(&config, USERNAME, DISPLAY_NAME, &ROLES, &password);
+    eprintln!("ngr-e2e-server: the user {USERNAME} has the roles {ROLES:?}");
     add_agents(&database, &operator).await?;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, arguments.port));
     let cookie = login(addr, USERNAME, &password).await;

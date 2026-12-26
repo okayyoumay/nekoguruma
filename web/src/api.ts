@@ -1,7 +1,9 @@
 /**
  * The routes of the server's Web API that the UI calls (design 13.3; `api/openapi.yaml`: login,
  * logout, me, agents, documents, jobs). The types are written by hand from the schemas of the same
- * names. Requests are same-origin, so the browser sends the session cookie and the `Origin` header.
+ * names. Requests to the server are same-origin, so the browser sends the session cookie and the
+ * `Origin` header. One request goes elsewhere: an on-site decision, to the agent's listener on the
+ * loopback address (`api/asyncapi.yaml` `localOffline`).
  */
 
 export type Role =
@@ -84,6 +86,7 @@ export interface Job {
   kind: string;
   state: JobState;
   progressPermille?: number;
+  confirmation?: { level: 'notifyOnly' | 'gracePeriod' | 'onSiteApproval' | 'twoPerson' };
   failure?: { code: string; procedureCode?: string };
 }
 
@@ -253,6 +256,111 @@ export async function job(jobId: string): Promise<JobResponse> {
 export async function cancelJob(jobId: string): Promise<JobResponse> {
   const path = `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`;
   return jobOf(await send(path, { method: 'POST' }), 202);
+}
+
+/** What a person at the vehicle decides of a job that waits for them (design 6.3, ADR-580). */
+export type Decision = 'approve' | 'refuse';
+
+export type ApprovalTokenResponse =
+  /** `port` is that of the agent's loopback listener (ADR-578). */
+  | { kind: 'token'; token: string; port: number }
+  | { kind: 'signedOut' }
+  | Refusal;
+
+/** How long a request of on-site approval may take before it counts as unanswered. */
+const APPROVAL_LIMIT_MS = 10_000;
+
+/** What `request` resolves to, given a signal that aborts after the limit or when `cancel` does. */
+async function limited<Result>(
+  request: (signal: AbortSignal) => Promise<Result>,
+  cancel?: AbortSignal,
+): Promise<Result> {
+  const ending = new AbortController();
+  const end = (): void => ending.abort();
+  const timer = setTimeout(end, APPROVAL_LIMIT_MS);
+  cancel?.addEventListener('abort', end);
+  try {
+    return await request(ending.signal);
+  } finally {
+    clearTimeout(timer);
+    cancel?.removeEventListener('abort', end);
+  }
+}
+
+/**
+ * A token that says `decision` of the job, signed by the server for the job's agent. A request
+ * not answered within the limit fails as one the server did not answer.
+ */
+export async function onSiteApprovalToken(
+  jobId: string,
+  decision: Decision,
+): Promise<ApprovalTokenResponse> {
+  const path = `/api/v1/jobs/${encodeURIComponent(jobId)}/on-site-approval-token`;
+  return limited(async (signal) => {
+    const response = await send(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision }),
+      signal,
+    });
+    if (response?.status === 401) return { kind: 'signedOut' };
+    if (response?.status !== 200) return refused(response);
+    const body = await fromBody(
+      response,
+      ({ token, approvalPort: port }: { token?: unknown; approvalPort?: unknown }) =>
+        typeof token === 'string' &&
+        token !== '' &&
+        typeof port === 'number' &&
+        Number.isInteger(port) &&
+        port >= 1 &&
+        port <= 65_535
+          ? { kind: 'token' as const, token, port }
+          : { kind: 'failed' as const, status: response.status },
+    );
+    return body.kind === 'failed' ? { ...body, title: null, code: null } : body;
+  });
+}
+
+export type OnSiteDecisionResponse =
+  /** The listener says it took the decision, which proves nothing of the job (ADR-580). */
+  | { kind: 'taken' }
+  /**
+   * No answer: nothing listens or the browser blocked the request; or, with `givenUp`, the page
+   * stopped waiting (the limit or `cancel`), so the listener may have taken the decision.
+   */
+  | { kind: 'unreached'; givenUp: boolean }
+  | Refusal;
+
+/**
+ * Hands the server's token to the agent on this device, over loopback (design 5.7.1, ADR-579).
+ * The address is `127.0.0.1`, not `localhost`, which the listener redirects. A redirect is an
+ * error, so the token goes nowhere else.
+ */
+export async function sendOnSiteDecision(
+  port: number,
+  jobId: string,
+  token: string,
+  cancel: AbortSignal,
+): Promise<OnSiteDecisionResponse> {
+  return limited(async (signal) => {
+    let response: Response;
+    try {
+      response = await fetch(
+        `http://127.0.0.1:${port}/v1/jobs/${encodeURIComponent(jobId)}/on-site-decision`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Ngr-Request': '1' },
+          body: JSON.stringify({ token }),
+          credentials: 'omit',
+          redirect: 'error',
+          signal,
+        },
+      );
+    } catch {
+      return { kind: 'unreached', givenUp: signal.aborted };
+    }
+    return response.status === 204 ? { kind: 'taken' } : refused(response);
+  }, cancel);
 }
 
 export type JobResultResponse =

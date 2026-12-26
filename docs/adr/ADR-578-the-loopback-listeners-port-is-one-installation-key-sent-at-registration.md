@@ -1,7 +1,7 @@
 # ADR-578: The Loopback Listener's Port Is One Installation Key, Sent at Registration and Returned With the Approval Token
 
 **Date:** 2026-12-26
-**Status:** Accepted
+**Status:** Accepted (detailed by ADR-579)
 **Affects:** design 5.2, 6.3, 6.4, 6.7; `api/openapi.yaml`, `api/asyncapi.yaml` (`localOffline`), `db/migrations/0024_agent_approval_port.sql`, `db/README.md`; `crates/shared-proto` (`DEFAULT_LOCAL_PORT`), `crates/agent` (`installation`, `registration`, `connect`), `crates/server` (`register`, `approval_tokens`); details ADR-463 (item 7's request and item 16's record), ADR-559 and ADR-564
 
 ## Context

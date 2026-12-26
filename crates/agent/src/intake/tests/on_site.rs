@@ -9,10 +9,10 @@ use super::*;
 use crate::outbox::Step;
 
 /// A clock a test sets, so that a boundary is judged at exactly its second.
-struct ManualClock(AtomicU64);
+pub(super) struct ManualClock(AtomicU64);
 
 impl ManualClock {
-    fn set(&self, now: u64) {
+    pub(super) fn set(&self, now: u64) {
         self.0.store(now, Ordering::SeqCst);
     }
 }
@@ -24,7 +24,7 @@ impl Clock for ManualClock {
 }
 
 /// A rig whose device clock stands at `NOW` until the test sets it.
-fn rig_on_a_manual_clock(preset: &'static str) -> (Rig, Arc<ManualClock>) {
+pub(super) fn rig_on_a_manual_clock(preset: &'static str) -> (Rig, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock(AtomicU64::new(NOW)));
     let rig = Rig::build(
         Arc::new(NoPlans),
@@ -42,12 +42,12 @@ pub(super) fn actuator_test(job: u32) -> Spec {
 
 /// What an approval token of a test says.
 pub(super) struct Token {
-    job: u32,
+    pub(super) job: u32,
     pub(super) decision: OnSiteDecision,
-    agent: &'static str,
-    operator: &'static str,
-    issued_at: u64,
-    expires_at: u64,
+    pub(super) agent: &'static str,
+    pub(super) operator: &'static str,
+    pub(super) issued_at: u64,
+    pub(super) expires_at: u64,
 }
 
 impl Token {
@@ -151,7 +151,7 @@ pub(super) fn ran() -> (String, Option<String>) {
     state("preconditionFailed", Some("linkNotOpened"))
 }
 
-fn approved(value: bool) -> (String, Option<String>) {
+pub(super) fn approved(value: bool) -> (String, Option<String>) {
     state(&format!("onSiteDecision:{value}"), None)
 }
 

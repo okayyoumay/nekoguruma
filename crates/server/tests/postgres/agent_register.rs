@@ -206,6 +206,40 @@ fn record_exists(env: &AgentEnv) -> bool {
     Path::new(&env.record()).exists()
 }
 
+/// An installation file without `local_port` registers the listener's default port, 8099
+/// (ADR-578). Nothing connects, so no listener takes the port.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_installation_without_a_local_port_registers_the_default() {
+    let world = World::new().await;
+    world.add_operator("alice").await;
+    let env = AgentEnv::new();
+    let fingerprint = fingerprint(&env).await;
+    let (code, server_key) = issue(&world, &fingerprint).await;
+    let installation = env.home.path().join("agent.toml");
+    env.install(world.server.addr.port());
+    let text = std::fs::read_to_string(&installation).unwrap();
+    let without: String = text
+        .lines()
+        .filter(|line| !line.starts_with("local_port"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_ne!(without, text);
+    std::fs::write(&installation, without).unwrap();
+
+    let output = run(
+        env.command(&agent::register_args(&server_key)),
+        format!("{code}\n"),
+    )
+    .await;
+    assert_exit(&output, 0);
+    let record = Record::read(&env.record()).expect("the record is stored and valid");
+    assert_eq!(record.approval_port, 8099);
+    assert_eq!(
+        world.sql("SELECT approval_port::text FROM agents").await,
+        "8099"
+    );
+}
+
 /// A registration against the real server: the record matches what the server stored, and what
 /// the agent printed matches the record.
 #[tokio::test(flavor = "multi_thread")]
@@ -243,11 +277,15 @@ async fn an_agent_registers_with_a_code_and_stores_the_record() {
     assert!(!record.allow_remote);
     assert_eq!(record.agent_key_fingerprint, fingerprint);
     assert_eq!(record.instruction_key_id, server_key);
-    // The installation file sets no local_port, so the default was sent and stored (ADR-578).
-    assert_eq!(record.approval_port, 8099);
+    // The installation file's local_port was sent and stored (ADR-578).
+    let installed = std::fs::read_to_string(env.home.path().join("agent.toml")).unwrap();
+    assert!(
+        installed.contains(&format!("local_port = {}\n", record.approval_port)),
+        "{installed}"
+    );
     assert_eq!(
         world.sql("SELECT approval_port::text FROM agents").await,
-        "8099"
+        record.approval_port.to_string()
     );
     assert_eq!(
         record.server_origin,

@@ -506,7 +506,7 @@ async fn a_waiting_job_waits_again_after_every_restart() {
     assert_eq!(rig.attempts.count(&job_id(1), 1, None), 1);
 }
 
-fn recorded(job: u32, approved: bool) -> RecordedDecision {
+pub(super) fn recorded(job: u32, approved: bool) -> RecordedDecision {
     RecordedDecision {
         job_id: job_id(job),
         generation: 1,
@@ -568,11 +568,14 @@ async fn a_refusal_on_record_ends_the_job_cancelled_at_a_restart() {
 #[tokio::test(start_paused = true)]
 async fn a_begun_job_without_a_record_of_its_approval_is_not_held() {
     let rig = Rig::holding_jobs(|held| {
-        held.unconfirmed(1);
-        vec![held.record(&actuator_test(1))]
+        held.run_started(1);
+        // Not an actuator test, which ends before the hold is reached (ADR-576).
+        let mut spec = Spec::new(1, JobKind::RunSequence, &[&reading_document()]);
+        spec.level = ConfirmationLevel::OnSiteApproval;
+        vec![held.record(&spec)]
     });
-    rig.objects.has(&actuator_document());
-    assert_eq!(rig.ended(1).await.0, "needsOnSiteRecovery");
+    rig.objects.has(&reading_document());
+    assert_eq!(rig.ended(1).await, state("failed", Some("internal")));
     assert_eq!(rig.intake.approvals.waiting_generation(&job_id(1)), None);
     assert_eq!(rig.vci_lookups(), 0);
 }

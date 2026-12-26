@@ -629,6 +629,9 @@ struct Watched {
     locked: Arc<AtomicBool>,
     /// The start deadline, `None` for a job that is not judged by it.
     deadline: Option<u64>,
+    /// The job is of the kind `actuatorTest`: once it has begun, it ends on site unless its own
+    /// verdict or an operator's cancel ends it (ADR-576).
+    actuator_test: bool,
 }
 
 /// What a job is run as, after the checks.
@@ -1230,7 +1233,8 @@ impl<S: WorkerSupply> Worker<S> {
             mode: self.parts.mode,
             route,
         };
-        let (watched, first) = self.watch(key, deadline);
+        let (mut watched, first) = self.watch(key, deadline);
+        watched.actuator_test = named.kind == JobKind::ActuatorTest;
         let lock_cancel = Arc::clone(&watched.lock_cancel);
         let job_cancel = Arc::clone(&watched.job_cancel);
         let locked = Arc::clone(&watched.locked);
@@ -1373,6 +1377,7 @@ impl<S: WorkerSupply> Worker<S> {
             started,
             locked: Arc::new(AtomicBool::new(false)),
             deadline,
+            actuator_test: false,
         };
         (watched, first)
     }
@@ -1385,7 +1390,8 @@ impl<S: WorkerSupply> Worker<S> {
     /// released and a run that ended `Ok` is reported; only a run that does not end in time is
     /// dropped, and its job stays open. An operator's cancel sets the same two flags and has no
     /// such bound: a run that holds it through a section runs on until the section ends
-    /// (ADR-568).
+    /// (ADR-568). An actuator test that began ends on site unless its own verdict or an
+    /// operator's cancel ends it (ADR-576).
     async fn supervise<T: Send + 'static>(
         &self,
         key: &JobKey,
@@ -1402,6 +1408,7 @@ impl<S: WorkerSupply> Worker<S> {
             mut started,
             locked,
             deadline,
+            actuator_test,
         } = watched;
         let cancel_run = || {
             lock_cancel.store(true, Ordering::Relaxed);
@@ -1482,9 +1489,20 @@ impl<S: WorkerSupply> Worker<S> {
         // agent stops, so a stop leaves a cancelled job open and the server sends the cancel
         // again.
         let cancelled = self.queue.is_cancelled(key);
+        // Once an actuator test has begun, an end that is not its own says nothing of the
+        // outputs: it ends as a restart would end it (design 5.5, ADR-576).
+        let interrupts = actuator_test && began_now;
+        let panicked = || {
+            if interrupts {
+                tracing::warn!("an actuator test was interrupted; its run task panicked");
+                Ending::state(job_report::actuator_test_interrupted())
+            } else {
+                Ending::panicked()
+            }
+        };
         match joined {
             Err(error) if error.is_cancelled() => Ending::Open,
-            Err(_) => Ending::panicked(),
+            Err(_) => panicked(),
             Ok(Err(VciShellError::Cancelled)) => {
                 if cancelled && let Some(state) = mode.ended_by_cancel() {
                     Ending::state(state)
@@ -1556,7 +1574,7 @@ impl<S: WorkerSupply> Worker<S> {
                         );
                         JournalStanding::Clean
                     }
-                    Err(_) => return Ending::panicked(),
+                    Err(_) => return panicked(),
                 };
                 // An operator's cancel is not resumed, and one taken at a run's interruptible
                 // point does not end it on site only because a resume could not go on from there.
@@ -1583,6 +1601,25 @@ impl<S: WorkerSupply> Worker<S> {
                             state: JobState::Completed,
                             result: bytes,
                         }
+                    }
+                    // The verdicts that stand are the ones a restart lets stand (the journal's
+                    // decision), and an operator's cancel at an interruptible point.
+                    JobOutcome::Terminal(state)
+                        if interrupts
+                            && !(cancelled && state == JobState::Cancelled)
+                            && !matches!(standing, JournalStanding::Decided(_))
+                            && !matches!(
+                                result,
+                                Err(JobError::ProcedureFailed { .. }
+                                    | JobError::IdentityMismatch { .. })
+                            ) =>
+                    {
+                        tracing::warn!(
+                            ?state,
+                            external = result.as_ref().err().map(external),
+                            "an actuator test was interrupted"
+                        );
+                        Ending::state(job_report::actuator_test_interrupted())
                     }
                     JobOutcome::Terminal(state) => Ending::state(state),
                     JobOutcome::Open | JobOutcome::None => Ending::Open,

@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-25
 **Status:** Accepted
-**Affects:** design 5.1, 5.5, 6.8; `crates/agent` (`intake`, `job_report`, `docs/ngr-agent.md`);
+**Affects:** design 5.1, 5.3, 5.5, 5.6, 6.8, 8.2.5; `crates/agent` (`intake`, `job_report`, `docs/ngr-agent.md`);
 details ADR-558; amends ADR-513 item 3 and ADR-568 item 9, and replaces a consequence of ADR-560
 and of ADR-564
 
@@ -37,7 +37,13 @@ them.
 4. **The journal's own verdict stands** (a procedure failure, an identity abort, a run's stop):
    the run had ended, and what it reported is reported again. An on-site standing of the journal
    gives way to item 2's detail; its reason goes to the operational log.
-5. **The command-line `run` is unchanged.** It takes no job instruction, so it has no kind to
+5. **A live run ends as a restart would end it.** A run of an actuator test that began and that
+   would end other than `completed` ends `needsOnSiteRecovery` with item 2's detail: a host, VM or
+   link error, a panic, or any other end that is not the run's own verdict. The ends that stand are
+   the ones item 4 lets stand (the journal's decision, so a procedure failure, an identity abort
+   and a run's stop) and an operator's cancel that ends the run `cancelled`. An end that leaves the
+   job open stays open and meets item 2 at its next dequeue.
+6. **The command-line `run` is unchanged.** It takes no job instruction, so it has no kind to
    compare the mark with.
 
 Rejected: a failure code of its own for the disagreement, which would give the server nothing it
@@ -51,5 +57,13 @@ needs a record of them that does not exist.
   at the vehicle is asked to look.
 - A run of the agent that fails and leaves the job open ends it on site at its next dequeue, a
   minute later (ADR-513 item 13), not at once.
+- A live actuator test that an operator cancels ends `cancelled`, while one served again after
+  it began ends on site whatever was cancelled (item 3). The difference is deliberate: a live
+  cancel is taken at an interruptible point the author chose. It does not say the IO controls the
+  run took were returned.
+- Two refusals made at the dequeue before the kind is known end without item 2's detail, though
+  nothing is sent: an envelope that no longer verifies (`instructionNoLongerVerifies`, ended by
+  the journal's standing) and the attempt bound of a journal that cannot be read (the standing's
+  general ending).
 - The agent has no offline job package and no offline kit yet. Whatever starts a job from either
   has no instruction of the kind `actuatorTest` to run and must refuse a marked program.

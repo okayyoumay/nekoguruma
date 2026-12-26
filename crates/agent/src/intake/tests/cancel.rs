@@ -11,7 +11,10 @@ use crate::outbox::Step;
 use crate::restart::OnSiteReason;
 
 /// The intake's front over a worker the test drives itself.
-fn intake_over(rig: &Rig, worker: &Worker<crate::vci_shell::LaunchedWorkers>) -> JobIntake {
+pub(super) fn intake_over(
+    rig: &Rig,
+    worker: &Worker<crate::vci_shell::LaunchedWorkers>,
+) -> JobIntake {
     JobIntake {
         queue: Arc::clone(&worker.queue),
         approvals: Arc::clone(&worker.approvals),

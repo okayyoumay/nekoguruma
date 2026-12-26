@@ -362,6 +362,44 @@ async fn the_two_transactions_at_once_make_one_dataset_whichever_takes_the_row_f
     lab.finish().await;
 }
 
+// C11: the final write gives up on the job's row, and its whole transaction with it.
+#[tokio::test]
+async fn a_final_write_that_cannot_lock_the_job_leaves_the_upload_completing() {
+    let mut lab = Lab::new().await;
+    let job = lab.job().await;
+    lab.report(&job, "completed").await;
+    let id = sent(&lab.fx, &job, "result", &good()).await;
+    let mut hold = lab.fx.u.w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM jobs WHERE id = $1::uuid FOR UPDATE")
+        .bind(&job)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    // The row is held until the request is answered, which the server's lock timeout does.
+    let (refused, ()) = tokio::join!(
+        lab.fx.complete(&id),
+        wait_for_lock(&lab.fx.u.w, COMPLETION_LOCK)
+    );
+    assert_eq!(refused.status, 503, "{} {}", refused.head, refused.body);
+    let row = lab
+        .fx
+        .sql(&format!(
+            "SELECT concat_ws('|', state, coalesce(verdict, '-')) FROM job_objects \
+             WHERE id = '{id}'"
+        ))
+        .await;
+    assert_eq!(row, "completing|-");
+    lab.neither(&job, "the lock timed out").await;
+    assert_eq!(lab.datasets().await, "0");
+
+    hold.commit().await.unwrap();
+    lab.complete(&id).await;
+    lab.dataset(&job).await;
+    assert_rows(&lab.fx, &job).await;
+    lab.assert_settled().await;
+    lab.finish().await;
+}
+
 // C3
 #[tokio::test]
 async fn a_result_that_is_no_state_of_this_build_marks_the_completed_job_and_stays_readable() {
@@ -584,6 +622,43 @@ async fn a_result_that_cannot_be_read_back_stays_completing_until_it_can() {
     lab.dataset(&job).await;
     assert_rows(&lab.fx, &job).await;
     lab.assert_settled().await;
+    lab.finish().await;
+}
+
+// C10: the store loses the object between its own completion and the read that judges it.
+#[tokio::test]
+async fn a_result_lost_before_it_is_judged_fails_its_upload_when_completed_again() {
+    let mut lab = Lab::new().await;
+    let job = lab.job().await;
+    lab.report(&job, "completed").await;
+    let id = sent(&lab.fx, &job, "result", &good()).await;
+    let row = format!(
+        "SELECT concat_ws('|', state, coalesce(verdict, '-')) FROM job_objects WHERE id = '{id}'"
+    );
+    let hold = lab.fx.wrap.hold_gets();
+    let (lost, ()) = tokio::join!(lab.fx.complete(&id), async {
+        hold.entered().await;
+        let key = lab
+            .fx
+            .sql(&format!(
+                "SELECT storage_key FROM job_objects WHERE id = '{id}'"
+            ))
+            .await;
+        lab.fx
+            .wrap
+            .delete(&ObjectKey::parse(&key).unwrap())
+            .await
+            .unwrap();
+        hold.release();
+    });
+    assert_eq!(lost.status, 503, "{} {}", lost.head, lost.body);
+    assert_eq!(lab.fx.sql(&row).await, "completing|-");
+
+    let again = lab.fx.complete(&id).await;
+    assert_eq!(again.status, 409, "{} {}", again.head, again.body);
+    assert_eq!(lab.fx.sql(&row).await, "failed|-");
+    lab.neither(&job, "a lost result").await;
+    assert_eq!(lab.datasets().await, "0");
     lab.finish().await;
 }
 

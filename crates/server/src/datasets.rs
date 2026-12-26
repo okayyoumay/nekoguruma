@@ -62,14 +62,24 @@ impl DatasetVerdict {
     }
 }
 
-/// Judges the bytes of a `result`: a JSON object whose `schema_version` is this build's and that
-/// parses as a [`VmState`]. The version is looked at first, since a state of another version need
-/// not parse. With a verdict other than `Ok` comes where and why, without the content.
+/// Judges the bytes of a `result`: a JSON object, in UTF-8, whose `schema_version` is this build's
+/// and that parses as a [`VmState`]. The version is looked at first, since a state of another
+/// version need not parse; any other integer is another version. With a verdict other than `Ok`
+/// comes where and why, without the content.
 pub(crate) fn judge(bytes: &[u8]) -> (DatasetVerdict, Option<String>) {
     #[derive(Deserialize)]
     struct Probe {
-        schema_version: u32,
+        schema_version: serde_json::Number,
     }
+    // Checked as a whole: the parser does not look at the text of the members it skips, and the
+    // read of a dataset answers these bytes as JSON.
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => {
+            let cause = format!("not UTF-8 after byte {}", error.valid_up_to());
+            return (DatasetVerdict::Malformed, Some(cause));
+        }
+    };
     // A struct also reads from a JSON array, which is not the document the agent writes.
     if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
         return (
@@ -86,20 +96,35 @@ pub(crate) fn judge(bytes: &[u8]) -> (DatasetVerdict, Option<String>) {
             error.column()
         )
     };
-    match serde_json::from_slice::<Probe>(bytes) {
-        Err(error) => (DatasetVerdict::Malformed, Some(cause(error))),
-        Ok(probe) if probe.schema_version != IR_SCHEMA_VERSION => (
-            DatasetVerdict::UnknownSchemaVersion,
-            Some(format!(
-                "schema version {}, this build's is {IR_SCHEMA_VERSION}",
-                probe.schema_version
-            )),
-        ),
-        Ok(_) => match serde_json::from_slice::<VmState>(bytes) {
-            Ok(_) => (DatasetVerdict::Ok, None),
-            Err(error) => (DatasetVerdict::Malformed, Some(cause(error))),
-        },
+    let version = match serde_json::from_str::<Probe>(text) {
+        Ok(probe) => probe.schema_version,
+        Err(error) => return (DatasetVerdict::Malformed, Some(cause(error))),
+    };
+    if !is_integer(&version) {
+        return (
+            DatasetVerdict::Malformed,
+            Some("schema_version is not an integer".to_owned()),
+        );
     }
+    if version.as_u64() != Some(u64::from(IR_SCHEMA_VERSION)) {
+        let cause = format!("schema version {version}, this build's is {IR_SCHEMA_VERSION}");
+        return (DatasetVerdict::UnknownSchemaVersion, Some(cause));
+    }
+    match serde_json::from_str::<VmState>(text) {
+        Ok(_) => (DatasetVerdict::Ok, None),
+        Err(error) => (DatasetVerdict::Malformed, Some(cause(error))),
+    }
+}
+
+/// Whether the number is an integer. The parser holds one past 64 bits as a float, so an integral
+/// float of 2^63 or more in magnitude counts as one.
+fn is_integer(number: &serde_json::Number) -> bool {
+    const PAST_I64: f64 = 9_223_372_036_854_775_808.0;
+    number.is_i64()
+        || number.is_u64()
+        || number
+            .as_f64()
+            .is_some_and(|float| float.fract() == 0.0 && float.abs() >= PAST_I64)
 }
 
 /// Locks the job's row, which orders the two transactions that call [`settle_dataset`].
@@ -358,6 +383,12 @@ mod tests {
         }
     }
 
+    /// A state of this build's version as text, with `member` as one more member at its front.
+    fn with_member(member: &[u8]) -> Vec<u8> {
+        let json = serde_json::to_vec(&state(IR_SCHEMA_VERSION)).unwrap();
+        [&b"{"[..], member, &b","[..], &json[1..]].concat()
+    }
+
     fn judged(bytes: &[u8]) -> DatasetVerdict {
         judge(bytes).0
     }
@@ -381,6 +412,32 @@ mod tests {
     }
 
     #[test]
+    fn any_other_integer_is_another_version_and_anything_else_is_no_version() {
+        for version in [
+            "-1",
+            "-9223372036854775809",
+            "4294967296",
+            "18446744073709551615",
+            "18446744073709551616",
+        ] {
+            let json = format!(r#"{{"schema_version":{version}}}"#);
+            assert_eq!(
+                judged(json.as_bytes()),
+                DatasetVerdict::UnknownSchemaVersion,
+                "{version}"
+            );
+        }
+        for version in ["1.5", "-0.5", "\"1\"", "null", "true", "[1]"] {
+            let json = format!(r#"{{"schema_version":{version}}}"#);
+            assert_eq!(
+                judged(json.as_bytes()),
+                DatasetVerdict::Malformed,
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
     fn anything_that_is_not_a_state_is_malformed_and_its_cause_quotes_no_content() {
         let missing = format!(r#"{{"schema_version":{IR_SCHEMA_VERSION},"pc":"secret"}}"#);
         let as_array = serde_json::to_vec(&serde_json::json!([
@@ -396,6 +453,9 @@ mod tests {
         .unwrap();
         let mut trailing = serde_json::to_vec(&state(IR_SCHEMA_VERSION)).unwrap();
         trailing.extend_from_slice(b" x");
+        // A member the state does not have is skipped by the parser, its text unread.
+        assert_eq!(judged(&with_member(b"\"x\":\"y\"")), DatasetVerdict::Ok);
+        let not_utf8 = with_member(b"\"x\":\"\xff\"");
         for bytes in [
             &b""[..],
             b"\xff\xfe",
@@ -406,6 +466,7 @@ mod tests {
             missing.as_bytes(),
             &as_array,
             &trailing,
+            &not_utf8,
         ] {
             let (verdict, cause) = judge(bytes);
             assert_eq!(

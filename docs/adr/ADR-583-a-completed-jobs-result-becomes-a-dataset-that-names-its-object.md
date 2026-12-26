@@ -67,5 +67,9 @@ ADR-236 do not fit it.
 - A `completed` job with neither a dataset nor an error may still get a result, or never will,
   and the server cannot tell which.
 - The times are the server's. The device's time of the end stays in the job's events.
-- What happens to work records and annotations of a dataset that retention removes is decided
-  with those records.
+- This ADR does not decide what happens to work records and annotations of a dataset that
+  retention removes; that belongs to the design of those records.
+- The complete request of a `result` reads the object a second time (the store's read-back read
+  it once), one judgement at a time per server, so a large result takes longer to complete. A
+  completion that outlasts `COMPLETE_WAIT` answers 202, and the agent follows it through the
+  status route.

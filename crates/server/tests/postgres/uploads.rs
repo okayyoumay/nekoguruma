@@ -442,7 +442,10 @@ impl MultipartStore for Wrap {
             }
             match &self.inner {
                 Some(inner) => inner.delete(key).await,
-                None => Ok(()),
+                None => {
+                    self.completed.lock().unwrap().remove(key.as_str());
+                    Ok(())
+                }
             }
         })
     }

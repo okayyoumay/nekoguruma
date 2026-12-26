@@ -17,8 +17,11 @@ CREATE UNIQUE INDEX datasets_procedure ON datasets (tenant_id, job_id) WHERE kin
 
 ALTER TABLE jobs
     ADD COLUMN dataset_error text
-        CONSTRAINT jobs_dataset_error_check CHECK (dataset_error IN ('malformed','unknownSchemaVersion'));
+        CONSTRAINT jobs_dataset_error_check CHECK (dataset_error IN ('malformed','unknownSchemaVersion')),
+    ADD CONSTRAINT jobs_dataset_mark_check CHECK (dataset_id IS NULL OR dataset_error IS NULL);
 
 ALTER TABLE job_objects
     ADD COLUMN verdict text
-        CONSTRAINT job_objects_verdict_check CHECK (verdict IN ('ok','malformed','unknownSchemaVersion'));
+        CONSTRAINT job_objects_verdict_check CHECK (verdict IN ('ok','malformed','unknownSchemaVersion')),
+    ADD CONSTRAINT job_objects_verdict_finished_result_check
+        CHECK (verdict IS NULL OR (kind = 'result' AND state = 'finished'));

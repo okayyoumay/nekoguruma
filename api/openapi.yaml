@@ -268,7 +268,8 @@ paths:
         Answers the job's `result` object byte for byte as its agent uploaded it (5.2): for a
         procedure run the final state of the run as JSON, for an identification job its report.
         The result is the one of the job's current ownership generation whose upload is
-        finished, whatever the job's state. The server does not read or change its content.
+        finished, whatever the job's state. The server answers the bytes unchanged; it reads the
+        content only to judge it for the job's dataset when the upload completes (ADR-583).
 
         Who may read it is who may read the job (`GET /v1/jobs/{jobId}`, ADR-567), and a caller
         who may not gets that route's **404**. A caller who may, for a job with no finished
@@ -1358,7 +1359,8 @@ paths:
         store or database error ends the task with no outcome to answer: the answer is **503**
         (**500** where the complete route answers 500) and the row is as the task left it,
         `completing` once its first step was made, for a repeat, a request to complete or the
-        server's pass to finish. The status is thus not free of effects: it can start a
+        server's pass to finish. For a `result` that task also judges the object and can settle
+        the job's dataset, as described for the complete route (ADR-583). The status is thus not free of effects: it can start a
         completion and write the row. `HEAD` is answered like `GET`, without a body.
 
         The shape step ends with the proof's request: when the request carries `Ngr-Nonce`
@@ -1424,7 +1426,11 @@ paths:
         row from `open` to `completing` by a compare-and-set, runs the store's completion (it
         checks the parts, completes the upload, reads the object back and compares its length
         and SHA-256 with the row's) and then writes the result; the row becomes `finished` only
-        after the verification. The task outlives the request, and every request for the
+        after the verification. A `result` is then read back a second time and judged for the job's
+        dataset (ADR-583): a read that fails, or a digest that differs, answers **503** and
+        leaves the row `completing` (the store's own completion mismatch, by contrast, makes it
+        `failed`). The write that makes the row `finished` can also create the job's dataset or
+        set its `datasetError`. The task outlives the request, and every request for the
         upload waits for it up to 20 seconds: **200** `finished` when it is done, else **202**
         `completing`, and the agent repeats the request. A part problem (the parts are not as
         expected, or add up to another length) returns the row to `open` and answers **409**

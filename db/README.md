@@ -138,7 +138,8 @@ datasets of other kinds). Such a dataset has one chunk, `seq` 0, of the format `
 `storage_key`, `digest` and `size_bytes` are those of the job's `result` row in `job_objects`: two
 rows name one object, and whatever removes it removes both and clears `jobs.dataset_id`.
 `job_objects.verdict` (`ok`, `malformed` or `unknownSchemaVersion`) is written with `finished` on a
-`result` the server judged; it is empty on every other row. `jobs.dataset_id` is set, or
+`result` the server judged; it is empty on every other row (a CHECK). A job never has both
+`dataset_id` and `dataset_error` (a CHECK). `jobs.dataset_id` is set, or
 `jobs.dataset_error` to `malformed` or `unknownSchemaVersion`, by whichever of the job's
 `completed` end and the result's `finished` write commits second, each under the job's row lock.
 Both stay empty for every other job.

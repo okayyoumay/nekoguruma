@@ -370,7 +370,11 @@ hand, so `Arc<dyn MultipartStore>` works, and `Server::object_store()` returns t
   (cut, idle for 30 seconds) is an I/O error and deletes nothing. A retry after the upload was
   completed finds the upload gone and the object present and reads the object back again, so a
   completion whose answer was lost is finished by calling it again; with no object it is
-  `NotFound`.
+  `NotFound`. A CompleteMultipartUpload answered with 500 and the code `InternalError` (on
+  Windows, RustFS fails its move of the data when another handle holds a file for a moment) makes
+  `complete` run again from its listing, under the same lock, after 100 ms and then 400 ms, with a
+  warning `the object store retries a completion` at most once a minute; the third such answer is the error,
+  and any other answer is the error at once (ADR-581).
 - `get(key)` returns the object's length (from its `content-length`) and an `AsyncRead` that
   fails after 30 seconds without a byte and has no total bound. It verifies nothing; `NotFound`
   for a missing key.
@@ -387,7 +391,8 @@ The rules the implementation keeps:
   connection to `127.0.0.1:<port>` (`connection: close`), over TLS to a peer that presents the
   pinned certificate only (`S3Store::open` takes the pin; a refusal is `StoreError::Untrusted`,
   and nothing, the signed URL included, is written before the handshake accepted the peer): no
-  pool, no retry, no redirect, no HTTP/2. The object server may close the connection without a TLS
+  pool, no retry (apart from the readiness probe and the completion above), no redirect, no
+  HTTP/2. The object server may close the connection without a TLS
   close_notify after a response: a body that is complete by its length is read in full, and a
   body that is cut short, or that has no length and ends in such a close, is an error.
   `presign_part` and `presign_get` return URLs with the scheme `https` and the pin they were
@@ -1860,7 +1865,10 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   skipped foreign uploads and the sorted signed query), every check of `complete` and that it
   sends nothing then, the read-back (a mismatch deletes, a failed delete is answered instead, a
   length mismatch, a cut read-back deletes nothing, the idle timeout, a retry after completion,
-  an upload lost to a race, the object server's own refusal of a part), the key lock (two
+  an upload lost to a race, the object server's own refusal of a part), the repeat of a completion
+  answered 500 `InternalError` (from the listing, after the pauses, an object that landed before
+  its 500 read back, a changed upload or a gone one on the repeat, the third such answer and any
+  other answer or step not repeated, ADR-581), the key lock (two
   completions, a delete behind a completion, another key free), `get` and the delete order (the
   exact key, three rounds, nothing to delete, a failed abort).
 - The local store's unit tests (`storage/local/tests.rs`) need no database and run on every

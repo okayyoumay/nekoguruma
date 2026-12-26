@@ -23,8 +23,11 @@
 //! - Deleting a key lists the uploads whose key starts with it, aborts those whose key is exactly
 //!   it, and repeats (at most three rounds, since a writer may start another upload meanwhile),
 //!   then deletes the object. Deleting what is not there succeeds.
-//! - No request is retried, none follows a redirect, no connection is reused, and every wait is
-//!   bounded: control requests by 30 s, a body being read by 30 s of silence and no total.
+//! - A completion that the object server answers with a 500 `InternalError` is tried again, from
+//!   the listing, after 100 ms and then 400 ms, with a warning at most once a minute; the third
+//!   such answer is the error (ADR-581). Apart from that and the bucket's readiness, no request is retried,
+//!   none follows a redirect, no connection is reused, and every wait is bounded: control
+//!   requests by 30 s, a body being read by 30 s of silence and no total.
 //!   Responses are bounded too: XML by 4 MiB, an error body by 64 KiB (the rest is not read).
 //! - Nothing is logged or put into an error from a URL, a key, an upload ID or a message the
 //!   object server sent: an error is an operation, an HTTP status or an `ErrorKind`. An answer
@@ -98,6 +101,9 @@ pub struct Tuning {
     pub min_part_bytes: u64,
     /// The largest object.
     pub max_object_bytes: u64,
+    /// The pauses before the further attempts at a completion that the object server answered
+    /// with a 500 `InternalError` (ADR-581): one attempt more than there are pauses.
+    pub complete_retry_delays: Vec<Duration>,
 }
 
 impl Default for Tuning {
@@ -113,6 +119,7 @@ impl Default for Tuning {
             max_error_bytes: 64 * 1024,
             min_part_bytes: 5 * 1024 * 1024,
             max_object_bytes: 4 * 1024 * 1024 * 1024,
+            complete_retry_delays: vec![Duration::from_millis(100), Duration::from_millis(400)],
         }
     }
 }
@@ -137,6 +144,8 @@ struct Inner {
     tuning: Tuning,
     /// One mutex per key in use; an entry nobody holds is dropped at the next call.
     locks: Mutex<HashMap<ObjectKey, Arc<tokio::sync::Mutex<()>>>>,
+    /// When a repeated completion was last logged (ADR-581 item 4).
+    retry_logged: Mutex<Option<std::time::Instant>>,
 }
 
 /// What a request answered: the status, the head and the body read (bounded).
@@ -160,6 +169,19 @@ impl Reply {
             source,
         }
     }
+}
+
+/// A repeated completion is logged at most this often, so a lasting failure of the object server
+/// does not fill the log (ADR-581 item 4).
+const RETRY_LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// Whether `error` is the object server's 500 `InternalError`, the answer a completion may be
+/// repeated after (ADR-581).
+fn is_internal_error(error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::Server { status: 500, code: Some(code), .. } if code == "InternalError"
+    )
 }
 
 /// A listing, or that the upload it asked about is gone.
@@ -238,6 +260,7 @@ impl Inner {
             pin: *pin,
             tuning,
             locks: Mutex::new(HashMap::new()),
+            retry_logged: Mutex::new(None),
         })
     }
 
@@ -612,24 +635,51 @@ impl Inner {
         length: u64,
     ) -> Result<(), StoreError> {
         let _guard = self.lock_key(&upload.key).await;
-        match self.list_parts_raw(upload).await? {
-            Listing::Gone => {
-                // A retry: the upload was completed (or aborted) already.
-                if !self.head_object(&upload.key).await? {
-                    return Err(StoreError::NotFound);
-                }
-            }
-            Listing::Found(parts) => {
-                self.check_parts(&parts, length)?;
-                if !self.complete_request(upload, &parts).await? {
-                    // The upload went away between the listing and the completion.
+        let mut delays = self.tuning.complete_retry_delays.iter();
+        loop {
+            match self.list_parts_raw(upload).await? {
+                Listing::Gone => {
+                    // A retry: the upload was completed (or aborted) already.
                     if !self.head_object(&upload.key).await? {
                         return Err(StoreError::NotFound);
                     }
                 }
+                Listing::Found(parts) => {
+                    self.check_parts(&parts, length)?;
+                    match self.complete_request(upload, &parts).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            // The upload went away between the listing and the completion.
+                            if !self.head_object(&upload.key).await? {
+                                return Err(StoreError::NotFound);
+                            }
+                        }
+                        Err(error) => match delays.next() {
+                            // The bundled object server answers a passing failure of its own
+                            // (on Windows, a file another handle holds) as a 500 `InternalError`
+                            // (ADR-581): the whole step runs again, from the listing, since a
+                            // completion is safe to repeat and the read-back checks the result.
+                            Some(delay) if is_internal_error(&error) => {
+                                if crate::health::may_log(
+                                    &self.retry_logged,
+                                    std::time::Instant::now(),
+                                    RETRY_LOG_EVERY,
+                                ) {
+                                    tracing::warn!(
+                                        error = %error,
+                                        "the object store retries a completion"
+                                    );
+                                }
+                                tokio::time::sleep(*delay).await;
+                                continue;
+                            }
+                            _ => return Err(error),
+                        },
+                    }
+                }
             }
+            return self.verify(&upload.key, sha256, length).await;
         }
-        self.verify(&upload.key, sha256, length).await
     }
 
     /// Sends CompleteMultipartUpload; `false` if the upload is gone.

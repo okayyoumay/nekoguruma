@@ -70,6 +70,13 @@ fn reading_document() -> Vec<u8> {
     vin_document(Some(&program(vec![Op::PushI64(1)])))
 }
 
+/// A document whose program sends nothing and is marked an actuator test.
+fn actuator_document() -> Vec<u8> {
+    let mut marked = program(vec![Op::PushI64(1)]);
+    marked.actuator_test = true;
+    vin_document(Some(&marked))
+}
+
 /// A document whose program sends WriteDataByIdentifier.
 fn writing_document() -> Vec<u8> {
     vin_document(Some(&program(vec![Op::ServiceRequest { service: 0x2E }])))
@@ -2428,5 +2435,6 @@ async fn the_wait_for_the_locks_of_a_job_no_deadline_judges_is_bounded_and_not_c
     drop(locks);
 }
 
+mod actuator_test;
 mod cancel;
 mod on_site;

@@ -4,7 +4,8 @@
 //! A held job is queued at the start with its recorded envelope. At its dequeue the intake
 //! checks, in this order (ADR-513 item 3): the job is still held; the envelope verifies again
 //! under the registration record's key and names the recorded job and generation; the issue-time
-//! mark is raised and synced; the operator is accepted ([`crate::operator_policy`]); the
+//! mark is raised and synced; an actuator test has not begun, else it ends
+//! `needsOnSiteRecovery` unless its journal holds a verdict (ADR-576); the operator is accepted ([`crate::operator_policy`]); the
 //! journal's standing without the program ([`JournalStanding::without_program`]); the start
 //! deadline, where the program starts from its first instruction; the bound on attempts without
 //! progress ([`crate::resume_attempts`]); the `received` event, for a job that has not begun; the
@@ -254,6 +255,22 @@ impl<S: WorkerSupply> Worker<S> {
         self.parts.marks.raise(named.issued_at);
         if let Err(ending) = self.sync_marks().await {
             return ending;
+        }
+        // An actuator test that had begun is never run again (design 5.1, 5.5, ADR-576): an
+        // output may still be under the tester's control. Only the journal's own verdict, which
+        // says the run had ended, stands in its place.
+        if named.kind == JobKind::ActuatorTest
+            && probe.begun
+            && !matches!(probe.standing, Some(JournalStanding::Decided(_)))
+        {
+            let reason = match &probe.standing {
+                Some(JournalStanding::OnSite { reason, .. }) => {
+                    Some(job_report::on_site_text(reason))
+                }
+                _ => None,
+            };
+            tracing::warn!(reason, "an interrupted actuator test is not run again");
+            return Ending::state(job_report::actuator_test_interrupted());
         }
         if !OperatorPolicy::of_preset(&trust.preset).allows(&named.operator_id, &trust.owner_id) {
             tracing::warn!("a held job's operator is not allowed any more");

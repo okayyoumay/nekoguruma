@@ -37,7 +37,7 @@ fn rig_on_a_manual_clock(preset: &'static str) -> (Rig, Arc<ManualClock>) {
 
 /// An actuator test that only reads, so that a debug and a release build treat it alike.
 pub(super) fn actuator_test(job: u32) -> Spec {
-    Spec::new(job, JobKind::ActuatorTest, &[&reading_document()])
+    Spec::new(job, JobKind::ActuatorTest, &[&actuator_document()])
 }
 
 /// What an approval token of a test says.
@@ -83,6 +83,7 @@ impl Rig {
     /// What the channel does for a job: records it in the ledger, then hands it over.
     pub(super) async fn deliver_recorded(&self, spec: &Spec) -> HeldJob {
         self.objects.has(&reading_document());
+        self.objects.has(&actuator_document());
         let envelope = spec.seal(&self.signer);
         self.ledger
             .record(&job_id(spec.job), spec.generation, &envelope)
@@ -523,7 +524,7 @@ async fn an_approval_not_reported_before_a_restart_is_reported_once_and_the_job_
         held.decisions.decided(recorded(1, true)).unwrap();
         vec![held.record(&actuator_test(1))]
     });
-    rig.objects.has(&reading_document());
+    rig.objects.has(&actuator_document());
     assert_eq!(rig.ended(1).await, ran());
     assert_eq!(
         rig.events(1).await,
@@ -570,7 +571,7 @@ async fn a_begun_job_without_a_record_of_its_approval_is_not_held() {
         held.unconfirmed(1);
         vec![held.record(&actuator_test(1))]
     });
-    rig.objects.has(&reading_document());
+    rig.objects.has(&actuator_document());
     assert_eq!(rig.ended(1).await.0, "needsOnSiteRecovery");
     assert_eq!(rig.intake.approvals.waiting_generation(&job_id(1)), None);
     assert_eq!(rig.vci_lookups(), 0);

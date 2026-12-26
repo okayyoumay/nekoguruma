@@ -10,7 +10,8 @@
 //!
 //! A job a restarted agent holds (its record in the received-jobs ledger has no end in the outcome
 //! record) is queued at the start, ahead of every job the channel takes, and is checked again
-//! before the checks below ([`resume`], ADR-513).
+//! before the checks below ([`resume`], ADR-513). An actuator test that had begun is not run
+//! again (ADR-576).
 //!
 //! A job that needs on-site approval waits, with nothing sent to the vehicle, until a person at the
 //! vehicle decides ([`JobIntake::decide`]) or its start deadline passes (ADR-564).
@@ -32,8 +33,9 @@
 //!    deadline, which then ends the job `expired`;
 //! 4. the documents read back through the object source, which are exactly the set the
 //!    instruction names (by [`JobDocument::sha256`]);
-//! 5. the kind against the document (an `acquire`, `monitorSession` or `monitorCapture` job whose
-//!    program writes is a rejected instruction), the plan against the instruction's plan hash
+//! 5. the kind against the document (a job of the kind `actuatorTest` whose program is not
+//!    marked an actuator test, a job of another kind whose program is, and an `acquire`,
+//!    `monitorSession` or `monitorCapture` job whose program writes are rejected instructions), the plan against the instruction's plan hash
 //!    ([`load_plan`]), and the build's policy ([`check_job`]);
 //! 6. the wait for on-site approval, for a job that needs it and has no decision on record
 //!    ([`approval`]);
@@ -1854,6 +1856,13 @@ fn prepare(
             &error,
         )
     })?;
+    // The kind the caller named and the author's declaration agree, or nothing is sent
+    // (design 5.1, 6.8 axis 3, ADR-576).
+    if job.program().actuator_test != (named.kind == JobKind::ActuatorTest) {
+        return Err(Ending::rejected(
+            "the job's kind and the program's actuator-test mark disagree",
+        ));
+    }
     // The program writes, or is not provably read-only: a kind that is read-only refuses it,
     // before the policy and before any link (ADR-511 item 3).
     let writes = job.writes();

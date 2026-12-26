@@ -22,6 +22,10 @@ pub const MAX_APPROVAL_TOKEN_LEN: usize = 4 * 1024;
 pub const DEFAULT_LOCAL_PORT: u16 = 8099;
 
 /// What a person at the vehicle decides of a job (design 6.3).
+///
+/// The token carries the decision in its postcard encoding, which numbers the variants in
+/// declaration order: a new variant is a new token version, added at the end, and the order never
+/// changes (ADR-580).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OnSiteDecision {
     Approve,
@@ -200,6 +204,29 @@ mod tests {
 
     fn job() -> JobId {
         JobId(JOB.to_owned())
+    }
+
+    #[test]
+    fn the_payload_has_the_documented_layout() {
+        for (decision, byte) in [(OnSiteDecision::Approve, 0), (OnSiteDecision::Refuse, 1)] {
+            let token = ApprovalToken {
+                decision,
+                ..token()
+            };
+            let mut want = vec![2];
+            want.push(6);
+            want.extend(b"tenant");
+            want.push(8);
+            want.extend(b"operator");
+            want.push(5);
+            want.extend(b"agent");
+            want.push(36);
+            want.extend(JOB.as_bytes());
+            want.push(byte);
+            want.extend([0xe8, 0x07, 0x94, 0x0a]); // 1000 and 1300 as varints
+            assert_eq!(token.encode().unwrap(), want);
+            assert_eq!(ApprovalToken::decode(&want), Ok(token));
+        }
     }
 
     #[test]

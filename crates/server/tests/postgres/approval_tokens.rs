@@ -49,6 +49,21 @@ async fn post_body(
     exchange(addr, &raw).await
 }
 
+/// A request whose head is `framing` after the session's headers, followed by `rest` and nothing
+/// else, so that a body may be left unfinished.
+async fn post_raw(u: &Up, who: &Who, job: &str, framing: &str, rest: &str) -> Reply {
+    let addr = u.s.addr;
+    let raw = format!(
+        "POST /api/v1/jobs/{job}/on-site-approval-token HTTP/1.1\r\n{}\r\nOrigin: {}\r\n\
+         Cookie: {}\r\nContent-Type: application/json\r\nConnection: close\r\n{framing}\r\n\
+         \r\n{rest}",
+        host_header(addr),
+        pinned_origin(addr.port()),
+        who.cookie,
+    );
+    exchange(addr, &raw).await
+}
+
 fn assert_refused(r: &Reply, status: u16, code: Option<&str>, what: &str) {
     assert_eq!(r.status, status, "{what}: {} {}", r.head, r.body);
     assert_eq!(
@@ -146,29 +161,73 @@ async fn a_request_that_does_not_name_one_decision_is_400() {
     let job = waiting_job(&u).await;
     let caller = alice(&u).await;
     let json_type = Some("application/json");
-    for (content_type, body) in [
-        (json_type, ""),
-        (json_type, "{}"),
-        (json_type, "approve"),
-        (json_type, r#""approve""#),
-        (json_type, r#"["approve"]"#),
-        (json_type, r#"{"decision":"maybe"}"#),
-        (json_type, r#"{"decision":"Approve"}"#),
-        (json_type, r#"{"decision":true}"#),
-        (json_type, r#"{"decision":null}"#),
-        (json_type, r#"{"decision":"approve","x":1}"#),
-        (json_type, r#"{"decision":"refuse","decision":"approve"}"#),
-        (json_type, r#"{"decision":"approve"} {}"#),
-        (None, APPROVE),
-        (Some("text/plain"), APPROVE),
+    const SHAPE: &str = "The body is not the expected JSON object";
+    const VALUE: &str = "The decision must be approve or refuse";
+    const TYPE: &str = "Content-Type must be application/json";
+    for (content_type, body, title) in [
+        (json_type, "", SHAPE),
+        (json_type, "{}", SHAPE),
+        (json_type, "approve", SHAPE),
+        (json_type, r#""approve""#, SHAPE),
+        (json_type, r#"["approve"]"#, SHAPE),
+        (json_type, r#"{"decision":"maybe"}"#, VALUE),
+        (json_type, r#"{"decision":"Approve"}"#, VALUE),
+        (json_type, r#"{"decision":true}"#, SHAPE),
+        (json_type, r#"{"decision":null}"#, SHAPE),
+        (json_type, r#"{"decision":"approve","x":1}"#, SHAPE),
+        (
+            json_type,
+            r#"{"decision":"refuse","decision":"approve"}"#,
+            SHAPE,
+        ),
+        (json_type, r#"{"decision":"approve"} {}"#, SHAPE),
+        (None, APPROVE, TYPE),
+        (Some("text/plain"), APPROVE, TYPE),
     ] {
         let r = post_body(&u, Some(&caller), &job, content_type, body).await;
-        assert_refused(&r, 400, None, &format!("{content_type:?} {body}"));
+        let what = format!("{content_type:?} {body}");
+        assert_refused(&r, 400, None, &what);
+        assert_eq!(json(&r)["title"].as_str(), Some(title), "{what}");
     }
     // The body is judged before the job is looked up.
     let unknown = "0194f0a2-7c3e-7d11-8a52-3f6f9b1c2d4f";
     let r = post_body(&u, Some(&caller), unknown, json_type, "{}").await;
     assert_refused(&r, 400, None, "an unknown job");
+    u.finish().await;
+}
+
+#[tokio::test]
+async fn a_json_content_type_with_a_charset_is_accepted() {
+    let u = Up::with_queue(2, None).await;
+    let job = waiting_job(&u).await;
+    let caller = alice(&u).await;
+    let content_type = Some("application/json; charset=utf-8");
+    let r = post_body(&u, Some(&caller), &job, content_type, APPROVE).await;
+    assert_eq!(r.status, 200, "{} {}", r.head, r.body);
+    u.finish().await;
+}
+
+#[tokio::test]
+async fn a_body_over_the_limit_is_413_and_one_that_does_not_arrive_is_408() {
+    let u = Up::with_queue(2, None).await;
+    let job = waiting_job(&u).await;
+    let caller = alice(&u).await;
+    // Declared over the limit and never sent: answered from the head alone.
+    let declared = post_raw(&u, &caller, &job, "Content-Length: 4097", "").await;
+    assert_refused(&declared, 413, None, "declared");
+    // No declared length: one chunk just over the limit, with no terminating chunk.
+    let chunk = format!("1001\r\n{}", "x".repeat(4097));
+    let grown = post_raw(&u, &caller, &job, "Transfer-Encoding: chunked", &chunk).await;
+    assert_refused(&grown, 413, None, "grown");
+    // The head promises ten bytes and none follow.
+    let started = std::time::Instant::now();
+    let late = post_raw(&u, &caller, &job, "Content-Length: 10", "").await;
+    assert_refused(&late, 408, None, "late");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
     u.finish().await;
 }
 

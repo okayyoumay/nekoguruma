@@ -3,12 +3,12 @@
 //! A job that needs on-site approval ([`needs_on_site_approval`]) and has no decision on record
 //! leaves the queue for the waiting set, after every check that comes before the VCI, and nothing
 //! of it reaches the vehicle. [`Approvals::decide`] takes a person's decision, which the approval
-//! token the server signed for them names (ADR-580); the decision is made durable, its `onSiteDecision` event is
-//! appended to the outbox, and the job is queued again as a held job, so it passes the checks of a
-//! held job once more ([`super::resume`]). The start deadline queues it too, and it then ends
-//! `expired`. A job is in one place at a time: the queue, being served, waiting to be queued
-//! again, or the waiting set. While its decision is written it keeps its place in the waiting
-//! set, where nothing else takes it.
+//! token the server signed for them names (ADR-580); the decision is made durable, its
+//! `onSiteDecision` event is appended to the outbox, and the job is queued again as a held job, so
+//! it passes the checks of a held job once more ([`super::resume`]). The start deadline queues it
+//! too, and it then ends `expired`. A job is in one place at a time: the queue, being served,
+//! waiting to be queued again, or the waiting set. While its decision is written it keeps its
+//! place in the waiting set, where nothing else takes it.
 
 use shared_proto::{ApprovalRefusal, ApprovalToken, ApprovalTokenError, OnSiteDecision};
 

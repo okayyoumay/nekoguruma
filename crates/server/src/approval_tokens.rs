@@ -4,11 +4,12 @@
 //!
 //! The body, `{"decision":"approve"|"refuse"}`, names which of the two the token says. It is
 //! judged before the job is looked up: a body that is not that object, or not sent as
-//! `application/json`, is a 400 whatever the job. Then one statement reads the job of the
-//! caller's tenant, and the first rule that applies answers: 404 when the tenant has no such job; 403 unless the job's agent is not revoked and its
-//! allow-list names the caller; 409 `NOT_AWAITING_APPROVAL` unless the job's confirmation level is
-//! `onSiteApproval`, it has not started (`received`, `precheck` or `ready`), its start deadline
-//! has not been reached and no approval is recorded for it; 503 when the
+//! `application/json`, is a 400 whatever the job. Then one statement reads the job of the caller's
+//! tenant, and the first rule that applies answers: 404 when the tenant has no such job; 403
+//! unless the job's agent is not revoked and its allow-list names the caller; 409
+//! `NOT_AWAITING_APPROVAL` unless the job's confirmation level is `onSiteApproval`, it has not
+//! started (`received`, `precheck` or `ready`), its start deadline has not been reached, no
+//! approval is recorded for it and no cancel has been asked for it (ADR-569); 503 when the
 //! process's instruction key is not the active one. The answer holds the signed envelope, its
 //! expiry, [`LIFETIME_SECS`] after the database's time, and the port of the agent's loopback
 //! listener, the registered one or [`DEFAULT_LOCAL_PORT`] (ADR-578). Nothing is written: issuing

@@ -182,7 +182,7 @@ mod tests {
             .map(|line| {
                 ["WARN", "DEBUG"]
                     .into_iter()
-                    .find(|level| line.contains(&format!(" {level} ")))
+                    .find(|level| line.split_whitespace().next() == Some(*level))
                     .expect("a warn or debug line")
             })
             .collect();

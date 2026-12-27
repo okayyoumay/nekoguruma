@@ -893,9 +893,12 @@ fn accepted(job: &Stored) -> Response {
     response
 }
 
+/// The title of [`no_such_job`].
+pub(crate) const NO_SUCH_JOB: &str = "No such job";
+
 /// The 404 of the operator routes that name a job by ID. It does not say why there is none.
 pub(crate) fn no_such_job() -> Problem {
-    Problem::new(StatusCode::NOT_FOUND, "No such job")
+    Problem::new(StatusCode::NOT_FOUND, NO_SUCH_JOB)
 }
 
 /// The job ID of a route's path. A segment that does not decode as text is no job's ID, so it
@@ -1051,11 +1054,13 @@ impl Inner {
         if listed_job(&mut tx, operator, job_id).await?.is_none() {
             return Ok(Cancel::NoSuchJob);
         }
-        let (worker,): (bool,) = sqlx::query_as(concat!("SELECT ", db::worker_unscoped!()))
-            .bind(&operator.tenant_id)
-            .bind(&operator.operator_id)
-            .fetch_one(&mut *tx)
-            .await?;
+        let worker = db::holds_role_in(
+            &mut tx,
+            concat!("SELECT ", db::worker_unscoped!()),
+            &operator.tenant_id,
+            &operator.operator_id,
+        )
+        .await?;
         if !worker {
             return Ok(Cancel::NotWorker);
         }

@@ -95,9 +95,11 @@ struct Version {
 /// The columns of a [`Version`].
 macro_rules! version_columns {
     () => {
-        "id, version, digest, \
-         to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
-             AS created_at"
+        concat!(
+            "id, version, digest, ",
+            db::utc_micros!("created_at"),
+            " AS created_at"
+        )
     };
 }
 

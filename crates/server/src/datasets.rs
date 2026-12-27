@@ -236,6 +236,45 @@ pub(crate) async fn settle_dataset(
     Ok(Settled::Done)
 }
 
+/// What [`readable_job`] keeps locked until its transaction ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hold {
+    Nothing,
+    /// The dataset's row, so that it is not removed while the caller writes something that names
+    /// it (ADR-585).
+    Dataset,
+}
+
+/// The job of the `procedure` dataset `dataset`, if `operator` may read it: the read rule of a
+/// dataset and of what is bound to it (ADR-583 item 7), which is that of its job ([`listed_job`]).
+/// `dataset` is a canonical UUID.
+pub(crate) async fn readable_job(
+    tx: &mut PgConnection,
+    operator: &SessionOperator,
+    dataset: &str,
+    hold: Hold,
+) -> Result<Option<String>, sqlx::Error> {
+    macro_rules! job_of_dataset {
+        () => {
+            "SELECT job_id::text FROM datasets WHERE tenant_id = $1::uuid AND id = $2::uuid \
+             AND kind = 'procedure' AND job_id IS NOT NULL"
+        };
+    }
+    let query = match hold {
+        Hold::Nothing => job_of_dataset!(),
+        Hold::Dataset => concat!(job_of_dataset!(), " FOR KEY SHARE"),
+    };
+    let job: Option<(String,)> = sqlx::query_as(query)
+        .bind(&operator.tenant_id)
+        .bind(dataset)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some((job,)) = job else {
+        return Ok(None);
+    };
+    Ok(listed_job(tx, operator, &job).await?.map(|_| job))
+}
+
 /// What the database says of a dataset for a caller.
 enum Found {
     NoSuchDataset,
@@ -261,22 +300,11 @@ async fn lookup(
     let tenant = &operator.tenant_id;
     let mut tx = pool.begin().await?;
     db::statement_timeouts(&mut tx).await?;
-    let job: Option<(String,)> = sqlx::query_as(
-        "SELECT job_id::text FROM datasets WHERE tenant_id = $1::uuid AND id = $2::uuid \
-         AND kind = 'procedure' AND job_id IS NOT NULL",
-    )
-    .bind(tenant)
-    .bind(dataset)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((job,)) = job else {
+    let Some(job) = readable_job(&mut tx, operator, dataset, Hold::Nothing).await? else {
         return Ok(Found::NoSuchDataset);
     };
-    if listed_job(&mut tx, operator, &job).await?.is_none() {
-        return Ok(Found::NoSuchDataset);
-    }
     type Stored = (String, Option<String>, Option<String>, Option<i64>);
-    let row: Option<Stored> = sqlx::query_as(
+    let row: Option<Stored> = sqlx::query_as(concat!(
         "SELECT json_build_object( \
              'datasetId', d.id, 'jobId', d.job_id, 'kind', d.kind, 'vin', d.vin, \
              'ecu', json_build_object('address', d.ecu_address, \
@@ -285,13 +313,14 @@ async fn lookup(
              'versions', json_build_object('library', d.library_version, 'ir', d.ir_digest, \
                  'agent', d.agent_version), \
              'clockOffsetMillis', d.clock_offset_ms, \
-             'capturedAt', to_char(d.captured_at AT TIME ZONE 'UTC', \
-                 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'))::text, \
+             'capturedAt', ",
+        db::utc_micros!("d.captured_at"),
+        ")::text, \
              c.storage_key, c.digest, c.size_bytes \
          FROM datasets d LEFT JOIN dataset_chunks c ON c.tenant_id = d.tenant_id \
              AND c.dataset_id = d.id AND c.seq = 0 AND c.chunk_format = 'vmstate/1' \
-         WHERE d.tenant_id = $1::uuid AND d.id = $2::uuid",
-    )
+         WHERE d.tenant_id = $1::uuid AND d.id = $2::uuid"
+    ))
     .bind(tenant)
     .bind(dataset)
     .fetch_optional(&mut *tx)

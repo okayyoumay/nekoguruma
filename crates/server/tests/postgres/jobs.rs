@@ -450,19 +450,27 @@ async fn hold_key(
     (tx, id)
 }
 
-/// Waits until a statement whose text starts with `prefix` waits for a lock, as the database
-/// reports it.
+/// Waits until a statement that begins with `prefix` waits for a lock, as the database reports
+/// it.
 pub(crate) async fn wait_for_lock(w: &World, prefix: &str) {
+    wait_for_locks(w, prefix, 1).await;
+}
+
+/// [`wait_for_lock`] for `count` such statements at once.
+pub(crate) async fn wait_for_locks(w: &World, prefix: &str, count: u32) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while w
         .sql(&format!(
-            "SELECT count(*) FROM pg_stat_activity \
+            "SELECT count(*) >= {count} FROM pg_stat_activity \
              WHERE wait_event_type = 'Lock' AND query LIKE '{prefix}%'"
         ))
         .await
-        == "0"
+        != "true"
     {
-        assert!(Instant::now() < deadline, "no `{prefix}` waits for a lock");
+        assert!(
+            Instant::now() < deadline,
+            "not {count} `{prefix}` wait for a lock"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }

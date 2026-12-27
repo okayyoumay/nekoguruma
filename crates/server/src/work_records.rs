@@ -1,0 +1,536 @@
+//! Work records (design 4.3.1, ADR-585): `POST /api/v1/datasets/{datasetId}/records`,
+//! `GET /api/v1/datasets/{datasetId}/records` and `GET /api/v1/records/{recordId}`.
+//!
+//! A record belongs to a `procedure` dataset and names one stored version of a record template.
+//! A dataset has at most one record per template version. Whoever reads the dataset reads its
+//! records; creating one also needs the role `worker` with no scope. A record is removed with
+//! its dataset. Everyone who may not read the dataset gets the 404 of `GET /api/v1/jobs/{jobId}`
+//! for no job.
+//!
+//! A creation is judged in this order, and the first step that applies answers: the request guard,
+//! the method (405), the session layer (403 for the Origin, 401, 503, 500), the dataset's ID
+//! (404), the read rule (404) and the role (403) in a transaction of their own, the body (at most
+//! [`MAX_BODY`] bytes, 413; within 5 seconds, 408; broken, 400), the Content-Type and the body's
+//! members (400), and then one transaction that judges the access again (404, 403), the template
+//! version (422) and the record's ID and place (200 for the same request again, 422, 409) before
+//! it inserts the record with its audit row (201).
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Extension, Path, Request, State};
+use axum::http::StatusCode;
+use axum::http::header::{self, HeaderValue};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use shared_proto::is_canonical_uuid;
+use sqlx::{PgConnection, PgPool};
+
+use crate::audit;
+use crate::datasets::{Hold, readable_job};
+use crate::db;
+use crate::health::may_log;
+use crate::job_results::json_bytes_response;
+use crate::jobs::{NO_SUCH_JOB, no_such_job, path_job_id};
+use crate::operator_session::SessionOperator;
+use crate::problem::{Problem, database_failure};
+use crate::record_templates::template::{self, Object};
+use crate::register::{bounded_body_within, closing, is_json};
+
+/// The path of a dataset's records: creation and list.
+pub const PATH: &str = "/api/v1/datasets/{datasetId}/records";
+/// The path of one record.
+pub const RECORD_PATH: &str = "/api/v1/records/{recordId}";
+/// The largest creation request, in bytes; exactly this many pass.
+pub const MAX_BODY: usize = 4096;
+/// A refusal, or a database failure, is logged at most this often.
+const LOG_EVERY: Duration = Duration::from_secs(60);
+/// The title of the 500.
+const FAILED: &str = "The request failed";
+
+/// The members of a `WorkRecord` document without `items`, of the row `r`, as a call of
+/// `json_build_object`; `$more` adds further members.
+macro_rules! record_object {
+    ($($more:expr),*) => {
+        concat!(
+            "json_build_object('recordId', r.id, 'datasetId', r.dataset_id, \
+             'templateId', r.template_id, 'templateVersion', r.template_version, \
+             'version', r.version, 'createdBy', r.created_by, 'createdAt', ",
+            db::utc_micros!("r.created_at"),
+            $($more,)*
+            ")"
+        )
+    };
+}
+
+/// One record with the items that have a row, in the byte order of their IDs (`$1` tenant, `$2`
+/// record).
+const RECORD_SQL: &str = concat!(
+    "SELECT ",
+    record_object!(
+        ", 'items', coalesce((SELECT json_agg(json_build_object('itemId', i.item_id, \
+             'value', i.value, 'version', i.version, 'origin', i.origin, \
+             'updatedBy', i.updated_by, 'updatedAt', ",
+        db::utc_micros!("i.updated_at"),
+        ") ORDER BY i.item_id COLLATE \"C\") \
+         FROM work_record_items i \
+         WHERE i.tenant_id = r.tenant_id AND i.record_id = r.id), '[]'::json)"
+    ),
+    "::text FROM work_records r WHERE r.tenant_id = $1::uuid AND r.id = $2::uuid"
+);
+
+/// The records of a dataset (`$1` tenant, `$2` dataset), oldest first.
+const LIST_SQL: &str = concat!(
+    "SELECT json_build_object('records', coalesce(json_agg(",
+    record_object!(),
+    " ORDER BY r.created_at, r.id), '[]'::json))::text \
+     FROM work_records r WHERE r.tenant_id = $1::uuid AND r.dataset_id = $2::uuid"
+);
+
+/// The state of the routes: the pool and the log gates.
+#[derive(Debug, Clone)]
+pub struct WorkRecords(Arc<Inner>);
+
+#[derive(Debug)]
+struct Inner {
+    pool: PgPool,
+    not_worker: Mutex<Option<Instant>>,
+    database: [Mutex<Option<Instant>>; 2],
+}
+
+impl WorkRecords {
+    pub fn new(pool: PgPool) -> WorkRecords {
+        WorkRecords(Arc::new(Inner {
+            pool,
+            not_worker: Mutex::new(None),
+            database: [Mutex::new(None), Mutex::new(None)],
+        }))
+    }
+}
+
+impl Inner {
+    fn database_failure(&self, error: &sqlx::Error) -> Response {
+        database_failure(
+            error,
+            "work records",
+            ["Work records unavailable", FAILED],
+            [&self.database[0], &self.database[1]],
+            Instant::now(),
+            LOG_EVERY,
+        )
+        .into_response()
+    }
+
+    fn not_permitted(&self, operator: &SessionOperator) -> Response {
+        if may_log(&self.not_worker, Instant::now(), LOG_EVERY) {
+            tracing::warn!(
+                operator_id = %operator.operator_id,
+                "work record refused: the caller is not a worker with an empty scope"
+            );
+        }
+        closing(StatusCode::FORBIDDEN, "Not permitted to write work records")
+    }
+}
+
+/// A creation request.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NewRecord {
+    record_id: String,
+    template_id: String,
+    template_version: i32,
+}
+
+/// Whether `id` is a UUIDv7 as a canonical lowercase UUID: version 7 and variant `10`. The time
+/// in it is not judged (design 16.3).
+fn is_uuid_v7(id: &str) -> bool {
+    is_canonical_uuid(id)
+        && id.as_bytes()[14] == b'7'
+        && matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
+}
+
+/// The request a body holds: an object of exactly the three members, the record's ID a UUIDv7,
+/// the template's ID one a template can have and the version a positive integer.
+fn new_record(body: &[u8]) -> Option<NewRecord> {
+    // Refusals are logged at `debug`: the client's own mistake.
+    let Object(new) = serde_json::from_slice::<Object<NewRecord>>(body)
+        .inspect_err(|error| {
+            tracing::debug!(error = %error, "a work record request is refused");
+        })
+        .ok()?;
+    let reason = if !is_uuid_v7(&new.record_id) {
+        "the record ID is no UUIDv7"
+    } else if !template::is_id(&new.template_id) {
+        "the template ID is no template's"
+    } else if new.template_version < 1 {
+        "the template version is below 1"
+    } else {
+        return Some(new);
+    };
+    tracing::debug!(error = reason, "a work record request is refused");
+    None
+}
+
+/// Why the caller may not create a record of the dataset.
+enum Refusal {
+    /// The caller reads no `procedure` dataset of this ID.
+    NoDataset,
+    /// The caller reads it and is no worker with an empty scope.
+    NotWorker,
+}
+
+/// The read rule of the dataset, then the role.
+async fn writer(
+    tx: &mut PgConnection,
+    operator: &SessionOperator,
+    dataset: &str,
+    hold: Hold,
+) -> Result<Option<Refusal>, sqlx::Error> {
+    if readable_job(tx, operator, dataset, hold).await?.is_none() {
+        return Ok(Some(Refusal::NoDataset));
+    }
+    let worker = db::holds_role_in(
+        tx,
+        concat!("SELECT ", db::worker_unscoped!()),
+        &operator.tenant_id,
+        &operator.operator_id,
+    )
+    .await?;
+    Ok((!worker).then_some(Refusal::NotWorker))
+}
+
+/// [`writer`] in a transaction of its own, before the body is read. `dataset` is as the path
+/// gave it.
+async fn writer_before_the_body(
+    pool: &PgPool,
+    operator: &SessionOperator,
+    dataset: &str,
+) -> Result<Option<Refusal>, sqlx::Error> {
+    if !is_canonical_uuid(dataset) {
+        return Ok(Some(Refusal::NoDataset));
+    }
+    let mut tx = pool.begin().await?;
+    db::statement_timeouts(&mut tx).await?;
+    writer(&mut tx, operator, dataset, Hold::Nothing).await
+}
+
+/// What the creating transaction decided. Only `Created` wrote anything.
+enum Creation {
+    Refused(Refusal),
+    TemplateNotStored,
+    /// The record ID belongs to a record of another dataset or template version.
+    IdInUse,
+    /// The dataset has a record of this template version under another ID.
+    RecordExists,
+    /// The record's document.
+    Created(String),
+    /// The record's document, which the same request made before.
+    Repeated(String),
+}
+
+/// The creating transaction. Read committed is stated: the read after an insert that found the
+/// record or its place taken must see the row another request committed. An early return drops
+/// the transaction, which rolls back.
+async fn insert(
+    pool: &PgPool,
+    operator: &SessionOperator,
+    dataset: &str,
+    new: &NewRecord,
+) -> Result<Creation, audit::WriteError> {
+    let tenant = &operator.tenant_id;
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    db::statement_timeouts(&mut tx).await?;
+    if let Some(refusal) = writer(&mut tx, operator, dataset, Hold::Dataset).await? {
+        return Ok(Creation::Refused(refusal));
+    }
+    let (stored,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM record_templates \
+         WHERE tenant_id = $1::uuid AND id = $2 AND version = $3)",
+    )
+    .bind(tenant)
+    .bind(&new.template_id)
+    .bind(new.template_version)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !stored {
+        return Ok(Creation::TemplateNotStored);
+    }
+    let mut retried = false;
+    let made = loop {
+        // No conflict target: the record's ID and its place are both arbiters.
+        let made = sqlx::query(
+            "INSERT INTO work_records (tenant_id, id, dataset_id, template_id, \
+                 template_version, created_by) \
+             VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6::uuid) ON CONFLICT DO NOTHING",
+        )
+        .bind(tenant)
+        .bind(&new.record_id)
+        .bind(dataset)
+        .bind(&new.template_id)
+        .bind(new.template_version)
+        .bind(&operator.operator_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if made {
+            break true;
+        }
+        let same: Option<(bool,)> = sqlx::query_as(
+            "SELECT dataset_id = $3::uuid AND template_id = $4 AND template_version = $5 \
+             FROM work_records WHERE tenant_id = $1::uuid AND id = $2::uuid",
+        )
+        .bind(tenant)
+        .bind(&new.record_id)
+        .bind(dataset)
+        .bind(&new.template_id)
+        .bind(new.template_version)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match same {
+            Some((true,)) => break false,
+            Some((false,)) => return Ok(Creation::IdInUse),
+            // The place is another record's, or the record that held the ID went with its
+            // dataset after the insert met it. A second insert tells the two apart: the
+            // dataset's lock keeps a record in this place from going.
+            None if retried => return Ok(Creation::RecordExists),
+            None => retried = true,
+        }
+    };
+    let (document,): (String,) = sqlx::query_as(RECORD_SQL)
+        .bind(tenant)
+        .bind(&new.record_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !made {
+        return Ok(Creation::Repeated(document));
+    }
+    audit::work_record_created(
+        &mut tx,
+        tenant,
+        &operator.operator_id,
+        &new.record_id,
+        dataset,
+        &new.template_id,
+        new.template_version,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Creation::Created(document))
+}
+
+fn invalid_request() -> Response {
+    Problem::new(
+        StatusCode::BAD_REQUEST,
+        "The body is not a request for a work record",
+    )
+    .into_response()
+}
+
+/// The 201 or 200 of a creation.
+fn record_response(status: StatusCode, record_id: &str, document: String) -> Response {
+    let mut response = json_bytes_response(Bytes::from(document));
+    *response.status_mut() = status;
+    let location = RECORD_PATH.replace("{recordId}", record_id);
+    let location = HeaderValue::from_str(&location).unwrap_or_else(|error| {
+        panic!("a record ID is a UUID's text, so {location:?} is a header value: {error}")
+    });
+    response.headers_mut().insert(header::LOCATION, location);
+    response
+}
+
+/// `POST /api/v1/datasets/{datasetId}/records`: 201 with the `WorkRecord` this request made, or
+/// 200 with it as it is now when the same request made it before.
+pub async fn create(
+    State(records): State<WorkRecords>,
+    Extension(operator): Extension<SessionOperator>,
+    dataset_id: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Response {
+    let inner = &*records.0;
+    let dataset = match path_job_id(dataset_id) {
+        Ok(dataset) => dataset,
+        // The path holds no ID. The body is unread, so the connection ends.
+        Err(_) => return closing(StatusCode::NOT_FOUND, NO_SUCH_JOB),
+    };
+    match writer_before_the_body(&inner.pool, &operator, &dataset).await {
+        Ok(None) => {}
+        Ok(Some(Refusal::NoDataset)) => return closing(StatusCode::NOT_FOUND, NO_SUCH_JOB),
+        Ok(Some(Refusal::NotWorker)) => return inner.not_permitted(&operator),
+        Err(error) => return inner.database_failure(&error),
+    }
+    let (parts, body) = request.into_parts();
+    let bytes = match bounded_body_within(body, MAX_BODY).await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    if !is_json(&parts.headers) {
+        return invalid_request();
+    }
+    let Some(new) = new_record(&bytes) else {
+        return invalid_request();
+    };
+    let creation = match insert(&inner.pool, &operator, &dataset, &new).await {
+        Ok(creation) => creation,
+        Err(audit::WriteError::Database(error)) => return inner.database_failure(&error),
+        Err(error @ audit::WriteError::Count(_)) => {
+            tracing::error!(error = %error, "work records failed");
+            return Problem::new(StatusCode::INTERNAL_SERVER_ERROR, FAILED).into_response();
+        }
+    };
+    match creation {
+        Creation::Created(document) => {
+            tracing::info!(operator_id = %operator.operator_id, "work record created");
+            record_response(StatusCode::CREATED, &new.record_id, document)
+        }
+        Creation::Repeated(document) => record_response(StatusCode::OK, &new.record_id, document),
+        Creation::Refused(Refusal::NoDataset) => no_such_job().into_response(),
+        Creation::Refused(Refusal::NotWorker) => inner.not_permitted(&operator),
+        Creation::TemplateNotStored => Problem::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "The named record template version is not stored",
+            "RECORD_TEMPLATE_NOT_STORED",
+        )
+        .into_response(),
+        Creation::IdInUse => Problem::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "The record ID belongs to another record",
+            "RECORD_ID_IN_USE",
+        )
+        .into_response(),
+        Creation::RecordExists => Problem::with_code(
+            StatusCode::CONFLICT,
+            "The dataset has a record of this template version",
+            "RECORD_EXISTS",
+        )
+        .into_response(),
+    }
+}
+
+/// The list document of a dataset the caller reads. `dataset` is a canonical UUID.
+async fn read_list(
+    pool: &PgPool,
+    operator: &SessionOperator,
+    dataset: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    db::statement_timeouts(&mut tx).await?;
+    if readable_job(&mut tx, operator, dataset, Hold::Nothing)
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let (document,): (String,) = sqlx::query_as(LIST_SQL)
+        .bind(&operator.tenant_id)
+        .bind(dataset)
+        .fetch_one(&mut *tx)
+        .await?;
+    Ok(Some(document))
+}
+
+/// The document of a record whose dataset the caller reads. `record` is a canonical UUID.
+async fn read_one(
+    pool: &PgPool,
+    operator: &SessionOperator,
+    record: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    db::statement_timeouts(&mut tx).await?;
+    let dataset: Option<(String,)> = sqlx::query_as(
+        "SELECT dataset_id::text FROM work_records WHERE tenant_id = $1::uuid AND id = $2::uuid",
+    )
+    .bind(&operator.tenant_id)
+    .bind(record)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((dataset,)) = dataset else {
+        return Ok(None);
+    };
+    if readable_job(&mut tx, operator, &dataset, Hold::Nothing)
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    // No row when the dataset was removed since the first read.
+    let document: Option<(String,)> = sqlx::query_as(RECORD_SQL)
+        .bind(&operator.tenant_id)
+        .bind(record)
+        .fetch_optional(&mut *tx)
+        .await?;
+    Ok(document.map(|(document,)| document))
+}
+
+/// `GET /api/v1/datasets/{datasetId}/records`: 200 with the dataset's records, without their
+/// items.
+pub async fn list(
+    State(records): State<WorkRecords>,
+    Extension(operator): Extension<SessionOperator>,
+    dataset_id: Result<Path<String>, PathRejection>,
+) -> Response {
+    let inner = &*records.0;
+    let dataset = match path_job_id(dataset_id) {
+        Ok(dataset) if is_canonical_uuid(&dataset) => dataset,
+        Ok(_) => return no_such_job().into_response(),
+        Err(problem) => return problem.into_response(),
+    };
+    match read_list(&inner.pool, &operator, &dataset).await {
+        Ok(Some(document)) => json_bytes_response(Bytes::from(document)),
+        Ok(None) => no_such_job().into_response(),
+        Err(error) => inner.database_failure(&error),
+    }
+}
+
+/// `GET /api/v1/records/{recordId}`: 200 with the `WorkRecord` and its items.
+pub async fn read(
+    State(records): State<WorkRecords>,
+    Extension(operator): Extension<SessionOperator>,
+    record_id: Result<Path<String>, PathRejection>,
+) -> Response {
+    let inner = &*records.0;
+    let record = match path_job_id(record_id) {
+        Ok(record) if is_canonical_uuid(&record) => record,
+        Ok(_) => return no_such_job().into_response(),
+        Err(problem) => return problem.into_response(),
+    };
+    match read_one(&inner.pool, &operator, &record).await {
+        Ok(Some(document)) => json_bytes_response(Bytes::from(document)),
+        Ok(None) => no_such_job().into_response(),
+        Err(error) => inner.database_failure(&error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_canonical_uuid_of_version_7_and_the_rfc_variant_is_a_record_id() {
+        for id in [
+            "01890a5d-ac96-774b-8bcc-b302099a8057",
+            "01890a5d-ac96-774b-9bcc-b302099a8057",
+            "01890a5d-ac96-774b-abcc-b302099a8057",
+            "01890a5d-ac96-774b-bbcc-b302099a8057",
+        ] {
+            assert!(is_uuid_v7(id), "{id}");
+        }
+        for id in [
+            "",
+            "00000000-0000-0000-0000-000000000000",
+            "01890a5d-ac96-474b-8bcc-b302099a8057",
+            "01890a5d-ac96-874b-8bcc-b302099a8057",
+            "01890a5d-ac96-774b-7bcc-b302099a8057",
+            "01890a5d-ac96-774b-cbcc-b302099a8057",
+            "01890A5D-AC96-774B-8BCC-B302099A8057",
+            "01890a5dac96774b8bccb302099a8057",
+            "{01890a5d-ac96-774b-8bcc-b302099a8057}",
+        ] {
+            assert!(!is_uuid_v7(id), "{id}");
+        }
+    }
+}

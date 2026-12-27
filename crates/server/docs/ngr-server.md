@@ -985,6 +985,9 @@ also refuses a route mounted any other way.
   `GET /api/v1/record-templates/{templateId}/versions/{version}` (`api/openapi.yaml`;
   `record_templates.rs`; design 4.3.1, ADR-584): the record-template store, behind the operator
   session. See "Record templates" below.
+- `POST` and `GET /api/v1/datasets/{datasetId}/records` and `GET /api/v1/records/{recordId}`
+  (`api/openapi.yaml`; `work_records.rs`; design 4.3.1, ADR-585): the work records of a
+  `procedure` dataset, behind the operator session. See "Work records" below.
 - `GET /api/v1/comm-log-uploads/scope` and `POST /api/v1/comm-log-uploads` (`api/openapi.yaml`;
   `comm_log_uploads.rs`; ADR-508): show the scope of a request for jobs' communication logs and
   write the request for the scope shown, behind the operator session. See "The communication-log
@@ -1219,6 +1222,29 @@ store set after the router is built does not reach it; its slots and log gates a
 - **The reads** ask for no role. `GET /api/v1/record-templates` answers the latest version of
   each ID of the tenant, in byte order, without bodies and unpaged. The version read answers the
   stored text as it is; a path that names no version of the tenant's is one 404.
+
+## Work records
+
+`work_records.rs` (design 4.3.1, ADR-585).
+
+- **Access.** `datasets::readable_job` is the read rule, shared with the dataset read; creating
+  also needs `worker` with an empty scope. A caller who cannot read the dataset gets
+  `jobs::no_such_job`.
+- **`POST /api/v1/datasets/{datasetId}/records`, in this order, the first step that applies
+  answers.** The request guard, the method (405), the session layer; the dataset ID (404); the
+  read rule (404) and the role (403) in a transaction of their own; the body (at most
+  `work_records::MAX_BODY`, 4096 bytes, 413; 408; broken, 400); the Content-Type and the body
+  (exactly `recordId`, `templateId` and `templateVersion`, the ID a UUIDv7, else 400); then one
+  READ COMMITTED transaction (503, 500): the access again, with the dataset's row locked
+  `FOR KEY SHARE`; the template version (422 `RECORD_TEMPLATE_NOT_STORED`); the insert
+  `ON CONFLICT DO NOTHING`, tried once more when it made nothing and no record has the ID (the
+  record that held it may have gone with its dataset). An insert that made nothing answers 200 for a record of the same ID,
+  dataset and template version, 422 `RECORD_ID_IN_USE` for the ID on another, and 409
+  `RECORD_EXISTS` when the place is another record's. A made record commits with its
+  `workRecordCreated` audit row and 201.
+- **The reads** ask for no role and write nothing. The list is by creation time, then ID, without
+  items and unpaged; the read of one record carries the items that have a row, in the byte order
+  of their IDs.
 
 ## The agent's connection proof
 

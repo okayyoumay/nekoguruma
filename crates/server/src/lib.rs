@@ -49,6 +49,7 @@ pub mod storage;
 pub mod ui;
 pub mod upload_cleanup;
 pub mod uploads;
+pub mod work_records;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -371,6 +372,36 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
             )),
         )
         .with_state(record_templates::RecordTemplates::new(state.pool.clone()));
+    // The work-record routes take the same layer and have their own state (ADR-585).
+    let work_records = mounts.mount(
+        Router::new(),
+        Method::GET,
+        work_records::PATH,
+        get(work_records::list).route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            operator_session::require_session,
+        )),
+    );
+    let work_records = mounts.mount(
+        work_records,
+        Method::POST,
+        work_records::PATH,
+        post(work_records::create).route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            operator_session::require_session,
+        )),
+    );
+    let work_records = mounts
+        .mount(
+            work_records,
+            Method::GET,
+            work_records::RECORD_PATH,
+            get(work_records::read).route_layer(middleware::from_fn_with_state(
+                auth.clone(),
+                operator_session::require_session,
+            )),
+        )
+        .with_state(work_records::WorkRecords::new(state.pool.clone()));
     let operator = mounts.mount(
         Router::new(),
         Method::POST,
@@ -480,6 +511,7 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
         .merge(comm_log_uploads)
         .merge(documents)
         .merge(record_templates)
+        .merge(work_records)
         .merge(uploads)
         .merge(register)
         .merge(exchange)

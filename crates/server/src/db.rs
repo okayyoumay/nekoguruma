@@ -120,6 +120,19 @@ macro_rules! worker_unscoped {
 }
 pub(crate) use worker_unscoped;
 
+/// The SQL expression, as a string literal, for the `timestamptz` expression `$time` as the Web
+/// API writes a time: RFC 3339 in UTC with microseconds.
+macro_rules! utc_micros {
+    ($time:literal) => {
+        concat!(
+            "to_char(",
+            $time,
+            " AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')"
+        )
+    };
+}
+pub(crate) use utc_micros;
+
 /// Reads one [`unscoped_role`] permission in a transaction of its own: `query` is a `SELECT` of
 /// that expression.
 pub(crate) async fn holds_role(
@@ -130,10 +143,20 @@ pub(crate) async fn holds_role(
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     statement_timeouts(&mut tx).await?;
+    holds_role_in(&mut tx, query, tenant, operator).await
+}
+
+/// [`holds_role`] inside the caller's transaction.
+pub(crate) async fn holds_role_in(
+    tx: &mut sqlx::PgConnection,
+    query: &'static str,
+    tenant: &str,
+    operator: &str,
+) -> Result<bool, sqlx::Error> {
     let (holds,): (bool,) = sqlx::query_as(query)
         .bind(tenant)
         .bind(operator)
-        .fetch_one(&mut *tx)
+        .fetch_one(tx)
         .await?;
     Ok(holds)
 }

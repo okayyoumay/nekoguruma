@@ -7,7 +7,8 @@
 //! records or applies it (ADR-568). A job reopened without its vehicle lock gets one in the
 //! transaction that stores the report (ADR-520 item 6). An agent's report of an on-site approval or
 //! refusal writes one in that same transaction (ADR-562). A stored version of a record template
-//! writes one in the transaction of its insert (ADR-584).
+//! writes one in the transaction of its insert (ADR-584), and so does a created work record
+//! (ADR-585).
 
 use sqlx::PgConnection;
 
@@ -231,4 +232,51 @@ pub(crate) async fn on_site_decision(
     .await?
     .rows_affected();
     Ok(written > 0)
+}
+
+/// Why the audit row of a created work record is not there.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WriteError {
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error("the audit row of a created work record was written {0} times")]
+    Count(u64),
+}
+
+/// Writes the `workRecordCreated` row of a work record inserted in this transaction (ADR-585).
+///
+/// The row names the operator who created it; the job, the agent and the VIN are copied from the
+/// job of the record's dataset. The detail holds the record's ID, its dataset's and the
+/// template's ID and version, and no value of a record. A count other than one row is
+/// [`WriteError::Count`]: the record is not committed without it.
+pub(crate) async fn work_record_created(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    operator_id: &str,
+    record_id: &str,
+    dataset_id: &str,
+    template_id: &str,
+    template_version: i32,
+) -> Result<(), WriteError> {
+    let written = sqlx::query(
+        "INSERT INTO audit_log (tenant_id, operator_id, agent_id, job_id, vin, action, detail) \
+         SELECT j.tenant_id, $3::uuid, j.agent_id, j.id, j.vin, 'workRecordCreated', \
+             jsonb_build_object('recordId', $4::text, 'datasetId', d.id, \
+                 'templateId', $5::text, 'templateVersion', $6::integer) \
+         FROM datasets d JOIN jobs j ON j.tenant_id = d.tenant_id AND j.id = d.job_id \
+         WHERE d.tenant_id = $1::uuid AND d.id = $2::uuid",
+    )
+    .bind(tenant_id)
+    .bind(dataset_id)
+    .bind(operator_id)
+    .bind(record_id)
+    .bind(template_id)
+    .bind(template_version)
+    .execute(tx)
+    .await?
+    .rows_affected();
+    if written != 1 {
+        return Err(WriteError::Count(written));
+    }
+    Ok(())
 }

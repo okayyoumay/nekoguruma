@@ -156,7 +156,8 @@ dir = "/opt/nekoguruma/ui"   # absolute; holds index.html
    most `shutdown_grace_secs`, and exit 0. A second signal during the grace period ends the wait
    at once (still exit 0). What is still open then is aborted: the HTTP connections first, then
    the hub's tasks (the control channel sessions, the revocation pass, the completion pass, the delivery queue, the
-   job expiry task, the communication-log task and the cancel delivery task), then the object server is stopped (SIGTERM, at most 10 seconds, then SIGKILL;
+   job expiry task, the removal of expired datasets, the communication-log task and the cancel
+   delivery task), then the object server is stopped (SIGTERM, at most 10 seconds, then SIGKILL;
    a second signal kills it at once), then the database pool is closed (see "The control channel"
    below). The tasks are started by `Server::run` before it accepts a request, and each one ends
    at the stop, so none runs against a closed pool. A connection that has not delivered a complete
@@ -1252,6 +1253,26 @@ store set after the router is built does not reach it; its slots and log gates a
 - **The recomputation** runs inside the 5-second statement timeout; a tenant with 200,000 ended
   jobs or fewer can already exceed it and gets 503 with nothing changed (ADR-587 Consequences).
 
+## Removal of expired datasets
+
+`dataset_retention.rs` (design 4.3, ADR-588). One task of the hub's set, spawned by `Server::run`
+when it is on (`Server::start` turns it on; `Server::bind` leaves it off, and a test turns it on
+with `with_dataset_retention`, whose `Settings` also set the period, the batch limit and the
+counters a test waits on). The first pass runs at once, then one every
+`dataset_retention::PERIOD` (1 hour), a missed tick giving one pass. A pass reads the tenants that
+have a dataset with `retain_until` before the UTC date and, for each, removes batches of at most
+`dataset_retention::LIMIT` (1000), oldest date first, while a batch was full. A batch is one READ
+COMMITTED transaction with the 5-second timeouts: the shared retention-setting lock, the datasets
+(`FOR UPDATE SKIP LOCKED`), their jobs' rows (`FOR NO KEY UPDATE SKIP LOCKED`; a dataset whose
+job is held is left), the delete with the mark on the jobs, and the `retentionRecordsRemoved`
+audit row. A failed batch writes nothing, ends that tenant's part of the pass and is one gated
+warning (60 seconds); the next pass tries again. The stop ends the task in its wait and in a
+batch, which rolls back, before the pool closes. A pass that removes something logs the count at
+info. `dataset_retention::remove_expired` runs one pass for a test.
+
+The ingest (`datasets.rs`) has `dataset_removed_at IS NULL` in every condition that selects the
+job, so a marked job gets neither a dataset nor a `dataset_error`.
+
 ## Work records
 
 `work_records.rs` (design 4.3.1, ADR-585).
@@ -1849,7 +1870,9 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   live-object rows never sent while a `failed` object does not stop a request; an agent with a backlog not keeping another's row from the first passes; a revoked agent that is still connected getting no command and no answer applied; a reconnect inside the lease getting the command on the new connection; and a stop during
   the pass's statement ending the task without a failed pass. The forwarding of the answers and
   `Hub::send_log_upload_command` and `send_in_order` are unit tests in `src/job_queue.rs` and `src/hub.rs`.
-  `job_expiry.rs` covers the expiry statement and its task (ADR-487; the case names in its
+  `dataset_retention.rs` covers the removal of expired datasets (ADR-588; the case names in its
+comments are the rows of the ADR's case table), pausing a pass with a lock one of its statements
+needs. `job_expiry.rs` covers the expiry statement and its task (ADR-487; the case names in its
   comments are the rows of the ADR's table): a job ended from its deadline and not before,
   delivered or not, with no failure and no write to the event, cursor, feed or audit tables; the
   deadline's own instant against the queue's take in one transaction; every other state and every

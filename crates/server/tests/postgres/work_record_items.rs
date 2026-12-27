@@ -14,7 +14,7 @@ use crate::work_records::{Lab, made, problem, read_of, record_id, record_path, r
 pub(crate) const RECORD_LOCK: &str = "SELECT dataset_id::text FROM work_records%FOR UPDATE";
 /// A template with an item of each kind, two numbers with a bound and one item that is filled
 /// automatically.
-const ITEMS: &str = r#"{"schemaVersion":1,"id":"items","items":[
+pub(crate) const ITEMS: &str = r#"{"schemaVersion":1,"id":"items","items":[
     {"id":"volts","type":"number","required":true,
      "criteria":{"min":0,"max":20,"pass":{"min":12.5}}},
     {"id":"amps","type":"number"},
@@ -47,7 +47,7 @@ fn item_of(r: &Reply) -> Value {
 }
 
 /// A lab with the record 1 of the template [`ITEMS`].
-async fn lab() -> (Lab, String, String) {
+pub(crate) async fn lab() -> (Lab, String, String) {
     let lab = Lab::new().await;
     lab.template_of("items", 1, ITEMS).await;
     let dataset = lab.dataset().await;
@@ -87,7 +87,7 @@ impl Lab {
     }
 
     /// Alice writes the item.
-    async fn write(&self, record: &str, item: &str, body: &str) -> Reply {
+    pub(crate) async fn write(&self, record: &str, item: &str, body: &str) -> Reply {
         self.put(Some(&self.alice), &item_path(record, item), body)
             .await
     }

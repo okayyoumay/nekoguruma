@@ -50,7 +50,7 @@ fn state_of(version: u32, pc: u32) -> Vec<u8> {
     .unwrap()
 }
 
-fn good() -> Vec<u8> {
+pub(crate) fn good() -> Vec<u8> {
     state_of(IR_SCHEMA_VERSION, 7)
 }
 
@@ -67,21 +67,21 @@ async fn acked(client: &mut Client, seq: u64) {
 }
 
 /// The fixture with the agent's control channel open.
-struct Lab {
-    fx: Fx,
+pub(crate) struct Lab {
+    pub(crate) fx: Fx,
     client: Client,
     seq: u64,
 }
 
 impl Lab {
-    async fn new() -> Lab {
+    pub(crate) async fn new() -> Lab {
         let fx = Fx::queued(With::Real).await;
         let client = open(fx.u.s.addr, &fx.token).await;
         Lab { fx, client, seq: 0 }
     }
 
     /// A job of the fixture's agent that was delivered, so that the queue sends nothing for it.
-    async fn job(&self) -> String {
+    pub(crate) async fn job(&self) -> String {
         let job = self.fx.job().await;
         self.set(
             &job,
@@ -91,7 +91,7 @@ impl Lab {
         job
     }
 
-    async fn set(&self, job: &str, columns: &str) {
+    pub(crate) async fn set(&self, job: &str, columns: &str) {
         exec(
             &self.fx.u,
             format!("UPDATE jobs SET {columns} WHERE id = '{job}'"),
@@ -100,19 +100,19 @@ impl Lab {
     }
 
     /// The agent reports `state` for the job, and the server has committed it.
-    async fn report(&mut self, job: &str, state: &str) {
+    pub(crate) async fn report(&mut self, job: &str, state: &str) {
         self.seq += 1;
         send(&mut self.client, &frame_of(self.seq, job, state, "")).await;
         acked(&mut self.client, self.seq).await;
     }
 
-    async fn complete(&self, id: &str) {
+    pub(crate) async fn complete(&self, id: &str) {
         let done = self.fx.complete(id).await;
         assert_eq!(done.status, 200, "{} {}", done.head, done.body);
     }
 
     /// `dataset_id|dataset_error` of the job, `-` for none.
-    async fn marks(&self, job: &str) -> String {
+    pub(crate) async fn marks(&self, job: &str) -> String {
         self.fx
             .sql(&format!(
                 "SELECT concat_ws('|', coalesce(dataset_id::text, '-'), \
@@ -122,7 +122,7 @@ impl Lab {
     }
 
     /// The job's dataset, which must be there.
-    async fn dataset(&self, job: &str) -> String {
+    pub(crate) async fn dataset(&self, job: &str) -> String {
         let marks = self.marks(job).await;
         let (id, error) = marks.split_once('|').unwrap();
         assert_ne!(id, "-", "{marks}");
@@ -130,11 +130,11 @@ impl Lab {
         id.to_owned()
     }
 
-    async fn neither(&self, job: &str, what: &str) {
+    pub(crate) async fn neither(&self, job: &str, what: &str) {
         assert_eq!(self.marks(job).await, "-|-", "{what}");
     }
 
-    async fn datasets(&self) -> String {
+    pub(crate) async fn datasets(&self) -> String {
         self.fx.sql("SELECT count(*) FROM datasets").await
     }
 
@@ -153,20 +153,20 @@ impl Lab {
         assert_eq!(left, "0", "a job's dataset was never settled");
     }
 
-    async fn finish(self) {
+    pub(crate) async fn finish(self) {
         self.fx.finish().await;
     }
 }
 
-fn dataset_path(dataset: &str) -> String {
+pub(crate) fn dataset_path(dataset: &str) -> String {
     format!("/api/v1/datasets/{dataset}")
 }
 
-async fn read(fx: &Fx, who: &Who, dataset: &str) -> Reply {
+pub(crate) async fn read(fx: &Fx, who: &Who, dataset: &str) -> Reply {
     get(fx, &dataset_path(dataset), Some(&who.cookie)).await
 }
 
-async fn job_document(fx: &Fx, who: &Who, job: &str) -> Value {
+pub(crate) async fn job_document(fx: &Fx, who: &Who, job: &str) -> Value {
     let r = get(fx, &path(job), Some(&who.cookie)).await;
     assert_eq!(r.status, 200, "{} {}", r.head, r.body);
     json(&r)
@@ -950,6 +950,7 @@ async fn whoever_cannot_read_the_job_cannot_tell_its_dataset_from_none() {
         &fx.u,
         format!(
             "DELETE FROM job_objects WHERE job_id = '{job}'; \
+             DELETE FROM dataset_chunks WHERE dataset_id = '{dataset}'; \
              UPDATE datasets SET tenant_id = '{OTHER_TENANT}' WHERE id = '{dataset}'; \
              UPDATE jobs SET tenant_id = '{OTHER_TENANT}' WHERE id = '{job}'"
         ),

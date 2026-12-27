@@ -21,6 +21,7 @@ pub mod comm_log_requests;
 pub mod comm_log_uploads;
 pub mod config;
 pub mod control;
+pub mod dataset_retention;
 pub mod datasets;
 pub mod db;
 pub mod documents;
@@ -661,6 +662,9 @@ pub struct Server {
     job_queue: Option<job_queue::Settings>,
     /// The job expiry task's settings; `None` leaves it off (`bind`, which tests use).
     job_expiry: Option<job_expiry::Settings>,
+    /// The settings of the task that removes expired datasets (ADR-588); `None` leaves it off
+    /// (`bind`, which tests use).
+    dataset_retention: Option<dataset_retention::Settings>,
     /// The communication-log delivery task's settings; `None` leaves it off (`bind`, which tests
     /// use). It needs the delivery queue, which hands it the agents' answers.
     comm_log_requests: Option<comm_log_requests::Settings>,
@@ -779,6 +783,7 @@ impl Server {
         server.object_store = store;
         server.job_queue = Some(job_queue::Settings::default());
         server.job_expiry = Some(job_expiry::Settings::default());
+        server.dataset_retention = Some(dataset_retention::Settings::default());
         server.comm_log_requests = Some(comm_log_requests::Settings::default());
         server.cancel_requests = Some(cancel_requests::Settings::default());
         Ok(server)
@@ -794,6 +799,12 @@ impl Server {
     #[doc(hidden)]
     pub fn job_expiry_enabled(&self) -> bool {
         self.job_expiry.is_some()
+    }
+
+    /// Whether the task that removes expired datasets is on (ADR-588). Tests only.
+    #[doc(hidden)]
+    pub fn dataset_retention_enabled(&self) -> bool {
+        self.dataset_retention.is_some()
     }
 
     /// Whether the cancel delivery task is on (ADR-568). Tests only.
@@ -898,6 +909,7 @@ impl Server {
             object_server: None,
             job_queue: None,
             job_expiry: None,
+            dataset_retention: None,
             comm_log_requests: None,
             cancel_requests: None,
             uploads,
@@ -918,6 +930,14 @@ impl Server {
     #[doc(hidden)]
     pub fn with_job_expiry(mut self, settings: job_expiry::Settings) -> Server {
         self.job_expiry = Some(settings);
+        self
+    }
+
+    /// Turns the task that removes expired datasets on with `settings` (ADR-588); `start` does so
+    /// with the defaults. Tests only.
+    #[doc(hidden)]
+    pub fn with_dataset_retention(mut self, settings: dataset_retention::Settings) -> Server {
+        self.dataset_retention = Some(settings);
         self
     }
 
@@ -998,6 +1018,7 @@ impl Server {
             mut object_server,
             job_queue,
             job_expiry,
+            dataset_retention,
             comm_log_requests,
             cancel_requests,
             uploads,
@@ -1072,6 +1093,14 @@ impl Server {
         // The job expiry task is a third (ADR-487): it too ends before the pool closes.
         if let Some(settings) = job_expiry {
             hub.adopt(job_expiry::run(pool.clone(), hub.stopping(), settings));
+        }
+        // The removal of expired datasets is another (ADR-588).
+        if let Some(settings) = dataset_retention {
+            hub.adopt(dataset_retention::run(
+                pool.clone(),
+                hub.stopping(),
+                settings,
+            ));
         }
         let service = TowerToHyperService::new(router);
         // hyper-util's graceful watch has no implementation for a connection that allows

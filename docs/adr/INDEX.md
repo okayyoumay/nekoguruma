@@ -546,7 +546,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-554](ADR-554-flatbuffers-updates-leave-the-auto-merged-group-and-a-test-ties-the-flatc-pin-to-the-locked-runtime.md) | `flatbuffers` Updates Leave the Auto-Merged Group, and a Test Ties the `flatc` Pin to the Locked Runtime | Accepted | `.github/dependabot.yml`, `crates/diag-ir` (`build.rs`, `tests/flatc_pin.rs`, `schema/README.md`); annotates ADR-248 |
 | [ADR-555](ADR-555-the-servers-tests-run-the-real-object-server-at-info.md) | The Server's Tests Run the Real Object Server at `info` | Accepted (item 2 superseded by ADR-561, which also raises item 1's level to `debug`) | `crates/server/tests/postgres/object_server_rustfs.rs` (`Real`), `crates/server/docs/ngr-server.md`; refines ADR-551 item 3 |
 | [ADR-556](ADR-556-dependabot-auto-merge-runs-on-pull-request-with-raised-permissions.md) | Dependabot Auto-Merge Runs on `pull_request` With Raised Permissions | Accepted | `.github/workflows/dependabot-auto-merge.yml`, `.github/instructions/ci.instructions.md`; revises ADR-248 item 3 |
-| [ADR-557](ADR-557-a-jobs-result-is-a-record-kind-and-its-objects-go-with-it-by-retention-or-vin-deletion.md) | A Job's Result Is a Record Kind, and Its Objects Go With It by Retention or VIN Deletion | Accepted (item 2 amended by ADR-583: the removal set includes the dataset of the job's result) | design 4.3, `crates/server`, `db/README.md` |
+| [ADR-557](ADR-557-a-jobs-result-is-a-record-kind-and-its-objects-go-with-it-by-retention-or-vin-deletion.md) | A Job's Result Is a Record Kind, and Its Objects Go With It by Retention or VIN Deletion | Accepted (item 2 amended by ADR-583: the removal set includes the dataset of the job's result; amended again by ADR-588: retention removes that dataset by its own date, before the objects) | design 4.3, `crates/server`, `db/README.md` |
 | [ADR-558](ADR-558-an-actuator-test-is-a-job-kind-of-its-own-with-on-site-approval-and-a-role-of-its-own.md) | An Actuator Test Is a Job Kind of Its Own, With On-Site Approval and a Role of Its Own | Accepted (its on-site approval reaches the agent over loopback, ADR-559; detailed by ADR-560 and ADR-576; item 2's declaration may not go with a flash plan, ADR-565) | design 5.1, 6.3, 6.8, `db/migrations`, `crates/server`, `crates/agent`, `crates/diag-frontend`, `crates/diag-ir` |
 | [ADR-559](ADR-559-on-site-approval-reaches-the-agent-over-a-loopback-listener-open-only-while-a-job-waits-for-it.md) | On-Site Approval Reaches the Agent Over a Loopback Listener Open Only While a Job Waits for It | Accepted (Decision item 4 amended by ADR-564; Decision item 2 amended by ADR-579: the listener opens once the job waits for the decision, not when it is delivered; detailed by ADR-562 and ADR-578) | design 2, 3.1, 3.3, 5.2, 5.7.1, 6.3, 6.6, 6.8, 11.1, 16.3, `docs/glossary.md`, `api/asyncapi.yaml`, `crates/agent`, `crates/server`, Web UI |
 | [ADR-560](ADR-560-the-actuator-test-kind-is-instruction-body-version-3.md) | The Actuator-Test Kind Is Instruction Body Version 3, and the Server Checks the Named Documents' Marks Against It | Accepted (Decision items 1 and 4 amended by ADR-564; the Consequence that the server alone refuses a disagreement of kind and mark replaced by ADR-576) | design 5.1, 5.3, 5.6, 8.8, 11.1, `db/README.md`, `crates/diag-ir`, `crates/shared-proto` (`JobInstruction` layout version 3), `crates/server` (`jobs`, `documents`, migration 0021), `crates/agent` (`intake`), `api/`; details ADR-558, replaces ADR-534's body version 2 |
@@ -572,11 +572,12 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-580](ADR-580-the-on-site-approval-token-names-the-decision.md) | The On-Site Approval Token Names the Decision | Accepted | design 6.3, 6.8, 11.1, `docs/glossary.md`, `api/openapi.yaml`, `crates/shared-proto`, `crates/server`, `crates/agent`; amends ADR-562 |
 | [ADR-581](ADR-581-a-completion-answered-internal-error-is-tried-twice-more.md) | A Completion Answered `InternalError` Is Tried Twice More | Accepted | `crates/server` (`storage/s3`), `crates/server/docs/ngr-server.md`; revises ADR-492 item 8 |
 | [ADR-582](ADR-582-the-page-sends-on-site-approval-to-the-agent-and-resends-while-the-job-waits.md) | The Page Sends On-Site Approval to the Agent, and Resends While the Job Waits | Accepted | design 6.3, 9.6, 16.3, `web/`, `crates/server`, `crates/ngr-server-harness`; amends ADR-566 item 5; uses ADR-559, ADR-579 and ADR-580 |
-| [ADR-583](ADR-583-a-completed-jobs-result-becomes-a-dataset-that-names-its-object.md) | A Completed Job's Result Becomes a Dataset That Names Its Object | Accepted (item 8 complemented by ADR-584: work records and annotations go with their dataset; its empty `retain_until` is filled by ADR-587) | design 4.3 / 4.5, `crates/server`, `db/`, `api/openapi.yaml` |
+| [ADR-583](ADR-583-a-completed-jobs-result-becomes-a-dataset-that-names-its-object.md) | A Completed Job's Result Becomes a Dataset That Names Its Object | Accepted (item 8 complemented by ADR-584: work records and annotations go with their dataset; its empty `retain_until` is filled by ADR-587; item 8 amended by ADR-588: retention removes the dataset by its own date, before the result object) | design 4.3 / 4.5, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-584](ADR-584-record-templates-are-versioned-server-data-and-records-go-with-their-dataset.md) | Record Templates Are Versioned Server Data; Work Records and Annotations Go With Their Dataset | Accepted (item 6 refined by ADR-585 and ADR-586) | design 4.3.1 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-585](ADR-585-work-records-are-bound-to-a-procedure-dataset-and-written-one-item-at-a-time.md) | Work Records Are Bound to a `procedure` Dataset and Written One Item at a Time | Accepted | design 4.3.1 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-586](ADR-586-annotations-are-added-to-a-dataset-and-listed-and-not-yet-edited.md) | Annotations Are Added to a Dataset and Listed, and Not Yet Edited | Accepted | design 4.3 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-587](ADR-587-a-retention-setting-per-tenant-dates-ended-jobs-and-a-change-recomputes-them.md) | A Retention Setting per Tenant Dates Ended Jobs, and a Change Recomputes Them | Accepted | design 4.3 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
+| [ADR-588](ADR-588-an-hourly-pass-removes-datasets-past-their-retention-date.md) | An Hourly Pass Removes Datasets Past Their Retention Date | Accepted | design 4.3 / 4.3.1, `crates/server`, `db/`, `api/openapi.yaml` |
 
 ## Status Legend
 
@@ -1221,17 +1222,18 @@ the predecessor repository these ADRs came from.
 ### Acquired Data & Monitoring
 - ADR-236
 - ADR-571 (extended by ADR-583: the result also becomes a dataset)
-- ADR-583 (item 8 complemented by ADR-584: work records and annotations go with their dataset; its empty `retain_until` is filled by ADR-587)
+- ADR-583 (item 8 complemented by ADR-584: work records and annotations go with their dataset; its empty `retain_until` is filled by ADR-587; item 8 amended by ADR-588: retention removes the dataset by its own date, before the result object)
 - ADR-584 (item 6 refined by ADR-585 and ADR-586)
 - ADR-585
 - ADR-586
 - ADR-587
+- ADR-588
 
 ### Regulatory Scope
 - ADR-237
 - ADR-455 (item 2's acknowledgement is the object's `finished` state, ADR-493; items 1 to 3 detailed by ADR-508: the request is a row, and begin refuses a log without one)
 - ADR-508 (item 3's judgement of begin amended by ADR-526: a replacement of an open upload needs the request like a new upload; item 6's removal detailed by ADR-557)
-- ADR-557 (item 2 amended by ADR-583: the removal set includes the dataset of the job's result)
+- ADR-557 (item 2 amended by ADR-583: the removal set includes the dataset of the job's result; amended again by ADR-588: retention removes that dataset by its own date, before the objects)
 
 ### Agent Identity
 - ADR-459 (item 4's create-once rule and state directory given their form by ADR-460; item 5's rename done by ADR-463; item 3's transport given its form by ADR-466; item 4's Linux user-mode store detailed by ADR-496; item 4's Linux device-mode store detailed by ADR-498; item 4's Windows store built by ADR-507; item 3's local profile: the server proves its answers, ADR-504)

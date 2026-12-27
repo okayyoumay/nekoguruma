@@ -515,12 +515,15 @@ fn deadline_in_bounds(deadline: Option<i64>, issued_at: u64) -> bool {
 /// The job columns every read and the insert return, in the order of [`Stored`]. The state shown
 /// is `cancelRequested` while an open job has a recorded cancel, whatever its agent last reported
 /// (ADR-568).
-const JOB_COLUMNS: &str = "id::text, kind, \
+const JOB_COLUMNS: &str = concat!(
+    "id::text, kind, \
      CASE WHEN finished_at IS NULL AND cancel_requested_at IS NOT NULL THEN 'cancelRequested' \
           ELSE state END, \
      progress_permille, confirmation_level, \
      operator_id::text, request_hash, failure_code, procedure_code, agent_id::text, \
-     dataset_id::text, dataset_error";
+     dataset_id::text, dataset_error, ",
+    db::utc_micros!("dataset_removed_at")
+);
 
 type StoredRow = (
     String,
@@ -533,6 +536,7 @@ type StoredRow = (
     Option<String>,
     Option<String>,
     String,
+    Option<String>,
     Option<String>,
     Option<String>,
 );
@@ -557,6 +561,8 @@ pub(crate) struct Stored {
     dataset_id: Option<String>,
     /// Why the completed job's result made no dataset.
     dataset_error: Option<String>,
+    /// When that dataset was removed because its retention date had passed (ADR-588).
+    dataset_removed_at: Option<String>,
 }
 
 impl From<StoredRow> for Stored {
@@ -574,6 +580,7 @@ impl From<StoredRow> for Stored {
             agent_id: row.9,
             dataset_id: row.10,
             dataset_error: row.11,
+            dataset_removed_at: row.12,
         }
     }
 }
@@ -603,6 +610,9 @@ impl Stored {
         }
         if let Some(error) = &self.dataset_error {
             document["datasetError"] = Value::from(error.as_str());
+        }
+        if let Some(removed) = &self.dataset_removed_at {
+            document["datasetRemovedAt"] = Value::from(removed.as_str());
         }
         document
     }
@@ -2162,6 +2172,7 @@ mod tests {
             agent_id: "a".into(),
             dataset_id: None,
             dataset_error: None,
+            dataset_removed_at: None,
         };
         assert_eq!(
             stored.document(),
@@ -2188,6 +2199,7 @@ mod tests {
             agent_id: "a".into(),
             dataset_id: None,
             dataset_error: None,
+            dataset_removed_at: None,
         };
         assert_eq!(
             stored.document()["failure"],

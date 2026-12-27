@@ -16,11 +16,13 @@ holds, what its target is and whether one can be changed.
    list a dataset's. No route edits or deletes one; the columns `version`, `updated_at` and
    `deleted_at` stay unused until editing, merge and the change feed are built.
 2. **The target is free text** of 1 to 256 Unicode scalar values: a DTC, a freeze frame, a PID, a
-   procedure result or a range, as the writer names it. The server does not check it against the
-   dataset.
+   procedure result or a range, as the writer names it. It is one line, with no control character
+   (line feed, carriage return and tab included), and is not white space alone. The server does not
+   check it against the dataset.
 3. **Content.** `text`, 1 to 4000 scalar values, and `verdict` (`ok`, `needsCheck`, `ng`) are each
-   optional, and at least one of them is given. Neither `target` nor `text` holds a control
-   character other than line feed, carriage return and tab.
+   optional, and at least one of them is given. A `text` of white space alone is refused as an
+   empty one is, so it never counts as that one, and a verdict beside it does not save it. `text`
+   holds no control character other than line feed, carriage return and tab.
 4. **Access, ID and repeats** are those of a work record (ADR-585 items 4 and 5). The read rule
    is the dataset's, so only a `procedure` dataset is annotated today; adding also takes the role
    `worker` with no scope. The client's UUIDv7 is the idempotency key: the same ID with the same

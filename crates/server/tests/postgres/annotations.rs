@@ -9,8 +9,10 @@ use server::annotations::MAX_BODY;
 use crate::comm_log_uploads::{Who, who};
 use crate::job_read::{OTHER_TENANT, exec, headers, other_tenant};
 use crate::jobs::{wait_for_lock, wait_for_locks};
+use crate::redeem::json as document;
 use crate::work_records::{
-    Lab, TEMPLATE, UNKNOWN, made, problem, read_of, record_id as id, request_body,
+    Lab, TEMPLATE, UNKNOWN, free_ids_after_an_insert, made, problem, read_of, record_id as id,
+    request_body,
 };
 
 /// The statement that the creating transaction reads and locks the dataset with.
@@ -186,6 +188,22 @@ async fn an_id_that_is_taken_adds_nothing() {
         assert!(!r.body.contains(&hidden), "{what}: {}", r.body);
     }
     assert_eq!(counts(&lab).await, expect(3, 2));
+
+    // Another tenant's annotation takes no ID of this tenant's.
+    other_tenant(&lab.u).await;
+    exec(
+        &lab.u,
+        format!(
+            "INSERT INTO datasets (tenant_id, id, kind, captured_at) \
+             VALUES ('{OTHER_TENANT}', '{first}', 'procedure', now()); \
+             INSERT INTO annotations (tenant_id, id, dataset_id, target, verdict, author_id) \
+             VALUES ('{OTHER_TENANT}', '{}', '{first}', 'theirs', 'ok', '{}')",
+            id(4),
+            lab.alice.id
+        ),
+    )
+    .await;
+    added(&add(&lab, &lab.alice, &first, &body(4)).await, 201);
     lab.u.finish().await;
 }
 
@@ -212,6 +230,39 @@ async fn a_body_that_is_no_annotation_adds_nothing() {
         ("no ID", with(1, "annotationId", None)),
         ("no target", with(1, "target", None)),
         ("an empty target", with(1, "target", Some(json!("")))),
+        (
+            "a target of white space",
+            with(1, "target", Some(json!(" \u{3000}"))),
+        ),
+        ("a LF in the target", with(1, "target", Some(json!("a\nb")))),
+        ("a CR in the target", with(1, "target", Some(json!("a\rb")))),
+        (
+            "a tab in the target",
+            with(1, "target", Some(json!("a\tb"))),
+        ),
+        (
+            "a C1 control character in the target",
+            with(1, "target", Some(json!("a\u{9b}b"))),
+        ),
+        // Beside a verdict, and with none.
+        (
+            "a text of white space",
+            with(1, "text", Some(json!(" \r\n\t\u{2028}"))),
+        ),
+        ("only a text of white space", {
+            let mut request = with(1, "verdict", None);
+            request["text"] = json!("  ");
+            request
+        }),
+        (
+            "a C1 control character in the text",
+            with(1, "text", Some(json!("a\u{9b}b"))),
+        ),
+        ("a null text and verdict", {
+            let mut request = with(1, "text", Some(Value::Null));
+            request["verdict"] = Value::Null;
+            request
+        }),
         ("a target too long", with(1, "target", long("é", 257))),
         (
             "a NUL in the target",
@@ -244,7 +295,18 @@ async fn a_body_that_is_no_annotation_adds_nothing() {
         &body(1).to_string(),
     );
     problem(&exchange(lab.u.s.addr, &raw).await, 400, None, "not JSON");
+    let padded = |length: usize| {
+        let request = body(3).to_string();
+        format!("{request}{}", " ".repeat(length - request.len()))
+    };
+    let post = async |sent: String| {
+        let raw = lab.raw_post(Some(&lab.alice), &path(&dataset), "application/json", &sent);
+        exchange(lab.u.s.addr, &raw).await
+    };
+    let r = post(padded(MAX_BODY + 1)).await;
+    problem(&r, 413, None, "a body over the bound");
     assert_eq!(counts(&lab).await, expect(0, 0));
+    added(&post(padded(MAX_BODY)).await, 201);
 
     // The bounds count scalar values, and line breaks and tabs are text.
     let mut longest = with(1, "text", long("\u{1f600}", 4000));
@@ -382,6 +444,7 @@ async fn listing_needs_no_role_and_adding_needs_an_unscoped_worker_before_the_bo
         for n in [1, 2] {
             let r = add(&lab, caller, &dataset, &body(n)).await;
             problem(&r, 403, None, "add");
+            assert_eq!(document(&r)["title"], "Not permitted to write annotations");
         }
     }
     let addr = lab.u.s.addr;
@@ -434,6 +497,37 @@ async fn access_lost_while_an_annotation_arrives_writes_nothing() {
         problem(&r, status, None, table);
     }
     assert_eq!(counts(&lab).await, expect(0, 0));
+    lab.u.finish().await;
+}
+
+#[tokio::test]
+async fn an_add_that_waits_for_a_held_dataset_is_unavailable() {
+    let lab = Lab::new().await;
+    let dataset = lab.dataset().await;
+    let mut hold = lab.u.w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM datasets WHERE id = $1::uuid FOR UPDATE")
+        .bind(&dataset)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let r = add(&lab, &lab.alice, &dataset, &body(1)).await;
+    problem(&r, 503, None, "a held dataset");
+    assert_eq!(document(&r)["title"], "Annotations unavailable");
+    hold.rollback().await.unwrap();
+    assert_eq!(counts(&lab).await, expect(0, 0));
+    lab.u.finish().await;
+}
+
+#[tokio::test]
+async fn an_id_that_is_freed_while_the_annotation_is_added_is_used() {
+    let lab = Lab::new().await;
+    let gone = lab.dataset().await;
+    added(&add(&lab, &lab.alice, &gone, &body(1)).await, 201);
+    let dataset = lab.dataset().await;
+    free_ids_after_an_insert(&lab, "annotations", &gone).await;
+    let annotation = added(&add(&lab, &lab.alice, &dataset, &body(1)).await, 201);
+    assert_eq!(annotation["datasetId"], dataset.as_str());
+    assert_eq!(lab.count("annotations").await, "1");
     lab.u.finish().await;
 }
 

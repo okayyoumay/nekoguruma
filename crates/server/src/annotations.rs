@@ -105,7 +105,8 @@ struct NewAnnotation {
 }
 
 /// The request a body holds: an object of `annotationId`, a UUIDv7, `target` and at least one of
-/// `text` and `verdict`; `null` is an absent member.
+/// `text` and `verdict`; `null` is an absent member. `target` is one line, and neither string is
+/// white space alone.
 fn new_annotation(body: &[u8]) -> Option<NewAnnotation> {
     // Refusals are logged at `debug`: the client's own mistake. The parser's message can quote
     // the body, which holds vehicle data: its category and position only.
@@ -119,17 +120,18 @@ fn new_annotation(body: &[u8]) -> Option<NewAnnotation> {
             );
         })
         .ok()?;
-    let fits = |text: &str, longest: usize| (1..=longest).contains(&text.chars().count());
+    let fits =
+        |text: &str, longest: usize| !text.trim().is_empty() && text.chars().count() <= longest;
     let reason = if !is_uuid_v7(&new.annotation_id) {
         "the annotation ID is no UUIDv7"
     } else if !fits(&new.target, MAX_TARGET) {
-        "the target is empty or too long"
+        "the target is blank or too long"
     } else if new.text.as_deref().is_some_and(|t| !fits(t, MAX_TEXT)) {
-        "the text is empty or too long"
-    } else if has_refused_control(&new.target)
-        || new.text.as_deref().is_some_and(has_refused_control)
-    {
-        "the target or the text holds a control character"
+        "the text is blank or too long"
+    } else if new.target.chars().any(char::is_control) {
+        "the target holds a control character"
+    } else if new.text.as_deref().is_some_and(has_refused_control) {
+        "the text holds a control character"
     } else if new
         .verdict
         .as_deref()

@@ -2123,6 +2123,7 @@ paths:
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
 
   /v1/datasets/{datasetId}/records:
@@ -2230,6 +2231,7 @@ paths:
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
 
   /v1/records/{recordId}:
@@ -2744,6 +2746,7 @@ components:
             - ARTIFACT_VERSION_NOT_RECORDED
             - RECORD_EXISTS
             - RECORD_ID_IN_USE
+            - ANNOTATION_ID_IN_USE
             - RECORD_TEMPLATE_NOT_STORED
             - NO_SUCH_ITEM
             - ITEM_NOT_WRITABLE
@@ -3102,8 +3105,9 @@ components:
       type: object
       description: |
         At least one of `text` and `verdict` is given; `null` is an absent member. Lengths count
-        Unicode scalar values, and neither string holds a control character other than line feed,
-        carriage return and tab.
+        Unicode scalar values. Neither string may be white space alone. `target` is one line and
+        holds no control character; `text` holds none other than line feed, carriage return and
+        tab.
       additionalProperties: false
       required: [annotationId, target]
       properties:

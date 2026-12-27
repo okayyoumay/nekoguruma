@@ -748,6 +748,7 @@ async fn a_write_that_waits_for_a_held_record_is_unavailable() {
         .unwrap();
     let r = lab.write(&record, "note", &item_body(0, &json!("a"))).await;
     problem(&r, 503, None, "a held record");
+    assert_eq!(crate::redeem::json(&r)["title"], "Work records unavailable");
     hold.rollback().await.unwrap();
     assert_eq!(lab.stored().await, stored);
     lab.u.finish().await;

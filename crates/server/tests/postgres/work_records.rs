@@ -672,6 +672,7 @@ async fn reading_needs_no_role_and_writing_needs_an_unscoped_worker() {
             .put(Some(caller), &write, &item_body(0, &json!("x")))
             .await;
         problem(&r, 403, None, "write");
+        assert_eq!(json(&r)["title"], "Not permitted to write work records");
         // Also where nothing would be written.
         let r = lab
             .put(Some(caller), &write, &item_body(0, &Value::Null))
@@ -796,25 +797,29 @@ async fn access_lost_while_an_item_write_arrives_writes_nothing() {
     lab.u.finish().await;
 }
 
+/// Has each insert into `table` remove the rows of the dataset `gone` after it has met them, as
+/// the removal of that dataset by another transaction would: a statement trigger runs after an
+/// insert that made no row too.
+pub(crate) async fn free_ids_after_an_insert(lab: &Lab, table: &str, gone: &str) {
+    exec(
+        &lab.u,
+        format!(
+            "CREATE FUNCTION free_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                 DELETE FROM {table} WHERE dataset_id = '{gone}'; RETURN NULL; END $$; \
+             CREATE TRIGGER free_id AFTER INSERT ON {table} \
+                 FOR EACH STATEMENT EXECUTE FUNCTION free_id()"
+        ),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn an_id_that_is_freed_while_the_record_is_made_is_used() {
     let lab = Lab::new().await;
     let gone = lab.dataset().await;
     made(&lab.create(&lab.alice, &gone, 1).await, 201);
     let dataset = lab.dataset().await;
-    // Removes the record that holds the ID after an insert has met it, as the removal of its
-    // dataset by another transaction would: a statement trigger runs after an insert that made
-    // no row too.
-    exec(
-        &lab.u,
-        format!(
-            "CREATE FUNCTION free_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
-                 DELETE FROM work_records WHERE dataset_id = '{gone}'; RETURN NULL; END $$; \
-             CREATE TRIGGER free_id AFTER INSERT ON work_records \
-                 FOR EACH STATEMENT EXECUTE FUNCTION free_id()"
-        ),
-    )
-    .await;
+    free_ids_after_an_insert(&lab, "work_records", &gone).await;
     let record = made(&lab.create(&lab.alice, &dataset, 1).await, 201);
     assert_eq!(record["datasetId"], dataset.as_str());
     assert_eq!(lab.count("work_records").await, "1");

@@ -1275,7 +1275,8 @@ store set after the router is built does not reach it; its slots and log gates a
   `work_records.rs`'s.
 - **`POST /api/v1/datasets/{datasetId}/annotations`** is judged in the order of a record's
   creation, with a body of at most `annotations::MAX_BODY`, 65536 bytes: `annotationId` (a
-  UUIDv7), `target` and at least one of `text` and `verdict`, else 400. One READ COMMITTED
+  UUIDv7), `target` (one line) and at least one of `text` and `verdict`, neither string white space
+  alone, else 400. One READ COMMITTED
   transaction judges the access again with the dataset's row locked `FOR KEY SHARE`, inserts
   `ON CONFLICT DO NOTHING` (tried once more when it made nothing and no annotation has the ID) and
   answers 200 for the same dataset and content, 422 `ANNOTATION_ID_IN_USE` for the ID on another,

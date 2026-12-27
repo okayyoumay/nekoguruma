@@ -32,7 +32,8 @@
 //! can also wait for an event row a receipt-dated batch holds, which waits for no job row. A batch
 //! of jobs commits when it marked one, also when there was nothing to remove. A batch that removed
 //! something writes one `retentionJobDetailsRemoved` audit row. The pass goes on with a tenant's
-//! jobs while a batch locked the limit and marked one, and with its events while a batch was full.
+//! jobs while a batch was full, each batch taking those behind the last one's, so that jobs it
+//! leaves do not keep it from the others, and with the tenant's events while a batch was full.
 //! A batch that fails is undone whole, ends that tenant's part of the pass and is logged at most
 //! once a minute; the pass goes on with the next tenant, and the next pass tries again.
 //!
@@ -108,14 +109,20 @@ const TENANTS_SQL: &str =
     "SELECT tenant_id::text FROM retention_settings WHERE kind = 'jobResult' ORDER BY 1";
 
 /// Locks at most `$2` unmarked jobs of the tenant `$1` that are past their date, oldest end
-/// first (and so oldest date first), skipping rows another transaction holds.
+/// first (and so oldest date first), skipping rows another transaction holds. Only the jobs after
+/// the end and ID `$3` and `$4` are taken; both are null for all of them. It answers each job's
+/// ID and end. The order names the table's columns, since the bare names would be the answer's
+/// texts, which no index gives the order of.
 const JOBS_SQL: &str = concat!(
-    "SELECT id::text FROM jobs WHERE tenant_id = $1::uuid AND details_removed_at IS NULL \
+    "SELECT id::text, finished_at::text FROM jobs \
+     WHERE tenant_id = $1::uuid AND details_removed_at IS NULL \
+     AND (finished_at, id) > (coalesce($3::timestamptz, '-infinity'), \
+         coalesce($4::uuid, '00000000-0000-0000-0000-000000000000')) \
      AND finished_at < ",
     date_may_have_passed!(),
     " AND ",
     past_its_date!("retain_until"),
-    " ORDER BY finished_at, id LIMIT $2 FOR NO KEY UPDATE SKIP LOCKED"
+    " ORDER BY jobs.finished_at, jobs.id LIMIT $2 FOR NO KEY UPDATE SKIP LOCKED"
 );
 
 /// Hands to the sweep the `open` uploads of the jobs `$2` of the tenant `$1` that were begun more
@@ -233,33 +240,41 @@ async fn changed(
     Ok(i64::try_from(done.rows_affected()).unwrap_or(i64::MAX))
 }
 
-/// What one batch of jobs took and did.
-struct JobBatch {
-    /// The jobs it locked as past their date, those it then left included.
-    locked: usize,
-    /// The jobs it marked.
-    marked: usize,
+/// A job's place in the order of [`JOBS_SQL`].
+struct JobPlace {
+    finished_at: String,
+    id: String,
 }
 
-/// One batch of jobs of `tenant`, committed if it marked one; its counts are added to `report`.
+/// One batch of the jobs of `tenant` after `after`, committed if it marked one; its counts are
+/// added to `report`. Answers the place of the last job it took if it took `limit`, so that there
+/// may be more behind it.
 async fn job_batch(
     pool: &PgPool,
     tenant: &str,
+    after: Option<&JobPlace>,
     limit: u32,
     report: &mut Report,
-) -> Result<JobBatch, sqlx::Error> {
+) -> Result<Option<JobPlace>, sqlx::Error> {
     let mut tx = retention_pass::begin_batch(pool, tenant).await?;
-    let jobs: Vec<String> = sqlx::query_scalar(JOBS_SQL)
+    let taken: Vec<(String, String)> = sqlx::query_as(JOBS_SQL)
         .bind(tenant)
         .bind(i64::from(limit))
+        .bind(after.map(|place| place.finished_at.as_str()))
+        .bind(after.map(|place| place.id.as_str()))
         .fetch_all(&mut *tx)
         .await?;
-    let mut batch = JobBatch {
-        locked: jobs.len(),
-        marked: 0,
-    };
+    let full = taken.len() as u64 >= u64::from(limit);
+    let next = taken
+        .last()
+        .filter(|_| full)
+        .map(|(id, finished_at)| JobPlace {
+            finished_at: finished_at.clone(),
+            id: id.clone(),
+        });
+    let jobs: Vec<String> = taken.into_iter().map(|(id, _)| id).collect();
     if jobs.is_empty() {
-        return Ok(batch);
+        return Ok(None);
     }
     let abandoned = sqlx::query(ABANDONED_SQL)
         .bind(tenant)
@@ -276,7 +291,7 @@ async fn job_batch(
         .fetch_all(&mut *tx)
         .await?;
     if kept.is_empty() {
-        return Ok(batch);
+        return Ok(next);
     }
     let datasets: Vec<String> = sqlx::query_scalar(DATASETS_SQL)
         .bind(tenant)
@@ -325,14 +340,13 @@ async fn job_batch(
         .await?;
     }
     tx.commit().await?;
-    batch.marked = kept.len();
     report.jobs += kept.len() as u64;
     report.events += counted(events);
     report.failure_details += counted(failure_details);
     report.objects += counted(objects);
     report.comm_log_requests += counted(comm_log_requests);
     report.datasets += counted(datasets.datasets);
-    Ok(batch)
+    Ok(next)
 }
 
 /// One batch of receipt-dated events of `tenant`, committed if it removed one. Answers the number
@@ -378,10 +392,12 @@ async fn remove_of(
     report: &mut Report,
 ) -> Result<(), sqlx::Error> {
     let full = |taken: u64| taken > 0 && taken >= u64::from(limit);
+    // Each batch goes on behind the one before it, so that jobs that are left do not keep the pass
+    // from the ones behind them.
+    let mut after = None;
     loop {
-        let batch = job_batch(pool, tenant, limit, report).await?;
-        // A batch that marked none would take the same jobs again.
-        if !(full(batch.locked as u64) && batch.marked > 0) {
+        after = job_batch(pool, tenant, after.as_ref(), limit, report).await?;
+        if after.is_none() {
             break;
         }
     }
@@ -427,7 +443,7 @@ struct Sweep<'a> {
 /// The rows to sweep after the tenant and ID `$1` and `$2`, at most `$3`.
 const REMOVING_SQL: &str = "SELECT tenant_id::text, id::text, storage_key FROM job_objects \
      WHERE state = 'removing' AND (tenant_id, id) > ($1::uuid, $2::uuid) \
-     ORDER BY tenant_id, id LIMIT $3";
+     ORDER BY job_objects.tenant_id, job_objects.id LIMIT $3";
 
 impl Sweep<'_> {
     /// Sweeps the rows not left yet, once round from the cursor, adding to `report`. It stops

@@ -1725,3 +1725,32 @@ async fn request_rows_are_locked_in_the_order_of_their_keys() {
         fx.finish().await;
     }
 }
+
+// More jobs held back by an upload being completed than one batch takes do not keep the pass from
+// the job behind them, also when they ended at one instant.
+#[tokio::test]
+async fn jobs_held_back_do_not_keep_the_pass_from_the_jobs_behind_them() {
+    let fx = Fx::new(With::Fake).await;
+    let mut blocked = Vec::new();
+    for _ in 0..3 {
+        let job = fx.job().await;
+        fx.row(&job, 1, "result", 10, "completing", PART_BYTES)
+            .await;
+        due(&fx, &job, -9).await;
+        blocked.push(job);
+    }
+    let behind = fx.job().await;
+    due(&fx, &behind, -1).await;
+
+    let done = remove_expired(&fx.u.w.pool, None, 2).await.unwrap();
+
+    assert_eq!((done.jobs, done.failed_tenants), (1, 0));
+    let marked = fx
+        .sql("SELECT string_agg(id::text, ',') FROM jobs WHERE details_removed_at IS NOT NULL")
+        .await;
+    assert_eq!(marked, behind);
+    for job in &blocked {
+        assert_eq!(held_of(&fx, job).await, "completing|0|0");
+    }
+    fx.finish().await;
+}

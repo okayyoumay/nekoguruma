@@ -29,7 +29,7 @@ Three things make this harder than ADR-589's step:
    6. Removes their datasets with the dataset pass's own statement. This cascades to chunks, work records and annotations, clears `jobs.dataset_id` and sets `jobs.dataset_removed_at`.
    7. Runs ADR-589's removal of events and failure detail, sets the mark, and writes the audit row.
 
-   The dataset removal and the mark are separate statements, because one statement cannot write a job's row twice. The batch commits whenever it kept a job.
+   The dataset removal and the mark are separate statements, because one statement cannot write a job's row twice. The batch commits whenever it kept a job. Within a pass, each batch starts after the last job the one before it locked (by end time and ID), and the tenant's job batches go on while a batch was full, whether or not it kept a job. Jobs that wait can therefore never hold up the due jobs behind them.
 2. **`removing` is the durable intent to delete.** A `removing` row is absent to every reader:
    - the result and dataset reads;
    - the upload routes, which answer 404 as for an unknown upload;

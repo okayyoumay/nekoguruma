@@ -1293,7 +1293,7 @@ upload, locks the kept jobs' `procedure` datasets (waiting, so the dataset pass 
 keep leaving each other's rows), moves their `finished` and `failed` uploads to `removing`, deletes
 their `comm_log_requests` rows, removes their datasets with `dataset_retention::remove_datasets`,
 deletes their events, nulls their `failure_detail`, sets the mark and commits when it marked a job,
-also when it removed nothing. A job it did not keep stays unmarked for a later pass. Then come batches of at most 1000 receipt-dated events (no `job_id`, no job row of the
+also when it removed nothing. A job it did not keep stays unmarked for a later pass. Each batch starts after the last job the previous batch of the pass locked, by `(finished_at, id)`, and the jobs' batches go on while one was full, so jobs left waiting do not hold up the ones behind them. Then come batches of at most 1000 receipt-dated events (no `job_id`, no job row of the
 tenant, or a marked job), locked `FOR UPDATE OF e SKIP LOCKED`. A tenant's part goes on while a batch
 was full. The pass sweeps the `removing` rows of every tenant as it starts and after the tenants'
 batches, in pages of 500 read outside any transaction, starting after the row where the last pass stopped: for each row it calls

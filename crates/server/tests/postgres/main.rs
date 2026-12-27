@@ -38,6 +38,7 @@ mod object_server_tls;
 mod record_templates;
 mod redeem;
 mod registration;
+mod retention_settings;
 mod serving;
 mod session;
 mod storage;

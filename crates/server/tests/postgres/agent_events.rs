@@ -1096,7 +1096,7 @@ pub(crate) async fn own_job(u: &Up, agent: &str, delivered: bool) -> String {
              now() + interval '1 hour', 'x', $2, gen_random_uuid()::text, 1, now(), \
              CASE WHEN $3 THEN now() END \
          FROM agents a JOIN operators o ON o.tenant_id = a.tenant_id WHERE a.id = $1::uuid \
-         RETURNING id::text",
+         ORDER BY o.id LIMIT 1 RETURNING id::text",
     )
     .bind(agent)
     .bind(u.w.key.key_id())

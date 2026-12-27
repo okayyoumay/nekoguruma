@@ -36,6 +36,7 @@ use crate::datasets::{self, Settled};
 use crate::db::{delete_own_lock, statement_timeouts};
 use crate::hub::{ConnectionId, Inbound};
 use crate::job_state::{Current, Decision, Report, decide};
+use crate::retention_settings::{self, job_retain_until};
 
 /// A numbered event of one agent, as the queue keeps it until it is stored.
 #[derive(Debug, Clone)]
@@ -378,7 +379,8 @@ const TOUCH_SQL: &str = "UPDATE jobs SET last_reported_at = now() \
 /// `$3` the state. A job that an agent's needsOnSiteRecovery had ended is open again: no end, no
 /// failure, and no cancel request, so that the recovery run is not cancelled (ADR-569; the
 /// expressions of `SET` read the row as it was). It takes no lock again.
-const MOVE_SQL: &str = "UPDATE jobs SET state = $3, finished_at = NULL, failure_code = NULL, \
+const MOVE_SQL: &str = "UPDATE jobs SET state = $3, finished_at = NULL, retain_until = NULL, \
+     failure_code = NULL, \
      cancel_requested_at = CASE WHEN finished_at IS NULL THEN cancel_requested_at END, \
      cancel_requested_by = CASE WHEN finished_at IS NULL THEN cancel_requested_by END, \
      procedure_code = NULL, failure_detail = NULL, expired_at_deadline = false, \
@@ -390,7 +392,8 @@ const MOVE_SQL: &str = "UPDATE jobs SET state = $3, finished_at = NULL, failure_
 /// The lock expires at the job's run limit, as the creation's did. Answers the VIN taken, so that a
 /// job with a VIN and no row back is a conflict.
 const REOPEN_SQL: &str = "WITH reopened AS ( \
-       UPDATE jobs SET state = $3, finished_at = NULL, expired_at_deadline = false, \
+       UPDATE jobs SET state = $3, finished_at = NULL, retain_until = NULL, \
+           expired_at_deadline = false, \
            last_reported_at = now(), delivered_at = coalesce(delivered_at, now()) \
        WHERE tenant_id = $1::uuid AND id = $2::uuid \
        RETURNING tenant_id, id, agent_id, vin, coalesce(run_until, start_deadline) AS until) \
@@ -405,12 +408,14 @@ const LOCK_HOLDER_SQL: &str = "SELECT l.job_id::text FROM jobs j JOIN vehicle_lo
      WHERE j.tenant_id = $1::uuid AND j.id = $2::uuid";
 /// `$3` the state, `$4` the failure code, `$5` the procedure code, `$6` the detail. The job's own
 /// vehicle lock goes in the same statement (design 8.8, ADR-480); a lock another job took after
-/// this one's expired stays.
+/// this one's expired stays. The retention date is written from the same `now()` (ADR-587).
 const END_SQL: &str = concat!(
     "WITH ended AS ( \
        UPDATE jobs SET state = $3, failure_code = $4, procedure_code = $5, failure_detail = $6, \
            finished_at = now(), last_reported_at = now(), expired_at_deadline = false, \
-           delivered_at = coalesce(delivered_at, now()) \
+           delivered_at = coalesce(delivered_at, now()), retain_until = ",
+    job_retain_until!("now()", "$1::uuid"),
+    " \
        WHERE tenant_id = $1::uuid AND id = $2::uuid \
        RETURNING tenant_id, id, vin) ",
     delete_own_lock!()
@@ -443,6 +448,9 @@ pub(crate) async fn store(
     let Some((tenant,)) = tenant else {
         return Ok(Stored::default());
     };
+    // Before any job's row is locked: an end written below reads the retention setting
+    // (ADR-587).
+    retention_settings::lock_shared(&mut tx, &tenant).await?;
     sqlx::query(CURSOR_ROW_SQL)
         .bind(&tenant)
         .bind(&agent.0)

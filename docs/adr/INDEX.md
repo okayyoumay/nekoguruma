@@ -476,7 +476,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-484](ADR-484-a-created-job-writes-one-audit-row-copied-from-its-row-in-the-creating-transaction.md) | A Created Job Writes One Audit Row, Copied From Its Row in the Creating Transaction | Accepted | design 4.3, 5.1, 8.2.3, `db/README.md`, `crates/server`; annotates ADR-477 item 7 |
 | [ADR-485](ADR-485-the-write-job-journal-binds-the-jobs-document-or-program.md) | The Write-Job Journal Binds the Job's Document or Program | Accepted | `agent` journal (`Record::JobContent`), runner restart order, restart (`OnSiteReason::JobContentDiffers`), design 8.2.4, 8.2.5 and 11.3; ADR-244, ADR-261, ADR-268, ADR-318, ADR-327, ADR-344 |
 | [ADR-486](ADR-486-the-agent-judges-a-jobs-start-deadline-against-the-later-of-its-clock-and-a-persisted-highest-issue-time.md) | The Agent Judges a Job's Start Deadline Against the Later of Its Clock and a Persisted Highest Issue Time | Accepted (the first Consequence, that the duplicate check must come before the deadline check, done by ADR-489; the resume Consequence fulfilled by ADR-513) | design 5.3, 6.7, `docs/glossary.md`, `api/asyncapi.yaml`, `crates/agent`; details ADR-461 item 6 and reuses ADR-483's path |
-| [ADR-487](ADR-487-the-server-ends-a-received-job-past-its-start-deadline-as-expired-and-frees-its-vehicle-lock.md) | The Server Ends a Received Job Past Its Start Deadline as Expired and Frees Its Vehicle Lock | Accepted (item 7's order gains the store check between the bounds and the key, ADR-501; item 3's end of an acknowledged job deferred to its lock's expiry by ADR-520 item 5) | design 5.3, 8.8, 12, `api/openapi.yaml`, `crates/server`; annotates ADR-476 item 3, ADR-477 items 2 and 6 and ADR-480 item 4 |
+| [ADR-487](ADR-487-the-server-ends-a-received-job-past-its-start-deadline-as-expired-and-frees-its-vehicle-lock.md) | The Server Ends a Received Job Past Its Start Deadline as Expired and Frees Its Vehicle Lock | Accepted (item 7's order gains the store check between the bounds and the key, ADR-501; item 3's end of an acknowledged job deferred to its lock's expiry by ADR-520 item 5; item 2's pass reads the tenants and takes their retention locks before its ending statement, which ends only their jobs, ADR-587 item 5) | design 5.3, 8.8, 12, `api/openapi.yaml`, `crates/server`; annotates ADR-476 item 3, ADR-477 items 2 and 6 and ADR-480 item 4 |
 | [ADR-488](ADR-488-confirmation-defaults-are-a-product-wide-table-and-roles-stay-a-check-list.md) | Confirmation Defaults Are a Product-Wide Table and Roles Stay a CHECK List | Accepted (its role list and confirmation defaults gain the actuator test, ADR-558) | design 5.1, 6.3, 6.8, `db/migrations`, `db/README.md`, `crates/server`; details ADR-477 item 7 |
 | [ADR-489](ADR-489-the-agent-records-every-job-it-takes-in-a-received-jobs-ledger-and-acknowledges-a-redelivery-without-taking-it-again.md) | The Agent Records Every Job It Takes in a Received-Jobs Ledger and Acknowledges a Redelivery Without Taking It Again | Accepted (the Consequences on the missing `received` and on the unrun recorded job amended by ADR-513) | design 5.3, 6.7, `docs/glossary.md`, `api/asyncapi.yaml`, `crates/agent`; details ADR-229, ADR-461 item 9; annotates ADR-473 item 4, ADR-478 item 5 and ADR-486 |
 | [ADR-490](ADR-490-consult-modern-web-guidance-for-browser-code.md) | Consult Modern Web Guidance for Browser Code | Accepted (item 5's target named by ADR-566) | `.claude/rules/web-ui.md`, `CLAUDE.md`; design 9.6 |
@@ -572,10 +572,11 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-580](ADR-580-the-on-site-approval-token-names-the-decision.md) | The On-Site Approval Token Names the Decision | Accepted | design 6.3, 6.8, 11.1, `docs/glossary.md`, `api/openapi.yaml`, `crates/shared-proto`, `crates/server`, `crates/agent`; amends ADR-562 |
 | [ADR-581](ADR-581-a-completion-answered-internal-error-is-tried-twice-more.md) | A Completion Answered `InternalError` Is Tried Twice More | Accepted | `crates/server` (`storage/s3`), `crates/server/docs/ngr-server.md`; revises ADR-492 item 8 |
 | [ADR-582](ADR-582-the-page-sends-on-site-approval-to-the-agent-and-resends-while-the-job-waits.md) | The Page Sends On-Site Approval to the Agent, and Resends While the Job Waits | Accepted | design 6.3, 9.6, 16.3, `web/`, `crates/server`, `crates/ngr-server-harness`; amends ADR-566 item 5; uses ADR-559, ADR-579 and ADR-580 |
-| [ADR-583](ADR-583-a-completed-jobs-result-becomes-a-dataset-that-names-its-object.md) | A Completed Job's Result Becomes a Dataset That Names Its Object | Accepted (item 8 complemented by ADR-584: work records and annotations go with their dataset) | design 4.3 / 4.5, `crates/server`, `db/`, `api/openapi.yaml` |
+| [ADR-583](ADR-583-a-completed-jobs-result-becomes-a-dataset-that-names-its-object.md) | A Completed Job's Result Becomes a Dataset That Names Its Object | Accepted (item 8 complemented by ADR-584: work records and annotations go with their dataset; its empty `retain_until` is filled by ADR-587) | design 4.3 / 4.5, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-584](ADR-584-record-templates-are-versioned-server-data-and-records-go-with-their-dataset.md) | Record Templates Are Versioned Server Data; Work Records and Annotations Go With Their Dataset | Accepted (item 6 refined by ADR-585 and ADR-586) | design 4.3.1 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-585](ADR-585-work-records-are-bound-to-a-procedure-dataset-and-written-one-item-at-a-time.md) | Work Records Are Bound to a `procedure` Dataset and Written One Item at a Time | Accepted | design 4.3.1 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-586](ADR-586-annotations-are-added-to-a-dataset-and-listed-and-not-yet-edited.md) | Annotations Are Added to a Dataset and Listed, and Not Yet Edited | Accepted | design 4.3 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
+| [ADR-587](ADR-587-a-retention-setting-per-tenant-dates-ended-jobs-and-a-change-recomputes-them.md) | A Retention Setting per Tenant Dates Ended Jobs, and a Change Recomputes Them | Accepted | design 4.3 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
 
 ## Status Legend
 
@@ -1220,10 +1221,11 @@ the predecessor repository these ADRs came from.
 ### Acquired Data & Monitoring
 - ADR-236
 - ADR-571 (extended by ADR-583: the result also becomes a dataset)
-- ADR-583 (item 8 complemented by ADR-584: work records and annotations go with their dataset)
+- ADR-583 (item 8 complemented by ADR-584: work records and annotations go with their dataset; its empty `retain_until` is filled by ADR-587)
 - ADR-584 (item 6 refined by ADR-585 and ADR-586)
 - ADR-585
 - ADR-586
+- ADR-587
 
 ### Regulatory Scope
 - ADR-237
@@ -1253,7 +1255,7 @@ the predecessor repository these ADRs came from.
 - ADR-483
 - ADR-484
 - ADR-486 (the first Consequence, that the duplicate check must come before the deadline check, done by ADR-489; the resume Consequence fulfilled by ADR-513)
-- ADR-487 (item 7's order gains the store check between the bounds and the key, ADR-501; item 3's end of an acknowledged job deferred to its lock's expiry by ADR-520 item 5)
+- ADR-487 (item 7's order gains the store check between the bounds and the key, ADR-501; item 3's end of an acknowledged job deferred to its lock's expiry by ADR-520 item 5; item 2's pass reads the tenants and takes their retention locks before its ending statement, which ends only their jobs, ADR-587 item 5)
 - ADR-488 (its role list and confirmation defaults gain the actuator test, ADR-558)
 - ADR-489 (the Consequences on the missing `received` and on the unrun recorded job amended by ADR-513)
 - ADR-494 (`lock_dir` is the agent's lock directory, ADR-532; it must be system-owned, ADR-535)

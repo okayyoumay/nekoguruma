@@ -44,6 +44,7 @@ pub mod record_templates;
 pub mod register;
 pub mod registration;
 mod resend;
+pub mod retention_settings;
 pub(crate) mod revocation;
 pub mod session;
 pub mod storage;
@@ -60,7 +61,7 @@ use axum::Router;
 use axum::http::{HeaderValue, Method, Uri, header};
 use axum::middleware;
 use axum::response::Response;
-use axum::routing::{MethodRouter, any, get, post, put};
+use axum::routing::{MethodRouter, any, delete, get, post, put};
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
@@ -373,6 +374,38 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
             )),
         )
         .with_state(record_templates::RecordTemplates::new(state.pool.clone()));
+    // The retention-setting routes take the same layer and have their own state (ADR-587).
+    let retention_settings = mounts.mount(
+        Router::new(),
+        Method::GET,
+        retention_settings::PATH,
+        get(retention_settings::list).route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            operator_session::require_session,
+        )),
+    );
+    let retention_settings = mounts.mount(
+        retention_settings,
+        Method::PUT,
+        retention_settings::SETTING_PATH,
+        put(retention_settings::put).route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            operator_session::require_session,
+        )),
+    );
+    let retention_settings = mounts
+        .mount(
+            retention_settings,
+            Method::DELETE,
+            retention_settings::SETTING_PATH,
+            delete(retention_settings::delete).route_layer(middleware::from_fn_with_state(
+                auth.clone(),
+                operator_session::require_session,
+            )),
+        )
+        .with_state(retention_settings::RetentionSettings::new(
+            state.pool.clone(),
+        ));
     // The work-record routes take the same layer and have their own state (ADR-585).
     let work_records = mounts.mount(
         Router::new(),
@@ -551,6 +584,7 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
         .merge(comm_log_uploads)
         .merge(documents)
         .merge(record_templates)
+        .merge(retention_settings)
         .merge(work_records)
         .merge(annotations)
         .merge(uploads)

@@ -21,10 +21,12 @@ use shared_proto::ServerMessage;
 use crate::agent_events::{frame_of, send};
 use crate::comm_log_uploads::{Who, who};
 use crate::control::{Client, open, text};
+use crate::documents::Operator;
 use crate::job_read::{OTHER_TENANT, exec, headers, other_tenant, path};
 use crate::job_result::{get, reader, sent, upload};
 use crate::jobs::wait_for_lock;
 use crate::redeem::{capture, json};
+use crate::retention_settings::{admin_of, set_months};
 use crate::uploads::{Fail, Fx, With};
 
 const UNKNOWN: &str = "00000000-0000-4000-8000-000000000000";
@@ -954,5 +956,127 @@ async fn whoever_cannot_read_the_job_cannot_tell_its_dataset_from_none() {
     )
     .await;
     same(fx, &rita, &dataset, "another tenant's dataset").await;
+    lab.finish().await;
+}
+
+/// An unscoped administrator of the lab's tenant.
+async fn administrator(lab: &Lab) -> Operator {
+    let tenant = lab
+        .fx
+        .sql(&format!(
+            "SELECT tenant_id::text FROM agents WHERE id = '{}'",
+            lab.fx.u.id
+        ))
+        .await;
+    admin_of(&lab.fx.u, &tenant, "ada").await
+}
+
+/// `retain_until` of the job and of its dataset, and the months from the job's end to it.
+async fn dates(lab: &Lab, job: &str) -> String {
+    lab.fx
+        .sql(&format!(
+            "SELECT concat_ws('|', (d.retain_until = j.retain_until)::text, \
+                 (extract(year FROM age(j.retain_until, (j.finished_at AT TIME ZONE 'UTC')::date)) \
+                  * 12)::int::text) \
+             FROM jobs j JOIN datasets d ON d.tenant_id = j.tenant_id AND d.id = j.dataset_id \
+             WHERE j.id = '{job}'"
+        ))
+        .await
+}
+
+// ADR-587: a dataset takes its job's retention date when it is made, whichever of the job's end
+// and the upload comes second, and follows a changed setting; a job with no dataset has a date
+// all the same.
+#[tokio::test]
+async fn a_dataset_takes_its_jobs_retention_date_and_follows_a_change() {
+    let mut lab = Lab::new().await;
+    let admin = administrator(&lab).await;
+    let rita = reader(&lab.fx).await;
+    set_months(&lab.fx.u, &admin, 12).await;
+
+    // The upload is finished when the job completes.
+    let first = lab.job().await;
+    upload(&lab.fx, &first, "result", &good()).await;
+    lab.report(&first, "completed").await;
+    assert_eq!(dates(&lab, &first).await, "true|12");
+
+    // The setting changes between the job's end and the upload's.
+    let second = lab.job().await;
+    let id = sent(&lab.fx, &second, "result", &good()).await;
+    lab.report(&second, "completed").await;
+    set_months(&lab.fx.u, &admin, 24).await;
+    assert_eq!(dates(&lab, &first).await, "true|24");
+    lab.complete(&id).await;
+    assert_eq!(dates(&lab, &second).await, "true|24");
+
+    // No dataset, and a date on the job all the same.
+    let failed = lab.job().await;
+    upload(&lab.fx, &failed, "result", &good()).await;
+    lab.report(&failed, "failed").await;
+    lab.neither(&failed, "failed").await;
+    assert_eq!(
+        lab.fx
+            .sql(&format!(
+                "SELECT (retain_until IS NOT NULL)::text FROM jobs WHERE id = '{failed}'"
+            ))
+            .await,
+        "true"
+    );
+
+    // Neither document shows the date.
+    let dataset = lab.dataset(&first).await;
+    let shown = read(&lab.fx, &rita, &dataset).await;
+    assert_eq!(shown.status, 200, "{} {}", shown.head, shown.body);
+    assert!(json(&shown).get("retainUntil").is_none(), "{}", shown.body);
+    let document = job_document(&lab.fx, &rita, &first).await;
+    assert!(document.get("retainUntil").is_none(), "{document}");
+
+    // The audit row counts the jobs and the datasets whose date changed.
+    set_months(&lab.fx.u, &admin, 36).await;
+    let last = lab
+        .fx
+        .sql(
+            "SELECT detail::text FROM audit_log WHERE action = 'retentionSettingChanged' \
+             ORDER BY id DESC LIMIT 1",
+        )
+        .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&last).unwrap(),
+        json!({
+            "kind": "jobResult",
+            "previousMonths": 24,
+            "months": 36,
+            "jobs": 3,
+            "datasets": 2,
+        })
+    );
+    lab.finish().await;
+}
+
+// ADR-587: a dataset made while a change waits for its job gets the changed date.
+#[tokio::test]
+async fn a_dataset_made_while_a_change_runs_gets_the_changed_date() {
+    let mut lab = Lab::new().await;
+    let admin = administrator(&lab).await;
+    set_months(&lab.fx.u, &admin, 12).await;
+    let job = lab.job().await;
+    lab.report(&job, "completed").await;
+    let id = sent(&lab.fx, &job, "result", &good()).await;
+
+    // The completion locks the job, then waits to insert its dataset.
+    let mut held = lab.fx.u.w.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE datasets IN EXCLUSIVE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let (done, ()) = tokio::join!(lab.fx.complete(&id), async {
+        wait_for_lock(&lab.fx.u.w, "WITH d AS").await;
+        tokio::join!(set_months(&lab.fx.u, &admin, 24), async {
+            wait_for_lock(&lab.fx.u.w, "UPDATE jobs SET retain_until").await;
+            held.commit().await.unwrap();
+        });
+    });
+    assert_eq!(done.status, 200, "{} {}", done.head, done.body);
+    assert_eq!(dates(&lab, &job).await, "true|24");
     lab.finish().await;
 }

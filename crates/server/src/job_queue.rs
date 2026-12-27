@@ -19,6 +19,12 @@
 //! while the row still carries the delivery's mark and attempt number; a rejection ends the job,
 //! and nothing is resent after it.
 //!
+//! Before it locks a row, a pass reads the tenants with a job it may end (of a retired key, or
+//! with an instruction over the frame limit) and takes their retention-setting locks; it ends
+//! only jobs of those tenants, writing their retention dates. The write of the answers takes the
+//! locks of the tenants of the commands it refuses; its deliveries and releases end nothing and
+//! take none (ADR-587).
+//!
 //! A job an operator has asked to cancel is not taken, so that it is not put on a connection
 //! again (ADR-568); an applied `reconcile`, and a queued job frame, wake the task that sends the
 //! cancel.
@@ -49,14 +55,18 @@
 //! written is kept for the next attempt. The steps that need no database ([`dispatch`],
 //! [`Queue::step`] and [`draining`]) are plain functions, so they are tested without one.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use shared_proto::{AgentId, AgentMessage, CLOSE_CODE_PROTOCOL, CapabilitiesReport};
+use shared_crypto::instruction::HEADER_LEN;
+use shared_proto::{
+    AgentId, AgentMessage, CLOSE_CODE_PROTOCOL, CapabilitiesReport, MAX_CONTROL_MESSAGE_LEN,
+    MAX_INSTRUCTION_LEN,
+};
 use sqlx::{PgConnection, PgPool};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
@@ -65,8 +75,11 @@ use crate::agent_events::{self, Cause, Event, Stored};
 use crate::comm_log_requests::Answer;
 use crate::db::{delete_own_lock, failure, statement_timeouts};
 use crate::health::may_log;
-use crate::hub::{ConnectionId, Hub, Inbound, OUTBOUND_CAPACITY, Reservation};
+use crate::hub::{
+    ConnectionId, Hub, Inbound, OUTBOUND_CAPACITY, Reservation, WIDEST_COMMAND_ID_LEN,
+};
 use crate::reconcile;
+use crate::retention_settings::{self, job_retain_until};
 use crate::session::now;
 
 /// A failed pass or write is logged at most this often.
@@ -226,21 +239,60 @@ ORDER BY t.created_at, t.id \
 LIMIT $4"
 );
 
-/// Ends the undelivered jobs whose key is not the active one and whose instruction is not
-/// outstanding, skipping rows another pass holds; with no active key the comparison is null and
-/// nothing is ended. Each ended job releases the vehicle lock it holds, in the same statement
-/// (design 8.8); the result counts the ended jobs, as the delete's rows do not.
+/// The condition on a job row that the retirement of its key has ended: undelivered, its
+/// instruction not outstanding (`$2`, the lease in seconds) and its key not the active one. With
+/// no active key the comparison is null and nothing is ended.
+macro_rules! retired {
+    () => {
+        "state = 'received' AND finished_at IS NULL AND delivered_at IS NULL \
+         AND (delivery_sent_at IS NULL OR delivery_sent_at < now() - make_interval(secs => $2::float8)) \
+         AND signing_key_id <> (SELECT key_id FROM instruction_keys WHERE retired_at IS NULL)"
+    };
+}
+
+/// The tenants that have a job a pass may end, in the order of their IDs, without locking a row:
+/// those of [`SWEEP_SQL`], and those with a deliverable job whose signed instruction makes a
+/// frame over the limit. `$1` the connected agents that have sent a report,
+/// `$2` the lease in seconds, `$3` the jobs in flight in this process, `$4` [`LARGE_INSTRUCTION`].
+const ENDING_TENANTS_SQL: &str = concat!(
+    "SELECT tenant_id::text FROM jobs WHERE ",
+    retired!(),
+    " UNION SELECT t.tenant_id::text FROM jobs t \
+       WHERE t.agent_id = ANY($1::uuid[]) AND octet_length(t.signed_job) > $4 AND ",
+    deliverable!(),
+    " ORDER BY 1"
+);
+
+/// The `jobCommand` frame as the server encodes it, with an empty command ID and signed
+/// instruction: what a frame holds besides those two.
+const EMPTY_JOB_COMMAND: &str = r#"{"type":"jobCommand","commandId":"","signedJob":""}"#;
+
+/// The longest signed instruction, in bytes, whose frame fits in [`MAX_CONTROL_MESSAGE_LEN`]
+/// with the widest command ID; a longer one is over the limit. The frame of `n` bytes is
+/// [`EMPTY_JOB_COMMAND`], [`WIDEST_COMMAND_ID_LEN`] and `4 * ceil(n / 3)` base64 characters, so
+/// the room left for the base64 text is rounded down to whole groups of 4, of 3 bytes each.
+const LARGE_INSTRUCTION: usize =
+    (MAX_CONTROL_MESSAGE_LEN - EMPTY_JOB_COMMAND.len() - WIDEST_COMMAND_ID_LEN) / 4 * 3;
+// No envelope the server signs is over it.
+const _: () = assert!(LARGE_INSTRUCTION > MAX_INSTRUCTION_LEN + HEADER_LEN);
+
+/// Ends the jobs of the tenants `$1` whose key was retired, writing the retention date
+/// (ADR-587), skipping rows another pass holds. Each ended job releases the vehicle lock it
+/// holds, in the same statement (design 8.8); the result counts the ended jobs, as the delete's
+/// rows do not.
 const SWEEP_SQL: &str = concat!(
     "\
 WITH ended AS ( \
   UPDATE jobs SET state = 'failed', failure_code = 'instructionKeyRetired', \
       failure_detail = 'the instruction was signed by a key that is no longer active', \
-      finished_at = now() \
+      finished_at = now(), retain_until = ",
+    job_retain_until!("now()", "jobs.tenant_id"),
+    " \
   WHERE (tenant_id, id) IN ( \
     SELECT tenant_id, id FROM jobs \
-    WHERE state = 'received' AND finished_at IS NULL AND delivered_at IS NULL \
-      AND (delivery_sent_at IS NULL OR delivery_sent_at < now() - make_interval(secs => $1::float8)) \
-      AND signing_key_id <> (SELECT key_id FROM instruction_keys WHERE retired_at IS NULL) \
+    WHERE tenant_id = ANY($1::uuid[]) AND ",
+    retired!(),
+    " \
     FOR UPDATE SKIP LOCKED) \
   RETURNING tenant_id, id, vin), \
 released AS ( ",
@@ -259,12 +311,16 @@ UPDATE jobs SET delivery_attempts = delivery_attempts + 1, delivery_sent_at = st
 WHERE tenant_id = $1::uuid AND id = $2::uuid \
 RETURNING delivery_sent_at::text";
 
-/// Ends the job and releases the vehicle lock it holds (design 8.8).
+/// Ends the job, writing the retention date (ADR-587), and releases the vehicle lock it holds
+/// (design 8.8).
 const TOO_LARGE_SQL: &str = concat!(
     "\
 WITH ended AS ( \
   UPDATE jobs SET state = 'failed', failure_code = 'internal', \
-      failure_detail = 'the instruction is too large to send', finished_at = now() \
+      failure_detail = 'the instruction is too large to send', finished_at = now(), \
+      retain_until = ",
+    job_retain_until!("now()", "$1::uuid"),
+    " \
   WHERE tenant_id = $1::uuid AND id = $2::uuid \
   RETURNING tenant_id, id, vin) ",
     delete_own_lock!()
@@ -292,12 +348,15 @@ const DELIVERED_SQL: &str = concat!(
     mark_guard!("$3", "$4")
 );
 
-/// `$3` is the reason, `$4` the delivery's attempt number and `$5` its mark. A job it ends
-/// releases the vehicle lock it holds (design 8.8); a job it does not end releases nothing.
+/// `$3` is the reason, `$4` the delivery's attempt number and `$5` its mark. A job it ends gets
+/// its retention date (ADR-587) and releases the vehicle lock it holds (design 8.8); a job it does
+/// not end releases nothing.
 const REJECTED_SQL: &str = concat!(
     "WITH ended AS ( \
        UPDATE jobs SET state = 'failed', failure_code = 'instructionRejected', \
-           failure_detail = $3, finished_at = now() \
+           failure_detail = $3, finished_at = now(), retain_until = ",
+    job_retain_until!("now()", "$1::uuid"),
+    " \
        WHERE tenant_id = $1::uuid AND id = $2::uuid AND state = 'received' \
          AND finished_at IS NULL AND delivered_at IS NULL ",
     mark_guard!("$4", "$5"),
@@ -403,14 +462,15 @@ impl Step {
         self.released.append(&mut other.released);
     }
 
+    /// Every delivery this step has to write about.
+    fn flights(&self) -> impl Iterator<Item = &Flight> {
+        let rejected = self.rejected.iter().map(|(flight, _)| flight);
+        self.delivered.iter().chain(rejected).chain(&self.released)
+    }
+
     /// The jobs this step still has to write about; the take leaves them out.
     fn ids(&self) -> impl Iterator<Item = String> + '_ {
-        let rejected = self.rejected.iter().map(|(flight, _)| flight);
-        self.delivered
-            .iter()
-            .chain(rejected)
-            .chain(&self.released)
-            .map(|flight| flight.id.clone())
+        self.flights().map(|flight| flight.id.clone())
     }
 }
 
@@ -1024,13 +1084,23 @@ pub(crate) async fn run(
             read = draining(&mut inbox, &mut held, events.len(), read(&pool, &reports, skip, held_skip, settings.lease)) => read,
         };
         match read {
-            Ok((tx, taken, held_back)) => {
+            Ok(Read {
+                tx,
+                taken,
+                held: held_back,
+                locked,
+            }) => {
                 log_held(&held_back, &reports, &mut logged_held);
                 // From here the pass is not cancelled: it marks what it has a place for, and
                 // queues the frames only once that has committed.
                 let dispatched = dispatch(&hub, taken, || *stopping.borrow());
-                let marked =
-                    draining(&mut inbox, &mut held, events.len(), mark(tx, dispatched)).await;
+                let marked = draining(
+                    &mut inbox,
+                    &mut held,
+                    events.len(),
+                    mark(tx, dispatched, &locked),
+                )
+                .await;
                 match marked {
                     Ok(marked) => {
                         // No await from here: what is queued is registered before any answer is
@@ -1100,6 +1170,17 @@ impl Allowed {
 /// its VCI as loadable (if it does, an IR schema version is missing).
 type HeldRow = (String, String, bool);
 
+/// What the first half of a pass hands to the second.
+struct Read {
+    /// The open transaction, which holds the locks.
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    taken: Vec<Taken>,
+    held: Vec<HeldRow>,
+    /// The tenants whose retention-setting lock the transaction holds (ADR-587): the pass ends
+    /// jobs of these only.
+    locked: Vec<String>,
+}
+
 /// The first half of a pass: ends the jobs of a retired key and takes the rows that the connected
 /// agents' reports allow, each with the connection whose report allowed it, and reads the jobs
 /// those reports hold back. The transaction stays open, holding the locks.
@@ -1109,17 +1190,25 @@ async fn read(
     skip: Vec<String>,
     held_skip: Vec<String>,
     lease: Duration,
-) -> Result<
-    (
-        sqlx::Transaction<'static, sqlx::Postgres>,
-        Vec<Taken>,
-        Vec<HeldRow>,
-    ),
-    sqlx::Error,
-> {
-    let mut tx = pool.begin().await?;
+) -> Result<Read, sqlx::Error> {
+    // Read committed, so that the dates of the jobs a pass ends are read from the retention
+    // setting as it is once its lock is granted (ADR-587).
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
     statement_timeouts(&mut tx).await?;
+    let allowed = Allowed::of(reports);
+    // The retention-setting locks come before any job's row is locked (ADR-587).
+    let locked: Vec<String> = sqlx::query_scalar(ENDING_TENANTS_SQL)
+        .bind(&allowed.agents)
+        .bind(lease.as_secs_f64())
+        .bind(&skip)
+        .bind(i64::try_from(LARGE_INSTRUCTION).unwrap_or(0))
+        .fetch_all(&mut *tx)
+        .await?;
+    retention_settings::lock_shared_each(&mut tx, &locked).await?;
     let (ended,): (i64,) = sqlx::query_as(SWEEP_SQL)
+        .bind(&locked)
         .bind(lease.as_secs_f64())
         .fetch_one(&mut *tx)
         .await?;
@@ -1127,9 +1216,13 @@ async fn read(
         tracing::info!(jobs = ended, "jobs signed by a retired key were ended");
     }
     if reports.is_empty() {
-        return Ok((tx, Vec::new(), Vec::new()));
+        return Ok(Read {
+            tx,
+            taken: Vec::new(),
+            held: Vec::new(),
+            locked,
+        });
     }
-    let allowed = Allowed::of(reports);
     let rows: Vec<TakenRow> = sqlx::query_as(TAKE_SQL)
         .bind(&allowed.agents)
         .bind(lease.as_secs_f64())
@@ -1175,7 +1268,12 @@ async fn read(
             })
         })
         .collect();
-    Ok((tx, taken, held))
+    Ok(Read {
+        tx,
+        taken,
+        held,
+        locked,
+    })
 }
 
 /// Logs each job a report holds back once per job and connection (ADR-521 Consequences); the run
@@ -1245,11 +1343,12 @@ async fn store_reports(
 }
 
 /// The second half of a pass: marks the rows that have a place for their frame, ends those whose
-/// frame cannot be sent, commits, and only then gives the marked rows back to be queued. A
+/// frame cannot be sent (of the tenants in `locked`; another is left for the next pass), commits, and only then gives the marked rows back to be queued. A
 /// failure drops the places and queues nothing.
 async fn mark(
     mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
     dispatched: Dispatched,
+    locked: &[String],
 ) -> Result<Vec<Marked>, sqlx::Error> {
     let mut marked = Vec::with_capacity(dispatched.reserved.len());
     for (job, reservation) in dispatched.reserved {
@@ -1262,6 +1361,9 @@ async fn mark(
         marked.push((job, reservation, stamp));
     }
     for job in &dispatched.too_large {
+        if !locked.contains(&job.tenant) {
+            continue;
+        }
         tracing::warn!(job_id = %job.id, "a job's instruction is over the frame limit; the job is ended");
         sqlx::query(TOO_LARGE_SQL)
             .bind(&job.tenant)
@@ -1277,8 +1379,21 @@ async fn mark(
 /// conditional on the job and on the marks of the delivery it is about, so an answer for a job that
 /// is finished or delivered, or that another delivery has marked since, writes nothing.
 async fn write(pool: &PgPool, step: &Step) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    // Read committed, for the dates of the jobs a rejection ends (ADR-587).
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
     statement_timeouts(&mut tx).await?;
+    // The retention-setting locks of the tenants of the refused commands, whose writes end jobs,
+    // in the order of their IDs, before any job's row is locked (ADR-587). The writes of
+    // deliveries and releases end nothing and take no lock, so a change does not hold them up.
+    let tenants: BTreeSet<&str> = step
+        .rejected
+        .iter()
+        .map(|(flight, _)| flight.tenant.as_str())
+        .collect();
+    let tenants: Vec<&str> = tenants.into_iter().collect();
+    retention_settings::lock_shared_each(&mut tx, &tenants).await?;
     let conn: &mut PgConnection = &mut tx;
     for flight in &step.delivered {
         sqlx::query(DELIVERED_SQL)
@@ -1314,7 +1429,8 @@ async fn write(pool: &PgPool, step: &Step) -> Result<(), sqlx::Error> {
 #[cfg(test)]
 mod tests {
     use shared_proto::{
-        AgentEventKind, AgentEventMessage, InstructionRejectReason, JobId, LogUploadOutcome,
+        AgentEventKind, AgentEventMessage, ControlError, InstructionRejectReason, JobId,
+        LogUploadOutcome, ServerMessage,
     };
 
     use super::*;
@@ -1533,6 +1649,46 @@ mod tests {
         assert_eq!(out.too_large.len(), 1);
         assert_eq!(out.too_large[0].id, "job-a-0");
         assert_eq!(ids(&out.reserved), ["job-a-1"]);
+    }
+
+    /// The `jobCommand` of a signed instruction of `len` bytes, with the widest command ID.
+    fn widest_command(len: usize) -> ServerMessage {
+        ServerMessage::JobCommand {
+            command_id: format!("c-{}", u64::MAX),
+            signed_job: Some(STANDARD.encode(vec![0; len])),
+        }
+    }
+
+    // ADR-587 item 5: the threshold of the pass's read of tenants is where the frame stops
+    // fitting.
+    #[test]
+    fn an_instruction_over_the_large_threshold_and_no_other_makes_a_frame_over_the_limit() {
+        let frame = widest_command(LARGE_INSTRUCTION).encode().unwrap();
+        assert!(frame.len() <= MAX_CONTROL_MESSAGE_LEN, "{}", frame.len());
+        for over in 1..=3 {
+            assert!(
+                matches!(
+                    widest_command(LARGE_INSTRUCTION + over).encode(),
+                    Err(ControlError::TooLarge)
+                ),
+                "{over}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_job_of_exactly_the_large_threshold_is_sent_and_one_byte_more_is_not() {
+        let hub = Hub::new();
+        let _reg = hub.register(&agent("a")).unwrap();
+        let sized = |n: usize, len: usize| Taken {
+            signed_job: vec![0; len],
+            ..job("a", n)
+        };
+        let taken = vec![sized(0, LARGE_INSTRUCTION), sized(1, LARGE_INSTRUCTION + 1)];
+        let out = send(&hub, taken, || false);
+        assert_eq!(ids(&out.reserved), ["job-a-0"]);
+        assert_eq!(out.too_large.len(), 1);
+        assert_eq!(out.too_large[0].id, "job-a-1");
     }
 
     // ADR-521 item 6: a job goes only on the connection whose report allowed it.

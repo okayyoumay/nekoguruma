@@ -8,7 +8,7 @@
 //! transaction that stores the report (ADR-520 item 6). An agent's report of an on-site approval or
 //! refusal writes one in that same transaction (ADR-562). A stored version of a record template
 //! writes one in the transaction of its insert (ADR-584), and so do a created work record
-//! (ADR-585) and an added annotation (ADR-586).
+//! (ADR-585) and an added annotation (ADR-586), and a change of a retention setting (ADR-587).
 
 use sqlx::PgConnection;
 
@@ -95,6 +95,43 @@ pub(crate) async fn record_template_stored(
     .bind(template_id)
     .bind(version)
     .bind(digest)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// What a change of a retention setting did: the months before and after (`None` for no setting)
+/// and how many jobs and datasets got another date.
+pub(crate) struct RetentionChange {
+    pub(crate) kind: &'static str,
+    pub(crate) previous_months: Option<i32>,
+    pub(crate) months: Option<i32>,
+    pub(crate) jobs: u64,
+    pub(crate) datasets: u64,
+}
+
+/// Writes the `retentionSettingChanged` row of a setting that this transaction stored or removed
+/// (design 4.3, ADR-587). The row has no job, agent or VIN. A request that changes nothing writes
+/// none.
+pub(crate) async fn retention_setting_changed(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    operator_id: &str,
+    change: &RetentionChange,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, operator_id, action, detail) \
+         VALUES ($1::uuid, $2::uuid, 'retentionSettingChanged', \
+                 jsonb_build_object('kind', $3::text, 'previousMonths', $4::integer, \
+                     'months', $5::integer, 'jobs', $6::bigint, 'datasets', $7::bigint))",
+    )
+    .bind(tenant_id)
+    .bind(operator_id)
+    .bind(change.kind)
+    .bind(change.previous_months)
+    .bind(change.months)
+    .bind(i64::try_from(change.jobs).unwrap_or(i64::MAX))
+    .bind(i64::try_from(change.datasets).unwrap_or(i64::MAX))
     .execute(tx)
     .await?;
     Ok(())

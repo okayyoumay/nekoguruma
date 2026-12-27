@@ -66,7 +66,7 @@ pub(crate) async fn add_job_with(
              now() + $3 * interval '1 second', $4, $5, \
              now() - interval '1 hour' + $2 * interval '1 second', gen_random_uuid()::text \
          FROM agents a JOIN operators o ON o.tenant_id = a.tenant_id WHERE a.id = $1::uuid \
-         RETURNING id::text",
+         ORDER BY o.id LIMIT 1 RETURNING id::text",
     )
     .bind(agent)
     .bind(order)
@@ -1203,7 +1203,7 @@ async fn the_inbox_is_still_read_while_a_pass_waits_for_a_lock_on_the_jobs_table
             u.w.pg
                 .scalar(
                     "SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() \
-                 AND wait_event_type = 'Lock' AND query LIKE 'WITH ended AS%'",
+                 AND wait_event_type = 'Lock' AND query LIKE 'SELECT tenant_id::text FROM jobs%'",
                 )
                 .await;
         if waiting != "0" {

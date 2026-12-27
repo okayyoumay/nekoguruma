@@ -18,7 +18,7 @@
 //! it inserts the record with its audit row (201).
 
 pub mod item;
-mod value;
+pub(crate) mod value;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -120,33 +120,60 @@ const HISTORY_SQL: &str = concat!(
      FROM work_records r WHERE r.tenant_id = $1::uuid AND r.id = $2::uuid"
 );
 
+/// What the routes of one kind of record write about a dataset, as their answers and log lines
+/// name it.
+#[derive(Debug)]
+pub(crate) struct Subject {
+    pub(crate) one: &'static str,
+    pub(crate) many: &'static str,
+    /// The title of the 403.
+    pub(crate) forbidden: &'static str,
+    /// The title of the 503.
+    pub(crate) unavailable: &'static str,
+}
+
+const WORK_RECORDS: Subject = Subject {
+    one: "work record",
+    many: "work records",
+    forbidden: "Not permitted to write work records",
+    unavailable: "Work records unavailable",
+};
+
 /// The state of the routes: the pool and the log gates.
 #[derive(Debug, Clone)]
 pub struct WorkRecords(Arc<Inner>);
 
+/// The pool, the log gates and the refusals of the routes that write about a dataset, shared with
+/// [`crate::annotations`].
 #[derive(Debug)]
-struct Inner {
-    pool: PgPool,
+pub(crate) struct Inner {
+    pub(crate) pool: PgPool,
+    subject: &'static Subject,
     not_worker: Mutex<Option<Instant>>,
     database: [Mutex<Option<Instant>>; 2],
 }
 
 impl WorkRecords {
     pub fn new(pool: PgPool) -> WorkRecords {
-        WorkRecords(Arc::new(Inner {
-            pool,
-            not_worker: Mutex::new(None),
-            database: [Mutex::new(None), Mutex::new(None)],
-        }))
+        WorkRecords(Arc::new(Inner::new(pool, &WORK_RECORDS)))
     }
 }
 
 impl Inner {
-    fn database_failure(&self, error: &sqlx::Error) -> Response {
+    pub(crate) fn new(pool: PgPool, subject: &'static Subject) -> Inner {
+        Inner {
+            pool,
+            subject,
+            not_worker: Mutex::new(None),
+            database: [Mutex::new(None), Mutex::new(None)],
+        }
+    }
+
+    pub(crate) fn database_failure(&self, error: &sqlx::Error) -> Response {
         database_failure(
             error,
-            "work records",
-            ["Work records unavailable", FAILED],
+            self.subject.many,
+            [self.subject.unavailable, FAILED],
             [&self.database[0], &self.database[1]],
             Instant::now(),
             LOG_EVERY,
@@ -158,14 +185,15 @@ impl Inner {
         if may_log(&self.not_worker, Instant::now(), LOG_EVERY) {
             tracing::warn!(
                 operator_id = %operator.operator_id,
-                "work record refused: the caller is not a worker with an empty scope"
+                "{} refused: the caller is not a worker with an empty scope",
+                self.subject.one
             );
         }
-        closing(StatusCode::FORBIDDEN, "Not permitted to write work records")
+        closing(StatusCode::FORBIDDEN, self.subject.forbidden)
     }
 
     /// The answer to a refusal before the body is read, which ends the connection.
-    fn refused_unread(&self, operator: &SessionOperator, refusal: Refusal) -> Response {
+    pub(crate) fn refused_unread(&self, operator: &SessionOperator, refusal: Refusal) -> Response {
         match refusal {
             Refusal::NoDataset => closing(StatusCode::NOT_FOUND, NO_SUCH_JOB),
             Refusal::NotWorker => self.not_permitted(operator),
@@ -173,10 +201,41 @@ impl Inner {
     }
 
     /// The answer to a refusal of the writing transaction.
-    fn refused(&self, operator: &SessionOperator, refusal: Refusal) -> Response {
+    pub(crate) fn refused(&self, operator: &SessionOperator, refusal: Refusal) -> Response {
         match refusal {
             Refusal::NoDataset => no_such_job().into_response(),
             Refusal::NotWorker => self.not_permitted(operator),
+        }
+    }
+
+    /// The answer to an audit row that is not there.
+    pub(crate) fn write_failure(&self, error: &audit::WriteError) -> Response {
+        match error {
+            audit::WriteError::Database(error) => self.database_failure(error),
+            error @ audit::WriteError::Count(_) => {
+                tracing::error!(error = %error, "{} failed", self.subject.many);
+                Problem::new(StatusCode::INTERNAL_SERVER_ERROR, FAILED).into_response()
+            }
+        }
+    }
+
+    /// The answer of a list of what is bound to a dataset: `query` makes its document of the
+    /// tenant (`$1`) and the dataset (`$2`), and is run when the caller reads the dataset.
+    pub(crate) async fn answer_list(
+        &self,
+        operator: &SessionOperator,
+        dataset_id: Result<Path<String>, PathRejection>,
+        query: &'static str,
+    ) -> Response {
+        let dataset = match path_job_id(dataset_id) {
+            Ok(dataset) if is_canonical_uuid(&dataset) => dataset,
+            Ok(_) => return no_such_job().into_response(),
+            Err(problem) => return problem.into_response(),
+        };
+        match read_list(&self.pool, operator, &dataset, query).await {
+            Ok(Some(document)) => json_bytes_response(Bytes::from(document)),
+            Ok(None) => no_such_job().into_response(),
+            Err(error) => self.database_failure(&error),
         }
     }
 }
@@ -192,7 +251,7 @@ struct NewRecord {
 
 /// Whether `id` is a UUIDv7 as a canonical lowercase UUID: version 7 and variant `10`. The time
 /// in it is not judged (design 16.3).
-fn is_uuid_v7(id: &str) -> bool {
+pub(crate) fn is_uuid_v7(id: &str) -> bool {
     is_canonical_uuid(id)
         && id.as_bytes()[14] == b'7'
         && matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
@@ -222,7 +281,7 @@ fn new_record(body: &[u8]) -> Option<NewRecord> {
 
 /// Why the caller may not write a record of the dataset.
 #[derive(Debug, Clone, Copy)]
-enum Refusal {
+pub(crate) enum Refusal {
     /// The caller reads no `procedure` dataset of this ID, or no record of it.
     NoDataset,
     /// The caller reads it and is no worker with an empty scope.
@@ -230,7 +289,7 @@ enum Refusal {
 }
 
 /// The read rule of the dataset, then the role.
-async fn writer(
+pub(crate) async fn writer(
     tx: &mut PgConnection,
     operator: &SessionOperator,
     dataset: &str,
@@ -284,13 +343,13 @@ async fn record_dataset(
 
 /// What a write names in its path, as the path gave it.
 #[derive(Debug, Clone, Copy)]
-enum Target<'a> {
+pub(crate) enum Target<'a> {
     Dataset(&'a str),
     Record(&'a str),
 }
 
 /// [`writer`] in a transaction of its own, before the body is read.
-async fn writer_before_the_body(
+pub(crate) async fn writer_before_the_body(
     pool: &PgPool,
     operator: &SessionOperator,
     target: Target<'_>,
@@ -315,7 +374,7 @@ async fn writer_before_the_body(
 
 /// The request of a write, from a body of at most `limit` bytes that is sent as JSON and that
 /// `parse` takes; else the answer, a 400 of the title `invalid` for the last two.
-async fn parsed_body<T>(
+pub(crate) async fn parsed_body<T>(
     request: Request,
     limit: usize,
     parse: fn(&[u8]) -> Option<T>,
@@ -474,11 +533,7 @@ pub async fn create(
     };
     let creation = match insert(&inner.pool, &operator, &dataset, &new).await {
         Ok(creation) => creation,
-        Err(audit::WriteError::Database(error)) => return inner.database_failure(&error),
-        Err(error @ audit::WriteError::Count(_)) => {
-            tracing::error!(error = %error, "work records failed");
-            return Problem::new(StatusCode::INTERNAL_SERVER_ERROR, FAILED).into_response();
-        }
+        Err(error) => return inner.write_failure(&error),
     };
     match creation {
         Creation::Created(document) => {
@@ -508,11 +563,12 @@ pub async fn create(
     }
 }
 
-/// The list document of a dataset the caller reads. `dataset` is a canonical UUID.
+/// The list document `query` makes of a dataset the caller reads. `dataset` is a canonical UUID.
 async fn read_list(
     pool: &PgPool,
     operator: &SessionOperator,
     dataset: &str,
+    query: &'static str,
 ) -> Result<Option<String>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     db::statement_timeouts(&mut tx).await?;
@@ -522,7 +578,7 @@ async fn read_list(
     {
         return Ok(None);
     }
-    let (document,): (String,) = sqlx::query_as(LIST_SQL)
+    let (document,): (String,) = sqlx::query_as(query)
         .bind(&operator.tenant_id)
         .bind(dataset)
         .fetch_one(&mut *tx)
@@ -566,17 +622,7 @@ pub async fn list(
     Extension(operator): Extension<SessionOperator>,
     dataset_id: Result<Path<String>, PathRejection>,
 ) -> Response {
-    let inner = &*records.0;
-    let dataset = match path_job_id(dataset_id) {
-        Ok(dataset) if is_canonical_uuid(&dataset) => dataset,
-        Ok(_) => return no_such_job().into_response(),
-        Err(problem) => return problem.into_response(),
-    };
-    match read_list(&inner.pool, &operator, &dataset).await {
-        Ok(Some(document)) => json_bytes_response(Bytes::from(document)),
-        Ok(None) => no_such_job().into_response(),
-        Err(error) => inner.database_failure(&error),
-    }
+    records.0.answer_list(&operator, dataset_id, LIST_SQL).await
 }
 
 /// The answer of a read of one record. `query` is as [`read_of_record`] takes it.

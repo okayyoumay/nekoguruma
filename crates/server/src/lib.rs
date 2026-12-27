@@ -12,6 +12,7 @@
 pub(crate) mod agent_caller;
 pub(crate) mod agent_events;
 pub mod agents;
+pub mod annotations;
 pub(crate) mod answer_proof;
 pub mod approval_tokens;
 pub(crate) mod audit;
@@ -420,6 +421,27 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
             )),
         )
         .with_state(work_records::WorkRecords::new(state.pool.clone()));
+    // The annotation routes take the same layer and have their own state (ADR-586).
+    let annotations = mounts.mount(
+        Router::new(),
+        Method::GET,
+        annotations::PATH,
+        get(annotations::list).route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            operator_session::require_session,
+        )),
+    );
+    let annotations = mounts
+        .mount(
+            annotations,
+            Method::POST,
+            annotations::PATH,
+            post(annotations::create).route_layer(middleware::from_fn_with_state(
+                auth.clone(),
+                operator_session::require_session,
+            )),
+        )
+        .with_state(annotations::Annotations::new(state.pool.clone()));
     let operator = mounts.mount(
         Router::new(),
         Method::POST,
@@ -530,6 +552,7 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
         .merge(documents)
         .merge(record_templates)
         .merge(work_records)
+        .merge(annotations)
         .merge(uploads)
         .merge(register)
         .merge(exchange)

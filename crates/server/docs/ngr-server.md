@@ -989,6 +989,9 @@ also refuses a route mounted any other way.
   `PUT /api/v1/records/{recordId}/items/{itemId}` and `GET /api/v1/records/{recordId}/history`
   (`api/openapi.yaml`; `work_records.rs`; design 4.3.1, ADR-585): the work records of a
   `procedure` dataset, behind the operator session. See "Work records" below.
+- `POST` and `GET /api/v1/datasets/{datasetId}/annotations` (`api/openapi.yaml`;
+  `annotations.rs`; design 4.3, ADR-586): the annotations of a `procedure` dataset, behind the
+  operator session. See "Annotations" below.
 - `GET /api/v1/comm-log-uploads/scope` and `POST /api/v1/comm-log-uploads` (`api/openapi.yaml`;
   `comm_log_uploads.rs`; ADR-508): show the scope of a request for jobs' communication logs and
   write the request for the scope shown, behind the operator session. See "The communication-log
@@ -1263,6 +1266,22 @@ store set after the router is built does not reach it; its slots and log gates a
 - **Numbers** are stored as the value they denote: the body's text is parsed with round-trip
   precision (serde_json's `float_roundtrip`), so a value written back as it was read is the same
   value.
+
+## Annotations
+
+`annotations.rs` (design 4.3, ADR-586).
+
+- **Access** is that of a work record; the role check, the refusals and the body reading are
+  `work_records.rs`'s.
+- **`POST /api/v1/datasets/{datasetId}/annotations`** is judged in the order of a record's
+  creation, with a body of at most `annotations::MAX_BODY`, 65536 bytes: `annotationId` (a
+  UUIDv7), `target` (one line) and at least one of `text` and `verdict`, neither string white space
+  alone, else 400. One READ COMMITTED
+  transaction judges the access again with the dataset's row locked `FOR KEY SHARE`, inserts
+  `ON CONFLICT DO NOTHING` (tried once more when it made nothing and no annotation has the ID) and
+  answers 200 for the same dataset and content, 422 `ANNOTATION_ID_IN_USE` for the ID on another,
+  or commits the annotation with its `annotationAdded` audit row and 201.
+- **The list** asks for no role and writes nothing; it is by creation time, then ID, unpaged.
 
 ## The agent's connection proof
 

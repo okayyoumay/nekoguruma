@@ -385,8 +385,8 @@ default to `clock_timestamp()`.
 **Version work records per item**
 The unit of 3-way merge (4.4) is the item, so `work_record_items.version` exists. A write of one
 item stores the item, its history row and one more `work_records.version` in one transaction that
-holds the record's row lock; an item has a row from its first write on, and a cleared value is
-SQL `NULL`.
+holds the record's row lock; an item has a row from its first applied write on, and a cleared
+value is SQL `NULL`.
 `origin` distinguishes auto-filled values (from the vehicle, not editable) from manual entries.
 
 **Partition ever-growing tables**

@@ -236,7 +236,29 @@ async fn a_stale_item_version_is_refused_and_the_same_value_changes_nothing() {
 
     let volts = item_of(&lab.write(&record, "volts", &item_body(0, &json!(6))).await);
     let note = item_of(&lab.write(&record, "note", &item_body(0, &json!("a"))).await);
+    // An item that has a row and is cleared already, cleared again with any base version.
+    item_of(
+        &lab.write(&record, "cleared", &item_body(0, &json!(true)))
+            .await,
+    );
+    let cleared = item_of(
+        &lab.write(&record, "cleared", &item_body(1, &Value::Null))
+            .await,
+    );
+    let hundred = item_of(&lab.write(&record, "amps", &item_body(0, &json!(100))).await);
     let stored = lab.stored().await;
+    for base in [0, 1, 2, 9] {
+        let r = lab
+            .write(&record, "cleared", &item_body(base, &Value::Null))
+            .await;
+        assert_eq!(item_of(&r), cleared, "{base}");
+        let body = format!(r#"{{"baseVersion":{base},"value":1e2}}"#);
+        assert_eq!(
+            item_of(&lab.write(&record, "amps", &body).await),
+            hundred,
+            "{body}"
+        );
+    }
     for (item, value, base) in [
         ("volts", json!(7), 0),
         ("volts", json!(7), 2),
@@ -277,6 +299,38 @@ async fn a_stale_item_version_is_refused_and_the_same_value_changes_nothing() {
     item_of(&lab.write(&record, "note", &item_body(1, &json!("b"))).await);
     let r = lab.write(&record, "note", &item_body(0, &json!("a"))).await;
     problem(&r, 409, Some("STALE_ITEM_VERSION"), "a late repeat");
+    lab.u.finish().await;
+}
+
+#[tokio::test]
+async fn a_number_is_stored_as_sent_and_written_back_unchanged() {
+    let (lab, _, record) = lab().await;
+    // Texts of 16 or 17 significant digits, some of which a parser that is not round-trip reads
+    // one unit in the last place off.
+    let mut version = 0;
+    for text in ["6.964326246628323e-9", "0.09033333333333333"] {
+        let sent: f64 = text.parse().unwrap();
+        let body = format!(r#"{{"baseVersion":{version},"value":{text},"reason":"measured"}}"#);
+        let written = item_of(&lab.write(&record, "amps", &body).await);
+        version += 1;
+        assert_eq!(written["value"].as_f64(), Some(sent), "{text}");
+        let history = lab.history(&record).await;
+        assert_eq!(
+            history.last().unwrap()["newValue"].as_f64(),
+            Some(sent),
+            "{text}"
+        );
+
+        let read = read_of(&lab.get(Some(&lab.alice), &record_path(&record)).await);
+        let back = item_body(version, &read["items"][0]["value"]);
+        let stored = lab.stored().await;
+        assert_eq!(
+            item_of(&lab.write(&record, "amps", &back).await),
+            written,
+            "{back}"
+        );
+        assert_eq!(lab.stored().await, stored);
+    }
     lab.u.finish().await;
 }
 

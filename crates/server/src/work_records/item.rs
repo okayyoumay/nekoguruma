@@ -48,7 +48,9 @@ const ITEM_SQL: &str = concat!(
 );
 
 /// Writes the item (`$1` tenant, `$2` record, `$3` item, `$4` the value's JSON, `$5` the writer,
-/// `$6` the reason) and its history row, whose base value is the one the item held before.
+/// `$6` the reason) and its history row, whose base value is the one the item held before. The
+/// versions are `integer`: passing `i32::MAX` takes 2^31 applied writes, and the database then
+/// refuses the write.
 const WRITE_SQL: &str = "WITH old AS ( \
        SELECT value FROM work_record_items \
        WHERE tenant_id = $1::uuid AND record_id = $2::uuid AND item_id = $3), \

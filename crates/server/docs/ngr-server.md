@@ -1260,6 +1260,9 @@ store set after the router is built does not reach it; its slots and log gates a
   (422 `ITEM_NOT_WRITABLE`), the same value (200, nothing written), another `baseVersion` (409
   `STALE_ITEM_VERSION`), a numeric value that changes without a reason (422 `REASON_REQUIRED`).
   An applied write stores the item, its history row and the record's next version together.
+- **Numbers** are stored as the value they denote: the body's text is parsed with round-trip
+  precision (serde_json's `float_roundtrip`), so a value written back as it was read is the same
+  value.
 
 ## The agent's connection proof
 

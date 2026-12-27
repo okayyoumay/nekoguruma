@@ -22,7 +22,9 @@
 //! `POST` answers in this order, the first that applies: 403 without the permission; 404; 500;
 //! 403 (the same document) for a job whose agent is revoked or whose agent's allow-list no longer
 //! names the caller, judged with the agents' rows held `FOR SHARE` until the commit, so that a
-//! revocation cannot commit mid-request; 422 `JOB_NOT_DELIVERED`, then 422 `JOB_NOT_ENDED`; 409 `SCOPE_CHANGED`. A job is
+//! revocation cannot commit mid-request; 422 `JOB_NOT_DELIVERED`, then 422 `JOB_NOT_ENDED`, then
+//! 422 `JOB_RETENTION_PASSED` (the retention pass has removed the job's details, judged with the
+//! jobs' rows held `FOR SHARE`, ADR-590); 409 `SCOPE_CHANGED`. A job is
 //! delivered when the agent acknowledged its delivery and ended when it has an end time, never by
 //! its state's name. The answer is the worst class over all the jobs, so it does not depend on
 //! the order of the IDs. Then the rows are written in job-ID order, so that two requests with
@@ -207,6 +209,8 @@ pub(crate) struct ScopeJob {
     delivered: bool,
     /// The job's agent is revoked, or the caller is no longer on the agent's allow-list.
     barred: bool,
+    /// The retention pass has removed the job's details (ADR-590), so no log could be stored.
+    removed: bool,
     /// The state of the job's `commLog` object at this generation: the live object's state, else
     /// `failed` when only failed attempts exist, else `none`.
     log: String,
@@ -218,21 +222,24 @@ pub(crate) struct ScopeJob {
 /// the scope shows: the job's agent, its `commLog` objects and its request rows at every
 /// generation (the generation is in the stored instruction, which only this code decodes).
 const SCOPE_SQL: &str = concat!(
-    "SELECT j.id::text, j.agent_id::text, j.kind, j.vin, \
-         (extract(epoch FROM j.created_at) * 1000000)::bigint, \
+    "SELECT j.id::text AS id, j.agent_id::text AS agent_id, j.kind, j.vin, \
+         (extract(epoch FROM j.created_at) * 1000000)::bigint AS created_micros, \
          ",
     db::utc_micros!("j.created_at"),
-    ", \
-         (extract(epoch FROM j.finished_at) * 1000000)::bigint, \
+    " AS created, \
+         (extract(epoch FROM j.finished_at) * 1000000)::bigint AS ended_micros, \
          ",
     db::utc_micros!("j.finished_at"),
-    ", \
-         j.delivered_at IS NOT NULL, (a.revoked_at IS NOT NULL OR NOT ",
+    " AS ended, \
+         j.delivered_at IS NOT NULL AS delivered, (a.revoked_at IS NOT NULL OR NOT ",
     db::on_allow_list!("j.tenant_id", "j.agent_id", "$2::uuid"),
-    "), \
-         j.signed_job, \
-         coalesce(o.generations, '{}'), coalesce(o.states, '{}'), \
-         coalesce(r.generations, '{}'), coalesce(r.states, '{}'), coalesce(r.refusals, '{}') \
+    ") AS barred, \
+         j.details_removed_at IS NOT NULL AS removed, j.signed_job, \
+         coalesce(o.generations, '{}') AS object_generations, \
+         coalesce(o.states, '{}') AS object_states, \
+         coalesce(r.generations, '{}') AS request_generations, \
+         coalesce(r.states, '{}') AS request_states, \
+         coalesce(r.refusals, '{}') AS refusals \
      FROM jobs j JOIN agents a ON a.id = j.agent_id \
      LEFT JOIN LATERAL ( \
          SELECT array_agg(o.generation ORDER BY o.id) AS generations, \
@@ -247,24 +254,27 @@ const SCOPE_SQL: &str = concat!(
      WHERE j.tenant_id = $1::uuid AND j.operator_id = $2::uuid AND j.id = ANY($3::uuid[])"
 );
 
-type ScopeRow = (
-    String,
-    String,
-    String,
-    Option<String>,
-    i64,
-    String,
-    Option<i64>,
-    Option<String>,
-    bool,
-    bool,
-    Vec<u8>,
-    Vec<i64>,
-    Vec<String>,
-    Vec<i64>,
-    Vec<String>,
-    Vec<String>,
-);
+/// A row of [`SCOPE_SQL`].
+#[derive(sqlx::FromRow)]
+struct ScopeRow {
+    id: String,
+    agent_id: String,
+    kind: String,
+    vin: Option<String>,
+    created_micros: i64,
+    created: String,
+    ended_micros: Option<i64>,
+    ended: Option<String>,
+    delivered: bool,
+    barred: bool,
+    removed: bool,
+    signed_job: Vec<u8>,
+    object_generations: Vec<i64>,
+    object_states: Vec<String>,
+    request_generations: Vec<i64>,
+    request_states: Vec<String>,
+    refusals: Vec<String>,
+}
 
 /// The state of the job's `commLog` at `generation` from the generation and state of each of its
 /// objects (see [`ScopeJob::log`]).
@@ -273,7 +283,8 @@ fn log_state(generations: &[i64], states: &[String], generation: i64) -> String 
     for (_, state) in generations
         .iter()
         .zip(states)
-        .filter(|(g, _)| **g == generation)
+        // A `removing` object is one the retention pass is deleting: it is not there.
+        .filter(|(g, state)| **g == generation && *state != "removing")
     {
         if state != "failed" {
             return state.clone();
@@ -287,52 +298,55 @@ impl ScopeJob {
     /// The job of a row, or `None` when its stored instruction does not decode (or names a
     /// generation the table cannot hold).
     fn from_row(row: ScopeRow) -> Option<ScopeJob> {
-        let (id, agent_id, kind, vin, created_us, created, ended_us, ended) =
-            (row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7);
-        let generation = i64::try_from(decode_instruction(&row.10)?.ownership_generation).ok()?;
+        let generation =
+            i64::try_from(decode_instruction(&row.signed_job)?.ownership_generation).ok()?;
         let request = row
-            .13
+            .request_generations
             .into_iter()
-            .zip(row.14)
-            .zip(row.15)
+            .zip(row.request_states)
+            .zip(row.refusals)
             .find(|((g, _), _)| *g == generation)
             .map(|((_, state), refusal)| RequestState {
                 state,
                 refusal: Some(refusal).filter(|r| !r.is_empty()),
             });
         Some(ScopeJob {
-            log: log_state(&row.11, &row.12, generation),
-            id,
+            log: log_state(&row.object_generations, &row.object_states, generation),
+            id: row.id,
             generation,
-            agent_id,
-            kind,
-            vin,
+            agent_id: row.agent_id,
+            kind: row.kind,
+            vin: row.vin,
             created: Stamp {
-                micros: created_us,
-                text: created,
+                micros: row.created_micros,
+                text: row.created,
             },
-            ended: ended_us
-                .zip(ended)
+            ended: row
+                .ended_micros
+                .zip(row.ended)
                 .map(|(micros, text)| Stamp { micros, text }),
-            delivered: row.8,
-            barred: row.9,
+            delivered: row.delivered,
+            barred: row.barred,
+            removed: row.removed,
             request,
         })
     }
 }
 
 /// Why a job cannot be requested now, from the first rule it fails, in the order the answers
-/// are given when several jobs differ: a revoked agent or an allow-list without the caller, a job never delivered, a job not ended.
+/// are given when several jobs differ: a revoked agent or an allow-list without the caller, a job never delivered, a job not ended, a job whose details were removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Refusal {
     Barred,
     NotDelivered,
     NotEnded,
+    RetentionPassed,
 }
 
 /// The rule both routes judge a job by: the job's agent is not revoked and still lists the caller, the agent acknowledged its
-/// delivery (a job the server ended before then, or never sent, holds no log) and the job has
-/// ended (a running job's log is not final).
+/// delivery (a job the server ended before then, or never sent, holds no log), the job has
+/// ended (a running job's log is not final) and the retention pass has not removed its details
+/// (its upload would be refused).
 fn refusal(job: &ScopeJob) -> Option<Refusal> {
     if job.barred {
         Some(Refusal::Barred)
@@ -340,6 +354,8 @@ fn refusal(job: &ScopeJob) -> Option<Refusal> {
         Some(Refusal::NotDelivered)
     } else if job.ended.is_none() {
         Some(Refusal::NotEnded)
+    } else if job.removed {
+        Some(Refusal::RetentionPassed)
     } else {
         None
     }
@@ -630,7 +646,7 @@ impl Inner {
             .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
         db::statement_timeouts(&mut tx).await?;
-        let jobs = load(&mut tx, operator, ids).await?;
+        let mut jobs = load(&mut tx, operator, ids).await?;
         // Eligibility is judged before the digest, so a scope that cannot be requested is not
         // told it changed.
         // The agents' rows are held shared until the commit, in ID order, so that a revocation
@@ -648,6 +664,26 @@ impl Inner {
         .await?;
         if held.len() != agents.len() {
             return Ok(Outcome::Refused(Refusal::Barred));
+        }
+        // The jobs' rows are held shared until the commit, in ID order, and their end and mark are
+        // read again, so that neither a report that reopens a job nor the retention pass that
+        // marks one comes between what is judged here and the write of its request (ADR-590).
+        let locked: Vec<(bool, Option<i64>, Option<String>)> = sqlx::query_as(concat!(
+            "SELECT details_removed_at IS NOT NULL, \
+             (extract(epoch FROM finished_at) * 1000000)::bigint, ",
+            db::utc_micros!("finished_at"),
+            " FROM jobs WHERE tenant_id = $1::uuid AND id = ANY($2::uuid[]) ORDER BY id FOR SHARE"
+        ))
+        .bind(&operator.tenant_id)
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        // `jobs` is in ID order too, and a job's row is never deleted.
+        for (job, (removed, micros, text)) in jobs.iter_mut().zip(locked) {
+            job.removed = removed;
+            job.ended = micros
+                .zip(text)
+                .map(|(micros, text)| Stamp { micros, text });
         }
         if let Some(refusal) = worst(&jobs) {
             return Ok(Outcome::Refused(refusal));
@@ -761,6 +797,12 @@ pub async fn create(
             "JOB_NOT_ENDED",
         )
         .into_response(),
+        Ok(Outcome::Refused(Refusal::RetentionPassed)) => Problem::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "A job's retention period has passed",
+            "JOB_RETENTION_PASSED",
+        )
+        .into_response(),
         Ok(Outcome::Changed) => Problem::with_code(
             StatusCode::CONFLICT,
             "The scope is not the one shown",
@@ -821,6 +863,7 @@ mod tests {
             ended: Some(stamp(2_000_000)),
             delivered: true,
             barred: false,
+            removed: false,
             log: "none".to_owned(),
             request: None,
         }
@@ -1057,6 +1100,10 @@ mod tests {
         assert_eq!(refusal(&revoked), Some(Refusal::Barred));
         assert_eq!(refusal(&undelivered), Some(Refusal::NotDelivered));
         assert_eq!(refusal(&running), Some(Refusal::NotEnded));
+        let mut passed = job(&ids(3)[2]);
+        passed.removed = true;
+        assert_eq!(refusal(&passed), Some(Refusal::RetentionPassed));
+        assert_eq!(worst(&[passed, running.clone()]), Some(Refusal::NotEnded));
         // The class is the first of the fixed order that any job has, in any position.
         let all = [ok, revoked, undelivered, running];
         let mut backwards = all.clone();
@@ -1081,6 +1128,9 @@ mod tests {
             assert_eq!(state(&[1, 1], &["failed", live]), live);
             assert_eq!(state(&[1, 1], &[live, "failed"]), live);
         }
+        // A row the retention pass is deleting is not there.
+        assert_eq!(state(&[1], &["removing"]), "none");
+        assert_eq!(state(&[1, 1], &["failed", "removing"]), "failed");
         // Another generation's object is ignored.
         assert_eq!(state(&[2], &["finished"]), "none");
         assert_eq!(state(&[2, 1], &["finished", "failed"]), "failed");

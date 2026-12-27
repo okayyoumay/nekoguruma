@@ -10,9 +10,10 @@
 //! - it was initiated at least [`UNFINISHED_AGE`] ago, which keeps out of reach the upload a begin
 //!   has started and not yet written a row for; and
 //! - no row names its key. Every row of the three tables protects its key, except a `job_objects`
-//!   row in state `failed`: the upload of a failed row is never used again, and the abort of a
-//!   replaced upload that failed is left to this pass. Keys are unique across tenants, so the
-//!   read does not look at the tenant.
+//!   row in state `failed` or `removing`: the upload of a failed row is never used again, and the
+//!   abort of a replaced upload that failed is left to this pass; a `removing` row's object is
+//!   being deleted (ADR-590). Keys are
+//!   unique across tenants, so the read does not look at the tenant.
 //!
 //! A key counts as old only when every upload listed for it is. The abort is
 //! [`MultipartStore::delete`], which takes the key's lock, aborts the key's uploads and treats
@@ -40,7 +41,7 @@ use crate::health::may_log;
 use crate::hub::Hub;
 use crate::session::now;
 use crate::storage::{MultipartStore, ObjectKey, StoreError};
-use crate::uploads::Backend;
+use crate::uploads::{Backend, live_state};
 
 /// How old an unfinished upload must be before a pass aborts it: 24 hours.
 pub const UNFINISHED_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -183,17 +184,18 @@ async fn pass(
 }
 
 /// The keys of `keys` that a live row names, in one short read: any row of `artifacts` or
-/// `ir_documents`, and any row of `job_objects` that is not `failed`. Of every tenant.
+/// `ir_documents`, and any live row of `job_objects`. Of every tenant.
 async fn named_keys(pool: &PgPool, keys: &[ObjectKey]) -> Result<HashSet<String>, sqlx::Error> {
     let keys: Vec<&str> = keys.iter().map(ObjectKey::as_str).collect();
     let mut tx = pool.begin().await?;
     db::statement_timeouts(&mut tx).await?;
-    let named: Vec<(String,)> = sqlx::query_as(
+    let named: Vec<(String,)> = sqlx::query_as(concat!(
         "SELECT storage_key FROM artifacts WHERE storage_key = ANY($1) \
          UNION SELECT storage_key FROM ir_documents WHERE storage_key = ANY($1) \
          UNION SELECT storage_key FROM job_objects \
-             WHERE storage_key = ANY($1) AND state <> 'failed'",
-    )
+             WHERE storage_key = ANY($1) AND ",
+        live_state!("job_objects")
+    ))
     .bind(keys)
     .fetch_all(&mut *tx)
     .await?;

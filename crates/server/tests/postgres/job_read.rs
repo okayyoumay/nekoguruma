@@ -85,7 +85,7 @@ pub(crate) async fn allow(u: &Up, operator: &Who) {
 }
 
 /// The document `who` reads.
-async fn read(u: &Up, who: &Who, job: &str) -> Value {
+pub(crate) async fn read(u: &Up, who: &Who, job: &str) -> Value {
     let r = get(u, &path(job), Some(&who.cookie)).await;
     assert_eq!(r.status, 200, "{} {}", r.head, r.body);
     assert_eq!(r.header("content-type"), Some("application/json"));

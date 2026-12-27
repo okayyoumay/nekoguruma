@@ -120,9 +120,15 @@ fn written(outcome: LogUploadOutcome) -> (&'static str, Option<&'static str>) {
     }
 }
 
-/// Ends the requests that are older than `$1` seconds and still `requested`.
-const EXPIRE_SQL: &str = "UPDATE comm_log_requests SET state = 'expired' \
-     WHERE state = 'requested' AND requested_at < now() - make_interval(secs => $1)";
+/// Ends the requests that are older than `$1` seconds and still `requested`. Its rows are locked
+/// in the order of their keys, as every statement that writes several requests locks them.
+const EXPIRE_SQL: &str = "WITH due AS MATERIALIZED ( \
+       SELECT tenant_id, job_id, generation FROM comm_log_requests \
+       WHERE state = 'requested' AND requested_at < now() - make_interval(secs => $1) \
+       ORDER BY tenant_id, job_id, generation FOR UPDATE) \
+     UPDATE comm_log_requests r SET state = 'expired' FROM due \
+     WHERE r.tenant_id = due.tenant_id AND r.job_id = due.job_id \
+       AND r.generation = due.generation";
 
 /// The rows to send: `requested`, of a connected agent (`$1`) that is not revoked, never sent, or
 /// sent more than `$2` seconds ago, or in the keys `$4`, `$5`, `$6` (tenants, jobs, generations:
@@ -150,11 +156,17 @@ const DUE_SQL: &str = concat!(
 );
 
 /// Stamps the rows the connections took (`$1` tenants, `$2` jobs, `$3` generations), unless an
-/// answer or an expiry came first.
-const STAMP_SQL: &str = "UPDATE comm_log_requests r SET sent_at = now() \
-     FROM unnest($1::uuid[], $2::uuid[], $3::bigint[]) AS s(tenant_id, job_id, generation) \
-     WHERE r.tenant_id = s.tenant_id AND r.job_id = s.job_id AND r.generation = s.generation \
-       AND r.state = 'requested'";
+/// answer or an expiry came first. Its rows are locked in the order of their keys, as
+/// [`EXPIRE_SQL`] locks them.
+const STAMP_SQL: &str = "WITH due AS MATERIALIZED ( \
+       SELECT q.tenant_id, q.job_id, q.generation FROM comm_log_requests q \
+       JOIN unnest($1::uuid[], $2::uuid[], $3::bigint[]) AS s(tenant_id, job_id, generation) \
+         ON q.tenant_id = s.tenant_id AND q.job_id = s.job_id AND q.generation = s.generation \
+       WHERE q.state = 'requested' \
+       ORDER BY q.tenant_id, q.job_id, q.generation FOR UPDATE OF q) \
+     UPDATE comm_log_requests r SET sent_at = now() FROM due \
+     WHERE r.tenant_id = due.tenant_id AND r.job_id = due.job_id \
+       AND r.generation = due.generation";
 
 /// Applies one answer: only the sending agent's row, for the job and generation, that is still
 /// `requested` and has been sent (`$1` job, `$2` generation, `$3` the agent, `$4` the state, `$5`
@@ -394,9 +406,10 @@ pub(crate) struct RequestState {
 
 /// Writes the operator's request for the job's log at `generation`, in the caller's transaction
 /// (ADR-508 item 1): inserts a row, or renews one that is `refused` or `expired`, or leaves one
-/// that is `requested` or `accepted`, or whose job's log is stored. The caller has judged that the operator may ask. Two
-/// requests for one row meet at its key: the second waits for the first's commit and then finds
-/// the row it wrote.
+/// that is `requested` or `accepted`, or whose job's log is stored. The caller has judged that the
+/// operator may ask, and holds the job's row so that the retention pass cannot mark it
+/// (ADR-590). Two requests for one row meet at its key: the second waits for the first's commit
+/// and then finds the row it wrote.
 pub(crate) async fn request(
     tx: &mut sqlx::PgConnection,
     tenant: &str,

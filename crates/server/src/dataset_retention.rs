@@ -7,7 +7,7 @@
 //! work records (with their items and history) and annotations with it. The job of the dataset
 //! loses `dataset_id` and gets `dataset_removed_at`, and no dataset is made for it again
 //! ([`crate::datasets`]). The job's row, its stored objects, its request rows, its events and every
-//! audit row stay.
+//! audit row stay here; [`crate::job_retention`] removes what it holds of them by the job's date.
 //!
 //! A pass reads the tenants that have a dataset past its date and removes each tenant's in batches
 //! of at most [`LIMIT`](crate::retention_pass::LIMIT), oldest date first, one READ COMMITTED transaction with the 5-second
@@ -32,7 +32,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use tokio::sync::watch;
 
 use crate::audit;
@@ -82,6 +82,39 @@ const REMOVE_SQL: &str = "WITH records AS ( \
      SELECT count(*), (SELECT n FROM records), (SELECT n FROM notes), \
          min(retain_until)::text, max(retain_until)::text \
      FROM gone";
+
+/// What [`remove_datasets`] removed, and the first and last retention date (`YYYY-MM-DD`) of the
+/// datasets; a date is `None` when none of them had one.
+pub(crate) struct RemovedDatasets {
+    pub(crate) datasets: i64,
+    pub(crate) work_records: i64,
+    pub(crate) annotations: i64,
+    pub(crate) oldest_retain_until: Option<String>,
+    pub(crate) newest_retain_until: Option<String>,
+}
+
+/// Removes the datasets `datasets` of `tenant`, whose rows and whose jobs' rows this transaction
+/// holds, with everything under them, and marks the jobs that named them.
+pub(crate) async fn remove_datasets<S: AsRef<str> + Sync>(
+    tx: &mut PgConnection,
+    tenant: &str,
+    datasets: &[S],
+) -> Result<RemovedDatasets, sqlx::Error> {
+    let ids: Vec<&str> = datasets.iter().map(AsRef::as_ref).collect();
+    type Removed = (i64, i64, i64, Option<String>, Option<String>);
+    let (datasets, work_records, annotations, oldest, newest): Removed = sqlx::query_as(REMOVE_SQL)
+        .bind(tenant)
+        .bind(ids)
+        .fetch_one(tx)
+        .await?;
+    Ok(RemovedDatasets {
+        datasets,
+        work_records,
+        annotations,
+        oldest_retain_until: oldest,
+        newest_retain_until: newest,
+    })
+}
 
 /// What a pass did.
 #[doc(hidden)]
@@ -136,30 +169,25 @@ async fn remove_batch(pool: &PgPool, tenant: &str, limit: u32) -> Result<Batch, 
     if datasets.is_empty() {
         return Ok(batch);
     }
-    type Removed = (i64, i64, i64, Option<String>, Option<String>);
-    let (removed, work_records, annotations, oldest, newest): Removed = sqlx::query_as(REMOVE_SQL)
-        .bind(tenant)
-        .bind(&datasets)
-        .fetch_one(&mut *tx)
-        .await?;
+    let done = remove_datasets(&mut tx, tenant, &datasets).await?;
     // No row was removed only if there is no oldest date.
-    let (Some(oldest), Some(newest)) = (oldest, newest) else {
+    let (Some(oldest), Some(newest)) = (done.oldest_retain_until, done.newest_retain_until) else {
         return Ok(batch);
     };
     audit::retention_records_removed(
         &mut tx,
         tenant,
         &audit::RetentionRemoval {
-            datasets: removed,
-            work_records,
-            annotations,
+            datasets: done.datasets,
+            work_records: done.work_records,
+            annotations: done.annotations,
             oldest_retain_until: &oldest,
             newest_retain_until: &newest,
         },
     )
     .await?;
     tx.commit().await?;
-    batch.removed = u64::try_from(removed).unwrap_or(0);
+    batch.removed = u64::try_from(done.datasets).unwrap_or(0);
     Ok(batch)
 }
 

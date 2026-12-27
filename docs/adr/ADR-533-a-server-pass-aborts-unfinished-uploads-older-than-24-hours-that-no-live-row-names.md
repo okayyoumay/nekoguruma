@@ -1,7 +1,7 @@
 # ADR-533: A Server Pass Aborts Unfinished Uploads Older Than 24 Hours That No Live Row Names
 
 **Date:** 2026-12-12
-**Status:** Accepted
+**Status:** Accepted (item 2 amended by ADR-590: a `removing` row does not protect its key)
 **Affects:** design 14.3; `crates/server` (`uploads`, the server's task set), `crates/server/docs/ngr-server.md`; details ADR-493 item 8 and ADR-526's cleanup, uses ADR-492's listing
 
 ## Context

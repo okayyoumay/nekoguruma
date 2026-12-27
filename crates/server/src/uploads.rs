@@ -10,7 +10,9 @@
 //! number, for the other two an empty body), for begin the declared length (413), the bearer token
 //! (401 with `WWW-Authenticate: Bearer`), the agent's row (401 and the agent's tokens dropped when
 //! it is revoked or missing, 503, 500), the job or the upload (404), the request against the row
-//! (400 for a part outside the count, 409, and for begin 409 over [`MAX_UPLOADS`]), the object store (503, 500) and the answer.
+//! (400 for a part outside the count, 409, and for begin 409 over [`MAX_UPLOADS`]), the object
+//! store (503, 500) and the answer. A job whose details the retention pass has removed, and an
+//! upload it is removing, are 404 as unknown ones are (ADR-590).
 //!
 //! A request that carries `Ngr-Nonce` is judged for it after the shape and, for begin, the
 //! declared length (413), and before the token (400 for a nonce or a target the proof cannot
@@ -23,7 +25,9 @@
 //! replacement of an `open` row of the same agent and another declaration (`open` to `failed`,
 //! ADR-526) and the completion task's updates (`open` to `completing`, then one conditional write
 //! of the state the store's answer decides, ADR-493 items 6 and 19 to 21), whether a request or
-//! the completion pass started the task; the request handlers of the other routes only read.
+//! the completion pass started the task; the request handlers of the other routes only read. The
+//! retention pass of job details moves rows to `removing` and then deletes them
+//! ([`crate::job_retention`]).
 //!
 //! Before the final write of a `result` as `finished`, the task reads the object back and judges it
 //! for the dataset ingest; that write runs under the job's row lock and makes the job's dataset
@@ -86,7 +90,7 @@ pub const COMPLETE_PATH: &str = "/api/v1/agent/uploads/{uploadId}/complete";
 /// The largest body of these routes, in bytes; exactly this many pass.
 pub const MAX_BODY: usize = 4096;
 /// The most uploads a job's generation may start for one kind, the first and every replacement
-/// together, in any state (ADR-531). The begin that would start one more is refused with 409 and
+/// together, in any state but `removing` (ADR-531, ADR-590). The begin that would start one more is refused with 409 and
 /// starts nothing.
 pub const MAX_UPLOADS: u32 = 8;
 
@@ -351,6 +355,8 @@ enum Outcome {
     StoreUnavailable,
     DbUnavailable,
     Internal,
+    /// The retention pass removed the upload (ADR-590): answered as an unknown one.
+    Gone,
 }
 
 impl Outcome {
@@ -385,6 +391,7 @@ impl Outcome {
                 "The database is unavailable",
             ),
             Outcome::Internal => problem(StatusCode::INTERNAL_SERVER_ERROR, "The request failed"),
+            Outcome::Gone => not_found(),
         }
     }
 
@@ -395,6 +402,7 @@ impl Outcome {
             "finished" => Some(Outcome::Finished),
             "failed" => Some(Outcome::Failed),
             "open" => Some(Outcome::Open),
+            "removing" => Some(Outcome::Gone),
             _ => None,
         }
     }
@@ -574,8 +582,6 @@ enum CompletionWarning {
     Database,
     /// The object store failed to complete an upload.
     Store,
-    /// A row is gone.
-    RowGone,
     /// The pass could not read the rows.
     Read,
     /// A stored upload does not parse.
@@ -590,7 +596,6 @@ enum CompletionWarning {
 struct CompletionGates {
     database: Gate,
     store: Gate,
-    row_gone: Gate,
     read: Gate,
     unparsable: Gate,
     judge: Gate,
@@ -602,7 +607,6 @@ impl CompletionGates {
         match reason {
             CompletionWarning::Database => &self.database,
             CompletionWarning::Store => &self.store,
-            CompletionWarning::RowGone => &self.row_gone,
             CompletionWarning::Read => &self.read,
             CompletionWarning::Unparsable => &self.unparsable,
             CompletionWarning::Judge => &self.judge,
@@ -843,10 +847,7 @@ impl Completer {
     async fn state_outcome(&self, tenant: &str, id: &str) -> Result<Option<Outcome>, Outcome> {
         match row_state(&self.pool, tenant, id).await {
             Err(error) => Err(self.db_failure_outcome(&error)),
-            Ok(None) => {
-                self.warn(CompletionWarning::RowGone, "an upload's row is gone", "");
-                Err(Outcome::Internal)
-            }
+            Ok(None) => Ok(Some(Outcome::Gone)),
             Ok(Some(state)) => Ok(Outcome::of_state(&state)),
         }
     }
@@ -1170,7 +1171,7 @@ enum Verdict {
 }
 
 enum JobLookup {
-    /// No job of that ID belongs to the agent.
+    /// No job of that ID belongs to the agent, or the retention pass has removed its details.
     NoJob,
     /// The stored instruction does not decode.
     Undecodable,
@@ -1245,6 +1246,10 @@ async fn lookup_job(
     if instruction.ownership_generation != declared.generation {
         return Ok(JobLookup::OtherGeneration);
     }
+    // Before the store is called; the insert asks again under the job's row lock.
+    if job_removed(&mut tx, tenant, &declared.job_id, agent, JobLock::None).await? {
+        return Ok(JobLookup::NoJob);
+    }
     let row = declared_row(&mut tx, tenant, declared).await?;
     // A live row is answered whatever the request's state is now: a repeated begin of an upload
     // in flight must not meet a refusal or an expiry that came after it started (a row begun
@@ -1300,17 +1305,19 @@ async fn is_requested(
 }
 
 /// The SQL condition, as a string literal, for a `job_objects` row (named by `$alias`) that is
-/// live: any state but `failed`. The begin gate ([`live_row`]) and the delivery of a log request
-/// ([`crate::comm_log_requests`]) judge a stored object by it (ADR-397).
+/// live: any state but `failed` and `removing` (a row the retention pass is deleting, ADR-590).
+/// The begin gate ([`live_row`]), the delivery of a log request ([`crate::comm_log_requests`]) and
+/// the cleanup of unfinished uploads ([`crate::upload_cleanup`]) judge a stored object by it
+/// (ADR-397), as does the partial index `job_objects_live`.
 macro_rules! live_state {
     ($alias:literal) => {
-        concat!($alias, ".state <> 'failed'")
+        concat!($alias, ".state NOT IN ('failed','removing')")
     };
 }
 pub(crate) use live_state;
 
 /// The declared job, generation and kind as one statement reads them: how many uploads they have
-/// started (rows in any state) and the ID of the live row, if any.
+/// started (rows in any state but `removing`, which count no more) and the ID of the live row, if any.
 struct Slot {
     started: i64,
     live: Option<String>,
@@ -1329,7 +1336,8 @@ async fn slot_uploads(
 ) -> Result<Slot, sqlx::Error> {
     let generation = db::bigint(declared.generation)?;
     let (started, live): (i64, Option<String>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT count(*), (array_agg(id::text) FILTER (WHERE {}))[1] FROM job_objects \
+        "SELECT count(*) FILTER (WHERE state <> 'removing'), \
+             (array_agg(id::text) FILTER (WHERE {}))[1] FROM job_objects \
          WHERE tenant_id = $1::uuid AND job_id = $2::uuid AND generation = $3 AND kind = $4",
         live_state!("job_objects")
     )))
@@ -1358,7 +1366,7 @@ async fn declared_row(
     .await
 }
 
-/// The row that is not `failed` for the job, generation and kind.
+/// The live row ([`live_state!`]) of the job, generation and kind.
 async fn live_row(
     tx: &mut sqlx::PgConnection,
     tenant: &str,
@@ -1415,8 +1423,10 @@ enum InsertFailure {
     Commit(sqlx::Error),
 }
 
-/// Inserts the row as `open`. The conflict is the partial unique index's: a row that is not
-/// `failed` already holds the declaration, which `DO NOTHING` answers as no row, whatever the
+/// Inserts the row as `open`, unless the retention pass has removed the job's details (ADR-590):
+/// the job's row is held shared until the commit, so that the pass's batch waits for the insert or
+/// the insert sees its mark. The conflict is the partial unique index's: a live row already holds
+/// the declaration, which `DO NOTHING` answers as no row, whatever the
 /// concurrent transaction's progress (READ COMMITTED waits for it to end). `Some` is the new ID.
 async fn insert_row(
     pool: &PgPool,
@@ -1458,6 +1468,13 @@ async fn insert_statement(
     .execute(&mut *tx)
     .await
     .map_err(Statement)?;
+    // No object is admitted for a job that no later pass would visit.
+    if job_removed(&mut tx, tenant, &declared.job_id, agent, JobLock::Shared)
+        .await
+        .map_err(Statement)?
+    {
+        return Ok(Inserted::Removed);
+    }
     // A live row means the insert below meets it and changes nothing, and the request is
     // answered by that row (the same declaration's 200 among them), never by the cap.
     let slot = slot_uploads(&mut tx, tenant, declared)
@@ -1466,13 +1483,14 @@ async fn insert_statement(
     if slot.live.is_none() && slot.over_cap() {
         return Ok(Inserted::OverCap);
     }
-    let id: Option<(String,)> = sqlx::query_as(
+    let id: Option<(String,)> = sqlx::query_as(concat!(
         "INSERT INTO job_objects (tenant_id, id, job_id, generation, kind, agent_id, storage_key, \
              upload_id, part_bytes, size_bytes, digest, state) \
          VALUES ($1::uuid, gen_random_uuid(), $2::uuid, $3, $4, $5::uuid, $6, $7, $8, $9, $10, 'open') \
-         ON CONFLICT (tenant_id, job_id, generation, kind) WHERE state <> 'failed' DO NOTHING \
-         RETURNING id::text",
-    )
+         ON CONFLICT (tenant_id, job_id, generation, kind) WHERE ",
+        live_state!("job_objects"),
+        " DO NOTHING RETURNING id::text"
+    ))
     .bind(tenant)
     .bind(&declared.job_id)
     .bind(generation)
@@ -1498,6 +1516,42 @@ enum Inserted {
     Taken,
     /// The slot has started [`MAX_UPLOADS`] uploads: nothing was inserted.
     OverCap,
+    /// The retention pass has removed the job's details: nothing was inserted.
+    Removed,
+}
+
+/// Whether [`job_removed`] holds the job's row until the transaction ends.
+#[derive(Clone, Copy)]
+enum JobLock {
+    None,
+    Shared,
+}
+
+/// Whether the retention pass has removed the details of the agent's job (ADR-590); `true` for a
+/// job that is not there.
+async fn job_removed(
+    tx: &mut sqlx::PgConnection,
+    tenant: &str,
+    job: &str,
+    agent: &str,
+    lock: JobLock,
+) -> Result<bool, sqlx::Error> {
+    macro_rules! mark {
+        () => {
+            "SELECT details_removed_at IS NOT NULL FROM jobs WHERE tenant_id = $1::uuid \
+             AND id = $2::uuid AND agent_id = $3::uuid"
+        };
+    }
+    let removed: Option<bool> = sqlx::query_scalar(match lock {
+        JobLock::None => mark!(),
+        JobLock::Shared => concat!(mark!(), " FOR SHARE"),
+    })
+    .bind(tenant)
+    .bind(job)
+    .bind(agent)
+    .fetch_optional(tx)
+    .await?;
+    Ok(removed.unwrap_or(true))
 }
 
 /// The ID of the row that names `storage_key`, if one does.
@@ -1529,7 +1583,8 @@ async fn reread(
     declared_row(&mut tx, tenant, declared).await
 }
 
-/// The caller's row by its ID: `None` for an unknown ID and for another agent's or tenant's.
+/// The caller's row by its ID: `None` for an unknown ID, for another agent's or tenant's, and for
+/// a row the retention pass is deleting.
 async fn upload_row(
     pool: &PgPool,
     tenant: &str,
@@ -1540,7 +1595,7 @@ async fn upload_row(
     db::statement_timeouts(&mut tx).await?;
     let raw: Option<RawRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {ROW_COLUMNS} FROM job_objects WHERE tenant_id = $1::uuid AND id = $2::uuid \
-         AND agent_id = $3::uuid"
+         AND agent_id = $3::uuid AND state <> 'removing'"
     )))
     .bind(tenant)
     .bind(id)
@@ -1630,12 +1685,14 @@ async fn job_kind(pool: &PgPool, tenant: &str, job: &str) -> Result<Option<Strin
         .await
 }
 
-/// The state of a row by its ID, whoever owns it.
+/// The state of a row by its ID, whoever owns it; `None` for a row that is gone or that the
+/// retention pass is deleting.
 async fn row_state(pool: &PgPool, tenant: &str, id: &str) -> Result<Option<String>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     db::statement_timeouts(&mut tx).await?;
     let state: Option<(String,)> = sqlx::query_as(
-        "SELECT state FROM job_objects WHERE tenant_id = $1::uuid AND id = $2::uuid",
+        "SELECT state FROM job_objects WHERE tenant_id = $1::uuid AND id = $2::uuid \
+         AND state <> 'removing'",
     )
     .bind(tenant)
     .bind(id)
@@ -2079,6 +2136,11 @@ async fn insert_answer(
             abort(store, upload).await;
             over_cap()
         }
+        Ok(Inserted::Removed) => {
+            // The retention pass marked the job after this begin's lookup.
+            abort(store, upload).await;
+            problem(StatusCode::NOT_FOUND, "No such job")
+        }
         Ok(Inserted::Taken) => {
             // Another request inserted the declaration first: this upload is not used.
             abort(store, upload).await;
@@ -2303,13 +2365,13 @@ async fn status_answer(
             // on, or of an upload the store lost. The row is read once more: a row that is not
             // `open` any more is answered as it is now, and one that still is `open` is handed
             // to the completion task, which decides it (ADR-493 item 30).
-            Err(error @ (StoreError::NotFound | StoreError::AlreadyFinished)) => {
+            Err(StoreError::NotFound | StoreError::AlreadyFinished) => {
                 match upload_row(&u.pool, &caller.tenant, &caller.agent.0, &id).await {
                     Ok(Some(now)) if now.state != "open" => {
                         return json_answer(StatusCode::OK, &status_body(&now, &now.state));
                     }
                     Ok(Some(now)) => return hand_over(u, caller, &now, store).await,
-                    Ok(None) => return store_failure(u, &error),
+                    Ok(None) => return not_found(),
                     Err(error) => return db_failure(u, &error),
                 }
             }

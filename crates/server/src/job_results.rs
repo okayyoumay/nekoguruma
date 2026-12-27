@@ -6,9 +6,10 @@
 //! of `GET /api/v1/jobs/{jobId}` (ADR-567: the same 404 for every job the caller may not read),
 //! the job's finished result (404 `RESULT_NOT_AVAILABLE`), the recorded size (over
 //! [`MAX_RESULT_SIZE`], which begin refuses, 500), the object store (503), the reads that run at
-//! once (at most [`MAX_CONCURRENT`], else 503 with `Retry-After`), the object's read (500 when
-//! the store holds no finished object under the key, else 503) and its length and SHA-256
-//! against the row (500). Nothing is written.
+//! once (at most [`MAX_CONCURRENT`], else 503 with `Retry-After`), the object's read (when the
+//! store holds no finished object under the key, the row is read once more: 500 if it still names
+//! the object, else 404, for the retention pass deleted it, ADR-590; any other failure 503) and
+//! its length and SHA-256 against the row (500). Nothing is written.
 //!
 //! The result is the one of the ownership generation that the job's stored instruction names;
 //! the job's state plays no part. The whole object is read and verified before the first byte of
@@ -155,16 +156,23 @@ pub async fn read(
         Err(problem) => return problem.into_response(),
     };
     match lookup(results.pool(), &operator, &job_id).await {
-        Ok(Found::Result(object)) => serve(&results, &job_id, object).await,
+        Ok(Found::Result(object)) => serve(&results, &operator, &job_id, &object).await,
+        found => unfound(&results, &job_id, found),
+    }
+}
+
+/// The answer for a lookup that gives no result to read.
+fn unfound(results: &JobResults, job_id: &str, found: Result<Found, sqlx::Error>) -> Response {
+    match found {
         Ok(Found::NoSuchJob) => no_such_job().into_response(),
-        Ok(Found::NoResult) => Problem::with_code(
+        Ok(Found::Result(_) | Found::NoResult) => Problem::with_code(
             StatusCode::NOT_FOUND,
             "The job has no result",
             "RESULT_NOT_AVAILABLE",
         )
         .into_response(),
         Ok(Found::Undecodable) => {
-            results.damaged(&job_id, "the stored job instruction does not decode", "")
+            results.damaged(job_id, "the stored job instruction does not decode", "")
         }
         Err(error) => database_failure(
             &error,
@@ -190,12 +198,33 @@ impl AsRef<[u8]> for Held {
     }
 }
 
-/// Reads the object, checks it against its row and answers with it.
-async fn serve(results: &JobResults, job: &str, object: FinishedObject) -> Response {
+/// Reads the object, checks it against its row and answers with it. The retention pass may
+/// delete the object after the row was read (ADR-590), so an object the store does not hold has
+/// the row read once more: it is damage only if the row still names it.
+async fn serve(
+    results: &JobResults,
+    operator: &SessionOperator,
+    job: &str,
+    object: &FinishedObject,
+) -> Response {
     match results.read_verified(job, object, Vec::new(), b"").await {
         Ok(bytes) => json_bytes_response(bytes),
-        Err(refusal) => refusal,
+        Err(Unread::Refused(refusal)) => refusal,
+        Err(Unread::Gone(error)) => match lookup(results.pool(), operator, job).await {
+            Ok(Found::Result(now)) if now.storage_key == object.storage_key => {
+                results.not_held(job, &error)
+            }
+            found => unfound(results, job, found),
+        },
     }
+}
+
+/// Why [`JobResults::read_verified`] gave no bytes.
+pub(crate) enum Unread {
+    /// The store holds no finished object under the row's key.
+    Gone(StoreError),
+    /// The answer to give instead.
+    Refused(Response),
 }
 
 /// A 200 of JSON bytes that are partly or wholly the agent's: not cached, and a browser that opens
@@ -217,35 +246,40 @@ pub(crate) fn json_bytes_response(bytes: Bytes) -> Response {
 
 impl JobResults {
     /// The verified bytes of `object`, between `prefix` and `suffix`, which hold one of the
-    /// [`MAX_CONCURRENT`] slots until they are dropped. `Err` is the answer to give instead: 500
-    /// for what the server holds wrongly, 503 for the store or the slots.
+    /// [`MAX_CONCURRENT`] slots until they are dropped. `Err` is the answer to give instead (500
+    /// for what the server holds wrongly, 503 for the store or the slots), or an object that is
+    /// not in the store, which the caller judges.
     pub(crate) async fn read_verified(
         &self,
         job: &str,
-        object: FinishedObject,
+        object: &FinishedObject,
         prefix: Vec<u8>,
         suffix: &'static [u8],
-    ) -> Result<Bytes, Response> {
+    ) -> Result<Bytes, Unread> {
         let inner = &*self.0;
         if object.size > MAX_RESULT_SIZE {
-            return Err(self.damaged(
+            return Err(Unread::Refused(self.damaged(
                 job,
                 "the recorded result is too large to serve",
                 &format!("{} bytes", object.size),
-            ));
+            )));
         }
         let key = ObjectKey::parse(&object.storage_key).map_err(|error| {
-            self.damaged(
+            Unread::Refused(self.damaged(
                 job,
                 "the stored object key does not parse",
                 &error.to_string(),
-            )
+            ))
         })?;
         let Some(digest) = parse_sha256(&object.digest) else {
-            return Err(self.damaged(job, "the recorded digest does not parse", ""));
+            return Err(Unread::Refused(self.damaged(
+                job,
+                "the recorded digest does not parse",
+                "",
+            )));
         };
         let Some(store) = inner.store.as_deref() else {
-            return Err(store_unavailable());
+            return Err(Unread::Refused(store_unavailable()));
         };
         let Ok(slot) = Arc::clone(&inner.slots).try_acquire_owned() else {
             inner.warn(
@@ -262,19 +296,14 @@ impl JobResults {
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from(RETRY_AFTER_SECS));
-            return Err(response);
+            return Err(Unread::Refused(response));
         };
         let start = prefix.len();
         let mut bytes = read_whole(store, &key, object.size, prefix, suffix.len())
             .await
             .map_err(|error| match error {
-                // The row says the object is finished, so no later request can find it either.
                 ReadWholeError::Get(error @ (StoreError::NotFound | StoreError::NotFinished)) => {
-                    self.damaged(
-                        job,
-                        "the store does not hold the recorded result",
-                        &error.to_string(),
-                    )
+                    Unread::Gone(error)
                 }
                 ReadWholeError::Get(error) => {
                     // The store's messages are fixed text: no key or URL.
@@ -284,7 +313,7 @@ impl JobResults {
                         "the object store failed",
                         &error.to_string(),
                     );
-                    store_error_response(&error)
+                    Unread::Refused(store_error_response(&error))
                 }
                 ReadWholeError::Read(error) => {
                     inner.warn(
@@ -293,13 +322,15 @@ impl JobResults {
                         "the object could not be read to its end",
                         &error.to_string(),
                     );
-                    store_unavailable()
+                    Unread::Refused(store_unavailable())
                 }
-                error @ (ReadWholeError::Length { .. } | ReadWholeError::Size(_)) => self.damaged(
-                    job,
-                    "the stored result does not match its record",
-                    &error.to_string(),
-                ),
+                error @ (ReadWholeError::Length { .. } | ReadWholeError::Size(_)) => {
+                    Unread::Refused(self.damaged(
+                        job,
+                        "the stored result does not match its record",
+                        &error.to_string(),
+                    ))
+                }
             })?;
         // Hashing up to 64 MiB is CPU work: off the runtime's threads.
         // The slot goes with the buffer: a request dropped meanwhile does not free it while the
@@ -311,16 +342,25 @@ impl JobResults {
         })
         .await;
         let (held, matches) = hashed.map_err(|error| {
-            self.damaged(job, "the result could not be hashed", &error.to_string())
+            Unread::Refused(self.damaged(job, "the result could not be hashed", &error.to_string()))
         })?;
         if !matches {
-            return Err(self.damaged(
+            return Err(Unread::Refused(self.damaged(
                 job,
                 "the stored result does not match its record",
                 "the SHA-256 differs",
-            ));
+            )));
         }
         Ok(Bytes::from_owner(held))
+    }
+
+    /// The answer for an object that a row still names and the store does not hold: 500.
+    pub(crate) fn not_held(&self, job: &str, error: &StoreError) -> Response {
+        self.damaged(
+            job,
+            "the store does not hold the recorded result",
+            &error.to_string(),
+        )
     }
 
     /// The answer for a stored value that cannot be right: 500, with the cause in the log.

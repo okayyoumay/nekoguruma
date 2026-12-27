@@ -21,7 +21,7 @@ pub const PERIOD: Duration = Duration::from_secs(60 * 60);
 /// The most records one transaction removes or marks.
 pub const LIMIT: u32 = 1000;
 /// A failed batch is logged at most this often.
-const LOG_EVERY: Duration = Duration::from_secs(60);
+pub(crate) const LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// When a pass's task passes and how much a transaction removes. Tests shorten the period, lower
 /// the limit and count the passes.

@@ -279,7 +279,9 @@ paths:
 
         The server reads the whole object and checks its length and SHA-256 against what the
         agent declared before it sends any of it. An object that does not match, one the object
-        store no longer holds, or one recorded as over 64 MiB, is **500**. At most two results are held in memory at once; a further request is
+        store no longer holds while the job's row still names it, or one recorded as over 64 MiB, is
+        **500**; once the retention pass has removed the job's objects (ADR-590), the answer is **404**
+        `RESULT_NOT_AVAILABLE`. At most two results are held in memory at once; a further request is
         **503** with `Retry-After`. Reading writes nothing and makes no audit record.
 
         Like every operator route on the local deployment it needs a live session, as `GET /v1/me`
@@ -538,8 +540,9 @@ paths:
         `failed` when only failed attempts exist, otherwise the live object's state (`open`,
         `completing` or `finished`, the last being a stored log). The `request` is the request row
         of that generation, or null. `requestable` says whether `POST` would accept the job: the
-        job's agent is not revoked and still lists the caller among its allowed operators, the agent acknowledged its delivery and the job has ended, by
-        its times and not by the name of its state. A job that is not `requestable` is listed all
+        job's agent is not revoked and still lists the caller among its allowed operators, the agent acknowledged its delivery, the job has ended, by
+        its times and not by the name of its state, and the retention pass has not removed the job's
+        details (ADR-590). A job that is not `requestable` is listed all
         the same, so that a client can see which of the jobs stops the request. `period` runs from
         the earliest creation to the latest end of the listed jobs; `to` is null while any of them
         has not ended.
@@ -611,7 +614,9 @@ paths:
         tenant or was created by another operator, which outranks every other refusal); a stored
         instruction that does not decode is **500**; a job whose agent is revoked, or whose agent no longer lists the caller among its allowed operators, is **403** (the same document as the missing role's), judged with the agents' rows held until the commit; a job
         the agent never acknowledged is **422** with the `code` `JOB_NOT_DELIVERED`, then a job
-        that has not ended is **422** with `JOB_NOT_ENDED`; and a `scopeDigest` that is not the
+        that has not ended is **422** with `JOB_NOT_ENDED`, then a job whose details the retention
+        pass has removed is **422** with `JOB_RETENTION_PASSED` (ADR-590, judged with the jobs' rows
+        held until the commit); and a `scopeDigest` that is not the
         digest of the named jobs as they are now (another job set, or a job that ended or was
         otherwise changed since it was shown) is **409** with the `code` `SCOPE_CHANGED`, which
         repeats neither the digest nor any job. When jobs differ, the answer is the first class in
@@ -669,7 +674,7 @@ paths:
               schema: { $ref: '#/components/schemas/Problem' }
         '413': { $ref: '#/components/responses/Problem' }
         '422':
-          description: A job was never acknowledged by its agent (`code` `JOB_NOT_DELIVERED`) or has not ended (`code` `JOB_NOT_ENDED`); nothing was written
+          description: A job was never acknowledged by its agent (`code` `JOB_NOT_DELIVERED`), has not ended (`code` `JOB_NOT_ENDED`) or is past its retention date and its details are removed (`code` `JOB_RETENTION_PASSED`); nothing was written
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -1162,7 +1167,8 @@ paths:
         names another ownership generation than the one declared is **404**, in any state of
         the job, and so is a `commLog` for a job and generation that no operator has requested
         from this agent (a request in any state but `refused`; ADR-508), whose
-        begin starts nothing in the store; a length over 4 GiB, or for a `result` over 64 MiB
+        begin starts nothing in the store, and a job whose details the retention pass has removed
+        (ADR-590), judged with the job's row held while the row is written; a length over 4 GiB, or for a `result` over 64 MiB
         (67108864 bytes, ADR-571), is **413**. A length written
         with a fraction or an exponent is judged as a double: an integral value of 2^64 or more
         (`18446744073709551616`, `1e30`) is over the limit (**413**), any other (`1.5`, `5e9`, a
@@ -1177,7 +1183,7 @@ paths:
         declaration is **503** (repeat later). **409** is only for a `finished` row of another
         declaration, for another agent's row, and for a begin that would start an upload (a new
         row or a replacement) when the job, generation and kind have already started 8 uploads,
-        counted in every state (ADR-531); that refusal starts nothing and leaves an `open` row
+        counted in every state but the retention pass's `removing` (ADR-531, ADR-590); that refusal starts nothing and leaves an `open` row
         as it is. The loser of two concurrent begins with
         different declarations is **503**, or **409** when the winner's row has
         finished meanwhile. An outage of the object server makes a replacement
@@ -2065,8 +2071,9 @@ paths:
         a dataset of no job, another tenant's dataset and a caller who cannot read the job.
 
         The server reads the whole object and checks its length and SHA-256 before it sends any
-        of it: an object that does not match, or that the object store no longer holds, is
-        **500**. It shares the slots of the job result's reads: at most two results are held in
+        of it: an object that does not match, or that the object store no longer holds while its row still
+        names it, is **500**; a dataset the retention pass removed with its object is **404**
+        (ADR-590). It shares the slots of the job result's reads: at most two results are held in
         memory at once, and a further request is **503** with `Retry-After`. Reading writes
         nothing and makes no audit record.
 
@@ -2895,6 +2902,7 @@ components:
             - SCOPE_CHANGED
             - JOB_NOT_DELIVERED
             - JOB_NOT_ENDED
+            - JOB_RETENTION_PASSED
 
     JobRequest:
       type: object
@@ -2988,7 +2996,16 @@ components:
           description: |
             When the server removed the job's dataset because its retention date had passed
             (ADR-588), with its work records and annotations. No dataset is made for the job
-            again. The job's result stays readable at `GET /v1/jobs/{jobId}/result`.
+            again. The job's result stays readable at `GET /v1/jobs/{jobId}/result` until the job's
+            own retention pass removes it (ADR-590).
+        retainUntil:
+          type: string
+          format: date
+          description: |
+            The last UTC day the job's result is kept (ADR-587). From the next day the retention
+            passes remove its dataset, failure detail, events, stored objects and log requests
+            (ADR-589, ADR-590). Absent while the job has not ended or no `jobResult` period is set, and
+            once the retention pass has removed the job's details.
         datasetError:
           type: string
           enum: [malformed, unknownSchemaVersion]
@@ -3197,6 +3214,10 @@ components:
             agent: { type: [string, 'null'] }
         clockOffsetMillis: { type: [integer, 'null'] }
         capturedAt: { type: string, format: date-time, description: The server's time of the job's end }
+        retainUntil:
+          type: string
+          format: date
+          description: The last UTC day the dataset is kept (ADR-588); absent when it has no date
         values:
           type: object
           description: For `procedure`, the run's final state as the agent uploaded it

@@ -1,7 +1,7 @@
 # ADR-531: A Job's Generation Starts at Most 8 Uploads of a Kind
 
 **Date:** 2026-12-11
-**Status:** Accepted
+**Status:** Accepted (item 1 amended by ADR-590: a `removing` row is not counted)
 **Affects:** design 14.3; `crates/server` (`uploads.rs` begin), `db/migrations/0019_job_objects_slot.sql`, `db/README.md`, `api/openapi.yaml`, `crates/agent` (`uploader::routes` docs, `docs/ngr-agent.md`); amends ADR-526 items 1 and 3
 
 ## Context

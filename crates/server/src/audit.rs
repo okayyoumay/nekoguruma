@@ -184,12 +184,19 @@ pub(crate) struct JobDetailsRemoval<'a> {
     /// The events removed by the date of their receipt.
     pub(crate) events_without_job: i64,
     pub(crate) failure_details: i64,
+    /// The stored objects handed to the sweep.
+    pub(crate) objects: i64,
+    pub(crate) comm_log_requests: i64,
+    pub(crate) datasets: i64,
+    /// The work records and annotations removed with those datasets.
+    pub(crate) work_records: i64,
+    pub(crate) annotations: i64,
     pub(crate) oldest_retain_until: &'a str,
     pub(crate) newest_retain_until: &'a str,
 }
 
-/// Writes the `retentionJobDetailsRemoved` row of the events and failure details that this
-/// transaction removed because their retention date had passed (design 4.3, ADR-589). No
+/// Writes the `retentionJobDetailsRemoved` row of what this transaction removed of jobs, or of
+/// events, because their retention date had passed (design 4.3, ADR-589, ADR-590). No
 /// operator acted, and the row is not of one job: it has no operator, agent, job or VIN, and no
 /// ID in its detail.
 pub(crate) async fn retention_job_details_removed(
@@ -202,7 +209,9 @@ pub(crate) async fn retention_job_details_removed(
          VALUES ($1::uuid, 'retentionJobDetailsRemoved', \
                  jsonb_build_object('events', $2::bigint, 'eventsWithoutJob', $3::bigint, \
                      'failureDetails', $4::bigint, 'oldestRetainUntil', $5::text, \
-                     'newestRetainUntil', $6::text))",
+                     'newestRetainUntil', $6::text, 'objects', $7::bigint, \
+                     'commLogRequests', $8::bigint, 'datasets', $9::bigint, \
+                     'workRecords', $10::bigint, 'annotations', $11::bigint))",
     )
     .bind(tenant_id)
     .bind(removal.events)
@@ -210,6 +219,11 @@ pub(crate) async fn retention_job_details_removed(
     .bind(removal.failure_details)
     .bind(removal.oldest_retain_until)
     .bind(removal.newest_retain_until)
+    .bind(removal.objects)
+    .bind(removal.comm_log_requests)
+    .bind(removal.datasets)
+    .bind(removal.work_records)
+    .bind(removal.annotations)
     .execute(tx)
     .await?;
     Ok(())

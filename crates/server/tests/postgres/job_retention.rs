@@ -8,24 +8,36 @@
 //! that one of its statements needs: the audit table (the batch has removed and not committed) or
 //! an event's row (the delete waits for it).
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use server::job_retention::{BOUND_SQL, DATE_SQL, Report, remove_expired};
+use server::Server;
+use server::config::Http;
+use server::job_retention::{
+    BOUND_SQL, DATE_SQL, Report, SweepCursor, remove_expired, remove_expired_from,
+};
+use server::storage::{MultipartStore, ObjectKey, StoreError};
+use server::uploads::{Backend, MAX_UPLOADS, PART_BYTES, Pause};
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::agent_events::{frame_of, own_job, read_ack, say, send};
+use crate::comm_log_uploads::who;
 use crate::control::{Client, open, token};
 use crate::dataset_retention::{
     dataset, hold, hold_audit_log, server_with, task, until_at_least, zoned_pool,
 };
+use crate::datasets::{dataset_path, good, job_document};
 use crate::job_queue::{LONG, settings};
-use crate::job_read::{OTHER_TENANT, exec, other_tenant};
+use crate::job_read::{OTHER_TENANT, allow, exec, other_tenant, path, read as read_job};
+use crate::job_result::{get as web_get, reader, upload};
 use crate::jobs::wait_for_lock;
 use crate::redeem::capture;
 use crate::retention_settings::{admin_of, delete_setting, set_months};
+use crate::serving::Running;
 use crate::session::Up;
+use crate::uploads::{Fail, Fx, With, decl, problem, sha_of};
 
 /// The statements a pass can wait in, and the writers that wait for it.
 const AUDIT: &str = "INSERT INTO audit_log";
@@ -34,6 +46,9 @@ const SHARED_LOCK: &str = "SELECT pg_advisory_xact_lock_shared(";
 const CHANGE_LOCK: &str = "SELECT pg_advisory_xact_lock(";
 /// The lock an event store takes of the job its report names.
 const JOB_LOCK: &str = "SELECT state, finished_at IS NOT NULL";
+
+/// The unlocked and the locked read of a job's mark.
+const MARK_READ: &str = "SELECT details_removed_at IS NOT NULL FROM jobs";
 
 const MONTHS: u32 = 48;
 /// A job ID no tenant has a row of.
@@ -45,7 +60,7 @@ fn report(jobs: u64, events: u64, events_without_job: u64, failure_details: u64)
         events,
         events_without_job,
         failure_details,
-        failed_tenants: 0,
+        ..NOTHING
     }
 }
 
@@ -54,8 +69,48 @@ const NOTHING: Report = Report {
     events: 0,
     events_without_job: 0,
     failure_details: 0,
+    objects: 0,
+    comm_log_requests: 0,
+    datasets: 0,
+    swept: 0,
+    sweep_failures: 0,
     failed_tenants: 0,
 };
+
+/// Ends the job (keeping its state if it has ended) so that its date is `days` from today.
+fn redate_sql(job: &str, days: i32) -> String {
+    let finished = format!(
+        "((((now() AT TIME ZONE 'UTC')::date + {days}) - interval '{MONTHS} months') \
+          + interval '12 hours') AT TIME ZONE 'UTC'"
+    );
+    format!(
+        "UPDATE jobs SET state = CASE WHEN finished_at IS NULL THEN 'failed' ELSE state END, \
+             finished_at = {finished}, \
+             retain_until = (now() AT TIME ZONE 'UTC')::date + {days} \
+         WHERE id = '{job}'"
+    )
+}
+
+/// Gives the job's tenant the setting, if it has none, and [`redate_sql`]s the job.
+pub(crate) async fn due(fx: &Fx, job: &str, days: i32) {
+    exec(
+        &fx.u,
+        format!(
+            "INSERT INTO retention_settings (tenant_id, kind, months) \
+             SELECT tenant_id, 'jobResult', {MONTHS} FROM jobs WHERE id = '{job}' \
+             ON CONFLICT DO NOTHING; {}",
+            redate_sql(job, days)
+        ),
+    )
+    .await;
+}
+
+/// One pass over the fixture's database and store.
+async fn swept_pass(fx: &Fx, limit: u32) -> Report {
+    remove_expired(&fx.u.w.pool, Some(&*fx.wrap), limit)
+        .await
+        .unwrap()
+}
 
 struct Lab {
     u: Up,
@@ -100,7 +155,7 @@ impl Lab {
     }
 
     async fn run(&self, limit: u32) -> Report {
-        remove_expired(self.pool(), limit).await.unwrap()
+        remove_expired(self.pool(), None, limit).await.unwrap()
     }
 
     /// The database's UTC date `days` from today.
@@ -116,19 +171,9 @@ impl Lab {
         own_job(&self.u, &self.u.id, true).await
     }
 
-    /// Ends the job (keeping its state if it has ended) so that its date is `days` from today.
+    /// [`redate_sql`] on the lab's database.
     async fn redate(&self, job: &str, days: i32) {
-        let finished = format!(
-            "((((now() AT TIME ZONE 'UTC')::date + {days}) - interval '{MONTHS} months') \
-              + interval '12 hours') AT TIME ZONE 'UTC'"
-        );
-        self.exec(format!(
-            "UPDATE jobs SET state = CASE WHEN finished_at IS NULL THEN 'failed' ELSE state END, \
-                 finished_at = {finished}, \
-                 retain_until = (now() AT TIME ZONE 'UTC')::date + {days} \
-             WHERE id = '{job}'"
-        ))
-        .await;
+        self.exec(redate_sql(job, days)).await;
     }
 
     /// An ended job dated `days` from today, with a failure detail.
@@ -227,6 +272,11 @@ fn removal(events: u64, without_job: u64, details: u64, oldest: &str, newest: &s
         "failureDetails": details,
         "oldestRetainUntil": oldest,
         "newestRetainUntil": newest,
+        "objects": 0,
+        "commLogRequests": 0,
+        "datasets": 0,
+        "workRecords": 0,
+        "annotations": 0,
     })
 }
 
@@ -252,7 +302,7 @@ async fn details_are_removed_from_the_day_after_the_date_in_every_session_time_z
         let due = lab.event(None, 0).await;
         let pool = zoned_pool(lab.pool(), zone).await;
 
-        let done = remove_expired(&pool, 10).await.unwrap();
+        let done = remove_expired(&pool, None, 10).await.unwrap();
         pool.close().await;
 
         assert_eq!(done, report(2, 2, 1, 2), "{zone}");
@@ -872,6 +922,7 @@ async fn a_failed_batch_is_undone_whole_and_ends_only_its_tenants_part() {
         events_without_job: 0,
         failure_details,
         failed_tenants,
+        ..NOTHING
     };
 
     // The other tenant's copy of the first job fails; this tenant's second batch does too, and
@@ -925,7 +976,8 @@ async fn a_failed_receipt_batch_leaves_the_job_batches() {
 }
 
 // The dataset pass and this one, on one job: the one that comes second leaves the job without
-// waiting and takes it later, and both marks are set.
+// waiting. This pass takes a job's dataset with the rest; behind the dataset pass it takes the job
+// later. Both marks are set either way.
 #[tokio::test]
 async fn the_dataset_pass_and_this_one_leave_each_others_job() {
     for datasets_first in [false, true] {
@@ -949,7 +1001,7 @@ async fn the_dataset_pass_and_this_one_leave_each_others_job() {
                 .unwrap()
                 .datasets
         };
-        let jobs = async || remove_expired(pool, 10).await.unwrap().jobs;
+        let jobs = async || remove_expired(pool, None, 10).await.unwrap().jobs;
         let held = hold_audit_log(pool).await;
         if datasets_first {
             let (first, ()) = tokio::join!(datasets(), async {
@@ -964,7 +1016,8 @@ async fn the_dataset_pass_and_this_one_leave_each_others_job() {
                 assert_eq!(datasets().await, 0);
                 held.commit().await.unwrap();
             });
-            assert_eq!((first, datasets().await), (1, 1));
+            // The job's batch took the dataset with the rest.
+            assert_eq!((first, datasets().await), (1, 0));
         }
         assert_eq!(
             lab.u
@@ -1065,4 +1118,639 @@ async fn a_stop_during_a_batch_rolls_it_back() {
     // The pass the stop cut off is not counted as a failure.
     assert_eq!(failures.load(Ordering::Relaxed), 0);
     lab.finish().await;
+}
+
+/// The store keys of the job's rows, joined.
+async fn keys_of(fx: &Fx, job: &str) -> Vec<ObjectKey> {
+    fx.sql(&format!(
+        "SELECT coalesce(string_agg(storage_key, ','), '') FROM job_objects WHERE job_id = '{job}'"
+    ))
+    .await
+    .split(',')
+    .filter(|key| !key.is_empty())
+    .map(|key| ObjectKey::parse(key).unwrap())
+    .collect()
+}
+
+/// `objects|requests|datasets` of the job, the objects by state.
+async fn held_of(fx: &Fx, job: &str) -> String {
+    fx.sql(&format!(
+        "SELECT concat_ws('|', \
+             (SELECT coalesce(string_agg(state, ',' ORDER BY state), '-') FROM job_objects \
+              WHERE job_id = '{job}'), \
+             (SELECT count(*) FROM comm_log_requests WHERE job_id = '{job}'), \
+             (SELECT count(*) FROM datasets WHERE job_id = '{job}'))"
+    ))
+    .await
+}
+
+// A due job's objects, in the database and in the store, its log requests and its dataset go with
+// its events; another job keeps all of its own. What was removed reads as absent.
+#[tokio::test]
+async fn a_due_jobs_objects_requests_and_dataset_are_removed_with_the_rest() {
+    let mut lab = crate::datasets::Lab::new().await;
+    let rita = reader(&lab.fx).await;
+    let gone = lab.job().await;
+    let kept = lab.job().await;
+    for job in [&gone, &kept] {
+        upload(&lab.fx, job, "result", &good()).await;
+        lab.report(job, "completed").await;
+        lab.fx
+            .comm_log_request(job, 1, &lab.fx.u.id, "accepted")
+            .await;
+        upload(&lab.fx, job, "commLog", b"log").await;
+    }
+    lab.fx
+        .row(&gone, 2, "result", 10, "failed", PART_BYTES)
+        .await;
+    let dataset = lab.dataset(&gone).await;
+    due(&lab.fx, &gone, -1).await;
+    due(&lab.fx, &kept, 1).await;
+    let (gone_keys, kept_keys) = (keys_of(&lab.fx, &gone).await, keys_of(&lab.fx, &kept).await);
+    assert_eq!((gone_keys.len(), kept_keys.len()), (3, 2));
+
+    assert_eq!(
+        swept_pass(&lab.fx, 10).await,
+        Report {
+            jobs: 1,
+            events: 1,
+            objects: 3,
+            comm_log_requests: 1,
+            datasets: 1,
+            swept: 3,
+            ..NOTHING
+        }
+    );
+
+    assert_eq!(held_of(&lab.fx, &gone).await, "-|0|0");
+    assert_eq!(held_of(&lab.fx, &kept).await, "finished,finished|1|1");
+    for key in &gone_keys {
+        let got = lab.fx.wrap.get(key).await.map(|body| body.length);
+        assert!(matches!(got, Err(StoreError::NotFound)), "{got:?}");
+    }
+    for key in &kept_keys {
+        lab.fx.wrap.get(key).await.map(|body| body.length).unwrap();
+    }
+    assert_eq!(
+        lab.fx
+            .sql(&format!(
+                "SELECT concat_ws('|', dataset_id IS NULL, dataset_removed_at IS NOT NULL, \
+                     details_removed_at IS NOT NULL) FROM jobs WHERE id = '{gone}'"
+            ))
+            .await,
+        "t|t|t"
+    );
+    let audit = lab
+        .fx
+        .sql("SELECT detail::text FROM audit_log WHERE action = 'retentionJobDetailsRemoved'")
+        .await;
+    let audit: Value = serde_json::from_str(&audit).unwrap();
+    for (member, count) in [
+        ("events", 1),
+        ("objects", 3),
+        ("commLogRequests", 1),
+        ("datasets", 1),
+        ("workRecords", 0),
+        ("annotations", 0),
+    ] {
+        assert_eq!(audit[member], count, "{member}: {audit}");
+    }
+
+    let cookie = Some(rita.cookie.as_str());
+    let r = web_get(&lab.fx, &format!("{}/result", path(&gone)), cookie).await;
+    assert_eq!(r.status, 404, "{} {}", r.head, r.body);
+    assert!(r.body.contains("RESULT_NOT_AVAILABLE"), "{}", r.body);
+    let r = web_get(&lab.fx, &dataset_path(&dataset), cookie).await;
+    assert_eq!(r.status, 404, "{} {}", r.head, r.body);
+    let document = job_document(&lab.fx, &rita, &gone).await;
+    assert!(document.get("retainUntil").is_none(), "{document}");
+    assert!(document.get("datasetId").is_none(), "{document}");
+    assert!(document.get("datasetRemovedAt").is_some(), "{document}");
+
+    assert_eq!(swept_pass(&lab.fx, 10).await, NOTHING);
+    lab.finish().await;
+}
+
+// The rows are marked before the store is called: without a store, and while the store fails, they
+// stay and read as absent, and a later pass removes them, with or without a setting. A store that
+// keeps failing ends the pass's sweeping after three, and a key that does not parse is left.
+#[tokio::test]
+async fn an_object_not_yet_deleted_keeps_its_row_until_a_later_pass_deletes_it() {
+    let (log, _guard) = capture();
+    let fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    for generation in 1..=5 {
+        fx.row(&job, generation, "result", 10, "finished", PART_BYTES)
+            .await;
+    }
+    due(&fx, &job, -1).await;
+
+    // As after a stop between the batch's commit and the first store call.
+    let done = remove_expired(&fx.u.w.pool, None, 10).await.unwrap();
+    assert_eq!(
+        done,
+        Report {
+            jobs: 1,
+            objects: 5,
+            ..NOTHING
+        }
+    );
+    let rows = "removing,removing,removing,removing,removing|0|0";
+    assert_eq!(held_of(&fx, &job).await, rows);
+    exec(&fx.u, "DELETE FROM retention_settings".to_owned()).await;
+
+    let keys = keys_of(&fx, &job).await;
+    fx.wrap.fail_delete(Some(Fail::Io));
+    let failed = Report {
+        sweep_failures: 3,
+        ..NOTHING
+    };
+    assert_eq!(swept_pass(&fx, 10).await, failed);
+    assert_eq!(fx.wrap.deleted().len(), 3);
+    assert_eq!(held_of(&fx, &job).await, rows);
+    let text = log.text();
+    assert!(text.contains("was not deleted"), "{text}");
+    assert!(
+        keys.iter().all(|key| !text.contains(key.as_str())),
+        "{text}"
+    );
+
+    fx.wrap.fail_delete(None);
+    exec(
+        &fx.u,
+        "UPDATE job_objects SET storage_key = repeat('x', 36) WHERE generation = 1".to_owned(),
+    )
+    .await;
+    let done = swept_pass(&fx, 10).await;
+    assert_eq!(
+        done,
+        Report {
+            swept: 4,
+            sweep_failures: 1,
+            ..NOTHING
+        }
+    );
+    assert_eq!(held_of(&fx, &job).await, "removing|0|0");
+
+    // More rows than one read of the sweep takes.
+    exec(
+        &fx.u,
+        format!(
+            "INSERT INTO job_objects (tenant_id, id, job_id, generation, kind, agent_id, \
+                 storage_key, upload_id, part_bytes, size_bytes, digest, state) \
+             SELECT tenant_id, gen_random_uuid(), id, n, 'result', agent_id, \
+                 gen_random_uuid()::text, 'u', 1, 1, repeat('ab', 32), 'removing' \
+             FROM jobs, generate_series(10, 1210) n WHERE id = '{job}'"
+        ),
+    )
+    .await;
+    let done = swept_pass(&fx, 10).await;
+    assert_eq!((done.swept, done.sweep_failures), (1201, 1));
+    fx.finish().await;
+}
+
+// An upload begun more than a day ago and never completed is given up with the job; a younger one,
+// and one being completed however old, hold their job back, which does not keep the pass from the
+// jobs behind it.
+#[tokio::test]
+async fn an_unfinished_upload_holds_its_job_back_until_it_is_a_day_old() {
+    let fx = Fx::new(With::Fake).await;
+    let mut jobs = Vec::new();
+    for (days, state, hours) in [
+        (-9, "open", 23),
+        (-8, "completing", 720),
+        (-7, "open", 25),
+        (-6, "finished", 0),
+    ] {
+        let job = fx.job().await;
+        let id = fx.row(&job, 1, "result", 10, state, PART_BYTES).await;
+        exec(
+            &fx.u,
+            format!(
+                "UPDATE job_objects SET created_at = now() - interval '{hours} hours' \
+                 WHERE id = '{id}'"
+            ),
+        )
+        .await;
+        due(&fx, &job, days).await;
+        jobs.push(job);
+    }
+
+    let done = swept_pass(&fx, 3).await;
+    assert_eq!(
+        done,
+        Report {
+            jobs: 2,
+            objects: 2,
+            swept: 2,
+            ..NOTHING
+        }
+    );
+    for (job, held) in jobs
+        .iter()
+        .zip(["open|0|0", "completing|0|0", "-|0|0", "-|0|0"])
+    {
+        assert_eq!(held_of(&fx, job).await, held);
+    }
+    fx.finish().await;
+}
+
+// No upload is admitted for a marked job, and one is again once a report has cleared the mark.
+#[tokio::test]
+async fn a_begin_for_a_marked_job_is_refused_until_the_mark_is_cleared() {
+    let fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    due(&fx, &job, -1).await;
+    assert_eq!(swept_pass(&fx, 10).await.jobs, 1);
+    let body = decl(&job, 1, "result", 3, &sha_of(b"abc"));
+
+    let r = fx.begin(&body).await;
+    problem(&r, 404, "marked");
+    assert_eq!(fx.wrap.calls()[0], 0, "the store was not called");
+
+    exec(
+        &fx.u,
+        format!("UPDATE jobs SET details_removed_at = NULL WHERE id = '{job}'"),
+    )
+    .await;
+    let r = fx.begin(&body).await;
+    assert_eq!(r.status, 201, "{} {}", r.head, r.body);
+    fx.finish().await;
+}
+
+// A begin that looked at the job before the pass marked it waits for the pass at its insert, adds
+// no row and aborts its upload.
+#[tokio::test]
+async fn a_begin_that_meets_the_pass_adds_nothing_to_the_marked_job() {
+    let fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    due(&fx, &job, -1).await;
+    exec(
+        &fx.u,
+        format!("UPDATE jobs SET failure_detail = 'cable' WHERE id = '{job}'"),
+    )
+    .await;
+    let body = decl(&job, 1, "result", 3, &sha_of(b"abc"));
+
+    let held = hold_audit_log(&fx.u.w.pool).await;
+    let (done, r) = tokio::join!(swept_pass(&fx, 10), async {
+        wait_for_lock(&fx.u.w, AUDIT).await;
+        let (r, ()) = tokio::join!(fx.begin(&body), async {
+            wait_for_lock(&fx.u.w, MARK_READ).await;
+            held.commit().await.unwrap();
+        });
+        r
+    });
+
+    assert_eq!(done.jobs, 1);
+    problem(&r, 404, "marked meanwhile");
+    assert_eq!(held_of(&fx, &job).await, "-|0|0");
+    assert_eq!(fx.wrap.issued().len(), 1);
+    assert_eq!(fx.wrap.deleted(), fx.wrap.issued());
+    fx.finish().await;
+}
+
+// An upload the pass takes while a request to complete it is on its way is answered as unknown,
+// without a call of the store, as are the routes that read its row.
+#[tokio::test]
+async fn an_upload_being_removed_is_unknown_to_its_agent() {
+    let pause = Pause::new();
+    let fx = Fx::tuned(With::Fake, |backend| backend.with_pause(Arc::clone(&pause))).await;
+    let job = fx.job().await;
+    let id = fx.row(&job, 1, "result", 10, "open", PART_BYTES).await;
+
+    let (r, ()) = tokio::join!(fx.complete(&id), async {
+        pause.entered().await;
+        exec(
+            &fx.u,
+            "UPDATE job_objects SET state = 'removing'".to_owned(),
+        )
+        .await;
+        pause.release();
+    });
+
+    problem(&r, 404, "complete across the removal");
+    for r in [fx.complete(&id).await, fx.part(&id, "1").await] {
+        problem(&r, 404, "a removing row");
+    }
+    assert_eq!(fx.wrap.completes(), 0);
+    fx.finish().await;
+}
+
+// A read that found the row before the pass removed it, and the store after, answers as for what
+// was never there.
+#[tokio::test]
+async fn a_read_that_straddles_the_removal_is_404() {
+    let mut lab = crate::datasets::Lab::new().await;
+    let rita = reader(&lab.fx).await;
+    let cookie = Some(rita.cookie.as_str());
+    for read_dataset in [false, true] {
+        let job = lab.job().await;
+        upload(&lab.fx, &job, "result", &good()).await;
+        lab.report(&job, "completed").await;
+        let target = if read_dataset {
+            dataset_path(&lab.dataset(&job).await)
+        } else {
+            format!("{}/result", path(&job))
+        };
+        due(&lab.fx, &job, -1).await;
+        let hold = lab.fx.wrap.hold_gets();
+
+        let (r, ()) = tokio::join!(web_get(&lab.fx, &target, cookie), async {
+            hold.entered().await;
+            assert_eq!(swept_pass(&lab.fx, 10).await.swept, 1);
+            hold.release();
+        });
+
+        assert_eq!(r.status, 404, "{read_dataset}: {} {}", r.head, r.body);
+    }
+    lab.finish().await;
+}
+
+// The pass waits for a dataset another transaction holds instead of leaving its job, so that it
+// makes progress when the dataset pass holds the datasets of the jobs it has; that pass leaves them.
+// The work records and annotations that go with a dataset are counted.
+#[tokio::test]
+async fn the_pass_waits_for_a_held_dataset_and_counts_what_goes_with_it() {
+    let lab = crate::work_records::Lab::new().await;
+    let owner = dataset(&lab, -1).await;
+    let record = crate::work_records::record_id(1);
+    let request = crate::work_records::request_body(&record, crate::work_records::TEMPLATE, 1);
+    crate::work_records::made(&lab.post(&lab.alice, &owner, &request).await, 201);
+    let note = crate::annotations::body(1);
+    let r = crate::annotations::add(&lab, &lab.alice, &owner, &note).await;
+    assert_eq!(r.status, 201, "{} {}", r.head, r.body);
+    let job = lab
+        .u
+        .w
+        .sql(&format!(
+            "SELECT job_id::text FROM datasets WHERE id = '{owner}'"
+        ))
+        .await;
+    exec(
+        &lab.u,
+        format!(
+            "INSERT INTO retention_settings (tenant_id, kind, months) \
+             SELECT tenant_id, 'jobResult', {MONTHS} FROM agents LIMIT 1; {}",
+            redate_sql(&job, -1)
+        ),
+    )
+    .await;
+    let pool = &lab.u.w.pool;
+
+    let held = hold(pool, "SELECT 1 FROM datasets FOR UPDATE").await;
+    let (done, ()) = tokio::join!(remove_expired(pool, None, 10), async {
+        wait_for_lock(&lab.u.w, "SELECT id::text FROM datasets").await;
+        let other = server::dataset_retention::remove_expired(pool, 10)
+            .await
+            .unwrap();
+        assert_eq!(other.datasets, 0);
+        held.commit().await.unwrap();
+    });
+
+    let done = done.unwrap();
+    assert_eq!((done.jobs, done.datasets), (1, 1));
+    let audit = lab
+        .u
+        .w
+        .sql("SELECT detail::text FROM audit_log WHERE action = 'retentionJobDetailsRemoved'")
+        .await;
+    let audit: Value = serde_json::from_str(&audit).unwrap();
+    assert_eq!(
+        (
+            &audit["datasets"],
+            &audit["workRecords"],
+            &audit["annotations"]
+        ),
+        (&json!(1), &json!(1), &json!(1)),
+        "{audit}"
+    );
+    lab.u.finish().await;
+}
+
+// The server's own task deletes what waits in the server's store.
+#[tokio::test]
+async fn the_task_of_a_server_with_a_store_sweeps_it() {
+    let fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    fx.row(&job, 1, "result", 10, "finished", PART_BYTES).await;
+    exec(
+        &fx.u,
+        "UPDATE job_objects SET state = 'removing', finished_at = NULL".to_owned(),
+    )
+    .await;
+    let (passes, failures) = Default::default();
+    let store = Arc::clone(&fx.wrap) as Arc<dyn MultipartStore>;
+    let http = Http {
+        port: 0,
+        shutdown_grace_secs: 8,
+    };
+    let server = Server::bind_with_store(
+        &http,
+        fx.u.w.pg.pool_connected().await,
+        Arc::clone(&fx.u.w.key),
+        Backend::new(Some(store)),
+    )
+    .await
+    .unwrap();
+    let server = Running::spawn(server.with_job_retention(task(
+        Duration::from_millis(50),
+        &passes,
+        &failures,
+    )));
+
+    until_at_least(&passes, 1, "no pass").await;
+
+    assert_eq!(held_of(&fx, &job).await, "-|0|0");
+    assert_eq!(fx.wrap.deleted().len(), 1);
+    server.finish().await;
+    fx.finish().await;
+}
+
+// A `removing` row holds neither the slot nor a place under its cap: a job that was marked and then
+// reopened starts the upload again while the old rows wait.
+#[tokio::test]
+async fn a_row_being_removed_does_not_hold_its_slot() {
+    let fx = Fx::new(With::Fake).await;
+    let reopened = fx.job().await;
+    fx.row(&reopened, 1, "result", 10, "finished", PART_BYTES)
+        .await;
+    due(&fx, &reopened, -1).await;
+    let done = remove_expired(&fx.u.w.pool, None, 10).await.unwrap();
+    assert_eq!((done.jobs, done.objects), (1, 1));
+    exec(
+        &fx.u,
+        format!("UPDATE jobs SET details_removed_at = NULL WHERE id = '{reopened}'"),
+    )
+    .await;
+    let full = fx.job().await;
+    for _ in 0..MAX_UPLOADS {
+        fx.row(&full, 1, "result", 10, "removing", PART_BYTES).await;
+    }
+
+    for (job, held) in [(reopened, "1 row"), (full, "a full slot")] {
+        let r = fx.begin(&decl(&job, 1, "result", 3, &sha_of(b"abc"))).await;
+        assert_eq!(r.status, 201, "{held}: {} {}", r.head, r.body);
+    }
+    fx.finish().await;
+}
+
+// The document of a marked job shows no date, also when a change of the setting moves the date past
+// today; with the mark cleared it shows again.
+#[tokio::test]
+async fn a_marked_jobs_document_shows_no_retention_date() {
+    let lab = Lab::new().await;
+    let admin = admin_of(&lab.u, &lab.tenant, "ada").await;
+    let rita = who(&lab.u, "rita", &[]).await;
+    allow(&lab.u, &rita).await;
+    let job = lab.ended(-1).await;
+    assert_eq!(lab.run(10).await.jobs, 1);
+
+    set_months(&lab.u, &admin, MONTHS + 12).await;
+
+    let date = lab
+        .sql(&format!(
+            "SELECT retain_until::text FROM jobs WHERE id = '{job}'"
+        ))
+        .await;
+    assert!(date > lab.day(0).await, "the change moved the date: {date}");
+    let document = read_job(&lab.u, &rita, &job).await;
+    assert!(document.get("retainUntil").is_none(), "{document}");
+    lab.exec(format!(
+        "UPDATE jobs SET details_removed_at = NULL WHERE id = '{job}'"
+    ))
+    .await;
+    let document = read_job(&lab.u, &rita, &job).await;
+    assert_eq!(document["retainUntil"], date.as_str(), "{document}");
+    lab.finish().await;
+}
+
+// Objects the store refuses every time, first in the sweep's order, do not keep the passes from the
+// rows behind them: the next pass goes on after the last row tried.
+#[tokio::test]
+async fn refused_objects_do_not_keep_the_sweep_from_the_rows_behind_them() {
+    let fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    for _ in 0..5 {
+        fx.row(&job, 1, "result", 10, "removing", PART_BYTES).await;
+    }
+    let keys: Vec<String> = fx
+        .sql("SELECT string_agg(storage_key, ',' ORDER BY tenant_id, id) FROM job_objects")
+        .await
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    fx.wrap.refuse_deletes_of(&keys[..3]);
+    let cursor = SweepCursor::default();
+    let sweep = async || {
+        remove_expired_from(&fx.u.w.pool, Some(&*fx.wrap), &cursor, 10)
+            .await
+            .unwrap()
+    };
+    let left = async || {
+        fx.sql("SELECT string_agg(storage_key, ',' ORDER BY tenant_id, id) FROM job_objects")
+            .await
+    };
+
+    let first = sweep().await;
+    assert_eq!((first.swept, first.sweep_failures), (0, 3));
+    let second = sweep().await;
+    assert_eq!((second.swept, second.sweep_failures), (2, 3));
+    assert_eq!(left().await, keys[..3].join(","));
+
+    // Round again, the refused rows are still tried.
+    fx.wrap.refuse_deletes_of(&[]);
+    assert_eq!(sweep().await.swept, 3);
+    fx.finish().await;
+}
+
+// The batch and the request task's expiry lock the request rows they write in the order of their
+// keys, whatever order the rows were written in, so that they cannot deadlock.
+#[tokio::test]
+async fn request_rows_are_locked_in_the_order_of_their_keys() {
+    for expiry in [false, true] {
+        let fx = Fx::new(With::Fake).await;
+        let job = fx.job().await;
+        for generation in [2, 1] {
+            fx.comm_log_request(&job, generation, &fx.u.id, "requested")
+                .await;
+        }
+        // The later key is written last to first, so that a scan of the table meets it first.
+        for generation in [2, 1] {
+            exec(
+                &fx.u,
+                format!(
+                    "UPDATE comm_log_requests SET requested_at = now() - interval '2 days' \
+                     WHERE generation = {generation}"
+                ),
+            )
+            .await;
+        }
+        due(&fx, &job, -1).await;
+        let pool = &fx.u.w.pool;
+        let held = hold(
+            pool,
+            "SELECT 1 FROM comm_log_requests WHERE generation = 2 FOR UPDATE",
+        )
+        .await;
+        let probe = async |prefix: &str| {
+            wait_for_lock(&fx.u.w, prefix).await;
+            let error = sqlx::query(
+                "SELECT 1 FROM comm_log_requests WHERE generation = 1 FOR UPDATE NOWAIT",
+            )
+            .execute(pool)
+            .await
+            .unwrap_err();
+            let code = error.as_database_error().and_then(|e| e.code());
+            assert_eq!(code.as_deref(), Some("55P03"), "{prefix}: {error}");
+            held.commit().await.unwrap();
+        };
+        if expiry {
+            // The request task runs beside the delivery queue only.
+            let server = server_with(&fx.u.w, |server| {
+                server
+                    .with_job_queue(settings(LONG))
+                    .with_comm_log_requests(server::comm_log_requests::Settings {
+                        period: Duration::from_millis(50),
+                        ..Default::default()
+                    })
+            })
+            .await;
+            probe("WITH due AS MATERIALIZED").await;
+            server.finish().await;
+        } else {
+            let (done, ()) = tokio::join!(swept_pass(&fx, 10), probe("WITH due AS MATERIALIZED"));
+            assert_eq!(done.comm_log_requests, 2);
+        }
+        fx.finish().await;
+    }
+}
+
+// More jobs held back by an upload being completed than one batch takes do not keep the pass from
+// the job behind them, also when they ended at one instant.
+#[tokio::test]
+async fn jobs_held_back_do_not_keep_the_pass_from_the_jobs_behind_them() {
+    let fx = Fx::new(With::Fake).await;
+    let mut blocked = Vec::new();
+    for _ in 0..3 {
+        let job = fx.job().await;
+        fx.row(&job, 1, "result", 10, "completing", PART_BYTES)
+            .await;
+        due(&fx, &job, -9).await;
+        blocked.push(job);
+    }
+    let behind = fx.job().await;
+    due(&fx, &behind, -1).await;
+
+    let done = remove_expired(&fx.u.w.pool, None, 2).await.unwrap();
+
+    assert_eq!((done.jobs, done.failed_tenants), (1, 0));
+    let marked = fx
+        .sql("SELECT string_agg(id::text, ',') FROM jobs WHERE details_removed_at IS NOT NULL")
+        .await;
+    assert_eq!(marked, behind);
+    for job in &blocked {
+        assert_eq!(held_of(&fx, job).await, "completing|0|0");
+    }
+    fx.finish().await;
 }

@@ -1906,7 +1906,8 @@ paths:
         the setting was made, changed or already so; in the last case nothing is written. A
         change recomputes, in the same transaction, the retention date of every ended job of the
         tenant (the UTC date of its end plus the months) and of their datasets, and writes one
-        audit record.
+        audit record. Datasets whose new date has passed are then removed, with their work records
+        and annotations, within about an hour and irreversibly (ADR-588).
 
         The request needs a live session, the pinned Origin (**403**) and the role `admin` with
         no scope (**403**), judged before the kind (**404**) and both before the body is read.
@@ -2974,11 +2975,19 @@ components:
           type: string
           description: |
             The dataset of the job's result (ADR-583), once the job has ended `completed` and the
-            upload of its result has finished. Absent for an identification job, and for good for
-            a job that did not end `completed`. A `completed` job with neither this nor
-            `datasetError` has no dataset yet: the server cannot tell a result that has not
+            upload of its result has finished. Absent for an identification job, for good for a
+            job that did not end `completed`, and once the dataset has been removed
+            (`datasetRemovedAt`). A `completed` job with none of this, `datasetError` and
+            `datasetRemovedAt` has no dataset yet: the server cannot tell a result that has not
             arrived from one that never will, or from one it did not judge (finished before the
             server ingested results, or over 64 MiB).
+        datasetRemovedAt:
+          type: string
+          format: date-time
+          description: |
+            When the server removed the job's dataset because its retention date had passed
+            (ADR-588), with its work records and annotations. No dataset is made for the job
+            again. The job's result stays readable at `GET /v1/jobs/{jobId}/result`.
         datasetError:
           type: string
           enum: [malformed, unknownSchemaVersion]

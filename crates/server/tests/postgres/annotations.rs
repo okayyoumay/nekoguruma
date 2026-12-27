@@ -19,12 +19,12 @@ use crate::work_records::{
 const DATASET_LOCK: &str = "SELECT job_id::text FROM datasets";
 const INSERT: &str = "INSERT INTO annotations";
 
-fn path(dataset: &str) -> String {
+pub(crate) fn path(dataset: &str) -> String {
     format!("/api/v1/datasets/{dataset}/annotations")
 }
 
 /// A request for the annotation `n` with a text and a verdict.
-fn body(n: u32) -> Value {
+pub(crate) fn body(n: u32) -> Value {
     json!({ "annotationId": id(n), "target": "DTC P0100", "text": "seen", "verdict": "ng" })
 }
 
@@ -39,7 +39,7 @@ fn with(n: u32, member: &str, value: Option<Value>) -> Value {
     request
 }
 
-async fn add(lab: &Lab, who: &Who, dataset: &str, request: &Value) -> Reply {
+pub(crate) async fn add(lab: &Lab, who: &Who, dataset: &str, request: &Value) -> Reply {
     let raw = lab.raw_post(
         Some(who),
         &path(dataset),

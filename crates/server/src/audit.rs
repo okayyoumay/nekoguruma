@@ -8,7 +8,9 @@
 //! transaction that stores the report (ADR-520 item 6). An agent's report of an on-site approval or
 //! refusal writes one in that same transaction (ADR-562). A stored version of a record template
 //! writes one in the transaction of its insert (ADR-584), and so do a created work record
-//! (ADR-585) and an added annotation (ADR-586), and a change of a retention setting (ADR-587).
+//! (ADR-585) and an added annotation (ADR-586), and a change of a retention setting (ADR-587). A
+//! batch of the removal of expired datasets writes one in the transaction that removes them
+//! (ADR-588).
 
 use sqlx::PgConnection;
 
@@ -132,6 +134,42 @@ pub(crate) async fn retention_setting_changed(
     .bind(change.months)
     .bind(i64::try_from(change.jobs).unwrap_or(i64::MAX))
     .bind(i64::try_from(change.datasets).unwrap_or(i64::MAX))
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// What a batch of the removal of expired datasets removed, and the first and last retention date
+/// (`YYYY-MM-DD`) of what it removed.
+pub(crate) struct RetentionRemoval<'a> {
+    pub(crate) datasets: i64,
+    pub(crate) work_records: i64,
+    pub(crate) annotations: i64,
+    pub(crate) oldest_retain_until: &'a str,
+    pub(crate) newest_retain_until: &'a str,
+}
+
+/// Writes the `retentionRecordsRemoved` row of the datasets that this transaction removed because
+/// their retention date had passed (design 4.3, ADR-588). No operator acted, and the row is not
+/// of one job: it has no operator, agent, job or VIN, and no ID in its detail.
+pub(crate) async fn retention_records_removed(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    removal: &RetentionRemoval<'_>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, action, detail) \
+         VALUES ($1::uuid, 'retentionRecordsRemoved', \
+                 jsonb_build_object('datasets', $2::bigint, 'workRecords', $3::bigint, \
+                     'annotations', $4::bigint, 'oldestRetainUntil', $5::text, \
+                     'newestRetainUntil', $6::text))",
+    )
+    .bind(tenant_id)
+    .bind(removal.datasets)
+    .bind(removal.work_records)
+    .bind(removal.annotations)
+    .bind(removal.oldest_retain_until)
+    .bind(removal.newest_retain_until)
     .execute(tx)
     .await?;
     Ok(())

@@ -186,7 +186,7 @@ impl Lab {
 
     /// An item of the record and the history row of its first write, as a later writer stores
     /// them.
-    async fn write_item(&self, record: &str, item: &str, value: &str) {
+    pub(crate) async fn write_item(&self, record: &str, item: &str, value: &str) {
         exec(
             &self.u,
             format!(

@@ -43,6 +43,8 @@ removes them with the dataset (ADR-585).
 `migrations/0028_annotations.sql` removes annotations with their dataset (ADR-586).
 `migrations/0029_retention_settings.sql` adds `retention_settings` and `jobs.retain_until` (design
 4.3, ADR-587).
+`migrations/0030_dataset_retention.sql` removes chunks with their dataset and adds
+`jobs.dataset_removed_at` (design 4.3, ADR-588).
 
 ## How migrations are applied
 
@@ -143,7 +145,9 @@ generation and kind (the first and every replacement, whatever became of them) i
 partial unique index on `(tenant_id, job_id)` for that kind only (the same job can have
 datasets of other kinds). Such a dataset has one chunk, `seq` 0, of the format `vmstate/1`, whose
 `storage_key`, `digest` and `size_bytes` are those of the job's `result` row in `job_objects`: two
-rows name one object, and whatever removes it removes both and clears `jobs.dataset_id`.
+rows name one object. Whatever removes the `result` object removes the dataset too, clears
+`jobs.dataset_id` and sets `jobs.dataset_removed_at`; the retention pass removes a dataset on its
+own date and leaves the object (below).
 `job_objects.verdict` (`ok`, `malformed` or `unknownSchemaVersion`) is written with `finished` on a
 `result` the server judged; it is empty on every other row (a CHECK). A job never has both
 `dataset_id` and `dataset_error` (a CHECK). `jobs.dataset_id` is set, or
@@ -161,6 +165,15 @@ transaction, and rows that ended before the migration get a date only then. A tr
 writes `finished_at` takes the shared advisory lock `retentionSetting/<tenant>` in a statement of
 its own before it locks a job's row or reads the setting, and a change takes the exclusive one
 (ADR-587 items 4 and 5).
+
+**Removal of expired datasets (migration 0030, ADR-588)**
+`dataset_chunks` references its dataset with `ON DELETE CASCADE`, as `work_records` and
+`annotations` do, so deleting a `datasets` row leaves nothing under it. The server removes the
+datasets whose `retain_until` is before the UTC date, hourly and at most 1000 per transaction, and
+in that transaction clears `jobs.dataset_id` and sets `jobs.dataset_removed_at`, which a CHECK
+keeps from a row with `dataset_id` or `dataset_error`; the ingest makes no dataset for such a job.
+The job's row, `job_objects`, `comm_log_requests`, `agent_events` and every `audit_log` row stay,
+those of jobs that wrote to the vehicle included.
 
 **Requests for a communication log: `comm_log_requests` (migration 0016, ADR-508)**
 One row per job and ownership generation: an operator's request for the job's communication log,
@@ -337,6 +350,11 @@ is the job's level; `on_site_approved` and `agent_reported_at` are NULL for `job
 is JSON that never holds a VIN or a value derived from it. Nothing enforces that rows are never
 updated or deleted; the server only writes them. The actions written today:
 
+- `retentionRecordsRemoved` (the removal of expired datasets, ADR-588; one row per tenant and
+  committed transaction that removed something): `operator_id`, `agent_id`, `job_id`, `vin` and
+  `confirmation_level` are NULL, and `detail` has `datasets`, `workRecords`, `annotations`,
+  `oldestRetainUntil` and `newestRetainUntil`, and no ID. `recorded_at` is the
+  `jobs.dataset_removed_at` of the jobs that transaction marked.
 - `retentionSettingChanged` (`PUT` or `DELETE /api/v1/retention-settings/{kind}`, ADR-587; one
   row per actual change, none for a request that leaves the setting as it is): `operator_id` is
   the administrator, `agent_id`, `job_id`, `vin` and `confirmation_level` are NULL, and `detail`

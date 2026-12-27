@@ -6,7 +6,9 @@
 //! or the job marked with why it has none, by [`settle_dataset`], which the transaction that
 //! completes the job and the one that finishes the upload both call, each with the job's row
 //! locked, so that whichever comes second finds both and only it writes. A job that ends any other
-//! way gets neither. Neither half reads the object store inside a transaction.
+//! way gets neither, and neither does a job whose dataset was removed because its retention date
+//! had passed (`dataset_removed_at`, ADR-588). Neither half reads the object store inside a
+//! transaction.
 //!
 //! A dataset of the kind `procedure` holds no copy of the values: its one chunk, of the format
 //! `vmstate/1`, names the job's `result` object.
@@ -173,7 +175,7 @@ const INGEST_SQL: &str = "WITH d AS ( \
        SELECT tenant_id, gen_random_uuid(), id, 'procedure', vin, \
            CASE WHEN cardinality(ir_digests) = 1 THEN ir_digests[1] END, finished_at, \
            retain_until \
-       FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid \
+       FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid AND dataset_removed_at IS NULL \
        ON CONFLICT (tenant_id, job_id) WHERE kind = 'procedure' DO NOTHING \
        RETURNING tenant_id, id, job_id, captured_at), \
      c AS ( \
@@ -182,12 +184,13 @@ const INGEST_SQL: &str = "WITH d AS ( \
        SELECT tenant_id, id, 0, captured_at, captured_at, $3, $4, $5, 'vmstate/1' FROM d) \
      UPDATE jobs SET dataset_id = d.id FROM d \
      WHERE jobs.tenant_id = d.tenant_id AND jobs.id = d.job_id \
-       AND jobs.dataset_id IS NULL AND jobs.dataset_error IS NULL";
+       AND jobs.dataset_id IS NULL AND jobs.dataset_error IS NULL \
+       AND jobs.dataset_removed_at IS NULL";
 
 /// Makes the job's dataset, or records why it has none, once the job has `completed` and the
 /// result of the generation its instruction names is `finished` and judged, and neither has been
-/// written; else nothing (an identification job's result is never a dataset). The caller holds
-/// the job's row lock in a READ COMMITTED transaction.
+/// written; else nothing (an identification job's result is never a dataset, and a removed
+/// dataset is not made again). The caller holds the job's row lock in a READ COMMITTED transaction.
 pub(crate) async fn settle_dataset(
     tx: &mut PgConnection,
     tenant: &str,
@@ -196,7 +199,7 @@ pub(crate) async fn settle_dataset(
     let due: Option<(String,)> = sqlx::query_as(
         "SELECT agent_id::text FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid \
          AND state = 'completed' AND kind <> 'identify' AND dataset_id IS NULL \
-         AND dataset_error IS NULL",
+         AND dataset_error IS NULL AND dataset_removed_at IS NULL",
     )
     .bind(tenant)
     .bind(job)
@@ -228,7 +231,7 @@ pub(crate) async fn settle_dataset(
     } else {
         sqlx::query(
             "UPDATE jobs SET dataset_error = $3 WHERE tenant_id = $1::uuid AND id = $2::uuid \
-             AND dataset_id IS NULL AND dataset_error IS NULL",
+             AND dataset_id IS NULL AND dataset_error IS NULL AND dataset_removed_at IS NULL",
         )
         .bind(tenant)
         .bind(job)

@@ -613,6 +613,9 @@ The server's row in `vehicle_locks`, one per tenant and VIN, taken by `POST /api
 **Work record** (design 4.3.1, ADR-585)  
 The values an operator enters about a `procedure` dataset, in the fields of one stored version of a **Record template**. It is kept beside the acquired data, which cannot be edited, and is removed with its dataset. Each edit of a value is kept in its history (ADR-585).
 
+**Annotation** (design 4.3, ADR-586)  
+An operator's remark or verdict about something in a dataset (a DTC, a freeze frame, a PID, a procedure result), kept beside the acquired data, which cannot be edited. It is a record of its own, named by a target in free text, and is removed with its dataset.
+
 **Working-set / Active-set** (ComParam)  
 D-PDU API distinguishes between the *working set* (parameters staged for the next update) and the *active set* (parameters currently in effect on hardware). `COPT_UPDATEPARAM` copies the working set to the active set and applies it to hardware. A ComPrimitive (`COPT_SENDRECV`/`COPT_STARTCOMM`) binds whichever set applies (Active normally, or Working when `temp_param_update` is set) once, synchronously, at `StartComPrimitive` call time — not live, at whatever moment the poll task later gets around to executing it (ADR-067; see `temp_param_update` below). The `UniqueRespIdTable` gets the same Working/Active split, promoted at the same two points (`ConnectComLogicalLink`, `COPT_UPDATEPARAM`) — but with one asymmetry: a ComPrimitive always resolves the table from Active, never Working, even under `temp_param_update` (ADR-068; see `UniqueRespIdTable` above).
 

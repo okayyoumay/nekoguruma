@@ -2027,25 +2027,103 @@ paths:
               schema: { $ref: '#/components/schemas/SeriesPage' }
 
   /v1/datasets/{datasetId}/annotations:
-    post:
-      x-ngr-status: planned
+    get:
       tags: [data]
-      summary: Add an annotation
-      description: Values acquired from the vehicle cannot be edited. Annotations are separate records (4.3).
+      summary: List the annotations of a dataset (4.3, ADR-586)
+      description: |
+        Answers the annotations of a `procedure` dataset, oldest first, not paged. Who may read
+        them is who may read the dataset (`GET /v1/datasets/{datasetId}`); everything else is the
+        **404** of `GET /v1/jobs/{jobId}` for no job. It asks for no role and writes nothing.
+      security:
+        - operatorSession: []
+      parameters:
+        - name: datasetId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The annotations; not cached
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [annotations]
+                properties:
+                  annotations:
+                    type: array
+                    items: { $ref: '#/components/schemas/Annotation' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '404':
+          description: The caller can read no dataset of this ID
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      tags: [data]
+      summary: Add an annotation to a dataset (4.3, ADR-586)
+      description: |
+        Values acquired from the vehicle cannot be edited; annotations are separate records kept
+        beside them. It needs the dataset's read rule and the role `worker` with no scope, both
+        judged before the body is read. The client makes `annotationId`, a UUIDv7 in lowercase,
+        and it is the request's idempotency key: the same ID, dataset, target, text and verdict
+        again answers **200** with the stored annotation. There is no route that edits or deletes
+        one. An added annotation has one audit record.
+
+        The body is at most 65536 bytes: **413** above that, **408** for one not complete within
+        5 seconds, **400** for a broken one, for a Content-Type other than `application/json` and
+        for a body that is no `AnnotationCreate`.
+      security:
+        - operatorSession: []
       parameters:
         - name: datasetId
           in: path
           required: true
           schema: { type: string }
       requestBody:
+        required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/Annotation' }
+            schema: { $ref: '#/components/schemas/AnnotationCreate' }
       responses:
-        '201':
+        '200':
+          description: The same request added the annotation before
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Annotation' }
+        '201':
+          description: The annotation this request added
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Annotation' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403':
+          description: The Origin is not the pinned one, or the caller is no `worker` with an empty scope
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: The caller can read no dataset of this ID
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '408': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422':
+          description: The ID belongs to an annotation of another dataset or content (`code` `ANNOTATION_ID_IN_USE`)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 
   /v1/datasets/{datasetId}/records:
     get:
@@ -3005,13 +3083,37 @@ components:
 
     Annotation:
       type: object
+      description: An operator's remark or verdict about something in a dataset (4.3, ADR-586)
+      additionalProperties: false
+      required: [annotationId, datasetId, target, text, verdict, authorId, createdAt]
       properties:
-        annotationId: { type: string }
-        target: { type: string, description: DTC code or time range etc. }
-        text: { type: string }
-        verdict: { type: string, enum: [ok, needsCheck, ng] }
-        author: { type: string }
+        annotationId: { type: string, format: uuid }
+        datasetId: { type: string, format: uuid }
+        target: { type: string, description: What in the dataset it is about, as its author named it }
+        text: { type: [string, 'null'] }
+        verdict:
+          oneOf:
+            - { type: string, enum: [ok, needsCheck, ng] }
+            - { type: 'null' }
+        authorId: { type: string, format: uuid, description: The operator's ID }
         createdAt: { type: string, format: date-time }
+
+    AnnotationCreate:
+      type: object
+      description: |
+        At least one of `text` and `verdict` is given; `null` is an absent member. Lengths count
+        Unicode scalar values, and neither string holds a control character other than line feed,
+        carriage return and tab.
+      additionalProperties: false
+      required: [annotationId, target]
+      properties:
+        annotationId: { type: string, format: uuid, description: A UUIDv7 made by the client }
+        target: { type: string, minLength: 1, maxLength: 256 }
+        text: { type: [string, 'null'], minLength: 1, maxLength: 4000 }
+        verdict:
+          oneOf:
+            - { type: string, enum: [ok, needsCheck, ng] }
+            - { type: 'null' }
 
     RecordTemplate:
       description: |

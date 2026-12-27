@@ -40,6 +40,7 @@ sent none, and the on-site approval token then carries the default, 8099.
 `work_records.template_version` an integer (design 4.3.1, ADR-584).
 `migrations/0027_work_records.sql` binds work records to their dataset and template version and
 removes them with the dataset (ADR-585).
+`migrations/0028_annotations.sql` removes annotations with their dataset (ADR-586).
 
 ## How migrations are applied
 
@@ -356,6 +357,11 @@ updated or deleted; the server only writes them. The actions written today:
   `operator_id` name the caller; `agent_id`, `job_id` and `vin` are those of the dataset's job;
   `detail` has `recordId`, `datasetId`, `templateId` and `templateVersion`, and no value of the
   record. The other columns are NULL.
+- `annotationAdded` (`POST /api/v1/datasets/{datasetId}/annotations`, ADR-586; one row per added
+  annotation, in the insert's transaction, none for a repeat or a refusal): `tenant_id` and
+  `operator_id` name the caller; `agent_id`, `job_id` and `vin` are those of the dataset's job;
+  `detail` has `annotationId` and `datasetId`, and nothing of what it says. The other columns are
+  NULL.
 - `recordTemplateStored` (`POST /api/v1/record-templates`, ADR-584; one row per stored version,
   in the insert's transaction, none for the same bytes again or a refusal): `tenant_id` and
   `operator_id` name the caller; `detail` has `templateId`, `version` and `digest`. The other
@@ -370,7 +376,12 @@ updated or deleted; the server only writes them. The actions written today:
 assigns `version` (from 1); rows are not updated or deleted. `body` is the JSON text as sent and
 `digest` its SHA-256, 64 lowercase hex digits. It is not a part of `extensions`, whose rows
 describe signed packages. `work_records.template_version` names a version of it. Annotations are
-to be removed with their dataset (ADR-584).
+removed with their dataset (ADR-584).
+
+**Annotations (migration 0028, ADR-586)**
+`annotations` references its dataset with `ON DELETE CASCADE`. `created_at` and `updated_at`
+default to `clock_timestamp()`. `version`, `updated_at` and `deleted_at` have no writer: an
+annotation is added and not changed.
 
 **Work records (migration 0027, ADR-585)**
 `work_records` names its `procedure` dataset (`dataset_id`, required, `ON DELETE CASCADE`), a

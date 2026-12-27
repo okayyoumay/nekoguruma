@@ -7,8 +7,8 @@
 //! records or applies it (ADR-568). A job reopened without its vehicle lock gets one in the
 //! transaction that stores the report (ADR-520 item 6). An agent's report of an on-site approval or
 //! refusal writes one in that same transaction (ADR-562). A stored version of a record template
-//! writes one in the transaction of its insert (ADR-584), and so does a created work record
-//! (ADR-585).
+//! writes one in the transaction of its insert (ADR-584), and so do a created work record
+//! (ADR-585) and an added annotation (ADR-586).
 
 use sqlx::PgConnection;
 
@@ -234,21 +234,52 @@ pub(crate) async fn on_site_decision(
     Ok(written > 0)
 }
 
-/// Why the audit row of a created work record is not there.
+/// Why the audit row of a write about a dataset is not there.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum WriteError {
     #[error(transparent)]
     Database(#[from] sqlx::Error),
-    #[error("the audit row of a created work record was written {0} times")]
+    #[error("the audit row of a write about a dataset was written {0} times")]
     Count(u64),
 }
 
-/// Writes the `workRecordCreated` row of a work record inserted in this transaction (ADR-585).
+/// Writes the row of `action` for something made about a dataset in this transaction.
 ///
-/// The row names the operator who created it; the job, the agent and the VIN are copied from the
-/// job of the record's dataset. The detail holds the record's ID, its dataset's and the
-/// template's ID and version, and no value of a record. A count other than one row is
-/// [`WriteError::Count`]: the record is not committed without it.
+/// The row names the operator who made it; the job, the agent and the VIN are copied from the job
+/// of the dataset. The detail is `detail`, an object, with the dataset's ID as `datasetId`. A
+/// count other than one row is [`WriteError::Count`]: what was made is not committed without it.
+async fn about_a_dataset(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    operator_id: &str,
+    dataset_id: &str,
+    action: &'static str,
+    detail: serde_json::Value,
+) -> Result<(), WriteError> {
+    let written = sqlx::query(
+        "INSERT INTO audit_log (tenant_id, operator_id, agent_id, job_id, vin, action, detail) \
+         SELECT j.tenant_id, $3::uuid, j.agent_id, j.id, j.vin, $4, \
+             $5::jsonb || jsonb_build_object('datasetId', d.id) \
+         FROM datasets d JOIN jobs j ON j.tenant_id = d.tenant_id AND j.id = d.job_id \
+         WHERE d.tenant_id = $1::uuid AND d.id = $2::uuid",
+    )
+    .bind(tenant_id)
+    .bind(dataset_id)
+    .bind(operator_id)
+    .bind(action)
+    .bind(detail.to_string())
+    .execute(tx)
+    .await?
+    .rows_affected();
+    if written != 1 {
+        return Err(WriteError::Count(written));
+    }
+    Ok(())
+}
+
+/// Writes the `workRecordCreated` row of a work record inserted in this transaction (ADR-585).
+/// The detail holds the record's ID, its dataset's and the template's ID and version, and no
+/// value of a record ([`about_a_dataset`]).
 pub(crate) async fn work_record_created(
     tx: &mut PgConnection,
     tenant_id: &str,
@@ -258,25 +289,40 @@ pub(crate) async fn work_record_created(
     template_id: &str,
     template_version: i32,
 ) -> Result<(), WriteError> {
-    let written = sqlx::query(
-        "INSERT INTO audit_log (tenant_id, operator_id, agent_id, job_id, vin, action, detail) \
-         SELECT j.tenant_id, $3::uuid, j.agent_id, j.id, j.vin, 'workRecordCreated', \
-             jsonb_build_object('recordId', $4::text, 'datasetId', d.id, \
-                 'templateId', $5::text, 'templateVersion', $6::integer) \
-         FROM datasets d JOIN jobs j ON j.tenant_id = d.tenant_id AND j.id = d.job_id \
-         WHERE d.tenant_id = $1::uuid AND d.id = $2::uuid",
+    let detail = serde_json::json!({
+        "recordId": record_id,
+        "templateId": template_id,
+        "templateVersion": template_version,
+    });
+    about_a_dataset(
+        tx,
+        tenant_id,
+        operator_id,
+        dataset_id,
+        "workRecordCreated",
+        detail,
     )
-    .bind(tenant_id)
-    .bind(dataset_id)
-    .bind(operator_id)
-    .bind(record_id)
-    .bind(template_id)
-    .bind(template_version)
-    .execute(tx)
-    .await?
-    .rows_affected();
-    if written != 1 {
-        return Err(WriteError::Count(written));
-    }
-    Ok(())
+    .await
+}
+
+/// Writes the `annotationAdded` row of an annotation inserted in this transaction (ADR-586). The
+/// detail holds the annotation's ID and its dataset's, and nothing of what it says
+/// ([`about_a_dataset`]).
+pub(crate) async fn annotation_added(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    operator_id: &str,
+    annotation_id: &str,
+    dataset_id: &str,
+) -> Result<(), WriteError> {
+    let detail = serde_json::json!({ "annotationId": annotation_id });
+    about_a_dataset(
+        tx,
+        tenant_id,
+        operator_id,
+        dataset_id,
+        "annotationAdded",
+        detail,
+    )
+    .await
 }

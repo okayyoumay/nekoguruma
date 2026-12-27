@@ -131,6 +131,20 @@ impl Lab {
         member
     }
 
+    /// A POST of `body` to `path` with the pinned Origin and `who`'s session.
+    pub(crate) fn raw_post(
+        &self,
+        who: Option<&Who>,
+        path: &str,
+        content_type: &str,
+        body: &str,
+    ) -> String {
+        let addr = self.u.s.addr;
+        let mut lines = vec![format!("Origin: {}", pinned_origin(addr.port()))];
+        lines.extend(who.map(|who| format!("Cookie: {}", who.cookie)));
+        post_with(&host_header(addr), path, Some(content_type), &lines, body)
+    }
+
     pub(crate) fn raw(
         &self,
         who: Option<&Who>,
@@ -138,16 +152,7 @@ impl Lab {
         content_type: &str,
         body: &str,
     ) -> String {
-        let addr = self.u.s.addr;
-        let mut lines = vec![format!("Origin: {}", pinned_origin(addr.port()))];
-        lines.extend(who.map(|who| format!("Cookie: {}", who.cookie)));
-        post_with(
-            &host_header(addr),
-            &records_path(dataset),
-            Some(content_type),
-            &lines,
-            body,
-        )
+        self.raw_post(who, &records_path(dataset), content_type, body)
     }
 
     pub(crate) async fn post(&self, who: &Who, dataset: &str, body: &str) -> Reply {

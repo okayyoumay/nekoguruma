@@ -169,6 +169,8 @@ pub(crate) struct Wrap {
     /// A failure of the next `list_parts` only.
     list_fail_once: Mutex<Option<Fail>>,
     delete_fail: Mutex<Option<Fail>>,
+    /// The keys whose every `delete` fails.
+    refused_keys: Mutex<Vec<String>>,
     pub(crate) presign_fail: Mutex<Option<Fail>>,
     complete_fail: Mutex<Option<Fail>>,
     /// Makes `complete` panic, as a fault in the task would.
@@ -253,6 +255,11 @@ impl Wrap {
 
     pub(crate) fn fail_complete(&self, fail: Option<Fail>) {
         Wrap::set(&self.complete_fail, fail);
+    }
+
+    /// Makes every `delete` of one of `keys` fail, and of those alone.
+    pub(crate) fn refuse_deletes_of(&self, keys: &[String]) {
+        *self.refused_keys.lock().unwrap() = keys.to_vec();
     }
 
     pub(crate) fn fail_delete(&self, fail: Option<Fail>) {
@@ -439,6 +446,15 @@ impl MultipartStore for Wrap {
             self.deleted.lock().unwrap().push(key.to_string());
             if let Some(error) = Wrap::fail(&self.delete_fail) {
                 return Err(error);
+            }
+            let refused = self
+                .refused_keys
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|refused| refused == key.as_str());
+            if refused {
+                return Err(Fail::Io.error());
             }
             match &self.inner {
                 Some(inner) => inner.delete(key).await,
@@ -2444,6 +2460,30 @@ async fn a_completion_that_read_the_row_before_the_replacement_answers_failed() 
     problem(&r, 409, "complete after the replacement");
     assert_eq!(json(&r)["state"], "failed");
     assert_eq!(fx.wrap.completes(), 0);
+    fx.finish().await;
+}
+
+/// A status that listed an `open` row and finds the store's upload gone because the retention
+/// pass took the row meanwhile answers 404.
+#[tokio::test]
+async fn a_status_whose_upload_the_retention_pass_takes_is_404() {
+    let fx = Fx::new(With::Fake).await;
+    let job = fx.job().await;
+    let id = upload_id(&fx.begin(&result_of(&job, 10)).await);
+    let hold = Hold::new();
+    *fx.wrap.list_hold.lock().unwrap() = Some(Arc::clone(&hold));
+    Wrap::set(&fx.wrap.list_fail_once, Some(Fail::NotFound));
+    let status = fx.status(&id);
+    let race = async {
+        hold.entered().await;
+        sqlx::query("UPDATE job_objects SET state = 'removing'")
+            .execute(&fx.u.w.pool)
+            .await
+            .unwrap();
+        hold.release();
+    };
+    let (status, ()) = tokio::join!(status, race);
+    problem(&status, 404, "a status across the removal");
     fx.finish().await;
 }
 
@@ -5262,19 +5302,20 @@ fn listed_upload(key: &str) -> UnfinishedUpload {
 
 /// Against the object server: an upload that no row names is aborted once it is old enough, a
 /// young one stays, and a live row of any of the three tables keeps its upload, as a `failed`
-/// `job_objects` row does not.
+/// or `removing` `job_objects` row does not.
 #[tokio::test]
 async fn the_cleanup_aborts_old_unnamed_uploads_and_keeps_the_named_and_the_young() {
     let fx = Fx::new(With::Real).await;
     let mut keys = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..6 {
         keys.push(fx.wrap.begin().await.unwrap().key.to_string());
     }
-    let [unnamed, open, failed, artifact, document] = &keys[..] else {
-        unreachable!("five uploads were begun")
+    let [unnamed, open, failed, removing, artifact, document] = &keys[..] else {
+        unreachable!("six uploads were begun")
     };
     row_naming(&fx, open, "open").await;
     row_naming(&fx, failed, "failed").await;
+    row_naming(&fx, removing, "removing").await;
     sqlx::query(
         "INSERT INTO artifacts (tenant_id, digest, size_bytes, storage_key) \
          SELECT tenant_id, $1, 1, $2 FROM agents LIMIT 1",
@@ -5308,20 +5349,20 @@ async fn the_cleanup_aborts_old_unnamed_uploads_and_keeps_the_named_and_the_youn
     assert_eq!(
         report,
         Report {
-            young: 5,
+            young: 6,
             ..Report::default()
         }
     );
     assert_eq!(unfinished_keys(&fx).await, all);
 
-    // At age 0 the unnamed upload and the failed row's go; the three live rows keep theirs.
+    // At age 0 the unnamed upload and those of the failed and removing rows go; the three live rows keep theirs.
     let report = pass_for_test(&fx.u.w.pool, &shared(&fx), Duration::ZERO)
         .await
         .unwrap();
     assert_eq!(
         report,
         Report {
-            aborted: 2,
+            aborted: 3,
             named: 3,
             ..Report::default()
         }

@@ -937,8 +937,9 @@ also refuses a route mounted any other way.
   session and under the job read's rule (the same 404). A readable job without such an object is
   404 `RESULT_NOT_AVAILABLE`, whatever its state. The object is read whole, at most 64 MiB
   (begin refuses a larger `result`), and its length and SHA-256 compared with the row before
-  anything is sent: a mismatch, an object the store does not hold, a larger recorded size, or a
-  row or instruction that does not parse is 500. Any other failed object-store read, or a server
+  anything is sent: a mismatch, an object the store does not hold while the row, read once more, still names it, a
+  larger recorded size, or a row or instruction that does not parse is 500; an object the retention
+  pass removed in the meantime is the 404 above (ADR-590). Any other failed object-store read, or a server
   without a store, is 503. The answer carries `Content-Security-Policy: default-src 'none';
   sandbox`, since its bytes are the agent's. Two reads at most hold a result in memory, from the store
   read until the answer's bytes are dropped; one more is 503 with `Retry-After`. A warning names
@@ -949,7 +950,7 @@ also refuses a route mounted any other way.
   session and under the job read's rule, judged on the dataset's job (the same 404, also for an
   unknown dataset or one of no job). Only the kind `procedure` is served. The object is read and
   verified as the result route does it (`JobResults::read_verified`), so a mismatch or a lost
-  object is 500, a failing store 503, and the two routes share the two read slots. A dataset is
+  object whose row still names it is 500 (one the retention pass removed is 404, ADR-590), a failing store 503, and the two routes share the two read slots. A dataset is
   made by `datasets::settle_dataset`, which the transaction that completes a job
   (`agent_events`) and the one that finishes a `result` upload (`uploads`) both call with the
   job's row locked; `jobs.dataset_id` or `jobs.dataset_error` is what it wrote, and both show in
@@ -1036,7 +1037,7 @@ row is replaced (ADR-526); a `finished` row of another declaration and another a
 409; everything else is 503: a `completing` row, and an `open` row of another declaration found on a re-read.
 A begin that would start an upload (no live row, or a replacement) is refused with 409 and starts
 nothing once the job, generation and kind have started `MAX_UPLOADS` (8) uploads, counting their
-rows in every state over the `job_objects_slot` index. The count is read in the lookup's
+rows in every state but `removing` (ADR-590) over the `job_objects_slot` index. The count is read in the lookup's
 transaction, after a `commLog`'s request is judged, so a begin already over the cap calls no
 store, and again in the insert's transaction under an advisory lock named by the slot, which
 orders a slot's inserts; a begin refused there aborts the upload it began (ADR-531). Either count
@@ -1157,7 +1158,7 @@ aborts, with `MultipartStore::delete`, the key of each upload that was initiated
 `upload_cleanup::UNFINISHED_AGE` ago (24 hours; the test override is `Backend::with_cleanup_age`)
 and that no live row names. A key with one younger upload stays. The age keeps out of reach the
 upload a begin has started and not yet written a row for. A row names a key when it is in
-`artifacts` or `ir_documents`, or in `job_objects` in any state but `failed`: a failed row's upload
+`artifacts` or `ir_documents`, or in `job_objects` in any state but `failed` and `removing` (ADR-590; a `removing` row's key is the retention sweep's to delete): a failed row's upload
 is never used again, and the abort of a replaced upload that failed (ADR-526) is left to this pass.
 The rows are read after the listing, 500 keys at a time with `storage_key = ANY(...)`, across
 tenants (the keys are unique), in a read-only transaction with the statement timeouts that ends
@@ -1281,16 +1282,30 @@ shared retention-setting lock) and the gated warning of a failed batch.
 
 ## Removal of a job's failure detail and events
 
-`job_retention.rs` (design 4.3, ADR-589). A second task of the hub's set, run and stopped as the
+`job_retention.rs` (design 4.3, ADR-589, ADR-590). A second task of the hub's set, run and stopped as the
 dataset pass is (`Server::start` turns it on, `Server::bind` leaves it off, a test turns it on with
 `with_job_retention`; `job_retention_enabled` tells). A pass takes each tenant with a `jobResult`
 setting in turn. First come batches of at most 1000 jobs whose `retain_until` is before the UTC date
 and whose `details_removed_at` is NULL, found through the partial index `jobs_details_due` on
-`(tenant_id, finished_at, id)` and locked `FOR NO KEY UPDATE SKIP LOCKED`; each deletes their events,
-nulls their `failure_detail`, sets the mark and commits when it marked a job, also when it removed
-nothing. Then come batches of at most 1000 receipt-dated events (no `job_id`, no job row of the
+`(tenant_id, finished_at, id)` and locked `FOR NO KEY UPDATE SKIP LOCKED`. Each moves their `open` uploads
+begun more than 24 hours ago to `removing`, keeps the jobs left with no `open` or `completing`
+upload, locks the kept jobs' `procedure` datasets (waiting, so the dataset pass and this one cannot
+keep leaving each other's rows), moves their `finished` and `failed` uploads to `removing`, deletes
+their `comm_log_requests` rows, removes their datasets with `dataset_retention::remove_datasets`,
+deletes their events, nulls their `failure_detail`, sets the mark and commits when it marked a job,
+also when it removed nothing. A job it did not keep stays unmarked for a later pass. Then come batches of at most 1000 receipt-dated events (no `job_id`, no job row of the
 tenant, or a marked job), locked `FOR UPDATE OF e SKIP LOCKED`. A tenant's part goes on while a batch
-was full. A batch that removed something writes one `retentionJobDetailsRemoved` audit row. A
+was full. The pass sweeps the `removing` rows of every tenant as it starts and after the tenants'
+batches, in pages of 500 read outside any transaction, starting after the row where the last pass stopped: for each row it calls
+`MultipartStore::delete` (which aborts the key's uploads; a missing object is no error) and then
+deletes the row. Three store failures in a row end that sweep, under a warning gate of its own, and
+a pass that left a row counts as failed; a server without a store sweeps nothing and the rows wait.
+No reader, upload route, completion or count sees a `removing` row, and a result or dataset read
+that finds its object gone reads the row again and answers 404. A begin locks the job's row `FOR
+SHARE` in the transaction that inserts its row and answers 404 for a marked job, aborting the upload
+it started; both log-request writes lock the jobs `FOR SHARE` in ID order and answer 422
+`JOB_RETENTION_PASSED`. A batch that removed something writes one `retentionJobDetailsRemoved` audit row, whose detail
+also counts `objects`, `commLogRequests`, `datasets`, `workRecords` and `annotations`. A
 failed batch is undone whole, ends that tenant's part and is one gated warning. `agent_events.rs`'s
 move, reopen and end statements clear the mark, so a job opened or ended again is taken again at its
 new date. No deletion touches `agent_event_cursor`.
@@ -1674,7 +1689,8 @@ connection with hyper's `with_upgrades()`.
   the log state and the request shown are those of that generation. A job is requestable when its
   agent is not revoked and still lists the caller (`agent_allowed_operators`), the agent acknowledged it (`delivered_at`) and it has an end time
   (`finished_at`); the POST answers the first class any job fails (403 for a revoked agent or an operator off the allow-list, with the agents' rows held `FOR SHARE` from the read to the commit; 422
-  `JOB_NOT_DELIVERED`, 422 `JOB_NOT_ENDED`) and the GET lists the job with `requestable` false.
+  `JOB_NOT_DELIVERED`, 422 `JOB_NOT_ENDED`, 422 `JOB_RETENTION_PASSED` for a job the retention pass
+  has marked, with the jobs' rows held `FOR SHARE` in ID order, ADR-590) and the GET lists the job with `requestable` false.
   The scope digest (`ngr-comm-log-scope-v1`, 64 lowercase hex digits) is computed over the jobs
   in ID order by `scope_digest`, which encodes as `Spec::request_hash` does; the POST compares it
   after eligibility (409 `SCOPE_CHANGED`). Then, in job-ID order, `comm_log_requests::request`
@@ -1695,7 +1711,7 @@ connection with hyper's `with_upgrades()`.
   the hub holds a connection for (`Hub::connected`, passed to the statement) whose `agents` row is
   not revoked, never sent or sent more than the lease ago (or, see below, last sent on a connection
   that is gone), and whose job and generation have no `commLog` row in `job_objects` that is live
-  (`uploads::live_state!`, the begin gate's definition: not `failed`). The statement ranks each
+  (`uploads::live_state!`, the begin gate's definition: neither `failed` nor `removing`). The statement ranks each
   agent's rows, the ones sent longest ago first, and takes at most 16 rows of an agent (what its
   queue holds) and 100 in all, the lowest ranks first, so that no agent's backlog keeps another
   agent's row from the pass. The rows are sent in that order with `Hub::send_in_order`, so an agent
@@ -1894,9 +1910,11 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   `Hub::send_log_upload_command` and `send_in_order` are unit tests in `src/job_queue.rs` and `src/hub.rs`.
   `dataset_retention.rs` covers the removal of expired datasets (ADR-588), pausing a pass with a
   lock one of its statements needs. `job_retention.rs` covers the removal of a job's failure
-  detail and events (ADR-589): the date boundaries, the mark and its clearing by a reopen, a move
+  detail and events (ADR-589) and its objects, log requests and dataset (ADR-590): the date boundaries, the mark and its clearing by a reopen, a move
   and a re-end, receipt-dated events, the cursor and a repeat of a removed event, held rows, two
-  passes at once, the batch limit, the audit rows and the stop. `job_expiry.rs` covers the expiry statement and its task (ADR-487; the case names in its
+  passes at once, the batch limit, the audit rows and the stop, the sweep and its crash points and store
+  failures, the 24-hour `open` boundary, a begin and a log request refused for a marked job, the
+  meeting with the dataset pass and the migration's unmarking. `job_expiry.rs` covers the expiry statement and its task (ADR-487; the case names in its
   comments are the rows of the ADR's table): a job ended from its deadline and not before,
   delivered or not, with no failure and no write to the event, cursor, feed or audit tables; the
   deadline's own instant against the queue's take in one transaction; every other state and every

@@ -49,6 +49,19 @@ removes them with the dataset (ADR-585).
 job-detail retention pass selects by, `jobs_details_due` on `(tenant_id, finished_at, id)` over
 the unmarked ended jobs; it is not on `retain_until`, which a change of the setting rewrites
 (design 4.3, ADR-589).
+`migrations/0032_job_object_retention.sql` adds the `job_objects` state `removing`, rebuilds
+`job_objects_live` without it, adds `job_objects_removing` for the sweep, and clears
+`details_removed_at` on marked jobs that still have an upload row, a log request or a `procedure`
+dataset (design 4.3, ADR-590). Stop every instance of an earlier build before the first instance
+of this one starts. Afterwards this count is 0:
+
+```sql
+SELECT count(*) FROM jobs j WHERE details_removed_at IS NOT NULL AND (
+  EXISTS (SELECT 1 FROM job_objects o
+          WHERE o.tenant_id = j.tenant_id AND o.job_id = j.id AND o.state <> 'removing')
+  OR EXISTS (SELECT 1 FROM comm_log_requests r WHERE r.tenant_id = j.tenant_id AND r.job_id = j.id)
+  OR j.dataset_id IS NOT NULL);
+```
 
 ## How migrations are applied
 
@@ -127,20 +140,21 @@ the protocol has (design 16.3).
 One row per upload of a job's `result` or `commLog` object, kept after it finishes. It names the
 object (`storage_key`, unique, the key the store issued) and the multipart upload (`upload_id`,
 the store's, a bearer: never answered or logged), the declared length (0 to 4 GiB; a `result`
-at most 64 MiB, ADR-571) and SHA-256, the part size the upload was begun with, and a state: `open`, `completing`, `finished` or `failed`.
+at most 64 MiB, ADR-571) and SHA-256, the part size the upload was begun with, and a state: `open`, `completing`, `finished`, `failed` or `removing`.
 The begin route writes `open` for a new row, and `failed` for an `open` row of the same agent that it replaces when the declaration changes (a conditional `UPDATE` by the row's ID, ADR-526); the others are the completion task's, each a conditional
 `UPDATE` on the state it expects: `open` to `completing` before the store's completion is called,
 then from `completing` to `finished` (with `finished_at`) after the read-back verified the object,
 back to `open` after a part problem, or to `failed` after a mismatch or when the upload and the
 object are both gone (ADR-493 items 6 and 19). A store call that fails with an error that is not a part problem or a mismatch leaves
 `completing`, which a repeated request or the server's periodic pass over `completing` rows verifies again. `finished_at` is set exactly when
-the state is `finished` (a CHECK). A partial unique index on `(tenant_id, job_id, generation,
-kind) WHERE state <> 'failed'` holds the idempotency of begin: two racing begins insert one row
+the state is `finished` (a CHECK). `removing` is the retention pass's (ADR-590): the row's object is to be deleted from the store, and
+then the row; no reader, route or count sees such a row. A partial unique index on `(tenant_id, job_id, generation,
+kind) WHERE state NOT IN ('failed','removing')` holds the idempotency of begin: two racing begins insert one row
 (`ON CONFLICT ... DO NOTHING` names that index), and a `failed` row leaves the slot free for a new
 begin. The foreign keys (tenant, agent, and the job through `(tenant_id, job_id)`) have no cascade:
 a job, an agent or a tenant that has objects cannot be deleted under them.
 A plain index on the same four columns (`job_objects_slot`, migration 0019, ADR-531) serves begin's
-count of a slot's rows in every state: a begin that would start a ninth upload for the job,
+count of a slot's rows in every state but `removing` (ADR-590): a begin that would start a ninth upload for the job,
 generation and kind (the first and every replacement, whatever became of them) is refused with
 409 and writes nothing.
 
@@ -188,8 +202,18 @@ event store that open or end an ended job again (the move, the reopen and the en
 NULL; nothing else clears it, and the recomputation of dates leaves it. Every other event (no
 `job_id`, a `job_id` with no row of the tenant, or a marked job) goes once the UTC date of its
 `received_at` plus the tenant's `jobResult` months has passed, in transactions of at most 1000
-rows of its own. No deletion changes `agent_event_cursor`. The job's row and its other columns,
-`job_objects`, `comm_log_requests`, the dataset and every `audit_log` row stay.
+rows of its own. No deletion changes `agent_event_cursor`. The job's row and its other columns
+and every `audit_log` row stay.
+
+**Removal of a job's objects, log requests and dataset (migration 0032, ADR-590)**
+The same job batch moves the jobs' `job_objects` rows to `removing` (`finished` and `failed` rows,
+with `finished_at` and `verdict` cleared, and `open` rows begun more than 24 hours ago), deletes
+their `comm_log_requests` rows and removes their `procedure` datasets as the dataset pass does. A
+job with a younger `open` row or a `completing` row is left unmarked for a later pass. After the
+commit the pass deletes each `removing` row's object from the store and then the row. The mark
+`details_removed_at` therefore means that everything the pass removes of the job is gone or
+`removing`. A begin, and both log-request writes, lock the job's row `FOR SHARE` and refuse a
+marked job.
 
 **Requests for a communication log: `comm_log_requests` (migration 0016, ADR-508)**
 One row per job and ownership generation: an operator's request for the job's communication log,
@@ -366,12 +390,15 @@ is the job's level; `on_site_approved` and `agent_reported_at` are NULL for `job
 is JSON that never holds a VIN or a value derived from it. Nothing enforces that rows are never
 updated or deleted; the server only writes them. The actions written today:
 
-- `retentionJobDetailsRemoved` (the removal of a job's failure detail and events, ADR-589; one
+- `retentionJobDetailsRemoved` (the removal of a job's failure detail, events, objects, log
+  requests and dataset, ADR-589 and ADR-590; one
   row per tenant and committed transaction that removed something): `operator_id`, `agent_id`,
   `job_id`, `vin` and `confirmation_level` are NULL, and `detail` has `events` (of the jobs
   taken), `eventsWithoutJob` (dated by receipt), `failureDetails` (nulled), `oldestRetainUntil`
   and `newestRetainUntil` (of the jobs taken, or the dates computed from the receipts), and no ID.
   A transaction takes jobs or receipt-dated events, never both, so one of the event counts is 0.
+  A job batch also has `objects` (rows moved to `removing`), `commLogRequests`, `datasets`,
+  `workRecords` and `annotations`; they are 0 in a receipt-dated batch.
 - `retentionRecordsRemoved` (the removal of expired datasets, ADR-588; one row per tenant and
   committed transaction that removed something): `operator_id`, `agent_id`, `job_id`, `vin` and
   `confirmation_level` are NULL, and `detail` has `datasets`, `workRecords`, `annotations`,

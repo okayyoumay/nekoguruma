@@ -1024,11 +1024,32 @@ async fn a_dataset_takes_its_jobs_retention_date_and_follows_a_change() {
         "true"
     );
 
-    // Neither document shows the date.
+    // Both documents show the date, the job's and the dataset's own.
     let dataset = lab.dataset(&first).await;
     let shown = read(&lab.fx, &rita, &dataset).await;
     assert_eq!(shown.status, 200, "{} {}", shown.head, shown.body);
-    assert!(json(&shown).get("retainUntil").is_none(), "{}", shown.body);
+    let date = lab
+        .fx
+        .sql(&format!(
+            "SELECT retain_until::text FROM jobs WHERE id = '{first}'"
+        ))
+        .await;
+    assert_eq!(json(&shown)["retainUntil"], date.as_str(), "{}", shown.body);
+    let document = job_document(&lab.fx, &rita, &first).await;
+    assert_eq!(document["retainUntil"], date.as_str(), "{document}");
+
+    // Without a date there is no member, and the members that are null stay.
+    exec(
+        &lab.fx.u,
+        format!(
+            "UPDATE jobs SET retain_until = NULL WHERE id = '{first}'; \
+             UPDATE datasets SET retain_until = NULL WHERE id = '{dataset}'"
+        ),
+    )
+    .await;
+    let shown = json(&read(&lab.fx, &rita, &dataset).await);
+    assert!(shown.get("retainUntil").is_none(), "{shown}");
+    assert_eq!(shown.get("vin"), Some(&Value::Null), "{shown}");
     let document = job_document(&lab.fx, &rita, &first).await;
     assert!(document.get("retainUntil").is_none(), "{document}");
 

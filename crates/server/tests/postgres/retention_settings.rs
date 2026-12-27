@@ -831,10 +831,17 @@ async fn a_cancel_that_ends_the_job_dates_it() {
     let origin = pinned_origin(lab.u.s.addr.port());
     let r = post_cancel(lab.u.s.addr, &job, Some(&worker.cookie), Some(&origin)).await;
     assert_eq!(r.status, 202, "{} {}", r.head, r.body);
-    // The job's document does not show the date.
+    // The job's document shows the date the job was given.
     assert_eq!(json(&r)["state"], "cancelled");
-    assert!(json(&r).get("retainUntil").is_none(), "{}", r.body);
     lab.assert_dated(&job, 12, "cancelled").await;
+    let date = lab
+        .u
+        .w
+        .sql(&format!(
+            "SELECT retain_until::text FROM jobs WHERE id = '{job}'"
+        ))
+        .await;
+    assert_eq!(json(&r)["retainUntil"], date.as_str(), "{}", r.body);
     lab.finish().await;
 }
 

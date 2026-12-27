@@ -402,7 +402,7 @@ async fn a_stop_during_a_pass_ends_the_task_and_the_cut_off_pass_is_not_a_failur
     loop {
         let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() \
-             AND wait_event_type = 'Lock' AND query LIKE 'UPDATE comm_log_requests SET state%'",
+             AND wait_event_type = 'Lock' AND query LIKE 'WITH due AS MATERIALIZED%'",
         )
         .fetch_one(&w.pool)
         .await

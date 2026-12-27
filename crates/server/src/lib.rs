@@ -1055,6 +1055,8 @@ impl Server {
                 async move { db::live_agents(&pool, &ids).await }
             }
         }));
+        // The store the retention pass of job details deletes from, if there is one.
+        let retention_store = uploads.shared_store();
         // The completion pass is another: it finishes the uploads that no request repeats
         // (ADR-493 item 29), through the registry the routes use, and has nothing to do without
         // a store.
@@ -1126,7 +1128,12 @@ impl Server {
         }
         // The removal of the details of expired jobs runs beside it (ADR-589).
         if let Some(settings) = job_retention {
-            hub.adopt(job_retention::run(pool.clone(), hub.stopping(), settings));
+            hub.adopt(job_retention::run(
+                pool.clone(),
+                retention_store,
+                hub.stopping(),
+                settings,
+            ));
         }
         let service = TowerToHyperService::new(router);
         // hyper-util's graceful watch has no implementation for a connection that allows

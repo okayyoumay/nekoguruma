@@ -1777,3 +1777,82 @@ async fn an_audit_log_held_for_five_seconds_is_a_503_that_writes_no_request_and_
     assert_eq!(audits(&u).await, 2);
     u.finish().await;
 }
+
+// A job whose details the retention pass has removed is not requestable: its upload would be
+// refused. A request that reaches the job while the pass holds it waits and is then refused.
+#[tokio::test]
+async fn a_job_past_its_retention_is_refused_also_across_the_pass() {
+    let u = Up::new().await;
+    let alice = alice(&u).await;
+    let id = job(&u).await;
+    exec(
+        &u,
+        &format!(
+            "INSERT INTO retention_settings (tenant_id, kind, months) \
+             SELECT tenant_id, 'jobResult', 1 FROM jobs WHERE id = '{id}'; \
+             UPDATE jobs SET finished_at = '2000-01-01Z', retain_until = '2000-02-01', \
+                 failure_detail = 'cable' WHERE id = '{id}'"
+        ),
+    )
+    .await;
+    let shown = scope(&u, &alice, &[&id]).await;
+    assert_eq!(
+        json(&shown)["jobs"][0]["requestable"],
+        true,
+        "{}",
+        shown.body
+    );
+    let asked = body(&[&id], &digest_of(&shown));
+
+    let held = hold_audit_log(&u).await;
+    let (done, r) = tokio::join!(
+        server::job_retention::remove_expired(&u.w.pool, None, 10),
+        async {
+            wait_for_lock(&u.w.pool, "INSERT INTO audit_log", None).await;
+            let (r, ()) = tokio::join!(post(&u, &alice, &asked), async {
+                wait_for_lock(&u.w.pool, "SELECT details_removed_at", None).await;
+                held.commit().await.unwrap();
+            });
+            r
+        }
+    );
+    assert_eq!(done.unwrap().jobs, 1);
+    problem(&r, 422, Some("JOB_RETENTION_PASSED"), "across the pass");
+
+    let shown = scope(&u, &alice, &[&id]).await;
+    assert_eq!(
+        json(&shown)["jobs"][0]["requestable"],
+        false,
+        "{}",
+        shown.body
+    );
+    let r = request(&u, &alice, &[&id]).await;
+    problem(&r, 422, Some("JOB_RETENTION_PASSED"), "after the pass");
+    assert_eq!(u.w.sql("SELECT count(*) FROM comm_log_requests").await, "0");
+    u.finish().await;
+}
+
+// Whether a job has ended is judged with its row held: a reopen that commits after the request has
+// read the job, while it waits for the agent's row, is seen.
+#[tokio::test]
+async fn a_job_reopened_while_a_request_runs_is_refused() {
+    let u = Up::new().await;
+    let alice = alice(&u).await;
+    let id = job(&u).await;
+    let asked = body(&[&id], &digest_of(&scope(&u, &alice, &[&id]).await));
+    let mut held = u.w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM agents FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+
+    let (r, ()) = tokio::join!(post(&u, &alice, &asked), async {
+        wait_for_lock(&u.w.pool, "SELECT 1 FROM agents", None).await;
+        set(&u, &id, "state = 'running', finished_at = NULL").await;
+        held.commit().await.unwrap();
+    });
+
+    problem(&r, 422, Some("JOB_NOT_ENDED"), "reopened meanwhile");
+    assert_eq!(u.w.sql("SELECT count(*) FROM comm_log_requests").await, "0");
+    u.finish().await;
+}

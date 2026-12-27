@@ -16,8 +16,9 @@
 //! A read is judged in this order: the request guard, the method (405), the session layer, the
 //! dataset's job under the rule of `GET /api/v1/jobs/{jobId}` (ADR-567: the same 404 for every
 //! dataset the caller may not read), then the values, read as the job's result is
-//! ([`crate::job_results`], whose slots this route shares). Nothing is written. Never logged: the
-//! content, a digest or an object key.
+//! ([`crate::job_results`], whose slots this route shares); values the store no longer holds are
+//! 404 when the dataset is gone with them, as after the retention pass of job details (ADR-590).
+//! Nothing is written. Never logged: the content, a digest or an object key.
 
 use std::time::{Duration, Instant};
 
@@ -30,7 +31,7 @@ use shared_proto::is_canonical_uuid;
 use sqlx::{PgConnection, PgPool};
 
 use crate::db;
-use crate::job_results::{JobResults, json_bytes_response};
+use crate::job_results::{JobResults, Unread, json_bytes_response};
 use crate::jobs::{listed_job, no_such_job, path_job_id};
 use crate::operator_session::SessionOperator;
 use crate::problem::database_failure;
@@ -309,7 +310,13 @@ async fn lookup(
     let Some(job) = readable_job(&mut tx, operator, dataset, Hold::Nothing).await? else {
         return Ok(Found::NoSuchDataset);
     };
-    type Stored = (String, Option<String>, Option<String>, Option<i64>);
+    type Stored = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    );
     let row: Option<Stored> = sqlx::query_as(concat!(
         "SELECT json_build_object( \
              'datasetId', d.id, 'jobId', d.job_id, 'kind', d.kind, 'vin', d.vin, \
@@ -322,7 +329,7 @@ async fn lookup(
              'capturedAt', ",
         db::utc_micros!("d.captured_at"),
         ")::text, \
-             c.storage_key, c.digest, c.size_bytes \
+             c.storage_key, c.digest, c.size_bytes, to_char(d.retain_until, 'YYYY-MM-DD') \
          FROM datasets d LEFT JOIN dataset_chunks c ON c.tenant_id = d.tenant_id \
              AND c.dataset_id = d.id AND c.seq = 0 AND c.chunk_format = 'vmstate/1' \
          WHERE d.tenant_id = $1::uuid AND d.id = $2::uuid"
@@ -331,7 +338,7 @@ async fn lookup(
     .bind(dataset)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((metadata, key, digest, size)) = row else {
+    let Some((mut metadata, key, digest, size, retain_until)) = row else {
         return Ok(Found::NoSuchDataset);
     };
     let (Some(storage_key), Some(digest), Some(size)) = (key, digest, size) else {
@@ -340,6 +347,16 @@ async fn lookup(
     let Ok(size) = u64::try_from(size) else {
         return Ok(Found::NoValues(job));
     };
+    // A dataset without a date has no `retainUntil`; the other members stay when null.
+    if let Some(date) = retain_until
+        && metadata.ends_with('}')
+    {
+        metadata.pop();
+        metadata.push_str(&format!(
+            ",\"retainUntil\":{}}}",
+            serde_json::Value::from(date)
+        ));
+    }
     Ok(Found::Dataset {
         job,
         metadata,
@@ -376,14 +393,32 @@ pub async fn read(
             // The verdict `ok` was given to these very bytes (their length and SHA-256 are
             // checked), so they are spliced in as they are.
             match results
-                .read_verified(&job, values, metadata.into_bytes(), b"}")
+                .read_verified(&job, &values, metadata.into_bytes(), b"}")
                 .await
             {
                 Ok(bytes) => json_bytes_response(bytes),
-                Err(refusal) => refusal,
+                Err(Unread::Refused(refusal)) => refusal,
+                // The retention pass may have removed the dataset and then its object since the
+                // lookup (ADR-590): it is damage only if the dataset still names the object.
+                Err(Unread::Gone(error)) => match lookup(results.pool(), &operator, &dataset).await
+                {
+                    Ok(Found::Dataset { values: now, .. })
+                        if now.storage_key == values.storage_key =>
+                    {
+                        results.not_held(&job, &error)
+                    }
+                    found => unfound(&results, found),
+                },
             }
         }
-        Ok(Found::NoSuchDataset) => no_such_job().into_response(),
+        found => unfound(&results, found),
+    }
+}
+
+/// The answer for a lookup that gives no dataset to read.
+fn unfound(results: &JobResults, found: Result<Found, sqlx::Error>) -> Response {
+    match found {
+        Ok(Found::NoSuchDataset | Found::Dataset { .. }) => no_such_job().into_response(),
         Ok(Found::NoValues(job)) => results.damaged(&job, "the dataset has no stored values", ""),
         Err(error) => database_failure(
             &error,

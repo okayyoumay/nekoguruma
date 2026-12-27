@@ -1,7 +1,7 @@
 # ADR-589: An Hourly Pass Removes a Job's Failure Detail and Events Past Its Retention Date
 
 **Date:** 2026-12-27
-**Status:** Accepted
+**Status:** Accepted (items 2, 3 and 7 extended by ADR-590: the job batch also removes the job's objects, log requests and dataset, and the mark covers them)
 **Affects:** design 4.3, 5.3 and 8.11; `crates/server` (`job_retention`, `retention_pass`, `dataset_retention`, `retention_settings`, `agent_events`, `audit`, `lib`), `db/migrations/0031_job_detail_retention.sql`, `db/README.md`, `crates/server/docs/ngr-server.md`
 
 ## Context

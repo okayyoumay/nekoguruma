@@ -1042,3 +1042,70 @@ async fn work_records_follow_their_dataset_and_name_a_stored_template_version() 
     );
     pool.close().await;
 }
+
+// ADR-590: a job marked before migration 32 that still has an object, a log request or a dataset
+// loses its mark, so that the pass takes it again; a marked job with none keeps it.
+#[tokio::test]
+async fn a_marked_job_that_still_holds_something_is_unmarked() {
+    let pg = TestPostgres::start();
+    let pool = pg.pool();
+    db::migrate_with(&pool, &migrator_up_to(31), Duration::from_secs(30))
+        .await
+        .expect("migrations 1 to 31 apply");
+    pg.execute("INSERT INTO tenants (id, name) VALUES (gen_random_uuid(), 'jobs')")
+        .await;
+    pg.execute(
+        "INSERT INTO operators (id, tenant_id, subject, display_name) \
+         SELECT gen_random_uuid(), id, 'op', 'op' FROM tenants",
+    )
+    .await;
+    pg.execute(
+        "INSERT INTO agents (id, tenant_id, display_name, mode, public_key) \
+         SELECT gen_random_uuid(), id, 'agent', 'user', '\\x01' FROM tenants",
+    )
+    .await;
+    for vin in ["object", "request", "dataset", "nothing"] {
+        sqlx::query(sqlx::AssertSqlSafe(job_insert(
+            "acquire",
+            ", vin, state, finished_at, details_removed_at",
+            &format!(", '{vin}', 'completed', now(), now()"),
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    pg.execute(
+        "INSERT INTO job_objects (tenant_id, id, job_id, generation, kind, agent_id, \
+             storage_key, upload_id, part_bytes, size_bytes, digest, state, finished_at) \
+         SELECT tenant_id, gen_random_uuid(), id, 1, 'result', agent_id, \
+             gen_random_uuid()::text, 'u', 1, 1, repeat('ab', 32), 'finished', now() \
+         FROM jobs WHERE vin = 'object'",
+    )
+    .await;
+    pg.execute(
+        "INSERT INTO comm_log_requests (tenant_id, job_id, generation, agent_id, requested_by, \
+             state) \
+         SELECT tenant_id, id, 1, agent_id, operator_id, 'requested' FROM jobs \
+         WHERE vin = 'request'",
+    )
+    .await;
+    pg.execute(
+        "INSERT INTO datasets (tenant_id, id, job_id, kind, captured_at) \
+         SELECT tenant_id, gen_random_uuid(), id, 'procedure', now() FROM jobs \
+         WHERE vin = 'dataset'",
+    )
+    .await;
+
+    db::migrate_with(&pool, &db::MIGRATOR, Duration::from_secs(30))
+        .await
+        .expect("migration 32 applies over marked jobs");
+
+    assert_eq!(
+        pg.scalar(
+            "SELECT string_agg(vin, ',' ORDER BY vin) FROM jobs WHERE details_removed_at IS NULL"
+        )
+        .await,
+        "dataset,object,request"
+    );
+    db::close(&pool).await;
+}

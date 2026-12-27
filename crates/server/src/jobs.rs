@@ -522,7 +522,8 @@ const JOB_COLUMNS: &str = concat!(
      progress_permille, confirmation_level, \
      operator_id::text, request_hash, failure_code, procedure_code, agent_id::text, \
      dataset_id::text, dataset_error, ",
-    db::utc_micros!("dataset_removed_at")
+    db::utc_micros!("dataset_removed_at"),
+    ", to_char(CASE WHEN details_removed_at IS NULL THEN retain_until END, 'YYYY-MM-DD')"
 );
 
 type StoredRow = (
@@ -536,6 +537,7 @@ type StoredRow = (
     Option<String>,
     Option<String>,
     String,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -563,6 +565,10 @@ pub(crate) struct Stored {
     dataset_error: Option<String>,
     /// When that dataset was removed because its retention date had passed (ADR-588).
     dataset_removed_at: Option<String>,
+    /// The date the job's result is kept until (ADR-587), as `YYYY-MM-DD`; `None` once the
+    /// retention pass has removed the job's details (ADR-590), since a later change of the setting
+    /// can move the date past a result that is gone.
+    retain_until: Option<String>,
 }
 
 impl From<StoredRow> for Stored {
@@ -581,6 +587,7 @@ impl From<StoredRow> for Stored {
             dataset_id: row.10,
             dataset_error: row.11,
             dataset_removed_at: row.12,
+            retain_until: row.13,
         }
     }
 }
@@ -613,6 +620,9 @@ impl Stored {
         }
         if let Some(removed) = &self.dataset_removed_at {
             document["datasetRemovedAt"] = Value::from(removed.as_str());
+        }
+        if let Some(date) = &self.retain_until {
+            document["retainUntil"] = Value::from(date.as_str());
         }
         document
     }
@@ -2173,6 +2183,7 @@ mod tests {
             dataset_id: None,
             dataset_error: None,
             dataset_removed_at: None,
+            retain_until: None,
         };
         assert_eq!(
             stored.document(),
@@ -2200,6 +2211,7 @@ mod tests {
             dataset_id: None,
             dataset_error: None,
             dataset_removed_at: None,
+            retain_until: None,
         };
         assert_eq!(
             stored.document()["failure"],

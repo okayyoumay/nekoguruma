@@ -38,6 +38,8 @@ loopback listener as its registration sent it (1 to 65535, ADR-578). It is null 
 sent none, and the on-site approval token then carries the default, 8099.
 `migrations/0026_record_templates.sql` adds `record_templates` and makes
 `work_records.template_version` an integer (design 4.3.1, ADR-584).
+`migrations/0027_work_records.sql` binds work records to their dataset and template version and
+removes them with the dataset (ADR-585).
 
 ## How migrations are applied
 
@@ -349,6 +351,11 @@ updated or deleted; the server only writes them. The actions written today:
   the device's time of the decision, NULL when the report's is not a strict date-time; `detail`
   is empty. An approval also sets `jobs.on_site_approved_at` to the database's `now()`, which a
   later approval keeps. Issuing an approval token writes no row.
+- `workRecordCreated` (`POST /api/v1/datasets/{datasetId}/records`, ADR-585; one row per made
+  record, in the insert's transaction, none for a repeat or a refusal): `tenant_id` and
+  `operator_id` name the caller; `agent_id`, `job_id` and `vin` are those of the dataset's job;
+  `detail` has `recordId`, `datasetId`, `templateId` and `templateVersion`, and no value of the
+  record. The other columns are NULL.
 - `recordTemplateStored` (`POST /api/v1/record-templates`, ADR-584; one row per stored version,
   in the insert's transaction, none for the same bytes again or a refusal): `tenant_id` and
   `operator_id` name the caller; `detail` has `templateId`, `version` and `digest`. The other
@@ -362,8 +369,18 @@ updated or deleted; the server only writes them. The actions written today:
 `record_templates` has one row per stored version, keyed `(tenant_id, id, version)`. The server
 assigns `version` (from 1); rows are not updated or deleted. `body` is the JSON text as sent and
 `digest` its SHA-256, 64 lowercase hex digits. It is not a part of `extensions`, whose rows
-describe signed packages. `work_records.template_version` names a version of it. Work records and
-annotations are to be removed with their dataset (ADR-584).
+describe signed packages. `work_records.template_version` names a version of it. Annotations are
+to be removed with their dataset (ADR-584).
+
+**Work records (migration 0027, ADR-585)**
+`work_records` names its `procedure` dataset (`dataset_id`, required, `ON DELETE CASCADE`), a
+stored template version (`(tenant_id, template_id, template_version)`, no cascade) and the
+operator who created it (`created_by`). `(tenant_id, dataset_id, template_id, template_version)`
+is unique. `work_record_items` and `work_record_history` reference their record with
+`ON DELETE CASCADE`, so removing a dataset removes all three. `work_record_history.version` is
+the item's version that the edit made; `(tenant_id, record_id, item_id, version)` is its key.
+`work_record_items.updated_at` and `work_record_history.edited_at` default to
+`clock_timestamp()`.
 
 **Version work records per item**
 The unit of 3-way merge (4.4) is the item, so `work_record_items.version` exists.

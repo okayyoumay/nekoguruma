@@ -953,3 +953,92 @@ fn sqlstate<T>(outcome: &Result<T, sqlx::Error>) -> Option<String> {
         _ => None,
     }
 }
+
+// C1 (ADR-585): what migration 0027 refuses of rows written by hand.
+#[tokio::test]
+async fn work_records_follow_their_dataset_and_name_a_stored_template_version() {
+    const TENANT: &str = "00000000-0000-4000-8000-0000000000aa";
+    const OPERATOR: &str = "00000000-0000-4000-8000-0000000000bb";
+    const DATASET: &str = "00000000-0000-4000-8000-0000000000cc";
+    const RECORD: &str = "01890a5d-ac96-774b-8bcc-000000000001";
+    let pg = TestPostgres::start();
+    stop(start(&pg).await.unwrap()).await;
+    let pool = sqlx::PgPool::connect(&pg.url()).await.unwrap();
+    let run = async |sql: String| sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await;
+    run(format!(
+        "INSERT INTO tenants (id, name) VALUES ('{TENANT}', 't'); \
+         INSERT INTO operators (id, tenant_id, subject, display_name) \
+             VALUES ('{OPERATOR}', '{TENANT}', 'a', 'a'); \
+         INSERT INTO datasets (tenant_id, id, kind, captured_at) \
+             VALUES ('{TENANT}', '{DATASET}', 'procedure', now()); \
+         INSERT INTO record_templates (tenant_id, id, version, body, digest, created_by) \
+             VALUES ('{TENANT}', 't', 1, '{{}}', 'd', '{OPERATOR}')"
+    ))
+    .await
+    .unwrap();
+    let refused = async |sql: String| {
+        let error = run(sql).await.expect_err("a row the constraints refuse");
+        error
+            .as_database_error()
+            .unwrap()
+            .code()
+            .unwrap()
+            .into_owned()
+    };
+    let record = |id: &str, dataset: &str, version: i32, by: &str| {
+        format!(
+            "INSERT INTO work_records (tenant_id, id, dataset_id, template_id, \
+                 template_version, created_by) \
+             VALUES ('{TENANT}', '{id}', {dataset}, 't', {version}, {by})"
+        )
+    };
+    let dataset = format!("'{DATASET}'");
+    let operator = format!("'{OPERATOR}'");
+    let unknown = "'00000000-0000-4000-8000-0000000000dd'";
+    // A record needs a dataset, a stored template version and a creator.
+    assert_eq!(refused(record(RECORD, "NULL", 1, &operator)).await, "23502");
+    assert_eq!(
+        refused(record(RECORD, unknown, 1, &operator)).await,
+        "23503"
+    );
+    assert_eq!(
+        refused(record(RECORD, &dataset, 2, &operator)).await,
+        "23503"
+    );
+    assert_eq!(refused(record(RECORD, &dataset, 1, "NULL")).await, "23502");
+    assert_eq!(refused(record(RECORD, &dataset, 1, unknown)).await, "23503");
+    run(record(RECORD, &dataset, 1, &operator)).await.unwrap();
+    let other = "01890a5d-ac96-774b-8bcc-000000000002";
+    assert_eq!(
+        refused(record(other, &dataset, 1, &operator)).await,
+        "23505"
+    );
+
+    // Items and history rows belong to a record; an item's version names one edit.
+    let item = |record: &str| {
+        format!(
+            "INSERT INTO work_record_items (tenant_id, record_id, item_id, origin) \
+             VALUES ('{TENANT}', '{record}', 'a', 'manual')"
+        )
+    };
+    let edit = |record: &str, version: &str| {
+        format!(
+            "INSERT INTO work_record_history (tenant_id, record_id, item_id, version, \
+                 editor_id) VALUES ('{TENANT}', '{record}', 'a', {version}, '{OPERATOR}')"
+        )
+    };
+    assert_eq!(refused(item(other)).await, "23503");
+    assert_eq!(refused(edit(other, "1")).await, "23503");
+    assert_eq!(refused(edit(RECORD, "NULL")).await, "23502");
+    run(item(RECORD)).await.unwrap();
+    run(edit(RECORD, "1")).await.unwrap();
+    run(edit(RECORD, "2")).await.unwrap();
+    assert_eq!(refused(edit(RECORD, "2")).await, "23505");
+
+    // A version a record names is not removed.
+    assert_eq!(
+        refused("DELETE FROM record_templates".to_owned()).await,
+        "23503"
+    );
+    pool.close().await;
+}

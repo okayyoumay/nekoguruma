@@ -2048,32 +2048,197 @@ paths:
               schema: { $ref: '#/components/schemas/Annotation' }
 
   /v1/datasets/{datasetId}/records:
-    put:
-      x-ngr-status: planned
+    get:
       tags: [data]
-      summary: Update a work record (3-way merge)
+      summary: List the work records of a dataset (4.3.1, ADR-585)
       description: |
-        Detects conflicts using `baseVersion` and per-item versions (4.4).
-        Auto-filled values (from the vehicle) cannot be edited.
+        Answers the records of a `procedure` dataset without their items, oldest first, not
+        paged. Who may read them is who may read the dataset (`GET /v1/datasets/{datasetId}`);
+        everything else is the **404** of `GET /v1/jobs/{jobId}` for no job. It asks for no role
+        and writes nothing.
+      security:
+        - operatorSession: []
+      parameters:
+        - name: datasetId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The records; not cached
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [records]
+                properties:
+                  records:
+                    type: array
+                    items: { $ref: '#/components/schemas/WorkRecordSummary' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '404':
+          description: The caller can read no dataset of this ID
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      tags: [data]
+      summary: Create a work record from a template (4.3.1, ADR-585)
+      description: |
+        Creates a record of a `procedure` dataset from one stored version of a record template;
+        no item is written. It needs the dataset's read rule and the role `worker` with no scope,
+        both judged before the body is read. The client makes `recordId`, a UUIDv7 in lowercase,
+        and it is the request's idempotency key: the same ID, dataset, template ID and version
+        again answers **200** with the record as it is now. A dataset has at most one record per
+        template version. A created record has one audit record.
+
+        The body is at most 4096 bytes: **413** above that, **408** for one not complete within
+        5 seconds, **400** for a broken one, for a Content-Type other than `application/json` and
+        for a body that is not exactly the three members.
+      security:
+        - operatorSession: []
       parameters:
         - name: datasetId
           in: path
           required: true
           schema: { type: string }
       requestBody:
+        required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/RecordUpdate' }
+            schema: { $ref: '#/components/schemas/WorkRecordCreate' }
+      responses:
+        '200':
+          description: The same request made the record before; the record as it is now
+          headers:
+            Location: { schema: { type: string }, description: The record's path }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkRecord' }
+        '201':
+          description: The record this request made
+          headers:
+            Location: { schema: { type: string }, description: The record's path }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkRecord' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403':
+          description: The Origin is not the pinned one, or the caller is no `worker` with an empty scope
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: The caller can read no dataset of this ID
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '408': { $ref: '#/components/responses/Problem' }
+        '409':
+          description: The dataset has a record of this template version under another ID (`code` `RECORD_EXISTS`)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422':
+          description: The named template version is not stored (`code` `RECORD_TEMPLATE_NOT_STORED`), or the record ID belongs to a record of another dataset, template or version (`code` `RECORD_ID_IN_USE`)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+
+  /v1/records/{recordId}:
+    get:
+      tags: [data]
+      summary: Read a work record with its items (4.3.1, ADR-585)
+      description: |
+        `items` holds each item that has been written, in the byte order of the item IDs; an item
+        never written is absent. Read under the rule of the record's dataset; everything else is
+        the **404** of `GET /v1/jobs/{jobId}` for no job. It asks for no role and writes nothing.
+      security:
+        - operatorSession: []
+      parameters:
+        - name: recordId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The record; not cached
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkRecord' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '404':
+          description: The caller can read no record of this ID
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+
+  /v1/records/{recordId}/items/{itemId}:
+    put:
+      x-ngr-status: planned
+      tags: [data]
+      summary: Write one item of a work record (4.3.1, ADR-585)
+      description: |
+        Writes the item against its version, `baseVersion` 0 for an item never written. The
+        stored value again changes nothing; another value against a version that is not the
+        item's is **409**. The value is judged against the record's template version, `null`
+        clears it, an auto-filled or attachment item is not written, and changing a number that
+        exists needs a reason.
+      parameters:
+        - name: recordId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: itemId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WorkRecordItemWrite' }
       responses:
         '200':
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/RecordUpdate' }
+              schema: { $ref: '#/components/schemas/WorkRecordItem' }
         '409':
-          description: Conflict. Returns the server's latest version and the base version
+          description: The item's version is another one
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+
+  /v1/records/{recordId}/history:
+    get:
+      x-ngr-status: planned
+      tags: [data]
+      summary: Read the edits of a work record (4.3.1, ADR-585)
+      parameters:
+        - name: recordId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  history:
+                    type: array
+                    items: { $ref: '#/components/schemas/WorkRecordEdit' }
 
   /v1/changes:
     get:
@@ -2443,6 +2608,9 @@ components:
             - ACTUATOR_TEST_MISMATCH
             - ARTIFACT_NOT_STORED
             - ARTIFACT_VERSION_NOT_RECORDED
+            - RECORD_EXISTS
+            - RECORD_ID_IN_USE
+            - RECORD_TEMPLATE_NOT_STORED
             - DIGEST_MISMATCH
             - INVALID_IR_DOCUMENT
             - VIN_MISMATCH
@@ -2827,19 +2995,74 @@ components:
         digest: { type: string, pattern: '^[0-9a-f]{64}$', description: SHA-256 of the body as stored }
         createdAt: { type: string, format: date-time }
 
-    RecordUpdate:
+    WorkRecordCreate:
+      type: object
+      additionalProperties: false
+      required: [recordId, templateId, templateVersion]
+      properties:
+        recordId: { type: string, format: uuid, description: A UUIDv7 in lowercase, made by the client }
+        templateId: { type: string, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*$' }
+        templateVersion: { type: integer, minimum: 1, maximum: 2147483647 }
+
+    WorkRecordSummary:
+      type: object
+      description: A work record without its items (4.3.1)
+      additionalProperties: false
+      required: [recordId, datasetId, templateId, templateVersion, version, createdBy, createdAt]
+      properties:
+        recordId: { type: string, format: uuid }
+        datasetId: { type: string, format: uuid }
+        templateId: { type: string }
+        templateVersion: { type: integer, minimum: 1 }
+        version: { type: integer, minimum: 1, description: 1 when created, one more for each applied item write }
+        createdBy: { type: string, format: uuid, description: The operator's ID }
+        createdAt: { type: string, format: date-time }
+
+    WorkRecord:
       type: object
       description: Work record based on a record template (4.3.1)
+      additionalProperties: false
+      required: [recordId, datasetId, templateId, templateVersion, version, createdBy, createdAt, items]
       properties:
+        recordId: { type: string, format: uuid }
+        datasetId: { type: string, format: uuid }
         templateId: { type: string }
-        baseVersion: { type: integer }
+        templateVersion: { type: integer, minimum: 1 }
+        version: { type: integer, minimum: 1, description: 1 when created, one more for each applied item write }
+        createdBy: { type: string, format: uuid, description: The operator's ID }
+        createdAt: { type: string, format: date-time }
         items:
           type: array
-          items:
-            type: object
-            properties:
-              itemId: { type: string }
-              value: {}
-              version: { type: integer }
-              origin: { type: string, enum: [manual, autoFilled] }
-              reason: { type: string, description: Required when correcting }
+          items: { $ref: '#/components/schemas/WorkRecordItem' }
+
+    WorkRecordItem:
+      type: object
+      additionalProperties: false
+      required: [itemId, value, version, origin, updatedBy, updatedAt]
+      properties:
+        itemId: { type: string }
+        value: { description: 'Of the item''s type; `null` when cleared' }
+        version: { type: integer, minimum: 0 }
+        origin: { type: string, enum: [manual, autoFilled] }
+        updatedBy: { type: [string, 'null'], format: uuid, description: The operator's ID }
+        updatedAt: { type: string, format: date-time }
+
+    WorkRecordItemWrite:
+      type: object
+      additionalProperties: false
+      required: [baseVersion, value]
+      properties:
+        baseVersion: { type: integer, minimum: 0 }
+        value: {}
+        reason: { type: string, description: Required when a number that exists is changed }
+
+    WorkRecordEdit:
+      type: object
+      properties:
+        itemId: { type: string }
+        version: { type: integer, minimum: 1 }
+        baseValue: {}
+        newValue: {}
+        reason: { type: [string, 'null'] }
+        editorId: { type: string, format: uuid }
+        editedAt: { type: string, format: date-time }

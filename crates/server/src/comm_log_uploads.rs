@@ -220,9 +220,13 @@ pub(crate) struct ScopeJob {
 const SCOPE_SQL: &str = concat!(
     "SELECT j.id::text, j.agent_id::text, j.kind, j.vin, \
          (extract(epoch FROM j.created_at) * 1000000)::bigint, \
-         to_char(j.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), \
+         ",
+    db::utc_micros!("j.created_at"),
+    ", \
          (extract(epoch FROM j.finished_at) * 1000000)::bigint, \
-         to_char(j.finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), \
+         ",
+    db::utc_micros!("j.finished_at"),
+    ", \
          j.delivered_at IS NOT NULL, (a.revoked_at IS NOT NULL OR NOT ",
     db::on_allow_list!("j.tenant_id", "j.agent_id", "$2::uuid"),
     "), \

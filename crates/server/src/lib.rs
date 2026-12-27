@@ -39,6 +39,7 @@ pub mod object_server;
 pub mod operator_session;
 pub mod problem;
 pub(crate) mod reconcile;
+pub mod record_templates;
 pub mod register;
 pub mod registration;
 mod resend;
@@ -340,6 +341,36 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
             state.pool.clone(),
             &state.uploads,
         ));
+    // The record-template store takes the same layer and has its own state (ADR-584).
+    let record_templates = mounts.mount(
+        Router::new(),
+        Method::GET,
+        record_templates::PATH,
+        get(record_templates::list).route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            operator_session::require_session,
+        )),
+    );
+    let record_templates = mounts.mount(
+        record_templates,
+        Method::POST,
+        record_templates::PATH,
+        post(record_templates::store).route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            operator_session::require_session,
+        )),
+    );
+    let record_templates = mounts
+        .mount(
+            record_templates,
+            Method::GET,
+            record_templates::VERSION_PATH,
+            get(record_templates::read).route_layer(middleware::from_fn_with_state(
+                auth.clone(),
+                operator_session::require_session,
+            )),
+        )
+        .with_state(record_templates::RecordTemplates::new(state.pool.clone()));
     let operator = mounts.mount(
         Router::new(),
         Method::POST,
@@ -448,6 +479,7 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
         .merge(approval_tokens)
         .merge(comm_log_uploads)
         .merge(documents)
+        .merge(record_templates)
         .merge(uploads)
         .merge(register)
         .merge(exchange)

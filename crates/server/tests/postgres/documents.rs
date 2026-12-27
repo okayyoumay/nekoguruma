@@ -232,6 +232,16 @@ pub(crate) async fn operator_at(
     }
 }
 
+impl Operator {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn tenant(&self) -> &str {
+        &self.tenant
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Requests
 

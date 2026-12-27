@@ -8,7 +8,7 @@
   "additionalProperties": false,
   "properties": {
     "schemaVersion": { "type": "integer", "const": 1 },
-    "id": { "type": "string" },
+    "id": { "$ref": "#/$defs/id" },
     "titleId": { "type": "integer", "description": "Message text ID. Resolved by the extension (9.2)" },
 
     "appliesTo": {
@@ -29,12 +29,17 @@
   },
 
   "$defs": {
+    "id": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    },
     "item": {
       "type": "object",
       "required": ["id", "type"],
       "additionalProperties": false,
       "properties": {
-        "id": { "type": "string" },
+        "id": { "$ref": "#/$defs/id", "description": "Unique within the template" },
         "labelId": { "type": "integer" },
         "type": {
           "type": "string",
@@ -113,7 +118,7 @@
       "allOf": [
         {
           "if": { "properties": { "type": { "const": "choice" } }, "required": ["type"] },
-          "then": { "required": ["choices"] }
+          "then": { "required": ["choices"], "properties": { "choices": { "minItems": 1 } } }
         },
         {
           "if": { "properties": { "type": { "const": "attachment" } }, "required": ["type"] },

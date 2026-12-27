@@ -341,14 +341,13 @@ async fn is_unscoped_worker(
     tenant: &str,
     operator: &str,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    db::statement_timeouts(&mut tx).await?;
-    let (worker,): (bool,) = sqlx::query_as(concat!("SELECT ", db::worker_unscoped!()))
-        .bind(tenant)
-        .bind(operator)
-        .fetch_one(&mut *tx)
-        .await?;
-    Ok(worker)
+    db::holds_role(
+        pool,
+        concat!("SELECT ", db::worker_unscoped!()),
+        tenant,
+        operator,
+    )
+    .await
 }
 
 /// Whether the tenant holds a row for the digest.

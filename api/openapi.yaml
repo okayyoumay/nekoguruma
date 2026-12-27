@@ -2116,6 +2116,7 @@ paths:
           description: The same request made the record before; the record as it is now
           headers:
             Location: { schema: { type: string }, description: The record's path }
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/WorkRecord' }
@@ -2123,6 +2124,7 @@ paths:
           description: The record this request made
           headers:
             Location: { schema: { type: string }, description: The record's path }
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/WorkRecord' }
@@ -3042,7 +3044,7 @@ components:
       properties:
         itemId: { type: string }
         value: { description: 'Of the item''s type; `null` when cleared' }
-        version: { type: integer, minimum: 0 }
+        version: { type: integer, minimum: 1 }
         origin: { type: string, enum: [manual, autoFilled] }
         updatedBy: { type: [string, 'null'], format: uuid, description: The operator's ID }
         updatedAt: { type: string, format: date-time }

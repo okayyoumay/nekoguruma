@@ -33,7 +33,7 @@ use crate::datasets::{Hold, readable_job};
 use crate::db;
 use crate::health::may_log;
 use crate::job_results::json_bytes_response;
-use crate::jobs::{no_such_job, path_job_id};
+use crate::jobs::{NO_SUCH_JOB, no_such_job, path_job_id};
 use crate::operator_session::SessionOperator;
 use crate::problem::{Problem, database_failure};
 use crate::record_templates::template::{self, Object};
@@ -47,6 +47,8 @@ pub const RECORD_PATH: &str = "/api/v1/records/{recordId}";
 pub const MAX_BODY: usize = 4096;
 /// A refusal, or a database failure, is logged at most this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
+/// The title of the 500.
+const FAILED: &str = "The request failed";
 
 /// The members of a `WorkRecord` document without `items`, of the row `r`, as a call of
 /// `json_build_object`; `$more` adds further members.
@@ -113,7 +115,7 @@ impl Inner {
         database_failure(
             error,
             "work records",
-            ["Work records unavailable", "The request failed"],
+            ["Work records unavailable", FAILED],
             [&self.database[0], &self.database[1]],
             Instant::now(),
             LOG_EVERY,
@@ -152,14 +154,23 @@ fn is_uuid_v7(id: &str) -> bool {
 /// The request a body holds: an object of exactly the three members, the record's ID a UUIDv7,
 /// the template's ID one a template can have and the version a positive integer.
 fn new_record(body: &[u8]) -> Option<NewRecord> {
+    // Refusals are logged at `debug`: the client's own mistake.
     let Object(new) = serde_json::from_slice::<Object<NewRecord>>(body)
         .inspect_err(|error| {
-            // At `debug`: the client's own mistake.
             tracing::debug!(error = %error, "a work record request is refused");
         })
         .ok()?;
-    (is_uuid_v7(&new.record_id) && template::is_id(&new.template_id) && new.template_version >= 1)
-        .then_some(new)
+    let reason = if !is_uuid_v7(&new.record_id) {
+        "the record ID is no UUIDv7"
+    } else if !template::is_id(&new.template_id) {
+        "the template ID is no template's"
+    } else if new.template_version < 1 {
+        "the template version is below 1"
+    } else {
+        return Some(new);
+    };
+    tracing::debug!(error = reason, "a work record request is refused");
+    None
 }
 
 /// Why the caller may not create a record of the dataset.
@@ -227,7 +238,7 @@ async fn insert(
     operator: &SessionOperator,
     dataset: &str,
     new: &NewRecord,
-) -> Result<Creation, sqlx::Error> {
+) -> Result<Creation, audit::WriteError> {
     let tenant = &operator.tenant_id;
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -248,23 +259,27 @@ async fn insert(
     if !stored {
         return Ok(Creation::TemplateNotStored);
     }
-    // No conflict target: the record's ID and its place are both arbiters.
-    let made = sqlx::query(
-        "INSERT INTO work_records (tenant_id, id, dataset_id, template_id, template_version, \
-             created_by) \
-         VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6::uuid) ON CONFLICT DO NOTHING",
-    )
-    .bind(tenant)
-    .bind(&new.record_id)
-    .bind(dataset)
-    .bind(&new.template_id)
-    .bind(new.template_version)
-    .bind(&operator.operator_id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        == 1;
-    if !made {
+    let mut retried = false;
+    let made = loop {
+        // No conflict target: the record's ID and its place are both arbiters.
+        let made = sqlx::query(
+            "INSERT INTO work_records (tenant_id, id, dataset_id, template_id, \
+                 template_version, created_by) \
+             VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6::uuid) ON CONFLICT DO NOTHING",
+        )
+        .bind(tenant)
+        .bind(&new.record_id)
+        .bind(dataset)
+        .bind(&new.template_id)
+        .bind(new.template_version)
+        .bind(&operator.operator_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if made {
+            break true;
+        }
         let same: Option<(bool,)> = sqlx::query_as(
             "SELECT dataset_id = $3::uuid AND template_id = $4 AND template_version = $5 \
              FROM work_records WHERE tenant_id = $1::uuid AND id = $2::uuid",
@@ -277,11 +292,15 @@ async fn insert(
         .fetch_optional(&mut *tx)
         .await?;
         match same {
-            Some((true,)) => {}
+            Some((true,)) => break false,
             Some((false,)) => return Ok(Creation::IdInUse),
-            None => return Ok(Creation::RecordExists),
+            // The place is another record's, or the record that held the ID went with its
+            // dataset after the insert met it. A second insert tells the two apart: the
+            // dataset's lock keeps a record in this place from going.
+            None if retried => return Ok(Creation::RecordExists),
+            None => retried = true,
         }
-    }
+    };
     let (document,): (String,) = sqlx::query_as(RECORD_SQL)
         .bind(tenant)
         .bind(&new.record_id)
@@ -335,11 +354,12 @@ pub async fn create(
     let inner = &*records.0;
     let dataset = match path_job_id(dataset_id) {
         Ok(dataset) => dataset,
-        Err(problem) => return problem.into_response(),
+        // The path holds no ID. The body is unread, so the connection ends.
+        Err(_) => return closing(StatusCode::NOT_FOUND, NO_SUCH_JOB),
     };
     match writer_before_the_body(&inner.pool, &operator, &dataset).await {
         Ok(None) => {}
-        Ok(Some(Refusal::NoDataset)) => return no_such_job().into_response(),
+        Ok(Some(Refusal::NoDataset)) => return closing(StatusCode::NOT_FOUND, NO_SUCH_JOB),
         Ok(Some(Refusal::NotWorker)) => return inner.not_permitted(&operator),
         Err(error) => return inner.database_failure(&error),
     }
@@ -356,7 +376,11 @@ pub async fn create(
     };
     let creation = match insert(&inner.pool, &operator, &dataset, &new).await {
         Ok(creation) => creation,
-        Err(error) => return inner.database_failure(&error),
+        Err(audit::WriteError::Database(error)) => return inner.database_failure(&error),
+        Err(error @ audit::WriteError::Count(_)) => {
+            tracing::error!(error = %error, "work records failed");
+            return Problem::new(StatusCode::INTERNAL_SERVER_ERROR, FAILED).into_response();
+        }
     };
     match creation {
         Creation::Created(document) => {

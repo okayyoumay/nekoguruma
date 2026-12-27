@@ -1237,7 +1237,8 @@ store set after the router is built does not reach it; its slots and log gates a
   (exactly `recordId`, `templateId` and `templateVersion`, the ID a UUIDv7, else 400); then one
   READ COMMITTED transaction (503, 500): the access again, with the dataset's row locked
   `FOR KEY SHARE`; the template version (422 `RECORD_TEMPLATE_NOT_STORED`); the insert
-  `ON CONFLICT DO NOTHING`. An insert that made nothing answers 200 for a record of the same ID,
+  `ON CONFLICT DO NOTHING`, tried once more when it made nothing and no record has the ID (the
+  record that held it may have gone with its dataset). An insert that made nothing answers 200 for a record of the same ID,
   dataset and template version, 422 `RECORD_ID_IN_USE` for the ID on another, and 409
   `RECORD_EXISTS` when the place is another record's. A made record commits with its
   `workRecordCreated` audit row and 201.

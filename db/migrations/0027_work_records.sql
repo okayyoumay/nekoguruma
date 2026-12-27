@@ -9,10 +9,12 @@
 --                         (tenant_id, record_id, item_id, version) identifies an edit; removed
 --                         with its record
 --
--- `updated_at` and `edited_at` are the time of the write, not of the transaction's start.
+-- `created_at`, `updated_at` and `edited_at` are the time of the write, not of the transaction's
+-- start.
 ALTER TABLE work_records
     ALTER COLUMN dataset_id SET NOT NULL,
     ADD COLUMN created_by uuid NOT NULL REFERENCES operators(id),
+    ALTER COLUMN created_at SET DEFAULT clock_timestamp(),
     ADD CONSTRAINT work_records_dataset_fkey FOREIGN KEY (tenant_id, dataset_id)
         REFERENCES datasets (tenant_id, id) ON DELETE CASCADE,
     ADD CONSTRAINT work_records_template_fkey

@@ -234,12 +234,21 @@ pub(crate) async fn on_site_decision(
     Ok(written > 0)
 }
 
+/// Why the audit row of a created work record is not there.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WriteError {
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error("the audit row of a created work record was written {0} times")]
+    Count(u64),
+}
+
 /// Writes the `workRecordCreated` row of a work record inserted in this transaction (ADR-585).
 ///
 /// The row names the operator who created it; the job, the agent and the VIN are copied from the
 /// job of the record's dataset. The detail holds the record's ID, its dataset's and the
-/// template's ID and version, and no value of a record. A count other than one row is an
-/// internal error ([`sqlx::Error::RowNotFound`]): the record is not committed without it.
+/// template's ID and version, and no value of a record. A count other than one row is
+/// [`WriteError::Count`]: the record is not committed without it.
 pub(crate) async fn work_record_created(
     tx: &mut PgConnection,
     tenant_id: &str,
@@ -248,7 +257,7 @@ pub(crate) async fn work_record_created(
     dataset_id: &str,
     template_id: &str,
     template_version: i32,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), WriteError> {
     let written = sqlx::query(
         "INSERT INTO audit_log (tenant_id, operator_id, agent_id, job_id, vin, action, detail) \
          SELECT j.tenant_id, $3::uuid, j.agent_id, j.id, j.vin, 'workRecordCreated', \
@@ -267,7 +276,7 @@ pub(crate) async fn work_record_created(
     .await?
     .rows_affected();
     if written != 1 {
-        return Err(sqlx::Error::RowNotFound);
+        return Err(WriteError::Count(written));
     }
     Ok(())
 }

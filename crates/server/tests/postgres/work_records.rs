@@ -637,7 +637,7 @@ async fn a_caller_without_access_is_answered_before_the_body_is_read() {
     let addr = lab.u.s.addr;
     for (caller, status) in [(&outside, 404), (&none, 403)] {
         let announced = format!(
-            "POST {} HTTP/1.1\r\n{}\r\nConnection: close\r\nOrigin: {}\r\nCookie: {}\r\n\
+            "POST {} HTTP/1.1\r\n{}\r\nOrigin: {}\r\nCookie: {}\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
             records_path(&dataset),
             host_header(addr),
@@ -647,6 +647,8 @@ async fn a_caller_without_access_is_answered_before_the_body_is_read() {
         );
         let r = exchange_bytes(addr, &announced, b"", false).await;
         problem(&r, status, None, "a body over the bound");
+        // The request asks to keep the connection: the server ends it, the body unread.
+        assert_eq!(r.header("connection"), Some("close"), "{status}");
         for (content_type, body) in [("application/json", "{"), ("text/plain", "x")] {
             let raw = lab.raw(Some(caller), &dataset, content_type, body);
             problem(&exchange(addr, &raw).await, status, None, body);
@@ -686,6 +688,31 @@ async fn access_lost_while_the_body_arrives_writes_nothing() {
         problem(&r, status, None, table);
     }
     assert_eq!(lab.counts().await, expect_counts(0, 0));
+    lab.u.finish().await;
+}
+
+#[tokio::test]
+async fn an_id_that_is_freed_while_the_record_is_made_is_used() {
+    let lab = Lab::new().await;
+    let gone = lab.dataset().await;
+    made(&lab.create(&lab.alice, &gone, 1).await, 201);
+    let dataset = lab.dataset().await;
+    // Removes the record that holds the ID after an insert has met it, as the removal of its
+    // dataset by another transaction would: a statement trigger runs after an insert that made
+    // no row too.
+    exec(
+        &lab.u,
+        format!(
+            "CREATE FUNCTION free_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                 DELETE FROM work_records WHERE dataset_id = '{gone}'; RETURN NULL; END $$; \
+             CREATE TRIGGER free_id AFTER INSERT ON work_records \
+                 FOR EACH STATEMENT EXECUTE FUNCTION free_id()"
+        ),
+    )
+    .await;
+    let record = made(&lab.create(&lab.alice, &dataset, 1).await, 201);
+    assert_eq!(record["datasetId"], dataset.as_str());
+    assert_eq!(lab.count("work_records").await, "1");
     lab.u.finish().await;
 }
 

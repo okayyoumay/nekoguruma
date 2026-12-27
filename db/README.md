@@ -379,8 +379,8 @@ operator who created it (`created_by`). `(tenant_id, dataset_id, template_id, te
 is unique. `work_record_items` and `work_record_history` reference their record with
 `ON DELETE CASCADE`, so removing a dataset removes all three. `work_record_history.version` is
 the item's version that the edit made; `(tenant_id, record_id, item_id, version)` is its key.
-`work_record_items.updated_at` and `work_record_history.edited_at` default to
-`clock_timestamp()`.
+`work_records.created_at`, `work_record_items.updated_at` and `work_record_history.edited_at`
+default to `clock_timestamp()`.
 
 **Version work records per item**
 The unit of 3-way merge (4.4) is the item, so `work_record_items.version` exists.

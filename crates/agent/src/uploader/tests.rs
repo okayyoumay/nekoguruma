@@ -202,28 +202,6 @@ impl Rig {
     }
 }
 
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for Log {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Log {
-    type Writer = Log;
-
-    fn make_writer(&'a self) -> Log {
-        self.clone()
-    }
-}
-
 fn routes_of(sim: &Sim) -> Vec<Route> {
     sim.log().iter().map(|l| l.route).collect()
 }
@@ -1891,15 +1869,7 @@ async fn a_proved_begin_409_removes_a_log_entry_and_leaves_its_file() {
 /// warning, and being proved it lets the next unproved answer warn again.
 #[tokio::test(start_paused = true)]
 async fn a_proved_begin_409_is_warned_with_its_status_and_rearms_the_unproven_warning() {
-    let log = Log::default();
-    let _guard = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_writer(log.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::DEBUG)
-            .finish(),
-    );
-    tracing::callsite::rebuild_interest_cache();
+    let log = crate::test_log::capture(tracing::Level::DEBUG);
     let mut rig = Rig::new();
     rig.result(1, DATA).await;
     rig.sim
@@ -1911,7 +1881,7 @@ async fn a_proved_begin_409_is_warned_with_its_status_and_rearms_the_unproven_wa
     rig.until(|s| s.abandoned == 1).await;
     rig.result(2, DATA).await;
     rig.until(|s| s.retries == 2).await;
-    let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    let text = log.text();
     let lines: Vec<&str> = text.lines().collect();
     let unproven_warnings = lines
         .iter()

@@ -5,8 +5,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tracing_subscriber::fmt::MakeWriter;
-
 use super::*;
 use crate::journal::push_frame;
 use crate::outbox::Step;
@@ -85,28 +83,6 @@ fn lengths_after(dir: &Path, count: u32) -> Vec<u64> {
             fs::metadata(file_of(dir)).unwrap().len()
         })
         .collect()
-}
-
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for Capture {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for Capture {
-    type Writer = Capture;
-
-    fn make_writer(&'a self) -> Capture {
-        self.clone()
-    }
 }
 
 // D1
@@ -290,13 +266,10 @@ fn d3_a_torn_last_frame_is_cut_off_and_its_job_is_new_again() {
     }
     for (k, bytes) in tails.into_iter().enumerate() {
         fs::write(file_of(dir.path()), &bytes).unwrap();
-        let log = Capture::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(log.clone())
-            .with_ansi(false)
-            .without_time()
-            .finish();
-        let ledger = tracing::subscriber::with_default(subscriber, || open(dir.path()).unwrap());
+        let (ledger, log) = {
+            let capture = crate::test_log::capture(tracing::Level::INFO);
+            (open(dir.path()).unwrap(), capture.log())
+        };
         assert_eq!(ledger.highest(&job(2)), Some(1), "tail {k}");
         assert_eq!(
             ledger.highest(&job(3)),
@@ -308,7 +281,7 @@ fn d3_a_torn_last_frame_is_cut_off_and_its_job_is_new_again() {
             lengths[1],
             "tail {k}: cut"
         );
-        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let text = log.text();
         assert_eq!(text.matches("WARN").count(), 1, "tail {k}: {text}");
         let cut = bytes.len() - usize::try_from(lengths[1]).unwrap();
         assert!(text.contains(&format!("cut={cut}")), "{text}");

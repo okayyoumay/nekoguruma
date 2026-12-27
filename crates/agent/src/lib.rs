@@ -96,6 +96,8 @@ pub mod service;
 #[cfg(windows)]
 mod session_end;
 pub mod state;
+#[cfg(test)]
+mod test_log;
 pub mod upload_ledger;
 pub mod uploader;
 pub mod vci_shell;

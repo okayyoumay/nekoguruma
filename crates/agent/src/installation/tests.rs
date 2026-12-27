@@ -5,10 +5,8 @@
 //! (`Policy::trusting_current_user` exists only there).
 
 use std::io;
-use std::sync::Mutex;
 
 use shared_crypto::{Signer, SigningKey};
-use tracing_subscriber::fmt::MakeWriter;
 
 use super::*;
 
@@ -618,39 +616,16 @@ fn d15_the_first_problem_in_the_fixed_order_decides() {
 /// fingerprint; the path and the origin only in `external`; the PEM never.
 #[test]
 fn d16_the_log_names_the_decisions_and_keeps_the_origin_in_external() {
-    #[derive(Clone, Default)]
-    struct Log(std::sync::Arc<Mutex<Vec<u8>>>);
-    impl io::Write for Log {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    impl<'a> MakeWriter<'a> for Log {
-        type Writer = Log;
-        fn make_writer(&'a self) -> Log {
-            self.clone()
-        }
-    }
     let key = SigningKey::generate().unwrap().public_key();
     let pem = key.to_spki_pem();
     let text = format!(
         "mode = \"device\"\nserver_url = \"http://127.0.0.1:8080\"\ndistribution_root_pem = {pem:?}\n"
     );
     let installation = ok(&text);
-    let log = Log::default();
-    let guard = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_writer(log.clone())
-            .with_ansi(false)
-            .finish(),
-    );
+    let capture = crate::test_log::capture(tracing::Level::INFO);
     installation.log(Path::new("/some/dir/agent.toml"));
-    drop(guard);
-    let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let logged = capture.text();
+    drop(capture);
     assert!(logged.contains("installation file read"), "{logged}");
     assert!(logged.contains("mode=device"), "{logged}");
     assert!(

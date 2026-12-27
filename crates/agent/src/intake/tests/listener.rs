@@ -3,13 +3,11 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::sync::Mutex as StdMutex;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tracing_subscriber::fmt::MakeWriter;
 
 use super::on_site::{Token, actuator_test, approved, ran, rig_on_a_manual_clock};
 use super::*;
@@ -158,49 +156,9 @@ fn assert_answer(reply: &Reply, status: u16, code: Option<&str>) {
     );
 }
 
-/// A captured operational log.
-#[derive(Clone, Default)]
-struct Log(Arc<StdMutex<Vec<u8>>>);
-
-impl io::Write for Log {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for Log {
-    type Writer = Log;
-
-    fn make_writer(&'a self) -> Log {
-        self.clone()
-    }
-}
-
-/// Captures the events of this thread at every level, for as long as the guard lives.
-fn capture() -> (Log, tracing::Dispatch, tracing::subscriber::DefaultGuard) {
-    let log = Log::default();
-    // While only one subscriber lives, a call site first reached on another test's thread, which
-    // has none, is cached as disabled; with a second one alive every subscriber is asked.
-    let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let guard = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_writer(log.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::TRACE)
-            .finish(),
-    );
-    tracing::callsite::rebuild_interest_cache();
-    (log, second, guard)
-}
-
 #[tokio::test]
 async fn the_port_is_open_only_while_a_job_waits_and_an_approval_lets_the_job_go_on() {
-    let (log, _second, _guard) = capture();
+    let log = crate::test_log::capture(tracing::Level::TRACE);
     let port = free_port();
     let (rig, _clock) = listening(port);
     assert!(!is_open(&rig, port).await, "no job waits");
@@ -220,12 +178,6 @@ async fn the_port_is_open_only_while_a_job_waits_and_an_approval_lets_the_job_go
     let text = log.text();
     assert!(text.contains(&job_id(1)), "the request is logged: {text}");
     assert!(!text.contains(&STANDARD.encode(&token)), "{text}");
-}
-
-impl Log {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-    }
 }
 
 #[tokio::test]
@@ -496,7 +448,7 @@ async fn a_connection_over_the_cap_is_closed_unanswered() {
 #[tokio::test]
 async fn a_port_that_cannot_be_bound_is_warned_about_once_for_each_wait() {
     const WARNING: &str = "cannot listen for on-site approval";
-    let (log, _second, _guard) = capture();
+    let log = crate::test_log::capture(tracing::Level::TRACE);
     let holder = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = holder.local_addr().unwrap().port();
     let (rig, _clock) = rig_on_a_manual_clock("personal");

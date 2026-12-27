@@ -201,8 +201,6 @@ mod tests {
     use super::*;
     use shared_crypto::{SIGNATURE_LEN, Signer, SigningKey, proof, random_32, sign_tagged};
     use shared_proto::{AgentId, INSTRUCTION_VERSION, JobId, JobKind, VciId, Vin};
-    use std::sync::{Arc, Mutex};
-    use tracing_subscriber::fmt::MakeWriter;
 
     const AGENT: &str = "agent-under-test";
     const JOB: &str = "0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a90";
@@ -509,28 +507,6 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for Captured {
-        type Writer = Captured;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
     /// A refusal writes one entry with the reason and no field of the refused payload; a good
     /// envelope writes none.
     #[test]
@@ -538,24 +514,17 @@ mod tests {
         let (key, i) = setup();
         let other = SigningKey::generate().unwrap();
         let _guard = GATE.lock().unwrap_or_else(|e| e.into_inner());
-        let captured = Captured::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(captured.clone())
-            .with_ansi(false)
-            .finish();
         let trusted = key.public_key();
         let good = sealed(&key, &i);
         let foreign = sealed(&other, &i);
         let wrong_agent = sealed(&key, &sorted(body("some-other-agent")));
-        tracing::subscriber::with_default(subscriber, || {
-            // The entry's callsites may be cached as disabled by an earlier test's call.
-            tracing::callsite::rebuild_interest_cache();
-            open(&good, &trusted, AGENT).unwrap();
-            assert!(captured.0.lock().unwrap().is_empty());
-            open(&foreign, &trusted, AGENT).unwrap_err();
-            open(&wrong_agent, &trusted, AGENT).unwrap_err();
-        });
-        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let capture = crate::test_log::capture(tracing::Level::INFO);
+        open(&good, &trusted, AGENT).unwrap();
+        assert!(capture.text().is_empty());
+        open(&foreign, &trusted, AGENT).unwrap_err();
+        open(&wrong_agent, &trusted, AGENT).unwrap_err();
+        let text = capture.text();
+        drop(capture);
         assert_eq!(text.lines().count(), 2, "{text}");
         assert!(text.contains("job instruction refused"), "{text}");
         assert!(text.contains("reason=\"UnknownKey\""), "{text}");

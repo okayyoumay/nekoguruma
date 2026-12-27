@@ -33,7 +33,6 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
-use tracing_subscriber::fmt::MakeWriter;
 
 use super::channel::{self, CONTROL_PATH, HEARTBEAT};
 use super::dial::{Dialled, Stream};
@@ -64,31 +63,13 @@ const JOB_ID: &str = "0194f0a2-7c3e-7d11-8a52-3f6f9b1c2d4f";
 // ---------------------------------------------------------------------------------------------
 // The log
 
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for Log {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for Log {
-    type Writer = Log;
-
-    fn make_writer(&'a self) -> Log {
-        self.clone()
-    }
-}
+/// The captured log, with the queries the tests make of it.
+#[derive(Clone)]
+struct Log(crate::test_log::Log);
 
 impl Log {
     fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        self.0.text()
     }
 
     fn lines(&self, level: &str) -> Vec<String> {
@@ -660,7 +641,7 @@ struct Env {
     /// The agent's own intake, when the test asked for it.
     _job_intake: Option<crate::intake::Handle>,
     // Dropped last: the log stays captured until the loop has ended.
-    _subscriber: tracing::subscriber::DefaultGuard,
+    _capture: crate::test_log::Capture,
 }
 
 type Ws = WebSocketStream<DuplexStream>;
@@ -719,15 +700,8 @@ impl Env {
     }
 
     fn with(opts: Opts) -> Env {
-        let log = Log::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(log.clone())
-            .with_ansi(false)
-            .without_time()
-            .with_max_level(tracing::Level::DEBUG)
-            .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
-        tracing::callsite::rebuild_interest_cache();
+        let capture = crate::test_log::capture(tracing::Level::DEBUG);
+        let log = Log(capture.log());
         let fx = Fixture::with_origin(opts.origin);
         if opts.preset != "personal" {
             let mut record = Record::read(&fx.record_path()).unwrap();
@@ -800,7 +774,7 @@ impl Env {
             started,
             capabilities,
             _job_intake: job_intake,
-            _subscriber: guard,
+            _capture: capture,
         }
     }
 

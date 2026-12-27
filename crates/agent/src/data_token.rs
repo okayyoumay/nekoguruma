@@ -156,43 +156,14 @@ impl Holder {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
     use super::*;
     use exchange::Log;
 
-    /// A log writer that every event is appended to.
-    #[derive(Clone, Default)]
-    struct Sink(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Sink {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// The lines `act` logs at debug level and above, one string each.
     fn logged(act: impl FnOnce()) -> Vec<String> {
-        let out = Sink::default();
-        let writer = out.clone();
-        let guard = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_writer(move || writer.clone())
-                .with_ansi(false)
-                .with_max_level(tracing::Level::DEBUG)
-                .finish(),
-        );
-        // Another test's thread may have cached a call site as disabled before this subscriber
-        // existed.
-        tracing::callsite::rebuild_interest_cache();
+        let capture = crate::test_log::capture(tracing::Level::DEBUG);
         act();
-        drop(guard);
-        let text = String::from_utf8_lossy(&out.0.lock().unwrap()).into_owned();
+        let text = capture.text();
         text.lines().map(str::to_owned).collect()
     }
 

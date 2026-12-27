@@ -24,7 +24,6 @@ use shared_proto::{AgentId, INSTRUCTION_VERSION, JobId, JobInstruction, JobKind,
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::time::Instant;
-use tracing_subscriber::fmt::MakeWriter;
 
 use super::*;
 use crate::answer_proof::TestProver;
@@ -1405,51 +1404,18 @@ async fn read_document_returns_the_bytes_of_one_verified_load() {
 
 // ---------------------------------------------------------------- A21
 
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for Log {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for Log {
-    type Writer = Log;
-
-    fn make_writer(&'a self) -> Log {
-        self.clone()
-    }
-}
-
-/// Sets up a subscriber that writes every event to the returned log, with the gate held: no
-/// other test's fetcher runs while this subscriber is set up and used.
-fn capture() -> (Gate, Log, tracing::subscriber::DefaultGuard) {
+/// Captures this thread's events at debug level and above, with the gate held: no other test's
+/// fetcher runs while the capture lives.
+fn capture() -> (Gate, crate::test_log::Capture) {
     let gate = gate();
-    let log = Log::default();
-    let guard = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_writer(log.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::DEBUG)
-            .finish(),
-    );
-    // Another test's thread may have cached a call site as disabled before this subscriber
-    // existed.
-    tracing::callsite::rebuild_interest_cache();
-    (gate, log, guard)
+    (gate, crate::test_log::capture(tracing::Level::DEBUG))
 }
 
 /// A21: whatever happens, the log has kinds, classes and statuses and no URL, token, digest,
 /// signature or body.
 #[tokio::test(start_paused = true)]
 async fn the_log_holds_no_url_token_digest_or_body() {
-    let (_gate, log, _guard) = capture();
+    let (_gate, log) = capture();
     let secret = b"SECRET-DOCUMENT-BODY";
     let rig = Rig::one(secret);
     {
@@ -1475,8 +1441,7 @@ async fn the_log_holds_no_url_token_digest_or_body() {
         r#"{"url":"http://127.0.0.2:9000/SECRET-URL-PATH","expiresInSecs":60}"#,
     ));
     let _ = fine.doc(0).await;
-    let text = log.0.lock().unwrap().clone();
-    let text = String::from_utf8_lossy(&text).into_owned();
+    let text = log.text();
     assert!(text.contains("document"), "{text}");
     assert!(text.contains("retry") || text.contains("refused"), "{text}");
     let hash = hex(&digest(secret));
@@ -1637,7 +1602,7 @@ async fn attempts_that_run_out_are_never_a_refusal() {
 /// answer after a token was issued is another class.
 #[tokio::test(start_paused = true)]
 async fn an_unproven_class_warns_once_per_token() {
-    let (_gate, log, _guard) = capture();
+    let (_gate, log) = capture();
     let rig = Rig::one(b"d");
     rig.serve_body(b"d");
     {
@@ -1658,7 +1623,7 @@ async fn an_unproven_class_warns_once_per_token() {
         rig.doc(0).await,
         Err(FetchError::Unproven { status: Some(200) })
     ));
-    let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    let text = log.text();
     let lines: Vec<&str> = text
         .lines()
         .filter(|l| l.contains("not proved by the server"))

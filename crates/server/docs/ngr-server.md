@@ -985,7 +985,8 @@ also refuses a route mounted any other way.
   `GET /api/v1/record-templates/{templateId}/versions/{version}` (`api/openapi.yaml`;
   `record_templates.rs`; design 4.3.1, ADR-584): the record-template store, behind the operator
   session. See "Record templates" below.
-- `POST` and `GET /api/v1/datasets/{datasetId}/records` and `GET /api/v1/records/{recordId}`
+- `POST` and `GET /api/v1/datasets/{datasetId}/records`, `GET /api/v1/records/{recordId}`,
+  `PUT /api/v1/records/{recordId}/items/{itemId}` and `GET /api/v1/records/{recordId}/history`
   (`api/openapi.yaml`; `work_records.rs`; design 4.3.1, ADR-585): the work records of a
   `procedure` dataset, behind the operator session. See "Work records" below.
 - `GET /api/v1/comm-log-uploads/scope` and `POST /api/v1/comm-log-uploads` (`api/openapi.yaml`;
@@ -1228,8 +1229,8 @@ store set after the router is built does not reach it; its slots and log gates a
 `work_records.rs` (design 4.3.1, ADR-585).
 
 - **Access.** `datasets::readable_job` is the read rule, shared with the dataset read; creating
-  also needs `worker` with an empty scope. A caller who cannot read the dataset gets
-  `jobs::no_such_job`.
+  and writing an item also need `worker` with an empty scope. A caller who cannot read the
+  dataset gets `jobs::no_such_job`.
 - **`POST /api/v1/datasets/{datasetId}/records`, in this order, the first step that applies
   answers.** The request guard, the method (405), the session layer; the dataset ID (404); the
   read rule (404) and the role (403) in a transaction of their own; the body (at most
@@ -1244,7 +1245,24 @@ store set after the router is built does not reach it; its slots and log gates a
   `workRecordCreated` audit row and 201.
 - **The reads** ask for no role and write nothing. The list is by creation time, then ID, without
   items and unpaged; the read of one record carries the items that have a row, in the byte order
-  of their IDs.
+  of their IDs. The history is by edit time, then item ID, then item version, unpaged.
+- **`PUT /api/v1/records/{recordId}/items/{itemId}`, in this order, the first step that applies
+  answers** (`work_records/item.rs`). The request guard, the method (405), the session layer; the
+  path (404); the read rule (404) and the role (403) in a transaction of their own; the body (at
+  most `work_records::item::MAX_ITEM_BODY`, 65536 bytes, 413; 408; broken, 400); the
+  Content-Type and the body (`baseVersion`, `value` and optionally `reason`, at most 1000 scalar
+  values, else 400); then one READ COMMITTED transaction (503, 500) that first locks the record's
+  row `FOR UPDATE`, which orders the writes of a record and keeps a removal of its dataset
+  waiting: the access again; the record's template version, read back as a template (500 when it
+  does not); the item (404 `NO_SUCH_ITEM`); an item with `autoFill` or of type `attachment`
+  (422 `ITEM_NOT_WRITABLE`); the value, by `work_records/value.rs`, which every writer of
+  work-record values is to use (422 `INVALID_ITEM_VALUE`); the stored item: an `autoFilled` row
+  (422 `ITEM_NOT_WRITABLE`), the same value (200, nothing written), another `baseVersion` (409
+  `STALE_ITEM_VERSION`), a numeric value that changes without a reason (422 `REASON_REQUIRED`).
+  An applied write stores the item, its history row and the record's next version together.
+- **Numbers** are stored as the value they denote: the body's text is parsed with round-trip
+  precision (serde_json's `float_roundtrip`), so a value written back as it was read is the same
+  value.
 
 ## The agent's connection proof
 

@@ -2187,15 +2187,28 @@ paths:
 
   /v1/records/{recordId}/items/{itemId}:
     put:
-      x-ngr-status: planned
       tags: [data]
       summary: Write one item of a work record (4.3.1, ADR-585)
       description: |
-        Writes the item against its version, `baseVersion` 0 for an item never written. The
-        stored value again changes nothing; another value against a version that is not the
-        item's is **409**. The value is judged against the record's template version, `null`
-        clears it, an auto-filled or attachment item is not written, and changing a number that
-        exists needs a reason.
+        Writes the item against its version, `baseVersion` 0 for an item never written. It needs
+        the dataset's read rule and the role `worker` with no scope, both judged before the body
+        is read. The value is judged against the record's template version: a number within
+        `criteria.min` and `criteria.max`, one of the `choice` item's values, `true` or `false`,
+        or a text of at most `criteria.maxLength` Unicode scalar values and with no control
+        character but line feed, carriage return and tab; `null` clears the item. `required` and
+        `criteria.pass` are not judged. An `attachment` item, an item that declares `autoFill`
+        and an auto-filled value are not written. The value the item holds already (numbers by
+        value) answers **200** and changes nothing, whatever `baseVersion` says; another value
+        against a version that is not the item's is **409**. A number that exists needs a
+        `reason` to be changed or cleared. An applied write adds one history entry and raises
+        the record's `version`; it has no audit record.
+
+        The body is at most 65536 bytes: **413** above that, **408** for one not complete within
+        5 seconds, **400** for a broken one, for a Content-Type other than `application/json`
+        and for a body that is not an object of `baseVersion`, `value` and, optionally,
+        `reason`.
+      security:
+        - operatorSession: []
       parameters:
         - name: recordId
           in: path
@@ -2212,20 +2225,49 @@ paths:
             schema: { $ref: '#/components/schemas/WorkRecordItemWrite' }
       responses:
         '200':
+          description: The item as it is after the request; not cached
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/WorkRecordItem' }
-        '409':
-          description: The item's version is another one
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403':
+          description: The Origin is not the pinned one, or the caller is no `worker` with an empty scope
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: The caller can read no record of this ID, or the record's template version has no such item (`code` `NO_SUCH_ITEM`)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '408': { $ref: '#/components/responses/Problem' }
+        '409':
+          description: The item's version is another one (`code` `STALE_ITEM_VERSION`)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422':
+          description: The item is not written by hand (`code` `ITEM_NOT_WRITABLE`), it does not take the value (`code` `INVALID_ITEM_VALUE`), or changing its number needs a reason (`code` `REASON_REQUIRED`)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 
   /v1/records/{recordId}/history:
     get:
-      x-ngr-status: planned
       tags: [data]
       summary: Read the edits of a work record (4.3.1, ADR-585)
+      description: |
+        Answers every edit of the record's items, by the time of the edit, then item ID, then
+        item version, not paged. Read under the rule of the record's dataset; everything else is
+        the **404** of `GET /v1/jobs/{jobId}` for no job. It asks for no role and writes nothing.
+      security:
+        - operatorSession: []
       parameters:
         - name: recordId
           in: path
@@ -2233,14 +2275,26 @@ paths:
           schema: { type: string }
       responses:
         '200':
+          description: The edits; not cached
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
           content:
             application/json:
               schema:
                 type: object
+                additionalProperties: false
+                required: [history]
                 properties:
                   history:
                     type: array
                     items: { $ref: '#/components/schemas/WorkRecordEdit' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '404':
+          description: The caller can read no record of this ID
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 
   /v1/changes:
     get:
@@ -2613,6 +2667,11 @@ components:
             - RECORD_EXISTS
             - RECORD_ID_IN_USE
             - RECORD_TEMPLATE_NOT_STORED
+            - NO_SUCH_ITEM
+            - ITEM_NOT_WRITABLE
+            - INVALID_ITEM_VALUE
+            - STALE_ITEM_VERSION
+            - REASON_REQUIRED
             - DIGEST_MISMATCH
             - INVALID_IR_DOCUMENT
             - VIN_MISMATCH
@@ -3039,12 +3098,15 @@ components:
 
     WorkRecordItem:
       type: object
+      description: |
+        An item that has been written. The answer to a write of `null` to an item never written
+        has `version` 0 and no `origin`, `updatedBy` or `updatedAt`.
       additionalProperties: false
-      required: [itemId, value, version, origin, updatedBy, updatedAt]
+      required: [itemId, value, version]
       properties:
         itemId: { type: string }
         value: { description: 'Of the item''s type; `null` when cleared' }
-        version: { type: integer, minimum: 1 }
+        version: { type: integer, minimum: 0, description: 'One more for each applied write; 0 for an item never written' }
         origin: { type: string, enum: [manual, autoFilled] }
         updatedBy: { type: [string, 'null'], format: uuid, description: The operator's ID }
         updatedAt: { type: string, format: date-time }
@@ -3054,17 +3116,22 @@ components:
       additionalProperties: false
       required: [baseVersion, value]
       properties:
-        baseVersion: { type: integer, minimum: 0 }
-        value: {}
-        reason: { type: string, description: Required when a number that exists is changed }
+        baseVersion: { type: integer, minimum: 0, maximum: 2147483647, description: The item's version that the value was made from }
+        value: { description: 'Of the item''s type; `null` clears it' }
+        reason:
+          type: string
+          maxLength: 1000
+          description: Required when a number that exists is changed or cleared; no control character but line feed, carriage return and tab; empty or only white space counts as none
 
     WorkRecordEdit:
       type: object
+      additionalProperties: false
+      required: [itemId, version, baseValue, newValue, reason, editorId, editedAt]
       properties:
         itemId: { type: string }
-        version: { type: integer, minimum: 1 }
-        baseValue: {}
-        newValue: {}
+        version: { type: integer, minimum: 1, description: The item's version that the edit made }
+        baseValue: { description: 'The value before the edit; `null` when there was none' }
+        newValue: { description: 'The value the edit wrote; `null` when it cleared the item' }
         reason: { type: [string, 'null'] }
         editorId: { type: string, format: uuid }
         editedAt: { type: string, format: date-time }

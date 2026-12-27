@@ -6,6 +6,7 @@ use ngr_local_guard::pinned_origin;
 use ngr_server_harness::http::{Reply, exchange, exchange_bytes, host_header};
 use serde_json::{Value, json};
 use server::work_records::MAX_BODY;
+use server::work_records::item::MAX_ITEM_BODY;
 
 use crate::comm_log_uploads::{Who, alice, raw_get, who};
 use crate::job_read::{OTHER_TENANT, allow, create, created_id, exec, headers, other_tenant};
@@ -13,42 +14,43 @@ use crate::jobs::{wait_for_lock, wait_for_locks};
 use crate::redeem::json;
 use crate::session::Up;
 use crate::support::post_with;
+use crate::work_record_items::{RECORD_LOCK, history_path, item_body, item_path};
 
-const EXAMPLE: &str = include_str!("../../../../schemas/record-template.example.json");
+pub(crate) const EXAMPLE: &str = include_str!("../../../../schemas/record-template.example.json");
 /// The example template's ID.
-const TEMPLATE: &str = "com.example.record.reprogram-check";
-const UNKNOWN: &str = "00000000-0000-7000-8000-000000000000";
+pub(crate) const TEMPLATE: &str = "com.example.record.reprogram-check";
+pub(crate) const UNKNOWN: &str = "00000000-0000-7000-8000-000000000000";
 /// The statement that the creating transaction reads and locks the dataset with.
 const DATASET_LOCK: &str = "SELECT job_id::text FROM datasets";
 const INSERT: &str = "INSERT INTO work_records";
 
 /// A record ID, a UUIDv7; `n` tells two apart.
-fn record_id(n: u32) -> String {
+pub(crate) fn record_id(n: u32) -> String {
     format!("01890a5d-ac96-774b-8bcc-{n:012x}")
 }
 
-fn records_path(dataset: &str) -> String {
+pub(crate) fn records_path(dataset: &str) -> String {
     format!("/api/v1/datasets/{dataset}/records")
 }
 
-fn record_path(record: &str) -> String {
+pub(crate) fn record_path(record: &str) -> String {
     format!("/api/v1/records/{record}")
 }
 
-fn request_body(record: &str, template: &str, version: i64) -> String {
+pub(crate) fn request_body(record: &str, template: &str, version: i64) -> String {
     json!({ "recordId": record, "templateId": template, "templateVersion": version }).to_string()
 }
 
-struct Lab {
-    u: Up,
+pub(crate) struct Lab {
+    pub(crate) u: Up,
     /// A worker with an empty scope on the agent's allow-list, who created `job`.
-    alice: Who,
-    job: String,
+    pub(crate) alice: Who,
+    pub(crate) job: String,
 }
 
 impl Lab {
     /// With the example template stored as version 1.
-    async fn new() -> Lab {
+    pub(crate) async fn new() -> Lab {
         let u = Up::new().await;
         let alice = alice(&u).await;
         let job = created_id(&create(&u, &alice).await);
@@ -63,7 +65,12 @@ impl Lab {
     }
 
     /// Stores a version of a template with the example's items.
-    async fn template(&self, id: &str, version: i32) {
+    pub(crate) async fn template(&self, id: &str, version: i32) {
+        self.template_of(id, version, EXAMPLE).await;
+    }
+
+    /// Stores a version of a template with this body.
+    pub(crate) async fn template_of(&self, id: &str, version: i32, body: &str) {
         sqlx::query(
             "INSERT INTO record_templates (tenant_id, id, version, body, digest, created_by) \
              SELECT tenant_id, $2, $3, $4, 'digest', $5::uuid FROM agents WHERE id = $1::uuid",
@@ -71,7 +78,7 @@ impl Lab {
         .bind(&self.u.id)
         .bind(id)
         .bind(version)
-        .bind(EXAMPLE)
+        .bind(body)
         .bind(&self.alice.id)
         .execute(&self.u.w.pool)
         .await
@@ -87,7 +94,7 @@ impl Lab {
     }
 
     /// The `procedure` dataset of another job of the agent like the first.
-    async fn dataset(&self) -> String {
+    pub(crate) async fn dataset(&self) -> String {
         let job = self
             .inserted(format!(
                 "INSERT INTO jobs SELECT n.* FROM (SELECT gen_random_uuid() AS id) g, jobs j, \
@@ -102,7 +109,13 @@ impl Lab {
     }
 
     /// A dataset row of the tenant, job and kind, made from the job `like`.
-    async fn dataset_row(&self, tenant: &str, job: &str, kind: &str, like: &str) -> String {
+    pub(crate) async fn dataset_row(
+        &self,
+        tenant: &str,
+        job: &str,
+        kind: &str,
+        like: &str,
+    ) -> String {
         self.inserted(format!(
             "INSERT INTO datasets (tenant_id, id, job_id, kind, vin, captured_at) \
                  SELECT {tenant}, gen_random_uuid(), {job}, '{kind}', vin, now() \
@@ -112,13 +125,19 @@ impl Lab {
     }
 
     /// An operator on the agent's allow-list with `roles`, each with no scope.
-    async fn member(&self, name: &str, roles: &[&str]) -> Who {
+    pub(crate) async fn member(&self, name: &str, roles: &[&str]) -> Who {
         let member = who(&self.u, name, roles).await;
         allow(&self.u, &member).await;
         member
     }
 
-    fn raw(&self, who: Option<&Who>, dataset: &str, content_type: &str, body: &str) -> String {
+    pub(crate) fn raw(
+        &self,
+        who: Option<&Who>,
+        dataset: &str,
+        content_type: &str,
+        body: &str,
+    ) -> String {
         let addr = self.u.s.addr;
         let mut lines = vec![format!("Origin: {}", pinned_origin(addr.port()))];
         lines.extend(who.map(|who| format!("Cookie: {}", who.cookie)));
@@ -131,29 +150,29 @@ impl Lab {
         )
     }
 
-    async fn post(&self, who: &Who, dataset: &str, body: &str) -> Reply {
+    pub(crate) async fn post(&self, who: &Who, dataset: &str, body: &str) -> Reply {
         let raw = self.raw(Some(who), dataset, "application/json", body);
         exchange(self.u.s.addr, &raw).await
     }
 
     /// `who` creates the record `n` of `template` version 1 for the dataset.
-    async fn create(&self, who: &Who, dataset: &str, n: u32) -> Reply {
+    pub(crate) async fn create(&self, who: &Who, dataset: &str, n: u32) -> Reply {
         self.post(who, dataset, &request_body(&record_id(n), TEMPLATE, 1))
             .await
     }
 
-    async fn get(&self, who: Option<&Who>, path: &str) -> Reply {
+    pub(crate) async fn get(&self, who: Option<&Who>, path: &str) -> Reply {
         let addr = self.u.s.addr;
         let cookie = who.map(|who| who.cookie.as_str());
         exchange(addr, &raw_get(addr, path, cookie)).await
     }
 
-    async fn count(&self, table: &str) -> String {
+    pub(crate) async fn count(&self, table: &str) -> String {
         self.u.w.sql(&format!("SELECT count(*) FROM {table}")).await
     }
 
     /// The records and the audit rows of their creations.
-    async fn counts(&self) -> (String, String) {
+    pub(crate) async fn counts(&self) -> (String, String) {
         let audits = self
             .count("audit_log WHERE action = 'workRecordCreated'")
             .await;
@@ -179,12 +198,12 @@ impl Lab {
     }
 }
 
-fn expect_counts(records: u32, audits: u32) -> (String, String) {
+pub(crate) fn expect_counts(records: u32, audits: u32) -> (String, String) {
     (records.to_string(), audits.to_string())
 }
 
 /// The `WorkRecord` that a 201 or 200 names.
-fn made(r: &Reply, status: u16) -> Value {
+pub(crate) fn made(r: &Reply, status: u16) -> Value {
     assert_eq!(r.status, status, "{} {}", r.head, r.body);
     assert_eq!(r.header("content-type"), Some("application/json"));
     assert_eq!(r.header("cache-control"), Some("no-store"));
@@ -194,14 +213,14 @@ fn made(r: &Reply, status: u16) -> Value {
     value
 }
 
-fn read_of(r: &Reply) -> Value {
+pub(crate) fn read_of(r: &Reply) -> Value {
     assert_eq!(r.status, 200, "{} {}", r.head, r.body);
     assert_eq!(r.header("content-type"), Some("application/json"));
     assert_eq!(r.header("cache-control"), Some("no-store"));
     json(r)
 }
 
-fn problem(r: &Reply, status: u16, code: Option<&str>, what: &str) {
+pub(crate) fn problem(r: &Reply, status: u16, code: Option<&str>, what: &str) {
     assert_eq!(r.status, status, "{what}: {} {}", r.head, r.body);
     assert_eq!(
         r.header("content-type"),
@@ -549,17 +568,26 @@ async fn whoever_cannot_read_the_job_cannot_tell_a_record_from_none() {
     }
     for record in records {
         hidden.push((&lab.alice, "read", record_path(record)));
+        hidden.push((&lab.alice, "history", history_path(record)));
+        hidden.push((&lab.alice, "write", item_path(record, "note")));
     }
     for caller in [&outside, &stranger] {
         hidden.push((caller, "create", dataset.clone()));
         hidden.push((caller, "list", records_path(&dataset)));
         hidden.push((caller, "read", record_path(&record_id(1))));
+        hidden.push((caller, "history", history_path(&record_id(1))));
+        hidden.push((caller, "write", item_path(&record_id(1), "note")));
+        // A record's items are not told apart from those it lacks.
+        hidden.push((caller, "write", item_path(&record_id(1), "nothing")));
     }
     for (caller, operation, target) in hidden {
-        let r = if operation == "create" {
-            lab.create(caller, &target, 9).await
-        } else {
-            lab.get(Some(caller), &target).await
+        let r = match operation {
+            "create" => lab.create(caller, &target, 9).await,
+            "write" => {
+                let body = item_body(0, &json!("x"));
+                lab.put(Some(caller), &target, &body).await
+            }
+            _ => lab.get(Some(caller), &target).await,
         };
         assert_eq!(
             (headers(&r), r.body.clone()),
@@ -573,9 +601,17 @@ async fn whoever_cannot_read_the_job_cannot_tell_a_record_from_none() {
     let raw = lab.raw(None, &dataset, "application/json", &body);
     let r = exchange(lab.u.s.addr, &raw).await;
     problem(&r, 401, None, "create without a session");
-    for path in [records_path(&dataset), record_path(&record_id(1))] {
+    for path in [
+        records_path(&dataset),
+        record_path(&record_id(1)),
+        history_path(&record_id(1)),
+    ] {
         problem(&lab.get(None, &path).await, 401, None, &path);
     }
+    let write = item_path(&record_id(1), "note");
+    let r = lab.put(None, &write, &item_body(0, &json!("x"))).await;
+    problem(&r, 401, None, "write without a session");
+    assert_eq!(lab.count("work_record_items").await, "0");
     assert_eq!(lab.counts().await, counts);
 
     // A revoked agent's records are read and made as before.
@@ -589,6 +625,14 @@ async fn whoever_cannot_read_the_job_cannot_tell_a_record_from_none() {
     .await;
     let one = record_path(&record_id(1));
     read_of(&lab.get(Some(&lab.alice), &one).await);
+    read_of(
+        &lab.get(Some(&lab.alice), &history_path(&record_id(1)))
+            .await,
+    );
+    let r = lab
+        .put(Some(&lab.alice), &write, &item_body(0, &json!("x")))
+        .await;
+    assert_eq!(r.status, 200, "{} {}", r.head, r.body);
     let second = lab.dataset().await;
     made(&lab.create(&lab.alice, &second, 9).await, 201);
     lab.u.finish().await;
@@ -617,6 +661,17 @@ async fn reading_needs_no_role_and_writing_needs_an_unscoped_worker() {
     for caller in [&viewer, &none, &scoped] {
         read_of(&lab.get(Some(caller), &records_path(&dataset)).await);
         read_of(&lab.get(Some(caller), &record_path(&record_id(1))).await);
+        read_of(&lab.get(Some(caller), &history_path(&record_id(1))).await);
+        let write = item_path(&record_id(1), "note");
+        let r = lab
+            .put(Some(caller), &write, &item_body(0, &json!("x")))
+            .await;
+        problem(&r, 403, None, "write");
+        // Also where nothing would be written.
+        let r = lab
+            .put(Some(caller), &write, &item_body(0, &Value::Null))
+            .await;
+        problem(&r, 403, None, "unchanged");
         let r = lab.create(caller, &second, 2).await;
         problem(&r, 403, None, "create");
         // Also for the repeat of a request that made a record.
@@ -624,6 +679,7 @@ async fn reading_needs_no_role_and_writing_needs_an_unscoped_worker() {
         problem(&r, 403, None, "repeat");
     }
     assert_eq!(lab.counts().await, expect_counts(1, 1));
+    assert_eq!(lab.count("work_record_items").await, "0");
     lab.u.finish().await;
 }
 
@@ -632,29 +688,38 @@ async fn reading_needs_no_role_and_writing_needs_an_unscoped_worker() {
 async fn a_caller_without_access_is_answered_before_the_body_is_read() {
     let lab = Lab::new().await;
     let dataset = lab.dataset().await;
+    made(&lab.create(&lab.alice, &dataset, 1).await, 201);
     let outside = who(&lab.u, "mallory", &["worker"]).await;
     let none = lab.member("rita", &[]).await;
     let addr = lab.u.s.addr;
+    let item = item_path(&record_id(1), "note");
     for (caller, status) in [(&outside, 404), (&none, 403)] {
-        let announced = format!(
-            "POST {} HTTP/1.1\r\n{}\r\nOrigin: {}\r\nCookie: {}\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-            records_path(&dataset),
-            host_header(addr),
-            pinned_origin(addr.port()),
-            caller.cookie,
-            MAX_BODY + 1
-        );
-        let r = exchange_bytes(addr, &announced, b"", false).await;
-        problem(&r, status, None, "a body over the bound");
-        // The request asks to keep the connection: the server ends it, the body unread.
-        assert_eq!(r.header("connection"), Some("close"), "{status}");
+        for (method, path, bound) in [
+            ("POST", records_path(&dataset), MAX_BODY),
+            ("PUT", item.clone(), MAX_ITEM_BODY),
+        ] {
+            let announced = format!(
+                "{method} {path} HTTP/1.1\r\n{}\r\nOrigin: {}\r\nCookie: {}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                host_header(addr),
+                pinned_origin(addr.port()),
+                caller.cookie,
+                bound + 1
+            );
+            let r = exchange_bytes(addr, &announced, b"", false).await;
+            problem(&r, status, None, "a body over the bound");
+            // The request asks to keep the connection: the server ends it, the body unread.
+            assert_eq!(r.header("connection"), Some("close"), "{status}");
+        }
         for (content_type, body) in [("application/json", "{"), ("text/plain", "x")] {
             let raw = lab.raw(Some(caller), &dataset, content_type, body);
             problem(&exchange(addr, &raw).await, status, None, body);
+            let raw = lab.raw_put(Some(caller), &item, content_type, body);
+            problem(&exchange(addr, &raw).await, status, None, body);
         }
     }
-    assert_eq!(lab.counts().await, expect_counts(0, 0));
+    assert_eq!(lab.counts().await, expect_counts(1, 1));
+    assert_eq!(lab.count("work_record_items").await, "0");
     lab.u.finish().await;
 }
 
@@ -688,6 +753,41 @@ async fn access_lost_while_the_body_arrives_writes_nothing() {
         problem(&r, status, None, table);
     }
     assert_eq!(lab.counts().await, expect_counts(0, 0));
+    lab.u.finish().await;
+}
+
+// C13
+#[tokio::test]
+async fn access_lost_while_an_item_write_arrives_writes_nothing() {
+    let lab = Lab::new().await;
+    let dataset = lab.dataset().await;
+    made(&lab.create(&lab.alice, &dataset, 1).await, 201);
+    let bob = lab.member("bob", &["worker"]).await;
+    let item = item_path(&record_id(1), "note");
+    for (caller, table, status) in [
+        (&bob, "operator_roles", 403),
+        (&lab.alice, "agent_allowed_operators", 404),
+    ] {
+        // The writing transaction waits for the record's row, after the check that precedes
+        // the body.
+        let mut hold = lab.u.w.pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM work_records FOR UPDATE")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let body = item_body(0, &json!("x"));
+        let (r, ()) = tokio::join!(lab.put(Some(caller), &item, &body), async {
+            wait_for_lock(&lab.u.w, RECORD_LOCK).await;
+            exec(
+                &lab.u,
+                format!("DELETE FROM {table} WHERE operator_id = '{}'", caller.id),
+            )
+            .await;
+            hold.commit().await.unwrap();
+        });
+        problem(&r, status, None, table);
+    }
+    assert_eq!(lab.count("work_record_items").await, "0");
     lab.u.finish().await;
 }
 

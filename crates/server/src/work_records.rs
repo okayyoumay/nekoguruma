@@ -1,9 +1,11 @@
 //! Work records (design 4.3.1, ADR-585): `POST /api/v1/datasets/{datasetId}/records`,
-//! `GET /api/v1/datasets/{datasetId}/records` and `GET /api/v1/records/{recordId}`.
+//! `GET /api/v1/datasets/{datasetId}/records`, `GET /api/v1/records/{recordId}`,
+//! `GET /api/v1/records/{recordId}/history` and, in [`item`], the write of one item.
 //!
 //! A record belongs to a `procedure` dataset and names one stored version of a record template.
 //! A dataset has at most one record per template version. Whoever reads the dataset reads its
-//! records; creating one also needs the role `worker` with no scope. A record is removed with
+//! records and their history; creating one or writing an item also needs the role `worker` with
+//! no scope. A record is removed with
 //! its dataset. Everyone who may not read the dataset gets the 404 of `GET /api/v1/jobs/{jobId}`
 //! for no job.
 //!
@@ -14,6 +16,9 @@
 //! members (400), and then one transaction that judges the access again (404, 403), the template
 //! version (422) and the record's ID and place (200 for the same request again, 422, 409) before
 //! it inserts the record with its audit row (201).
+
+pub mod item;
+mod value;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -43,6 +48,8 @@ use crate::register::{bounded_body_within, closing, is_json};
 pub const PATH: &str = "/api/v1/datasets/{datasetId}/records";
 /// The path of one record.
 pub const RECORD_PATH: &str = "/api/v1/records/{recordId}";
+/// The path of a record's history.
+pub const HISTORY_PATH: &str = "/api/v1/records/{recordId}/history";
 /// The largest creation request, in bytes; exactly this many pass.
 pub const MAX_BODY: usize = 4096;
 /// A refusal, or a database failure, is logged at most this often.
@@ -65,16 +72,27 @@ macro_rules! record_object {
     };
 }
 
+/// The members of a `WorkRecordItem` document of the row `i`, as a call of `json_build_object`.
+macro_rules! item_object {
+    () => {
+        concat!(
+            "json_build_object('itemId', i.item_id, 'value', i.value, 'version', i.version, \
+             'origin', i.origin, 'updatedBy', i.updated_by, 'updatedAt', ",
+            db::utc_micros!("i.updated_at"),
+            ")"
+        )
+    };
+}
+use item_object;
+
 /// One record with the items that have a row, in the byte order of their IDs (`$1` tenant, `$2`
 /// record).
 const RECORD_SQL: &str = concat!(
     "SELECT ",
     record_object!(
-        ", 'items', coalesce((SELECT json_agg(json_build_object('itemId', i.item_id, \
-             'value', i.value, 'version', i.version, 'origin', i.origin, \
-             'updatedBy', i.updated_by, 'updatedAt', ",
-        db::utc_micros!("i.updated_at"),
-        ") ORDER BY i.item_id COLLATE \"C\") \
+        ", 'items', coalesce((SELECT json_agg(",
+        item_object!(),
+        " ORDER BY i.item_id COLLATE \"C\") \
          FROM work_record_items i \
          WHERE i.tenant_id = r.tenant_id AND i.record_id = r.id), '[]'::json)"
     ),
@@ -87,6 +105,19 @@ const LIST_SQL: &str = concat!(
     record_object!(),
     " ORDER BY r.created_at, r.id), '[]'::json))::text \
      FROM work_records r WHERE r.tenant_id = $1::uuid AND r.dataset_id = $2::uuid"
+);
+
+/// The history of a record (`$1` tenant, `$2` record), by the time of the edit, then item ID,
+/// then item version.
+const HISTORY_SQL: &str = concat!(
+    "SELECT json_build_object('history', coalesce((SELECT json_agg(json_build_object( \
+         'itemId', h.item_id, 'version', h.version, 'baseValue', h.base_value, \
+         'newValue', h.new_value, 'reason', h.reason, 'editorId', h.editor_id, 'editedAt', ",
+    db::utc_micros!("h.edited_at"),
+    ") ORDER BY h.edited_at, h.item_id COLLATE \"C\", h.version) \
+     FROM work_record_history h \
+     WHERE h.tenant_id = r.tenant_id AND h.record_id = r.id), '[]'::json))::text \
+     FROM work_records r WHERE r.tenant_id = $1::uuid AND r.id = $2::uuid"
 );
 
 /// The state of the routes: the pool and the log gates.
@@ -132,6 +163,22 @@ impl Inner {
         }
         closing(StatusCode::FORBIDDEN, "Not permitted to write work records")
     }
+
+    /// The answer to a refusal before the body is read, which ends the connection.
+    fn refused_unread(&self, operator: &SessionOperator, refusal: Refusal) -> Response {
+        match refusal {
+            Refusal::NoDataset => closing(StatusCode::NOT_FOUND, NO_SUCH_JOB),
+            Refusal::NotWorker => self.not_permitted(operator),
+        }
+    }
+
+    /// The answer to a refusal of the writing transaction.
+    fn refused(&self, operator: &SessionOperator, refusal: Refusal) -> Response {
+        match refusal {
+            Refusal::NoDataset => no_such_job().into_response(),
+            Refusal::NotWorker => self.not_permitted(operator),
+        }
+    }
 }
 
 /// A creation request.
@@ -173,9 +220,10 @@ fn new_record(body: &[u8]) -> Option<NewRecord> {
     None
 }
 
-/// Why the caller may not create a record of the dataset.
+/// Why the caller may not write a record of the dataset.
+#[derive(Debug, Clone, Copy)]
 enum Refusal {
-    /// The caller reads no `procedure` dataset of this ID.
+    /// The caller reads no `procedure` dataset of this ID, or no record of it.
     NoDataset,
     /// The caller reads it and is no worker with an empty scope.
     NotWorker,
@@ -201,19 +249,84 @@ async fn writer(
     Ok((!worker).then_some(Refusal::NotWorker))
 }
 
-/// [`writer`] in a transaction of its own, before the body is read. `dataset` is as the path
-/// gave it.
+/// What [`record_dataset`] locks until its transaction ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lock {
+    Nothing,
+    /// The record's row, for a write of the record.
+    Record,
+}
+
+/// The dataset of the record. `record` is a canonical UUID.
+async fn record_dataset(
+    tx: &mut PgConnection,
+    tenant: &str,
+    record: &str,
+    lock: Lock,
+) -> Result<Option<String>, sqlx::Error> {
+    macro_rules! dataset_of_record {
+        () => {
+            "SELECT dataset_id::text FROM work_records \
+             WHERE tenant_id = $1::uuid AND id = $2::uuid"
+        };
+    }
+    let query = match lock {
+        Lock::Nothing => dataset_of_record!(),
+        Lock::Record => concat!(dataset_of_record!(), " FOR UPDATE"),
+    };
+    let dataset: Option<(String,)> = sqlx::query_as(query)
+        .bind(tenant)
+        .bind(record)
+        .fetch_optional(tx)
+        .await?;
+    Ok(dataset.map(|(dataset,)| dataset))
+}
+
+/// What a write names in its path, as the path gave it.
+#[derive(Debug, Clone, Copy)]
+enum Target<'a> {
+    Dataset(&'a str),
+    Record(&'a str),
+}
+
+/// [`writer`] in a transaction of its own, before the body is read.
 async fn writer_before_the_body(
     pool: &PgPool,
     operator: &SessionOperator,
-    dataset: &str,
+    target: Target<'_>,
 ) -> Result<Option<Refusal>, sqlx::Error> {
-    if !is_canonical_uuid(dataset) {
+    let (Target::Dataset(id) | Target::Record(id)) = target;
+    if !is_canonical_uuid(id) {
         return Ok(Some(Refusal::NoDataset));
     }
     let mut tx = pool.begin().await?;
     db::statement_timeouts(&mut tx).await?;
-    writer(&mut tx, operator, dataset, Hold::Nothing).await
+    let dataset = match target {
+        Target::Dataset(dataset) => Some(dataset.to_owned()),
+        Target::Record(record) => {
+            record_dataset(&mut tx, &operator.tenant_id, record, Lock::Nothing).await?
+        }
+    };
+    let Some(dataset) = dataset else {
+        return Ok(Some(Refusal::NoDataset));
+    };
+    writer(&mut tx, operator, &dataset, Hold::Nothing).await
+}
+
+/// The request of a write, from a body of at most `limit` bytes that is sent as JSON and that
+/// `parse` takes; else the answer, a 400 of the title `invalid` for the last two.
+async fn parsed_body<T>(
+    request: Request,
+    limit: usize,
+    parse: fn(&[u8]) -> Option<T>,
+    invalid: &'static str,
+) -> Result<T, Response> {
+    let (parts, body) = request.into_parts();
+    let bytes = bounded_body_within(body, limit).await?;
+    is_json(&parts.headers)
+        .then(|| parse(&bytes))
+        .flatten()
+        .ok_or_else(|| Problem::new(StatusCode::BAD_REQUEST, invalid).into_response())
 }
 
 /// What the creating transaction decided. Only `Created` wrote anything.
@@ -323,14 +436,6 @@ async fn insert(
     Ok(Creation::Created(document))
 }
 
-fn invalid_request() -> Response {
-    Problem::new(
-        StatusCode::BAD_REQUEST,
-        "The body is not a request for a work record",
-    )
-    .into_response()
-}
-
 /// The 201 or 200 of a creation.
 fn record_response(status: StatusCode, record_id: &str, document: String) -> Response {
     let mut response = json_bytes_response(Bytes::from(document));
@@ -357,22 +462,15 @@ pub async fn create(
         // The path holds no ID. The body is unread, so the connection ends.
         Err(_) => return closing(StatusCode::NOT_FOUND, NO_SUCH_JOB),
     };
-    match writer_before_the_body(&inner.pool, &operator, &dataset).await {
+    match writer_before_the_body(&inner.pool, &operator, Target::Dataset(&dataset)).await {
         Ok(None) => {}
-        Ok(Some(Refusal::NoDataset)) => return closing(StatusCode::NOT_FOUND, NO_SUCH_JOB),
-        Ok(Some(Refusal::NotWorker)) => return inner.not_permitted(&operator),
+        Ok(Some(refusal)) => return inner.refused_unread(&operator, refusal),
         Err(error) => return inner.database_failure(&error),
     }
-    let (parts, body) = request.into_parts();
-    let bytes = match bounded_body_within(body, MAX_BODY).await {
-        Ok(bytes) => bytes,
+    let invalid = "The body is not a request for a work record";
+    let new = match parsed_body(request, MAX_BODY, new_record, invalid).await {
+        Ok(new) => new,
         Err(response) => return response,
-    };
-    if !is_json(&parts.headers) {
-        return invalid_request();
-    }
-    let Some(new) = new_record(&bytes) else {
-        return invalid_request();
     };
     let creation = match insert(&inner.pool, &operator, &dataset, &new).await {
         Ok(creation) => creation,
@@ -388,8 +486,7 @@ pub async fn create(
             record_response(StatusCode::CREATED, &new.record_id, document)
         }
         Creation::Repeated(document) => record_response(StatusCode::OK, &new.record_id, document),
-        Creation::Refused(Refusal::NoDataset) => no_such_job().into_response(),
-        Creation::Refused(Refusal::NotWorker) => inner.not_permitted(&operator),
+        Creation::Refused(refusal) => inner.refused(&operator, refusal),
         Creation::TemplateNotStored => Problem::with_code(
             StatusCode::UNPROCESSABLE_ENTITY,
             "The named record template version is not stored",
@@ -433,22 +530,18 @@ async fn read_list(
     Ok(Some(document))
 }
 
-/// The document of a record whose dataset the caller reads. `record` is a canonical UUID.
-async fn read_one(
+/// The document `query` makes of a record whose dataset the caller reads. `record` is a
+/// canonical UUID; `query` is [`RECORD_SQL`] or [`HISTORY_SQL`].
+async fn read_of_record(
     pool: &PgPool,
     operator: &SessionOperator,
     record: &str,
+    query: &'static str,
 ) -> Result<Option<String>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     db::statement_timeouts(&mut tx).await?;
-    let dataset: Option<(String,)> = sqlx::query_as(
-        "SELECT dataset_id::text FROM work_records WHERE tenant_id = $1::uuid AND id = $2::uuid",
-    )
-    .bind(&operator.tenant_id)
-    .bind(record)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((dataset,)) = dataset else {
+    let Some(dataset) = record_dataset(&mut tx, &operator.tenant_id, record, Lock::Nothing).await?
+    else {
         return Ok(None);
     };
     if readable_job(&mut tx, operator, &dataset, Hold::Nothing)
@@ -458,7 +551,7 @@ async fn read_one(
         return Ok(None);
     }
     // No row when the dataset was removed since the first read.
-    let document: Option<(String,)> = sqlx::query_as(RECORD_SQL)
+    let document: Option<(String,)> = sqlx::query_as(query)
         .bind(&operator.tenant_id)
         .bind(record)
         .fetch_optional(&mut *tx)
@@ -486,11 +579,12 @@ pub async fn list(
     }
 }
 
-/// `GET /api/v1/records/{recordId}`: 200 with the `WorkRecord` and its items.
-pub async fn read(
-    State(records): State<WorkRecords>,
-    Extension(operator): Extension<SessionOperator>,
+/// The answer of a read of one record. `query` is as [`read_of_record`] takes it.
+async fn answer_read(
+    records: &WorkRecords,
+    operator: &SessionOperator,
     record_id: Result<Path<String>, PathRejection>,
+    query: &'static str,
 ) -> Response {
     let inner = &*records.0;
     let record = match path_job_id(record_id) {
@@ -498,11 +592,29 @@ pub async fn read(
         Ok(_) => return no_such_job().into_response(),
         Err(problem) => return problem.into_response(),
     };
-    match read_one(&inner.pool, &operator, &record).await {
+    match read_of_record(&inner.pool, operator, &record, query).await {
         Ok(Some(document)) => json_bytes_response(Bytes::from(document)),
         Ok(None) => no_such_job().into_response(),
         Err(error) => inner.database_failure(&error),
     }
+}
+
+/// `GET /api/v1/records/{recordId}`: 200 with the `WorkRecord` and its items.
+pub async fn read(
+    State(records): State<WorkRecords>,
+    Extension(operator): Extension<SessionOperator>,
+    record_id: Result<Path<String>, PathRejection>,
+) -> Response {
+    answer_read(&records, &operator, record_id, RECORD_SQL).await
+}
+
+/// `GET /api/v1/records/{recordId}/history`: 200 with the record's edits.
+pub async fn history(
+    State(records): State<WorkRecords>,
+    Extension(operator): Extension<SessionOperator>,
+    record_id: Result<Path<String>, PathRejection>,
+) -> Response {
+    answer_read(&records, &operator, record_id, HISTORY_SQL).await
 }
 
 #[cfg(test)]

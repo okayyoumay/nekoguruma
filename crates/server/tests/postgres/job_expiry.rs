@@ -275,11 +275,8 @@ async fn at_its_deadline_to_the_instant_the_take_refuses_the_job_and_the_expiry_
         .await
         .unwrap();
     assert!(take(&mut tx, &u.id).await.is_empty(), "the take refuses it");
-    let (ended,): (i64,) = sqlx::query_as(EXPIRE_SQL)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
-    assert_eq!(ended, 1, "the expiry takes it at the same instant");
+    let ended = sqlx::query(EXPIRE_SQL).fetch_all(&mut *tx).await.unwrap();
+    assert_eq!(ended.len(), 1, "the expiry takes it at the same instant");
     tx.commit().await.unwrap();
     assert_eq!(line(&u, &job).await, "expired|true|-|-|false|false|false");
     u.finish().await;

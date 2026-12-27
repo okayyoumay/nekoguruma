@@ -29,6 +29,7 @@ use shared_proto::{AgentId, JobId};
 use sqlx::PgPool;
 
 use crate::db::{delete_own_lock, statement_timeouts};
+use crate::retention_settings::{self, job_retain_until};
 
 /// `$1` the agent, `$2` the connection's start (seconds since the epoch), `$3` the held job IDs.
 /// The rows are locked in ID order. Answers the ended jobs with their end. A job that was never
@@ -43,7 +44,9 @@ const END_SQL: &str = concat!(
                THEN 'failed' ELSE 'needsOnSiteRecovery' END, \
            failure_code = CASE WHEN delivered_at IS NULL THEN NULL ELSE 'notHeldByAgent' END, \
            procedure_code = NULL, failure_detail = NULL, \
-           finished_at = now(), expired_at_deadline = false \
+           finished_at = now(), expired_at_deadline = false, retain_until = ",
+    job_retain_until!("now()", "jobs.tenant_id"),
+    " \
        WHERE (tenant_id, id) IN ( \
          SELECT tenant_id, id FROM jobs \
          WHERE agent_id = $1::uuid \
@@ -77,8 +80,13 @@ pub(crate) async fn end_not_held(
         .map(|job| job.0.as_str())
         .filter(|id| shared_proto::is_canonical_uuid(id))
         .collect();
-    let mut tx = pool.begin().await?;
+    // Read committed, so that the end reads the retention setting as it is once the lock is
+    // granted (ADR-587); the lock comes before any job's row lock.
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
     statement_timeouts(&mut tx).await?;
+    retention_settings::lock_shared_of_agent(&mut tx, &agent.0).await?;
     let ended: Vec<(String, String)> = sqlx::query_as(END_SQL)
         .bind(&agent.0)
         .bind(since)

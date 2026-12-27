@@ -11,7 +11,8 @@
 //! deadline). The end marks the row `expired_at_deadline`, which lets a later report from the
 //! agent replace it ([`crate::job_state`]).
 //!
-//! A pass is one statement in one transaction. It judges only the database's `now()`; the
+//! A pass is one transaction: the statement that ends the jobs, then the retention dates of the
+//! jobs it ended (ADR-587). It judges only the database's `now()`; the
 //! process's clock paces the tick and nothing else. The rows are locked with `FOR UPDATE SKIP
 //! LOCKED`, as the retired-key sweep's are ([`crate::job_queue`]): a row a delivery's take, an
 //! answer or an event holds is left for the next pass, since waiting for it could deadlock with
@@ -33,6 +34,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::db::{delete_own_lock, failure, statement_timeouts};
 use crate::health::may_log;
+use crate::retention_settings::{self, EndedJob};
 use crate::session::now;
 
 /// The time between two passes (the maintainer's decision, ADR-487).
@@ -42,8 +44,8 @@ const LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// Ends the jobs that are `received`, not finished and at or past their time (the start deadline,
 /// or the run limit once the delivery was acknowledged), marking the end as the deadline's,
-/// skipping rows another transaction holds; the result counts the ended jobs, as the delete's rows
-/// do not. A job that names a VIN loses the lock row that names it (design 8.8); another job's
+/// skipping rows another transaction holds; the result is the ended jobs' tenant and job IDs, as
+/// the delete's rows are not. A job that names a VIN loses the lock row that names it (design 8.8); another job's
 /// row, or none, stays.
 #[doc(hidden)]
 pub const EXPIRE_SQL: &str = concat!(
@@ -60,7 +62,7 @@ WITH ended AS ( \
 released AS ( ",
     delete_own_lock!(),
     ") \
-SELECT count(*) FROM ended"
+SELECT tenant_id::text, id::text FROM ended"
 );
 
 /// When the task passes. Tests shorten the period and count the passes.
@@ -85,15 +87,18 @@ impl Default for Settings {
     }
 }
 
-/// One pass: the statement in a transaction with the 5-second timeouts, committed. Returns how
-/// many jobs it ended.
+/// One pass: the statement and the retention dates of the jobs it ended (ADR-587), in a READ
+/// COMMITTED transaction with the 5-second timeouts, committed. Returns how many jobs it ended.
 #[doc(hidden)]
 pub async fn expire(pool: &PgPool) -> Result<u64, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
     statement_timeouts(&mut tx).await?;
-    let (ended,): (i64,) = sqlx::query_as(EXPIRE_SQL).fetch_one(&mut *tx).await?;
+    let ended: Vec<EndedJob> = sqlx::query_as(EXPIRE_SQL).fetch_all(&mut *tx).await?;
+    retention_settings::date_ended(&mut tx, &ended).await?;
     tx.commit().await?;
-    Ok(u64::try_from(ended).unwrap_or(0))
+    Ok(ended.len() as u64)
 }
 
 /// Resolves when the stop has begun (or the hub is gone).

@@ -66,7 +66,7 @@ pub(crate) async fn add_job_with(
              now() + $3 * interval '1 second', $4, $5, \
              now() - interval '1 hour' + $2 * interval '1 second', gen_random_uuid()::text \
          FROM agents a JOIN operators o ON o.tenant_id = a.tenant_id WHERE a.id = $1::uuid \
-         RETURNING id::text",
+         ORDER BY o.id LIMIT 1 RETURNING id::text",
     )
     .bind(agent)
     .bind(order)

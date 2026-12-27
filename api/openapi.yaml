@@ -1858,6 +1858,122 @@ paths:
         '500': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
 
+  /v1/retention-settings:
+    get:
+      tags: [data]
+      summary: List the tenant's retention settings (4.3, ADR-587)
+      description: |
+        The record kinds of the caller's tenant that have a retention period, none when nothing
+        is set. The caller must hold the role `admin` with no scope (**403**).
+      security:
+        - operatorSession: []
+      responses:
+        '200':
+          description: The settings
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [settings]
+                properties:
+                  settings:
+                    type: array
+                    items: { $ref: '#/components/schemas/RetentionSetting' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '405':
+          description: A method other than GET or HEAD
+          headers:
+            Allow: { schema: { type: string }, description: '`GET,HEAD`' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+
+  /v1/retention-settings/{kind}:
+    parameters:
+      - name: kind
+        in: path
+        required: true
+        description: The record kind; only `jobResult`, spelled exactly so, else **404**
+        schema: { type: string, enum: [jobResult] }
+    put:
+      tags: [data]
+      summary: Set the retention period of a record kind (4.3, ADR-587)
+      description: |
+        Sets the period of the caller's tenant in months. The answer is the same **200** whether
+        the setting was made, changed or already so; in the last case nothing is written. A
+        change recomputes, in the same transaction, the retention date of every ended job of the
+        tenant (the UTC date of its end plus the months) and of their datasets, and writes one
+        audit record.
+
+        The request needs a live session, the pinned Origin (**403**) and the role `admin` with
+        no scope (**403**), judged before the kind (**404**) and both before the body is read.
+        The body is read within 5 seconds (**408**) and is at most 1024 bytes (**413**).
+        **400** for another Content-Type than `application/json`, and for a body that is not an
+        object of exactly one integer `months` (a number with a fraction or an exponent is not an
+        integer). **422** with the `code` `RETENTION_MONTHS_OUT_OF_BOUNDS` for an integer outside
+        1 to 1200. **503** or **500** when the transaction fails, with nothing changed; a tenant
+        with so many ended jobs that the recomputation exceeds the database's statement timeout
+        gets **503** every time.
+      security:
+        - operatorSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [months]
+              properties:
+                months: { type: integer, minimum: 1, maximum: 1200 }
+      responses:
+        '200':
+          description: The setting
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionSetting' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '405':
+          description: A method other than PUT or DELETE
+          headers:
+            Allow: { schema: { type: string }, description: '`PUT,DELETE`' }
+        '408': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      tags: [data]
+      summary: Remove the retention period of a record kind (4.3, ADR-587)
+      description: |
+        Removes the setting of the caller's tenant; **204** also when there was none. A removal
+        clears, in the same transaction, the retention date of the tenant's jobs and their
+        datasets and writes one audit record. It is judged as `PUT` is, up to the kind.
+      security:
+        - operatorSession: []
+      responses:
+        '204':
+          description: There is no setting of this kind now
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '405':
+          description: A method other than PUT or DELETE
+          headers:
+            Allow: { schema: { type: string }, description: '`PUT,DELETE`' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+
   # ------------------------------------------------------------ Artifacts and extensions
   /v1/artifacts:
     post:
@@ -2518,6 +2634,13 @@ components:
           schema: { $ref: '#/components/schemas/Problem' }
 
   schemas:
+    RetentionSetting:
+      type: object
+      additionalProperties: false
+      required: [kind, months]
+      properties:
+        kind: { type: string, enum: [jobResult] }
+        months: { type: integer, minimum: 1, maximum: 1200 }
     LoginRequest:
       type: object
       additionalProperties: false
@@ -2748,6 +2871,7 @@ components:
             - RECORD_ID_IN_USE
             - ANNOTATION_ID_IN_USE
             - RECORD_TEMPLATE_NOT_STORED
+            - RETENTION_MONTHS_OUT_OF_BOUNDS
             - NO_SUCH_ITEM
             - ITEM_NOT_WRITABLE
             - INVALID_ITEM_VALUE

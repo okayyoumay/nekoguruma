@@ -41,6 +41,8 @@ sent none, and the on-site approval token then carries the default, 8099.
 `migrations/0027_work_records.sql` binds work records to their dataset and template version and
 removes them with the dataset (ADR-585).
 `migrations/0028_annotations.sql` removes annotations with their dataset (ADR-586).
+`migrations/0029_retention_settings.sql` adds `retention_settings` and `jobs.retain_until` (design
+4.3, ADR-587).
 
 ## How migrations are applied
 
@@ -148,6 +150,17 @@ rows name one object, and whatever removes it removes both and clears `jobs.data
 `jobs.dataset_error` to `malformed` or `unknownSchemaVersion`, by whichever of the job's
 `completed` end and the result's `finished` write commits second, each under the job's row lock.
 Both stay empty for every other job.
+
+**Retention settings and dates (migration 0029, ADR-587)**
+`retention_settings` holds a tenant's period for a record kind, in months (1 to 1200); the only
+kind is `jobResult`, and a tenant without a row keeps its records without a date.
+`jobs.retain_until` is the UTC date of `finished_at` plus those months (a month end is clamped),
+null for an open job; every statement that writes `finished_at` writes it, and a `procedure`
+dataset copies it to `datasets.retain_until`. A change of the setting recomputes both in its own
+transaction, and rows that ended before the migration get a date only then. A transaction that
+writes `finished_at` takes the shared advisory lock `retentionSetting/<tenant>` in a statement of
+its own before it reads the setting, and a change takes the exclusive one (ADR-587 items 4 and 5).
+Nothing removes a record by its date yet.
 
 **Requests for a communication log: `comm_log_requests` (migration 0016, ADR-508)**
 One row per job and ownership generation: an operator's request for the job's communication log,
@@ -324,6 +337,11 @@ is the job's level; `on_site_approved` and `agent_reported_at` are NULL for `job
 is JSON that never holds a VIN or a value derived from it. Nothing enforces that rows are never
 updated or deleted; the server only writes them. The actions written today:
 
+- `retentionSettingChanged` (`PUT` or `DELETE /api/v1/retention-settings/{kind}`, ADR-587; one
+  row per actual change, none for a request that leaves the setting as it is): `operator_id` is
+  the administrator, `agent_id`, `job_id`, `vin` and `confirmation_level` are NULL, and `detail`
+  has `kind`, `previousMonths` and `months` (null where there is no setting), `jobs` and
+  `datasets` (how many rows got another `retain_until`).
 - `jobCancelRequested` (`POST /api/v1/jobs/{jobId}/cancel`, ADR-568; one row for the first
   accepted request of a job, in the transaction that records or applies it, none for a repeat or a
   refusal): `operator_id` is the one who cancelled; `agent_id`, `job_id`, `vin` and

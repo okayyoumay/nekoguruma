@@ -69,6 +69,7 @@ use crate::instruction_key::InstructionKey;
 use crate::operator_session::{SessionOperator, ok_json};
 use crate::problem::{Problem, database_failure};
 use crate::register::{bounded_body_within, is_json};
+use crate::retention_settings::{self, job_retain_until};
 
 /// The route's path.
 pub const PATH: &str = "/api/v1/jobs";
@@ -959,7 +960,9 @@ enum Cancel {
 const CANCEL_UNSENT_SQL: &str = concat!(
     "WITH ended AS ( \
        UPDATE jobs SET state = 'cancelled', finished_at = now(), cancel_requested_at = now(), \
-           cancel_requested_by = $3::uuid \
+           cancel_requested_by = $3::uuid, retain_until = ",
+    job_retain_until!("now()", "$1::uuid"),
+    " \
        WHERE tenant_id = $1::uuid AND id = $2::uuid \
        RETURNING tenant_id, id, vin) ",
     db::delete_own_lock!()
@@ -1064,6 +1067,9 @@ impl Inner {
         if !worker {
             return Ok(Cancel::NotWorker);
         }
+        // Before the job's row is locked: the cancel may end the job, which reads the retention
+        // setting (ADR-587).
+        retention_settings::lock_shared(&mut tx, &operator.tenant_id).await?;
         let (finished, cancelled, unsent, requested): (bool, bool, bool, bool) =
             sqlx::query_as(CANCEL_LOCK_SQL)
                 .bind(&operator.tenant_id)

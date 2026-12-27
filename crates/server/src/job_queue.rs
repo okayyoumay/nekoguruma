@@ -67,6 +67,7 @@ use crate::db::{delete_own_lock, failure, statement_timeouts};
 use crate::health::may_log;
 use crate::hub::{ConnectionId, Hub, Inbound, OUTBOUND_CAPACITY, Reservation};
 use crate::reconcile;
+use crate::retention_settings::{self, EndedJob};
 use crate::session::now;
 
 /// A failed pass or write is logged at most this often.
@@ -229,7 +230,7 @@ LIMIT $4"
 /// Ends the undelivered jobs whose key is not the active one and whose instruction is not
 /// outstanding, skipping rows another pass holds; with no active key the comparison is null and
 /// nothing is ended. Each ended job releases the vehicle lock it holds, in the same statement
-/// (design 8.8); the result counts the ended jobs, as the delete's rows do not.
+/// (design 8.8); the result is the ended jobs' tenant and job IDs, as the delete's rows are not.
 const SWEEP_SQL: &str = concat!(
     "\
 WITH ended AS ( \
@@ -246,7 +247,7 @@ WITH ended AS ( \
 released AS ( ",
     delete_own_lock!(),
     ") \
-SELECT count(*) FROM ended"
+SELECT tenant_id::text, id::text FROM ended"
 );
 
 /// The mark is the time of the statement, not of the transaction, so that the lease counts from
@@ -259,15 +260,19 @@ UPDATE jobs SET delivery_attempts = delivery_attempts + 1, delivery_sent_at = st
 WHERE tenant_id = $1::uuid AND id = $2::uuid \
 RETURNING delivery_sent_at::text";
 
-/// Ends the job and releases the vehicle lock it holds (design 8.8).
+/// Ends the job and releases the vehicle lock it holds (design 8.8); the result is the ended
+/// job's tenant and job IDs.
 const TOO_LARGE_SQL: &str = concat!(
     "\
 WITH ended AS ( \
   UPDATE jobs SET state = 'failed', failure_code = 'internal', \
       failure_detail = 'the instruction is too large to send', finished_at = now() \
   WHERE tenant_id = $1::uuid AND id = $2::uuid \
-  RETURNING tenant_id, id, vin) ",
-    delete_own_lock!()
+  RETURNING tenant_id, id, vin), \
+released AS ( ",
+    delete_own_lock!(),
+    ") \
+SELECT tenant_id::text, id::text FROM ended"
 );
 
 /// The condition on the row that the answer's writes share: it still carries the delivery's mark
@@ -293,7 +298,8 @@ const DELIVERED_SQL: &str = concat!(
 );
 
 /// `$3` is the reason, `$4` the delivery's attempt number and `$5` its mark. A job it ends
-/// releases the vehicle lock it holds (design 8.8); a job it does not end releases nothing.
+/// releases the vehicle lock it holds (design 8.8) and is answered with its tenant and job IDs; a
+/// job it does not end releases nothing and gives no row.
 const REJECTED_SQL: &str = concat!(
     "WITH ended AS ( \
        UPDATE jobs SET state = 'failed', failure_code = 'instructionRejected', \
@@ -301,8 +307,11 @@ const REJECTED_SQL: &str = concat!(
        WHERE tenant_id = $1::uuid AND id = $2::uuid AND state = 'received' \
          AND finished_at IS NULL AND delivered_at IS NULL ",
     mark_guard!("$4", "$5"),
-    " RETURNING tenant_id, id, vin) ",
-    delete_own_lock!()
+    " RETURNING tenant_id, id, vin), \
+     released AS ( ",
+    delete_own_lock!(),
+    ") \
+     SELECT tenant_id::text, id::text FROM ended"
 );
 
 /// Clears the mark only while it is still this delivery's (attempt number and mark, as above).
@@ -1117,14 +1126,22 @@ async fn read(
     ),
     sqlx::Error,
 > {
-    let mut tx = pool.begin().await?;
-    statement_timeouts(&mut tx).await?;
-    let (ended,): (i64,) = sqlx::query_as(SWEEP_SQL)
-        .bind(lease.as_secs_f64())
-        .fetch_one(&mut *tx)
+    // Read committed, so that the dates of the jobs a pass ends are read from the retention
+    // setting as it is once its lock is granted (ADR-587).
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
-    if ended > 0 {
-        tracing::info!(jobs = ended, "jobs signed by a retired key were ended");
+    statement_timeouts(&mut tx).await?;
+    let ended: Vec<EndedJob> = sqlx::query_as(SWEEP_SQL)
+        .bind(lease.as_secs_f64())
+        .fetch_all(&mut *tx)
+        .await?;
+    if !ended.is_empty() {
+        retention_settings::date_ended(&mut tx, &ended).await?;
+        tracing::info!(
+            jobs = ended.len(),
+            "jobs signed by a retired key were ended"
+        );
     }
     if reports.is_empty() {
         return Ok((tx, Vec::new(), Vec::new()));
@@ -1261,14 +1278,17 @@ async fn mark(
             .await?;
         marked.push((job, reservation, stamp));
     }
+    let mut ended = Vec::new();
     for job in &dispatched.too_large {
         tracing::warn!(job_id = %job.id, "a job's instruction is over the frame limit; the job is ended");
-        sqlx::query(TOO_LARGE_SQL)
+        let rows: Vec<EndedJob> = sqlx::query_as(TOO_LARGE_SQL)
             .bind(&job.tenant)
             .bind(&job.id)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await?;
+        ended.extend(rows);
     }
+    retention_settings::date_ended(&mut tx, &ended).await?;
     tx.commit().await?;
     Ok(marked)
 }
@@ -1277,23 +1297,31 @@ async fn mark(
 /// conditional on the job and on the marks of the delivery it is about, so an answer for a job that
 /// is finished or delivered, or that another delivery has marked since, writes nothing.
 async fn write(pool: &PgPool, step: &Step) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    // Read committed, for the dates of the jobs a rejection ends (ADR-587).
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
     statement_timeouts(&mut tx).await?;
     let conn: &mut PgConnection = &mut tx;
+    // The rejections go first, so that the lock their dates wait for is waited for while this
+    // transaction holds as few rows as it can.
+    let mut ended = Vec::new();
+    for (flight, reason) in &step.rejected {
+        let rows: Vec<EndedJob> = sqlx::query_as(REJECTED_SQL)
+            .bind(&flight.tenant)
+            .bind(&flight.id)
+            .bind(reason)
+            .bind(flight.attempts)
+            .bind(&flight.mark)
+            .fetch_all(&mut *conn)
+            .await?;
+        ended.extend(rows);
+    }
+    retention_settings::date_ended(conn, &ended).await?;
     for flight in &step.delivered {
         sqlx::query(DELIVERED_SQL)
             .bind(&flight.tenant)
             .bind(&flight.id)
-            .bind(flight.attempts)
-            .bind(&flight.mark)
-            .execute(&mut *conn)
-            .await?;
-    }
-    for (flight, reason) in &step.rejected {
-        sqlx::query(REJECTED_SQL)
-            .bind(&flight.tenant)
-            .bind(&flight.id)
-            .bind(reason)
             .bind(flight.attempts)
             .bind(&flight.mark)
             .execute(&mut *conn)

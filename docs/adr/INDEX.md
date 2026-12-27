@@ -572,10 +572,11 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-580](ADR-580-the-on-site-approval-token-names-the-decision.md) | The On-Site Approval Token Names the Decision | Accepted | design 6.3, 6.8, 11.1, `docs/glossary.md`, `api/openapi.yaml`, `crates/shared-proto`, `crates/server`, `crates/agent`; amends ADR-562 |
 | [ADR-581](ADR-581-a-completion-answered-internal-error-is-tried-twice-more.md) | A Completion Answered `InternalError` Is Tried Twice More | Accepted | `crates/server` (`storage/s3`), `crates/server/docs/ngr-server.md`; revises ADR-492 item 8 |
 | [ADR-582](ADR-582-the-page-sends-on-site-approval-to-the-agent-and-resends-while-the-job-waits.md) | The Page Sends On-Site Approval to the Agent, and Resends While the Job Waits | Accepted | design 6.3, 9.6, 16.3, `web/`, `crates/server`, `crates/ngr-server-harness`; amends ADR-566 item 5; uses ADR-559, ADR-579 and ADR-580 |
-| [ADR-583](ADR-583-a-completed-jobs-result-becomes-a-dataset-that-names-its-object.md) | A Completed Job's Result Becomes a Dataset That Names Its Object | Accepted (item 8 complemented by ADR-584: work records and annotations go with their dataset) | design 4.3 / 4.5, `crates/server`, `db/`, `api/openapi.yaml` |
+| [ADR-583](ADR-583-a-completed-jobs-result-becomes-a-dataset-that-names-its-object.md) | A Completed Job's Result Becomes a Dataset That Names Its Object | Accepted (item 8 complemented by ADR-584: work records and annotations go with their dataset; its empty `retain_until` is filled by ADR-587) | design 4.3 / 4.5, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-584](ADR-584-record-templates-are-versioned-server-data-and-records-go-with-their-dataset.md) | Record Templates Are Versioned Server Data; Work Records and Annotations Go With Their Dataset | Accepted (item 6 refined by ADR-585 and ADR-586) | design 4.3.1 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-585](ADR-585-work-records-are-bound-to-a-procedure-dataset-and-written-one-item-at-a-time.md) | Work Records Are Bound to a `procedure` Dataset and Written One Item at a Time | Accepted | design 4.3.1 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-586](ADR-586-annotations-are-added-to-a-dataset-and-listed-and-not-yet-edited.md) | Annotations Are Added to a Dataset and Listed, and Not Yet Edited | Accepted | design 4.3 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
+| [ADR-587](ADR-587-a-retention-setting-per-tenant-dates-ended-jobs-and-a-change-recomputes-them.md) | A Retention Setting per Tenant Dates Ended Jobs, and a Change Recomputes Them | Accepted | design 4.3 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
 
 ## Status Legend
 
@@ -1220,10 +1221,11 @@ the predecessor repository these ADRs came from.
 ### Acquired Data & Monitoring
 - ADR-236
 - ADR-571 (extended by ADR-583: the result also becomes a dataset)
-- ADR-583 (item 8 complemented by ADR-584: work records and annotations go with their dataset)
+- ADR-583 (item 8 complemented by ADR-584: work records and annotations go with their dataset; its empty `retain_until` is filled by ADR-587)
 - ADR-584 (item 6 refined by ADR-585 and ADR-586)
 - ADR-585
 - ADR-586
+- ADR-587
 
 ### Regulatory Scope
 - ADR-237

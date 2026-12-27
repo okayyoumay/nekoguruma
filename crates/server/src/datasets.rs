@@ -163,13 +163,16 @@ impl Settled {
 }
 
 /// The dataset and its one chunk, made of the job's row and the result's row (`$3` key, `$4`
-/// digest, `$5` size), and `jobs.dataset_id`. The times are the server's time of the job's end.
+/// digest, `$5` size), and `jobs.dataset_id`. The times are the server's time of the job's end,
+/// and the retention date is the job's (ADR-587).
 /// The acquisition metadata the server does not know stays empty, and `ir_digest` is set only for
 /// a job of one IR document.
 const INGEST_SQL: &str = "WITH d AS ( \
-       INSERT INTO datasets (tenant_id, id, job_id, kind, vin, ir_digest, captured_at) \
+       INSERT INTO datasets (tenant_id, id, job_id, kind, vin, ir_digest, captured_at, \
+           retain_until) \
        SELECT tenant_id, gen_random_uuid(), id, 'procedure', vin, \
-           CASE WHEN cardinality(ir_digests) = 1 THEN ir_digests[1] END, finished_at \
+           CASE WHEN cardinality(ir_digests) = 1 THEN ir_digests[1] END, finished_at, \
+           retain_until \
        FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid \
        ON CONFLICT (tenant_id, job_id) WHERE kind = 'procedure' DO NOTHING \
        RETURNING tenant_id, id, job_id, captured_at), \

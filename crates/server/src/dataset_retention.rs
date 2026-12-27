@@ -16,13 +16,13 @@
 //!    that no change of the setting runs beside it (ADR-587);
 //! 2. locks the datasets past their date, skipping those another transaction holds;
 //! 3. locks their jobs' rows, again skipping held ones, and leaves a dataset whose job row it did
-//!    not get;
+//!    not get; that dataset's row stays locked until the batch ends;
 //! 4. deletes the datasets and marks the jobs;
 //! 5. writes one `retentionRecordsRemoved` audit row for the batch, and commits.
 //!
 //! A batch waits only for the tenant's lock, while it holds nothing, and for rows of the records
-//! it removes, which an item write holds. A tenant's passes go on while a batch removed [`LIMIT`]
-//! datasets. A batch that fails is undone whole, ends that tenant's part of the pass and is logged
+//! it removes, which an item write holds. A pass goes on with a tenant while a batch locked
+//! [`LIMIT`] datasets and removed at least one of them. A batch that fails is undone whole, ends that tenant's part of the pass and is logged
 //! at most once in [`LOG_EVERY`]; the pass goes on with the next tenant, and the next pass tries
 //! again. A skipped row waits for the next pass too. A pass that removes nothing writes nothing.
 //! The task ends when the stop begins, in its wait and in its work, before the pool closes; the
@@ -148,8 +148,17 @@ async fn due_tenants(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(TENANTS_SQL).fetch_all(&mut *tx).await
 }
 
-/// One batch of `tenant`, committed; returns how many datasets it removed.
-async fn remove_batch(pool: &PgPool, tenant: &str, limit: u32) -> Result<u64, sqlx::Error> {
+/// What one batch did.
+#[derive(Default)]
+struct Batch {
+    /// The datasets it locked as past their date, those it then left included.
+    candidates: usize,
+    /// The datasets it removed.
+    removed: u64,
+}
+
+/// One batch of `tenant`, committed if it removed something.
+async fn remove_batch(pool: &PgPool, tenant: &str, limit: u32) -> Result<Batch, sqlx::Error> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
@@ -160,8 +169,12 @@ async fn remove_batch(pool: &PgPool, tenant: &str, limit: u32) -> Result<u64, sq
         .bind(i64::from(limit))
         .fetch_all(&mut *tx)
         .await?;
+    let mut batch = Batch {
+        candidates: candidates.len(),
+        removed: 0,
+    };
     if candidates.is_empty() {
-        return Ok(0);
+        return Ok(batch);
     }
     let jobs: Vec<&str> = candidates
         .iter()
@@ -180,7 +193,7 @@ async fn remove_batch(pool: &PgPool, tenant: &str, limit: u32) -> Result<u64, sq
         .map(|(dataset, _)| dataset.as_str())
         .collect();
     if datasets.is_empty() {
-        return Ok(0);
+        return Ok(batch);
     }
     type Removed = (i64, i64, i64, Option<String>, Option<String>);
     let (removed, work_records, annotations, oldest, newest): Removed = sqlx::query_as(REMOVE_SQL)
@@ -190,7 +203,7 @@ async fn remove_batch(pool: &PgPool, tenant: &str, limit: u32) -> Result<u64, sq
         .await?;
     // No row was removed only if there is no oldest date.
     let (Some(oldest), Some(newest)) = (oldest, newest) else {
-        return Ok(0);
+        return Ok(batch);
     };
     audit::retention_records_removed(
         &mut tx,
@@ -205,7 +218,8 @@ async fn remove_batch(pool: &PgPool, tenant: &str, limit: u32) -> Result<u64, sq
     )
     .await?;
     tx.commit().await?;
-    Ok(u64::try_from(removed).unwrap_or(0))
+    batch.removed = u64::try_from(removed).unwrap_or(0);
+    Ok(batch)
 }
 
 /// One pass over every tenant that has a dataset past its date. A failed batch is counted and
@@ -215,9 +229,12 @@ async fn pass(pool: &PgPool, limit: u32, gate: &Gate) -> Result<Report, sqlx::Er
     for tenant in due_tenants(pool).await? {
         loop {
             match remove_batch(pool, &tenant, limit).await {
-                Ok(removed) => {
-                    report.datasets += removed;
-                    if removed == 0 || removed < u64::from(limit) {
+                Ok(batch) => {
+                    report.datasets += batch.removed;
+                    // A full batch may have more behind it, even when it left some of its
+                    // datasets; one that removed nothing would only lock the same ones again.
+                    let full = u32::try_from(batch.candidates).is_ok_and(|n| n >= limit);
+                    if !full || batch.removed == 0 {
                         break;
                     }
                 }

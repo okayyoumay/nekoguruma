@@ -2,9 +2,8 @@
 //! throwaway PostgreSQL: the pass itself ([`server::dataset_retention::remove_expired`]), run by
 //! hand at the moment a test chooses, and the task that runs it.
 //!
-//! A case is named `R<n>` in a comment, the rows of ADR-588's case table. A test pauses a pass by
-//! holding a lock that one of its statements needs: the audit table (the batch has removed and
-//! not committed) or a record's row (the batch waits for the cascade).
+//! A test pauses a pass by holding a lock that one of its statements needs: the audit table (the
+//! batch has removed and not committed) or a record's row (the batch waits for the cascade).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -167,7 +166,7 @@ fn removal(datasets: u64, records: u64, notes: u64, oldest: &str, newest: &str) 
     })
 }
 
-// R1, R2, R3, R4: a dataset is kept through the last day of its date and removed from the day
+// A dataset is kept through the last day of its date and removed from the day
 // after, whatever the session's time zone; one without a date is kept.
 #[tokio::test]
 async fn a_dataset_is_removed_from_the_day_after_its_date_in_every_session_time_zone() {
@@ -234,7 +233,7 @@ async fn children(lab: &Lab, dataset: &str) -> String {
     .await
 }
 
-// R2, R6, R7, R9, R33, R35: the removal takes the chunks, records, items, history and annotations
+// The removal takes the chunks, records, items, history and annotations
 // with the dataset and no other row, writes one audit row that names no record, VIN or actor, and
 // leaves every earlier audit row; what was removed then reads as never made.
 #[tokio::test]
@@ -310,13 +309,13 @@ async fn an_expired_dataset_goes_with_everything_under_it_and_is_audited_once() 
         .await;
     assert_eq!(r.status, 404, "{} {}", r.head, r.body);
 
-    // R34: nothing left to remove writes nothing.
+    // Nothing left to remove writes nothing.
     assert_eq!(run(&lab.u.w.pool, 10).await, report(0, 0));
     assert_eq!(removals(&lab).await.len(), 1);
     lab.u.finish().await;
 }
 
-// R9, R10: the audit rows of a job that wrote to the vehicle, and of what was made about its
+// The audit rows of a job that wrote to the vehicle, and of what was made about its
 // dataset, stay as they are, as does its row.
 #[tokio::test]
 async fn the_audit_rows_of_a_write_job_outlive_its_dataset() {
@@ -361,7 +360,7 @@ async fn the_audit_rows_of_a_write_job_outlive_its_dataset() {
     }
 }
 
-// R11, R12: a job without a dataset is left as it is, however old; a dataset of another kind, or
+// A job without a dataset is left as it is, however old; a dataset of another kind, or
 // of no job, is removed on its own date and marks no job.
 #[tokio::test]
 async fn only_dataset_rows_are_judged_whatever_their_kind_or_job() {
@@ -411,7 +410,7 @@ async fn only_dataset_rows_are_judged_whatever_their_kind_or_job() {
     lab.u.finish().await;
 }
 
-// R15: a removed job can have neither a dataset nor a mark of why it has none.
+// A removed job can have neither a dataset nor a mark of why it has none.
 #[tokio::test]
 async fn the_database_refuses_a_removed_mark_beside_a_dataset_or_a_dataset_error() {
     let lab = Lab::new().await;
@@ -432,7 +431,7 @@ async fn the_database_refuses_a_removed_mark_beside_a_dataset_or_a_dataset_error
     lab.u.finish().await;
 }
 
-// R17, R18, R19: a batch holds at most the limit, oldest date first, and batches go on while one
+// A batch holds at most the limit, oldest date first, and batches go on while one
 // was full.
 #[tokio::test]
 async fn datasets_are_removed_in_batches_of_the_limit_oldest_first() {
@@ -469,7 +468,7 @@ async fn datasets_are_removed_in_batches_of_the_limit_oldest_first() {
     }
 }
 
-// R20: a batch that fails is undone whole, the earlier ones stay, and the next pass takes the
+// A batch that fails is undone whole, the earlier ones stay, and the next pass takes the
 // rest.
 #[tokio::test]
 async fn a_failed_batch_is_undone_whole_and_the_next_pass_tries_again() {
@@ -548,7 +547,7 @@ async fn by_tenant(lab: &Lab, dataset: &str, job: &str) -> String {
     .await
 }
 
-// R32: a tenant's pass touches its own rows only, and a failure in one tenant does not stop the
+// A tenant's pass touches its own rows only, and a failure in one tenant does not stop the
 // next.
 #[tokio::test]
 async fn each_tenant_is_removed_by_itself() {
@@ -609,7 +608,7 @@ async fn dated_in(lab: &Lab, dataset: &str, condition: &str, days: i32) {
     .await;
 }
 
-// R22: a record or an annotation being made holds its dataset, which the pass leaves without
+// A record or an annotation being made holds its dataset, which the pass leaves without
 // waiting; the next pass removes both, and the audit row of the creation stays.
 #[tokio::test]
 async fn a_dataset_that_something_is_being_made_for_is_left_for_the_next_pass() {
@@ -650,7 +649,7 @@ async fn a_dataset_that_something_is_being_made_for_is_left_for_the_next_pass() 
     lab.u.finish().await;
 }
 
-// R23, R37: while a removal is uncommitted the dataset still reads; a creation waits for it and is
+// While a removal is uncommitted the dataset still reads; a creation waits for it and is
 // then 404.
 #[tokio::test]
 async fn a_creation_that_waits_for_the_removal_is_404_after_it() {
@@ -679,7 +678,7 @@ async fn a_creation_that_waits_for_the_removal_is_404_after_it() {
     lab.u.finish().await;
 }
 
-// R20, R23: a batch that is cancelled rolls back, and a creation that waited for it is made.
+// A batch that is cancelled rolls back, and a creation that waited for it is made.
 #[tokio::test]
 async fn a_creation_that_waits_for_a_removal_that_rolls_back_is_made() {
     let lab = Lab::new().await;
@@ -711,7 +710,7 @@ async fn a_creation_that_waits_for_a_removal_that_rolls_back_is_made() {
     lab.u.finish().await;
 }
 
-// R24: an item write and a removal wait for each other in either order.
+// An item write and a removal wait for each other in either order.
 #[tokio::test]
 async fn an_item_write_and_the_removal_take_each_other_in_turn() {
     let lab = Lab::new().await;
@@ -755,7 +754,7 @@ async fn an_item_write_and_the_removal_take_each_other_in_turn() {
     lab.u.finish().await;
 }
 
-// R25: the ID of a record that a removal is taking is used once the removal has committed.
+// The ID of a record that a removal is taking is used once the removal has committed.
 #[tokio::test]
 async fn a_record_id_of_a_dataset_being_removed_is_used_after_it() {
     let lab = Lab::new().await;
@@ -787,7 +786,7 @@ async fn hold_setting(lab: &Lab) -> Transaction<'static, Postgres> {
     .await
 }
 
-// R26: a batch waits for a change of the setting and judges the dates the change committed.
+// A batch waits for a change of the setting and judges the dates the change committed.
 #[tokio::test]
 async fn a_batch_that_waits_for_a_change_sees_the_changed_dates() {
     let lab = Lab::new().await;
@@ -807,7 +806,7 @@ async fn a_batch_that_waits_for_a_change_sees_the_changed_dates() {
     lab.u.finish().await;
 }
 
-// R27, R28: a setting that moves dates into the past has them removed; a change that runs between
+// A setting that moves dates into the past has them removed; a change that runs between
 // two batches keeps what the first removed removed and recomputes the rest.
 #[tokio::test]
 async fn a_change_between_two_batches_keeps_what_it_moves_and_cannot_restore_the_rest() {
@@ -849,7 +848,7 @@ async fn a_change_between_two_batches_keeps_what_it_moves_and_cannot_restore_the
     lab.u.finish().await;
 }
 
-// R17, R29: a dataset whose job's row another transaction holds is left, without waiting.
+// A dataset whose job's row another transaction holds is left, without waiting.
 #[tokio::test]
 async fn a_dataset_whose_job_is_held_is_left_for_the_next_pass() {
     let lab = Lab::new().await;
@@ -876,7 +875,31 @@ async fn a_dataset_whose_job_is_held_is_left_for_the_next_pass() {
     lab.u.finish().await;
 }
 
-// R30: two passes at once take different datasets and do not wait for each other.
+// A held job's row does not cut the backlog short: a full batch that removed only part of its
+// datasets is followed by the next one, and one that removed nothing ends the tenant's part.
+#[tokio::test]
+async fn a_held_job_does_not_stop_the_pass_at_its_first_full_batch() {
+    let lab = Lab::new().await;
+    let busy = dataset(&lab, -7).await;
+    for age in 1..=6 {
+        dataset(&lab, -age).await;
+    }
+    let job = job_of(&lab, &busy).await;
+    let held = hold(
+        &lab,
+        &format!("SELECT 1 FROM jobs WHERE id = '{job}' FOR UPDATE"),
+    )
+    .await;
+
+    assert_eq!(run(&lab.u.w.pool, 3).await, report(6, 0));
+
+    assert!(there(&lab, &busy).await);
+    assert_eq!(lab.count("datasets").await, "1");
+    held.rollback().await.unwrap();
+    lab.u.finish().await;
+}
+
+// Two passes at once take different datasets and do not wait for each other.
 #[tokio::test]
 async fn two_passes_at_once_remove_different_datasets() {
     let lab = Lab::new().await;
@@ -908,9 +931,11 @@ async fn two_passes_at_once_remove_different_datasets() {
 
 /// A second server on the lab's database whose removal task runs with `settings`.
 async fn server_with_task(lab: &Lab, settings: Settings) -> Running {
+    // A grace above the statements' 5 s lock timeout: a task that ignored the stop would then see
+    // its statement time out (a failure) before the hub aborted it.
     let http = Http {
         port: 0,
-        shutdown_grace_secs: 2,
+        shutdown_grace_secs: 8,
     };
     // Its own pool, which its stop closes.
     let server = Server::bind(&http, lab.u.w.pg.pool_connected().await, instruction_key())
@@ -937,7 +962,7 @@ fn task(period: Duration, passes: &Arc<AtomicU64>, failures: &Arc<AtomicU64>) ->
     }
 }
 
-// R38: the task passes as the server starts, without waiting for its period.
+// The task passes as the server starts, without waiting for its period.
 #[tokio::test]
 async fn the_task_passes_as_the_server_starts() {
     let lab = Lab::new().await;
@@ -950,7 +975,7 @@ async fn the_task_passes_as_the_server_starts() {
     lab.u.finish().await;
 }
 
-// R20: a failing pass is warned about once and tried again at every tick.
+// A failing pass is warned about once and tried again at every tick.
 #[tokio::test]
 async fn the_task_tries_a_failed_batch_again_and_warns_once() {
     let (log, _guard) = capture();
@@ -984,7 +1009,7 @@ async fn the_task_tries_a_failed_batch_again_and_warns_once() {
     lab.u.finish().await;
 }
 
-// R39: a stop ends a pass that waits inside a statement, and its batch rolls back.
+// A stop ends a pass that waits inside a statement, and its batch rolls back.
 #[tokio::test]
 async fn a_stop_during_a_batch_rolls_it_back() {
     let lab = Lab::new().await;
@@ -998,6 +1023,8 @@ async fn a_stop_during_a_batch_rolls_it_back() {
     assert!(there(&lab, &owner).await);
     assert_eq!(removals(&lab).await, Vec::<Value>::new());
     assert_eq!(passes.load(Ordering::Relaxed), 0);
+    // The pass the stop cut off is not counted as a failure.
+    assert_eq!(failures.load(Ordering::Relaxed), 0);
     lab.u.finish().await;
 }
 
@@ -1010,7 +1037,7 @@ async fn expire_ingested(lab: &datasets::Lab, dataset: &str) {
     .await;
 }
 
-// R8, R35, R36: the job's stored objects, request rows, events and other columns stay, its result
+// The job's stored objects, request rows, events and other columns stay, its result
 // still reads, the dataset does not, and the job's document says when it was removed.
 #[tokio::test]
 async fn a_removal_leaves_the_jobs_objects_and_shows_in_its_document() {
@@ -1056,7 +1083,7 @@ async fn a_removal_leaves_the_jobs_objects_and_shows_in_its_document() {
     lab.finish().await;
 }
 
-// R14: no dataset is made for a removed job, by the upload's completion or by the job's end.
+// No dataset is made for a removed job, by the upload's completion or by the job's end.
 #[tokio::test]
 async fn the_ingest_makes_nothing_for_a_job_whose_dataset_was_removed() {
     let mut lab = datasets::Lab::new().await;
@@ -1095,7 +1122,7 @@ async fn the_ingest_makes_nothing_for_a_job_whose_dataset_was_removed() {
     lab.finish().await;
 }
 
-// R16: a result that finishes after the job's date has passed makes a dataset with that date,
+// A result that finishes after the job's date has passed makes a dataset with that date,
 // which the next pass removes.
 #[tokio::test]
 async fn a_late_result_is_ingested_and_then_removed() {

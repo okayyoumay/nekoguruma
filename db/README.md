@@ -145,9 +145,9 @@ generation and kind (the first and every replacement, whatever became of them) i
 partial unique index on `(tenant_id, job_id)` for that kind only (the same job can have
 datasets of other kinds). Such a dataset has one chunk, `seq` 0, of the format `vmstate/1`, whose
 `storage_key`, `digest` and `size_bytes` are those of the job's `result` row in `job_objects`: two
-rows name one object. Whatever removes the `result` object removes the dataset too and clears
-`jobs.dataset_id`; the retention pass removes a dataset on its own date and leaves the object
-(below).
+rows name one object. Whatever removes the `result` object removes the dataset too, clears
+`jobs.dataset_id` and sets `jobs.dataset_removed_at`; the retention pass removes a dataset on its
+own date and leaves the object (below).
 `job_objects.verdict` (`ok`, `malformed` or `unknownSchemaVersion`) is written with `finished` on a
 `result` the server judged; it is empty on every other row (a CHECK). A job never has both
 `dataset_id` and `dataset_error` (a CHECK). `jobs.dataset_id` is set, or

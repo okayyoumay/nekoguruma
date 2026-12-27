@@ -1906,7 +1906,8 @@ paths:
         the setting was made, changed or already so; in the last case nothing is written. A
         change recomputes, in the same transaction, the retention date of every ended job of the
         tenant (the UTC date of its end plus the months) and of their datasets, and writes one
-        audit record.
+        audit record. Datasets whose new date has passed are then removed, with their work records
+        and annotations, within about an hour and irreversibly (ADR-588).
 
         The request needs a live session, the pinned Origin (**403**) and the role `admin` with
         no scope (**403**), judged before the kind (**404**) and both before the body is read.

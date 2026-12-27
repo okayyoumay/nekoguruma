@@ -1261,10 +1261,12 @@ with `with_dataset_retention`, whose `Settings` also set the period, the batch l
 counters a test waits on). The first pass runs at once, then one every
 `dataset_retention::PERIOD` (1 hour), a missed tick giving one pass. A pass reads the tenants that
 have a dataset with `retain_until` before the UTC date and, for each, removes batches of at most
-`dataset_retention::LIMIT` (1000), oldest date first, while a batch was full. A batch is one READ
+`dataset_retention::LIMIT` (1000), oldest date first, while a batch locked that many and removed at
+least one. A batch is one READ
 COMMITTED transaction with the 5-second timeouts: the shared retention-setting lock, the datasets
 (`FOR UPDATE SKIP LOCKED`), their jobs' rows (`FOR NO KEY UPDATE SKIP LOCKED`; a dataset whose
-job is held is left), the delete with the mark on the jobs, and the `retentionRecordsRemoved`
+job is held is left, its own row staying locked until the batch ends, so a creation for it waits
+that long), the delete with the mark on the jobs, and the `retentionRecordsRemoved`
 audit row. A failed batch writes nothing, ends that tenant's part of the pass and is one gated
 warning (60 seconds); the next pass tries again. The stop ends the task in its wait and in a
 batch, which rolls back, before the pool closes. A pass that removes something logs the count at
@@ -1870,9 +1872,8 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   live-object rows never sent while a `failed` object does not stop a request; an agent with a backlog not keeping another's row from the first passes; a revoked agent that is still connected getting no command and no answer applied; a reconnect inside the lease getting the command on the new connection; and a stop during
   the pass's statement ending the task without a failed pass. The forwarding of the answers and
   `Hub::send_log_upload_command` and `send_in_order` are unit tests in `src/job_queue.rs` and `src/hub.rs`.
-  `dataset_retention.rs` covers the removal of expired datasets (ADR-588; the case names in its
-comments are the rows of the ADR's case table), pausing a pass with a lock one of its statements
-needs. `job_expiry.rs` covers the expiry statement and its task (ADR-487; the case names in its
+  `dataset_retention.rs` covers the removal of expired datasets (ADR-588), pausing a pass with a
+  lock one of its statements needs. `job_expiry.rs` covers the expiry statement and its task (ADR-487; the case names in its
   comments are the rows of the ADR's table): a job ended from its deadline and not before,
   delivered or not, with no failure and no write to the event, cursor, feed or audit tables; the
   deadline's own instant against the queue's take in one transaction; every other state and every

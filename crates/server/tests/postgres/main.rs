@@ -30,6 +30,7 @@ mod job_expiry;
 mod job_queue;
 mod job_read;
 mod job_result;
+mod job_retention;
 mod jobs;
 mod local_users;
 mod migrations;

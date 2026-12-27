@@ -72,7 +72,7 @@ impl Lab {
     }
 
     async fn remove(&self) {
-        let r = self.delete(Some(&self.admin), KIND_PATH).await;
+        let r = delete_setting(&self.u, &self.admin).await;
         assert_eq!(r.status, 204, "{} {}", r.head, r.body);
         assert_eq!(r.header("cache-control"), Some("no-store"));
         assert_eq!(r.body, "");
@@ -260,6 +260,22 @@ fn request(
     raw.push_str("\r\n");
     raw.push_str(body);
     raw
+}
+
+/// `who` removes the setting; the answer.
+pub(crate) async fn delete_setting(u: &Up, who: &Operator) -> Reply {
+    let addr = u.s.addr;
+    let origin = pinned_origin(addr.port());
+    let raw = request(
+        addr,
+        "DELETE",
+        KIND_PATH,
+        Some(who),
+        Some(&origin),
+        None,
+        "",
+    );
+    exchange(addr, &raw).await
 }
 
 /// `who` sets the period to `months`.

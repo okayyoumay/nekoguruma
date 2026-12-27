@@ -1,5 +1,6 @@
 //! The removal of datasets whose retention date has passed (design 4.3, ADR-588): one task of the
-//! hub's set that passes as the server starts and then every [`PERIOD`].
+//! hub's set that passes as the server starts and then every
+//! [`PERIOD`](crate::retention_pass::PERIOD).
 //!
 //! A dataset is removed once its `retain_until` is before the database's UTC date, so it is kept
 //! through the whole of that day; one without a date is kept. The database removes its chunks,
@@ -9,7 +10,7 @@
 //! audit row stay.
 //!
 //! A pass reads the tenants that have a dataset past its date and removes each tenant's in batches
-//! of at most [`LIMIT`], oldest date first, one READ COMMITTED transaction with the 5-second
+//! of at most [`LIMIT`](crate::retention_pass::LIMIT), oldest date first, one READ COMMITTED transaction with the 5-second
 //! timeouts per batch. A batch:
 //!
 //! 1. takes the tenant's retention-setting lock in the shared form, as a statement of its own, so
@@ -22,47 +23,27 @@
 //!
 //! A batch waits only for the tenant's lock, while it holds nothing, and for rows of the records
 //! it removes, which an item write holds. A pass goes on with a tenant while a batch locked
-//! [`LIMIT`] datasets and removed at least one of them. A batch that fails is undone whole, ends that tenant's part of the pass and is logged
-//! at most once in [`LOG_EVERY`]; the pass goes on with the next tenant, and the next pass tries
+//! `LIMIT` datasets and removed at least one of them. A batch that fails is undone whole, ends that tenant's part of the pass and is logged
+//! at most once a minute; the pass goes on with the next tenant, and the next pass tries
 //! again. A skipped row waits for the next pass too. A pass that removes nothing writes nothing.
 //! The task ends when the stop begins, in its wait and in its work, before the pool closes; the
 //! open batch rolls back and the committed ones stay.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use sqlx::PgPool;
 use tokio::sync::watch;
-use tokio::time::{MissedTickBehavior, interval};
 
 use crate::audit;
-use crate::db::{failure, statement_timeouts};
-use crate::health::may_log;
-use crate::retention_settings;
-use crate::session::now;
-
-/// The time between two passes; the first runs at the start.
-pub const PERIOD: Duration = Duration::from_secs(60 * 60);
-/// The most datasets one transaction removes.
-pub const LIMIT: u32 = 1000;
-/// A failed batch is logged at most this often.
-const LOG_EVERY: Duration = Duration::from_secs(60);
-
-/// The condition on a dataset row that its retention date has passed: the date is before the
-/// database's UTC date, whatever the session's time zone.
-macro_rules! past_its_date {
-    () => {
-        "retain_until < (now() AT TIME ZONE 'UTC')::date"
-    };
-}
+use crate::retention_pass::{self, Gate, Settings};
+use crate::retention_settings::past_its_date;
 
 /// The tenants that have a dataset past its date, in the order of their IDs, without locking a
 /// row.
 const TENANTS_SQL: &str = concat!(
     "SELECT DISTINCT tenant_id::text FROM datasets WHERE ",
-    past_its_date!(),
+    past_its_date!("retain_until"),
     " ORDER BY 1"
 );
 
@@ -71,7 +52,7 @@ const TENANTS_SQL: &str = concat!(
 /// dataset's).
 const CANDIDATES_SQL: &str = concat!(
     "SELECT id::text, job_id::text FROM datasets WHERE tenant_id = $1::uuid AND ",
-    past_its_date!(),
+    past_its_date!("retain_until"),
     " ORDER BY retain_until, id LIMIT $2 FOR UPDATE SKIP LOCKED"
 );
 
@@ -102,32 +83,6 @@ const REMOVE_SQL: &str = "WITH records AS ( \
          min(retain_until)::text, max(retain_until)::text \
      FROM gone";
 
-/// When the task passes and how much a transaction removes. Tests shorten the period, lower the
-/// limit and count the passes.
-#[doc(hidden)]
-#[derive(Debug, Clone)]
-pub struct Settings {
-    /// The time between two passes.
-    pub period: Duration,
-    /// The most datasets one transaction removes.
-    pub limit: u32,
-    /// Counts the passes that removed all they were to (a test waits on it).
-    pub passes: Option<Arc<AtomicU64>>,
-    /// Counts the passes in which something failed (a test waits on it).
-    pub failures: Option<Arc<AtomicU64>>,
-}
-
-impl Default for Settings {
-    fn default() -> Settings {
-        Settings {
-            period: PERIOD,
-            limit: LIMIT,
-            passes: None,
-            failures: None,
-        }
-    }
-}
-
 /// What a pass did.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -136,16 +91,6 @@ pub struct Report {
     pub datasets: u64,
     /// The tenants whose part of the pass a failed batch ended.
     pub failed_tenants: u64,
-}
-
-/// The log gate of the failed batches, shared by the passes of one task.
-type Gate = Mutex<Option<Instant>>;
-
-/// The tenants [`TENANTS_SQL`] names.
-async fn due_tenants(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    statement_timeouts(&mut tx).await?;
-    sqlx::query_scalar(TENANTS_SQL).fetch_all(&mut *tx).await
 }
 
 /// What one batch did.
@@ -159,11 +104,7 @@ struct Batch {
 
 /// One batch of `tenant`, committed if it removed something.
 async fn remove_batch(pool: &PgPool, tenant: &str, limit: u32) -> Result<Batch, sqlx::Error> {
-    let mut tx = pool
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-        .await?;
-    statement_timeouts(&mut tx).await?;
-    retention_settings::lock_shared(&mut tx, tenant).await?;
+    let mut tx = retention_pass::begin_batch(pool, tenant).await?;
     let candidates: Vec<(String, Option<String>)> = sqlx::query_as(CANDIDATES_SQL)
         .bind(tenant)
         .bind(i64::from(limit))
@@ -226,7 +167,7 @@ async fn remove_batch(pool: &PgPool, tenant: &str, limit: u32) -> Result<Batch, 
 /// warned about (through `gate`); only the failure of the read of the tenants is returned.
 async fn pass(pool: &PgPool, limit: u32, gate: &Gate) -> Result<Report, sqlx::Error> {
     let mut report = Report::default();
-    for tenant in due_tenants(pool).await? {
+    for tenant in retention_pass::tenants(pool, TENANTS_SQL).await? {
         loop {
             match remove_batch(pool, &tenant, limit).await {
                 Ok(batch) => {
@@ -240,14 +181,12 @@ async fn pass(pool: &PgPool, limit: u32, gate: &Gate) -> Result<Report, sqlx::Er
                 }
                 Err(error) => {
                     report.failed_tenants += 1;
-                    if may_log(gate, now(), LOG_EVERY) {
-                        let what = failure(&error);
-                        tracing::warn!(
-                            tenant_id = %tenant,
-                            ?what,
-                            "a batch of expired datasets was not removed; the next pass tries again"
-                        );
-                    }
+                    retention_pass::batch_failed(
+                        gate,
+                        &tenant,
+                        &error,
+                        "a batch of expired datasets was not removed; the next pass tries again",
+                    );
                     break;
                 }
             }
@@ -263,51 +202,22 @@ pub async fn remove_expired(pool: &PgPool, limit: u32) -> Result<Report, sqlx::E
     pass(pool, limit, &Gate::default()).await
 }
 
-/// Resolves when the stop has begun (or the hub is gone).
-async fn stopped(stopping: &mut watch::Receiver<bool>) {
-    let _ = stopping.wait_for(|stop| *stop).await;
-}
-
-/// Runs the passes until the stop, the first at once. A stop during a pass drops it, which rolls
-/// its open transaction back.
-pub(crate) async fn run(pool: PgPool, mut stopping: watch::Receiver<bool>, settings: Settings) {
-    // A tick missed because the pass was slow gives one pass, not a burst.
-    let mut ticks = interval(settings.period);
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let gate = Gate::default();
-    loop {
-        tokio::select! {
-            () = stopped(&mut stopping) => return,
-            _ = ticks.tick() => {}
-        }
-        let result = tokio::select! {
-            () = stopped(&mut stopping) => return,
-            result = pass(&pool, settings.limit, &gate) => result,
-        };
-        let counter = match result {
-            Ok(report) => {
+/// Runs the passes until the stop ([`retention_pass::run`]).
+pub(crate) async fn run(pool: PgPool, stopping: watch::Receiver<bool>, settings: Settings) {
+    retention_pass::run(
+        stopping,
+        settings,
+        "the pass over expired datasets failed; it is tried again at the next tick",
+        move |limit, gate: Arc<Gate>| {
+            let pool = pool.clone();
+            async move {
+                let report = pass(&pool, limit, &gate).await?;
                 if report.datasets > 0 {
                     tracing::info!(datasets = report.datasets, "expired datasets were removed");
                 }
-                if report.failed_tenants == 0 {
-                    &settings.passes
-                } else {
-                    &settings.failures
-                }
+                Ok(report.failed_tenants == 0)
             }
-            Err(error) => {
-                if may_log(&gate, now(), LOG_EVERY) {
-                    let what = failure(&error);
-                    tracing::warn!(
-                        ?what,
-                        "the pass over expired datasets failed; it is tried again at the next tick"
-                    );
-                }
-                &settings.failures
-            }
-        };
-        if let Some(counter) = counter {
-            counter.fetch_add(1, Ordering::Relaxed);
-        }
-    }
+        },
+    )
+    .await;
 }

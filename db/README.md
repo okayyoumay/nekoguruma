@@ -45,6 +45,10 @@ removes them with the dataset (ADR-585).
 4.3, ADR-587).
 `migrations/0030_dataset_retention.sql` removes chunks with their dataset and adds
 `jobs.dataset_removed_at` (design 4.3, ADR-588).
+`migrations/0031_job_detail_retention.sql` adds `jobs.details_removed_at` and the index the
+job-detail retention pass selects by, `jobs_details_due` on `(tenant_id, finished_at, id)` over
+the unmarked ended jobs; it is not on `retain_until`, which a change of the setting rewrites
+(design 4.3, ADR-589).
 
 ## How migrations are applied
 
@@ -175,6 +179,18 @@ keeps from a row with `dataset_id` or `dataset_error`; the ingest makes no datas
 The job's row, `job_objects`, `comm_log_requests`, `agent_events` and every `audit_log` row stay,
 those of jobs that wrote to the vehicle included.
 
+**Removal of a job's failure detail and events (migration 0031, ADR-589)**
+A second hourly pass takes at most 1000 jobs per transaction whose `retain_until` is before the
+UTC date and whose `details_removed_at` is NULL. It deletes their `agent_events` rows by
+`(tenant_id, job_id)`, sets `failure_detail` to NULL and sets `details_removed_at`, which a CHECK
+allows only on a row with `finished_at` set and `failure_detail` NULL. The three statements of the
+event store that open or end an ended job again (the move, the reopen and the end) set it back to
+NULL; nothing else clears it, and the recomputation of dates leaves it. Every other event (no
+`job_id`, a `job_id` with no row of the tenant, or a marked job) goes once the UTC date of its
+`received_at` plus the tenant's `jobResult` months has passed, in transactions of at most 1000
+rows of its own. No deletion changes `agent_event_cursor`. The job's row and its other columns,
+`job_objects`, `comm_log_requests`, the dataset and every `audit_log` row stay.
+
 **Requests for a communication log: `comm_log_requests` (migration 0016, ADR-508)**
 One row per job and ownership generation: an operator's request for the job's communication log,
 with the agent the job belongs to, the operator who asked (`requested_by`) and a state:
@@ -302,8 +318,8 @@ The server applies a stored `jobState` event to the sender's own job (ADR-481): 
 `failure_detail` (at most 1024 bytes; U+0000 replaced by U+FFFD, empty as null). These columns carry
 no CHECK: the server keeps only what its rule allows, and a bound in the column would turn a bad
 report into a failure of the agent's whole transaction. `failure_detail` is vehicle data (design
-4.3): the retention and the VIN deletion of design 4.3 must cover it and the job's stored
-events; no pass does yet. A job the agent reports as needsOnSiteRecovery has
+4.3): the retention pass nulls it and deletes the job's stored events (below, ADR-589), and the
+VIN deletion of design 4.3 must cover both. A job the agent reports as needsOnSiteRecovery has
 `finished_at` set; a later report that reopens it clears `finished_at` and the failure columns.
 An `expired` end the expiry task wrote has `expired_at_deadline` true (migration 0017, ADR-520):
 a later report past `received` replaces that end, or reopens the job and takes its vehicle lock
@@ -350,6 +366,12 @@ is the job's level; `on_site_approved` and `agent_reported_at` are NULL for `job
 is JSON that never holds a VIN or a value derived from it. Nothing enforces that rows are never
 updated or deleted; the server only writes them. The actions written today:
 
+- `retentionJobDetailsRemoved` (the removal of a job's failure detail and events, ADR-589; one
+  row per tenant and committed transaction that removed something): `operator_id`, `agent_id`,
+  `job_id`, `vin` and `confirmation_level` are NULL, and `detail` has `events` (of the jobs
+  taken), `eventsWithoutJob` (dated by receipt), `failureDetails` (nulled), `oldestRetainUntil`
+  and `newestRetainUntil` (of the jobs taken, or the dates computed from the receipts), and no ID.
+  A transaction takes jobs or receipt-dated events, never both, so one of the event counts is 0.
 - `retentionRecordsRemoved` (the removal of expired datasets, ADR-588; one row per tenant and
   committed transaction that removed something): `operator_id`, `agent_id`, `job_id`, `vin` and
   `confirmation_level` are NULL, and `detail` has `datasets`, `workRecords`, `annotations`,

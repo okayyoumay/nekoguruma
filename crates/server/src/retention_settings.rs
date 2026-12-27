@@ -74,6 +74,15 @@ macro_rules! job_retain_until {
 }
 pub(crate) use job_retain_until;
 
+/// The SQL condition, as a string literal, that the retention date `$date` (a SQL expression) has
+/// passed: it is before the database's UTC date, whatever the session's time zone.
+macro_rules! past_its_date {
+    ($date:expr) => {
+        concat!($date, " < (now() AT TIME ZONE 'UTC')::date")
+    };
+}
+pub(crate) use past_its_date;
+
 /// The SQL expression, as a string literal, for the key of the advisory lock of the setting of
 /// the tenant whose ID is the text `$tenant`.
 macro_rules! lock_key {

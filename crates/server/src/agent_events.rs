@@ -378,12 +378,14 @@ const TOUCH_SQL: &str = "UPDATE jobs SET last_reported_at = now() \
      WHERE tenant_id = $1::uuid AND id = $2::uuid";
 /// `$3` the state. A job that an agent's needsOnSiteRecovery had ended is open again: no end, no
 /// failure, and no cancel request, so that the recovery run is not cancelled (ADR-569; the
-/// expressions of `SET` read the row as it was). It takes no lock again.
+/// expressions of `SET` read the row as it was). It takes no lock again. A job whose details the
+/// retention pass removed loses that mark (ADR-589), here and in [`REOPEN_SQL`] and [`END_SQL`].
 const MOVE_SQL: &str = "UPDATE jobs SET state = $3, finished_at = NULL, retain_until = NULL, \
      failure_code = NULL, \
      cancel_requested_at = CASE WHEN finished_at IS NULL THEN cancel_requested_at END, \
      cancel_requested_by = CASE WHEN finished_at IS NULL THEN cancel_requested_by END, \
      procedure_code = NULL, failure_detail = NULL, expired_at_deadline = false, \
+     details_removed_at = NULL, \
      last_reported_at = now(), delivered_at = coalesce(delivered_at, now()) \
      WHERE tenant_id = $1::uuid AND id = $2::uuid";
 /// A job the expiry task ended at a deadline, reopened in the state `$3` (ADR-520 item 6), as
@@ -393,7 +395,7 @@ const MOVE_SQL: &str = "UPDATE jobs SET state = $3, finished_at = NULL, retain_u
 /// job with a VIN and no row back is a conflict.
 const REOPEN_SQL: &str = "WITH reopened AS ( \
        UPDATE jobs SET state = $3, finished_at = NULL, retain_until = NULL, \
-           expired_at_deadline = false, \
+           expired_at_deadline = false, details_removed_at = NULL, \
            last_reported_at = now(), delivered_at = coalesce(delivered_at, now()) \
        WHERE tenant_id = $1::uuid AND id = $2::uuid \
        RETURNING tenant_id, id, agent_id, vin, coalesce(run_until, start_deadline) AS until) \
@@ -413,6 +415,7 @@ const END_SQL: &str = concat!(
     "WITH ended AS ( \
        UPDATE jobs SET state = $3, failure_code = $4, procedure_code = $5, failure_detail = $6, \
            finished_at = now(), last_reported_at = now(), expired_at_deadline = false, \
+           details_removed_at = NULL, \
            delivered_at = coalesce(delivered_at, now()), retain_until = ",
     job_retain_until!("now()", "$1::uuid"),
     " \

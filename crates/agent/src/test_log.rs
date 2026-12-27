@@ -78,6 +78,7 @@ pub(crate) fn capture(level: tracing::Level) -> Capture {
         tracing_subscriber::fmt()
             .with_writer(log.clone())
             .with_ansi(false)
+            .without_time()
             .with_max_level(level)
             .finish(),
     );

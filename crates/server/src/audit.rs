@@ -10,7 +10,7 @@
 //! writes one in the transaction of its insert (ADR-584), and so do a created work record
 //! (ADR-585) and an added annotation (ADR-586), and a change of a retention setting (ADR-587). A
 //! batch of the removal of expired datasets writes one in the transaction that removes them
-//! (ADR-588).
+//! (ADR-588), as does a batch of the removal of expired job details (ADR-589).
 
 use sqlx::PgConnection;
 
@@ -168,6 +168,46 @@ pub(crate) async fn retention_records_removed(
     .bind(removal.datasets)
     .bind(removal.work_records)
     .bind(removal.annotations)
+    .bind(removal.oldest_retain_until)
+    .bind(removal.newest_retain_until)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// What a batch of the removal of expired job details removed, and the first and last retention
+/// date (`YYYY-MM-DD`) of what it took: of the jobs it marked, or of the events dated by their
+/// receipt.
+pub(crate) struct JobDetailsRemoval<'a> {
+    /// The events removed with their jobs.
+    pub(crate) events: i64,
+    /// The events removed by the date of their receipt.
+    pub(crate) events_without_job: i64,
+    pub(crate) failure_details: i64,
+    pub(crate) oldest_retain_until: &'a str,
+    pub(crate) newest_retain_until: &'a str,
+}
+
+/// Writes the `retentionJobDetailsRemoved` row of the events and failure details that this
+/// transaction removed because their retention date had passed (design 4.3, ADR-589). No
+/// operator acted, and the row is not of one job: it has no operator, agent, job or VIN, and no
+/// ID in its detail.
+pub(crate) async fn retention_job_details_removed(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    removal: &JobDetailsRemoval<'_>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, action, detail) \
+         VALUES ($1::uuid, 'retentionJobDetailsRemoved', \
+                 jsonb_build_object('events', $2::bigint, 'eventsWithoutJob', $3::bigint, \
+                     'failureDetails', $4::bigint, 'oldestRetainUntil', $5::text, \
+                     'newestRetainUntil', $6::text))",
+    )
+    .bind(tenant_id)
+    .bind(removal.events)
+    .bind(removal.events_without_job)
+    .bind(removal.failure_details)
     .bind(removal.oldest_retain_until)
     .bind(removal.newest_retain_until)
     .execute(tx)

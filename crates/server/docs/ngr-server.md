@@ -1257,11 +1257,11 @@ store set after the router is built does not reach it; its slots and log gates a
 
 `dataset_retention.rs` (design 4.3, ADR-588). One task of the hub's set, spawned by `Server::run`
 when it is on (`Server::start` turns it on; `Server::bind` leaves it off, and a test turns it on
-with `with_dataset_retention`, whose `Settings` also set the period, the batch limit and the
-counters a test waits on). The first pass runs at once, then one every
-`dataset_retention::PERIOD` (1 hour), a missed tick giving one pass. A pass reads the tenants that
+with `with_dataset_retention`, whose `retention_pass::Settings` also set the period, the batch limit
+and the counters a test waits on). The first pass runs at once, then one every
+`retention_pass::PERIOD` (1 hour), a missed tick giving one pass. A pass reads the tenants that
 have a dataset with `retain_until` before the UTC date and, for each, removes batches of at most
-`dataset_retention::LIMIT` (1000), oldest date first, while a batch locked that many and removed at
+`retention_pass::LIMIT` (1000), oldest date first, while a batch locked that many and removed at
 least one. A batch is one READ
 COMMITTED transaction with the 5-second timeouts: the shared retention-setting lock, the datasets
 (`FOR UPDATE SKIP LOCKED`), their jobs' rows (`FOR NO KEY UPDATE SKIP LOCKED`; a dataset whose
@@ -1274,6 +1274,26 @@ info. `dataset_retention::remove_expired` runs one pass for a test.
 
 The ingest (`datasets.rs`) has `dataset_removed_at IS NULL` in every condition that selects the
 job, so a marked job gets neither a dataset nor a `dataset_error`.
+
+`retention_pass.rs` holds what this pass and the next share: the period, the limit, the
+`Settings`, the task's loop and its stop, the start of a batch (READ COMMITTED, the timeouts, the
+shared retention-setting lock) and the gated warning of a failed batch.
+
+## Removal of a job's failure detail and events
+
+`job_retention.rs` (design 4.3, ADR-589). A second task of the hub's set, run and stopped as the
+dataset pass is (`Server::start` turns it on, `Server::bind` leaves it off, a test turns it on with
+`with_job_retention`; `job_retention_enabled` tells). A pass takes each tenant with a `jobResult`
+setting in turn. First come batches of at most 1000 jobs whose `retain_until` is before the UTC date
+and whose `details_removed_at` is NULL, found through the partial index `jobs_details_due` on
+`(tenant_id, finished_at, id)` and locked `FOR NO KEY UPDATE SKIP LOCKED`; each deletes their events,
+nulls their `failure_detail`, sets the mark and commits when it marked a job, also when it removed
+nothing. Then come batches of at most 1000 receipt-dated events (no `job_id`, no job row of the
+tenant, or a marked job), locked `FOR UPDATE OF e SKIP LOCKED`. A tenant's part goes on while a batch
+was full. A batch that removed something writes one `retentionJobDetailsRemoved` audit row. A
+failed batch is undone whole, ends that tenant's part and is one gated warning. `agent_events.rs`'s
+move, reopen and end statements clear the mark, so a job opened or ended again is taken again at its
+new date. No deletion touches `agent_event_cursor`.
 
 ## Work records
 
@@ -1873,7 +1893,10 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   the pass's statement ending the task without a failed pass. The forwarding of the answers and
   `Hub::send_log_upload_command` and `send_in_order` are unit tests in `src/job_queue.rs` and `src/hub.rs`.
   `dataset_retention.rs` covers the removal of expired datasets (ADR-588), pausing a pass with a
-  lock one of its statements needs. `job_expiry.rs` covers the expiry statement and its task (ADR-487; the case names in its
+  lock one of its statements needs. `job_retention.rs` covers the removal of a job's failure
+  detail and events (ADR-589): the date boundaries, the mark and its clearing by a reopen, a move
+  and a re-end, receipt-dated events, the cursor and a repeat of a removed event, held rows, two
+  passes at once, the batch limit, the audit rows and the stop. `job_expiry.rs` covers the expiry statement and its task (ADR-487; the case names in its
   comments are the rows of the ADR's table): a job ended from its deadline and not before,
   delivered or not, with no failure and no write to the event, cursor, feed or audit tables; the
   deadline's own instant against the queue's take in one transaction; every other state and every

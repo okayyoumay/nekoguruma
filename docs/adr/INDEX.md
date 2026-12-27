@@ -578,6 +578,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-586](ADR-586-annotations-are-added-to-a-dataset-and-listed-and-not-yet-edited.md) | Annotations Are Added to a Dataset and Listed, and Not Yet Edited | Accepted | design 4.3 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-587](ADR-587-a-retention-setting-per-tenant-dates-ended-jobs-and-a-change-recomputes-them.md) | A Retention Setting per Tenant Dates Ended Jobs, and a Change Recomputes Them | Accepted | design 4.3 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-588](ADR-588-an-hourly-pass-removes-datasets-past-their-retention-date.md) | An Hourly Pass Removes Datasets Past Their Retention Date | Accepted | design 4.3 / 4.3.1, `crates/server`, `db/`, `api/openapi.yaml` |
+| [ADR-589](ADR-589-an-hourly-pass-removes-a-jobs-failure-detail-and-events-past-its-retention-date.md) | An Hourly Pass Removes a Job's Failure Detail and Events Past Its Retention Date | Accepted | design 4.3 / 5.3 / 8.11, `crates/server`, `db/` |
 
 ## Status Legend
 
@@ -1228,6 +1229,7 @@ the predecessor repository these ADRs came from.
 - ADR-586
 - ADR-587
 - ADR-588
+- ADR-589
 
 ### Regulatory Scope
 - ADR-237

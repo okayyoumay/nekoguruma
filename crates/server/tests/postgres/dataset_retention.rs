@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use server::Server;
 use server::config::Http;
-use server::dataset_retention::{Report, Settings, remove_expired};
+use server::dataset_retention::{Report, remove_expired};
+use server::retention_pass::Settings;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Postgres, Transaction};
 
@@ -20,7 +21,7 @@ use crate::job_queue::add_job_with;
 use crate::job_read::{OTHER_TENANT, exec, other_tenant, path as job_path};
 use crate::job_result::{get, reader, sent, upload};
 use crate::jobs::{wait_for_lock, wait_for_locks};
-use crate::redeem::{capture, instruction_key, json};
+use crate::redeem::{World, capture, instruction_key, json};
 use crate::retention_settings::{admin_of, set_months};
 use crate::serving::Running;
 use crate::work_record_items::{ITEMS, history_path, item_body, item_path};
@@ -46,8 +47,8 @@ async fn run(pool: &PgPool, limit: u32) -> Report {
 }
 
 /// A transaction that has run `sql` and not ended.
-async fn hold(lab: &Lab, sql: &str) -> Transaction<'static, Postgres> {
-    let mut tx = lab.u.w.pool.begin().await.unwrap();
+pub(crate) async fn hold(pool: &PgPool, sql: &str) -> Transaction<'static, Postgres> {
+    let mut tx = pool.begin().await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
         .execute(&mut *tx)
         .await
@@ -56,8 +57,13 @@ async fn hold(lab: &Lab, sql: &str) -> Transaction<'static, Postgres> {
 }
 
 /// Pauses a batch after its removal, before its commit.
+pub(crate) async fn hold_audit_log(pool: &PgPool) -> Transaction<'static, Postgres> {
+    hold(pool, "LOCK TABLE audit_log IN EXCLUSIVE MODE").await
+}
+
+/// [`hold_audit_log`] on the lab's database.
 async fn hold_audit(lab: &Lab) -> Transaction<'static, Postgres> {
-    hold(lab, "LOCK TABLE audit_log IN EXCLUSIVE MODE").await
+    hold_audit_log(&lab.u.w.pool).await
 }
 
 async fn sql(lab: &Lab, query: &str) -> String {
@@ -85,7 +91,7 @@ async fn dated(lab: &Lab, dataset: &str, days: i32) {
 }
 
 /// A `procedure` dataset dated `days` from today, with its chunk, which its job names.
-async fn dataset(lab: &Lab, days: i32) -> String {
+pub(crate) async fn dataset(lab: &Lab, days: i32) -> String {
     let dataset = lab.dataset().await;
     exec(
         &lab.u,
@@ -166,6 +172,20 @@ fn removal(datasets: u64, records: u64, notes: u64, oldest: &str, newest: &str) 
     })
 }
 
+/// A pool on the database of `pool` whose sessions run `zone`, a `SET TIME ZONE` statement.
+pub(crate) async fn zoned_pool(pool: &PgPool, zone: &'static str) -> PgPool {
+    PgPoolOptions::new()
+        .after_connect(move |connection, _| {
+            Box::pin(async move {
+                sqlx::query(zone).execute(connection).await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap()
+}
+
 // A dataset is kept through the last day of its date and removed from the day
 // after, whatever the session's time zone; one without a date is kept.
 #[tokio::test]
@@ -191,16 +211,7 @@ async fn a_dataset_is_removed_from_the_day_after_its_date_in_every_session_time_
             job_of(&lab, &today).await,
             job_of(&lab, &undated).await,
         ];
-        let pool = PgPoolOptions::new()
-            .after_connect(move |connection, _| {
-                Box::pin(async move {
-                    sqlx::query(zone).execute(connection).await?;
-                    Ok(())
-                })
-            })
-            .connect_with((*lab.u.w.pool.connect_options()).clone())
-            .await
-            .unwrap();
+        let pool = zoned_pool(&lab.u.w.pool, zone).await;
 
         assert_eq!(run(&pool, 10).await, report(2, 0), "{zone}");
         pool.close().await;
@@ -622,7 +633,11 @@ async fn a_dataset_that_something_is_being_made_for_is_left_for_the_next_pass() 
         ("annotations", "INSERT INTO annotations", "annotationAdded"),
     ] {
         let owner = dataset(&lab, -1).await;
-        let held = hold(&lab, &format!("LOCK TABLE {table} IN EXCLUSIVE MODE")).await;
+        let held = hold(
+            &lab.u.w.pool,
+            &format!("LOCK TABLE {table} IN EXCLUSIVE MODE"),
+        )
+        .await;
         let create = async {
             if table == "work_records" {
                 lab.create(&lab.alice, &owner, 1).await
@@ -724,7 +739,11 @@ async fn an_item_write_and_the_removal_take_each_other_in_turn() {
         made(&lab.post(&lab.alice, &owner, &new).await, 201);
         let item = item_path(&record, "note");
         if write_first {
-            let held = hold(&lab, "LOCK TABLE work_record_history IN EXCLUSIVE MODE").await;
+            let held = hold(
+                &lab.u.w.pool,
+                "LOCK TABLE work_record_history IN EXCLUSIVE MODE",
+            )
+            .await;
             let (r, ()) = tokio::join!(lab.put(Some(&lab.alice), &item, &body), async {
                 wait_for_lock(&lab.u.w, "WITH old AS").await;
                 let (removed, ()) = tokio::join!(run(&pool, 10), async {
@@ -779,7 +798,7 @@ async fn a_record_id_of_a_dataset_being_removed_is_used_after_it() {
 /// The tenant's retention-setting lock, held as a change holds it.
 async fn hold_setting(lab: &Lab) -> Transaction<'static, Postgres> {
     hold(
-        lab,
+        &lab.u.w.pool,
         "SELECT pg_advisory_xact_lock(hashtextextended('retentionSetting/' || tenant_id, 0)) \
          FROM agents LIMIT 1",
     )
@@ -856,7 +875,7 @@ async fn a_dataset_whose_job_is_held_is_left_for_the_next_pass() {
     let free = dataset(&lab, -1).await;
     let job = job_of(&lab, &busy).await;
     let held = hold(
-        &lab,
+        &lab.u.w.pool,
         &format!("SELECT 1 FROM jobs WHERE id = '{job}' FOR UPDATE"),
     )
     .await;
@@ -886,7 +905,7 @@ async fn a_held_job_does_not_stop_the_pass_at_its_first_full_batch() {
     }
     let job = job_of(&lab, &busy).await;
     let held = hold(
-        &lab,
+        &lab.u.w.pool,
         &format!("SELECT 1 FROM jobs WHERE id = '{job}' FOR UPDATE"),
     )
     .await;
@@ -909,7 +928,7 @@ async fn two_passes_at_once_remove_different_datasets() {
     }
     made(&lab.create(&lab.alice, &ids[0], 1).await, 201);
     // The first pass takes the two oldest and waits for the record of the first.
-    let held = hold(&lab, "SELECT 1 FROM work_records FOR UPDATE").await;
+    let held = hold(&lab.u.w.pool, "SELECT 1 FROM work_records FOR UPDATE").await;
     let pool = lab.u.w.pool.clone();
     let (first, ()) = tokio::join!(run(&pool, 2), async {
         wait_for_lock(&lab.u.w, REMOVAL).await;
@@ -929,8 +948,8 @@ async fn two_passes_at_once_remove_different_datasets() {
     lab.u.finish().await;
 }
 
-/// A second server on the lab's database whose removal task runs with `settings`.
-async fn server_with_task(lab: &Lab, settings: Settings) -> Running {
+/// A second server on the world's database, on which `tune` turns a task on.
+pub(crate) async fn server_with(world: &World, tune: impl FnOnce(Server) -> Server) -> Running {
     // A grace above the statements' 5 s lock timeout: a task that ignored the stop would then see
     // its statement time out (a failure) before the hub aborted it.
     let http = Http {
@@ -938,14 +957,18 @@ async fn server_with_task(lab: &Lab, settings: Settings) -> Running {
         shutdown_grace_secs: 8,
     };
     // Its own pool, which its stop closes.
-    let server = Server::bind(&http, lab.u.w.pg.pool_connected().await, instruction_key())
+    let server = Server::bind(&http, world.pg.pool_connected().await, instruction_key())
         .await
-        .unwrap()
-        .with_dataset_retention(settings);
-    Running::spawn(server)
+        .unwrap();
+    Running::spawn(tune(server))
 }
 
-async fn until_at_least(counter: &AtomicU64, at_least: u64, what: &str) {
+/// A second server on the lab's database whose removal task runs with `settings`.
+async fn server_with_task(lab: &Lab, settings: Settings) -> Running {
+    server_with(&lab.u.w, |server| server.with_dataset_retention(settings)).await
+}
+
+pub(crate) async fn until_at_least(counter: &AtomicU64, at_least: u64, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while counter.load(Ordering::Relaxed) < at_least {
         assert!(Instant::now() < deadline, "{what}");
@@ -953,7 +976,11 @@ async fn until_at_least(counter: &AtomicU64, at_least: u64, what: &str) {
     }
 }
 
-fn task(period: Duration, passes: &Arc<AtomicU64>, failures: &Arc<AtomicU64>) -> Settings {
+pub(crate) fn task(
+    period: Duration,
+    passes: &Arc<AtomicU64>,
+    failures: &Arc<AtomicU64>,
+) -> Settings {
     Settings {
         period,
         passes: Some(Arc::clone(passes)),

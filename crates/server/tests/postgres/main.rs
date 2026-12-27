@@ -42,4 +42,5 @@ mod session;
 mod storage;
 mod support;
 mod uploads;
+mod work_record_items;
 mod work_records;

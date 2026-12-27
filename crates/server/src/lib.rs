@@ -391,12 +391,30 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
             operator_session::require_session,
         )),
     );
+    let work_records = mounts.mount(
+        work_records,
+        Method::GET,
+        work_records::RECORD_PATH,
+        get(work_records::read).route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            operator_session::require_session,
+        )),
+    );
+    let work_records = mounts.mount(
+        work_records,
+        Method::GET,
+        work_records::HISTORY_PATH,
+        get(work_records::history).route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            operator_session::require_session,
+        )),
+    );
     let work_records = mounts
         .mount(
             work_records,
-            Method::GET,
-            work_records::RECORD_PATH,
-            get(work_records::read).route_layer(middleware::from_fn_with_state(
+            Method::PUT,
+            work_records::item::ITEM_PATH,
+            put(work_records::item::write).route_layer(middleware::from_fn_with_state(
                 auth.clone(),
                 operator_session::require_session,
             )),

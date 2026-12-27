@@ -155,12 +155,12 @@ Both stay empty for every other job.
 `retention_settings` holds a tenant's period for a record kind, in months (1 to 1200); the only
 kind is `jobResult`, and a tenant without a row keeps its records without a date.
 `jobs.retain_until` is the UTC date of `finished_at` plus those months (a month end is clamped),
-null for an open job; every statement that writes `finished_at` writes it, and a `procedure`
+null for an open job; every transaction that writes `finished_at` writes it, and a `procedure`
 dataset copies it to `datasets.retain_until`. A change of the setting recomputes both in its own
 transaction, and rows that ended before the migration get a date only then. A transaction that
 writes `finished_at` takes the shared advisory lock `retentionSetting/<tenant>` in a statement of
-its own before it reads the setting, and a change takes the exclusive one (ADR-587 items 4 and 5).
-Nothing removes a record by its date yet.
+its own before it locks a job's row or reads the setting, and a change takes the exclusive one
+(ADR-587 items 4 and 5).
 
 **Requests for a communication log: `comm_log_requests` (migration 0016, ADR-508)**
 One row per job and ownership generation: an operator's request for the job's communication log,
@@ -449,8 +449,8 @@ in that range, so those rows are moved out of it before the range partition is a
   `actuatorTester` runs actuator tests, held in addition to `worker` (ADR-558);
   `remote` executes while not on site (with the agent's own remote permission); `approver` is the
   approving side of two-person approval; `admin` publishes artifacts, sets policy, registers
-  agents, stores record templates, fetches agents' operational logs, raises an agent's log level
-  for a while and reads the SOVD `logs` resource.
+  agents, stores record templates, sets retention periods, fetches agents' operational logs,
+  raises an agent's log level for a while and reads the SOVD `logs` resource.
 - The preset default is the column default of `agents.preset`, `personal` (design 6.6, 13.3); the
   other presets are `personalRemote` and `shared`. Relaxing a preset needs action on the device.
 

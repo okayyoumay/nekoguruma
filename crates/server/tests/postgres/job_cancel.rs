@@ -793,7 +793,6 @@ async fn a_worker_cancels_an_actuator_test_and_a_revoked_agents_job() {
     )
     .await;
 
-    // The jobs `add_job` makes are added while the tenant has one operator: it makes one each.
     let mut client = rig.connect().await;
     let (test_command, _) = command(&mut client).await;
     ack(&mut client, &test_command).await;

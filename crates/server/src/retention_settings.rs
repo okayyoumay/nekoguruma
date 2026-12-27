@@ -11,7 +11,10 @@
 //! A change takes a per-tenant advisory lock in the exclusive form; every transaction that writes
 //! `finished_at` takes it in the shared form, as a statement of its own before the statement that
 //! reads the setting, in a READ COMMITTED transaction. No transaction waits for the shared form
-//! while it holds the row lock of a job that is already committed as ended.
+//! while it holds the row lock of a job that is already committed as ended: each takes it before
+//! it locks any job's row. A statement that ends jobs of tenants it does not know beforehand (a
+//! pass of the expiry or of the delivery queue) is preceded by a read, without locks, of the
+//! tenants it may touch, and ends only jobs of those it then locked.
 //!
 //! A request is judged in this order, and the first step that applies answers: the request guard,
 //! the method (405), the session layer (403 for the Origin, 401, 503, 500), the caller's
@@ -20,7 +23,6 @@
 //! `RETENTION_MONTHS_OUT_OF_BOUNDS`) and the transaction, which judges the permission again
 //! (403, 503, 500).
 
-use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -111,38 +113,15 @@ pub(crate) async fn lock_shared_of_agent(
     Ok(())
 }
 
-/// A job that a statement ended: its tenant's ID and its own.
-pub(crate) type EndedJob = (String, String);
-
-/// Writes the retention date of the jobs a statement over several jobs has just ended in this
-/// READ COMMITTED transaction: it takes each tenant's lock ([`lock_shared`]) in the order of the
-/// IDs, then writes the dates. The rows were open before this transaction, so a change that holds
-/// a lock does not wait for them.
-pub(crate) async fn date_ended(
+/// [`lock_shared`] for each of `tenants`, a statement each, in the order given. The callers give
+/// the IDs in order.
+pub(crate) async fn lock_shared_each<S: AsRef<str>>(
     tx: &mut PgConnection,
-    ended: &[EndedJob],
+    tenants: &[S],
 ) -> Result<(), sqlx::Error> {
-    if ended.is_empty() {
-        return Ok(());
-    }
-    let tenants: BTreeSet<&str> = ended.iter().map(|(tenant, _)| tenant.as_str()).collect();
     for tenant in tenants {
-        lock_shared(tx, tenant).await?;
+        lock_shared(tx, tenant.as_ref()).await?;
     }
-    let (tenants, jobs): (Vec<&str>, Vec<&str>) = ended
-        .iter()
-        .map(|(tenant, job)| (tenant.as_str(), job.as_str()))
-        .unzip();
-    sqlx::query(concat!(
-        "UPDATE jobs SET retain_until = ",
-        job_retain_until!("jobs.finished_at", "jobs.tenant_id"),
-        " FROM unnest($1::uuid[], $2::uuid[]) AS e(tenant_id, id) \
-          WHERE jobs.tenant_id = e.tenant_id AND jobs.id = e.id"
-    ))
-    .bind(tenants)
-    .bind(jobs)
-    .execute(tx)
-    .await?;
     Ok(())
 }
 

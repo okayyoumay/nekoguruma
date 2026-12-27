@@ -1914,9 +1914,9 @@ paths:
         **400** for another Content-Type than `application/json`, and for a body that is not an
         object of exactly one integer `months` (a number with a fraction or an exponent is not an
         integer). **422** with the `code` `RETENTION_MONTHS_OUT_OF_BOUNDS` for an integer outside
-        1 to 1200. **503** or **500** when the transaction fails, with nothing changed; a tenant
-        with so many ended jobs that the recomputation exceeds the database's statement timeout
-        gets **503** every time.
+        1 to 1200 but within the signed 64-bit range (an integer beyond it is a **400**). **503** or
+        **500** when the transaction fails, with nothing changed; a tenant with so many ended jobs
+        that the recomputation exceeds the database's statement timeout gets **503**.
       security:
         - operatorSession: []
       requestBody:

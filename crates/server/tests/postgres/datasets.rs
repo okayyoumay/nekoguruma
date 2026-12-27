@@ -994,13 +994,13 @@ async fn a_dataset_takes_its_jobs_retention_date_and_follows_a_change() {
     let rita = reader(&lab.fx).await;
     set_months(&lab.fx.u, &admin, 12).await;
 
-    // D1: the upload is finished when the job completes.
+    // The upload is finished when the job completes.
     let first = lab.job().await;
     upload(&lab.fx, &first, "result", &good()).await;
     lab.report(&first, "completed").await;
     assert_eq!(dates(&lab, &first).await, "true|12");
 
-    // D2: the setting changes between the job's end and the upload's.
+    // The setting changes between the job's end and the upload's.
     let second = lab.job().await;
     let id = sent(&lab.fx, &second, "result", &good()).await;
     lab.report(&second, "completed").await;
@@ -1009,7 +1009,7 @@ async fn a_dataset_takes_its_jobs_retention_date_and_follows_a_change() {
     lab.complete(&id).await;
     assert_eq!(dates(&lab, &second).await, "true|24");
 
-    // D3: no dataset, and a date on the job all the same.
+    // No dataset, and a date on the job all the same.
     let failed = lab.job().await;
     upload(&lab.fx, &failed, "result", &good()).await;
     lab.report(&failed, "failed").await;
@@ -1023,7 +1023,7 @@ async fn a_dataset_takes_its_jobs_retention_date_and_follows_a_change() {
         "true"
     );
 
-    // E1: neither document shows the date.
+    // Neither document shows the date.
     let dataset = lab.dataset(&first).await;
     let shown = read(&lab.fx, &rita, &dataset).await;
     assert_eq!(shown.status, 200, "{} {}", shown.head, shown.body);
@@ -1053,7 +1053,7 @@ async fn a_dataset_takes_its_jobs_retention_date_and_follows_a_change() {
     lab.finish().await;
 }
 
-// ADR-587, K6: a dataset made while a change waits for its job gets the changed date.
+// ADR-587: a dataset made while a change waits for its job gets the changed date.
 #[tokio::test]
 async fn a_dataset_made_while_a_change_runs_gets_the_changed_date() {
     let mut lab = Lab::new().await;

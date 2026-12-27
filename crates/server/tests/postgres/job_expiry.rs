@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use ngr_server_harness::postgres::TestPostgres;
 use server::Server;
 use server::config::{Config, Database, Http, InstructionKeyConfig, Profile};
-use server::job_expiry::{EXPIRE_SQL, Settings, expire};
+use server::job_expiry::{EXPIRE_SQL, EXPIRING_TENANTS_SQL, Settings, expire};
 use server::job_queue::TAKE_SQL;
 
 use crate::control::{open, token};
@@ -275,8 +275,16 @@ async fn at_its_deadline_to_the_instant_the_take_refuses_the_job_and_the_expiry_
         .await
         .unwrap();
     assert!(take(&mut tx, &u.id).await.is_empty(), "the take refuses it");
-    let ended = sqlx::query(EXPIRE_SQL).fetch_all(&mut *tx).await.unwrap();
-    assert_eq!(ended.len(), 1, "the expiry takes it at the same instant");
+    let tenants: Vec<String> = sqlx::query_scalar(EXPIRING_TENANTS_SQL)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    let (ended,): (i64,) = sqlx::query_as(EXPIRE_SQL)
+        .bind(&tenants)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(ended, 1, "the expiry takes it at the same instant");
     tx.commit().await.unwrap();
     assert_eq!(line(&u, &job).await, "expired|true|-|-|false|false|false");
     u.finish().await;
@@ -558,7 +566,7 @@ async fn the_task_ends_what_is_past_at_its_start_and_a_stop_ends_it_during_its_s
             "SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() \
              AND wait_event_type = 'Lock' AND query = $1",
         )
-        .bind(EXPIRE_SQL)
+        .bind(EXPIRING_TENANTS_SQL)
         .fetch_one(&w.pool)
         .await
         .unwrap();

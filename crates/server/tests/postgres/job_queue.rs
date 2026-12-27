@@ -1203,7 +1203,7 @@ async fn the_inbox_is_still_read_while_a_pass_waits_for_a_lock_on_the_jobs_table
             u.w.pg
                 .scalar(
                     "SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() \
-                 AND wait_event_type = 'Lock' AND query LIKE 'WITH ended AS%'",
+                 AND wait_event_type = 'Lock' AND query LIKE 'SELECT tenant_id::text FROM jobs%'",
                 )
                 .await;
         if waiting != "0" {

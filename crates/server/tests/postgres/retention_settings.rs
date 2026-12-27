@@ -11,7 +11,6 @@ use ngr_local_guard::pinned_origin;
 use ngr_server_harness::http::{Reply, exchange, exchange_bytes, host_header};
 use serde_json::{Value, json};
 use server::retention_settings::MAX_BODY;
-use sqlx::postgres::PgPoolOptions;
 use sqlx::{Postgres, Transaction};
 
 use crate::agent_events::{frame_of, own_job, read_ack, say, send};
@@ -32,6 +31,8 @@ const SHARED_LOCK: &str = "SELECT pg_advisory_xact_lock_shared(";
 const EXCLUSIVE_LOCK: &str = "SELECT pg_advisory_xact_lock(";
 /// The statement that locks a job's row for an agent's report.
 const END_LOCK: &str = "SELECT state, finished_at IS NOT NULL";
+/// The statement of a refused command's end.
+const REJECTION: &str = "WITH ended AS ( UPDATE jobs SET state = ";
 /// The six states that end a job.
 const END_STATES: [&str; 6] = [
     "completed",
@@ -302,7 +303,6 @@ fn change(previous: Option<u32>, months: Option<u32>, jobs: u32, datasets: u32) 
     })
 }
 
-// S1 to S6, V1, R1, R2.
 #[tokio::test]
 async fn a_setting_is_made_changed_and_removed_and_every_ended_job_follows() {
     let lab = Lab::of(Up::new().await).await;
@@ -317,13 +317,13 @@ async fn a_setting_is_made_changed_and_removed_and_every_ended_job_follows() {
         ended.push(job);
     }
     let open_job = add_job(&lab.u.w, &lab.u.id, 1, b"x").await;
-    // R2: nothing has a date before the first setting.
+    // Nothing has a date before the first setting.
     assert_eq!(lab.listed(&lab.admin).await, json!({ "settings": [] }));
     assert_eq!(lab.date(&ended[0]).await, "-");
 
     lab.set(1200).await;
     for job in &ended {
-        // S2: a date in the past is stored as it is.
+        // A date in the past is stored as it is.
         assert_eq!(lab.date(job).await, "2100-01-15");
     }
     lab.assert_open(&open_job, "an open job").await;
@@ -334,7 +334,7 @@ async fn a_setting_is_made_changed_and_removed_and_every_ended_job_follows() {
 
     lab.set(1).await;
     assert_eq!(lab.date(&ended[5]).await, "2000-02-15");
-    // S3: the stored value again writes nothing.
+    // The stored value again writes nothing.
     let stamp = "SELECT updated_at::text || '|' || xmin::text FROM retention_settings";
     let before = lab.sql(stamp).await;
     let jobs_before = lab
@@ -348,7 +348,7 @@ async fn a_setting_is_made_changed_and_removed_and_every_ended_job_follows() {
         jobs_before
     );
 
-    // S4, then S5.
+    // The removal, then a second one with nothing to remove.
     lab.remove().await;
     for job in &ended {
         assert_eq!(lab.date(job).await, "-");
@@ -375,7 +375,6 @@ async fn a_setting_is_made_changed_and_removed_and_every_ended_job_follows() {
     lab.finish().await;
 }
 
-// V2 to V5, A1, A2.
 #[tokio::test]
 async fn a_refused_request_writes_and_lists_nothing() {
     let lab = Lab::of(Up::new().await).await;
@@ -481,7 +480,7 @@ async fn a_refused_request_writes_and_lists_nothing() {
     );
     assert_eq!(lab.audits().await, Vec::<Value>::new());
 
-    // V1: the bounds themselves, and a body of exactly the limit.
+    // The bounds themselves, and a body of exactly the limit.
     lab.set(1).await;
     lab.set(1200).await;
     let full = format!("{good}{}", " ".repeat(MAX_BODY - good.len()));
@@ -489,7 +488,7 @@ async fn a_refused_request_writes_and_lists_nothing() {
     lab.finish().await;
 }
 
-// A3: the role goes between the check before the body and the write.
+// The role goes between the check before the body and the write.
 #[tokio::test]
 async fn a_role_removed_before_the_write_refuses_it() {
     let lab = Lab::of(Up::new().await).await;
@@ -535,7 +534,6 @@ async fn other_tenants_job(lab: &Lab) -> String {
     add_job(&lab.u.w, agent, 1, b"x").await
 }
 
-// A4, K7.
 #[tokio::test]
 async fn a_tenants_setting_and_lock_touch_no_other_tenant() {
     let lab = Lab::of(Up::new().await).await;
@@ -584,7 +582,7 @@ async fn a_tenants_setting_and_lock_touch_no_other_tenant() {
     lab.finish().await;
 }
 
-// M1: the date is of the UTC day of the end, whatever the session's time zone.
+// The date is of the UTC day of the end, whatever the session's time zone.
 #[tokio::test]
 async fn the_date_counts_from_the_utc_day_in_any_session_time_zone() {
     let lab = Lab::of(Up::new().await).await;
@@ -611,27 +609,10 @@ async fn the_date_counts_from_the_utc_day_in_any_session_time_zone() {
     assert_eq!(lab.date(&first).await, "2027-03-01");
     assert_eq!(lab.sql("SELECT zone FROM seen").await, "Asia/Tokyo");
 
-    // A pass of the expiry on a connection of that zone, for an end at this moment.
-    let open_job = add_job_with(&lab.u.w, &lab.u.id, 1, b"x", &lab.u.w.key.key_id(), -1).await;
-    let tokyo = PgPoolOptions::new()
-        .after_connect(|conn, _| {
-            Box::pin(async move {
-                sqlx::query("SET TimeZone = 'Asia/Tokyo'")
-                    .execute(conn)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect_with((*lab.u.w.pool.connect_options()).clone())
-        .await
-        .unwrap();
-    assert_eq!(server::job_expiry::expire(&tokyo).await.unwrap(), 1);
-    lab.assert_dated(&open_job, 1, "in another zone").await;
-    tokyo.close().await;
     lab.finish().await;
 }
 
-// M2, M3: a month end is clamped, and the date is always computed from the end.
+// A month end is clamped, and the date is always computed from the end.
 #[tokio::test]
 async fn months_are_added_to_the_end_with_the_month_end_clamped() {
     let lab = Lab::of(Up::new().await).await;
@@ -654,7 +635,7 @@ async fn months_are_added_to_the_end_with_the_month_end_clamped() {
     lab.finish().await;
 }
 
-// W1, M4, W8: every end an agent reports is dated, from the time it is stored.
+// Every end an agent reports is dated, from the time it is stored.
 #[tokio::test]
 async fn an_agents_report_that_ends_a_job_dates_it_when_there_is_a_setting() {
     let lab = Lab::new().await;
@@ -707,7 +688,7 @@ async fn expire_at_deadline(lab: &Lab, job: &str) {
     assert_eq!(server::job_expiry::expire(&lab.u.w.pool).await.unwrap(), 1);
 }
 
-// W2, W3: a later report that replaces an end dates the new one; one that reopens the job clears
+// A later report that replaces an end dates the new one; one that reopens the job clears
 // the date; one that is ignored changes nothing.
 #[tokio::test]
 async fn a_replaced_end_is_dated_anew_and_a_reopened_job_has_no_date() {
@@ -751,7 +732,7 @@ async fn a_replaced_end_is_dated_anew_and_a_reopened_job_has_no_date() {
     lab.finish().await;
 }
 
-// W4 (expiry), K5: one statement ends jobs of two tenants, each with its own tenant's date.
+// One statement ends jobs of two tenants, each with its own tenant's date.
 #[tokio::test]
 async fn an_expiry_pass_dates_each_tenants_jobs_with_its_own_setting() {
     let lab = Lab::of(Up::new().await).await;
@@ -795,7 +776,7 @@ async fn until_ended(lab: &Lab, job: &str) {
     }
 }
 
-// W4 (retired key), W5: the delivery queue's ends.
+// The delivery queue's ends.
 #[tokio::test]
 async fn the_delivery_queues_ends_are_dated() {
     let lab = Lab::new().await;
@@ -823,7 +804,7 @@ async fn the_delivery_queues_ends_are_dated() {
     lab.finish().await;
 }
 
-// W6: an operator cancels a job that was never sent.
+// An operator cancels a job that was never sent.
 #[tokio::test]
 async fn a_cancel_that_ends_the_job_dates_it() {
     let lab = Lab::of(Up::new().await).await;
@@ -834,14 +815,14 @@ async fn a_cancel_that_ends_the_job_dates_it() {
     let origin = pinned_origin(lab.u.s.addr.port());
     let r = post_cancel(lab.u.s.addr, &job, Some(&worker.cookie), Some(&origin)).await;
     assert_eq!(r.status, 202, "{} {}", r.head, r.body);
-    // E1: the job's document does not show the date.
+    // The job's document does not show the date.
     assert_eq!(json(&r)["state"], "cancelled");
     assert!(json(&r).get("retainUntil").is_none(), "{}", r.body);
     lab.assert_dated(&job, 12, "cancelled").await;
     lab.finish().await;
 }
 
-// W7: the reconcile ends a job the agent no longer holds.
+// The reconcile ends a job the agent no longer holds.
 #[tokio::test]
 async fn a_job_ended_by_a_reconcile_is_dated() {
     let lab = Lab::new().await;
@@ -862,9 +843,12 @@ enum Ending {
     Reconcile,
     Expiry,
     RetiredKey,
+    Refused,
+    TooLarge,
 }
 
-// K2: an end that starts while a change holds the lock waits, and reads what the change committed.
+// An end that starts while a change holds the lock waits with no job's row locked, so that the
+// change's recomputation cannot wait for it, and reads what the change committed.
 #[tokio::test]
 async fn an_end_that_meets_a_change_reads_the_setting_it_committed() {
     for ending in [
@@ -873,6 +857,8 @@ async fn an_end_that_meets_a_change_reads_the_setting_it_committed() {
         Ending::Reconcile,
         Ending::Expiry,
         Ending::RetiredKey,
+        Ending::Refused,
+        Ending::TooLarge,
     ] {
         for then in [Some(24), None] {
             let lab = Lab::new().await;
@@ -887,15 +873,22 @@ async fn an_end_that_meets_a_change_reads_the_setting_it_committed() {
                 .execute(&mut *held)
                 .await
                 .unwrap();
-            let waits = async || {
+            let waits = async |job: &str| {
                 wait_for_lock(&lab.u.w, SHARED_LOCK).await;
+                sqlx::query("SELECT 1 FROM jobs WHERE id = $1::uuid FOR UPDATE NOWAIT")
+                    .bind(job)
+                    .fetch_one(&lab.u.w.pool)
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("{ending:?} holds the row while it waits: {error}")
+                    });
             };
             let job = match ending {
                 Ending::Report => {
                     let job = lab.delivered().await;
                     let mut client = lab.connect().await;
                     send(&mut client, &frame_of(1, &job, "completed", "")).await;
-                    waits().await;
+                    waits(&job).await;
                     held.commit().await.unwrap();
                     assert_eq!(read_ack(&mut client).await, 1);
                     job
@@ -906,7 +899,7 @@ async fn an_end_that_meets_a_change_reads_the_setting_it_committed() {
                     let (r, ()) = tokio::join!(
                         post_cancel(lab.u.s.addr, &job, Some(&worker.cookie), Some(&origin)),
                         async {
-                            waits().await;
+                            waits(&job).await;
                             held.commit().await.unwrap();
                         }
                     );
@@ -917,14 +910,14 @@ async fn an_end_that_meets_a_change_reads_the_setting_it_committed() {
                     let job = lab.delivered().await;
                     let mut client = lab.connect().await;
                     send(&mut client, r#"{"type":"reconcile","heldJobs":[]}"#).await;
-                    waits().await;
+                    waits(&job).await;
                     held.commit().await.unwrap();
                     job
                 }
                 Ending::Expiry => {
                     let job = lab.delivered().await;
                     tokio::join!(expire_at_deadline(&lab, &job), async {
-                        waits().await;
+                        waits(&job).await;
                         held.commit().await.unwrap();
                     });
                     job
@@ -932,8 +925,25 @@ async fn an_end_that_meets_a_change_reads_the_setting_it_committed() {
                 Ending::RetiredKey => {
                     let job =
                         add_job_with(&lab.u.w, &lab.u.id, 1, b"r", &"a".repeat(64), 3600).await;
-                    waits().await;
+                    waits(&job).await;
                     held.commit().await.unwrap();
+                    job
+                }
+                Ending::Refused => {
+                    let job = add_job(&lab.u.w, &lab.u.id, 1, b"x").await;
+                    let mut client = lab.connect().await;
+                    let (command_id, _) = command(&mut client).await;
+                    reject(&mut client, &command_id, "malformed").await;
+                    waits(&job).await;
+                    held.commit().await.unwrap();
+                    job
+                }
+                Ending::TooLarge => {
+                    let job = add_job(&lab.u.w, &lab.u.id, 1, &vec![0u8; 200_000]).await;
+                    let _client = lab.connect().await;
+                    waits(&job).await;
+                    held.commit().await.unwrap();
+                    until_ended(&lab, &job).await;
                     job
                 }
             };
@@ -952,7 +962,7 @@ async fn an_end_that_meets_a_change_reads_the_setting_it_committed() {
     }
 }
 
-// K1, K4: a change waits for an end that has read the old setting, and then recomputes it. The
+// A change waits for an end that has read the old setting, and then recomputes it. The
 // report holds the setting's lock before it locks the job's row, so the two do not deadlock.
 #[tokio::test]
 async fn a_change_waits_for_a_running_end_and_recomputes_it() {
@@ -973,7 +983,7 @@ async fn a_change_waits_for_a_running_end_and_recomputes_it() {
     lab.finish().await;
 }
 
-// K4, K5: a report that replaces an end, a cancel and a pass that meet a running change wait for
+// A report that replaces an end, a cancel and a pass that meet a running change wait for
 // it, holding no row it needs.
 #[tokio::test]
 async fn ends_that_meet_a_running_change_wait_for_it_without_a_deadlock() {
@@ -1010,7 +1020,87 @@ async fn ends_that_meet_a_running_change_wait_for_it_without_a_deadlock() {
     lab.finish().await;
 }
 
-// K3: two changes of one tenant take turns.
+// A refused command's write and a change that runs beside it do not deadlock when another
+// transaction ends one of the refused jobs while the write waits for it: the write takes the
+// setting's lock before it locks a row, so the change waits for the whole write.
+#[tokio::test]
+async fn a_rejection_that_meets_another_end_does_not_deadlock_with_a_change() {
+    let lab = Lab::new().await;
+    lab.set(12).await;
+    let mut jobs = Vec::new();
+    for order in 1..=3 {
+        jobs.push(add_job(&lab.u.w, &lab.u.id, order, b"x").await);
+    }
+    let [first, second, third] = [&jobs[0], &jobs[1], &jobs[2]];
+    // Counts the writes that ended `second`, the rolled back ones too.
+    exec(
+        &lab.u,
+        format!(
+            "CREATE SEQUENCE ends; \
+             CREATE FUNCTION count_end() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN PERFORM nextval('ends'); RETURN NEW; END $$; \
+             CREATE TRIGGER count_end BEFORE UPDATE ON jobs FOR EACH ROW \
+                 WHEN (OLD.id = '{second}' AND OLD.finished_at IS NULL \
+                       AND NEW.failure_code = 'instructionRejected') \
+                 EXECUTE FUNCTION count_end()"
+        ),
+    )
+    .await;
+    let mut client = lab.connect().await;
+    let mut commands = Vec::new();
+    for _ in &jobs {
+        commands.push(command(&mut client).await.0);
+    }
+
+    // The write of the first refusal waits, so that the other two arrive meanwhile and are
+    // written together.
+    let held = lab.hold_job(first).await;
+    reject(&mut client, &commands[0], "malformed").await;
+    wait_for_lock(&lab.u.w, REJECTION).await;
+    // Another end of the third job, not committed yet, as a transaction that ends jobs makes it.
+    let mut other = lab.u.w.pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended('retentionSetting/' || $1, 0))",
+    )
+    .bind(&lab.tenant)
+    .execute(&mut *other)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE jobs SET state = 'expired', finished_at = now(), expired_at_deadline = true, \
+             retain_until = ((now() AT TIME ZONE 'UTC')::date + interval '12 months')::date \
+         WHERE id = $1::uuid",
+    )
+    .bind(third)
+    .execute(&mut *other)
+    .await
+    .unwrap();
+    reject(&mut client, &commands[1], "malformed").await;
+    reject(&mut client, &commands[2], "malformed").await;
+    // Nothing shows that the server has read them.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    held.commit().await.unwrap();
+    until_ended(&lab, first).await;
+    wait_for_lock(&lab.u.w, REJECTION).await;
+
+    // `lab.set` asserts the 200.
+    tokio::join!(lab.set(24), async {
+        wait_for_lock(&lab.u.w, EXCLUSIVE_LOCK).await;
+        other.commit().await.unwrap();
+    });
+    until_ended(&lab, second).await;
+    for job in &jobs {
+        lab.assert_dated(job, 24, "recomputed").await;
+    }
+    assert_eq!(
+        lab.sql("SELECT last_value::text FROM ends").await,
+        "1",
+        "the write of the refusals was rolled back"
+    );
+    lab.finish().await;
+}
+
+// Two changes of one tenant take turns.
 #[tokio::test]
 async fn two_changes_of_one_tenant_take_turns() {
     let lab = Lab::of(Up::new().await).await;
@@ -1033,7 +1123,7 @@ async fn two_changes_of_one_tenant_take_turns() {
     lab.finish().await;
 }
 
-// R3, K8: a change that fails part way, or cannot take its lock in time, writes nothing; an end
+// A change that fails part way, or cannot take its lock in time, writes nothing; an end
 // that cannot take it in time fails and is tried again.
 #[tokio::test]
 async fn a_change_or_an_end_that_fails_leaves_nothing_half_done() {

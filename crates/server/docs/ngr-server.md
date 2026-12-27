@@ -1245,10 +1245,12 @@ store set after the router is built does not reach it; its slots and log gates a
   writes the `retentionSettingChanged` audit row. `PUT` answers 200 `{kind, months}`, `DELETE`
   204. `GET` answers 200 `{"settings":[{kind, months}]}` with the kinds that are set.
 - **A new end of a job.** Code that writes `jobs.finished_at` writes `retain_until` with the
-  macro `job_retain_until!`, or through `date_ended` for a statement over several jobs, after
-  taking the shared lock (`lock_shared`) as ADR-587 items 4 and 5 order it.
-- **The recomputation** runs inside the 5-second statement timeout; a tenant with a few hundred
-  thousand ended jobs exceeds it and gets 503 with nothing changed (ADR-587 Consequences).
+  macro `job_retain_until!` in the ending statement, after taking the shared lock
+  (`lock_shared`, or `lock_shared_each` for several tenants) before it locks any job's row, as
+  ADR-587 items 4 and 5 order it. A pass that does not know the tenants beforehand reads them
+  without locking and ends only jobs of those it locked.
+- **The recomputation** runs inside the 5-second statement timeout; a tenant with 200,000 ended
+  jobs or fewer can already exceed it and gets 503 with nothing changed (ADR-587 Consequences).
 
 ## Work records
 
@@ -1502,7 +1504,11 @@ connection with hyper's `with_upgrades()`.
   statement that also deletes the vehicle lock the job holds (`WITH ended AS (UPDATE ... RETURNING
   ...) DELETE FROM vehicle_locks ... WHERE job_id = ended.id`, ADR-480), so a lock of another job
   on the same VIN stays and a rejection that ends nothing frees nothing; the sweep counts the
-  jobs it ended, not the locks it freed. A create that holds a lock row (also on the 409 path,
+  jobs it ended, not the locks it freed. Each also writes the job's `retain_until`. A pass first
+  takes the retention-setting locks of the tenants with a job it may end (a job of a retired key,
+  or one large enough to be over the frame limit) and ends only their jobs; the write of the
+  answers takes those of the refused commands' tenants before its first statement (ADR-587 item
+  5, "Retention settings"). A create that holds a lock row (also on the 409 path,
   since `ON CONFLICT DO UPDATE` locks the conflicting row) can make the ending statement wait; past
   the 5 second lock timeout that pass fails and the next tick retries.
   While a pass or a write waits for the database the task keeps reading the inbox into a buffer
@@ -1589,10 +1595,13 @@ connection with hyper's `with_upgrades()`.
   `Server::run` when it is on (`Server::start` turns it on with a 30 second period; `Server::bind`
   leaves it off, and a test turns it on with `with_job_expiry`, which also takes the counters of
   passes and failures a test waits on). The first tick is one period after the start, a missed
-  tick is delayed (one pass, not a burst). A pass is `expire`: one transaction with the 5 second
-  timeouts and one statement (`EXPIRE_SQL`) that sets the jobs with `state = 'received' AND
-  finished_at IS NULL` and past their time to `expired` with `finished_at = now()` and
-  `expired_at_deadline = true` (ADR-520 item 5): the time is `start_deadline` while `delivered_at`
+  tick is delayed (one pass, not a burst). A pass is `expire`: one READ COMMITTED transaction with the 5
+  second timeouts, which reads the tenants that have a job past its time
+  (`EXPIRING_TENANTS_SQL`, no row locked), takes their retention-setting locks (see "Retention
+  settings") and runs one statement (`EXPIRE_SQL`) that sets those tenants' jobs with
+  `state = 'received' AND finished_at IS NULL` and past their time to `expired` with
+  `finished_at = now()`, `expired_at_deadline = true` (ADR-520 item 5) and their
+  `retain_until`: the time is `start_deadline` while `delivered_at`
   is null and `run_until` (the deadline plus the kind's allowance, written by the creation route;
   `start_deadline` for a row without one) once the delivery was acknowledged, chosen
   inside `WHERE (tenant_id, id) IN (SELECT ... FOR UPDATE SKIP LOCKED)` as the retired-key sweep

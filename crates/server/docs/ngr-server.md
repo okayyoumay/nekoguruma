@@ -1506,9 +1506,10 @@ connection with hyper's `with_upgrades()`.
   on the same VIN stays and a rejection that ends nothing frees nothing; the sweep counts the
   jobs it ended, not the locks it freed. Each also writes the job's `retain_until`. A pass first
   takes the retention-setting locks of the tenants with a job it may end (a job of a retired key,
-  or one large enough to be over the frame limit) and ends only their jobs; the write of the
-  answers takes those of the refused commands' tenants before its first statement (ADR-587 item
-  5, "Retention settings"). A create that holds a lock row (also on the 409 path,
+  or one whose signed instruction is large enough that it may be over the frame limit) and ends
+  only their jobs; the write of the answers and releases takes those of the tenants of every job
+  it writes about before its first statement (ADR-587 item 5, "Retention settings"). A create
+  that holds a lock row (also on the 409 path,
   since `ON CONFLICT DO UPDATE` locks the conflicting row) can make the ending statement wait; past
   the 5 second lock timeout that pass fails and the next tick retries.
   While a pass or a write waits for the database the task keeps reading the inbox into a buffer

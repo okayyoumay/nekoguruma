@@ -45,7 +45,7 @@ pub const OUTBOUND_CAPACITY: usize = 16;
 pub const INBOX_CAPACITY: usize = 256;
 
 /// The length of the widest command ID: `c-` and the digits of `u64::MAX`.
-const WIDEST_COMMAND_ID_LEN: usize = 2 + 20;
+pub(crate) const WIDEST_COMMAND_ID_LEN: usize = 2 + 20;
 
 /// The generation of one connection of an agent: a later connection of the same agent has a
 /// larger value, so a connection that ends late cannot remove its successor's entry.

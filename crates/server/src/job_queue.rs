@@ -20,9 +20,9 @@
 //! and nothing is resent after it.
 //!
 //! Before it locks a row, a pass reads the tenants with a job it may end (of a retired key, or
-//! large enough to be over the frame limit) and takes their retention-setting locks, as the write
-//! of the answers takes those of the refused commands' tenants; it ends only jobs of those
-//! tenants, writing their retention dates (ADR-587).
+//! with an instruction over the frame limit) and takes their retention-setting locks; it ends
+//! only jobs of those tenants, writing their retention dates. The write of the answers and
+//! releases takes the locks of the tenants of the jobs it writes about (ADR-587).
 //!
 //! A job an operator has asked to cancel is not taken, so that it is not put on a connection
 //! again (ADR-568); an applied `reconcile`, and a queued job frame, wake the task that sends the
@@ -61,8 +61,10 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use shared_crypto::instruction::HEADER_LEN;
 use shared_proto::{
     AgentId, AgentMessage, CLOSE_CODE_PROTOCOL, CapabilitiesReport, MAX_CONTROL_MESSAGE_LEN,
+    MAX_INSTRUCTION_LEN,
 };
 use sqlx::{PgConnection, PgPool};
 use tokio::sync::{mpsc, watch};
@@ -72,7 +74,9 @@ use crate::agent_events::{self, Cause, Event, Stored};
 use crate::comm_log_requests::Answer;
 use crate::db::{delete_own_lock, failure, statement_timeouts};
 use crate::health::may_log;
-use crate::hub::{ConnectionId, Hub, Inbound, OUTBOUND_CAPACITY, Reservation};
+use crate::hub::{
+    ConnectionId, Hub, Inbound, OUTBOUND_CAPACITY, Reservation, WIDEST_COMMAND_ID_LEN,
+};
 use crate::reconcile;
 use crate::retention_settings::{self, job_retain_until};
 use crate::session::now;
@@ -246,8 +250,8 @@ macro_rules! retired {
 }
 
 /// The tenants that have a job a pass may end, in the order of their IDs, without locking a row:
-/// those of [`SWEEP_SQL`], and those with a deliverable job whose signed instruction is large
-/// enough that its frame may be over the limit. `$1` the connected agents that have sent a report,
+/// those of [`SWEEP_SQL`], and those with a deliverable job whose signed instruction makes a
+/// frame over the limit. `$1` the connected agents that have sent a report,
 /// `$2` the lease in seconds, `$3` the jobs in flight in this process, `$4` [`LARGE_INSTRUCTION`].
 const ENDING_TENANTS_SQL: &str = concat!(
     "SELECT tenant_id::text FROM jobs WHERE ",
@@ -258,9 +262,18 @@ const ENDING_TENANTS_SQL: &str = concat!(
     " ORDER BY 1"
 );
 
-/// A signed instruction of at most this many bytes always fits in a frame: its base64 text and
-/// the frame around it stay under [`MAX_CONTROL_MESSAGE_LEN`].
-const LARGE_INSTRUCTION: usize = MAX_CONTROL_MESSAGE_LEN / 2;
+/// The `jobCommand` frame as the server encodes it, with an empty command ID and signed
+/// instruction: what a frame holds besides those two.
+const EMPTY_JOB_COMMAND: &str = r#"{"type":"jobCommand","commandId":"","signedJob":""}"#;
+
+/// The longest signed instruction, in bytes, whose frame fits in [`MAX_CONTROL_MESSAGE_LEN`]
+/// with the widest command ID; a longer one is over the limit. The frame of `n` bytes is
+/// [`EMPTY_JOB_COMMAND`], [`WIDEST_COMMAND_ID_LEN`] and `4 * ceil(n / 3)` base64 characters, so
+/// the room left for the base64 text is rounded down to whole groups of 4, of 3 bytes each.
+const LARGE_INSTRUCTION: usize =
+    (MAX_CONTROL_MESSAGE_LEN - EMPTY_JOB_COMMAND.len() - WIDEST_COMMAND_ID_LEN) / 4 * 3;
+// No envelope the server signs is over it.
+const _: () = assert!(LARGE_INSTRUCTION > MAX_INSTRUCTION_LEN + HEADER_LEN);
 
 /// Ends the jobs of the tenants `$1` whose key was retired, writing the retention date
 /// (ADR-587), skipping rows another pass holds. Each ended job releases the vehicle lock it
@@ -448,14 +461,15 @@ impl Step {
         self.released.append(&mut other.released);
     }
 
+    /// Every delivery this step has to write about.
+    fn flights(&self) -> impl Iterator<Item = &Flight> {
+        let rejected = self.rejected.iter().map(|(flight, _)| flight);
+        self.delivered.iter().chain(rejected).chain(&self.released)
+    }
+
     /// The jobs this step still has to write about; the take leaves them out.
     fn ids(&self) -> impl Iterator<Item = String> + '_ {
-        let rejected = self.rejected.iter().map(|(flight, _)| flight);
-        self.delivered
-            .iter()
-            .chain(rejected)
-            .chain(&self.released)
-            .map(|flight| flight.id.clone())
+        self.flights().map(|flight| flight.id.clone())
     }
 }
 
@@ -1369,12 +1383,11 @@ async fn write(pool: &PgPool, step: &Step) -> Result<(), sqlx::Error> {
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
     statement_timeouts(&mut tx).await?;
-    // The retention-setting locks of the rejected jobs' tenants, in the order of their IDs,
-    // before any job's row is locked (ADR-587).
+    // The retention-setting locks of the tenants of every job written about, in the order of
+    // their IDs, before any job's row is locked (ADR-587).
     let tenants: BTreeSet<&str> = step
-        .rejected
-        .iter()
-        .map(|(flight, _)| flight.tenant.as_str())
+        .flights()
+        .map(|flight| flight.tenant.as_str())
         .collect();
     let tenants: Vec<&str> = tenants.into_iter().collect();
     retention_settings::lock_shared_each(&mut tx, &tenants).await?;
@@ -1413,7 +1426,8 @@ async fn write(pool: &PgPool, step: &Step) -> Result<(), sqlx::Error> {
 #[cfg(test)]
 mod tests {
     use shared_proto::{
-        AgentEventKind, AgentEventMessage, InstructionRejectReason, JobId, LogUploadOutcome,
+        AgentEventKind, AgentEventMessage, ControlError, InstructionRejectReason, JobId,
+        LogUploadOutcome, ServerMessage,
     };
 
     use super::*;
@@ -1632,6 +1646,46 @@ mod tests {
         assert_eq!(out.too_large.len(), 1);
         assert_eq!(out.too_large[0].id, "job-a-0");
         assert_eq!(ids(&out.reserved), ["job-a-1"]);
+    }
+
+    /// The `jobCommand` of a signed instruction of `len` bytes, with the widest command ID.
+    fn widest_command(len: usize) -> ServerMessage {
+        ServerMessage::JobCommand {
+            command_id: format!("c-{}", u64::MAX),
+            signed_job: Some(STANDARD.encode(vec![0; len])),
+        }
+    }
+
+    // ADR-587 item 5: the threshold of the pass's read of tenants is where the frame stops
+    // fitting.
+    #[test]
+    fn an_instruction_over_the_large_threshold_and_no_other_makes_a_frame_over_the_limit() {
+        let frame = widest_command(LARGE_INSTRUCTION).encode().unwrap();
+        assert!(frame.len() <= MAX_CONTROL_MESSAGE_LEN, "{}", frame.len());
+        for over in 1..=3 {
+            assert!(
+                matches!(
+                    widest_command(LARGE_INSTRUCTION + over).encode(),
+                    Err(ControlError::TooLarge)
+                ),
+                "{over}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_job_of_exactly_the_large_threshold_is_sent_and_one_byte_more_is_not() {
+        let hub = Hub::new();
+        let _reg = hub.register(&agent("a")).unwrap();
+        let sized = |n: usize, len: usize| Taken {
+            signed_job: vec![0; len],
+            ..job("a", n)
+        };
+        let taken = vec![sized(0, LARGE_INSTRUCTION), sized(1, LARGE_INSTRUCTION + 1)];
+        let out = send(&hub, taken, || false);
+        assert_eq!(ids(&out.reserved), ["job-a-0"]);
+        assert_eq!(out.too_large.len(), 1);
+        assert_eq!(out.too_large[0].id, "job-a-1");
     }
 
     // ADR-521 item 6: a job goes only on the connection whose report allowed it.

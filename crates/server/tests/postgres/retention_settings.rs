@@ -1100,26 +1100,25 @@ async fn a_rejection_that_meets_another_end_does_not_deadlock_with_a_change() {
     lab.finish().await;
 }
 
-// The write of an acknowledgement takes the setting's lock too, so it waits for a change.
+// The write of an acknowledgement ends nothing and takes no setting's lock, so a running change
+// does not hold it up.
 #[tokio::test]
-async fn the_write_of_an_acknowledgement_waits_for_a_running_change() {
+async fn the_write_of_an_acknowledgement_does_not_wait_for_a_running_change() {
     let lab = Lab::new().await;
     let job = add_job(&lab.u.w, &lab.u.id, 1, b"x").await;
     let mut client = lab.connect().await;
     let id = command(&mut client).await.0;
     let held = lab.hold_exclusive().await;
     ack(&mut client, &id).await;
-    wait_for_lock(&lab.u.w, SHARED_LOCK).await;
     let delivered = format!("SELECT (delivered_at IS NOT NULL)::text FROM jobs WHERE id = '{job}'");
-    assert_eq!(lab.sql(&delivered).await, "false");
-    held.commit().await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while lab.sql(&delivered).await != "true" {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("the acknowledgement was written");
+    .expect("the acknowledgement was written while the change held its lock");
+    held.commit().await.unwrap();
     lab.finish().await;
 }
 

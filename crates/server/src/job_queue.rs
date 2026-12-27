@@ -21,8 +21,9 @@
 //!
 //! Before it locks a row, a pass reads the tenants with a job it may end (of a retired key, or
 //! with an instruction over the frame limit) and takes their retention-setting locks; it ends
-//! only jobs of those tenants, writing their retention dates. The write of the answers and
-//! releases takes the locks of the tenants of the jobs it writes about (ADR-587).
+//! only jobs of those tenants, writing their retention dates. The write of the answers takes the
+//! locks of the tenants of the commands it refuses; its deliveries and releases end nothing and
+//! take none (ADR-587).
 //!
 //! A job an operator has asked to cancel is not taken, so that it is not put on a connection
 //! again (ADR-568); an applied `reconcile`, and a queued job frame, wake the task that sends the
@@ -1383,11 +1384,13 @@ async fn write(pool: &PgPool, step: &Step) -> Result<(), sqlx::Error> {
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
     statement_timeouts(&mut tx).await?;
-    // The retention-setting locks of the tenants of every job written about, in the order of
-    // their IDs, before any job's row is locked (ADR-587).
+    // The retention-setting locks of the tenants of the refused commands, whose writes end jobs,
+    // in the order of their IDs, before any job's row is locked (ADR-587). The writes of
+    // deliveries and releases end nothing and take no lock, so a change does not hold them up.
     let tenants: BTreeSet<&str> = step
-        .flights()
-        .map(|flight| flight.tenant.as_str())
+        .rejected
+        .iter()
+        .map(|(flight, _)| flight.tenant.as_str())
         .collect();
     let tenants: Vec<&str> = tenants.into_iter().collect();
     retention_settings::lock_shared_each(&mut tx, &tenants).await?;

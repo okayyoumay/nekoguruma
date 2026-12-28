@@ -1265,6 +1265,9 @@ one: a checkpoint, a run start or a step with a state (a run start is at the ste
 at, the others at the step they completed). The facts a flash plan's restart reads (the last step,
 the last and previous VM state, the last intent, the interruption point) are not changed by either
 record, so the classification of a journal with a plan is the one described below.
+`JournalState::last_completed_state` is the newest state of a checkpoint or a step, which a run
+start does not replace; a cancel's restart reads it to decide whether a completed state is held
+and whether the interruption lies inside a section (ADR-592).
 `restart::next_steps` counts them, so a run that goes on with the journal records after them. A
 primitive costs one fsync for its checkpoint and two when it is not safe to repeat. The restart
 classification reads the new facts ("A plain procedure" below).

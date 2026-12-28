@@ -564,14 +564,14 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-572](ADR-572-the-browser-tests-server-runs-a-real-agent-with-the-simulators.md) | The Browser Tests' Server Runs a Real Agent With the Simulators | Accepted (Decision items 3 and 4 extended by ADR-575; Decision items 1 and 4 extended by ADR-582; Decision items 1 and 4 extended by ADR-595) | design 13.4, `crates/ngr-server-harness`, `crates/server/tests`, `web/`, `ci.yml`; extends ADR-566 item 7 and ADR-514 |
 | [ADR-573](ADR-573-the-job-screens-poll-with-an-idle-stop-and-keep-the-job-in-the-url-fragment.md) | The Job Screens Poll With an Idle Stop, Keep the Job ID in the URL Fragment and Show a Result as Its Values | Accepted (Decision item 1 revised by ADR-595: the form also creates actuator-test jobs) | design 9.6, 13.4, `web/` |
 | [ADR-574](ADR-574-io-control-items-are-declared-in-their-own-table-and-carry-a-time-limit.md) | IO Control Items Are Declared in Their Own Table and Carry a Time Limit | Accepted | `diag-ir` schema 24, `diag-frontend` `io_controls.csv` and Starlark subset, design 8.2.2; ADR-295 |
-| [ADR-575](ADR-575-the-browser-tests-cancel-a-job-that-a-stored-waiting-document-keeps-running.md) | The Browser Tests Cancel a Job That a Stored Waiting Document Keeps Running | Accepted (Decision item 3 extended by ADR-582) | design 13.4, `crates/ngr-server-harness`, `web/`; extends ADR-572 |
+| [ADR-575](ADR-575-the-browser-tests-cancel-a-job-that-a-stored-waiting-document-keeps-running.md) | The Browser Tests Cancel a Job That a Stored Waiting Document Keeps Running | Accepted (Decision item 3 extended by ADR-582; Decision item 3 extended by ADR-595) | design 13.4, `crates/ngr-server-harness`, `web/`; extends ADR-572 |
 | [ADR-576](ADR-576-the-agent-compares-a-jobs-kind-with-its-programs-actuator-test-mark-and-ends-an-interrupted-actuator-test-on-site.md) | The Agent Compares a Job's Kind With Its Program's Actuator-Test Mark and Ends an Interrupted Actuator Test on Site | Accepted | design 5.1, 5.3, 5.5, 5.6, 6.8, 8.2.5, `crates/agent`; details ADR-558, amends ADR-513, ADR-560, ADR-564 and ADR-568 |
 | [ADR-577](ADR-577-a-workflow-creates-the-adr-reservation-branch.md) | A Workflow Creates the ADR Reservation Branch | Accepted | `adr-reserve-number.yml`, `scripts/reserve-adr-number.sh`, `adr-number-reservation` skill; amends ADR-119 items 1, 4 and 6 |
 | [ADR-578](ADR-578-the-loopback-listeners-port-is-one-installation-key-sent-at-registration.md) | The Loopback Listener's Port Is One Installation Key, Sent at Registration and Returned With the Approval Token | Accepted (detailed by ADR-579) | design 5.2, 6.3, 6.4, 6.7, `api/openapi.yaml`, `db/migrations`, `crates/shared-proto`, `crates/agent`, `crates/server`; details ADR-463, ADR-559 and ADR-564 |
 | [ADR-579](ADR-579-the-on-site-approval-listener-is-open-only-while-a-job-can-be-decided.md) | The On-Site Approval Listener Is Open Only While a Job Can Be Decided, and Answers One Route | Accepted | design 5.2, 5.7.1, 6.3, 6.8, 12, 16.3; `api/asyncapi.yaml`, `crates/agent`, `crates/ngr-server-harness`; amends ADR-559 item 2 and details ADR-564 and ADR-578; relies on ADR-580 |
 | [ADR-580](ADR-580-the-on-site-approval-token-names-the-decision.md) | The On-Site Approval Token Names the Decision | Accepted | design 6.3, 6.8, 11.1, `docs/glossary.md`, `api/openapi.yaml`, `crates/shared-proto`, `crates/server`, `crates/agent`; amends ADR-562 |
 | [ADR-581](ADR-581-a-completion-answered-internal-error-is-tried-twice-more.md) | A Completion Answered `InternalError` Is Tried Twice More | Accepted | `crates/server` (`storage/s3`), `crates/server/docs/ngr-server.md`; revises ADR-492 item 8 |
-| [ADR-582](ADR-582-the-page-sends-on-site-approval-to-the-agent-and-resends-while-the-job-waits.md) | The Page Sends On-Site Approval to the Agent, and Resends While the Job Waits | Accepted | design 6.3, 9.6, 16.3, `web/`, `crates/server`, `crates/ngr-server-harness`; amends ADR-566 item 5; uses ADR-559, ADR-579 and ADR-580 |
+| [ADR-582](ADR-582-the-page-sends-on-site-approval-to-the-agent-and-resends-while-the-job-waits.md) | The Page Sends On-Site Approval to the Agent, and Resends While the Job Waits | Accepted (Decision item 7 revised by ADR-595: the form also creates actuator-test jobs) | design 6.3, 9.6, 16.3, `web/`, `crates/server`, `crates/ngr-server-harness`; amends ADR-566 item 5; uses ADR-559, ADR-579 and ADR-580 |
 | [ADR-583](ADR-583-a-completed-jobs-result-becomes-a-dataset-that-names-its-object.md) | A Completed Job's Result Becomes a Dataset That Names Its Object | Accepted (item 8 complemented by ADR-584: work records and annotations go with their dataset; its empty `retain_until` is filled by ADR-587; item 8 amended by ADR-588: retention removes the dataset by its own date, before the result object) | design 4.3 / 4.5, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-584](ADR-584-record-templates-are-versioned-server-data-and-records-go-with-their-dataset.md) | Record Templates Are Versioned Server Data; Work Records and Annotations Go With Their Dataset | Accepted (item 6 refined by ADR-585 and ADR-586) | design 4.3.1 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-585](ADR-585-work-records-are-bound-to-a-procedure-dataset-and-written-one-item-at-a-time.md) | Work Records Are Bound to a `procedure` Dataset and Written One Item at a Time | Accepted | design 4.3.1 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
@@ -584,7 +584,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-592](ADR-592-a-run-start-does-not-hide-the-completed-state-a-cancel-judges.md) | A Run Start Does Not Hide the Completed State a Cancel Judges | Accepted | design 5.6, `crates/agent` |
 | [ADR-593](ADR-593-the-offline-kit-is-a-signed-body-under-a-tag-of-its-own.md) | The Offline Kit Is a Signed Body Under a Tag of Its Own | Accepted | design 5.7.2 / 11.1, `crates/shared-proto`, `crates/shared-crypto`, `crates/agent` |
 | [ADR-594](ADR-594-the-agent-keeps-the-held-offline-kit-and-its-run-count-in-one-file.md) | The Agent Keeps the Held Offline Kit and Its Run Count in One File | Accepted | design 5.7.2, `crates/agent`; revises ADR-523 item 3 |
-| [ADR-595](ADR-595-the-job-form-also-creates-actuator-test-jobs-for-an-operator-with-the-role.md) | The Job Form Also Creates Actuator-Test Jobs for an Operator With the Role | Accepted | design 9.6, `web/`, `crates/ngr-server-harness` |
+| [ADR-595](ADR-595-the-job-form-also-creates-actuator-test-jobs-for-an-operator-with-the-role.md) | The Job Form Also Creates Actuator-Test Jobs for an Operator With the Role | Accepted | design 9.6 / 13.4, `web/`, `crates/ngr-server-harness` |
 
 ## Status Legend
 
@@ -1029,7 +1029,7 @@ the predecessor repository these ADRs came from.
 - ADR-554
 - ADR-556
 - ADR-572 (Decision items 3 and 4 extended by ADR-575; Decision items 1 and 4 extended by ADR-582; Decision items 1 and 4 extended by ADR-595)
-- ADR-575 (Decision item 3 extended by ADR-582)
+- ADR-575 (Decision item 3 extended by ADR-582; Decision item 3 extended by ADR-595)
 - ADR-577
 
 ### Timestamps / Clock
@@ -1296,7 +1296,7 @@ the predecessor repository these ADRs came from.
 - ADR-578 (detailed by ADR-579)
 - ADR-579
 - ADR-580
-- ADR-582
+- ADR-582 (Decision item 7 revised by ADR-595: the form also creates actuator-test jobs)
 - ADR-591
 - ADR-593
 - ADR-594

@@ -89,4 +89,4 @@ these tests on Linux.
 |---|---|
 | `NGR_E2E_BIN_DIR` | Directory of those binaries and the simulator library; default `../target/debug` |
 | `NGR_E2E_CHROMIUM` | Path of a Chromium to use instead of the one Playwright downloads |
-| `NGR_E2E_PASSWORD` | The test operator's password; the tests set a default |
+| `NGR_E2E_PASSWORD` | The password of both test operators; the tests set a default |

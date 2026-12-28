@@ -15,7 +15,7 @@ const executablePath = process.env.NGR_E2E_CHROMIUM;
 const exe = process.platform === 'win32' ? '.exe' : '';
 const simVci = { win32: 'sim_vci.dll', darwin: 'libsim_vci.dylib' }[process.platform as string];
 
-// The server the tests start takes the operator's password from the environment.
+// The server the tests start takes the test operators' password from the environment.
 process.env.NGR_E2E_PASSWORD = PASSWORD;
 
 export default defineConfig({

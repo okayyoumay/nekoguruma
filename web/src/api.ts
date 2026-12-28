@@ -1,7 +1,7 @@
 /**
  * The routes of the server's Web API that the UI calls (design 13.3; `api/openapi.yaml`: login,
- * logout, me, agents, documents, jobs). The types are written by hand from the schemas of the same
- * names. Requests to the server are same-origin, so the browser sends the session cookie and the
+ * logout, me, agents, documents, jobs, work records and their templates). The types are written by
+ * hand from the schemas of the same names. Requests to the server are same-origin, so the browser sends the session cookie and the
  * `Origin` header. One request goes elsewhere: an on-site decision, to the agent's listener on the
  * loopback address (`api/asyncapi.yaml` `localOffline`).
  */
@@ -88,6 +88,12 @@ export interface Job {
   progressPermille?: number;
   confirmation?: { level: 'notifyOnly' | 'gracePeriod' | 'onSiteApproval' | 'twoPerson' };
   failure?: { code: string; procedureCode?: string };
+  /** The `procedure` dataset of a completed job, once its result is stored (ADR-583). */
+  datasetId?: string;
+  /** Why the server made no dataset of the result. */
+  datasetError?: string;
+  /** When the retention pass removed the dataset, with its work records (ADR-588). */
+  datasetRemovedAt?: string;
 }
 
 /** The body of `POST /api/v1/jobs` for the jobs the UI creates (acquisitions). */
@@ -225,12 +231,24 @@ export async function documents(): Promise<DocumentsResult> {
 
 export type JobResponse = { kind: 'job'; job: Job } | { kind: 'signedOut' } | Refusal;
 
-/** The `Job` of an answer with the status `expected`. */
-async function jobOf(response: Response | null, expected: number): Promise<JobResponse> {
+/** The JSON body of an answer with the status `expected`, as `result` of it. */
+async function answered<Body, Result>(
+  response: Response | null,
+  expected: number,
+  result: (body: Body) => Result,
+): Promise<Result | { kind: 'signedOut' } | Refusal> {
   if (response?.status === 401) return { kind: 'signedOut' };
   if (response?.status !== expected) return refused(response);
-  const body = await fromBody(response, (job: Job) => ({ kind: 'job' as const, job }));
-  return body.kind === 'failed' ? { ...body, title: null, code: null } : body;
+  try {
+    return result((await response.json()) as Body);
+  } catch {
+    return { kind: 'failed', status: response.status, title: null, code: null };
+  }
+}
+
+/** The `Job` of an answer with the status `expected`. */
+function jobOf(response: Response | null, expected: number): Promise<JobResponse> {
+  return answered(response, expected, (job: Job) => ({ kind: 'job' as const, job }));
 }
 
 /**
@@ -380,6 +398,116 @@ export async function jobResult(jobId: string): Promise<JobResultResponse> {
   } catch {
     return { kind: 'failed', status: response.status, title: null, code: null };
   }
+}
+
+/** One field of a record template (`schemas/record-template.schema.json`, design 4.3.1). */
+export interface TemplateItem {
+  id: string;
+  type: 'number' | 'choice' | 'boolean' | 'text' | 'attachment';
+  choices?: { value: string }[];
+  criteria?: { min?: number; max?: number; maxLength?: number };
+  /** Present for an item that is filled from acquired values, which nobody writes by hand. */
+  autoFill?: object;
+}
+
+export interface RecordTemplate {
+  id: string;
+  items: TemplateItem[];
+}
+
+export type ItemValue = number | string | boolean | null;
+
+/** An item of a work record that has been written (ADR-585). */
+export interface RecordItem {
+  itemId: string;
+  value: ItemValue;
+  version: number;
+  origin?: 'manual' | 'autoFilled';
+}
+
+export interface WorkRecordSummary {
+  recordId: string;
+  templateId: string;
+  templateVersion: number;
+}
+
+export interface WorkRecord extends WorkRecordSummary {
+  items: RecordItem[];
+}
+
+export type RecordsResponse =
+  | { kind: 'records'; records: WorkRecordSummary[] }
+  | { kind: 'signedOut' }
+  | Refusal;
+
+/** The work records of a dataset, oldest first, without their items. */
+export async function workRecords(datasetId: string): Promise<RecordsResponse> {
+  const path = `/api/v1/datasets/${encodeURIComponent(datasetId)}/records`;
+  return answered(await send(path), 200, ({ records }: { records: WorkRecordSummary[] }) => ({
+    kind: 'records' as const,
+    records,
+  }));
+}
+
+export type RecordResponse =
+  | { kind: 'record'; record: WorkRecord }
+  | { kind: 'signedOut' }
+  | Refusal;
+
+export async function workRecord(recordId: string): Promise<RecordResponse> {
+  const path = `/api/v1/records/${encodeURIComponent(recordId)}`;
+  return answered(await send(path), 200, (record: WorkRecord) => ({
+    kind: 'record' as const,
+    record,
+  }));
+}
+
+export type TemplateResponse =
+  | { kind: 'template'; template: RecordTemplate }
+  | { kind: 'signedOut' }
+  | Refusal;
+
+/** One stored version of a record template (ADR-584). */
+export async function recordTemplate(
+  templateId: string,
+  version: number,
+): Promise<TemplateResponse> {
+  const id = encodeURIComponent(templateId);
+  const path = `/api/v1/record-templates/${id}/versions/${version}`;
+  return answered(await send(path), 200, (template: RecordTemplate) => ({
+    kind: 'template' as const,
+    template,
+  }));
+}
+
+/** The body of a write of one item. `baseVersion` is 0 for an item never written. */
+export interface ItemWrite {
+  baseVersion: number;
+  value: ItemValue;
+  reason: string;
+}
+
+export type ItemResponse =
+  | { kind: 'item'; item: RecordItem }
+  | { kind: 'signedOut' }
+  | Refusal;
+
+/**
+ * Writes one item of a record. The value the item holds already changes nothing, so a write whose
+ * answer was lost can be sent again (ADR-585).
+ */
+export async function writeRecordItem(
+  recordId: string,
+  itemId: string,
+  write: ItemWrite,
+): Promise<ItemResponse> {
+  const record = encodeURIComponent(recordId);
+  const response = await send(`/api/v1/records/${record}/items/${encodeURIComponent(itemId)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(write),
+  });
+  return answered(response, 200, (item: RecordItem) => ({ kind: 'item' as const, item }));
 }
 
 export async function login(request: LoginRequest): Promise<LoginResult> {

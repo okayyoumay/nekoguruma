@@ -53,7 +53,7 @@ browser code (ADR-490).
 ## End-to-end tests
 
 The tests run in Chromium against a real server, which `ngr-e2e-server` sets up with a throwaway
-PostgreSQL and object server, one test operator (roles `worker` and `actuatorTester`), two stored acquisition documents
+PostgreSQL and object server, one test operator (roles `worker`, `actuatorTester` and `admin`; `admin` lets a test store a record template), two stored acquisition documents
 (`sim`, which ends once it has read the VIN and one unknown identifier, and `sim-wait`, which reads
 the VIN and then waits two minutes, for a test to cancel while the agent runs it; ADR-575), an
 actuator-test document `sim-actuator` with the reads of `sim`, whose job needs on-site approval

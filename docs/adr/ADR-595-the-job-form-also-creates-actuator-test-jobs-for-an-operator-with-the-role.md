@@ -18,6 +18,6 @@ The rest of ADR-573 stands.
 
 ## Consequences
 
-- `/v1/me` reports role names without their scope, so an operator whose `actuatorTester` grant is scoped sees the choice and gets the server's refusal when sending.
-- Nothing yet guarantees that an IO control a run started is returned to the ECU; the form makes actuator tests reachable from the browser, but no new operator can create one, since the API already allowed it.
-- The browser tests seed a second operator without the role, which lengthens the test server's start.
+- `/v1/me` reports role names without their scope, so an operator whose `actuatorTester` grant is scoped sees the choice and gets the server's refusal when sending. An operator with `actuatorTester` but without `worker` sees the choice too and is refused by the server: the document list answers 403, and job creation judges `worker` first.
+- The form reaches what the API already allowed: the operators who may create an actuator-test job are unchanged.
+- The browser tests seed a second operator without the role. The test server's bounded waits before its ready line now sum to 665 s, with three administration commands among them, and the Playwright start bound is 720 s.

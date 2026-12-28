@@ -146,6 +146,31 @@ test('an operator without the role actuatorTester is not offered an actuator tes
   await expect(page.getByRole('group', { name: 'Job kind' })).toHaveCount(0);
 });
 
+test('changing the job kind drops the chosen document, and nothing is sent without one', async ({
+  page,
+}) => {
+  let creations = 0;
+  page.on('request', (request) => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/v1/jobs') {
+      creations += 1;
+    }
+  });
+  await signedIn(page);
+  await fillForm(page);
+  const document = page.getByLabel('IR document');
+  await expect(document).not.toHaveValue('');
+
+  await actuatorChoice(page).check();
+  await expect.poll(() => offeredDocuments(page)).toEqual(['sim-actuator']);
+  await expect(document).toHaveValue('');
+  await createButton(page).click();
+  await roundTrip(page);
+  expect(creations).toBe(0);
+
+  await page.getByRole('radio', { name: 'Acquisition' }).check();
+  await expect.poll(() => offeredDocuments(page)).toEqual(['sim', 'sim-wait']);
+});
+
 test.describe('a job of the real agent', () => {
   /** The job the test created, to be ended should the test leave it running. */
   let jobId: string | undefined;

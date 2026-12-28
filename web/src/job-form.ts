@@ -128,9 +128,14 @@ class NgrJobForm extends LitElement {
     }
   }
 
+  /** The kind of the job to create: an acquisition for whoever is not offered the choice. */
+  private chosenKind(): JobRequest['kind'] {
+    return this.mayActuatorTest ? this.kind : 'acquire';
+  }
+
   /** The documents a job of the chosen kind may name (ADR-558). */
   private offered(): DocumentSummary[] {
-    const marked = this.kind === 'actuatorTest';
+    const marked = this.chosenKind() === 'actuatorTest';
     return (this.listed ?? []).filter((document) => document.actuatorTest === marked);
   }
 
@@ -149,7 +154,7 @@ class NgrJobForm extends LitElement {
     const value = (name: string): string => String(form.get(name) ?? '');
     const vin = value('vin');
     const request: JobRequest = {
-      kind: this.kind,
+      kind: this.chosenKind(),
       agentId: value('agent'),
       vciId: value('vci'),
       irDigests: [value('document')],
@@ -210,7 +215,7 @@ class NgrJobForm extends LitElement {
     if (this.listed === null) return 'Loading documents…';
     if (this.truncated) return 'There are more documents than are offered here.';
     if (this.offered().length > 0) return '';
-    const kinds = this.kind === 'actuatorTest' ? 'actuator tests' : 'acquisitions';
+    const kinds = this.chosenKind() === 'actuatorTest' ? 'actuator tests' : 'acquisitions';
     return `No document is stored for ${kinds}.`;
   }
 

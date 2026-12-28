@@ -2,10 +2,12 @@ import { css, html, LitElement, nothing, type TemplateResult } from 'lit';
 
 import {
   failureMessage,
+  sentAsWritten,
   workRecord,
   writeRecordItem,
   type ItemValue,
   type RecordItem,
+  type StoredValue,
   type Refusal,
   type TemplateItem,
 } from './api.ts';
@@ -23,8 +25,11 @@ const REFUSALS: Record<string, string> = {
 };
 
 /** The stored value as text. */
-function shown(value: ItemValue): string {
+function shown(value: StoredValue): string {
   if (value === null) return 'Not set';
+  if (typeof value === 'object') {
+    return value.written ?? 'A number with more digits than this browser can show';
+  }
   if (typeof value === 'boolean') return value ? 'Yes' : 'No';
   return String(value);
 }
@@ -42,34 +47,12 @@ function allowed({ type, criteria }: TemplateItem): string {
 }
 
 /**
- * The decimal number `text` writes, as its digits without leading or trailing zeros and the power
- * of ten they are scaled by, so that two spellings of one number compare equal; null when `text`
- * is no decimal number.
- */
-function decimal(text: string): string | null {
-  const parts = /^(-?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(text);
-  if (parts === null) return null;
-  const [, sign = '', whole = '', fraction = '', power = '0'] = parts;
-  const digits = (whole + fraction).replace(/^0+/, '');
-  const significant = digits.replace(/0+$/, '');
-  if (significant === '') return '0';
-  const exponent = Number(power) - fraction.length + digits.length - significant.length;
-  return `${sign}${significant}e${exponent}`;
-}
-
-/**
- * Whether the request body says the same number as `text`. The body holds the shortest spelling of
- * the nearest 64-bit float, so this is false for a number with more digits than that float keeps
- * (`9007199254740993`), one that becomes zero (`1e-400`) and one that becomes infinite.
- */
-const sentAsWritten = (text: string): boolean => decimal(text) === decimal(String(Number(text)));
-
-/**
  * One item of a work record: the value it holds and, unless it is not written by hand, a form that
  * writes another one with a reason (design 4.3.1, ADR-585). The form is filled from `stored` when
- * it arrives and after a write, which keeps what was typed while it was under way. A write against a version that is no longer the item's is refused;
- * the element then reads the item again and leaves what was typed, so that the operator can compare
- * the two and save again. Fires `ngr-signed-out` when the server answers that there is no session.
+ * it arrives and after a write, which keeps what was typed while it was under way. A write against
+ * a version that is no longer the item's is refused; the element then reads the item again and
+ * leaves what was typed, so that the operator can compare the two and save again. Fires
+ * `ngr-signed-out` when the server answers that there is no session.
  */
 class NgrRecordItem extends LitElement {
   static override styles = [
@@ -169,6 +152,8 @@ class NgrRecordItem extends LitElement {
     if (this.definition.type === 'choice') {
       const index = this.definition.choices?.findIndex((choice) => choice.value === value) ?? -1;
       control.value = index < 0 ? '' : String(index);
+    } else if (value !== null && typeof value === 'object') {
+      control.value = value.written ?? '';
     } else {
       control.value = value === null ? '' : String(value);
     }

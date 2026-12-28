@@ -396,6 +396,44 @@ test('a number is refused only when it cannot be sent as written', async ({ page
   expect(sent).toEqual([1e20, -12.5, 0.1, 0]);
 });
 
+test('a stored number the browser cannot hold is shown as written and never sent rounded', async ({
+  page,
+}) => {
+  await fakeRecord(page, [COUNT, { id: 'other', type: 'number' }]);
+  const summary = { recordId: FAKE_RECORD, templateId: 'fake', templateVersion: 1 };
+  // Written as text: JSON.stringify would already round the first number.
+  const items =
+    '[{"itemId":"count","value":9007199254740993,"version":1,"origin":"manual"},' +
+    '{"itemId":"other","value":0.50,"version":1,"origin":"manual"}]';
+  await page.route(`**/api/v1/records/${FAKE_RECORD}`, (route) =>
+    route.fulfill({
+      contentType: 'application/json',
+      body: `${JSON.stringify(summary).slice(0, -1)},"items":${items}}`,
+    }),
+  );
+  const sent: unknown[] = [];
+  await page.route(`**/api/v1/records/${FAKE_RECORD}/items/count`, (route) => {
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ json: fakeItem('count', 1, 2) });
+  });
+  await openFakeRecord(page);
+  const count = itemOf(page, 'count');
+  const input = count.getByLabel('New value');
+
+  await expect(stored(count)).toHaveText('9007199254740993');
+  await expect(input).toHaveValue('9007199254740993');
+  await expect(stored(itemOf(page, 'other'))).toHaveText('0.5');
+
+  await save(count, 'Checked');
+  await expect(count.getByRole('status')).toHaveText('The value has not been changed.');
+  await input.fill('9007199254740993');
+  await save(count, 'Checked');
+  await expect(count.getByRole('alert')).toHaveText(
+    'This number cannot be sent exactly as written.',
+  );
+  expect(sent).toEqual([]);
+});
+
 test('an emptied number is sent as null', async ({ page }) => {
   await fakeRecord(page, [COUNT], [fakeItem('count', 3, 1)]);
   let written: unknown;

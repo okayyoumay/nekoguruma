@@ -236,11 +236,12 @@ async function answered<Body, Result>(
   response: Response | null,
   expected: number,
   result: (body: Body) => Result,
+  parse: (response: Response) => Promise<unknown> = (r) => r.json(),
 ): Promise<Result | { kind: 'signedOut' } | Refusal> {
   if (response?.status === 401) return { kind: 'signedOut' };
   if (response?.status !== expected) return refused(response);
   try {
-    return result((await response.json()) as Body);
+    return result((await parse(response)) as Body);
   } catch {
     return { kind: 'failed', status: response.status, title: null, code: null };
   }
@@ -417,10 +418,65 @@ export interface RecordTemplate {
 
 export type ItemValue = number | string | boolean | null;
 
+/**
+ * A stored number that a JavaScript number would change: one with more digits than a 64-bit float
+ * keeps (`9007199254740993`), or one that becomes zero or infinite. `written` is its text in the
+ * answer, or null in a browser that does not give a parsed value's source text, which then finds
+ * only integers beyond 2^53.
+ */
+export interface InexactNumber {
+  inexact: true;
+  written: string | null;
+}
+
+/** A value as stored: a number the browser cannot hold exactly is kept apart from the rest. */
+export type StoredValue = ItemValue | InexactNumber;
+
+/**
+ * The decimal number `text` writes, as its digits without leading or trailing zeros and the power
+ * of ten they are scaled by, so that two spellings of one number compare equal; null when `text`
+ * is no decimal number.
+ */
+function decimal(text: string): string | null {
+  const parts = /^(-?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (parts === null) return null;
+  const [, sign = '', whole = '', fraction = '', power = '0'] = parts;
+  const digits = (whole + fraction).replace(/^0+/, '');
+  const significant = digits.replace(/0+$/, '');
+  if (significant === '') return '0';
+  const exponent = Number(power) - fraction.length + digits.length - significant.length;
+  return `${sign}${significant}e${exponent}`;
+}
+
+/**
+ * Whether the number `text` writes is the number JavaScript makes of it. A request body holds the
+ * shortest spelling of the nearest 64-bit float, so this is false for a number with more digits
+ * than that float keeps (`9007199254740993`), one that becomes zero (`1e-400`) and one that
+ * becomes infinite.
+ */
+export const sentAsWritten = (text: string): boolean =>
+  decimal(text) === decimal(String(Number(text)));
+
+const inexact = (written: string | null): InexactNumber => ({ inexact: true, written });
+
+/**
+ * Parses an answer that holds stored values, replacing each number JavaScript would change by an
+ * {@link InexactNumber}, so that a view never shows a rounded number as the stored one.
+ */
+async function storedJson(response: Response): Promise<unknown> {
+  const text = await response.text();
+  return JSON.parse(text, (_key: string, value: unknown, context?: { source?: string }) => {
+    if (typeof value !== 'number') return value;
+    const source = context?.source;
+    if (source !== undefined) return sentAsWritten(source) ? value : inexact(source);
+    return Number.isInteger(value) && !Number.isSafeInteger(value) ? inexact(null) : value;
+  });
+}
+
 /** An item of a work record that has been written (ADR-585). */
 export interface RecordItem {
   itemId: string;
-  value: ItemValue;
+  value: StoredValue;
   version: number;
   origin?: 'manual' | 'autoFilled';
 }
@@ -456,10 +512,12 @@ export type RecordResponse =
 
 export async function workRecord(recordId: string): Promise<RecordResponse> {
   const path = `/api/v1/records/${encodeURIComponent(recordId)}`;
-  return answered(await send(path), 200, (record: WorkRecord) => ({
-    kind: 'record' as const,
-    record,
-  }));
+  return answered(
+    await send(path),
+    200,
+    (record: WorkRecord) => ({ kind: 'record' as const, record }),
+    storedJson,
+  );
 }
 
 export type TemplateResponse =
@@ -507,7 +565,12 @@ export async function writeRecordItem(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(write),
   });
-  return answered(response, 200, (item: RecordItem) => ({ kind: 'item' as const, item }));
+  return answered(
+    response,
+    200,
+    (item: RecordItem) => ({ kind: 'item' as const, item }),
+    storedJson,
+  );
 }
 
 export async function login(request: LoginRequest): Promise<LoginResult> {

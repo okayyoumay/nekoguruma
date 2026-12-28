@@ -1516,7 +1516,7 @@ Non-replaceable screens are shown from the user's UI via a separate route or by 
 
 The reference implementation reads the agent list when it shows it and when the user asks, never periodically, so that an unattended screen does not keep the operator's session alive (6.4, ADR-469).
 
-**Job screens of the reference implementation** (ADR-573):
+**Job screens of the reference implementation** (ADR-573, ADR-595):
 
 - **Creating a job**: an acquisition or an actuator test (5.1). The choice is offered only to an operator who holds the role `actuatorTester` (6.8); everyone else creates acquisitions. The operator picks an online agent and one of its VCIs from the agent list, one stored IR document (8.2.6; only those whose actuator-test mark agrees with the kind are offered) and, optionally, a VIN. The job takes the server's default start deadline. When the operator sends the same request again after its answer was lost, it carries the same idempotency key, so it finds the job if one was created. Until an answer settles whether one was, every request the form sends carries that key, an edited one included, which the server refuses if a job was created; the form says so and offers to send the unanswered request again.
 - **Finding a job**: the job's ID is in the URL fragment (`#job=<id>`), so a reload shows the job again. There is no route that lists jobs.

@@ -1,7 +1,7 @@
 # ADR-573: The Job Screens Poll With an Idle Stop, Keep the Job ID in the URL Fragment and Show a Result as Its Values
 
 **Date:** 2026-12-25
-**Status:** Accepted
+**Status:** Accepted (Decision item 1 revised by ADR-595: the form also creates actuator-test jobs)
 **Affects:** design 9.6, 13.4; `web/` (`src/job-form.ts`, `src/job-view.ts`, `src/poller.ts`, `src/route.ts`, `src/result.ts`, `e2e/`)
 
 ## Context

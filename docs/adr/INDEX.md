@@ -562,7 +562,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-570](ADR-570-listing-a-tenants-ir-documents.md) | Listing a Tenant's IR Documents | Accepted | design 6.8, 8.2.6; `api/openapi.yaml`, `crates/server`; extends ADR-500 |
 | [ADR-571](ADR-571-reading-a-jobs-result.md) | A Job's Result Is the Current Generation's Uploaded Object, Read Under the Job's Rule and Verified Before It Is Sent | Accepted (extended by ADR-583: the result also becomes a dataset) | design 6.8, `api/openapi.yaml`, `crates/server` |
 | [ADR-572](ADR-572-the-browser-tests-server-runs-a-real-agent-with-the-simulators.md) | The Browser Tests' Server Runs a Real Agent With the Simulators | Accepted (Decision items 3 and 4 extended by ADR-575; Decision items 1 and 4 extended by ADR-582) | design 13.4, `crates/ngr-server-harness`, `crates/server/tests`, `web/`, `ci.yml`; extends ADR-566 item 7 and ADR-514 |
-| [ADR-573](ADR-573-the-job-screens-poll-with-an-idle-stop-and-keep-the-job-in-the-url-fragment.md) | The Job Screens Poll With an Idle Stop, Keep the Job ID in the URL Fragment and Show a Result as Its Values | Accepted | design 9.6, 13.4, `web/` |
+| [ADR-573](ADR-573-the-job-screens-poll-with-an-idle-stop-and-keep-the-job-in-the-url-fragment.md) | The Job Screens Poll With an Idle Stop, Keep the Job ID in the URL Fragment and Show a Result as Its Values | Accepted (Decision item 1 revised by ADR-595: the form also creates actuator-test jobs) | design 9.6, 13.4, `web/` |
 | [ADR-574](ADR-574-io-control-items-are-declared-in-their-own-table-and-carry-a-time-limit.md) | IO Control Items Are Declared in Their Own Table and Carry a Time Limit | Accepted | `diag-ir` schema 24, `diag-frontend` `io_controls.csv` and Starlark subset, design 8.2.2; ADR-295 |
 | [ADR-575](ADR-575-the-browser-tests-cancel-a-job-that-a-stored-waiting-document-keeps-running.md) | The Browser Tests Cancel a Job That a Stored Waiting Document Keeps Running | Accepted (Decision item 3 extended by ADR-582) | design 13.4, `crates/ngr-server-harness`, `web/`; extends ADR-572 |
 | [ADR-576](ADR-576-the-agent-compares-a-jobs-kind-with-its-programs-actuator-test-mark-and-ends-an-interrupted-actuator-test-on-site.md) | The Agent Compares a Job's Kind With Its Program's Actuator-Test Mark and Ends an Interrupted Actuator Test on Site | Accepted | design 5.1, 5.3, 5.5, 5.6, 6.8, 8.2.5, `crates/agent`; details ADR-558, amends ADR-513, ADR-560, ADR-564 and ADR-568 |
@@ -584,6 +584,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-592](ADR-592-a-run-start-does-not-hide-the-completed-state-a-cancel-judges.md) | A Run Start Does Not Hide the Completed State a Cancel Judges | Accepted | design 5.6, `crates/agent` |
 | [ADR-593](ADR-593-the-offline-kit-is-a-signed-body-under-a-tag-of-its-own.md) | The Offline Kit Is a Signed Body Under a Tag of Its Own | Accepted | design 5.7.2 / 11.1, `crates/shared-proto`, `crates/shared-crypto`, `crates/agent` |
 | [ADR-594](ADR-594-the-agent-keeps-the-held-offline-kit-and-its-run-count-in-one-file.md) | The Agent Keeps the Held Offline Kit and Its Run Count in One File | Accepted | design 5.7.2, `crates/agent`; revises ADR-523 item 3 |
+| [ADR-595](ADR-595-the-job-form-also-creates-actuator-test-jobs-for-an-operator-with-the-role.md) | The Job Form Also Creates Actuator-Test Jobs for an Operator With the Role | Accepted | design 9.6, `web/` |
 
 ## Status Legend
 
@@ -937,8 +938,9 @@ the predecessor repository these ADRs came from.
 - ADR-563
 - ADR-566 (Decision item 7 extended by ADR-572; Decision item 5 amended by ADR-582)
 - ADR-570
-- ADR-573
+- ADR-573 (Decision item 1 revised by ADR-595: the form also creates actuator-test jobs)
 - ADR-581
+- ADR-595
 
 ### vci-service-manager Process Startup
 - ADR-073

@@ -3,7 +3,8 @@
 Nekoguruma (NGR) is vehicle diagnostic software in Rust (crates under `crates/`). Repository rules
 are in `CLAUDE.md`; the design document is `docs/system-architecture.md`, cited by section number.
 The repository is MIT-licensed and will be public: write review comments as if already public.
-More rules for Rust, documentation and CI files are in `.github/instructions/`. The skills in
+More rules for Rust, documentation, CI files, the browser UI and the server's database are in
+`.github/instructions/`. The skills in
 `.claude/skills/` are workflows for the sessions that write pull requests (for example
 `pr-review-loop` answers your findings); they are not review rules, so do not apply them when
 reviewing. The same holds for `CLAUDE.md`'s Guidelines on asking the maintainer before changing
@@ -25,12 +26,41 @@ how a writing session works, and a diff cannot show whether they were followed.
 - **Vehicle safety**: a write, flash or routine-control job that can run without the
   preconditions and guards of design 5.5, 5.6 and 8.9, or that bypasses the authorization and
   approval levels of section 6.
+- **Access control** (design 6.8): a Web API route, server query or event that lets an operator
+  read, change or delete another tenant's rows, or rows the operator's allowed-user list and
+  roles do not reach. Every query on tenant data names the session's tenant (there is no
+  row-level security to fall back on), a lookup by a client-supplied ID is no exception, and a
+  route that changes data judges the role and scope its design section names, not only the
+  session. Also flag a token or signed decision (session, approval token, instruction) that is
+  accepted past its lifetime, for another job, decision or tenant, or more than once where the
+  design says once.
 
 ## P1
 
 - **Correctness**: logic errors, panics reachable from external input (gRPC, Web API, vendor
   library return values), unchecked FFI results, lost or duplicated messages, races, deadlocks,
   leaks across worker restarts.
+- **Concurrency**: where the change has tasks, wakes, timers, leases, retries, reconnects,
+  caches or more than one database transaction, walk through the orders the events can come in,
+  not only the order the code is written in: a wake or timer acted on late, a timeout racing the
+  answer, a reconnect between a send and its acknowledgement, two requests at once, a crash
+  between two transactions. Report the concrete order that loses, duplicates or reorders a
+  message or a row, leaves a stored value out of step with what it counts, or deadlocks, step by
+  step.
+- **Tests that cannot fail**, in any language (Rust, TypeScript, shell): a new or changed test
+  that passes whatever the code under test does. Among them:
+  - it returns early, or passes, when a precondition is missing (root, a binary, a service, a
+    network) instead of failing. A gate is fine only as `CLAUDE.md` "Building and testing"
+    describes it: an `NGR_TEST_*` variable that a CI step sets, after which the missing
+    precondition fails the test; flag a gate no CI step sets;
+  - its assertions sit behind a condition the run may not meet (`if let Ok`, `if let Some`, a
+    status check, one `match` arm), or it discards the result it names;
+  - it checks a bound weaker than its name (`>= 1` for "every"), a few samples where the name
+    promises all, or a hand-written list a new variant can miss;
+  - it judges "waits", "never" or "after" by sleeping a fixed time instead of observing the
+    state, or relies on timing to decide which of two racing steps happens;
+  - it restates a constant or mirrors the branches of the code under test, or is a guard test
+    that never reads what it guards.
 - **Documentation out of sync**: a change without the matching document update in the same
   pull request. A doc that contradicts the code, or a renumbered or removed section of
   `docs/system-architecture.md`, is P1. The mapping (the same as `CLAUDE.md`'s "Documentation

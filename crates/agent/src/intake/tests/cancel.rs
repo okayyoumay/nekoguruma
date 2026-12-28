@@ -862,6 +862,11 @@ enum Last {
     Checkpoint(u32),
     /// A completed step at this instruction, with no state.
     Step(u32),
+    /// A checkpoint standing at this instruction, then the run starts of this many later runs
+    /// from the program's first instruction, none of which completed anything.
+    Restarted(u32, u64),
+    /// A checkpoint inside the section, then a later run that completed a step past it.
+    ResumedPast,
 }
 
 /// The events of job 1, held after a run of [`sectioned_program`] that stopped at `last`, and
@@ -889,6 +894,25 @@ async fn cancel_after_interruption(
                     .commit_checkpoint(at(1, 1), &state_at(pc, 2))
                     .unwrap(),
                 Last::Step(pc) => journal.commit_step(at(pc, 1), None).unwrap(),
+                Last::Restarted(pc, runs) => {
+                    journal
+                        .commit_checkpoint(at(1, 1), &state_at(pc, 2))
+                        .unwrap();
+                    for steps in 2..2 + runs {
+                        journal
+                            .commit_run_start(at(0, steps), &state_at(0, steps))
+                            .unwrap();
+                    }
+                }
+                Last::ResumedPast => {
+                    journal
+                        .commit_checkpoint(at(1, 1), &state_at(2, 2))
+                        .unwrap();
+                    journal.commit_run_start(at(0, 2), &state_at(0, 2)).unwrap();
+                    journal
+                        .commit_checkpoint(at(3, 5), &state_at(4, 6))
+                        .unwrap();
+                }
             }
         });
         vec![held.record(&spec)]
@@ -906,7 +930,13 @@ async fn cancel_after_interruption(
 /// cancelled, also past its start deadline.
 #[tokio::test(start_paused = true)]
 async fn a_cancel_of_a_job_interrupted_in_a_section_asks_for_someone_at_the_vehicle() {
-    for last in [Last::Checkpoint(2), Last::Step(2)] {
+    for last in [
+        Last::Checkpoint(2),
+        Last::Step(2),
+        // Interrupted again before the later run completed anything.
+        Last::Restarted(2, 1),
+        Last::Restarted(2, 2),
+    ] {
         for deadline_in in [600, 0] {
             let (ended, detail) = cancel_after_interruption(last, deadline_in).await;
             assert_eq!(ended, state("needsOnSiteRecovery", None), "{last:?}");
@@ -919,11 +949,18 @@ async fn a_cancel_of_a_job_interrupted_in_a_section_asks_for_someone_at_the_vehi
     }
 }
 
-/// One interrupted at an interruptible point ends `cancelled`: past the section, or at the run's
-/// start.
+/// One interrupted at an interruptible point ends `cancelled`: past the section, at the run's
+/// start, also a later run's after a step outside the section, or past the section in a later
+/// run.
 #[tokio::test(start_paused = true)]
 async fn a_cancel_of_a_job_interrupted_at_an_interruptible_point_ends_cancelled() {
-    for last in [Last::Checkpoint(4), Last::Step(4), Last::Start] {
+    for last in [
+        Last::Checkpoint(4),
+        Last::Step(4),
+        Last::Start,
+        Last::Restarted(4, 1),
+        Last::ResumedPast,
+    ] {
         let (ended, _) = cancel_after_interruption(last, 600).await;
         assert_eq!(ended, state("cancelled", None), "{last:?}");
     }

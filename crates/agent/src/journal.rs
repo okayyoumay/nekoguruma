@@ -529,6 +529,12 @@ pub struct JournalState {
     /// checkpoint and a step are at the step they completed, a run start at the step count it
     /// starts at.
     pub latest_checkpoint: Option<(StepRef, Vec<u8>)>,
+    /// The state of the newest completed step (a checkpoint or a step with a state) while run
+    /// starts hold `latest_checkpoint`; `None` otherwise, and when there is no such step. Read
+    /// through [`JournalState::last_completed_state`].
+    completed_before_run_start: Option<(StepRef, Vec<u8>)>,
+    /// `latest_checkpoint` is a run start's state.
+    latest_is_run_start: bool,
     /// Records in the journal.
     pub records: u64,
     /// What the job was created with (ADR-485); `None` in a journal written before that
@@ -850,6 +856,8 @@ impl Journal<FileStore> {
                 last_vm_state: None,
                 previous_vm_state: None,
                 latest_checkpoint: None,
+                completed_before_run_start: None,
+                latest_is_run_start: false,
                 records,
                 job_content: Some(*content),
                 run_started: false,
@@ -934,6 +942,8 @@ impl<S: Store> Journal<S> {
                 last_vm_state: None,
                 previous_vm_state: None,
                 latest_checkpoint: None,
+                completed_before_run_start: None,
+                latest_is_run_start: false,
                 records: 0,
                 job_content: None,
                 run_started: false,
@@ -1159,6 +1169,17 @@ impl JournalState {
             .sum()
     }
 
+    /// The VM state the newest completed step left, with that step: `latest_checkpoint`, or,
+    /// where a run start replaced it, the state it replaced. A run start says where a run begins,
+    /// not that anything completed since, so it does not move where the vehicle was left.
+    pub fn last_completed_state(&self) -> Option<&(StepRef, Vec<u8>)> {
+        if self.latest_is_run_start {
+            self.completed_before_run_start.as_ref()
+        } else {
+            self.latest_checkpoint.as_ref()
+        }
+    }
+
     /// Whether the job's run began (ADR-513): the journal holds a run start, or recorded progress
     /// that only a run makes (a completed step, an intent, a transfer or a first request), which
     /// a journal written before run starts existed (ADR-272) holds without one. A journal that
@@ -1202,17 +1223,29 @@ impl JournalState {
             Record::Step {
                 at,
                 vm_state: Some(vm_state),
-            }
-            | Record::RunStart { at, vm_state } => {
-                self.latest_checkpoint = Some((at, vm_state.clone()));
+            } => {
+                self.completed(at, vm_state.clone());
                 self.previous_vm_state = self.last_vm_state.replace((at, vm_state));
             }
-            Record::Checkpoint { at, vm_state } => {
-                self.latest_checkpoint = Some((at, vm_state));
+            Record::RunStart { at, vm_state } => {
+                let replaced = self.latest_checkpoint.replace((at, vm_state.clone()));
+                // A second run start in a row replaces a run start, which is not kept.
+                if !std::mem::replace(&mut self.latest_is_run_start, true) {
+                    self.completed_before_run_start = replaced;
+                }
+                self.previous_vm_state = self.last_vm_state.replace((at, vm_state));
             }
+            Record::Checkpoint { at, vm_state } => self.completed(at, vm_state),
             Record::JobContent(content) => self.job_content = Some(content),
             _ => {}
         }
+    }
+
+    /// Takes the state a completed step left as the latest one.
+    fn completed(&mut self, at: StepRef, vm_state: Vec<u8>) {
+        self.latest_checkpoint = Some((at, vm_state));
+        self.latest_is_run_start = false;
+        self.completed_before_run_start = None;
     }
 }
 
@@ -1603,6 +1636,8 @@ fn load(bytes: &[u8], key: &JobKey) -> Result<Loaded, JournalError> {
         last_vm_state: None,
         previous_vm_state: None,
         latest_checkpoint: None,
+        completed_before_run_start: None,
+        latest_is_run_start: false,
         records: 0,
         job_content: None,
         run_started: false,
@@ -2151,6 +2186,8 @@ mod tests {
                 last_vm_state: None,
                 previous_vm_state: None,
                 latest_checkpoint: None,
+                completed_before_run_start: None,
+                latest_is_run_start: false,
                 records: 0,
                 job_content: None,
                 run_started: false,
@@ -2907,6 +2944,8 @@ mod tests {
                 last_vm_state: None,
                 previous_vm_state: None,
                 latest_checkpoint: None,
+                completed_before_run_start: None,
+                latest_is_run_start: false,
                 records: 0,
                 job_content: None,
                 run_started: false,
@@ -3350,6 +3389,37 @@ mod tests {
             assert_eq!(state.records, prefix + 3);
             assert_eq!(Journal::open(&dir.0, &key()).expect("open").state(), &state);
         }
+    }
+
+    /// Run starts move the latest checkpoint and keep the newest completed step's state, until a
+    /// later step completes, on commit and on read-back.
+    #[test]
+    fn a_run_start_keeps_the_last_completed_state() {
+        let dir = TempDir::new();
+        let mut j = Journal::create(&dir.0, &key(), None, None, None, &content()).expect("create");
+        let read = || Journal::read(&dir.0, &key()).expect("read back");
+        j.commit_run_start(at(0, 0), b"initial").expect("run start");
+        assert_eq!(j.state().last_completed_state(), None);
+        j.commit_checkpoint(at(2, 1), b"vm-1").expect("checkpoint");
+        for steps in [2, 3] {
+            j.commit_run_start(at(0, steps), b"again")
+                .expect("run start");
+            assert_eq!(
+                j.state().latest_checkpoint,
+                Some((at(0, steps), b"again".to_vec()))
+            );
+            assert_eq!(
+                j.state().last_completed_state(),
+                Some(&(at(2, 1), b"vm-1".to_vec()))
+            );
+            assert_eq!(&read(), j.state());
+        }
+        j.commit_step(at(3, 4), Some(b"vm-2")).expect("step");
+        assert_eq!(
+            j.state().last_completed_state(),
+            Some(&(at(3, 4), b"vm-2".to_vec()))
+        );
+        assert_eq!(&read(), j.state());
     }
 
     #[test]
@@ -3804,6 +3874,8 @@ mod tests {
                 last_vm_state: None,
                 previous_vm_state: None,
                 latest_checkpoint: None,
+                completed_before_run_start: None,
+                latest_is_run_start: false,
                 records: 0,
                 job_content: None,
                 run_started: false,

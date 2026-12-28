@@ -1843,34 +1843,27 @@ pub(crate) fn repeat_decision(
 }
 
 /// Whether the journal holds a VM state that a completed step left, which places where the run
-/// stood: its newest state is not a run start's, which is at the step about to run. A state that
-/// does not decode counts, as it cannot be told apart.
+/// stood ([`JournalState::last_completed_state`]). A run start's state is not one.
 pub(crate) fn holds_completed_state(state: &JournalState) -> bool {
-    state
-        .latest_checkpoint
-        .as_ref()
-        .is_some_and(|(at, bytes)| decode_state(bytes).map_or(true, |vm| vm.steps > at.steps))
+    state.last_completed_state().is_some()
 }
 
 /// Whether the newest record that places the run puts it inside a section that is not
 /// interruptible: the instruction after a completed step whose state is recorded, else the
 /// primitive of a step or of a request written ahead ([`interruption_point`], moved past a
-/// completed plan as `classify` moves it). A section entered after that record, with nothing
-/// recorded yet, is not seen.
+/// completed plan as `classify` moves it). A run start places nothing, so a completed step's
+/// state before it still counts. A section entered after that record, with nothing recorded
+/// yet, is not seen.
 pub(crate) fn interrupted_in_uninterruptible_section(
     program: &Program,
     state: &JournalState,
 ) -> bool {
     let facts = &state.facts;
     // The pc of each, ordered by step count; a state after a step follows the step itself.
-    let after_step =
-        state
-            .latest_checkpoint
-            .as_ref()
-            .and_then(|(at, bytes)| match decode_state(bytes) {
-                Ok(vm) => (vm.steps > at.steps).then_some(((at.steps, 1), vm.pc)),
-                Err(_) => Some(((at.steps, 1), at.pc)),
-            });
+    let after_step = state.last_completed_state().map(|(at, bytes)| {
+        let pc = decode_state(bytes).map_or(at.pc, |vm| vm.pc);
+        ((at.steps, 1), pc)
+    });
     let recorded = interruption_point(facts).map(|at| {
         let pc = effective_point(program, facts, at).pc;
         ((at.steps, 0), pc)

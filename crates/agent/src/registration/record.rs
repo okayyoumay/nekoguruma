@@ -25,6 +25,7 @@ use shared_crypto::registration::{MAX_FIELD_LEN, Preset};
 use shared_proto::DEFAULT_LOCAL_PORT;
 
 use super::origin::ServerOrigin;
+use crate::outbox::Step;
 
 /// The sub-directory of the state directory that holds the registration files.
 pub const DIR_NAME: &str = "registration";
@@ -85,17 +86,11 @@ impl Record {
     /// Reads and checks the record at `path`. A symbolic link, a directory or a file over the
     /// limit is refused.
     pub fn read(path: &Path) -> Result<Record, RecordError> {
-        let meta = fs::symlink_metadata(path).map_err(|e| RecordError::Io(e.kind()))?;
-        if !meta.is_file() || meta.len() > MAX_RECORD {
-            return Err(RecordError::NotARecord);
-        }
-        let mut bytes = Vec::new();
-        File::open(path)
-            .and_then(|file| file.take(MAX_RECORD + 1).read_to_end(&mut bytes))
-            .map_err(|e| RecordError::Io(e.kind()))?;
-        if bytes.len() as u64 > MAX_RECORD {
-            return Err(RecordError::NotARecord);
-        }
+        let bytes = match read_bounded(path, MAX_RECORD).map_err(|e| RecordError::Io(e.kind()))? {
+            Bounded::Bytes(bytes) => bytes,
+            Bounded::NotAFile => return Err(RecordError::NotARecord),
+            Bounded::Absent => return Err(RecordError::Io(io::ErrorKind::NotFound)),
+        };
         let record: Record = serde_json::from_slice(&bytes).map_err(RecordError::Json)?;
         record.check()?;
         Ok(record)
@@ -231,7 +226,69 @@ impl Drop for PendingRecord {
     }
 }
 
-/// Creates `path` new, owner-only; the issue-time mark's temporary file is made the same way.
+/// What [`read_bounded`] found at a path.
+pub(crate) enum Bounded {
+    Absent,
+    /// Not a regular file (a symbolic link or a directory, say), or one over the limit.
+    NotAFile,
+    Bytes(Vec<u8>),
+}
+
+/// Reads the regular file at `path`, of at most `max` bytes, without following a symbolic link.
+pub(crate) fn read_bounded(path: &Path, max: u64) -> io::Result<Bounded> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Bounded::Absent),
+        Err(error) => return Err(error),
+    };
+    if !meta.is_file() || meta.len() > max {
+        return Ok(Bounded::NotAFile);
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Ok(Bounded::NotAFile);
+    }
+    Ok(Bounded::Bytes(bytes))
+}
+
+/// Replaces the file at `path`, in `dir`, with an owner-only one holding `bytes`: a stale
+/// temporary file `tmp` is removed, a new one is written and synced, renamed over `path` and the
+/// directory synced. An error before the rename leaves the old file and no temporary file; an
+/// error after it leaves the new file in place, perhaps not durably. `probe` is called at each
+/// step, and its error fails that step.
+pub(crate) fn replace_private(
+    dir: &Path,
+    path: &Path,
+    tmp: &Path,
+    bytes: &[u8],
+    probe: &dyn Fn(Step) -> io::Result<()>,
+) -> io::Result<()> {
+    match fs::remove_file(tmp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let renamed = (|| {
+        probe(Step::BeforeWrite)?;
+        let mut file = create_private(tmp)?;
+        file.write_all(bytes)?;
+        probe(Step::AfterWrite)?;
+        file.sync_all()?;
+        probe(Step::AfterSync)?;
+        drop(file);
+        probe(Step::BeforeRename)?;
+        fs::rename(tmp, path)
+    })();
+    if let Err(error) = renamed {
+        let _ = fs::remove_file(tmp);
+        return Err(error);
+    }
+    probe(Step::AfterRename)?;
+    crate::journal::sync_after_rename(dir, path)
+}
+
+/// Creates `path` new, owner-only.
 #[cfg(unix)]
 pub(crate) fn create_private(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;

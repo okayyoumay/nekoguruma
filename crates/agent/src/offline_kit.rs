@@ -5,6 +5,7 @@
 //! signature tag. [`judge`] then decides whether this agent may hold the kit: the preset and the
 //! operator first, then every document and the identification plan. It refuses the kit whole and
 //! keeps no state, so it judges neither the expiry nor the run limit, and it opens no link.
+//! [`store`] keeps the held kit and judges those two.
 
 use std::io;
 
@@ -21,6 +22,8 @@ use crate::instruction::{Refusal, envelope_refusal, hex};
 use crate::oplog::{ExternalField, LogSafe, external};
 use crate::policy::{self, KitBar, Permission};
 use crate::runner::{Job, JobError, check_job};
+
+pub mod store;
 
 /// A kit whose envelope passed [`open`]. It has no public constructor, so holding one means the
 /// gate verified it for this agent.
@@ -59,16 +62,23 @@ pub fn open(
     trusted_key: &PublicKey,
     own_agent_id: &str,
 ) -> Result<VerifiedKit, InstructionRejectReason> {
-    match check_envelope(envelope, trusted_key, own_agent_id) {
-        Ok(kit) => Ok(VerifiedKit {
-            kit,
-            envelope: envelope.to_vec(),
-        }),
-        Err(refusal) => {
-            log_open_refusal(&refusal, envelope.len());
-            Err(refusal.reason)
-        }
-    }
+    verify(envelope, trusted_key, own_agent_id).map_err(|refusal| {
+        log_open_refusal(&refusal, envelope.len());
+        refusal.reason
+    })
+}
+
+/// [`open`] without the entry of a refusal, for a caller that reports it itself.
+fn verify(
+    envelope: &[u8],
+    trusted_key: &PublicKey,
+    own_agent_id: &str,
+) -> Result<VerifiedKit, Refusal> {
+    let kit = check_envelope(envelope, trusted_key, own_agent_id)?;
+    Ok(VerifiedKit {
+        kit,
+        envelope: envelope.to_vec(),
+    })
 }
 
 fn check_envelope(
@@ -336,7 +346,7 @@ fn check_identification(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
 
     use diag_ir::{IR_SCHEMA_VERSION, Op, Program};
@@ -408,7 +418,7 @@ mod tests {
         program(vec![Op::PushBytes(0), Op::ServiceRequest { service: 0x22 }])
     }
 
-    fn kit(document_hashes: Vec<[u8; 32]>) -> OfflineKit {
+    pub(super) fn kit(document_hashes: Vec<[u8; 32]>) -> OfflineKit {
         let mut document_hashes = document_hashes;
         document_hashes.sort_unstable();
         OfflineKit {
@@ -424,7 +434,7 @@ mod tests {
         }
     }
 
-    fn sealed(key: &SigningKey, kit: &OfflineKit) -> Vec<u8> {
+    pub(super) fn sealed(key: &SigningKey, kit: &OfflineKit) -> Vec<u8> {
         envelope::seal(key, &kit.encode().unwrap()).unwrap()
     }
 

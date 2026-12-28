@@ -1117,6 +1117,20 @@ Nothing reads the payload before step 4 has passed and nothing re-encodes the de
 
 Each procedure is judged in turn (the third to sixth rows), then the plan. A refusal is logged (`operational-log.md`).
 
+## Offline kit store
+
+`agent::offline_kit::store::KitStore` keeps the held kit and its run count (design 5.7.2; ADR-594) in `<state>/registration/<agent-id>.offline-kit.v1.json`, one JSON object with `version` (1), `agent_id`, `envelope` (the signed kit envelope in base64) and `runs_used`. The file is replaced whole (a temporary file made at mode 0600, synced, renamed, the directory synced), and the store holds `offline-kit.lock` while it is open. No part of the agent opens the store yet.
+
+| Call | What it does |
+|---|---|
+| `held` | the held kit and its count, or none |
+| `keep(kit)` | raises and syncs the issue-time mark (5.3), then: with no kit held, holds it with no runs; the same envelope again keeps the count; a kit issued later replaces the held one, with no runs; any other is refused as stale |
+| `begin_run` | reads the file again, refuses when no kit is held, when the expiry is at or before the later of the clock and the issue-time mark, or when the runs reach the kit's limit; otherwise writes the count plus one and then returns the permit |
+
+The caller judges a kit (`judge`) before `keep`; `keep` itself refuses only a stale kit and one that does not open under the store's key and agent ID, and does not judge the expiry.
+
+Every read opens the stored envelope with the gate's checks. A file that does not parse, is not a regular file or is over 128 KiB, has another version or agent ID, or whose envelope does not open is an error for every call and is left as it is. Registering again (a new agent ID, a new file) or removing the file clears it; removing it also forgets the count.
+
 ## Operational log
 
 The agent logs its own `tracing` events (design 12.2, ADR-348), with the settings of its own

@@ -512,7 +512,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-520](ADR-520-on-reconnection-the-agent-names-the-jobs-it-holds-and-the-server-ends-only-what-it-no-longer-holds.md) | On Reconnection the Agent Names the Jobs It Holds, and the Server Ends Only What It No Longer Holds | Accepted (item 4 never ends an offline run, ADR-523 item 8; Decision items 2 and 4 amended by ADR-569: a poisoned ledger sends no reconcile, and it ends a cancelled unacknowledged job) | design 5.3, 5.6, `api/asyncapi.yaml`, `crates/shared-proto`, `crates/agent`, `crates/server`, `db/migrations/`; amends ADR-481 item 3, ADR-487 item 3 |
 | [ADR-521](ADR-521-the-agent-reports-its-capabilities-on-each-connection-and-the-server-delivers-only-what-they-allow.md) | The Agent Reports Its Capabilities on Each Connection, and the Server Delivers Only What They Allow | Accepted | design 9.5, 5.3, `api/asyncapi.yaml`, `api/openapi.yaml`, `crates/shared-proto`, `crates/agent`, `crates/server`, `db/migrations/`; annotates ADR-476 |
 | [ADR-522](ADR-522-a-debug-agent-cuts-and-slows-its-own-connections-for-network-fault-tests.md) | A Debug Agent Cuts and Slows Its Own Connections for Network-Fault Tests | Accepted | design 13.4, `crates/agent` |
-| [ADR-523](ADR-523-an-offline-agent-runs-read-only-procedures-from-a-signed-kit-and-the-server-records-the-runs-on-reconnection.md) | An Offline Agent Runs Read-Only Procedures From a Signed Kit, and the Server Records the Runs on Reconnection | Accepted (items 1 to 4 detailed by ADR-593) | design 5.7, 5.7.1, 5.7.2, 6.1, 9.5 |
+| [ADR-523](ADR-523-an-offline-agent-runs-read-only-procedures-from-a-signed-kit-and-the-server-records-the-runs-on-reconnection.md) | An Offline Agent Runs Read-Only Procedures From a Signed Kit, and the Server Records the Runs on Reconnection | Accepted (items 1 to 4 detailed by ADR-593; item 3 revised by ADR-594) | design 5.7, 5.7.1, 5.7.2, 6.1, 9.5 |
 | [ADR-524](ADR-524-a-poll-task-makes-no-native-call-on-a-channel-the-service-has-closed.md) | A Poll Task Makes No Native Call on a Channel the Service Has Closed | Accepted | `crates/j2534-0404-service` (`src/service/native.rs`, `src/service.rs`, `src/service/`); ADR-080, ADR-110, ADR-131, ADR-519 |
 | [ADR-525](ADR-525-three-cosmetic-lints-are-adopted-after-stage-3.md) | Three Cosmetic Lints Are Adopted After Stage 3 | Accepted | `Cargo.toml` (`[workspace.lints]`); ADR-502 |
 | [ADR-526](ADR-526-begin-replaces-an-open-upload-of-another-declaration.md) | Begin Replaces an Open Upload of Another Declaration | Accepted (items 1 and 3 hold below the cap of ADR-531: a job's generation starts at most 8 uploads of a kind) | design 5.2, 14.3, `crates/server` (`uploads.rs`), `api/openapi.yaml`, `db/README.md`; amends ADR-493 items 3, 15, 17 and 30, ADR-508 item 3 |
@@ -583,6 +583,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-591](ADR-591-a-retired-key-ends-a-sent-job-only-through-a-reconcile.md) | A Retired Key Ends a Sent Job Only Through a Reconcile | Accepted | design 5.3, `crates/server` |
 | [ADR-592](ADR-592-a-run-start-does-not-hide-the-completed-state-a-cancel-judges.md) | A Run Start Does Not Hide the Completed State a Cancel Judges | Accepted | design 5.6, `crates/agent` |
 | [ADR-593](ADR-593-the-offline-kit-is-a-signed-body-under-a-tag-of-its-own.md) | The Offline Kit Is a Signed Body Under a Tag of Its Own | Accepted | design 5.7.2 / 11.1, `crates/shared-proto`, `crates/shared-crypto`, `crates/agent` |
+| [ADR-594](ADR-594-the-agent-keeps-the-held-offline-kit-and-its-run-count-in-one-file.md) | The Agent Keeps the Held Offline Kit and Its Run Count in One File | Accepted | design 5.7.2, `crates/agent`; revises ADR-523 item 3 |
 
 ## Status Legend
 
@@ -1279,7 +1280,7 @@ the predecessor repository these ADRs came from.
 - ADR-513 (Decision items 3 and 14 amended by ADR-564; Decision items 1, 9, 13 and 14 amended by ADR-568: a cancelled job is served first, a cancel outranks expiry and the attempt bound, and a new one ends the re-queue wait; item 3 amended by ADR-576: an actuator test that had begun ends at its dequeue)
 - ADR-520 (item 4 never applies to an offline run, ADR-523 item 8; Decision items 2 and 4 amended by ADR-569: a poisoned ledger sends no reconcile, and it ends a cancelled unacknowledged job)
 - ADR-521 (the offline execution capability is defined by ADR-523 item 4)
-- ADR-523 (items 1 to 4 detailed by ADR-593)
+- ADR-523 (items 1 to 4 detailed by ADR-593; item 3 revised by ADR-594)
 - ADR-532 (the Consequence that the owner is not checked superseded by ADR-535)
 - ADR-535 (its Consequence on lock files of another owner answered by ADR-540)
 - ADR-540
@@ -1296,3 +1297,4 @@ the predecessor repository these ADRs came from.
 - ADR-582
 - ADR-591
 - ADR-593
+- ADR-594

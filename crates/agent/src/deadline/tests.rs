@@ -1,6 +1,7 @@
 //! The issue-time mark's and the clock's cases (ADR-486; the case table's letter and number begin
 //! each name). The control channel's end-to-end cases are in `control::tests`.
 
+use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Duration;
 

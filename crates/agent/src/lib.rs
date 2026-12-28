@@ -35,8 +35,9 @@
 //! - [`upload_ledger`]: the durable list of results and communication logs the server has not yet
 //!   received (design 5.2, ADR-493)
 //! - [`instruction`]: the gate that verifies a signed job instruction (design 5.3, 11.1, ADR-461)
-//! - [`offline_kit`]: the gate that opens a signed offline kit and judges it whole (design 5.7.2,
-//!   ADR-593)
+//! - [`offline_kit`]: the gate that opens a signed offline kit and judges it whole, and the store
+//!   of the held kit and its run count (design 5.7.2,
+//!   ADR-593, ADR-594)
 //! - [`inputs`]: the runtime inputs and service fields a restart reads (ADR-229, ADR-245)
 //! - [`journal`]: the write-job journal a restart resumes from (ADR-244)
 //! - [`restart`]: how a job whose journal exists goes on (ADR-253, ADR-255)

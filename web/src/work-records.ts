@@ -11,7 +11,7 @@ import {
   type Refusal,
   type WorkRecord,
 } from './api.ts';
-import './record-item.ts';
+import { RECORD_GONE } from './record-item.ts';
 import { controlStyles } from './styles.ts';
 
 interface Shown {
@@ -40,6 +40,7 @@ class NgrWorkRecords extends LitElement {
     message: { state: true },
     failure: { state: true },
     loading: { state: true },
+    asked: { state: true },
   };
 
   declare jobId: string;
@@ -48,6 +49,8 @@ class NgrWorkRecords extends LitElement {
   declare private message: string;
   declare private failure: string;
   declare private loading: boolean;
+  /** Whether the records have been asked for, which names the button. */
+  declare private asked: boolean;
 
   constructor() {
     super();
@@ -56,12 +59,14 @@ class NgrWorkRecords extends LitElement {
     this.message = '';
     this.failure = '';
     this.loading = false;
+    this.asked = false;
   }
 
   /** Reads the records anew, which empties the forms. */
   private async load(): Promise<void> {
     if (this.loading) return;
     this.loading = true;
+    this.asked = true;
     this.records = null;
     this.failure = '';
     this.message = 'Loading work records…';
@@ -84,14 +89,16 @@ class NgrWorkRecords extends LitElement {
         : `The job has no dataset (${datasetError}).`;
     }
     const listed = await workRecords(datasetId);
-    if (listed.kind !== 'records') return this.notRead(listed);
+    if (listed.kind !== 'records') {
+      return this.notRead(listed, 'The dataset is no longer there. Reload the work records.');
+    }
     const records: Shown[] = [];
     for (const { recordId, templateId, templateVersion } of listed.records) {
       const [record, template] = await Promise.all([
         workRecord(recordId),
         recordTemplate(templateId, templateVersion),
       ]);
-      if (record.kind !== 'record') return this.notRead(record);
+      if (record.kind !== 'record') return this.notRead(record, RECORD_GONE);
       if (template.kind !== 'template') return this.notRead(template);
       records.push({ record: record.record, template: template.template });
     }
@@ -99,8 +106,10 @@ class NgrWorkRecords extends LitElement {
     return records.length === 0 ? 'The dataset has no work record.' : '';
   }
 
-  private notRead(answer: { kind: 'signedOut' } | Refusal): string {
+  /** Says why a read failed; `gone` is what a 404 of it means. */
+  private notRead(answer: { kind: 'signedOut' } | Refusal, gone?: string): string {
     if (answer.kind === 'signedOut') this.signedOut();
+    else if (answer.status === 404 && gone !== undefined) this.failure = gone;
     else this.failure = failureMessage('Reading the work records', answer);
     return '';
   }
@@ -135,7 +144,7 @@ class NgrWorkRecords extends LitElement {
         aria-disabled=${this.loading ? 'true' : 'false'}
         @click=${() => void this.load()}
       >
-        ${this.records === null ? 'Show work records' : 'Reload work records'}
+        ${this.asked ? 'Reload work records' : 'Show work records'}
       </button>
       <p role="status">${this.message}</p>
       <p class="error" role="alert">${this.failure}</p>

@@ -1,4 +1,4 @@
-import { css, html, LitElement, type TemplateResult } from 'lit';
+import { css, html, LitElement, nothing, type TemplateResult } from 'lit';
 
 import {
   failureMessage,
@@ -10,6 +10,9 @@ import {
   type TemplateItem,
 } from './api.ts';
 import { controlStyles } from './styles.ts';
+
+/** What a view says of a record that a read or a write no longer finds. */
+export const RECORD_GONE = 'The record is no longer there. Reload the work records.';
 
 /** What the refusals of a write mean to the operator (ADR-585). */
 const REFUSALS: Record<string, string> = {
@@ -39,9 +42,32 @@ function allowed({ type, criteria }: TemplateItem): string {
 }
 
 /**
+ * The decimal number `text` writes, as its digits without leading or trailing zeros and the power
+ * of ten they are scaled by, so that two spellings of one number compare equal; null when `text`
+ * is no decimal number.
+ */
+function decimal(text: string): string | null {
+  const parts = /^(-?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (parts === null) return null;
+  const [, sign = '', whole = '', fraction = '', power = '0'] = parts;
+  const digits = (whole + fraction).replace(/^0+/, '');
+  const significant = digits.replace(/0+$/, '');
+  if (significant === '') return '0';
+  const exponent = Number(power) - fraction.length + digits.length - significant.length;
+  return `${sign}${significant}e${exponent}`;
+}
+
+/**
+ * Whether the request body says the same number as `text`. The body holds the shortest spelling of
+ * the nearest 64-bit float, so this is false for a number with more digits than that float keeps
+ * (`9007199254740993`), one that becomes zero (`1e-400`) and one that becomes infinite.
+ */
+const sentAsWritten = (text: string): boolean => decimal(text) === decimal(String(Number(text)));
+
+/**
  * One item of a work record: the value it holds and, unless it is not written by hand, a form that
  * writes another one with a reason (design 4.3.1, ADR-585). The form is filled from `stored` when
- * it arrives and after a write. A write against a version that is no longer the item's is refused;
+ * it arrives and after a write, which keeps what was typed while it was under way. A write against a version that is no longer the item's is refused;
  * the element then reads the item again and leaves what was typed, so that the operator can compare
  * the two and save again. Fires `ngr-signed-out` when the server answers that there is no session.
  */
@@ -109,6 +135,9 @@ class NgrRecordItem extends LitElement {
 
   /** Whether the value control has been changed since it was last filled. */
   private changed = false;
+  /** How often each control has been changed, to tell input typed while a write is under way. */
+  private valueEdits = 0;
+  private reasonEdits = 0;
 
   constructor() {
     super();
@@ -161,37 +190,58 @@ class NgrRecordItem extends LitElement {
     }
   }
 
-  private readonly onChange = (): void => {
+  /** A refusal about a control no longer holds once that control is changed. */
+  private corrected(part: 'value' | 'reason'): void {
+    if (this.refusedPart !== part) return;
+    this.refusedPart = null;
+    this.failure = '';
+  }
+
+  private readonly onValue = (): void => {
     this.changed = true;
+    this.valueEdits += 1;
+    this.corrected('value');
+  };
+
+  private readonly onReason = (): void => {
+    this.reasonEdits += 1;
+    this.corrected('reason');
   };
 
   private readonly onSubmit = async (event: SubmitEvent): Promise<void> => {
     event.preventDefault();
     if (this.pending) return;
-    const form = event.target as HTMLFormElement;
+    this.pending = true;
     this.message = '';
     this.failure = '';
     this.refusedPart = null;
+    // The empty messages are rendered first, so that the same message again is announced again.
+    await this.updateComplete;
+    await this.save(event.target as HTMLFormElement);
+    this.pending = false;
+  };
+
+  private async save(form: HTMLFormElement): Promise<void> {
     const control = this.control();
     if (control === null) return;
     if (!this.changed) {
       this.message = 'The value has not been changed.';
       return;
     }
-    const value = this.entered(control.value);
-    if (typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value)) {
-      this.failure = 'This number is too large to be sent exactly.';
-      this.refusedPart = 'value';
-      return;
+    if (this.definition.type === 'number' && control.value !== '') {
+      if (!sentAsWritten(control.value)) {
+        this.failure = 'This number cannot be sent exactly as written.';
+        this.refusedPart = 'value';
+        return;
+      }
     }
     const reason = form.elements.namedItem('reason') as HTMLInputElement;
-    this.pending = true;
+    const { valueEdits, reasonEdits } = this;
     const answer = await writeRecordItem(this.recordId, this.definition.id, {
       baseVersion: this.stored?.version ?? 0,
-      value,
+      value: this.entered(control.value),
       reason: reason.value,
     });
-    this.pending = false;
     if (!this.isConnected) return;
     switch (answer.kind) {
       case 'signedOut':
@@ -199,8 +249,8 @@ class NgrRecordItem extends LitElement {
         break;
       case 'item':
         this.stored = answer.item;
-        this.fill();
-        reason.value = '';
+        if (this.valueEdits === valueEdits) this.fill();
+        if (this.reasonEdits === reasonEdits) reason.value = '';
         this.message = 'Saved.';
         break;
       case 'failed':
@@ -208,18 +258,20 @@ class NgrRecordItem extends LitElement {
         else this.refused(answer);
         break;
     }
-  };
+  }
 
   private refused(refusal: Refusal): void {
     if (refusal.code === 'INVALID_ITEM_VALUE') this.refusedPart = 'value';
     if (refusal.code === 'REASON_REQUIRED') this.refusedPart = 'reason';
     const known = refusal.code === null ? undefined : REFUSALS[refusal.code];
-    this.failure =
-      known !== undefined
-        ? `${known} (${refusal.code})`
-        : refusal.status === 403
-          ? 'Editing a work record needs the worker role.'
-          : failureMessage('Saving', refusal);
+    if (known !== undefined) {
+      this.failure = `${known} (${refusal.code})`;
+    } else if (refusal.status === 404) {
+      this.failure = RECORD_GONE;
+    } else {
+      // A 403 has no code and more than one cause, so the server's title says which.
+      this.failure = failureMessage('Saving', refusal);
+    }
   }
 
   /** Reads the item another write has changed. What was typed stays in the form. */
@@ -231,10 +283,10 @@ class NgrRecordItem extends LitElement {
       return;
     }
     if (answer.kind === 'failed') {
-      this.failure = failureMessage(
-        'The item was changed by someone else; reading it again',
-        answer,
-      );
+      this.failure =
+        answer.status === 404
+          ? RECORD_GONE
+          : failureMessage('The item was changed by someone else; reading it again', answer);
       return;
     }
     this.stored = answer.record.items.find(({ itemId }) => itemId === this.definition.id);
@@ -244,7 +296,9 @@ class NgrRecordItem extends LitElement {
   }
 
   private valueControl(): TemplateResult {
-    const invalid = this.refusedPart === 'value' ? 'true' : 'false';
+    const refused = this.refusedPart === 'value';
+    const invalid = refused ? 'true' : 'false';
+    const describedBy = refused ? 'error' : nothing;
     switch (this.definition.type) {
       case 'number':
         return html`<input
@@ -254,16 +308,29 @@ class NgrRecordItem extends LitElement {
           step="any"
           autocomplete="off"
           aria-invalid=${invalid}
-          @input=${this.onChange}
+          aria-describedby=${describedBy}
+          @input=${this.onValue}
         />`;
       case 'boolean':
-        return html`<select id="value" name="value" aria-invalid=${invalid} @change=${this.onChange}>
+        return html`<select
+          id="value"
+          name="value"
+          aria-invalid=${invalid}
+          aria-describedby=${describedBy}
+          @change=${this.onValue}
+        >
           <option value="">Not set</option>
           <option value="true">Yes</option>
           <option value="false">No</option>
         </select>`;
       case 'choice':
-        return html`<select id="value" name="value" aria-invalid=${invalid} @change=${this.onChange}>
+        return html`<select
+          id="value"
+          name="value"
+          aria-invalid=${invalid}
+          aria-describedby=${describedBy}
+          @change=${this.onValue}
+        >
           <option value="">Not set</option>
           ${this.definition.choices?.map(
             ({ value }, index) => html`<option value=${index}>${value}</option>`,
@@ -275,7 +342,8 @@ class NgrRecordItem extends LitElement {
           name="value"
           rows="3"
           aria-invalid=${invalid}
-          @input=${this.onChange}
+          aria-describedby=${describedBy}
+          @input=${this.onValue}
         ></textarea>`;
     }
   }
@@ -297,8 +365,10 @@ class NgrRecordItem extends LitElement {
           maxlength="1000"
           autocomplete="off"
           aria-invalid=${this.refusedPart === 'reason' ? 'true' : 'false'}
+          aria-describedby=${this.refusedPart === 'reason' ? 'error' : nothing}
+          @input=${this.onReason}
         />
-        <p class="error" role="alert">${this.failure}</p>
+        <p id="error" class="error" role="alert">${this.failure}</p>
         <button type="submit" aria-disabled=${this.pending ? 'true' : 'false'}>Save</button>
         <p role="status">${this.message}</p>
       </form>

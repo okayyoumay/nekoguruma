@@ -1,6 +1,7 @@
-import { expect, test, type Locator, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 
 import { createThroughPage, ONLINE_AGENT, openJob, signedIn, stateOf } from './jobs.ts';
+import { watchProblems } from './problems.ts';
 
 /** A UUIDv7, which a record's ID has to be: 48 bits of the time, then random ones. */
 function uuidv7(): string {
@@ -160,4 +161,285 @@ test('a write against a value someone else changed is refused, then sent again',
 
   await expect(note.getByRole('status')).toHaveText('Saved.');
   await expect(stored(note)).toHaveText('mine');
+});
+
+// The answers below are faked in the browser: the real server does not give them on demand.
+const FAKE_JOB = '01900000-0000-7000-8000-000000000001';
+const FAKE_DATASET = '01900000-0000-7000-8000-000000000002';
+const FAKE_RECORD = '01900000-0000-7000-8000-000000000003';
+
+const fakeItem = (itemId: string, value: unknown, version: number, origin = 'manual') => ({
+  itemId,
+  value,
+  version,
+  origin,
+});
+
+const problem = (status: number, title: string, code?: string) => ({
+  status,
+  contentType: 'application/problem+json',
+  body: JSON.stringify({ title, status, ...(code === undefined ? {} : { code }) }),
+});
+
+/** Answers the reads of a completed job with the members `job` beside its ID. */
+async function fakeCompletedJob(page: Page, job: Record<string, unknown>): Promise<void> {
+  const path = `**/api/v1/jobs/${FAKE_JOB}`;
+  await page.route(path, (route) =>
+    route.fulfill({ json: { jobId: FAKE_JOB, kind: 'acquire', state: 'completed', ...job } }),
+  );
+  await page.route(`${path}/result`, (route) => route.fulfill({ json: {} }));
+}
+
+/** Signs in and opens the view of the fake job. */
+async function openFakeJob(page: Page): Promise<void> {
+  await signedIn(page);
+  await openJob(page, FAKE_JOB);
+  await expect(stateOf(page)).toHaveText('completed');
+}
+
+/** A completed job with one work record of the template items `definitions`, holding `items`. */
+async function fakeRecord(page: Page, definitions: object[], items: object[] = []) {
+  const summary = { recordId: FAKE_RECORD, templateId: 'fake', templateVersion: 1 };
+  await fakeCompletedJob(page, { datasetId: FAKE_DATASET });
+  await page.route(`**/api/v1/datasets/${FAKE_DATASET}/records`, (route) =>
+    route.fulfill({ json: { records: [summary] } }),
+  );
+  await page.route(`**/api/v1/records/${FAKE_RECORD}`, (route) =>
+    route.fulfill({ json: { ...summary, items } }),
+  );
+  await page.route('**/api/v1/record-templates/fake/versions/1', (route) =>
+    route.fulfill({ json: { id: 'fake', items: definitions } }),
+  );
+}
+
+async function openFakeRecord(page: Page): Promise<void> {
+  await openFakeJob(page);
+  await showButton(page).click();
+  await expect(page.getByRole('heading', { name: 'fake, version 1' })).toBeVisible();
+}
+
+/** Answers every write of the item `id` with `answer`. */
+const fakeWrites = (page: Page, id: string, answer: Parameters<Route['fulfill']>[0]) =>
+  page.route(`**/api/v1/records/${FAKE_RECORD}/items/${id}`, (route) => route.fulfill(answer));
+
+const NOTE = { id: 'note', type: 'text' };
+const COUNT = { id: 'count', type: 'number' };
+
+test('a view with work records loads with no CSP violation and no console error', async ({
+  page,
+}) => {
+  const problems = await watchProblems(page);
+  await fakeRecord(
+    page,
+    TEMPLATE.items,
+    [fakeItem('batteryVoltage', 12.6, 1), fakeItem('note', 'fine', 1)],
+  );
+
+  await openFakeRecord(page);
+
+  await expect(itemOf(page, 'photo')).toContainText('not edited by hand');
+  expect(problems).toEqual([]);
+});
+
+for (const [name, job, message] of [
+  [
+    'whose dataset was removed',
+    { datasetRemovedAt: '2026-12-01T00:00:00Z' },
+    'The dataset and its work records were removed when their retention ended.',
+  ],
+  ['whose result made no dataset', { datasetError: 'malformed' }, 'The job has no dataset (malformed).'],
+  ['that has no dataset yet', {}, 'The job has no dataset yet.'],
+] as const) {
+  test(`a job ${name} says so instead of work records`, async ({ page }) => {
+    await fakeCompletedJob(page, job);
+    await openFakeJob(page);
+
+    await showButton(page).click();
+
+    await expect(page.locator('ngr-work-records').getByRole('status')).toHaveText(message);
+    await expect(page.getByRole('button', { name: 'Reload work records' })).toBeVisible();
+  });
+}
+
+test('a job of a kind with no dataset has no work records section', async ({ page }) => {
+  await fakeCompletedJob(page, { kind: 'identify' });
+
+  await openFakeJob(page);
+
+  await expect(page.getByRole('heading', { name: 'Result' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Work records' })).toHaveCount(0);
+  await expect(showButton(page)).toHaveCount(0);
+});
+
+test('a dataset that is gone by the time its records are listed says so', async ({ page }) => {
+  await fakeCompletedJob(page, { datasetId: FAKE_DATASET });
+  await page.route(`**/api/v1/datasets/${FAKE_DATASET}/records`, (route) =>
+    route.fulfill(problem(404, 'No such job')),
+  );
+  await openFakeJob(page);
+
+  await showButton(page).click();
+
+  await expect(page.locator('ngr-work-records').getByRole('alert')).toHaveText(
+    'The dataset is no longer there. Reload the work records.',
+  );
+});
+
+test('an item filled from the vehicle is shown and has no form', async ({ page }) => {
+  await fakeRecord(
+    page,
+    [{ id: 'declared', type: 'text', autoFill: { source: 'vehicleMeta' } }, COUNT],
+    [fakeItem('count', 3, 1, 'autoFilled')],
+  );
+
+  await openFakeRecord(page);
+
+  for (const id of ['declared', 'count']) {
+    await expect(itemOf(page, id)).toContainText('not edited by hand');
+    await expect(itemOf(page, id).getByRole('button')).toHaveCount(0);
+  }
+  await expect(stored(itemOf(page, 'count'))).toHaveText('3');
+});
+
+for (const [name, answer, message] of [
+  [
+    'a 403, in the words of its title',
+    problem(403, 'Origin required'),
+    'Saving failed: Origin required (HTTP status 403).',
+  ],
+  [
+    'a record that is gone',
+    problem(404, 'No such job'),
+    'The record is no longer there. Reload the work records.',
+  ],
+  [
+    'a template item that is not there',
+    problem(404, 'No such item', 'NO_SUCH_ITEM'),
+    "The record's template has no such item. (NO_SUCH_ITEM)",
+  ],
+] as const) {
+  test(`a refused write says why: ${name}`, async ({ page }) => {
+    await fakeRecord(page, [NOTE]);
+    await fakeWrites(page, 'note', answer);
+    await openFakeRecord(page);
+    const note = itemOf(page, 'note');
+    await note.getByLabel('New value').fill('mine');
+
+    await save(note, 'Checked');
+
+    await expect(note.getByRole('alert')).toHaveText(message);
+    await expect(note.getByLabel('New value')).toHaveValue('mine');
+  });
+}
+
+test('a missing reason is linked to the reason until it is changed', async ({ page }) => {
+  await fakeRecord(page, [COUNT], [fakeItem('count', 3, 1)]);
+  await fakeWrites(page, 'count', problem(422, 'A reason is required', 'REASON_REQUIRED'));
+  await openFakeRecord(page);
+  const count = itemOf(page, 'count');
+  const reason = count.getByLabel('Reason');
+  await count.getByLabel('New value').fill('4');
+
+  await save(count, 'x');
+
+  await expect(reason).toHaveAccessibleDescription(
+    'Changing this number needs a reason. (REASON_REQUIRED)',
+  );
+  await expect(reason).toHaveAttribute('aria-invalid', 'true');
+  await reason.fill('Counted again');
+  await expect(reason).toHaveAttribute('aria-invalid', 'false');
+  await expect(reason).not.toHaveAttribute('aria-describedby', /.*/);
+  await expect(count.getByRole('alert')).toHaveText('');
+});
+
+test('a number is refused only when it cannot be sent as written', async ({ page }) => {
+  await fakeRecord(page, [COUNT]);
+  const sent: unknown[] = [];
+  await page.route(`**/api/v1/records/${FAKE_RECORD}/items/count`, (route) => {
+    const { value } = route.request().postDataJSON() as { value: number };
+    sent.push(value);
+    return route.fulfill({ json: fakeItem('count', value, sent.length) });
+  });
+  await openFakeRecord(page);
+  const count = itemOf(page, 'count');
+  const input = count.getByLabel('New value');
+  const alert = count.getByRole('alert');
+  const refusal = 'This number cannot be sent exactly as written.';
+
+  for (const text of ['9007199254740993', '1e-400', '0.10000000000000000001']) {
+    await input.fill(text);
+    await save(count, 'Measured');
+    await expect(alert).toHaveText(refusal);
+    await expect(input).toHaveAccessibleDescription(refusal);
+  }
+  // The same refusal again is put into the alert again, for it to be announced again.
+  await alert.evaluate((element) => {
+    const seen = element as HTMLElement;
+    new MutationObserver(() => {
+      if (seen.textContent !== '') seen.dataset.announced = 'again';
+    }).observe(seen, { childList: true, characterData: true, subtree: true });
+  });
+  await save(count, 'Measured');
+  await expect(alert).toHaveAttribute('data-announced', 'again');
+  expect(sent).toEqual([]);
+
+  await input.fill('0');
+  await expect(input).toHaveAttribute('aria-invalid', 'false');
+  await expect(alert).toHaveText('');
+
+  for (const text of ['1e20', '-12.50', '0.1', '0e5']) {
+    await input.fill(text);
+    await save(count, 'Measured');
+    await expect(count.getByRole('status')).toHaveText('Saved.');
+    await expect(stored(count)).toHaveText(String(Number(text)));
+  }
+  expect(sent).toEqual([1e20, -12.5, 0.1, 0]);
+});
+
+test('an emptied number is sent as null', async ({ page }) => {
+  await fakeRecord(page, [COUNT], [fakeItem('count', 3, 1)]);
+  let written: unknown;
+  await page.route(`**/api/v1/records/${FAKE_RECORD}/items/count`, (route) => {
+    written = route.request().postDataJSON();
+    return route.fulfill({ json: fakeItem('count', null, 2) });
+  });
+  await openFakeRecord(page);
+  const count = itemOf(page, 'count');
+  await expect(count.getByLabel('New value')).toHaveValue('3');
+
+  await count.getByLabel('New value').fill('');
+  await save(count, 'Entered by mistake');
+
+  await expect(stored(count)).toHaveText('Not set');
+  expect(written).toEqual({ baseVersion: 1, value: null, reason: 'Entered by mistake' });
+});
+
+test('what is typed while a write is under way is kept', async ({ page }) => {
+  await fakeRecord(page, [NOTE]);
+  const held: Route[] = [];
+  await page.route(`**/api/v1/records/${FAKE_RECORD}/items/note`, (route) => {
+    held.push(route);
+  });
+  await openFakeRecord(page);
+  const note = itemOf(page, 'note');
+  await note.getByLabel('New value').fill('first');
+  await save(note, 'One');
+  await expect.poll(() => held.length).toBe(1);
+
+  await note.getByLabel('New value').fill('second');
+  await note.getByLabel('Reason').fill('Two');
+  await held[0]?.fulfill({ json: fakeItem('note', 'first', 1) });
+
+  await expect(note.getByRole('status')).toHaveText('Saved.');
+  await expect(stored(note)).toHaveText('first');
+  await expect(note.getByLabel('New value')).toHaveValue('second');
+  await expect(note.getByLabel('Reason')).toHaveValue('Two');
+  await note.getByRole('button', { name: 'Save' }).click();
+  await expect.poll(() => held.length).toBe(2);
+  expect(held[1]?.request().postDataJSON()).toEqual({
+    baseVersion: 1,
+    value: 'second',
+    reason: 'Two',
+  });
+  await held[1]?.fulfill({ json: fakeItem('note', 'second', 2) });
 });

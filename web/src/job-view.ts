@@ -71,7 +71,7 @@ interface Result {
  * One job (design 9.6): its state, read every two seconds until the server changes it no more
  * (see `Poller`), a button that asks to cancel it, Approve and Refuse while it waits for on-site
  * approval (`ngr-on-site-approval`), and the result and work records (`ngr-work-records`) of a
- * completed job. Everything the server sends
+ * completed job of a kind that has a dataset. Everything the server sends
  * is put into the page as text. Fires `ngr-signed-out` when the server answers that there is no
  * session. With `takefocus` the heading has the focus when the view appears.
  */
@@ -431,7 +431,7 @@ class NgrJobView extends LitElement {
         : ''}
       <p class="error" role="alert">${this.cancelMessage}</p>
       ${job === null ? '' : this.cancelButton(job)} ${this.resultSection()}
-      ${job?.state === 'completed'
+      ${job?.state === 'completed' && job.kind !== 'identify'
         ? html`<ngr-work-records
             .jobId=${this.jobId}
             @ngr-signed-out=${this.signedOut}

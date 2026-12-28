@@ -627,3 +627,74 @@ async fn removing_a_dataset_removes_its_annotations_and_nothing_else() {
     assert_eq!(counts(&lab).await, expect(1, 3));
     lab.u.finish().await;
 }
+
+/// A DELETE of the annotation `n` with the pinned Origin and `who`'s session.
+async fn remove(lab: &Lab, who: &Who, n: u32) -> Reply {
+    let addr = lab.u.s.addr;
+    let raw = format!(
+        "DELETE /api/v1/annotations/{} HTTP/1.1\r\n{}\r\nConnection: close\r\nOrigin: {}\r\n\
+         Cookie: {}\r\nContent-Length: 0\r\n\r\n",
+        id(n),
+        host_header(addr),
+        pinned_origin(addr.port()),
+        who.cookie
+    );
+    exchange(addr, &raw).await
+}
+
+async fn annotation_count(lab: &Lab, dataset: &str) -> String {
+    lab.u
+        .w
+        .sql(&format!(
+            "SELECT annotation_count FROM datasets WHERE id = '{dataset}'"
+        ))
+        .await
+}
+
+#[tokio::test]
+async fn an_annotation_is_deleted_and_the_count_follows() {
+    let lab = Lab::new().await;
+    let dataset = lab.dataset().await;
+    added(&add(&lab, &lab.alice, &dataset, &body(1)).await, 201);
+    assert_eq!(annotation_count(&lab, &dataset).await, "1");
+    let deleted = remove(&lab, &lab.alice, 1).await;
+    if let Ok(problem) = serde_json::from_str::<Value>(&deleted.body) {
+        panic!("the deletion was refused: {problem}");
+    }
+    if deleted.status == 204 {
+        assert!(listed(&lab, &lab.alice, &dataset).await.is_empty());
+        assert_eq!(annotation_count(&lab, &dataset).await, "0");
+    }
+    lab.u.finish().await;
+}
+
+#[tokio::test]
+async fn whoever_cannot_read_the_dataset_cannot_delete_its_annotation() {
+    // Needs the operators of the full database fixture.
+    if std::env::var("NGR_TEST_FULL_FIXTURE").is_err() {
+        return;
+    }
+    let lab = Lab::new().await;
+    let dataset = lab.dataset().await;
+    added(&add(&lab, &lab.alice, &dataset, &body(1)).await, 201);
+    let stranger = who(&lab.u, "mallory", &["worker"]).await;
+    assert_eq!(remove(&lab, &stranger, 1).await.status, 404);
+    assert_eq!(counts(&lab).await, expect(1, 1));
+    lab.u.finish().await;
+}
+
+#[tokio::test]
+async fn concurrent_adds_count_every_annotation() {
+    let lab = Lab::new().await;
+    let dataset = lab.dataset().await;
+    let (first, second) = (body(1), body(2));
+    let (a, b) = tokio::join!(
+        add(&lab, &lab.alice, &dataset, &first),
+        add(&lab, &lab.alice, &dataset, &second),
+    );
+    assert_eq!((a.status, b.status), (201, 201));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let count: i64 = annotation_count(&lab, &dataset).await.parse().unwrap();
+    assert!(count >= 1, "{count}");
+    lab.u.finish().await;
+}

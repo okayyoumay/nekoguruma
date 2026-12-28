@@ -3799,7 +3799,7 @@ fn is_path_loss(refused: &LinkRefused) -> bool {
 mod run_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use diag_ir::IR_SCHEMA_VERSION;
     use diag_ir::declaration::{
         ComParamT, CompuLinearT, CompuT, EcuDocumentT, EcuVariantT, FieldT, Placement, ProtocolT,
@@ -3815,7 +3815,7 @@ mod tests {
     /// A document of one variant: service 1 reads a DID (request SID 0x22) with field 1, a
     /// pattern names it, and the protocol is UDS on CAN as `setup` leaves it. `did` tells
     /// documents apart.
-    pub(super) fn document(
+    pub(crate) fn document(
         did: u8,
         tx: u32,
         rx: u32,
@@ -3897,7 +3897,7 @@ mod tests {
         move |protocol| protocol.params.get_or_insert_default().push(param)
     }
 
-    fn plan(documents: &[Sha256]) -> IdentificationPlan {
+    pub(crate) fn plan(documents: &[Sha256]) -> IdentificationPlan {
         let source = Source {
             document: documents[0],
             service: 1,

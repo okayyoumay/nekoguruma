@@ -90,7 +90,7 @@ pub(crate) struct Refusal {
 }
 
 impl Refusal {
-    fn caused_by(
+    pub(crate) fn caused_by(
         reason: InstructionRejectReason,
         source: impl std::error::Error + Send + Sync + 'static,
     ) -> Self {
@@ -112,13 +112,10 @@ impl From<InstructionRejectReason> for Refusal {
     }
 }
 
-fn check(
-    bytes: &[u8],
-    trusted_key: &PublicKey,
-    own_agent_id: &str,
-) -> Result<JobInstruction, Refusal> {
+/// The refusal of an envelope that did not open, the same for every kind of signed envelope.
+pub(crate) fn envelope_refusal(error: envelope::OpenError) -> Refusal {
     use InstructionRejectReason as Reason;
-    let payload = envelope::open(trusted_key, bytes).map_err(|error| match error {
+    match error {
         envelope::OpenError::Envelope(error @ envelope::EnvelopeError::UnknownFormat(_)) => {
             Refusal::caused_by(Reason::UnsupportedVersion, error)
         }
@@ -133,7 +130,16 @@ fn check(
         },
         envelope::OpenError::Signature(error) => Refusal::caused_by(Reason::Malformed, error),
         envelope::OpenError::Verify(error) => Refusal::caused_by(Reason::BadSignature, error),
-    })?;
+    }
+}
+
+fn check(
+    bytes: &[u8],
+    trusted_key: &PublicKey,
+    own_agent_id: &str,
+) -> Result<JobInstruction, Refusal> {
+    use InstructionRejectReason as Reason;
+    let payload = envelope::open(trusted_key, bytes).map_err(envelope_refusal)?;
     let instruction = JobInstruction::decode(payload).map_err(|error| match error {
         InstructionError::UnsupportedVersion { .. } => Reason::UnsupportedVersion,
         InstructionError::TooLong(_)
@@ -188,7 +194,7 @@ pub(crate) fn log_refusal(refusal: &Refusal, envelope_len: usize, first: bool) {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     bytes.iter().fold(String::new(), |mut out, b| {
         let _ = write!(out, "{b:02x}");

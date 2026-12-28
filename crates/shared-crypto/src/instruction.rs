@@ -23,7 +23,7 @@
 //!
 //! [`open`] opens the envelope for a verifier: it splits it, compares the fingerprint with the
 //! trusted key's, parses the signature and verifies it, and only then hands out the payload.
-//! [`crate::approval::open`] does the same under its own tag.
+//! [`crate::approval::open`] and [`crate::offline_kit::open`] do the same under their own tags.
 
 use crate::{
     PublicKey, SIGNATURE_LEN, SignError, Signature, SignatureError, Signer, VerifyError,
@@ -86,7 +86,8 @@ pub fn seal<S: Signer + ?Sized>(signer: &S, payload: &[u8]) -> Result<Vec<u8>, S
 }
 
 /// [`seal`] with the signature made under `tag`: the envelope is shared by every payload the
-/// server signs into one blob (this module's and [`crate::approval`]'s), each with its own tag.
+/// server signs into one blob (this module's, [`crate::approval`]'s and
+/// [`crate::offline_kit`]'s), each with its own tag.
 pub(crate) fn seal_under<S: Signer + ?Sized>(
     signer: &S,
     tag: &[u8],
@@ -104,8 +105,8 @@ pub(crate) fn seal_under<S: Signer + ?Sized>(
     Ok(out)
 }
 
-/// Why [`open`] or [`crate::approval::open`] refused an envelope. The variants are listed in the
-/// order of the checks, and the first check that fails decides.
+/// Why [`open`], [`crate::approval::open`] or [`crate::offline_kit::open`] refused an envelope.
+/// The variants are listed in the order of the checks, and the first check that fails decides.
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
     /// The blob is not laid out as an envelope.
@@ -379,16 +380,21 @@ mod tests {
         env.signature().unwrap_err();
     }
 
-    /// The two kinds of envelope, each with its sealing and opening function.
+    /// The kinds of envelope, each with its sealing and opening function.
     type Seal = fn(&SigningKey, &[u8]) -> Result<Vec<u8>, SealError>;
     type Open = for<'a> fn(&PublicKey, &'a [u8]) -> Result<&'a [u8], OpenError>;
 
-    const KINDS: [(&str, Seal, Open); 2] = [
+    const KINDS: [(&str, Seal, Open); 3] = [
         ("instruction", seal::<SigningKey>, open),
         (
             "approval token",
             crate::approval::seal::<SigningKey>,
             crate::approval::open,
+        ),
+        (
+            "offline kit",
+            crate::offline_kit::seal::<SigningKey>,
+            crate::offline_kit::open,
         ),
     ];
 
@@ -403,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn an_envelope_never_opens_as_the_other_kind() {
+    fn an_envelope_never_opens_as_another_kind() {
         let key = SigningKey::generate().unwrap();
         for (sealed_as, seal, _) in KINDS {
             let blob = seal(&key, &payload(32)).unwrap();

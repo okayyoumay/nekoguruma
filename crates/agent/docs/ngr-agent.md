@@ -1086,7 +1086,7 @@ blocking task.
 
 ## Job instruction gate
 
-`agent::instruction::open(envelope, trusted_key, own_agent_id)` is the only way to a `VerifiedInstruction` (design 5.3, 11.1; ADR-461 Decision items 9 to 12). The envelope is the signed blob the server delivers; the trusted key is the server's instruction key, which the caller passes in (the registration record stores it, and the gate itself reads it from no file, variable or command-line option); the agent ID is the agent's own. The gate takes no worker handle and opens no link. Steps 1 to 4 below are `shared_crypto::instruction::open`, which the approval token's opening shares (`shared_crypto::approval::open`, under its own domain tag); the gate maps its errors to the refusals. It checks, in this order, and stops at the first failure:
+`agent::instruction::open(envelope, trusted_key, own_agent_id)` is the only way to a `VerifiedInstruction` (design 5.3, 11.1; ADR-461 Decision items 9 to 12). The envelope is the signed blob the server delivers; the trusted key is the server's instruction key, which the caller passes in (the registration record stores it, and the gate itself reads it from no file, variable or command-line option); the agent ID is the agent's own. The gate takes no worker handle and opens no link. Steps 1 to 4 below are `shared_crypto::instruction::open`, which the openings of the approval token and the offline kit share (`shared_crypto::approval::open` and `shared_crypto::offline_kit::open`, each under its own domain tag); the gate maps its errors to the refusals, and the offline kit's gate uses the same mapping. It checks, in this order, and stops at the first failure:
 
 | Step | Check | Refusal |
 |---|---|---|
@@ -1099,6 +1099,23 @@ blocking task.
 
 The operator check is not a step of `open`: it runs in the control channel's gate on the instruction `open` returned (ADR-483), because its answer is a job state and not a rejection.
 Nothing reads the payload before step 4 has passed and nothing re-encodes the decoded instruction. `VerifiedInstruction` has private fields, no public constructor and no `Clone`; it gives the decoded `JobInstruction` by reference and the envelope bytes it came from, byte for byte, for the journal that will keep and re-verify them. A refusal writes one `warn` entry (reason, the envelope's length and, for `UnknownKey`, the fingerprint the envelope offered; `operational-log.md`) and returns the reason, which the control channel sends back keyed by the command's ID. The control channel's gate calls the variant that returns the refusal without writing the entry, and writes a bounded one itself; the free `open` keeps its own entry for one-shot callers.
+
+## Offline kit gate and judgement
+
+`agent::offline_kit::open(envelope, trusted_key, own_agent_id)` is the only way to a `VerifiedKit` (design 5.7.2, 11.1; ADR-593). It runs the six steps of the job instruction gate on an `OfflineKit` body signed under the kit's tag, with the same refusals.
+
+`agent::offline_kit::judge(kit, preset, owner_id, documents, plans)` then accepts or refuses the kit whole. It keeps no state, so it judges neither expiry nor run count, and it opens no link. `documents` (`KitDocuments`) and `plans` (`identification::PlanSource`) give bytes by SHA-256, which the judgement hashes again. The checks, in order, stopping at the first failure:
+
+| Check | Refusal |
+|---|---|
+| the preset is `personal` or `personalRemote` | `PresetTakesNoKit` |
+| the kit's operator is the owner ID, byte for byte | `OperatorNotAllowed` |
+| each document, and then the plan and each document the plan names, is served and hashes to its name | `DocumentUnavailable` |
+| each procedure document loads and passes `check_job` under `Permission::ReadOnly`; the plan passes `load_plan` and `check_plan` | `NotReadOnly` |
+| no procedure holds an `HmiRequest`, `HmiRequestFromStack` or `RecordInput` instruction | `NeedsServer` |
+| no procedure is marked an actuator test | `ActuatorTest` |
+
+Each procedure is judged in turn (the fourth to sixth rows), then the plan. A refusal is logged (`operational-log.md`).
 
 ## Operational log
 

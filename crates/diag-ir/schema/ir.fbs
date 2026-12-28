@@ -434,7 +434,9 @@ table EcuVariant {
   // Decode plans pre-expanded for monitoring (10.2)
   monitor_sets: [MonitorSet];
 
-  // In the definition's order; a definition gives each label once per variant
+  // Operator-facing labels with values (ADR-327 item 7), in the definition's order. The
+  // frontend gives each label once per variant and uses only declared text ids; the loader checks
+  // neither, so a reader must not rely on them.
   attributes: [VariantAttribute];
 }
 

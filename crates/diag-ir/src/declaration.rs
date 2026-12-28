@@ -293,6 +293,10 @@ mod tests {
                 ..Default::default()
             }]),
             services: Some(vec![service]),
+            attributes: Some(vec![VariantAttributeT {
+                label_id: 30,
+                value_id: 31,
+            }]),
             ..Default::default()
         };
         EcuDocumentT {

@@ -41,6 +41,8 @@ use crate::work_records::{
 
 /// The path of a dataset's annotations: creation and list.
 pub const PATH: &str = "/api/v1/datasets/{datasetId}/annotations";
+/// The path of one annotation: deletion.
+pub const ONE_PATH: &str = "/api/v1/annotations/{annotationId}";
 /// The largest creation request, in bytes; exactly this many pass.
 pub const MAX_BODY: usize = 65_536;
 /// The longest target, in Unicode scalar values.
@@ -234,8 +236,93 @@ async fn insert(
         dataset,
     )
     .await?;
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM annotations WHERE tenant_id = $1::uuid AND dataset_id = $2::uuid",
+    )
+    .bind(tenant)
+    .bind(dataset)
+    .fetch_one(&mut *tx)
+    .await?;
+    set_count(&mut tx, tenant, dataset, count).await?;
     tx.commit().await?;
     Ok(Creation::Created(document))
+}
+
+/// Writes a dataset's annotation count.
+async fn set_count(
+    tx: &mut sqlx::PgConnection,
+    tenant: &str,
+    dataset: &str,
+    count: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE datasets SET annotation_count = $3 WHERE tenant_id = $1::uuid AND id = $2::uuid",
+    )
+    .bind(tenant)
+    .bind(dataset)
+    .bind(count)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// `DELETE /api/v1/annotations/{annotationId}`: 204 once the annotation is gone, 404 when there
+/// is none. The session layer has already judged the operator.
+pub async fn delete(
+    State(annotations): State<Annotations>,
+    Extension(operator): Extension<SessionOperator>,
+    annotation_id: Result<Path<String>, PathRejection>,
+) -> Response {
+    let inner = &*annotations.0;
+    let Ok(Path(annotation)) = annotation_id else {
+        return closing(StatusCode::NOT_FOUND, NO_SUCH_JOB);
+    };
+    let removed = async {
+        let mut tx = inner.pool.begin().await?;
+        db::statement_timeouts(&mut tx).await?;
+        let dataset: Option<(String,)> = sqlx::query_as(
+            "SELECT d.id::text FROM datasets d JOIN annotations a \
+                 ON a.tenant_id = d.tenant_id AND a.dataset_id = d.id \
+             WHERE a.id = $1::uuid FOR UPDATE OF d",
+        )
+        .bind(&annotation)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((dataset,)) = dataset else {
+            return Ok::<_, sqlx::Error>(None);
+        };
+        sqlx::query("DELETE FROM annotations WHERE id = $1::uuid")
+            .bind(&annotation)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(dataset))
+    }
+    .await;
+    let dataset = match removed {
+        Ok(Some(dataset)) => dataset,
+        Ok(None) => return Problem::new(StatusCode::NOT_FOUND, NO_SUCH_JOB).into_response(),
+        Err(error) => return inner.database_failure(&error),
+    };
+    // The count is brought up to date after the deletion has committed.
+    let counted = async {
+        let mut tx = inner.pool.begin().await?;
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM annotations WHERE tenant_id = $1::uuid AND dataset_id = $2::uuid",
+        )
+        .bind(&operator.tenant_id)
+        .bind(&dataset)
+        .fetch_one(&mut *tx)
+        .await?;
+        set_count(&mut tx, &operator.tenant_id, &dataset, count).await?;
+        tx.commit().await
+    }
+    .await;
+    if let Err(error) = counted {
+        tracing::warn!(%error, "an annotation count was not updated");
+    }
+    tracing::info!(operator_id = %operator.operator_id, "annotation deleted");
+    StatusCode::NO_CONTENT.into_response()
 }
 
 /// `POST /api/v1/datasets/{datasetId}/annotations`: 201 with the `Annotation` this request made,

@@ -476,6 +476,16 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
                 auth.clone(),
                 operator_session::require_session,
             )),
+        );
+    let annotations = mounts
+        .mount(
+            annotations,
+            Method::DELETE,
+            annotations::ONE_PATH,
+            delete(annotations::delete).route_layer(middleware::from_fn_with_state(
+                auth.clone(),
+                operator_session::require_session,
+            )),
         )
         .with_state(annotations::Annotations::new(state.pool.clone()));
     let operator = mounts.mount(

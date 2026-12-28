@@ -1,7 +1,7 @@
 //! A whole server for the browser tests: a throwaway PostgreSQL, `ngr-server` with the pinned
-//! RustFS as its object server and a UI directory, one operator with the roles `worker` and
-//! `actuatorTester` to sign in as, a real agent with the simulators, three stored documents and
-//! three more agents (ADR-572, ADR-575, ADR-582).
+//! RustFS as its object server and a UI directory, one operator with the roles `worker`,
+//! `actuatorTester` and `admin` to sign in as, a real agent with the simulators, three stored
+//! documents and three more agents (ADR-572, ADR-575, ADR-582).
 //!
 //! The real agent is a debug `ngr-agent` registered and connected as a process, whose J2534
 //! worker loads `sim-vci` with a simulated ECU behind it. The stored documents are told apart by
@@ -43,8 +43,9 @@ const USAGE: &str = "usage: ngr-e2e-server --server-bin <ngr-server> --ui-dir <d
 const PASSWORD_VARIABLE: &str = "NGR_E2E_PASSWORD";
 const USERNAME: &str = "e2e-operator";
 const DISPLAY_NAME: &str = "E2E Operator";
-/// The roles that may create jobs, actuator tests included, and list documents (design 6.8).
-const ROLES: [&str; 2] = ["worker", "actuatorTester"];
+/// The roles that may create jobs, actuator tests included, list documents and write work records,
+/// and `admin`, which may store the record template a test needs (design 6.8).
+const ROLES: [&str; 3] = ["worker", "actuatorTester", "admin"];
 /// The name the real agent is registered under.
 const AGENT_NAME: &str = "E2E Bench Agent";
 /// The VCI name of the simulated VCI's registration definition.

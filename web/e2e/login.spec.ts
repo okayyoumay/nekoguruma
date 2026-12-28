@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 
 import { DISPLAY_NAME, PASSWORD, USERNAME } from './operator.ts';
+import { watchProblems } from './problems.ts';
 import { signIn } from './session.ts';
 
 const signInButton = (page: Page) => page.getByRole('button', { name: 'Sign in' });
@@ -42,23 +43,7 @@ test('signing out returns to the form and ends the session', async ({ page }) =>
 });
 
 test('the pages load and work with no CSP violation and no console error', async ({ page }) => {
-  const problems: string[] = [];
-  await page.exposeFunction('reportViolation', (violation: string) => problems.push(violation));
-  await page.addInitScript(() => {
-    document.addEventListener('securitypolicyviolation', (event) => {
-      const report = (window as unknown as { reportViolation(violation: string): void })
-        .reportViolation;
-      report(`CSP ${event.violatedDirective} blocked ${event.blockedURI}`);
-    });
-  });
-  page.on('pageerror', (error) => problems.push(`page error: ${error.message}`));
-  page.on('console', (message) => {
-    if (message.type() !== 'error') return;
-    const { url } = message.location();
-    // Without a session the first request is answered 401, which Chromium logs as an error.
-    if (url.endsWith('/api/v1/me') && message.text().includes('401')) return;
-    problems.push(`console: ${message.text()} (${url})`);
-  });
+  const problems = await watchProblems(page);
 
   const response = await page.goto('/');
   // Without the policy there is nothing to violate.

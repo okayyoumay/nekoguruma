@@ -11,6 +11,8 @@ import {
   signedIn,
   stateOf,
 } from './jobs.ts';
+import { PASSWORD, WORKER_USERNAME } from './operator.ts';
+import { signIn } from './session.ts';
 
 const cancelButton = (page: Page) => page.getByRole('button', { name: 'Cancel job' });
 const resumeButton = (page: Page) => page.getByRole('button', { name: 'Resume' });
@@ -126,6 +128,24 @@ const approvalHeading = (page: Page) =>
 const approveButton = (page: Page) => page.getByRole('button', { name: 'Approve' });
 const refuseButton = (page: Page) => page.getByRole('button', { name: 'Refuse' });
 
+const actuatorChoice = (page: Page) => page.getByRole('radio', { name: 'Actuator test' });
+/** The variant names of the documents the form offers. */
+const offeredDocuments = async (page: Page) =>
+  (await page.getByLabel('IR document').locator('option').allTextContents())
+    .slice(1)
+    .map((label) => label.split(' ')[0])
+    .sort();
+
+test('an operator without the role actuatorTester is not offered an actuator test', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await signIn(page, WORKER_USERNAME, PASSWORD);
+  await expect.poll(() => offeredDocuments(page)).toEqual(['sim', 'sim-wait']);
+  await expect(actuatorChoice(page)).toHaveCount(0);
+  await expect(page.getByRole('group', { name: 'Job kind' })).toHaveCount(0);
+});
+
 test.describe('a job of the real agent', () => {
   /** The job the test created, to be ended should the test leave it running. */
   let jobId: string | undefined;
@@ -195,6 +215,31 @@ test.describe('a job of the real agent', () => {
     });
     await expect(cancelButton(page)).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Cancel requested' })).toHaveCount(0);
+  });
+
+  test('created as an actuator test in the form is one on the server', async ({ page }) => {
+    jobId = undefined;
+    await signedIn(page);
+    await expect.poll(() => offeredDocuments(page)).toEqual(['sim', 'sim-wait']);
+    await actuatorChoice(page).check();
+    await expect.poll(() => offeredDocuments(page)).toEqual(['sim-actuator']);
+
+    await fillForm(page, 'sim-actuator');
+    const creation = page.waitForResponse(
+      (answer) =>
+        answer.request().method() === 'POST' && new URL(answer.url()).pathname === '/api/v1/jobs',
+    );
+    await createButton(page).click();
+    jobId = ((await (await creation).json()) as { jobId: string }).jobId;
+
+    const stored = await page.evaluate(
+      async (id) => (await (await fetch(`/api/v1/jobs/${id}`)).json()) as unknown,
+      jobId,
+    );
+    expect(stored).toMatchObject({
+      kind: 'actuatorTest',
+      confirmation: { level: 'onSiteApproval' },
+    });
   });
 
   const DECIDED = [

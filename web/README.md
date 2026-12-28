@@ -3,7 +3,8 @@
 The browser UI of Nekoguruma (design 9.6), built with TypeScript, [Lit](https://lit.dev/) and Vite.
 It signs a local operator in and out against the server's operator API (`api/openapi.yaml`:
 `/api/v1/login`, `/api/v1/logout`, `/api/v1/me`), lists the operator's agents (`/api/v1/agents`),
-creates an acquisition job from a stored IR document (`/api/v1/documents`, `/api/v1/jobs`), follows
+creates an acquisition job or, for an operator with the role `actuatorTester`, an actuator-test job
+from a stored IR document (`/api/v1/documents`, `/api/v1/jobs`), follows
 or cancels it, and shows its result; a completed job's view lists the work records of its dataset
 (`/api/v1/datasets/{datasetId}/records`) and edits a record item with a reason
 (`/api/v1/records/{recordId}/items/{itemId}`), all on the same origin. The server serves the built
@@ -55,7 +56,8 @@ browser code (ADR-490).
 ## End-to-end tests
 
 The tests run in Chromium against a real server, which `ngr-e2e-server` sets up with a throwaway
-PostgreSQL and object server, one test operator (roles `worker`, `actuatorTester` and `admin`; `admin` lets a test store a record template), two stored acquisition documents
+PostgreSQL and object server, one test operator (roles `worker`, `actuatorTester` and `admin`; `admin` lets a test store a record template), a second operator `e2e-worker` with the role
+`worker` alone, two stored acquisition documents
 (`sim`, which ends once it has read the VIN and one unknown identifier, and `sim-wait`, which reads
 the VIN and then waits two minutes, for a test to cancel while the agent runs it; ADR-575), an
 actuator-test document `sim-actuator` with the reads of `sim`, whose job needs on-site approval

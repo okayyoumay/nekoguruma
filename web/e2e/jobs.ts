@@ -18,8 +18,8 @@ export async function signedIn(page: Page): Promise<void> {
 
 /**
  * Creates a job through the page's own `fetch`, of the kind `kind`, for the agent `agent` and the
- * stored document of the variant `variant` (the form offers neither an agent that is never online
- * nor an actuator test's document). Answers the job's ID.
+ * stored document of the variant `variant`, without the form (which does not offer an agent that
+ * is never online). Answers the job's ID.
  */
 export const createThroughPage = (page: Page, agent: string, kind: string, variant: string) =>
   page.evaluate(

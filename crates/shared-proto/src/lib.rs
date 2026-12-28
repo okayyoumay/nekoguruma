@@ -318,7 +318,7 @@ pub enum FailureCode {
     /// coarse reason.
     InstructionRejected,
     /// The job's instruction was signed by a key that is no longer the server's active one, so
-    /// it is never sent (5.3, ADR-462, ADR-476).
+    /// it is not sent again (5.3, ADR-462, ADR-476, ADR-591).
     InstructionKeyRetired,
     /// The agent refused the job because its operator is not one the agent allows: on the
     /// `personal` and `personalRemote` presets, any operator but the registered owner (5.3, 6.6,

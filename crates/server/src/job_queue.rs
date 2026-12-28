@@ -2,7 +2,8 @@
 //! polls the `jobs` table and puts each job's stored instruction on the connection of the agent it
 //! is for, stores the agents' numbered events, and is the only consumer of [`Hub::inbox`].
 //!
-//! A pass is one transaction: it ends the jobs signed by a key that is no longer active, takes the
+//! A pass is one transaction: it ends the jobs signed by a key that is no longer active of which
+//! no frame was ever queued (ADR-591; one that was, the agent's `reconcile` ends), takes the
 //! rows of the agents connected to this instance (the oldest few of each, at most one connection's
 //! worth, ranked within the agent, and in all at most [`PASS_LIMIT`] rows, the lowest ranks first,
 //! so that every agent with work gets its oldest job into the pass before any agent gets its
@@ -239,14 +240,35 @@ ORDER BY t.created_at, t.id \
 LIMIT $4"
 );
 
-/// The condition on a job row that the retirement of its key has ended: undelivered, its
-/// instruction not outstanding (`$2`, the lease in seconds) and its key not the active one. With
-/// no active key the comparison is null and nothing is ended.
+/// The condition on a job row that its instruction's key is not the active one. With no active
+/// key the comparison is null and no job meets it.
+macro_rules! key_retired {
+    () => {
+        "signing_key_id <> (SELECT key_id FROM instruction_keys WHERE retired_at IS NULL)"
+    };
+}
+pub(crate) use key_retired;
+
+/// The `failure_detail` of a job ended with `instructionKeyRetired`, as an SQL string literal.
+macro_rules! retired_detail {
+    () => {
+        "'the instruction was signed by a key that is no longer active'"
+    };
+}
+pub(crate) use retired_detail;
+
+/// The condition on a job row that the sweep of retired keys ends: no frame of it was ever queued
+/// (`delivery_attempts`, ADR-591; only [`MARK_SQL`] sets a mark, and it counts the attempt) and
+/// its key retired. A job that was put on a connection may be held by its agent, and is ended
+/// only on the agent's word ([`crate::reconcile`]).
 macro_rules! retired {
     () => {
-        "state = 'received' AND finished_at IS NULL AND delivered_at IS NULL \
-         AND (delivery_sent_at IS NULL OR delivery_sent_at < now() - make_interval(secs => $2::float8)) \
-         AND signing_key_id <> (SELECT key_id FROM instruction_keys WHERE retired_at IS NULL)"
+        concat!(
+            "state = 'received' AND finished_at IS NULL AND delivered_at IS NULL \
+             AND delivery_attempts = 0 \
+             AND ",
+            key_retired!()
+        )
     };
 }
 
@@ -276,15 +298,17 @@ const LARGE_INSTRUCTION: usize =
 // No envelope the server signs is over it.
 const _: () = assert!(LARGE_INSTRUCTION > MAX_INSTRUCTION_LEN + HEADER_LEN);
 
-/// Ends the jobs of the tenants `$1` whose key was retired, writing the retention date
-/// (ADR-587), skipping rows another pass holds. Each ended job releases the vehicle lock it
-/// holds, in the same statement (design 8.8); the result counts the ended jobs, as the delete's
-/// rows do not.
+/// Ends the jobs of the tenants `$1` whose key was retired before any frame of them was queued,
+/// writing the retention date (ADR-587), skipping rows another pass holds. Each ended job
+/// releases the vehicle lock it holds, in the same statement (design 8.8); the result counts the
+/// ended jobs, as the delete's rows do not.
 const SWEEP_SQL: &str = concat!(
     "\
 WITH ended AS ( \
   UPDATE jobs SET state = 'failed', failure_code = 'instructionKeyRetired', \
-      failure_detail = 'the instruction was signed by a key that is no longer active', \
+      failure_detail = ",
+    retired_detail!(),
+    ", \
       finished_at = now(), retain_until = ",
     job_retain_until!("now()", "jobs.tenant_id"),
     " \
@@ -725,9 +749,15 @@ async fn apply_reconciles(
             Ok(ended) => {
                 // Its cancel requests go again, now that the server knows what it holds.
                 hub.wake_cancels_for(&next.agent);
-                for (job_id, state) in &ended {
+                for (job_id, state, failure) in &ended {
                     // A cancelled end is what the operator asked for; the others are not.
-                    if state == "cancelled" {
+                    if failure.as_deref() == Some("instructionKeyRetired") {
+                        tracing::warn!(
+                            agent_id = %next.agent.0, job_id, state,
+                            "the instruction's key was retired and the agent did not list the job; \
+                             the server ended the job"
+                        );
+                    } else if state == "cancelled" {
                         tracing::info!(
                             agent_id = %next.agent.0, job_id, state,
                             "the agent never took a cancelled job; the server ended the job"
@@ -1209,7 +1239,6 @@ async fn read(
     retention_settings::lock_shared_each(&mut tx, &locked).await?;
     let (ended,): (i64,) = sqlx::query_as(SWEEP_SQL)
         .bind(&locked)
-        .bind(lease.as_secs_f64())
         .fetch_one(&mut *tx)
         .await?;
     if ended > 0 {

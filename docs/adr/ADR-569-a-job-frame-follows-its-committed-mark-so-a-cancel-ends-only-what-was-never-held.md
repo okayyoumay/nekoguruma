@@ -1,7 +1,7 @@
 # ADR-569: A Job Frame Follows Its Committed Mark, and a Cancel Ends Only What the Agent Cannot Hold
 
 **Date:** 2026-12-25
-**Status:** Accepted
+**Status:** Accepted (item 3 extended by ADR-591: the `reconcile` also ends an unlisted sent job of a retired key)
 **Affects:** design 5.3, 5.6, 6.3, 6.8, 8.8; `db/migrations/0022_job_cancel.sql`,
 `db/migrations/0023_job_delivery_marked.sql`, `db/README.md`; `api/openapi.yaml`,
 `api/asyncapi.yaml`; `crates/server` (`job_queue`, `hub`, `cancel_requests`, `reconcile`, `jobs`,

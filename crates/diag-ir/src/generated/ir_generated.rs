@@ -7702,6 +7702,167 @@ pub mod diag {
             }
         }
 
+        pub enum VariantAttributeOffset {}
+
+        #[derive(Copy, Clone, PartialEq)]
+        pub struct VariantAttribute<'a> {
+            pub _tab: ::flatbuffers::Table<'a>,
+        }
+
+        impl<'a> ::flatbuffers::Follow<'a> for VariantAttribute<'a> {
+            type Inner = VariantAttribute<'a>;
+
+            #[inline]
+            unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+                Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+            }
+        }
+
+        impl<'a> VariantAttribute<'a> {
+            pub const VT_LABEL_ID: ::flatbuffers::VOffsetT = 4;
+            pub const VT_VALUE_ID: ::flatbuffers::VOffsetT = 6;
+
+            #[inline]
+            pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+                VariantAttribute { _tab: table }
+            }
+
+            #[allow(unused_mut)]
+            pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: ::flatbuffers::Allocator + 'bldr>(
+                _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+                args: &'args VariantAttributeArgs
+            ) -> ::flatbuffers::WIPOffset<VariantAttribute<'bldr>> {
+                let mut builder = VariantAttributeBuilder::new(_fbb);
+                builder.add_value_id(args.value_id);
+                builder.add_label_id(args.label_id);
+                builder.finish()
+            }
+
+            pub fn unpack(&self) -> VariantAttributeT {
+                let label_id = self.label_id();
+                let value_id = self.value_id();
+                VariantAttributeT {
+                    label_id,
+                    value_id,
+                }
+            }
+
+            #[inline]
+            pub fn label_id(&self) -> u32 {
+                // Safety:
+                // Created from valid Table for this object
+                // which contains a valid value in this slot
+                unsafe { self._tab.get::<u32>(VariantAttribute::VT_LABEL_ID, Some(0)).unwrap()}
+            }
+
+            #[inline]
+            pub fn value_id(&self) -> u32 {
+                // Safety:
+                // Created from valid Table for this object
+                // which contains a valid value in this slot
+                unsafe { self._tab.get::<u32>(VariantAttribute::VT_VALUE_ID, Some(0)).unwrap()}
+            }
+        }
+
+        impl ::flatbuffers::Verifiable for VariantAttribute<'_> {
+            #[inline]
+            fn run_verifier(
+                v: &mut ::flatbuffers::Verifier, pos: usize
+            ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+                v.visit_table(pos)?
+                    .visit_field::<u32>("label_id", Self::VT_LABEL_ID, false)?
+                    .visit_field::<u32>("value_id", Self::VT_VALUE_ID, false)?
+                    .finish();
+                Ok(())
+            }
+        }
+
+        pub struct VariantAttributeArgs {
+            pub label_id: u32,
+            pub value_id: u32,
+        }
+
+        impl<'a> Default for VariantAttributeArgs {
+            #[inline]
+            fn default() -> Self {
+                VariantAttributeArgs {
+                    label_id: 0,
+                    value_id: 0,
+                }
+            }
+        }
+
+        pub struct VariantAttributeBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+            fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+            start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+        }
+
+        impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> VariantAttributeBuilder<'a, 'b, A> {
+            #[inline]
+            pub fn add_label_id(&mut self, label_id: u32) {
+                self.fbb_.push_slot::<u32>(VariantAttribute::VT_LABEL_ID, label_id, 0);
+            }
+
+            #[inline]
+            pub fn add_value_id(&mut self, value_id: u32) {
+                self.fbb_.push_slot::<u32>(VariantAttribute::VT_VALUE_ID, value_id, 0);
+            }
+
+            #[inline]
+            pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> VariantAttributeBuilder<'a, 'b, A> {
+                let start = _fbb.start_table();
+                VariantAttributeBuilder {
+                    fbb_: _fbb,
+                    start_: start,
+                }
+            }
+
+            #[inline]
+            pub fn finish(self) -> ::flatbuffers::WIPOffset<VariantAttribute<'a>> {
+                let o = self.fbb_.end_table(self.start_);
+                ::flatbuffers::WIPOffset::new(o.value())
+            }
+        }
+
+        impl ::core::fmt::Debug for VariantAttribute<'_> {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                let mut ds = f.debug_struct("VariantAttribute");
+                ds.field("label_id", &self.label_id());
+                ds.field("value_id", &self.value_id());
+                ds.finish()
+            }
+        }
+
+        #[non_exhaustive]
+        #[derive(Debug, Clone, PartialEq)]
+        pub struct VariantAttributeT {
+            pub label_id: u32,
+            pub value_id: u32,
+        }
+
+        impl Default for VariantAttributeT {
+            fn default() -> Self {
+                Self {
+                    label_id: 0,
+                    value_id: 0,
+                }
+            }
+        }
+
+        impl VariantAttributeT {
+            pub fn pack<'b, A: ::flatbuffers::Allocator + 'b>(
+                &self,
+                _fbb: &mut ::flatbuffers::FlatBufferBuilder<'b, A>
+            ) -> ::flatbuffers::WIPOffset<VariantAttribute<'b>> {
+                let label_id = self.label_id;
+                let value_id = self.value_id;
+                VariantAttribute::create(_fbb, &VariantAttributeArgs{
+                    label_id,
+                    value_id,
+                })
+            }
+        }
+
         pub enum EcuVariantOffset {}
 
         #[derive(Copy, Clone, PartialEq)]
@@ -7730,6 +7891,7 @@ pub mod diag {
             pub const VT_FLASH_SESSIONS: ::flatbuffers::VOffsetT = 20;
             pub const VT_LAYOUTS: ::flatbuffers::VOffsetT = 22;
             pub const VT_MONITOR_SETS: ::flatbuffers::VOffsetT = 24;
+            pub const VT_ATTRIBUTES: ::flatbuffers::VOffsetT = 26;
 
             #[inline]
             pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -7742,6 +7904,7 @@ pub mod diag {
                 args: &'args EcuVariantArgs<'args>
             ) -> ::flatbuffers::WIPOffset<EcuVariant<'bldr>> {
                 let mut builder = EcuVariantBuilder::new(_fbb);
+                if let Some(x) = args.attributes { builder.add_attributes(x); }
                 if let Some(x) = args.monitor_sets { builder.add_monitor_sets(x); }
                 if let Some(x) = args.layouts { builder.add_layouts(x); }
                 if let Some(x) = args.flash_sessions { builder.add_flash_sessions(x); }
@@ -7788,6 +7951,9 @@ pub mod diag {
                 let monitor_sets = self.monitor_sets().map(|x| {
                     x.iter().map(|t| t.unpack()).collect()
                 });
+                let attributes = self.attributes().map(|x| {
+                    x.iter().map(|t| t.unpack()).collect()
+                });
                 EcuVariantT {
                     id,
                     short_name,
@@ -7800,6 +7966,7 @@ pub mod diag {
                     flash_sessions,
                     layouts,
                     monitor_sets,
+                    attributes,
                 }
             }
 
@@ -7890,6 +8057,14 @@ pub mod diag {
                 // which contains a valid value in this slot
                 unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<MonitorSet>>>>(EcuVariant::VT_MONITOR_SETS, None)}
             }
+
+            #[inline]
+            pub fn attributes(&self) -> Option<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<VariantAttribute<'a>>>> {
+                // Safety:
+                // Created from valid Table for this object
+                // which contains a valid value in this slot
+                unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<VariantAttribute>>>>(EcuVariant::VT_ATTRIBUTES, None)}
+            }
         }
 
         impl ::flatbuffers::Verifiable for EcuVariant<'_> {
@@ -7909,6 +8084,7 @@ pub mod diag {
                     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<FlashSession>>>>("flash_sessions", Self::VT_FLASH_SESSIONS, false)?
                     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<Layout>>>>("layouts", Self::VT_LAYOUTS, false)?
                     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<MonitorSet>>>>("monitor_sets", Self::VT_MONITOR_SETS, false)?
+                    .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<VariantAttribute>>>>("attributes", Self::VT_ATTRIBUTES, false)?
                     .finish();
                 Ok(())
             }
@@ -7926,6 +8102,7 @@ pub mod diag {
             pub flash_sessions: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<FlashSession<'a>>>>>,
             pub layouts: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<Layout<'a>>>>>,
             pub monitor_sets: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<MonitorSet<'a>>>>>,
+            pub attributes: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<VariantAttribute<'a>>>>>,
         }
 
         impl<'a> Default for EcuVariantArgs<'a> {
@@ -7943,6 +8120,7 @@ pub mod diag {
                     flash_sessions: None,
                     layouts: None,
                     monitor_sets: None,
+                    attributes: None,
                 }
             }
         }
@@ -8009,6 +8187,11 @@ pub mod diag {
             }
 
             #[inline]
+            pub fn add_attributes(&mut self, attributes: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , ::flatbuffers::ForwardsUOffset<VariantAttribute<'b >>>>) {
+                self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(EcuVariant::VT_ATTRIBUTES, attributes);
+            }
+
+            #[inline]
             pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> EcuVariantBuilder<'a, 'b, A> {
                 let start = _fbb.start_table();
                 EcuVariantBuilder {
@@ -8038,6 +8221,7 @@ pub mod diag {
                 ds.field("flash_sessions", &self.flash_sessions());
                 ds.field("layouts", &self.layouts());
                 ds.field("monitor_sets", &self.monitor_sets());
+                ds.field("attributes", &self.attributes());
                 ds.finish()
             }
         }
@@ -8056,6 +8240,7 @@ pub mod diag {
             pub flash_sessions: Option<alloc::vec::Vec<FlashSessionT>>,
             pub layouts: Option<alloc::vec::Vec<LayoutT>>,
             pub monitor_sets: Option<alloc::vec::Vec<MonitorSetT>>,
+            pub attributes: Option<alloc::vec::Vec<VariantAttributeT>>,
         }
 
         impl Default for EcuVariantT {
@@ -8072,6 +8257,7 @@ pub mod diag {
                     flash_sessions: None,
                     layouts: None,
                     monitor_sets: None,
+                    attributes: None,
                 }
             }
         }
@@ -8112,6 +8298,9 @@ pub mod diag {
                 let monitor_sets = self.monitor_sets.as_ref().map(|x|{
                     let w: alloc::vec::Vec<_> = x.iter().map(|t| t.pack(_fbb)).collect();_fbb.create_vector(&w)
                 });
+                let attributes = self.attributes.as_ref().map(|x|{
+                    let w: alloc::vec::Vec<_> = x.iter().map(|t| t.pack(_fbb)).collect();_fbb.create_vector(&w)
+                });
                 EcuVariant::create(_fbb, &EcuVariantArgs{
                     id,
                     short_name,
@@ -8124,6 +8313,7 @@ pub mod diag {
                     flash_sessions,
                     layouts,
                     monitor_sets,
+                    attributes,
                 })
             }
         }

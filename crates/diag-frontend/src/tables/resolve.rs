@@ -135,22 +135,41 @@ impl<'a> Resolver<'a> {
         }
         let mut variants = Variants::new();
         for name in scope {
-            match self.variant_index.get(name.as_str()) {
-                Some(&i) => {
+            match self.variant_named(file, line, "variants", name) {
+                Some(i) => {
                     variants.insert(i);
                 }
                 None => {
                     self.partial.insert((file, line));
-                    self.unknown(
-                        file,
-                        line,
-                        "variants",
-                        format!("no variant named {name} in variants.csv"),
-                    );
                 }
             }
         }
         variants
+    }
+
+    /// The index in `variants.csv` of the variant a cell names; an unknown name is reported.
+    fn variant_named(&mut self, file: &str, line: Line, column: &str, name: &str) -> Option<usize> {
+        let variant = self.variant_index.get(name).copied();
+        if variant.is_none() {
+            self.unknown(
+                file,
+                line,
+                column,
+                format!("no variant named {name} in variants.csv"),
+            );
+        }
+        variant
+    }
+
+    /// A variant attribute names its variant, and its label and value are texts (4.17).
+    fn variant_attributes(&mut self, texts: &HashSet<String>) {
+        let t = self.t;
+        for row in &t.variant_attributes {
+            let file = "variant_attributes.csv";
+            self.variant_named(file, row.line, "variant", &row.variant);
+            self.text(file, row.line, "label", Some(&row.label), texts);
+            self.text(file, row.line, "value", Some(&row.value), texts);
+        }
     }
 
     fn run(mut self) -> Vec<VariantRows> {
@@ -225,6 +244,7 @@ impl<'a> Resolver<'a> {
         self.application_layers();
         self.comparams(&comparams, &protocols);
         self.variant_patterns(&service_map, &conversions);
+        self.variant_attributes(&texts);
         self.nrcs(&nrcs, &service_map, &texts);
         self.conversions(&texts);
         self.conversion_scales(&conversions, &texts);
@@ -635,15 +655,8 @@ impl<'a> Resolver<'a> {
         let t = self.t;
         for row in &t.variant_patterns {
             // Each column is checked on its own, so an unknown variant hides no other error.
-            let variant = self.variant_index.get(row.variant.as_str()).copied();
-            if variant.is_none() {
-                self.unknown(
-                    "variant_patterns.csv",
-                    row.line,
-                    "variant",
-                    format!("no variant named {} in variants.csv", row.variant),
-                );
-            }
+            let variant =
+                self.variant_named("variant_patterns.csv", row.line, "variant", &row.variant);
             let Some(service) = services.get(&row.service) else {
                 self.unknown(
                     "variant_patterns.csv",

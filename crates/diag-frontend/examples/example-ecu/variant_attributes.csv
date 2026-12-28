@@ -1,0 +1,3 @@
+variant,label,value
+exampleEcuV1,variant.transmission,transmission.manual
+exampleEcuV2,variant.transmission,transmission.automatic

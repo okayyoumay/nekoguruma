@@ -54,8 +54,9 @@ pub use generated::diag::ir::{
     SelectBuilder, SelectCase, SelectCaseArgs, SelectCaseBuilder, SelectCaseOffset, SelectCaseT,
     SelectOffset, SelectT, Service, ServiceArgs, ServiceBuilder, ServiceOffset, ServiceT, Shape,
     ShapeT, ShapeUnionTableOffset, Termination, TextEntry, TextEntryArgs, TextEntryBuilder,
-    TextEntryOffset, TextEntryT, VariantPattern, VariantPatternArgs, VariantPatternBuilder,
-    VariantPatternOffset, VariantPatternT,
+    TextEntryOffset, TextEntryT, VariantAttribute, VariantAttributeArgs, VariantAttributeBuilder,
+    VariantAttributeOffset, VariantAttributeT, VariantPattern, VariantPatternArgs,
+    VariantPatternBuilder, VariantPatternOffset, VariantPatternT,
 };
 use generated::diag::ir::{
     ecu_document_buffer_has_identifier, finish_ecu_document_buffer, root_as_ecu_document_with_opts,

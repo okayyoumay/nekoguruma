@@ -616,6 +616,9 @@ Shared Rust crate that provides the startup template for all gRPC services. Hand
 **Vehicle definition** (ADR-326)  
 An L3 definition that describes a vehicle as a whole, modelled on ODX's vehicle information specification (ISO 22901-1 (2008) 7.3.10): identification values (OEM, vehicle model, model year, vehicle type) with the rules that match them against the VIN or values read from the vehicle, and a topology of ECU entries, each a role name, the ECU definitions that may fill it (alternatives), whether it is optional and the gateway it is reached through. The server and the UI use it; agents fetch none and see vehicle definitions only through identification plans (ADR-327, design 8.8.2).
 
+**Variant attribute** (design 8.2.2, ADR-327 item 7)  
+A label and a value that an ECU variant carries for the operator only, such as transmission: manual. Both are message text ids. When more than one variant of an ECU definition matches, the operator chooses one by its attributes; identification and ECU communication never read them. `variant_attributes.csv` declares them (`crates/diag-frontend/docs/csv-tables.md`), and the IR holds them as `EcuVariant.attributes`.
+
 **Vehicle lock (server)** (design 8.8, ADR-480)  
 The server's row in `vehicle_locks`, one per tenant and VIN, taken by `POST /api/v1/jobs` for a job that names a VIN and deleted by the job's own end, whether the server writes it (a refused instruction, a retired key, an instruction too large to send, a job past its start deadline) or the agent reports it (design 5.6, ADR-481). While another job holds it, a request for the same VIN is refused with 409 `VEHICLE_LOCKED`; it expires by itself an allowance after the job's start deadline (10 minutes for acquisition, 30 for a configuration write). It is not the agent's per-vehicle lock, which is a device-local file lock in one of 4096 bucket files and does not work across devices, and it does not cover a job with no VIN.
 

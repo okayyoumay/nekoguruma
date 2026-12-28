@@ -69,7 +69,8 @@ use crate::declaration::{EcuVariant, Shape};
 /// 23: `Program` gained `actuator_test` (ADR-558); a program of version 22 does not decode.
 /// 24: `Service` gained `control_time_limit_millis` (ADR-574); a document of version 23 would
 /// read every IO control service without its time limit.
-pub const IR_SCHEMA_VERSION: u32 = 24;
+/// 25: `EcuVariant` gained `attributes`; a document of version 24 has none.
+pub const IR_SCHEMA_VERSION: u32 = 25;
 
 /// The step budget of one run of a procedure, shared by the agent's default job limit and the
 /// conversion's dry run (ADR-391), so a procedure the conversion accepts does not run out of

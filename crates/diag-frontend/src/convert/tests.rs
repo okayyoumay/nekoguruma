@@ -176,7 +176,10 @@ fn the_catalogs_are_sorted_by_id() {
     );
     let converted = convert(files);
     let ids: Vec<u32> = converted.texts.iter().map(|e| e.id).collect();
-    assert_eq!(ids, [1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 20, 21]);
+    assert_eq!(
+        ids,
+        [1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 20, 21, 30, 31, 32]
+    );
     assert_eq!(
         (converted.texts[0].id, converted.texts[0].text.as_str()),
         (1, "Default session")
@@ -2204,4 +2207,79 @@ fn select_case_limits_are_stored_bit_for_bit_in_int64() {
     assert_eq!(int64_bits(i128::from(i64::MAX)), i64::MAX);
     assert_eq!(int64_bits(1 << 63), i64::MIN);
     assert_eq!(int64_bits(i128::from(u64::MAX)), -1);
+}
+
+/// Each document's attributes as (label text, value text), in the document's order.
+fn attribute_texts(converted: &Converted) -> Vec<(String, Vec<(String, String)>)> {
+    let text = |id: u32| {
+        converted
+            .texts
+            .iter()
+            .find(|entry| entry.id == id)
+            .unwrap_or_else(|| panic!("text {id} is in the catalog"))
+            .text
+            .clone()
+    };
+    converted
+        .documents
+        .iter()
+        .map(|document| {
+            let loaded = load_ecu_document(&document.bytes).expect("loads");
+            let attributes = loaded.variant().and_then(|v| v.attributes());
+            let attributes = attributes
+                .into_iter()
+                .flatten()
+                .map(|a| (text(a.label_id()), text(a.value_id())))
+                .collect();
+            (document.name.clone(), attributes)
+        })
+        .collect()
+}
+
+fn owned(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|&(label, value)| (label.to_owned(), value.to_owned()))
+        .collect()
+}
+
+#[test]
+fn each_variants_document_carries_its_own_attributes() {
+    assert_eq!(
+        attribute_texts(&convert(example())),
+        [
+            (
+                "exampleEcuV1".to_owned(),
+                owned(&[("Transmission", "Manual")])
+            ),
+            (
+                "exampleEcuV2".to_owned(),
+                owned(&[("Transmission", "Automatic")])
+            ),
+        ]
+    );
+}
+
+#[test]
+fn attributes_keep_the_files_order_and_a_variant_may_have_none() {
+    let files = with(
+        example(),
+        "variant_attributes.csv",
+        "variant,label,value\n\
+         exampleEcuV2,variant.transmission,transmission.automatic\n\
+         exampleEcuV2,session.default,session.extended\n",
+    );
+    assert_eq!(
+        attribute_texts(&convert(files)),
+        [
+            ("exampleEcuV1".to_owned(), Vec::new()),
+            (
+                "exampleEcuV2".to_owned(),
+                owned(&[
+                    ("Transmission", "Automatic"),
+                    ("Default session", "Extended session"),
+                ])
+            ),
+        ]
+    );
 }

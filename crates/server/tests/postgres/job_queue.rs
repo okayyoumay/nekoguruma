@@ -916,9 +916,9 @@ async fn the_take_leaves_out_the_jobs_that_are_in_flight_in_the_process() {
     u.finish().await;
 }
 
-// The sweep's outstanding-mark clause
+// ADR-591: the sweep ends only a job that was never put on a connection.
 #[tokio::test]
-async fn the_sweep_leaves_a_job_with_an_outstanding_mark_and_ends_one_whose_mark_expired() {
+async fn the_sweep_leaves_a_job_that_was_put_on_a_connection_whether_or_not_its_mark_expired() {
     let u = up(LONG).await;
     let (other_id, _) = second_agent(&u).await;
     let stale = "0".repeat(64);
@@ -950,10 +950,7 @@ async fn the_sweep_leaves_a_job_with_an_outstanding_mark_and_ends_one_whose_mark
         .unwrap();
     // One statement ends the stale rows, so the unmarked one shows that the pass ran.
     until_row(&u.w, &unmarked, RETIRED).await;
-    assert_eq!(
-        row(&u.w, &expired).await,
-        "failed|1|true|false|instructionKeyRetired|the instruction was signed by a key that is no longer active|true"
-    );
+    assert_eq!(row(&u.w, &expired).await, SENT);
     assert_eq!(row(&u.w, &outstanding).await, SENT);
     u.finish().await;
 }
@@ -1306,6 +1303,164 @@ async fn a_rejection_frees_the_vehicle_lock_of_the_job_it_ends() {
     .await;
     assert_eq!(holders(&u.w).await, "");
     u.finish().await;
+}
+
+// ADR-591: a job whose send was never acknowledged may be held by its agent. The sweep of its
+// retired key leaves it with its lock, it is not sent again, and the agent's `reconcile` ends it
+// only if it does not name it.
+#[tokio::test]
+async fn a_sent_job_of_a_retired_key_is_ended_only_by_a_reconcile_that_does_not_name_it() {
+    let (log, _guard) = capture();
+    let u = up(LONG).await;
+    let t = token(&u).await;
+    let (other_id, _) = second_agent(&u).await;
+    let gone = add_job(&u.w, &u.id, 1, b"gone").await;
+    let listed = add_job(&u.w, &u.id, 2, b"listed").await;
+    let cancelled = add_job(&u.w, &u.id, 3, b"cancelled").await;
+    hold_lock(&u.w, &gone, LOCK_VIN).await;
+    hold_lock(&u.w, &listed, "WVWZZZ1JZXW000001").await;
+    let mut client = open(u.s.addr, &t).await;
+    for _ in 0..3 {
+        command(&mut client).await;
+    }
+    for job in [&gone, &listed, &cancelled] {
+        until_row(&u.w, job, SENT).await;
+    }
+    // The connection drops with every delivery unanswered: the queue releases the marks.
+    drop(client);
+    let released = "received|1|false|false|||false";
+    for job in [&gone, &listed, &cancelled] {
+        until_row(&u.w, job, released).await;
+    }
+    sqlx::query(
+        "UPDATE jobs SET cancel_requested_at = now(), cancel_requested_by = operator_id \
+         WHERE id = $1::uuid",
+    )
+    .bind(&cancelled)
+    .execute(&u.w.pool)
+    .await
+    .unwrap();
+    // A job never sent, of an agent that is away, shows that the sweep ran.
+    let unsent = add_job(&u.w, &other_id, 4, b"unsent").await;
+    sqlx::query("UPDATE jobs SET signing_key_id = $1 WHERE id = ANY($2::uuid[])")
+        .bind("0".repeat(64))
+        .bind(vec![
+            gone.clone(),
+            listed.clone(),
+            cancelled.clone(),
+            unsent.clone(),
+        ])
+        .execute(&u.w.pool)
+        .await
+        .unwrap();
+    until_row(&u.w, &unsent, RETIRED).await;
+    for job in [&gone, &listed, &cancelled] {
+        assert_eq!(row(&u.w, job).await, released);
+    }
+    let mut both = [gone.clone(), listed.clone()];
+    both.sort();
+    assert_eq!(holders(&u.w).await, both.join(","));
+
+    let mut client = open(u.s.addr, &t).await;
+    quiet_for(&mut client, 200).await;
+    client
+        .send(Message::Text(
+            format!(r#"{{"type":"reconcile","heldJobs":["{listed}"]}}"#).into(),
+        ))
+        .await
+        .unwrap();
+
+    // One statement ends every job the reconcile ends.
+    until_row(
+        &u.w,
+        &gone,
+        "failed|1|false|false|instructionKeyRetired|the instruction was signed by a key that is no longer active|true",
+    )
+    .await;
+    assert_eq!(row(&u.w, &listed).await, released);
+    assert_eq!(
+        row(&u.w, &cancelled).await,
+        "cancelled|1|false|false|||true"
+    );
+    assert_eq!(holders(&u.w).await, listed);
+    // The key's end has a line of its own.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = log.text();
+        if text
+            .lines()
+            .any(|line| line.contains("key was retired") && line.contains(&gone))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{text}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    u.finish().await;
+}
+
+/// `state|failure code|finished` of the job.
+async fn end_of(w: &World, job: &str) -> String {
+    w.sql(&format!(
+        "SELECT concat_ws('|', state, coalesce(failure_code, '-'), (finished_at IS NOT NULL)::text) \
+         FROM jobs WHERE id = '{job}'"
+    ))
+    .await
+}
+
+// ADR-591: a `reconcile` leaves an unlisted job of an old key whose latest mark is after the
+// connection began, and every one while no key is active; a delivered one it ends as not held,
+// whatever its key.
+#[tokio::test]
+async fn a_reconcile_judges_a_retired_key_only_by_an_earlier_mark_and_an_active_key() {
+    for no_active_key in [false, true] {
+        let u = up(LONG).await;
+        let sent = add_job(&u.w, &u.id, 1, b"sent").await;
+        let later = add_job(&u.w, &u.id, 2, b"later").await;
+        let delivered = add_job(&u.w, &u.id, 3, b"delivered").await;
+        // One statement each, so that no pass delivers or sweeps a row half made.
+        for (job, marked_at, delivered_at) in [
+            (&sent, "now()", "NULL"),
+            (&later, "now() + interval '1 hour'", "NULL"),
+            (&delivered, "now()", "now()"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE jobs SET delivery_attempts = 1, delivery_marked_at = {marked_at}, \
+                         delivered_at = {delivered_at}, signing_key_id = repeat('0', 64) \
+                     WHERE id = '{job}'"
+            )))
+            .execute(&u.w.pool)
+            .await
+            .unwrap();
+        }
+        if no_active_key {
+            u.w.pg
+                .execute("UPDATE instruction_keys SET retired_at = now()")
+                .await;
+        }
+
+        let mut client = open(u.s.addr, &token(&u).await).await;
+        client.send(dropped_message()).await.unwrap();
+
+        // One statement ends every job the reconcile ends, so the delivered job shows that all
+        // were judged.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !end_of(&u.w, &delivered)
+            .await
+            .ends_with("|notHeldByAgent|true")
+        {
+            assert!(Instant::now() < deadline, "the reconcile ended nothing");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let sent_end = if no_active_key {
+            "received|-|false"
+        } else {
+            "failed|instructionKeyRetired|true"
+        };
+        assert_eq!(end_of(&u.w, &sent).await, sent_end, "{no_active_key}");
+        assert_eq!(end_of(&u.w, &later).await, "received|-|false");
+        u.finish().await;
+    }
 }
 
 // V15: the sweep of a retired key frees the lock, and the other jobs' locks stay.

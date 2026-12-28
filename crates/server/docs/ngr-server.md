@@ -316,7 +316,9 @@ deployment, or a restart with another file, from signing under two identities.
   the file; such a signer must cache its public key, because `seal` asks for it on every call.
 
 **Resetting the key** (a new key; every agent must then register again, and jobs signed under the
-old key are not delivered): stop the server; in the database, set `retired_at = now()` on the row
+old key are not delivered; those never sent fail with `instructionKeyRetired` at the next pass, and
+those sent and never acknowledged, which no agent of the old registration can reconcile any more, at
+their start deadline through the expiry task, ADR-591): stop the server; in the database, set `retired_at = now()` on the row
 of `instruction_keys` where it is null; remove the key file; start the server, which creates a new
 key and records it. Also remove any `.instruction-key-*.tmp` beside the key file: a crash between
 the link and the removal of the temporary file leaves a second link to the key. A file restored over a retired row is refused ("only a retired record"). A
@@ -1534,8 +1536,8 @@ connection with hyper's `with_upgrades()`.
   second lease; `Server::bind` leaves it off, and a test turns it on with `with_job_queue`), and
   the only consumer of the hub's inbox. Each iteration takes the connection snapshot, drains the
   inbox, settles what it holds and releases the deliveries of connections that are no longer
-  current, then, on a tick, runs a pass: one transaction that ends the jobs of a retired key
-  (`failed`, `instructionKeyRetired`), takes the `received` rows of the connected, unrevoked
+  current, then, on a tick, runs a pass: one transaction that ends the jobs of a retired key for which no frame was ever queued
+  (`delivery_attempts = 0`; `failed`, `instructionKeyRetired`; a sent one is left to a `reconcile`, ADR-591), takes the `received` rows of the connected, unrevoked
   agents that its connection's capabilities report allows (above) `FOR UPDATE SKIP LOCKED`, reserves a place for each stored instruction (base64 of the stored bytes) on the queue of
   that connection (`Hub::reserve_job_command_on`), marks the reserved rows (`delivery_attempts`,
   and `delivery_sent_at` and `delivery_marked_at` as the time of the mark statement, which the
@@ -1587,7 +1589,8 @@ connection with hyper's `with_upgrades()`.
   both with `failure_code = 'notHeldByAgent'`, which makes the end final. It also ends, as
   `cancelled` with no failure code, a `received` job with a recorded cancel and no `delivered_at`
   whose `delivery_marked_at` is before the connection's start and that `heldJobs` does not name
-  (ADR-569). The job's own vehicle lock is deleted in the same statement. Each ended job is one log line: `info` for a `cancelled` end, `warn` for the others. A failed write
+  (ADR-569), and, on the same conditions, ends one whose key is not the active one `failed` with
+  `instructionKeyRetired` and the pass's detail (ADR-591; a recorded cancel decides when both hold). The job's own vehicle lock is deleted in the same statement. Each ended job is one log line: `info` for a `cancelled` end, `warn` for the others. A failed write
   keeps the message for the next tick. The connection's start is the database's time of the
   connect stamp, which the hub keeps with the connection (`Hub::connected_since`); a
   `reconcile` whose connection is no longer current, or whose stamp failed, ends nothing. The numbered `agentEvent`s are split out of the buffered messages before the

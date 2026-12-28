@@ -299,8 +299,9 @@ reconciliation targets on reconnection without scanning all jobs (15.1).
 `delivery_attempts`, `delivery_sent_at` and `delivered_at` (migration 0007, ADR-476) say how often
 the stored instruction was put on a connection, when the latest mark was made and when the agent
 acknowledged one. `delivery_marked_at` (migration 0023, ADR-569) holds the time of the latest mark as
-`delivery_sent_at` does, and no release clears it: a `reconcile` ends a cancelled job that was never
-acknowledged only where it is before the connection began. Rows released before the migration keep
+`delivery_sent_at` does, and no release clears it: a `reconcile` ends a cancelled job, or one of a retired key (ADR-591), that was never
+acknowledged only where it is before the connection began. The retired-key sweep ends only a job
+with `delivery_attempts = 0`. Rows released before the migration keep
 NULL and are never ended that way. A job is `received` until the agent reports a state, whatever its delivery.
 The server's queue takes a job with `FOR UPDATE SKIP LOCKED`, joined to its agent (not revoked),
 takes a place for its frame on the connection, marks it, and queues the frame only after that
@@ -371,7 +372,7 @@ passed, and a job that a report reopens after the expiry task ended it takes its
 `run_until` as `expires_at` (ADR-520 items 5 and 6). A row whose `expires_at` has passed is
 replaced by the next take for the VIN; no sweeper deletes expired rows. The job's end deletes its own row, whether the server writes it (the delivery queue's ends, ADR-480, and the
 expiry of a job past its start deadline, ADR-487, the cancel of a job it never sent, ADR-568, and the
-end of a job a `reconcile` no longer names, ADR-520 and ADR-569) or the agent reports it (ADR-481); a reopened needsOnSiteRecovery job holds no row, and a reopened deadline end holds one only when no other job's unexpired row holds the VIN. A new job
+end of a job a `reconcile` no longer names, ADR-520, ADR-569 and ADR-591) or the agent reports it (ADR-481); a reopened needsOnSiteRecovery job holds no row, and a reopened deadline end holds one only when no other job's unexpired row holds the VIN. A new job
 kind that the route creates needs a `confirmation_defaults` row from a migration and its
 `Kind::lock_secs` arm.
 The columns hold no foreign keys and a stale row keeps its VIN until a take replaces it.

@@ -307,6 +307,35 @@ pub fn check_program(
     Ok(())
 }
 
+/// Why an offline kit cannot carry a procedure that the read-only policy lets through
+/// (design 5.7.2, ADR-593).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KitBar {
+    /// It holds an HMI or record instruction, which only the server relays (ADR-340).
+    NeedsServer,
+    /// Its author declares it an actuator test, which never starts offline (ADR-558, ADR-576).
+    ActuatorTest,
+}
+
+/// The offline kit's own rules for a procedure, on top of [`check_program`] under
+/// [`Permission::ReadOnly`]. They are not part of that check, since a job the server delivers may
+/// do both.
+pub(crate) fn check_kit_program(program: &Program) -> Result<(), KitBar> {
+    let needs_server = program.code.iter().any(|op| {
+        matches!(
+            op,
+            Op::HmiRequest { .. } | Op::HmiRequestFromStack { .. } | Op::RecordInput { .. }
+        )
+    });
+    if needs_server {
+        Err(KitBar::NeedsServer)
+    } else if program.actuator_test {
+        Err(KitBar::ActuatorTest)
+    } else {
+        Ok(())
+    }
+}
+
 /// Whether the program sends anything a read-only job may not (ADR-257), so it needs the
 /// reprogramming slot. `variant` is as for [`check_program`].
 pub fn writes(program: &Program, variant: Option<&EcuVariant<'_>>) -> bool {

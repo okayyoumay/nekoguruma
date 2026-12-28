@@ -54,6 +54,7 @@ use crate::inputs::{
 use crate::instruction::VerifiedInstruction;
 use crate::journal::Vin;
 use crate::link::{BUS_TYPE_DWCAN, CloseEvidence, LinkConfig};
+use crate::oplog::LogSafe;
 use crate::policy::{ApplicationLayer, PRESENCE_REQUEST};
 use crate::runner::{
     Begin, CancelOnDrop, FirstStep, GuardSlot, JobError, JobLimits, JobLink, LinkRefused,
@@ -146,6 +147,40 @@ pub enum PlanRefused {
         functional_id: u32,
         why: &'static str,
     },
+}
+
+/// The variant's name with the services, fields and identifiers it names: no document hash, no
+/// text of the plan or of a document.
+impl LogSafe for PlanRefused {
+    fn log_text(&self) -> String {
+        match self {
+            PlanRefused::Plan(_) => "Plan".to_owned(),
+            PlanRefused::InstructionNamesNoPlan => "InstructionNamesNoPlan".to_owned(),
+            PlanRefused::PlanHashMismatch => "PlanHashMismatch".to_owned(),
+            PlanRefused::InstructionNotIdentify => "InstructionNotIdentify".to_owned(),
+            PlanRefused::MissingDocument(_) => "MissingDocument".to_owned(),
+            PlanRefused::HashMismatch { .. } => "HashMismatch".to_owned(),
+            PlanRefused::BadDocument { .. } => "BadDocument".to_owned(),
+            PlanRefused::NotReadOnly { service, .. } => format!("NotReadOnly service {service}"),
+            PlanRefused::UnknownField { service, field, .. } => {
+                format!("UnknownField service {service} field {field}")
+            }
+            PlanRefused::ComParamsDiffer { .. } => "ComParamsDiffer".to_owned(),
+            PlanRefused::BaudRatesDiffer { .. } => "BaudRatesDiffer".to_owned(),
+            PlanRefused::VinSource { service, field, .. } => {
+                format!("VinSource service {service} field {field}")
+            }
+            PlanRefused::IdentificationRequest { service, .. } => {
+                format!("IdentificationRequest service {service}")
+            }
+            PlanRefused::FieldSource { service, field, .. } => {
+                format!("FieldSource service {service} field {field}")
+            }
+            PlanRefused::BadFunctionalId { functional_id, .. } => {
+                format!("BadFunctionalId identifier {functional_id}")
+            }
+        }
+    }
 }
 
 /// The bus a link is on: the resource the agent resolves for it (protocol short name and bus
@@ -342,8 +377,10 @@ impl PlanSource for NoPlans {
 /// plan hash names: the instruction's signature covers that hash, so the check is that the
 /// SHA-256 of `plan_bytes` equals it (design 8.8.2, ADR-461 Decision item 13). An instruction
 /// of another job kind, one with no plan hash, or a plan that hashes differently, is refused
-/// here, before anything opens or is written. With `None` (`ngr-agent identify`, ADR-398) an unsigned plan is
-/// accepted as a development path.
+/// here, before anything opens or is written. With `None` the plan is checked against no
+/// instruction: `ngr-agent identify` accepts an unsigned plan so, as a development path (ADR-398),
+/// and the offline kit's judgement compares the plan's SHA-256 with the kit's plan hash itself
+/// before it calls (ADR-593).
 pub fn load_plan(
     plan_bytes: &[u8],
     supplied: &[(Sha256, Vec<u8>)],
@@ -391,6 +428,13 @@ pub fn load_plan(
 }
 
 impl LoadedPlan {
+    /// The documents the plan names, each with its hash.
+    pub(crate) fn documents(&self) -> impl Iterator<Item = (&Sha256, &JobDocument)> {
+        self.documents
+            .iter()
+            .map(|(hash, document)| (hash, document))
+    }
+
     /// The hashes of the documents the plan names, which [`load_plan`] found among those
     /// supplied.
     pub fn document_hashes(&self) -> Vec<Sha256> {
@@ -3799,7 +3843,7 @@ fn is_path_loss(refused: &LinkRefused) -> bool {
 mod run_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use diag_ir::IR_SCHEMA_VERSION;
     use diag_ir::declaration::{
         ComParamT, CompuLinearT, CompuT, EcuDocumentT, EcuVariantT, FieldT, Placement, ProtocolT,
@@ -3815,7 +3859,7 @@ mod tests {
     /// A document of one variant: service 1 reads a DID (request SID 0x22) with field 1, a
     /// pattern names it, and the protocol is UDS on CAN as `setup` leaves it. `did` tells
     /// documents apart.
-    pub(super) fn document(
+    pub(crate) fn document(
         did: u8,
         tx: u32,
         rx: u32,
@@ -3897,7 +3941,7 @@ mod tests {
         move |protocol| protocol.params.get_or_insert_default().push(param)
     }
 
-    fn plan(documents: &[Sha256]) -> IdentificationPlan {
+    pub(crate) fn plan(documents: &[Sha256]) -> IdentificationPlan {
         let source = Source {
             document: documents[0],
             service: 1,

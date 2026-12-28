@@ -1,7 +1,7 @@
 //! Protocol types shared by the server, agent, and worker.
 //!
 //! Design document sections: 5.1 job kinds / 5.3 handling disconnects / 9.5 capabilities /
-//! 11.1 job instructions / 5.2 control channel messages (ADR-466) / 6.4 answer proof header names (ADR-504)
+//! 11.1 job instructions / 5.7.2 offline kit / 5.2 control channel messages (ADR-466) / 6.4 answer proof header names (ADR-504)
 //!
 //! These types are also used for worker IPC, so only fixed-width types are used.
 //! `usize` / `isize` / `c_long` must not appear in public types (7.4).
@@ -34,6 +34,11 @@ mod instruction;
 pub use instruction::{
     INSTRUCTION_VERSION, InstructionError, InstructionRejectReason, JOB_ID_LEN, JobInstruction,
     MAX_ARTIFACT_BYTES, MAX_DOCUMENT_BYTES, MAX_INSTRUCTION_LEN, MAX_STRING_LEN, is_canonical_uuid,
+};
+mod offline_kit;
+pub use offline_kit::{
+    MAX_KIT_RUNS, MAX_KIT_VALIDITY_SECS, MAX_OFFLINE_KIT_LEN, OFFLINE_KIT_VERSION, OfflineKit,
+    OfflineKitError,
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;

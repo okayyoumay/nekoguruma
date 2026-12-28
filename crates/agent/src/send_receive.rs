@@ -297,6 +297,14 @@ pub(crate) mod tests {
         protocols: Vec<diag_ir::declaration::ProtocolT>,
         procedure: Option<&diag_ir::Program>,
     ) -> JobDocument {
+        JobDocument::new(document_bytes(protocols, procedure)).expect("the document loads")
+    }
+
+    /// The encoded form of [`document_with_protocols`].
+    pub(crate) fn document_bytes(
+        protocols: Vec<diag_ir::declaration::ProtocolT>,
+        procedure: Option<&diag_ir::Program>,
+    ) -> Vec<u8> {
         let service = |id, sid: u8, prefix: Vec<u8>| {
             let mut service = ServiceT::default();
             service.id = id;
@@ -337,7 +345,7 @@ pub(crate) mod tests {
         document.source_digest = Some("00".into());
         document.variant = Some(Box::new(variant));
         document.procedure = procedure.map(|p| postcard::to_allocvec(p).unwrap());
-        JobDocument::new(encode_ecu_document(&document)).expect("the document loads")
+        encode_ecu_document(&document)
     }
 
     /// [`document_with`] with one UDS protocol and no procedure.

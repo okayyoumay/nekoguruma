@@ -18,7 +18,8 @@ A run start is also a record that carries a VM state. Suppose a job is interrupt
 ## Consequences
 
 - A job interrupted inside a section, then resumed and interrupted again before the resumed run recorded a step, ends `needsOnSiteRecovery` when it is cancelled. A run start after a step outside any section, or after a run that got past the section's end, still ends `cancelled`.
+- The same holds where a flash plan's restart wrote the run start and nothing of the plan was reached (no transfer, no intent): a step from outside the plan whose state lies inside a section ends the cancelled job `needsOnSiteRecovery`. A reached flash plan is judged as ADR-330 item 4 says, unchanged.
 - A clean journal whose only completed state lay behind a run start now has its start deadline judged after the program loads, as ADR-568 item 9 already says for a completed state.
 - Two gaps remain:
   - **A section entered after the newest record.** A section entered after the journal's newest record, with only safe-to-repeat requests in flight, is still not seen (ADR-568's Consequences).
-  - **A rerun from the top.** A rerun that completes a step before the section leaves that step as the last completed state, outside the section, although an earlier run was left inside it.
+  - **A rerun from the top.** A rerun that records anything before the section, a checkpoint or a request written ahead and withdrawn, places the interruption outside the section, although an earlier run left the vehicle inside it.

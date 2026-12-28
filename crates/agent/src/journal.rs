@@ -528,6 +528,9 @@ pub struct JournalState {
     /// plain procedure, which they do not (the flash-plan restart reads those only). A
     /// checkpoint and a step are at the step they completed, a run start at the step count it
     /// starts at.
+    ///
+    /// Only `fold_vm_state` writes it in a way that keeps
+    /// [`JournalState::last_completed_state`] consistent.
     pub latest_checkpoint: Option<(StepRef, Vec<u8>)>,
     /// The state of the newest completed step (a checkpoint or a step with a state) while run
     /// starts hold `latest_checkpoint`; `None` otherwise, and when there is no such step. Read
@@ -1171,7 +1174,8 @@ impl JournalState {
 
     /// The VM state the newest completed step left, with that step: `latest_checkpoint`, or,
     /// where a run start replaced it, the state it replaced. A run start says where a run begins,
-    /// not that anything completed since, so it does not move where the vehicle was left.
+    /// not that anything completed since, so it does not move where the vehicle was left. A run
+    /// start's own state places nothing, even one that does not decode.
     pub fn last_completed_state(&self) -> Option<&(StepRef, Vec<u8>)> {
         if self.latest_is_run_start {
             self.completed_before_run_start.as_ref()
@@ -3414,10 +3418,17 @@ mod tests {
             );
             assert_eq!(&read(), j.state());
         }
-        j.commit_step(at(3, 4), Some(b"vm-2")).expect("step");
+        // A step without a state leaves no newer one.
+        j.commit_step(at(3, 4), None).expect("step without a state");
         assert_eq!(
             j.state().last_completed_state(),
-            Some(&(at(3, 4), b"vm-2".to_vec()))
+            Some(&(at(2, 1), b"vm-1".to_vec()))
+        );
+        assert_eq!(&read(), j.state());
+        j.commit_step(at(3, 5), Some(b"vm-2")).expect("step");
+        assert_eq!(
+            j.state().last_completed_state(),
+            Some(&(at(3, 5), b"vm-2".to_vec()))
         );
         assert_eq!(&read(), j.state());
     }

@@ -7,6 +7,7 @@ use diag_ir::{
 
 use super::on_site::{Token, actuator_test, assert_not_waiting, ran};
 use super::*;
+use crate::intake::resume::read_probe;
 use crate::outbox::Step;
 use crate::restart::OnSiteReason;
 
@@ -999,4 +1000,130 @@ async fn a_resume_cancelled_before_its_first_step_keeps_the_section_it_was_inter
         rig.events(1).await,
         vec![state("needsOnSiteRecovery", None)]
     );
+}
+
+/// A held job whose program only restarts plainly, interrupted inside a section and again right
+/// after the next run start: the resume that the cancel ends before its first step still counts
+/// the section, as the journal's own reading gives it.
+#[tokio::test(start_paused = true)]
+async fn a_resume_cancelled_before_its_first_step_reads_the_section_behind_a_run_start() {
+    let document = vin_document(Some(&sectioned_program()));
+    let spec = Spec::new(1, JobKind::Acquire, &[&document]);
+    let rig = Rig::new();
+    rig.objects.has(&document);
+    let (worker, _stop) = rig.worker();
+    let key = held_job_one(&rig);
+    let program = sectioned_program();
+    let state_at = |pc: u32, steps: u64| {
+        let mut state = Vm::new(&program).state;
+        state.pc = pc;
+        state.steps = steps;
+        postcard::to_allocvec(&state).unwrap()
+    };
+    let mut journal = Journal::create(
+        &rig.journal,
+        &key,
+        None,
+        None,
+        None,
+        &JobContent::Document([7; 32]),
+    )
+    .unwrap();
+    journal.commit_run_start(at(0, 0), &state_at(0, 0)).unwrap();
+    journal
+        .commit_checkpoint(at(1, 1), &state_at(2, 2))
+        .unwrap();
+    journal.commit_run_start(at(0, 2), &state_at(0, 2)).unwrap();
+    drop(journal);
+
+    // The mode the dequeue makes of that journal, completed with the program.
+    let probe = read_probe(&rig.journal, &key).unwrap();
+    let probed = RunMode {
+        resume: probe.exists,
+        begun: probe.begun,
+        standing: probe.standing,
+        in_section: probe.in_section,
+        deadline: None,
+        attempt: None,
+    };
+    let instruction = Arc::new(spec.sign());
+    let prepared = worker
+        .prepare_job(&instruction, &key, &probed)
+        .await
+        .unwrap_or_else(|_| panic!("the job is prepared"));
+    let refined = worker
+        .refine(&instruction, &key, &probed, &prepared)
+        .await
+        .unwrap_or_else(|_| panic!("the journal is read"));
+    let mode = refined.unwrap_or(probed);
+
+    intake_over(&rig, &worker).cancel(&job_id(1));
+    let (watched, ..) = watch_of(&worker, &key, 600);
+    let ending = worker
+        .supervise(
+            &key,
+            async {
+                Ok(ShellRun::<()> {
+                    result: Err(JobError::Cancelled),
+                    comm_log: CommLogStatus::None,
+                    worker_end: WorkerEnd::Exited,
+                })
+            },
+            watched,
+            &mode,
+            || JournalStanding::Clean,
+            |(): &()| Ok(String::new()),
+        )
+        .await;
+    worker.finish(&key, ending).await;
+    assert_eq!(
+        rig.events(1).await,
+        vec![state("needsOnSiteRecovery", None)]
+    );
+}
+
+/// A step into a flash plan's entry, where a section starts, then the run start of a later run at
+/// that entry, with no transfer and no intent: the section still counts. The program writes,
+/// which only a debug build takes.
+#[cfg(debug_assertions)]
+#[tokio::test(start_paused = true)]
+async fn a_cancel_after_a_run_start_at_a_plans_entry_keeps_the_section_stepped_into() {
+    use crate::document::tests::{document_with_session, read_service};
+    use diag_ir::declaration::DataKind;
+
+    let mut program = flashing_program();
+    program.sections = vec![Section {
+        start_pc: 2,
+        end_pc: 8,
+        interruptible: Interruptible::No,
+        idempotency: Idempotency::Safe,
+        expected_millis: 0,
+    }];
+    let identity = read_service(1, "readVin", [0xF1, 0x90], DataKind::Ascii, 17);
+    let document = document_with_session(
+        vec![identity],
+        Some(postcard::to_allocvec(&program).unwrap()),
+        true,
+    );
+    let rig = Rig::holding_jobs(|held| {
+        held.journal(1, |journal| {
+            let mut entry = Vm::new(&program).state;
+            entry.pc = 2;
+            entry.steps = 2;
+            let entry = postcard::to_allocvec(&entry).unwrap();
+            journal.commit_step(at(1, 1), Some(&entry)).unwrap();
+            journal.commit_run_start(at(2, 2), &entry).unwrap();
+        });
+        vec![held.record(&Spec::new(1, JobKind::Reprogram, &[&document]))]
+    });
+    rig.objects.has(&document);
+    rig.intake.cancel(&job_id(1));
+    assert_eq!(rig.ended(1).await, state("needsOnSiteRecovery", None));
+    let texts = rig.outbox.texts_for_test().await;
+    let event: serde_json::Value = serde_json::from_str(texts.last().unwrap()).unwrap();
+    assert_eq!(
+        event["detail"].as_str(),
+        Some("cancelled while interrupted in a section that may not be interrupted")
+    );
+    assert_eq!(rig.vci_lookups(), 0);
 }

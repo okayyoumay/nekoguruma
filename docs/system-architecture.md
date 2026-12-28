@@ -514,8 +514,8 @@ A pre-fetched job needs its vehicle and operation planned while online. For the 
 
 1. The preset recorded at registration is `personal` or `personalRemote`; `shared`, or a name that is no preset, takes no kit.
 2. The kit's operator is the recorded owner, byte for byte (6.6).
-3. Every procedure document is available and hashes to its name, loads, passes the runner's job check as read-only in every build, holds no HMI or record instruction and is not marked an actuator test.
-4. The identification plan, when the kit names one, is available and hashes to its name, the documents it names are available and hash to theirs, and the plan passes the identification job's checks.
+3. Every procedure document is available and hashes to its name, loads, passes the runner's job check as read-only in every build, declares a usable link, holds no HMI or record instruction and is not marked an actuator test.
+4. The identification plan, when the kit names one, is available and hashes to its name, the documents it names are available and hash to theirs, and the plan passes the identification job's checks. A document the plan names that carries a procedure is also one of the kit's document hashes, so that it was judged in step 3: only the procedures of the document hashes run from a kit.
 
 The first check that fails refuses the whole kit. Expiry and the run limit are not part of this judgement.
 

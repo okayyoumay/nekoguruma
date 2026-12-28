@@ -279,18 +279,43 @@ mod tests {
         ));
     }
 
-    /// Enough distinct hashes push an otherwise good kit over the payload bound.
-    #[test]
-    fn a_payload_over_the_length_bound_is_refused() {
-        let hashes = (0..2100_u32)
+    /// `count` distinct hashes, ascending.
+    fn hashes(count: u32) -> Vec<[u8; 32]> {
+        (0..count)
             .map(|n| {
                 let mut hash = [0; 32];
                 hash[..4].copy_from_slice(&n.to_be_bytes());
                 hash
             })
-            .collect();
+            .collect()
+    }
+
+    /// A payload of exactly the bound, which the envelope takes too, and one byte more.
+    #[test]
+    fn a_payload_at_the_length_bound_is_accepted() {
+        let mut full = OfflineKit {
+            document_hashes: hashes(2046),
+            ..kit()
+        };
+        let spare = MAX_OFFLINE_KIT_LEN - full.encode().unwrap().len();
+        // The operator ID takes the rest, and its length stays one byte.
+        assert!(spare < 100, "{spare}");
+        full.operator_id.push_str(&"o".repeat(spare));
+        let bytes = full.encode().unwrap();
+        assert_eq!(bytes.len(), 64 * 1024);
+        assert_eq!(OfflineKit::decode(&bytes).as_ref(), Ok(&full));
+        let key = shared_crypto::SigningKey::generate().unwrap();
+        shared_crypto::offline_kit::seal(&key, &bytes).unwrap();
+
+        full.operator_id.push('o');
+        assert_eq!(full.encode(), Err(OfflineKitError::TooLong(64 * 1024 + 1)));
+    }
+
+    /// Enough distinct hashes push an otherwise good kit over the payload bound.
+    #[test]
+    fn a_payload_over_the_length_bound_is_refused() {
         let big = OfflineKit {
-            document_hashes: hashes,
+            document_hashes: hashes(2100),
             ..kit()
         };
         let bytes = postcard::to_allocvec(&big).unwrap();

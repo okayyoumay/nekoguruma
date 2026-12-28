@@ -15,6 +15,7 @@ use shared_crypto::{PublicKey, offline_kit as envelope};
 use shared_proto::{InstructionRejectReason, OfflineKit, OfflineKitError};
 
 use crate::document::{DocumentError, JobDocument};
+use crate::host::HostError;
 use crate::identification::{PlanRefused, PlanSource, PlanSourceError, check_plan, load_plan};
 use crate::instruction::{Refusal, envelope_refusal, hex};
 use crate::oplog::{ExternalField, LogSafe, external};
@@ -96,7 +97,7 @@ fn check_envelope(
 /// The entry of a kit [`open`] refused. It holds nothing taken from the payload.
 fn log_open_refusal(refusal: &Refusal, envelope_len: usize) {
     tracing::warn!(
-        reason = ?refusal.reason,
+        reason = reason_code(refusal.reason),
         envelope_len,
         offered_key = refusal
             .offered
@@ -107,6 +108,17 @@ fn log_open_refusal(refusal: &Refusal, envelope_len: usize) {
             .map(|source| source as &(dyn std::error::Error + 'static)),
         "offline kit refused"
     );
+}
+
+/// The reason's name as the control channel writes it, the form of a judged refusal's code.
+fn reason_code(reason: InstructionRejectReason) -> &'static str {
+    match reason {
+        InstructionRejectReason::Malformed => "malformed",
+        InstructionRejectReason::UnknownKey => "unknownKey",
+        InstructionRejectReason::BadSignature => "badSignature",
+        InstructionRejectReason::UnsupportedVersion => "unsupportedVersion",
+        InstructionRejectReason::NotForThisAgent => "notForThisAgent",
+    }
 }
 
 /// Where the documents a kit names come from. The bytes are checked against the digest they were
@@ -151,8 +163,12 @@ pub enum Unrunnable {
     Document(#[source] DocumentError),
     #[error("the procedure is refused")]
     Job(#[source] JobError),
+    #[error("the document declares no usable link")]
+    Link(#[source] HostError),
     #[error("the identification plan is refused")]
     Plan(#[source] PlanRefused),
+    #[error("a document of the plan carries a procedure that the kit does not list")]
+    UnlistedProcedure,
 }
 
 impl KitRefusal {
@@ -192,7 +208,12 @@ impl KitRefusal {
             KitRefusal::NotReadOnly(cause) => match cause {
                 Unrunnable::Document(error) => (Some(cause.to_string()), Some(external(error))),
                 Unrunnable::Job(error) => (Some(error.log_text()), error.log_external()),
-                Unrunnable::Plan(_) => (Some(cause.to_string()), None),
+                Unrunnable::Link(error) => (
+                    Some(format!("{cause}: {}", error.log_text())),
+                    error.log_external(),
+                ),
+                Unrunnable::Plan(error) => (Some(format!("{cause}: {}", error.log_text())), None),
+                Unrunnable::UnlistedProcedure => (Some(cause.to_string()), None),
             },
         }
     }
@@ -216,7 +237,7 @@ pub fn judge(
                 .try_for_each(|digest| check_procedure(documents, digest))
         })
         .and_then(|()| match &kit.plan_hash {
-            Some(digest) => check_identification(documents, plans, digest),
+            Some(digest) => check_identification(documents, plans, digest, &kit.document_hashes),
             None => Ok(()),
         })
         .inspect_err(|refusal| {
@@ -263,8 +284,8 @@ fn read(documents: &dyn KitDocuments, digest: &[u8; 32]) -> Result<Vec<u8>, KitR
     Ok(bytes)
 }
 
-/// One procedure: it loads, passes [`check_job`] as read-only in every build, and needs neither
-/// the server nor an actuator test.
+/// One procedure: it loads, passes [`check_job`] as read-only in every build, declares the link
+/// it runs on, and needs neither the server nor an actuator test.
 fn check_procedure(documents: &dyn KitDocuments, digest: &[u8; 32]) -> Result<(), KitRefusal> {
     let bytes = read(documents, digest)?;
     let job = JobDocument::new(bytes)
@@ -272,17 +293,22 @@ fn check_procedure(documents: &dyn KitDocuments, digest: &[u8; 32]) -> Result<()
         .map_err(|error| KitRefusal::NotReadOnly(Unrunnable::Document(error)))?;
     check_job(&job, Permission::ReadOnly)
         .map_err(|error| KitRefusal::NotReadOnly(Unrunnable::Job(error)))?;
+    job.declared_link()
+        .map_err(|error| KitRefusal::NotReadOnly(Unrunnable::Link(error)))?;
     policy::check_kit_program(job.program()).map_err(|bar| match bar {
         KitBar::NeedsServer => KitRefusal::NeedsServer,
         KitBar::ActuatorTest => KitRefusal::ActuatorTest,
     })
 }
 
-/// The identification plan and the documents it names load and pass [`check_plan`].
+/// The identification plan and the documents it names load and pass [`check_plan`], and a
+/// document of the plan that carries a procedure is one of `procedures`, the kit's document
+/// hashes: only those run from a kit, and only they are judged as procedures.
 fn check_identification(
     documents: &dyn KitDocuments,
     plans: &dyn PlanSource,
     digest: &[u8; 32],
+    procedures: &[[u8; 32]],
 ) -> Result<(), KitRefusal> {
     let refused = |error| KitRefusal::NotReadOnly(Unrunnable::Plan(error));
     let bytes = plans
@@ -296,6 +322,14 @@ fn check_identification(
         .map(|named| Ok((named, read(documents, &named)?)))
         .collect::<Result<Vec<_>, KitRefusal>>()?;
     let loaded = load_plan(&bytes, &supplied, None).map_err(refused)?;
+    // A procedure that does not decode still counts as one.
+    let unlisted = loaded.documents().any(|(named, document)| {
+        !procedures.contains(named)
+            && !matches!(document.program(), Err(DocumentError::NoProcedure))
+    });
+    if unlisted {
+        return Err(KitRefusal::NotReadOnly(Unrunnable::UnlistedProcedure));
+    }
     check_plan(&loaded).map_err(refused)?;
     Ok(())
 }
@@ -615,6 +649,24 @@ mod tests {
         }
     }
 
+    /// Each protocol is usable alone; a job on the document would not know which link to open.
+    #[test]
+    fn a_procedure_whose_document_declares_no_one_link_is_refused() {
+        let protocols = vec![
+            crate::document::tests::uds_on_can(),
+            crate::document::tests::uds_on_can(),
+        ];
+        let mut held = Held::default();
+        let digest = held.put(crate::send_receive::tests::document_bytes(
+            protocols,
+            Some(&read_program()),
+        ));
+        assert!(matches!(
+            judged(&kit(vec![digest]), "personal", &held),
+            Err(KitRefusal::NotReadOnly(Unrunnable::Link(_)))
+        ));
+    }
+
     #[test]
     fn a_read_only_procedure_marked_an_actuator_test_is_refused() {
         let mut procedure = read_program();
@@ -659,11 +711,67 @@ mod tests {
             Err(KitRefusal::DocumentUnavailable(Unavailable::Document(_)))
         ));
         assert!(matches!(
+            planned(|held, _, definition| {
+                held.0.insert(definition, b"other bytes".to_vec());
+            }),
+            Err(KitRefusal::DocumentUnavailable(Unavailable::HashMismatch))
+        ));
+        assert!(matches!(
             planned(|held, plan_hash, _| *plan_hash = held.put(b"not a plan".to_vec())),
             Err(KitRefusal::NotReadOnly(Unrunnable::Plan(
                 PlanRefused::Plan(_)
             )))
         ));
+    }
+
+    /// A plan document as [`plans::document`] builds it, with `procedure` as its procedure.
+    fn definition_with(procedure: &Program) -> Vec<u8> {
+        let bytes = plans::document(0x90, 0x7E0, 0x7E8, |_| {});
+        let mut document = diag_ir::declaration::load_ecu_document(&bytes)
+            .unwrap()
+            .unpack();
+        document.procedure = Some(postcard::to_allocvec(procedure).unwrap());
+        diag_ir::declaration::encode_ecu_document(&document)
+    }
+
+    /// A kit over a plan whose definition is `definition`, which also lists `documents`.
+    fn planned_kit(held: &mut Held, definition: Vec<u8>, documents: Vec<[u8; 32]>) -> OfflineKit {
+        let definition = held.put(definition);
+        let mut with_plan = kit(documents);
+        with_plan.plan_hash = Some(held.put(plans::plan(&[definition]).encode().unwrap()));
+        with_plan
+    }
+
+    #[test]
+    fn a_plan_document_s_procedure_runs_only_when_the_kit_lists_it() {
+        let write = program(vec![Op::ServiceRequest { service: 0x2E }]);
+        let mut held = Held::default();
+        let unlisted = planned_kit(&mut held, definition_with(&write), Vec::new());
+        assert!(matches!(
+            judged(&unlisted, "personal", &held),
+            Err(KitRefusal::NotReadOnly(Unrunnable::UnlistedProcedure))
+        ));
+        // Listed, it is judged as any procedure.
+        let definition = definition_with(&write);
+        let digest = sha2::Sha256::digest(&definition).into();
+        let listed = planned_kit(&mut held, definition, vec![digest]);
+        assert!(matches!(
+            judged(&listed, "personal", &held),
+            Err(KitRefusal::NotReadOnly(Unrunnable::Job(_)))
+        ));
+        let definition = definition_with(&read_program());
+        let digest = sha2::Sha256::digest(&definition).into();
+        let listed = planned_kit(&mut held, definition, vec![digest]);
+        judged(&listed, "personal", &held).unwrap();
+    }
+
+    #[test]
+    fn a_kit_with_a_plan_and_a_procedure_passes() {
+        let mut held = Held::default();
+        let procedure = held.put(document(Some(&read_program())));
+        let definition = plans::document(0x90, 0x7E0, 0x7E8, |_| {});
+        let with_both = planned_kit(&mut held, definition, vec![procedure]);
+        judged(&with_both, "personal", &held).unwrap();
     }
 
     /// The plan's pattern names a service that writes.
@@ -708,8 +816,8 @@ mod tests {
         open(&for_another, &key.public_key(), "another-agent").unwrap_err();
         let text = capture.text();
         assert_eq!(text.matches("offline kit refused").count(), 2, "{text}");
-        assert!(text.contains("reason=UnknownKey"), "{text}");
-        assert!(text.contains("reason=NotForThisAgent"), "{text}");
+        assert!(text.contains("reason=\"unknownKey\""), "{text}");
+        assert!(text.contains("reason=\"notForThisAgent\""), "{text}");
         assert!(
             text.contains(&hex(&other.public_key().fingerprint())),
             "{text}"
@@ -731,6 +839,23 @@ mod tests {
             kit.plan_hash = Some(missing);
             kit
         };
+        // A plan that lists a document it does not read: the refusal's own text holds its digest.
+        let unused = held.put(plans::document(0x91, 0x7E1, 0x7E9, |_| {}));
+        let writing = held.put(document(Some(&program(vec![Op::ServiceRequest {
+            service: 0x2E,
+        }]))));
+        let mut shared_document = plans::plan(&[unused]);
+        shared_document
+            .definitions
+            .push(diag_ir::plan::PlanDefinition {
+                id: "again".to_owned(),
+                documents: vec![unused],
+            });
+        let shared_plan = held.put(shared_document.encode().unwrap());
+        let mut twice = kit(Vec::new());
+        twice.plan_hash = Some(shared_plan);
+        let twice = verified(&twice);
+        let writes = verified(&kit(vec![writing]));
         let owned = verified(&kit(vec![digest]));
         let unread = verified(&kit(vec![missing]));
         let unplanned = verified(&no_plan);
@@ -740,13 +865,33 @@ mod tests {
         judge(&owned, "shared", OWNER, &held, &held).unwrap_err();
         judge(&unread, "personal", OWNER, &held, &held).unwrap_err();
         judge(&unplanned, "personal", OWNER, &held, &held).unwrap_err();
+        let refused = judge(&twice, "personal", OWNER, &held, &held).unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                KitRefusal::NotReadOnly(Unrunnable::Plan(PlanRefused::Plan(error)))
+                    if error.to_string().contains(&hex(&unused))
+            ),
+            "{refused:?}"
+        );
+        judge(&writes, "personal", OWNER, &held, &held).unwrap_err();
         let text = capture.text();
-        assert_eq!(text.matches("offline kit refused").count(), 3, "{text}");
-        assert_eq!(text.matches(KIT).count(), 3, "{text}");
+        assert_eq!(text.matches("offline kit refused").count(), 5, "{text}");
+        assert_eq!(text.matches(KIT).count(), 5, "{text}");
+        assert!(text.contains("reason=\"notReadOnly\""), "{text}");
+        assert!(
+            text.contains("the identification plan is refused: Plan"),
+            "{text}"
+        );
+        assert!(text.contains("instruction 0 is refused"), "{text}");
         assert!(text.contains("reason=\"presetTakesNoKit\""), "{text}");
         assert!(text.contains("reason=\"documentUnavailable\""), "{text}");
         assert!(text.contains("NotFound"), "{text}");
-        for forbidden in [AGENT, OWNER, "1000", "2000", "abab", &hex(&digest)] {
+        let digests = [digest, unused, writing, shared_plan].map(|digest| hex(&digest));
+        for forbidden in [AGENT, OWNER, "1000", "2000", "abab"]
+            .into_iter()
+            .chain(digests.iter().map(String::as_str))
+        {
             assert!(!text.contains(forbidden), "{forbidden} in {text}");
         }
     }

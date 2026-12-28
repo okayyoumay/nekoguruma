@@ -1111,11 +1111,11 @@ Nothing reads the payload before step 4 has passed and nothing re-encodes the de
 | the preset is `personal` or `personalRemote` | `PresetTakesNoKit` |
 | the kit's operator is the owner ID, byte for byte | `OperatorNotAllowed` |
 | each document, and then the plan and each document the plan names, is served and hashes to its name | `DocumentUnavailable` |
-| each procedure document loads and passes `check_job` under `Permission::ReadOnly`; the plan passes `load_plan` and `check_plan` | `NotReadOnly` |
+| each procedure document loads, passes `check_job` under `Permission::ReadOnly` and declares a usable link; the plan passes `load_plan` and `check_plan`, and a document the plan names that carries a procedure is one of the kit's document hashes | `NotReadOnly` |
 | no procedure holds an `HmiRequest`, `HmiRequestFromStack` or `RecordInput` instruction | `NeedsServer` |
 | no procedure is marked an actuator test | `ActuatorTest` |
 
-Each procedure is judged in turn (the fourth to sixth rows), then the plan. A refusal is logged (`operational-log.md`).
+Each procedure is judged in turn (the third to sixth rows), then the plan. A refusal is logged (`operational-log.md`).
 
 ## Operational log
 

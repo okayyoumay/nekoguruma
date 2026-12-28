@@ -2,7 +2,7 @@ use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use shared_crypto::{Signer, SigningKey};
-use shared_proto::{AgentId, OfflineKit};
+use shared_proto::{AgentId, MAX_OFFLINE_KIT_LEN, OfflineKit};
 
 use super::super::open;
 use super::super::tests::{kit, sealed};
@@ -96,7 +96,7 @@ fn issued_at(time: u64, kit_id: &str) -> OfflineKit {
 }
 
 fn runs(store: &KitStore) -> u32 {
-    store.held().unwrap().unwrap().runs_used
+    store.held().unwrap().unwrap().runs_used()
 }
 
 /// Fails at `at` while `armed` is set.
@@ -121,8 +121,8 @@ fn an_empty_store_holds_nothing_and_keeps_a_first_kit() {
     let kit = fx.opened(&first());
     assert_eq!(store.keep(&kit).unwrap(), Kept::Kept);
     let held = store.held().unwrap().unwrap();
-    assert_eq!(held.kit.envelope(), kit.envelope());
-    assert_eq!(held.runs_used, 0);
+    assert_eq!(held.kit().envelope(), kit.envelope());
+    assert_eq!(held.runs_used(), 0);
     assert_eq!(fx.file()["agent_id"], AGENT);
     assert_eq!(fx.file()["version"], 1);
     #[cfg(unix)]
@@ -154,8 +154,8 @@ fn a_later_kit_replaces_the_held_one_and_starts_at_no_runs() {
     let later = fx.opened(&issued_at(1_001, LATER_KIT));
     assert_eq!(store.keep(&later).unwrap(), Kept::Replaced);
     let held = store.held().unwrap().unwrap();
-    assert_eq!(held.kit.kit().kit_id, LATER_KIT);
-    assert_eq!(held.runs_used, 0);
+    assert_eq!(held.kit().kit().kit_id, LATER_KIT);
+    assert_eq!(held.runs_used(), 0);
 }
 
 #[test]
@@ -275,8 +275,8 @@ fn the_run_after_the_last_is_refused_for_a_small_limit_and_at_the_cap() {
         store.keep(&fx.opened(&kit)).unwrap();
         for run in 1..=limit {
             let permit = store.begin_run().unwrap();
-            assert_eq!(permit.run, run);
-            assert_eq!(permit.kit.kit().kit_id, KIT);
+            assert_eq!(permit.run(), run);
+            assert_eq!(permit.kit().kit().kit_id, KIT);
             // The count is in the file by the time the permit is returned.
             assert_eq!(fx.file()["runs_used"], run);
         }
@@ -295,7 +295,7 @@ fn a_restart_does_not_reset_the_count() {
     drop(store);
     let restarted = fx.store();
     assert_eq!(runs(&restarted), 1);
-    assert_eq!(restarted.begin_run().unwrap().run, 2);
+    assert_eq!(restarted.begin_run().unwrap().run(), 2);
 }
 
 #[test]
@@ -442,4 +442,129 @@ fn refusals_and_store_errors_are_logged_without_the_operator_or_times() {
     ] {
         assert!(!text.contains(absent), "{absent}: {text}");
     }
+}
+
+#[test]
+fn a_redelivery_whose_write_fails_is_an_error() {
+    for at in [Step::BeforeWrite, Step::AfterRename] {
+        let fx = Fixture::new();
+        let armed = Arc::new(AtomicBool::new(false));
+        let store = fx.store_with(fx.marks(), failing_at(at, &armed));
+        let kit = fx.opened(&first());
+        store.keep(&kit).unwrap();
+        store.begin_run().unwrap();
+        armed.store(true, Ordering::SeqCst);
+        assert!(
+            matches!(store.keep(&kit), Err(KeepError::Store(StoreError::Io(_)))),
+            "{at:?}"
+        );
+        assert_eq!(runs(&store), 1, "{at:?}");
+    }
+}
+
+#[test]
+fn a_stored_count_over_the_limit_is_used_up_and_one_outside_u32_is_corrupt() {
+    let fx = Fixture::new();
+    let store = fx.store();
+    store.keep(&fx.opened(&first())).unwrap();
+    let mut file = fx.file();
+    file["runs_used"] = 7.into();
+    fs::write(fx.path(), file.to_string()).unwrap();
+    assert!(matches!(store.begin_run(), Err(RunError::RunsUsedUp)));
+    for count in [
+        serde_json::Value::from(-1),
+        serde_json::Value::from(u64::from(u32::MAX) + 1),
+    ] {
+        file["runs_used"] = count;
+        fs::write(fx.path(), file.to_string()).unwrap();
+        assert!(
+            matches!(
+                store.begin_run(),
+                Err(RunError::Store(StoreError::Corrupt(..)))
+            ),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn a_stored_envelope_for_another_agent_is_an_error() {
+    let fx = Fixture::new();
+    let store = fx.store();
+    store.keep(&fx.opened(&first())).unwrap();
+    let mut other = first();
+    other.agent_id = AgentId(OTHER_AGENT.to_owned());
+    let mut file = fx.file();
+    file["envelope"] = STANDARD.encode(sealed(&fx.key, &other)).into();
+    fs::write(fx.path(), file.to_string()).unwrap();
+    assert!(matches!(
+        store.begin_run(),
+        Err(RunError::Store(StoreError::Unopenable {
+            code: "notForThisAgent",
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn the_largest_kit_is_kept_and_read_back() {
+    let fx = Fixture::new();
+    let store = fx.store();
+    let mut kit = first();
+    kit.document_hashes = (0_u32..2040)
+        .map(|n| {
+            let mut digest = [0; 32];
+            digest[..4].copy_from_slice(&n.to_be_bytes());
+            digest
+        })
+        .collect();
+    // The operator ID takes up what the hashes leave of the payload's bound.
+    kit.operator_id = "o".repeat(128);
+    let short = MAX_OFFLINE_KIT_LEN - kit.encode().unwrap().len();
+    kit.operator_id = "o".repeat(128 + short);
+    assert_eq!(kit.encode().unwrap().len(), MAX_OFFLINE_KIT_LEN);
+    let kit = fx.opened(&kit);
+    assert_eq!(store.keep(&kit).unwrap(), Kept::Kept);
+    let permit = store.begin_run().unwrap();
+    assert_eq!(permit.kit().envelope(), kit.envelope());
+    assert_eq!(runs(&store), 1);
+}
+
+#[test]
+fn a_mark_of_another_agent_is_refused() {
+    let fx = Fixture::new();
+    let marks = IssueMark::open_in(fx.dir.path(), OTHER_AGENT).unwrap();
+    let opened = KitStore::open_in(
+        fx.dir.path(),
+        AGENT,
+        fx.key.public_key(),
+        marks,
+        Arc::<TestClock>::clone(&fx.clock),
+    );
+    assert!(matches!(opened, Err(StoreError::ForeignMark)));
+}
+
+#[test]
+fn the_log_names_the_offered_key_and_where_a_corrupt_file_breaks() {
+    let fx = Fixture::new();
+    let store = fx.store();
+    let other_key = SigningKey::generate().unwrap();
+    let foreign = open(
+        &sealed(&other_key, &first()),
+        &other_key.public_key(),
+        AGENT,
+    )
+    .unwrap();
+    let log = crate::test_log::capture(tracing::Level::DEBUG);
+    store.keep(&foreign).unwrap_err();
+    let offered = hex(&other_key.public_key().fingerprint());
+    assert!(log.text().contains(&offered), "{}", log.text());
+    fs::write(fx.path(), b"{\n\"secret-in-the-file\": 1}").unwrap();
+    store.held().unwrap_err();
+    assert!(
+        log.text().contains("Data error at line 2 column"),
+        "{}",
+        log.text()
+    );
+    assert!(!log.text().contains("secret-in-the-file"), "{}", log.text());
 }

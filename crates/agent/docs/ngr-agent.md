@@ -1124,7 +1124,7 @@ Each procedure is judged in turn (the third to sixth rows), then the plan. A ref
 | Call | What it does |
 |---|---|
 | `held` | the held kit and its count, or none |
-| `keep(kit)` | raises and syncs the issue-time mark (5.3), then: with no kit held, holds it with no runs; the same envelope again keeps the count; a kit issued later replaces the held one, with no runs; any other is refused as stale |
+| `keep(kit)` | for every kit that opens under the store's key and agent ID, kept or not, raises and syncs the issue-time mark (5.3) before reading the store, so a stale kit raises it too; then: with no kit held, holds it with no runs; the same envelope again keeps the count; a kit issued later replaces the held one, with no runs; any other is refused as stale |
 | `begin_run` | reads the file again, refuses when no kit is held, when the expiry is at or before the later of the clock and the issue-time mark, or when the runs reach the kit's limit; otherwise writes the count plus one and then returns the permit |
 
 The caller judges a kit (`judge`) before `keep`; `keep` itself refuses only a stale kit and one that does not open under the store's key and agent ID, and does not judge the expiry.

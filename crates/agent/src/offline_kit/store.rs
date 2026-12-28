@@ -17,12 +17,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
-use shared_crypto::PublicKey;
+use shared_crypto::{PublicKey, instruction};
 use worker_host::service::OperatingMode;
 
 use super::{VerifiedKit, reason_code, verify};
 use crate::deadline::{Clock, IssueMark, MarkError, Verdict};
-use crate::instruction::Refusal;
+use crate::instruction::{Refusal, hex};
 use crate::journal::{LockFailure, WriterLock, take_writer_lock};
 use crate::outbox::Probe;
 use crate::registration::record;
@@ -70,6 +70,8 @@ pub enum StoreError {
     },
     #[error("the issue-time mark")]
     Mark(#[from] MarkError),
+    #[error("the issue-time mark is another agent's")]
+    ForeignMark,
     #[error("the offline kit store is open elsewhere")]
     InUse,
     #[error("the agent ID cannot name the offline kit store's file")]
@@ -85,6 +87,7 @@ impl StoreError {
             StoreError::Corrupt(..) => "storeCorrupt",
             StoreError::Unopenable { .. } => "storeUnopenable",
             StoreError::Mark(_) => "issueMark",
+            StoreError::ForeignMark => "foreignMark",
             StoreError::InUse => "storeInUse",
             StoreError::BadAgentId => "badAgentId",
         }
@@ -100,8 +103,20 @@ impl StoreError {
                 source: Some(source),
                 ..
             } => format!("{self}: {source}"),
-            StoreError::Corrupt(..)
-            | StoreError::Unopenable { source: None, .. }
+            StoreError::Corrupt(_, source) => match source
+                .as_deref()
+                .and_then(|source| source.downcast_ref::<serde_json::Error>())
+            {
+                Some(json) => format!(
+                    "{self} ({:?} error at line {} column {})",
+                    json.classify(),
+                    json.line(),
+                    json.column()
+                ),
+                None => self.to_string(),
+            },
+            StoreError::Unopenable { source: None, .. }
+            | StoreError::ForeignMark
             | StoreError::InUse
             | StoreError::BadAgentId => self.to_string(),
         }
@@ -118,6 +133,8 @@ pub enum KeepError {
     #[error("the offline kit does not open for this store: {code}")]
     Unopenable {
         code: &'static str,
+        /// The fingerprint the envelope offered, kept for an unknown key only.
+        offered: Option<[u8; instruction::FINGERPRINT_LEN]>,
         #[source]
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
@@ -151,17 +168,38 @@ pub enum Kept {
 /// The kit the store holds.
 #[derive(Debug)]
 pub struct HeldKit {
-    pub kit: VerifiedKit,
-    pub runs_used: u32,
+    kit: VerifiedKit,
+    runs_used: u32,
+}
+
+impl HeldKit {
+    pub fn kit(&self) -> &VerifiedKit {
+        &self.kit
+    }
+
+    /// The runs counted against the kit.
+    pub fn runs_used(&self) -> u32 {
+        self.runs_used
+    }
 }
 
 /// A counted run: the permission to start one procedure of `kit`.
 #[derive(Debug)]
 pub struct RunPermit {
+    kit: VerifiedKit,
+    run: u32,
+}
+
+impl RunPermit {
     /// The kit the run is counted against.
-    pub kit: VerifiedKit,
+    pub fn kit(&self) -> &VerifiedKit {
+        &self.kit
+    }
+
     /// The run's number under that kit, from 1.
-    pub run: u32,
+    pub fn run(&self) -> u32 {
+        self.run
+    }
 }
 
 /// The store of one agent's offline kit.
@@ -184,7 +222,7 @@ impl std::fmt::Debug for KitStore {
 
 impl KitStore {
     /// Opens the store of `agent_id` in the agent's registration directory for `mode`.
-    /// `trusted_key` is the instruction key, and `marks` the agent's issue-time mark.
+    /// `trusted_key` is the instruction key, and `marks` the issue-time mark of the same agent.
     pub fn open(
         mode: OperatingMode,
         agent_id: &str,
@@ -226,7 +264,7 @@ impl KitStore {
         clock: Arc<dyn Clock>,
         probe: Probe,
     ) -> Result<KitStore, StoreError> {
-        let lock = lock(dir, agent_id).inspect_err(log_store_error)?;
+        let lock = lock(dir, agent_id, &marks).inspect_err(log_store_error)?;
         Ok(KitStore {
             dir: dir.to_owned(),
             agent_id: agent_id.to_owned(),
@@ -256,15 +294,32 @@ impl KitStore {
         self.keep_locked(&io, kit).inspect_err(|error| match error {
             KeepError::Store(error) => log_store_error(error),
             KeepError::Stale => log_refused(Some(&kit.kit().kit_id), "stale"),
-            KeepError::Unopenable { code, .. } => log_refused(Some(&kit.kit().kit_id), code),
+            KeepError::Unopenable {
+                code,
+                offered,
+                source,
+            } => tracing::warn!(
+                kit_id = %kit.kit().kit_id,
+                reason = code,
+                offered_key = offered.map(|fingerprint| tracing::field::display(hex(&fingerprint))),
+                error = source
+                    .as_deref()
+                    .map(|source| source as &(dyn std::error::Error + 'static)),
+                "offline kit refused"
+            ),
         })
     }
 
     fn keep_locked(&self, probe: &Probe, kit: &VerifiedKit) -> Result<Kept, KeepError> {
         // What is written must open again on the next read.
         verify(kit.envelope(), &self.trusted_key, &self.agent_id).map_err(
-            |Refusal { reason, source, .. }| KeepError::Unopenable {
+            |Refusal {
+                 reason,
+                 offered,
+                 source,
+             }| KeepError::Unopenable {
                 code: reason_code(reason),
+                offered,
                 source,
             },
         )?;
@@ -373,10 +428,14 @@ impl KitStore {
     }
 }
 
-/// Takes the store's lock in `dir`, for an agent ID that can name the file.
-fn lock(dir: &Path, agent_id: &str) -> Result<WriterLock, StoreError> {
+/// Takes the store's lock in `dir`, for an agent ID that can name the file and is the one
+/// `marks` belongs to.
+fn lock(dir: &Path, agent_id: &str, marks: &IssueMark) -> Result<WriterLock, StoreError> {
     if !shared_proto::is_canonical_uuid(agent_id) {
         return Err(StoreError::BadAgentId);
+    }
+    if !marks.is_of(agent_id) {
+        return Err(StoreError::ForeignMark);
     }
     take_writer_lock(&dir.join(LOCK_FILE)).map_err(|failure| match failure {
         LockFailure::InUse => StoreError::InUse,

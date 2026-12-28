@@ -186,6 +186,12 @@ impl IssueMark {
         })
     }
 
+    /// Whether this is the mark of `agent_id`. Waits for a write under way.
+    pub(crate) fn is_of(&self, agent_id: &str) -> bool {
+        let io = self.inner.io.lock().unwrap_or_else(|e| e.into_inner());
+        io.agent_id == agent_id
+    }
+
     /// Raises the mark to `issued_at` when that is higher. The only way the value changes; it
     /// never lowers it and writes nothing.
     pub fn raise(&self, issued_at: u64) {

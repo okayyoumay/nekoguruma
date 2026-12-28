@@ -21,8 +21,7 @@
 //! The judgement is [`IssueMark::judge`]: a deadline at or before the later of the two times
 //! ([`IssueMark::now`]) is expired. Nothing here opens a link or keeps a job state.
 
-use std::fs;
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -187,6 +186,12 @@ impl IssueMark {
         })
     }
 
+    /// Whether this is the mark of `agent_id`. Waits for a write under way.
+    pub(crate) fn is_of(&self, agent_id: &str) -> bool {
+        let io = self.inner.io.lock().unwrap_or_else(|e| e.into_inner());
+        io.agent_id == agent_id
+    }
+
     /// Raises the mark to `issued_at` when that is higher. The only way the value changes; it
     /// never lowers it and writes nothing.
     pub fn raise(&self, issued_at: u64) {
@@ -249,27 +254,16 @@ fn path_of(dir: &Path, agent_id: &str) -> PathBuf {
 /// file over the limit or one that is not the writer's object is corrupt; a read that fails is an
 /// I/O error.
 fn read(path: &Path, agent_id: &str) -> Result<u64, MarkError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error.into()),
+    let bytes = match record::read_bounded(path, MAX_FILE)? {
+        record::Bounded::Absent => return Ok(0),
+        record::Bounded::NotAFile => {
+            return Err(MarkError::Corrupt(
+                "not a regular file of the expected size",
+                None,
+            ));
+        }
+        record::Bounded::Bytes(bytes) => bytes,
     };
-    if !meta.is_file() || meta.len() > MAX_FILE {
-        return Err(MarkError::Corrupt(
-            "not a regular file of the expected size",
-            None,
-        ));
-    }
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(MAX_FILE + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE {
-        return Err(MarkError::Corrupt(
-            "not a regular file of the expected size",
-            None,
-        ));
-    }
     let stored: Stored = serde_json::from_slice(&bytes)
         .map_err(|e| MarkError::Corrupt("not the expected object", Some(e)))?;
     if stored.version != FORMAT_VERSION {
@@ -286,35 +280,9 @@ impl Io {
         self.dir.join(format!("{}{FILE_SUFFIX}.tmp", self.agent_id))
     }
 
-    /// Replaces the file with one holding `value`: a stale temporary file is removed, a new one is
-    /// made owner-only, written and synced, renamed over the file and the directory synced. An
-    /// error before the rename leaves the old file and no temporary file.
+    /// Replaces the file with one holding `value` ([`record::replace_private`]). A failure after
+    /// the rename leaves the known value as it was, so the next call writes again.
     fn write(&mut self, value: u64) -> Result<(), MarkError> {
-        let tmp = self.tmp_path();
-        let path = path_of(&self.dir, &self.agent_id);
-        match fs::remove_file(&tmp) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        let renamed = self.write_temp(&tmp, value).and_then(|()| {
-            (self.probe)(Step::BeforeRename)?;
-            fs::rename(&tmp, &path)
-        });
-        if let Err(error) = renamed {
-            let _ = fs::remove_file(&tmp);
-            return Err(error.into());
-        }
-        // The file is in place; a failure from here leaves the known value as it was, so the
-        // next call writes again.
-        (self.probe)(Step::AfterRename)?;
-        sync_after_rename(&self.dir, &path)?;
-        Ok(())
-    }
-
-    fn write_temp(&self, tmp: &Path, value: u64) -> io::Result<()> {
-        (self.probe)(Step::BeforeWrite)?;
-        let mut file = record::create_private(tmp)?;
         let mut bytes = serde_json::to_vec(&Stored {
             version: FORMAT_VERSION,
             agent_id: self.agent_id.clone(),
@@ -322,10 +290,13 @@ impl Io {
         })
         .map_err(io::Error::other)?;
         bytes.push(b'\n');
-        file.write_all(&bytes)?;
-        (self.probe)(Step::AfterWrite)?;
-        file.sync_all()?;
-        (self.probe)(Step::AfterSync)?;
+        record::replace_private(
+            &self.dir,
+            &path_of(&self.dir, &self.agent_id),
+            &self.tmp_path(),
+            &bytes,
+            &*self.probe,
+        )?;
         Ok(())
     }
 }

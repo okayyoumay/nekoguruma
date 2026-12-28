@@ -1,7 +1,7 @@
 # ADR-523: An Offline Agent Runs Read-Only Procedures From a Signed Kit, and the Server Records the Runs on Reconnection
 
 **Date:** 2026-12-04
-**Status:** Accepted (items 1 to 4 detailed by ADR-593)
+**Status:** Accepted (items 1 to 4 detailed by ADR-593; item 3 revised by ADR-594)
 **Affects:** design R16, 3.1, 3.3, 5.1, 5.2, 5.3, 5.7, 5.7.1, 5.7.2, 6.1, 9.4, 9.5, 12, 13.2; ADR-340, ADR-520; `api/asyncapi.yaml` (the offline local server), `api/openapi.yaml` (kit delivery, offline-run events, the `offlineCapable` capability); `crates/agent` (`policy`, `instruction`, `journal`, `outbox`, the offline listener); `crates/server` (kit issue, run intake, audit); `db/migrations/`, `db/README.md`; `docs/glossary.md`
 
 ## Context

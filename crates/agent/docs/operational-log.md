@@ -162,6 +162,13 @@ throughout.
   opens and is refused carries the kit ID, the refusal's code and the cause's class (for a document
   that does not load, a link refusal or a job check, the error's own log text and `external` part), never an operator, an owner ID, an agent ID, a
   time or a digest.
+  The store of the held kit (`agent::offline_kit::store`, ADR-594) writes one `warn` for a kit it
+  does not keep and a run it does not permit, "offline kit refused" with the code (`stale`, the
+  gate's reason, `noKit`, `expired` or `runsUsedUp`) and the kit ID where there is one (for a kit
+  that does not open, with the cause and, for an unknown key, the fingerprint it offered), and one
+  `warn` for a store it cannot use, "offline kit store failed" with the code and the cause's
+  class (for a corrupt file the rule it breaks, and for a JSON error its class, line and column).
+  Neither carries an operator, an agent ID, a time, a digest or any text of the file.
 
 - **The jobs a restarted agent holds** (`agent::intake`, ADR-513): the entries are under the job's
   span, so they carry the job ID and the generation, and nothing else of the instruction: never an

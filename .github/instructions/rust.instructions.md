@@ -62,8 +62,6 @@ Flag as P1:
 
 Flag as Medium:
 
-- **Tests that check nothing**: a new test that restates a constant or mirrors the branches of
-  the code under test, so it passes by construction.
 - **Design narrative in code docs**: a doc comment or crate doc that describes how the change
   was designed or which alternatives were rejected, instead of how the code behaves; that
   belongs in an ADR.

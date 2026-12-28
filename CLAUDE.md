@@ -174,13 +174,31 @@ CI; Clippy lints are checked by the local `cargo clippy` run before a pull reque
   (ADR-510). An error sent to another process carries it after its fixed text. At a trust
   boundary the answer stays as it was, and the refusing side logs the cause. An
   `#[expect(clippy::map_err_ignore, reason = "...")]` is only for a cause that cannot be kept.
-- **Tests** check behaviour seen from outside or a property the code must hold; a test that
-  restates a constant or mirrors the implementation's branches passes by construction and checks
-  nothing.
+- **Tests** check behaviour seen from outside or a property the code must hold, and can fail
+  when it breaks. A test that restates a constant or mirrors the implementation's branches
+  passes by construction and checks nothing; so does one that returns early when a precondition
+  is missing (other than an `NGR_TEST_*` gate that a CI step sets, as below), asserts only behind `if let Ok` or a status check, checks a weaker bound than its
+  name, or judges "waits" or "never" by sleeping a fixed time instead of observing the state.
 - **Docs**: crate docs and doc comments describe how the code behaves now. How it came to be
   designed, and the alternatives rejected, go in an ADR.
 - **Re-exports**: a public item is reachable by one path. When an item moves, update its users
   instead of leaving a `pub use` at the old path.
+
+### Server, database and browser code
+
+- **Tenants**: tenants share the database tables and there is no row-level security, so every
+  query on tenant data names the session's tenant, including a lookup by a client-supplied ID,
+  and a route that changes data judges the role and scope its design section names (6.8), not
+  only the session.
+- **Concurrency in the database**: a value the server counts or versions is updated atomically
+  or under a row lock, not read and written back at READ COMMITTED; one change stays in one
+  transaction; paths that lock the same rows take the locks in the same order.
+- **Migrations**: a new file per change, never an edit of one already on `main`; a statement
+  that rewrites or scans every row of a growing table says in the pull request why it is safe
+  to run in one transaction.
+- **Browser code** puts no server, URL or user text into the page as markup (`unsafeHTML`,
+  `innerHTML`), and needs nothing the Content Security Policy of design 9.6 refuses (inline
+  `style` attributes and scripts, `eval`, other origins).
 
 ### Path-scoped rules
 

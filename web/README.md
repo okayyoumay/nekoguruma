@@ -1,11 +1,13 @@
 # Web UI
 
-The browser UI of Nekoguruma (design 9.6), built with TypeScript, [Lit](https://lit.dev/) and
-Vite. It signs a local operator in and out against the server's operator API
-(`api/openapi.yaml`: `/api/v1/login`, `/api/v1/logout`, `/api/v1/me`), lists the operator's
-agents (`/api/v1/agents`), creates an acquisition job from a stored IR document
-(`/api/v1/documents`, `/api/v1/jobs`), follows or cancels it, and shows its result, all on the
-same origin. The server serves the built `dist/` directory at `/`.
+The browser UI of Nekoguruma (design 9.6), built with TypeScript, [Lit](https://lit.dev/) and Vite.
+It signs a local operator in and out against the server's operator API (`api/openapi.yaml`:
+`/api/v1/login`, `/api/v1/logout`, `/api/v1/me`), lists the operator's agents (`/api/v1/agents`),
+creates an acquisition job from a stored IR document (`/api/v1/documents`, `/api/v1/jobs`), follows
+or cancels it, and shows its result; a completed job's view lists the work records of its dataset
+(`/api/v1/datasets/{datasetId}/records`) and edits a record item with a reason
+(`/api/v1/records/{recordId}/items/{itemId}`), all on the same origin. The server serves the built
+`dist/` directory at `/`.
 
 While a job waits for on-site approval, its view has Approve and Refuse (`src/on-site-approval.ts`,
 ADR-582): the choice gets a token from the server, which the page sends to the listener of the

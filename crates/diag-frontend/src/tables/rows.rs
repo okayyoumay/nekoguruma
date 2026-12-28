@@ -134,6 +134,35 @@ pub(crate) fn variant_patterns(sheet: &Sheet, errors: &mut Errors) -> Vec<Varian
     })
 }
 
+/// A `variant_attributes.csv` row (4.17). `label` and `value` are `texts.csv` keys.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariantAttributeRow {
+    pub line: Line,
+    pub variant: String,
+    pub label: String,
+    pub value: String,
+}
+
+pub(crate) const VARIANT_ATTRIBUTES: Spec = Spec {
+    file: "variant_attributes.csv",
+    scoped: false,
+    columns: &[("variant", true), ("label", true), ("value", true)],
+};
+
+pub(crate) fn variant_attributes(sheet: &Sheet, errors: &mut Errors) -> Vec<VariantAttributeRow> {
+    sheet.rows(errors, |row, e| {
+        let variant = row.required(e, "variant", values::name);
+        let label = row.required(e, "label", values::key);
+        let value = row.required(e, "value", values::key);
+        Some(VariantAttributeRow {
+            line: row.line,
+            variant: variant?,
+            label: label?,
+            value: value?,
+        })
+    })
+}
+
 /// A `protocols.csv` row (4.3). Identifiers are 11-bit CAN identifiers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProtocolRow {

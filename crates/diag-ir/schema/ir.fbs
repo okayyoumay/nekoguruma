@@ -409,6 +409,14 @@ table VariantPattern {
   pattern: uint16;
 }
 
+// A label an operator tells variants apart by, such as the transmission type, and its value for
+// the variant. Both are message text ids, resolved on the server (9.2). Nothing that talks to the
+// ECU reads them.
+table VariantAttribute {
+  label_id: uint32;
+  value_id: uint32;
+}
+
 table EcuVariant {
   id: uint32;
   short_name: string;
@@ -425,6 +433,11 @@ table EcuVariant {
 
   // Decode plans pre-expanded for monitoring (10.2)
   monitor_sets: [MonitorSet];
+
+  // Operator-facing labels with values (ADR-327 item 7), in the definition's order. The
+  // frontend gives each label once per variant and uses only declared text ids; the loader checks
+  // neither, so a reader must not rely on them.
+  attributes: [VariantAttribute];
 }
 
 // A set of PIDs read together. Multiple values are fetched in one request.

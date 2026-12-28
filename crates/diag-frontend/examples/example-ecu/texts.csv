@@ -12,3 +12,6 @@ nrc.securityAccessDenied,13,Security access denied
 nrc.requestSequenceError,14,Request sequence error
 dtc.supplyVoltageLow,20,Supply voltage low
 dtc.lostCommunication,21,Lost communication with the engine controller
+variant.transmission,30,Transmission
+transmission.manual,31,Manual
+transmission.automatic,32,Automatic

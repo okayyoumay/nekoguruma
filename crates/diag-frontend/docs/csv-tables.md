@@ -27,6 +27,7 @@ directory, a link to nothing) is rejected (`CSV_UNKNOWN_FILE`).
 |---|---|---|---|
 | `variants.csv` | yes | 4.1 | `EcuVariant` (one `EcuDocument` per row) |
 | `variant_patterns.csv` | no | 4.2 | `EcuVariant.patterns` |
+| `variant_attributes.csv` | no | 4.17 | `EcuVariant.attributes` |
 | `protocols.csv` | yes | 4.3 | `EcuVariant.protocols` |
 | `comparams.csv` | no | 4.3 | `Protocol.params` |
 | `texts.csv` | no | 4.4 | text ids (`text_id`, `message_id`) |
@@ -623,6 +624,29 @@ same IR fields (same ids) as in the DID's services, one byte later.
 The DID keeps its `read` and `write` services as its row says (4.7). A table that names a service
 (4.2, 4.9, 4.13, 4.14) cannot name one of these; a variant-wide `nrcs.csv` row applies to them.
 
+### 4.17 `variant_attributes.csv`
+
+What an operator tells a definition's variants apart by, such as the transmission type: one
+`VariantAttribute` per row, holding the text ids of a label and a value (4.4). They are for
+display only: nothing that talks to the ECU reads them, and they play no part in variant
+identification (4.2).
+
+| Column | Type | Required | Meaning |
+|---|---|---|---|
+| `variant` | name | yes | A variant in `variants.csv` |
+| `label` | key | yes | A `texts.csv` key; `VariantAttribute.label_id` |
+| `value` | key | yes | A `texts.csv` key; `VariantAttribute.value_id` |
+
+A variant's attributes are in the file's row order, and a variant may have none. A label given
+twice for one variant is rejected (`CSV_DUPLICATE`, on the later row's `label`); an unknown
+variant or text key is rejected (`CSV_UNKNOWN_REFERENCE`).
+
+```csv
+variant,label,value
+exampleEcuV1,variant.transmission,transmission.manual
+exampleEcuV2,variant.transmission,transmission.automatic
+```
+
 ---
 
 ## 5. Fields
@@ -948,6 +972,8 @@ item:
 
 - `variants.csv` and `variant_patterns.csv`: the variants are told apart by the first two
   characters of the software version (DID 0xF189).
+- `variant_attributes.csv`: the transmission of each variant, manual in the first and automatic
+  in the second.
 - `dids.csv`: the session (a text table), the spare part number and software version
   (fixed-length ASCII of 11 and 5 bytes, so that an identity row can name them), the VIN (writable outside the default session, behind security access),
   the flash state (three fields at fixed positions), the power cycle count and, in the second variant only, a supply

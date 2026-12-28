@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use diag_ir::declaration::{
-    ComParamT, EcuDocumentT, EcuVariant, EcuVariantT, NegativeShapeT, ProtocolT,
+    ComParamT, EcuDocumentT, EcuVariant, EcuVariantT, NegativeShapeT, ProtocolT, VariantAttributeT,
     encode_ecu_document, load_ecu_document,
 };
 use diag_ir::dry_run::{DryRunEnd, DryRunEvent, DryRunReport, Script, dry_run};
@@ -356,6 +356,19 @@ fn declarations(definition: &Definition) -> Vec<EcuDocumentT> {
         ecu.part_numbers = Some(variant.part_numbers.clone());
         ecu.sw_versions = Some(variant.sw_versions.clone());
         ecu.protocols = Some(protocols);
+        ecu.attributes = Some(
+            tables
+                .variant_attributes
+                .iter()
+                .filter(|row| row.variant == variant.name)
+                .map(|row| {
+                    let mut attribute = VariantAttributeT::default();
+                    attribute.label_id = index.text_id(Some(&row.label));
+                    attribute.value_id = index.text_id(Some(&row.value));
+                    attribute
+                })
+                .collect(),
+        );
         let part = index.variant(at);
         ecu.patterns = Some(part.patterns);
         ecu.services = Some(part.services);

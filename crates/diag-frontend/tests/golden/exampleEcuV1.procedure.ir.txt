@@ -1,10 +1,10 @@
 EcuDocumentT {
-    schema_version: 24,
+    schema_version: 25,
     source_format: Some(
         "csv-starlark",
     ),
     source_digest: Some(
-        "4f59f46e76827dbffc832cbb033a8d7032168d1b930b6d0fb6d0e8492f3310c2",
+        "9b17d84f4e7454fd7835da40c8892c7056d721df814a1c1e5f4f249e351fafbe",
     ),
     variant: Some(
         EcuVariantT {
@@ -3205,6 +3205,14 @@ EcuDocumentT {
                 ],
             ),
             monitor_sets: None,
+            attributes: Some(
+                [
+                    VariantAttributeT {
+                        label_id: 30,
+                        value_id: 31,
+                    },
+                ],
+            ),
         },
     ),
     procedure: None,
@@ -3213,7 +3221,7 @@ EcuDocumentT {
     ),
 }
 Program {
-    schema_version: 24,
+    schema_version: 25,
     code: [
         PushBytes(
             0,

@@ -34,6 +34,7 @@ pub use values::{Generated, IoControl, ServiceName};
 pub struct Tables {
     pub variants: Vec<VariantRow>,
     pub variant_patterns: Vec<VariantPatternRow>,
+    pub variant_attributes: Vec<VariantAttributeRow>,
     pub protocols: Vec<ProtocolRow>,
     pub comparams: Vec<ComParamRow>,
     pub texts: Vec<CatalogRow>,
@@ -77,9 +78,10 @@ pub enum ReadError {
 }
 
 /// Every table of section 1, in the order of its table.
-const SPECS: [&Spec; 23] = [
+const SPECS: [&Spec; 24] = [
     &VARIANTS,
     &VARIANT_PATTERNS,
+    &VARIANT_ATTRIBUTES,
     &PROTOCOLS,
     &COMPARAMS,
     &TEXTS,
@@ -265,6 +267,7 @@ fn read_entries(
     let tables = Tables {
         variants: variants(sheet(&VARIANTS), e),
         variant_patterns: variant_patterns(sheet(&VARIANT_PATTERNS), e),
+        variant_attributes: variant_attributes(sheet(&VARIANT_ATTRIBUTES), e),
         protocols: protocols(sheet(&PROTOCOLS), e),
         comparams: comparams(sheet(&COMPARAMS), e),
         texts: catalog(sheet(&TEXTS), e, "text"),
@@ -328,7 +331,7 @@ struct UniqueKey {
     numeric: bool,
 }
 
-const UNIQUE_KEYS: [UniqueKey; 16] = [
+const UNIQUE_KEYS: [UniqueKey; 17] = [
     UniqueKey {
         file: "variants.csv",
         columns: &["id"],
@@ -337,6 +340,11 @@ const UNIQUE_KEYS: [UniqueKey; 16] = [
     UniqueKey {
         file: "variants.csv",
         columns: &["name"],
+        numeric: false,
+    },
+    UniqueKey {
+        file: "variant_attributes.csv",
+        columns: &["variant", "label"],
         numeric: false,
     },
     UniqueKey {

@@ -103,7 +103,7 @@ fn the_example_definition_reads_from_its_directory() {
         ),
         (0x7E0, 0x7E8, 0x7DF, false)
     );
-    assert_eq!(tables.texts.len(), 13);
+    assert_eq!(tables.texts.len(), 16);
     assert_eq!(tables.fields.len(), 49);
     let session = tables
         .conversions
@@ -2861,5 +2861,55 @@ fn the_definition_has_one_identifier_at_most() {
     assert_eq!(
         table_errors("definition.csv", "note", &["x"]),
         vec![(MissingColumn, Some(1), Some("id".to_owned()))]
+    );
+}
+
+// ---------------------------------------------------------------- 4.17 variant attributes
+
+const ATTRIBUTES: &str = "variant_attributes.csv";
+
+#[test]
+fn a_variant_attribute_needs_a_known_variant_and_known_texts() {
+    assert_eq!(
+        resolved_with(
+            ATTRIBUTES,
+            "variant,label,value",
+            &[
+                "exampleEcuV3,variant.transmission,transmission.manual",
+                "exampleEcuV1,no.label,no.value",
+            ],
+        ),
+        vec![
+            at(UnknownReference, ATTRIBUTES, Some(2), Some("variant")),
+            at(UnknownReference, ATTRIBUTES, Some(3), Some("label")),
+            at(UnknownReference, ATTRIBUTES, Some(3), Some("value")),
+        ]
+    );
+}
+
+#[test]
+fn a_variant_gives_each_attribute_label_once() {
+    // Another variant may use the label, and one value may serve two labels.
+    assert_eq!(
+        errors(with(
+            ATTRIBUTES,
+            "variant,label,value\n\
+             exampleEcuV1,variant.transmission,transmission.manual\n\
+             exampleEcuV2,variant.transmission,transmission.manual\n\
+             exampleEcuV1,session.default,transmission.manual\n\
+             exampleEcuV1,variant.transmission,transmission.automatic\n",
+        )),
+        vec![at(Duplicate, ATTRIBUTES, Some(5), Some("label"))]
+    );
+}
+
+#[test]
+fn a_variant_attribute_needs_all_its_cells() {
+    assert_eq!(
+        table_errors(ATTRIBUTES, "variant,label,value", &[",,", "exampleEcuV1,,"]),
+        vec![
+            cell(MissingColumn, 3, "label"),
+            cell(MissingColumn, 3, "value")
+        ]
     );
 }

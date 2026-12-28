@@ -94,7 +94,7 @@ fn check_envelope(
     Ok(kit)
 }
 
-/// The entry of a kit [`open`] refused. It holds nothing taken from the payload.
+/// The entry of a kit [`open`] refused. It holds no field of the kit other than, in its cause, the version and length.
 fn log_open_refusal(refusal: &Refusal, envelope_len: usize) {
     tracing::warn!(
         reason = reason_code(refusal.reason),

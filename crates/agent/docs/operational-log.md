@@ -158,9 +158,9 @@ throughout.
 
 - **The offline kit** (`agent::offline_kit`, ADR-593): a refusal is one `warn`, "offline kit
   refused". A kit that does not open carries the coarse reason, the envelope's length, for an
-  unknown key the fingerprint it offered, and the cause, and nothing of the payload. A kit that
-  opens and is refused carries the kit ID, the refusal's code and the cause's class (for a job check
-  the error's own log text and `external` part), never an operator, an owner ID, an agent ID, a
+  unknown key the fingerprint it offered, and the cause, and no field of the kit other than its version and length. A kit that
+  opens and is refused carries the kit ID, the refusal's code and the cause's class (for a document
+  that does not load, a link refusal or a job check, the error's own log text and `external` part), never an operator, an owner ID, an agent ID, a
   time or a digest.
 
 - **The jobs a restarted agent holds** (`agent::intake`, ADR-513): the entries are under the job's

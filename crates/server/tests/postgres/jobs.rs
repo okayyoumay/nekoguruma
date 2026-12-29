@@ -348,7 +348,8 @@ impl Lab {
         );
     }
 
-    /// Every job has exactly one `jobCreated` row and there is no other row in `audit_log`.
+    /// Every job has exactly one `jobCreated` row and `audit_log` holds no other row, the rows
+    /// of jobs' ends apart.
     async fn assert_one_audit_per_job(&self, what: &str) {
         assert_eq!(
             self.w
@@ -361,7 +362,9 @@ impl Lab {
             "{what}"
         );
         assert_eq!(
-            self.w.sql("SELECT count(*) FROM audit_log").await,
+            self.w
+                .sql("SELECT count(*) FROM audit_log WHERE action <> 'jobEnded'")
+                .await,
             self.jobs().await,
             "{what}"
         );
@@ -2115,7 +2118,7 @@ async fn the_lock_is_held_until_the_agent_reports_an_end_and_a_recovery_is_an_en
     assert_eq!(lab.post(&cookie, "k-3", &refused).await.status, 409);
     let audit_of_the_two = format!(
         "SELECT string_agg(row_to_json(a)::text, ',' ORDER BY id) FROM audit_log a \
-         WHERE job_id IN ('{held}', '{other}')"
+         WHERE job_id IN ('{held}', '{other}') AND action = 'jobCreated'"
     );
     let created = lab.w.sql(&audit_of_the_two).await;
     assert_eq!(created.matches("jobCreated").count(), 2, "{created}");
@@ -2143,7 +2146,7 @@ async fn the_lock_is_held_until_the_agent_reports_an_end_and_a_recovery_is_an_en
         .post(&cookie, "k-4", &lab.body(&json!({ "vin": VIN_2 })))
         .await;
     assert_eq!(r.status, 202, "{}", r.head);
-    // A10: the two ends added no row, and deleting the jobs leaves the rows as they were.
+    // A10: the two ends left the creations' rows as they were, and so does the jobs' deletion.
     lab.assert_audits(4, "A10 after the ends").await;
     assert_eq!(lab.w.sql(&audit_of_the_two).await, created);
     lab.exec("DELETE FROM jobs").await;
@@ -2431,7 +2434,7 @@ async fn two_requests_at_once_for_one_key_replay_on_the_same_deadline_and_confli
 }
 
 // R9, E7, F15, E6: an expired job frees its vehicle for the next creation, its replay shows the
-// state with no failure, and the end wrote no audit row.
+// state with no failure, and the end wrote only its `jobEnded` row.
 #[tokio::test]
 async fn an_expired_job_frees_its_vehicle_and_its_replay_shows_expired_with_no_failure() {
     let lab = Lab::new().await;

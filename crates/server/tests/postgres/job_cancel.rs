@@ -23,7 +23,8 @@ use crate::agent_events::{frame_of, read_ack, send};
 use crate::comm_log_uploads::{Who, alice, raw_get, who};
 use crate::control::{Client, open, quiet_for, revoke_row, second_agent, text, token};
 use crate::job_queue::{
-    LONG, PERIOD, ack, add_job, command, refuse_marks, settings, until_logged, until_row,
+    LONG, PERIOD, ack, add_job, command, ended_line, job_ends, refuse_marks, settings,
+    until_logged, until_row,
 };
 use crate::job_read::{OTHER_TENANT, allow, create, created_id, exec, headers, other_tenant, path};
 use crate::redeem::{capture, json};
@@ -326,8 +327,19 @@ async fn a_job_never_sent_is_ended_by_the_server_frees_its_vehicle_and_is_never_
         cancel_audits(u).await,
         audit_line(u, &creator, &job, VIN, true).await
     );
+    let ends = [ended_line("cancelled", None, true)];
+    assert_eq!(job_ends(&u.w, &job).await, ends);
+    // The request's row comes before the end's.
+    assert_eq!(
+        u.w.sql(&format!(
+            "SELECT string_agg(action, ',' ORDER BY id) FROM audit_log WHERE job_id = '{job}'"
+        ))
+        .await,
+        "jobCreated,jobCancelRequested,jobEnded"
+    );
     // The job ended as the request asked: a repeat is accepted and writes nothing.
     assert_eq!(cancelled(u, &creator, &job).await, "cancelled");
+    assert_eq!(job_ends(&u.w, &job).await, ends);
     assert_eq!(
         cancel_audits(u).await,
         audit_line(u, &creator, &job, VIN, true).await

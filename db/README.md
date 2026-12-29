@@ -383,7 +383,7 @@ The server writes a row inside the transaction of the action, so a rolled-back a
 `bigserial` and breaks ties between rows of one instant. `(recorded_at, id)` is not the commit
 order: `recorded_at` is the transaction's start time, earlier than its commit by any lock waits, so a
 reader that pages by keyset must allow for rows that commit late. Columns as the server fills them:
-`tenant_id`, `operator_id`, `agent_id` and `job_id` name the job's own values (NULL where a row has no job or agent, as `documentStored`'s), except that `operator_id` of an `onSiteApproved` or `onSiteRefused` row is the one the agent reported, not the job's creator; `vin` is the job's
+`tenant_id`, `operator_id`, `agent_id` and `job_id` name the job's own values (NULL where a row has no job or agent, as `documentStored`'s), except that `operator_id` of an `onSiteApproved` or `onSiteRefused` row is the one the agent reported, not the job's creator, and that of a `jobEnded` row is NULL; `vin` is the job's
 VIN in clear, NULL when the job has none, and is the one column a VIN deletion redacts (design
 4.3); `action` is free text with no CHECK, so a new action needs no migration; `confirmation_level`
 is the job's level; `on_site_approved` and `agent_reported_at` are NULL for `jobCreated`; `offline_executed` is false; `recorded_at` is the database's
@@ -410,6 +410,21 @@ updated or deleted; the server only writes them. The actions written today:
   the administrator, `agent_id`, `job_id`, `vin` and `confirmation_level` are NULL, and `detail`
   has `kind`, `previousMonths` and `months` (null where there is no setting), `jobs` and
   `datasets` (how many rows got another `retain_until`).
+- `jobEnded` (design 8.2.3; one row each time a job takes an end, in the statement that ends it:
+  the report of the job's agent, the start deadline or run limit, an operator's cancel of a job
+  never sent, the agent's `reconcile`, the agent's refusal of the command, a retired signing key or
+  an instruction too large to send): `operator_id` is NULL, since no operator ended the job (a
+  cancel has its `jobCancelRequested` row besides); `agent_id`, `job_id`, `vin` and
+  `confirmation_level` are the job's, and `detail` has `state` (the end state), `failureCode` when
+  the job has one and `endedByServer` (false for an end applied from the agent's report): no VIN
+  and no failure detail. A report that leaves the job's end state as it is writes none, except the
+  agent's `expired` after the server's own expiry, which writes a second row since the end is now
+  the agent's. A job whose
+  end a later report replaces or reopens (ADR-481, ADR-520 item 6) gets a row for each end, so the
+  row with the highest `id` is the latest end (`recorded_at` is the
+  transaction's start). `agent_reported_at` is the device's time of the report the end was
+  applied from, NULL when the report has no strict date-time and for every end the server made.
+  `on_site_approved` is NULL.
 - `jobCancelRequested` (`POST /api/v1/jobs/{jobId}/cancel`, ADR-568; one row for the first
   accepted request of a job, in the transaction that records or applies it, none for a repeat or a
   refusal): `operator_id` is the one who cancelled; `agent_id`, `job_id`, `vin` and

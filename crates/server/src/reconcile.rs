@@ -20,7 +20,8 @@
 //!   instruction's key is no longer active, since it is not sent again (ADR-591). Any other such
 //!   job is left to be delivered again.
 //!
-//! Each end deletes the job's own vehicle lock in the same statement (8.8).
+//! Each end deletes the job's own vehicle lock (8.8) and writes the job's `jobEnded` audit row
+//! (8.2.3) in the same statement.
 //!
 //! The judgement needs the connection's start: a `reconcile` from a connection that is no longer
 //! the agent's current one, or whose stamp failed, ends nothing, and the expiry task still bounds
@@ -30,6 +31,7 @@
 use shared_proto::{AgentId, JobId};
 use sqlx::PgPool;
 
+use crate::audit::{ended_columns, insert_job_ended};
 use crate::db::{delete_own_lock, statement_timeouts};
 use crate::job_queue::{key_retired, retired_detail};
 use crate::retention_settings::{self, job_retain_until};
@@ -70,8 +72,11 @@ const END_SQL: &str = concat!(
     key_retired!(),
     "))) \
          ORDER BY tenant_id, id FOR UPDATE) \
-       RETURNING tenant_id, id, vin, state, failure_code), \
-     released AS ( ",
+       RETURNING ",
+    ended_columns!(),
+    "), audited AS (",
+    insert_job_ended!("true", "NULL", ""),
+    "), released AS ( ",
     delete_own_lock!(),
     ") \
      SELECT id::text, state, failure_code FROM ended ORDER BY id"

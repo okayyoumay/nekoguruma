@@ -864,9 +864,10 @@ ngr-server user disable --config <file> --username alice
   already recorded writes nothing. Otherwise a job that was never put on a connection (`received`,
   `delivery_attempts` 0, no mark, no delivery time) is set `cancelled` with its end time and loses
   its vehicle lock in one statement; any other job gets only `cancel_requested_at` and
-  `cancel_requested_by`. Both cases set those two columns and write one `audit_log` row,
-  `jobCancelRequested`, whose detail `endedByServer` tells them apart. 202 with the `Job`, as a
-  creation's, for the first request and every repeat.
+  `cancel_requested_by`. Both cases set those two columns and write one `jobCancelRequested`
+  row of `audit_log`, whose detail `endedByServer` tells them apart; the job the server ends also
+  gets its `jobEnded` row, written after the request's. 202 with the `Job`, as a creation's, for
+  the first request and every repeat.
 - **What a recorded request changes.** The `Job` shows `cancelRequested` while the job is
   unfinished, while the `state` column keeps the agent's reports, so a later report cannot take
   it back and the expiry task and the retired-key sweep judge the row as before. A `reconcile`
@@ -889,6 +890,27 @@ ngr-server user disable --config <file> --username alice
   forgotten: the hub numbers these wakes and each send, so a command queued since is not sent twice
   because the task acted on the wake late. After a restart of the server the memory is empty, so every open request is
   due. A failed pass is logged at most once a minute.
+
+## The audit row of a job's end
+
+Every statement that ends a job inserts its `jobEnded` row (design 5.6, ADR-596, `db/README.md`) as a
+data-modifying CTE over the ended rows (`audit::insert_job_ended`), so the end and its row commit
+or roll back together: the report's end (`agent_events`), the expiry task, the cancel of a job
+never sent, `reconcile`, and the delivery queue's sweep of retired keys, too-large instructions and
+refused commands. The report's end passes whether it changes the job's end, since a later
+report may repeat an end it may replace; such a report writes no row, except the agent's `expired`
+over the server's at a deadline, which makes the end the agent's. The report's row holds the
+event's device time in `agent_reported_at`.
+
+Ending a job therefore depends on `audit_log` (ADR-596): a lock on the table, or an attach of a
+range partition that waits on the default partition, makes the ending statement wait and, past the
+5 second lock timeout, fail. An end whose row cannot be written does not happen, and the
+transaction that holds it rolls back whole: a delivery pass marks and queues nothing, a batch of
+agent events is neither stored nor acknowledged, the answers written with a refusal stay unwritten,
+and an expiry pass, a `reconcile` or a cancel ends nothing. The sweep and the expiry pass do not
+run their statement with no tenant to end, that is, none with a job the pass may end (a retired
+key, or a large instruction). The statements of `reconcile` and of an agent's report that ends a
+job run whenever they are reached, and take their lock on `audit_log` even when they write no row.
 
 ## Routes
 
@@ -1671,7 +1693,8 @@ connection with hyper's `with_upgrades()`.
   fragment `db::delete_own_lock!`, shared with the queue's ends and the agent's reported end). It
   compares only the database's clock, has no term for the mark or the lease, and
   leaves the failure columns, `delivered_at`, `last_reported_at` and the mark as they are. It
-  writes no `agent_events` row, moves no cursor and writes no `change_feed` or `audit_log` row. A
+  writes no `agent_events` row, moves no cursor and writes no `change_feed` row; it writes each
+  ended job's `jobEnded` audit row (below). A
   row another transaction holds is skipped and ended by the next pass. A pass that ends jobs logs
   the count at info; a failed pass writes nothing and is one gated warning (60 seconds), tried
   again at the next tick. The task ends when the stop begins, in its wait and in its statement
@@ -1919,7 +1942,8 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   failures, the 24-hour `open` boundary, a begin and a log request refused for a marked job, the
   meeting with the dataset pass and the migration's unmarking. `job_expiry.rs` covers the expiry statement and its task (ADR-487; the case names in its
   comments are the rows of the ADR's table): a job ended from its deadline and not before,
-  delivered or not, with no failure and no write to the event, cursor, feed or audit tables; the
+  delivered or not, with no failure, no write to the event, cursor or feed tables and no audit row
+  but the end's `jobEnded`; the
   deadline's own instant against the queue's take in one transaction; every other state and every
   finished job untouched and a second pass rewriting nothing; the lock row of the ended job
   deleted and no other (a job with no VIN, a row naming another job, none, another tenant's); the
@@ -1988,7 +2012,8 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   showing the failure code and procedure code and no detail, and the audit row (one `jobCreated`
   row per created job with its columns and detail, none for a replay, a conflict, a refusal or a
   rolled-back creation, one per job under concurrent requests, the same VIN in two tenants, rows
-  unchanged by a job's end and by the deletion of its row, and a locked `audit_log` as a 503 that
+  left as they were by a job's end (which adds its own `jobEnded` row) and by the deletion of its
+  row, and a locked `audit_log` as a 503 that
   leaves no job and blocks no connect stamp), and the request's `startDeadline` (signed, stored
   and the lock's base in every form of one instant, refusals outside the bounds with their code
   and nothing left, 403 before 422 before 503, malformed values as 400, replays with another

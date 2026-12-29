@@ -50,8 +50,8 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::control::{Client, heartbeat, open, quiet_for, revoke_row, second_agent};
 use crate::control::{text, token};
 use crate::job_queue::{FRESH, ack, add_job, add_job_with, command, reject, row};
+use crate::job_queue::{ended_line, job_ends, until_logged, until_row};
 use crate::job_queue::{session_token, settings};
-use crate::job_queue::{until_logged, until_row};
 use crate::redeem::capture;
 use crate::serving::Running;
 use crate::session::Up;
@@ -1230,7 +1230,7 @@ async fn received_running_and_completed_move_the_senders_own_job() {
     assert_eq!(line(&r.u, &job).await, "running|-|-|-|false|true|true");
     say(&mut client, 3, &job, "completed", "").await;
     assert_eq!(line(&r.u, &job).await, "completed|-|-|-|true|true|true");
-    // The progress is not the state's to change, and nothing here writes the audit log.
+    // The progress is not the state's to change, and only the end writes the audit log.
     assert_eq!(
         r.u.w
             .sql(&format!(
@@ -1239,7 +1239,11 @@ async fn received_running_and_completed_move_the_senders_own_job() {
             .await,
         "0"
     );
-    assert_eq!(r.u.w.sql("SELECT count(*) FROM audit_log").await, "0");
+    assert_eq!(r.u.w.sql("SELECT count(*) FROM audit_log").await, "1");
+    assert_eq!(
+        job_ends(&r.u.w, &job).await,
+        [ended_line("completed", None, false)]
+    );
     assert_eq!(r.counts.applied.load(Ordering::Relaxed), 3);
     r.finish().await;
 }
@@ -1290,7 +1294,105 @@ async fn a_failure_keeps_its_code_the_procedures_code_and_the_detail_and_a_recov
         line(&r.u, &recovery).await,
         "needsOnSiteRecovery|-|-|reconnect the cable|true|true|true"
     );
-    assert_eq!(r.u.w.sql("SELECT count(*) FROM audit_log").await, "0");
+    assert_eq!(
+        r.u.w
+            .sql("SELECT string_agg(DISTINCT action, ',') || '|' || count(*) FROM audit_log")
+            .await,
+        "jobEnded|3"
+    );
+    r.finish().await;
+}
+
+// Design 8.2.3: every end an agent reports writes one row, with the state, the failure code and
+// the job's confirmation level; a report that leaves the job's end as it is writes none.
+#[tokio::test]
+async fn each_end_an_agent_reports_writes_one_audit_row_and_what_changes_no_end_writes_none() {
+    let r = Rig::new().await;
+    // The reported state, the event's further properties and the failure code kept.
+    let ends = [
+        ("completed", "", None),
+        (
+            "failed",
+            r#","failureCode":"procedure","procedureCode":"P-17","detail":"secret-detail""#,
+            Some("procedure"),
+        ),
+        ("cancelled", "", None),
+        ("expired", "", None),
+        (
+            "preconditionFailed",
+            r#","failureCode":"jobRefused","detail":"secret-detail""#,
+            Some("jobRefused"),
+        ),
+        ("needsOnSiteRecovery", r#","detail":"secret-detail""#, None),
+    ];
+    let mut jobs = Vec::new();
+    for (n, _) in ends.iter().enumerate() {
+        let job = own_job(&r.u, &r.u.id, true).await;
+        sqlx::query(
+            "UPDATE jobs SET vin = $2, confirmation_level = 'onSiteApproval' WHERE id = $1::uuid",
+        )
+        .bind(&job)
+        .bind(format!("1HGCM82633A{n:06}"))
+        .execute(&r.u.w.pool)
+        .await
+        .unwrap();
+        jobs.push(job);
+    }
+    let line_of = |state: &str, code: Option<&str>| {
+        ended_line(state, code, false).replace("notifyOnly", "onSiteApproval")
+    };
+    let mut client = r.connect().await;
+    let mut seq = 0;
+    for (job, (state, extra, _)) in jobs.iter().zip(ends) {
+        seq += 1;
+        // A device time, one that is not a strict date-time, and none.
+        let time = match seq {
+            1 => format!(r#","occurredAtAgent":"{DECIDED_AT}""#),
+            2 => r#","occurredAtAgent":"yesterday""#.to_owned(),
+            _ => String::new(),
+        };
+        say(&mut client, seq, job, state, &format!("{extra}{time}")).await;
+    }
+    for (n, job) in jobs.iter().take(3).enumerate() {
+        let kept =
+            r.u.w
+                .sql(&format!(
+                    "SELECT coalesce(to_char(agent_reported_at AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), '-') \
+             FROM audit_log WHERE job_id = '{job}' AND action = 'jobEnded'"
+                ))
+                .await;
+        assert_eq!(kept, if n == 0 { DECIDED_AT } else { "-" }, "{n}");
+    }
+    // A redelivery of the last event, then new reports that change no end: any report on a final
+    // job, and the same needsOnSiteRecovery again.
+    send(&mut client, &frame_of(seq, &jobs[5], ends[5].0, ends[5].1)).await;
+    assert_eq!(read_ack(&mut client).await, seq);
+    for (job, state) in [
+        (&jobs[0], "completed"),
+        (&jobs[1], "running"),
+        (&jobs[5], "needsOnSiteRecovery"),
+    ] {
+        seq += 1;
+        say(&mut client, seq, job, state, "").await;
+    }
+    for (job, (state, _, code)) in jobs.iter().zip(ends) {
+        assert_eq!(
+            job_ends(&r.u.w, job).await,
+            [line_of(state, code)],
+            "{state}"
+        );
+    }
+    // The recovery run of the job ends it anew.
+    say(&mut client, seq + 1, &jobs[5], "running", "").await;
+    say(&mut client, seq + 2, &jobs[5], "completed", "").await;
+    assert_eq!(
+        job_ends(&r.u.w, &jobs[5]).await,
+        [
+            line_of("needsOnSiteRecovery", None),
+            line_of("completed", None),
+        ]
+    );
     r.finish().await;
 }
 
@@ -1753,7 +1855,15 @@ async fn the_agents_own_end_replaces_a_deadline_end_and_is_final() {
         "{warning}"
     );
     assert!(!warning.contains("received"), "{warning}");
-    assert_eq!(audit_rows(&r.u, &job).await, "");
+    // The agent's `expired` replaced the server's end: a row of its own, since the end is now
+    // the agent's.
+    assert_eq!(
+        job_ends(&r.u.w, &job).await,
+        [
+            ended_line("expired", None, true),
+            ended_line("expired", None, false),
+        ]
+    );
     r.finish().await;
 }
 
@@ -1789,7 +1899,13 @@ async fn a_later_state_reopens_a_deadline_end_and_takes_the_lock_again() {
     say(&mut client, 2, &job, "completed", "").await;
     assert_eq!(line(&r.u, &job).await, "completed|-|-|-|true|true|true");
     assert_eq!(holders(&r.u).await, "");
-    assert_eq!(audit_rows(&r.u, &job).await, "");
+    assert_eq!(
+        job_ends(&r.u.w, &job).await,
+        [
+            ended_line("expired", None, true),
+            ended_line("completed", None, false),
+        ]
+    );
     assert_eq!(r.counts.applied.load(Ordering::Relaxed), 2);
     r.finish().await;
 }
@@ -1816,15 +1932,18 @@ async fn a_reopened_job_whose_lock_another_job_holds_runs_without_it_and_is_reco
     say(&mut client, 1, &job, "running", "").await;
     assert_eq!(line(&r.u, &job).await, "running|-|-|-|false|true|true");
     assert_eq!(holders(&r.u).await, other, "the holder's row stays");
+    let by_deadline = r#"jobEnded:{"state": "expired", "endedByServer": true}"#;
     assert_eq!(
         audit_rows(&r.u, &job).await,
-        format!(r#"jobReopenedWithoutLock:{{"state": "running", "lockHeldBy": "{other}"}}"#)
+        format!(
+            r#"{by_deadline},jobReopenedWithoutLock:{{"state": "running", "lockHeldBy": "{other}"}}"#
+        )
     );
     assert_eq!(
         r.u.w
             .sql(&format!(
                 "SELECT concat_ws('|', (operator_id IS NULL)::text, (agent_id::text = '{}')::text, vin) \
-             FROM audit_log WHERE job_id = '{job}'",
+             FROM audit_log WHERE job_id = '{job}' AND action = 'jobReopenedWithoutLock'",
                 r.u.id
             ))
             .await,
@@ -1848,7 +1967,7 @@ async fn a_reopened_job_whose_lock_another_job_holds_runs_without_it_and_is_reco
         line(&r.u, &without_vin).await,
         "running|-|-|-|false|true|true"
     );
-    assert_eq!(audit_rows(&r.u, &without_vin).await, "");
+    assert_eq!(audit_rows(&r.u, &without_vin).await, by_deadline);
     // An end replaces a deadline end directly, with its failure.
     say(
         &mut client,
@@ -1863,6 +1982,13 @@ async fn a_reopened_job_whose_lock_another_job_holds_runs_without_it_and_is_reco
         "failed|exchangeFailed|-|-|true|true|true"
     );
     assert_eq!(holders(&r.u).await, other);
+    assert_eq!(
+        job_ends(&r.u.w, &ended).await,
+        [
+            ended_line("expired", None, true),
+            ended_line("failed", Some("exchangeFailed"), false),
+        ]
+    );
     r.finish().await;
 }
 
@@ -1980,6 +2106,19 @@ async fn a_reconcile_ends_by_kind_the_delivered_jobs_the_agent_no_longer_holds()
         line(&r.u, &foreign).await,
         "received|-|-|-|false|false|true"
     );
+    let recovery = [ended_line(
+        "needsOnSiteRecovery",
+        Some("notHeldByAgent"),
+        true,
+    )];
+    let failed = [ended_line("failed", Some("notHeldByAgent"), true)];
+    assert_eq!(job_ends(&r.u.w, &writes).await, recovery);
+    for job in &reads {
+        assert_eq!(job_ends(&r.u.w, job).await, failed);
+    }
+    for job in [&held, &undelivered, &ended, &foreign] {
+        assert_eq!(job_ends(&r.u.w, job).await, Vec::<String>::new());
+    }
     // The server's end is final: the agent's late report is stored and acknowledged only.
     say(&mut client, 1, &writes, "running", "").await;
     assert_eq!(
@@ -1987,6 +2126,25 @@ async fn a_reconcile_ends_by_kind_the_delivered_jobs_the_agent_no_longer_holds()
         "needsOnSiteRecovery|notHeldByAgent|-|-|true|false|true"
     );
     assert_eq!(r.counts.applied.load(Ordering::Relaxed), 0);
+    // The same list on a new connection, whose later delivery it judges, ends nothing again.
+    let mut again = r.connect().await;
+    let marker = own_job(&r.u, &r.u.id, true).await;
+    sqlx::query("UPDATE jobs SET delivered_at = now() - interval '1 hour' WHERE id = $1::uuid")
+        .bind(&marker)
+        .execute(&r.u.w.pool)
+        .await
+        .unwrap();
+    send(&mut again, &reconcile_of(&[&held])).await;
+    until_line(
+        &r.u,
+        &marker,
+        "needsOnSiteRecovery|notHeldByAgent|-|-|true|false|true",
+    )
+    .await;
+    assert_eq!(job_ends(&r.u.w, &writes).await, recovery);
+    for job in &reads {
+        assert_eq!(job_ends(&r.u.w, job).await, failed);
+    }
     r.finish().await;
 }
 

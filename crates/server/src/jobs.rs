@@ -984,7 +984,11 @@ const CANCEL_UNSENT_SQL: &str = concat!(
     job_retain_until!("now()", "$1::uuid"),
     " \
        WHERE tenant_id = $1::uuid AND id = $2::uuid \
-       RETURNING tenant_id, id, vin) ",
+       RETURNING ",
+    audit::ended_columns!(),
+    "), audited AS (",
+    audit::insert_job_ended!("true", "NULL", ""),
+    ") ",
     db::delete_own_lock!()
 );
 
@@ -1106,12 +1110,8 @@ impl Inner {
             } else {
                 CANCEL_RECORD_SQL
             };
-            sqlx::query(statement)
-                .bind(&operator.tenant_id)
-                .bind(job_id)
-                .bind(&operator.operator_id)
-                .execute(&mut *tx)
-                .await?;
+            // Before the statement that may end the job, so that the request's row comes before
+            // the end's.
             audit::job_cancel_requested(
                 &mut tx,
                 &operator.tenant_id,
@@ -1120,6 +1120,12 @@ impl Inner {
                 unsent,
             )
             .await?;
+            sqlx::query(statement)
+                .bind(&operator.tenant_id)
+                .bind(job_id)
+                .bind(&operator.operator_id)
+                .execute(&mut *tx)
+                .await?;
         }
         // Read again for the answer: the job as this transaction leaves it.
         let Some(job) = listed_job(&mut tx, operator, job_id).await? else {

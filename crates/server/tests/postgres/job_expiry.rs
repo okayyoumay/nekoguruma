@@ -17,7 +17,8 @@ use server::job_queue::TAKE_SQL;
 
 use crate::control::{open, token};
 use crate::job_queue::{
-    LONG, SENT, ack, add_job, add_job_with, command, reject, settings, until_logged, until_row,
+    LONG, SENT, ack, add_job, add_job_with, command, ended_line, job_ends, reject, settings,
+    until_logged, until_row,
 };
 use crate::redeem::{capture, instruction_key};
 use crate::serving::Running;
@@ -107,12 +108,12 @@ async fn holders(u: &Up) -> String {
     .await
 }
 
-/// Counts of the tables an end must not write to (E4, E5, E6).
+/// Counts of the tables an end must not write to (E4, E5, E6), its own audit row apart.
 async fn other_writes(u: &Up) -> String {
     u.w.sql(
         "SELECT concat_ws('|', (SELECT count(*) FROM agent_events), \
              (SELECT count(*) FROM agent_event_cursor), (SELECT count(*) FROM change_feed), \
-             (SELECT count(*) FROM audit_log))",
+             (SELECT count(*) FROM audit_log WHERE action <> 'jobEnded'))",
     )
     .await
 }
@@ -184,6 +185,18 @@ async fn a_received_job_is_ended_as_expired_from_its_deadline_and_not_before() {
     );
     // E4, E5, E6.
     assert_eq!(other_writes(&u).await, writes);
+    // The audit row of each end, written by no later pass (design 8.2.3).
+    assert_eq!(expire(&u.w.pool).await.unwrap(), 0);
+    for ended in [&past_undelivered, &past_delivered] {
+        assert_eq!(
+            job_ends(&u.w, ended).await,
+            [ended_line("expired", None, true)]
+        );
+    }
+    assert_eq!(
+        job_ends(&u.w, &before_undelivered).await,
+        Vec::<String>::new()
+    );
     u.finish().await;
 }
 
@@ -464,9 +477,11 @@ async fn a_row_another_transaction_holds_is_skipped_at_once_and_ended_by_the_nex
 #[tokio::test]
 async fn two_passes_at_once_end_each_job_once_and_free_each_lock_once() {
     let u = quiet().await;
+    let mut jobs = Vec::new();
     for n in 0..40 {
         let job = job(&u, -1).await;
         hold(&u, &job, &format!("1HGCM82633A{n:06}")).await;
+        jobs.push(job);
     }
     let (a, b) = (u.w.pg.pool(), u.w.pg.pool());
     let (first, second) = tokio::join!(expire(&a), expire(&b));
@@ -477,6 +492,12 @@ async fn two_passes_at_once_end_each_job_once_and_free_each_lock_once() {
         "40"
     );
     assert_eq!(u.w.sql("SELECT count(*) FROM vehicle_locks").await, "0");
+    for job in &jobs {
+        assert_eq!(
+            job_ends(&u.w, job).await,
+            [ended_line("expired", None, true)]
+        );
+    }
     u.finish().await;
 }
 
@@ -490,6 +511,11 @@ async fn a_revoked_agents_undelivered_job_is_ended_and_its_lock_freed() {
     assert_eq!(expire(&u.w.pool).await.unwrap(), 1);
     assert_eq!(line(&u, &job).await, "expired|true|-|-|false|false|false");
     assert_eq!(holders(&u).await, "");
+    // The row of a job with a VIN keeps it in its column only.
+    assert_eq!(
+        job_ends(&u.w, &job).await,
+        [ended_line("expired", None, true)]
+    );
     u.finish().await;
 }
 

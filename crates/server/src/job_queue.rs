@@ -18,7 +18,8 @@
 //! lease: delivery is at least once, and a resend carries the same stored bytes under a new
 //! command ID. The agent's answers settle a delivery by connection and command ID, and write only
 //! while the row still carries the delivery's mark and attempt number; a rejection ends the job,
-//! and nothing is resent after it.
+//! and nothing is resent after it. Every end a pass or an answer writes has the job's `jobEnded`
+//! audit row in its statement (8.2.3).
 //!
 //! Before it locks a row, a pass reads the tenants with a job it may end (of a retired key, or
 //! with an instruction over the frame limit) and takes their retention-setting locks; it ends
@@ -73,6 +74,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::agent_events::{self, Cause, Event, Stored};
+use crate::audit::{ended_columns, insert_job_ended};
 use crate::comm_log_requests::Answer;
 use crate::db::{delete_own_lock, failure, statement_timeouts};
 use crate::health::may_log;
@@ -318,8 +320,11 @@ WITH ended AS ( \
     retired!(),
     " \
     FOR UPDATE SKIP LOCKED) \
-  RETURNING tenant_id, id, vin), \
-released AS ( ",
+  RETURNING ",
+    ended_columns!(),
+    "), audited AS (",
+    insert_job_ended!("true", "NULL", ""),
+    "), released AS ( ",
     delete_own_lock!(),
     ") \
 SELECT count(*) FROM ended"
@@ -346,7 +351,11 @@ WITH ended AS ( \
     job_retain_until!("now()", "$1::uuid"),
     " \
   WHERE tenant_id = $1::uuid AND id = $2::uuid \
-  RETURNING tenant_id, id, vin) ",
+  RETURNING ",
+    ended_columns!(),
+    "), audited AS (",
+    insert_job_ended!("true", "NULL", ""),
+    ") ",
     delete_own_lock!()
 );
 
@@ -384,7 +393,11 @@ const REJECTED_SQL: &str = concat!(
        WHERE tenant_id = $1::uuid AND id = $2::uuid AND state = 'received' \
          AND finished_at IS NULL AND delivered_at IS NULL ",
     mark_guard!("$4", "$5"),
-    " RETURNING tenant_id, id, vin) ",
+    " RETURNING ",
+    ended_columns!(),
+    "), audited AS (",
+    insert_job_ended!("true", "NULL", ""),
+    ") ",
     delete_own_lock!()
 );
 
@@ -1237,12 +1250,16 @@ async fn read(
         .fetch_all(&mut *tx)
         .await?;
     retention_settings::lock_shared_each(&mut tx, &locked).await?;
-    let (ended,): (i64,) = sqlx::query_as(SWEEP_SQL)
-        .bind(&locked)
-        .fetch_one(&mut *tx)
-        .await?;
-    if ended > 0 {
-        tracing::info!(jobs = ended, "jobs signed by a retired key were ended");
+    // The sweep ends only jobs of the locked tenants. With none it is not run, so that a pass
+    // with nothing to end, which also stores the agents' events, never waits for `audit_log`.
+    if !locked.is_empty() {
+        let (ended,): (i64,) = sqlx::query_as(SWEEP_SQL)
+            .bind(&locked)
+            .fetch_one(&mut *tx)
+            .await?;
+        if ended > 0 {
+            tracing::info!(jobs = ended, "jobs signed by a retired key were ended");
+        }
     }
     if reports.is_empty() {
         return Ok(Read {
@@ -1371,24 +1388,18 @@ async fn store_reports(
     Ok(())
 }
 
-/// The second half of a pass: marks the rows that have a place for their frame, ends those whose
-/// frame cannot be sent (of the tenants in `locked`; another is left for the next pass), commits, and only then gives the marked rows back to be queued. A
-/// failure drops the places and queues nothing.
+/// The second half of a pass: ends the jobs whose frame cannot be sent (of the tenants in
+/// `locked`; another is left for the next pass), marks the rows that have a place for their frame,
+/// commits, and only then gives the marked rows back to be queued. A failure drops the places and
+/// queues nothing.
 async fn mark(
     mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
     dispatched: Dispatched,
     locked: &[String],
 ) -> Result<Vec<Marked>, sqlx::Error> {
     let mut marked = Vec::with_capacity(dispatched.reserved.len());
-    for (job, reservation) in dispatched.reserved {
-        // The take holds the row's lock, so it is there.
-        let (stamp,): (String,) = sqlx::query_as(MARK_SQL)
-            .bind(&job.tenant)
-            .bind(&job.id)
-            .fetch_one(&mut *tx)
-            .await?;
-        marked.push((job, reservation, stamp));
-    }
+    // The ends go first: their audit rows may have to wait for `audit_log`, and no row is
+    // marked while they do.
     for job in &dispatched.too_large {
         if !locked.contains(&job.tenant) {
             continue;
@@ -1399,6 +1410,15 @@ async fn mark(
             .bind(&job.id)
             .execute(&mut *tx)
             .await?;
+    }
+    for (job, reservation) in dispatched.reserved {
+        // The take holds the row's lock, so it is there.
+        let (stamp,): (String,) = sqlx::query_as(MARK_SQL)
+            .bind(&job.tenant)
+            .bind(&job.id)
+            .fetch_one(&mut *tx)
+            .await?;
+        marked.push((job, reservation, stamp));
     }
     tx.commit().await?;
     Ok(marked)

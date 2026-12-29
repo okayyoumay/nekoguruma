@@ -13,7 +13,7 @@
 //!
 //! A pass is one transaction: it reads the tenants that have a job to end, takes each one's
 //! retention-setting lock (ADR-587), and then one statement ends the jobs of those tenants and
-//! writes their retention dates. A job of another tenant is left for the next pass. A pass judges
+//! writes their retention dates; with no such tenant no statement is run. A job of another tenant is left for the next pass. A pass judges
 //! only the database's `now()`; the
 //! process's clock paces the tick and nothing else. The rows are locked with `FOR UPDATE SKIP
 //! LOCKED`, as the retired-key sweep's are ([`crate::job_queue`]): a row a delivery's take, an
@@ -22,7 +22,8 @@
 //! `last_reported_at` and mark stay as they are, and no failure code is written.
 //!
 //! The end writes no `agent_events` row (the server's end is not an agent's event, so the agent's
-//! cursor does not move), no `change_feed` row and no `audit_log` row (ADR-487). A failed pass
+//! cursor does not move) and no `change_feed` row (ADR-487); it writes each job's `jobEnded`
+//! audit row in the same statement (8.2.3). A failed pass
 //! writes nothing, is logged at most once in [`LOG_EVERY`] and is tried again at the next tick.
 //! The task ends when the stop begins, in its wait and in the statement, before the pool closes.
 
@@ -34,6 +35,7 @@ use sqlx::PgPool;
 use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
+use crate::audit::{ended_columns, insert_job_ended};
 use crate::db::{delete_own_lock, failure, statement_timeouts};
 use crate::health::may_log;
 use crate::retention_settings::{self, job_retain_until};
@@ -63,8 +65,8 @@ pub const EXPIRING_TENANTS_SQL: &str = concat!(
     " ORDER BY 1"
 );
 
-/// Ends the jobs of the tenants `$1` that are past their time, marking the end as the deadline's
-/// and writing the retention date (ADR-587), skipping rows another transaction holds; the result
+/// Ends the jobs of the tenants `$1` that are past their time, marking the end as the deadline's,
+/// writing the retention date (ADR-587) and the audit row, skipping rows another transaction holds; the result
 /// counts the ended jobs, as the delete's rows do not. A job that names a VIN
 /// loses the lock row that names it (design 8.8); another job's row, or none, stays.
 #[doc(hidden)]
@@ -81,8 +83,11 @@ WITH ended AS ( \
     overdue!(),
     " \
     FOR UPDATE SKIP LOCKED) \
-  RETURNING tenant_id, id, vin), \
-released AS ( ",
+  RETURNING ",
+    ended_columns!(),
+    "), audited AS (",
+    insert_job_ended!("true", "NULL", ""),
+    "), released AS ( ",
     delete_own_lock!(),
     ") \
 SELECT count(*) FROM ended"
@@ -121,6 +126,12 @@ pub async fn expire(pool: &PgPool) -> Result<u64, sqlx::Error> {
     let tenants: Vec<String> = sqlx::query_scalar(EXPIRING_TENANTS_SQL)
         .fetch_all(&mut *tx)
         .await?;
+    // The statement ends only jobs of these tenants. With none it is not run, so that a pass with
+    // nothing to end never waits for `audit_log`.
+    if tenants.is_empty() {
+        tx.commit().await?;
+        return Ok(0);
+    }
     retention_settings::lock_shared_each(&mut tx, &tenants).await?;
     let (ended,): (i64,) = sqlx::query_as(EXPIRE_SQL)
         .bind(&tenants)

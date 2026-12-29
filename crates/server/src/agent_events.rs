@@ -17,7 +17,8 @@
 //! A stored `jobState` event is then applied to its job (design 5.6, ADR-481): in the same
 //! transaction, under a lock on the sender's own job row, [`crate::job_state::decide`] picks one
 //! write, and the one that ends the job deletes the job's own vehicle lock in the same statement. A
-//! report that is not applied is stored and acknowledged all the same.
+//! report that is not applied is stored and acknowledged all the same. A report that changes a
+//! job's end state writes its `jobEnded` audit row in the statement that ends the job (8.2.3).
 //!
 //! A report that ends a job as `completed` also makes the dataset of the job's result, in the same
 //! transaction, when that result is already there ([`crate::datasets`], ADR-583).
@@ -410,7 +411,9 @@ const LOCK_HOLDER_SQL: &str = "SELECT l.job_id::text FROM jobs j JOIN vehicle_lo
      WHERE j.tenant_id = $1::uuid AND j.id = $2::uuid";
 /// `$3` the state, `$4` the failure code, `$5` the procedure code, `$6` the detail. The job's own
 /// vehicle lock goes in the same statement (design 8.8, ADR-480); a lock another job took after
-/// this one's expired stays. The retention date is written from the same `now()` (ADR-587).
+/// this one's expired stays. The retention date is written from the same `now()` (ADR-587). The
+/// job's `jobEnded` audit row goes in the same statement when `$7` is true, with `$8` the event's
+/// device time.
 const END_SQL: &str = concat!(
     "WITH ended AS ( \
        UPDATE jobs SET state = $3, failure_code = $4, procedure_code = $5, failure_detail = $6, \
@@ -420,7 +423,11 @@ const END_SQL: &str = concat!(
     job_retain_until!("now()", "$1::uuid"),
     " \
        WHERE tenant_id = $1::uuid AND id = $2::uuid \
-       RETURNING tenant_id, id, vin) ",
+       RETURNING ",
+    audit::ended_columns!(),
+    "), audited AS (",
+    audit::insert_job_ended!("false", "$8::timestamptz", "WHERE $7::boolean"),
+    ") ",
     delete_own_lock!()
 );
 /// The approval's stamp, the server's time (design 16.3); a later approval keeps the first.
@@ -487,7 +494,7 @@ pub(crate) async fn store(
                 out.ack(event.connection, event.seq);
                 match (&event.job_id, &event.report) {
                     (Some(job), Some(report)) => {
-                        apply(&mut tx, &tenant, agent, job, event.seq, report, &mut out).await?;
+                        apply(&mut tx, &tenant, agent, job, event, report, &mut out).await?;
                     }
                     // A job ID that is not canonical names no job.
                     (None, Some(report)) => {
@@ -542,10 +549,11 @@ async fn apply(
     tenant: &str,
     agent: &AgentId,
     job: &str,
-    seq: u64,
+    event: &Event,
     report: &Report,
     out: &mut Stored,
 ) -> Result<(), sqlx::Error> {
+    let seq = event.seq;
     let row: Option<(String, bool, bool, bool)> = sqlx::query_as(JOB_LOCK_SQL)
         .bind(tenant)
         .bind(job)
@@ -584,6 +592,12 @@ async fn apply(
             return Ok(());
         }
         Decision::End => {
+            // A later report may repeat the end of a job it may replace (ADR-481): the job ends
+            // as it already had, which is no news for the audit log. The agent's own `expired`
+            // over the server's at a deadline is news: the end is now the agent's.
+            let changed = current
+                .as_ref()
+                .is_none_or(|c| !c.finished || c.state != state || c.expired_at_deadline);
             sqlx::query(END_SQL)
                 .bind(tenant)
                 .bind(job)
@@ -591,6 +605,8 @@ async fn apply(
                 .bind(report.failure_code)
                 .bind(&report.procedure_code)
                 .bind(&report.detail)
+                .bind(changed)
+                .bind(&event.occurred_at)
                 .execute(&mut *tx)
                 .await?;
             // A statement of its own: the end's own statement would not see its update.

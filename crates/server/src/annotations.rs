@@ -33,7 +33,7 @@ use axum::http::header::{self, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use shared_proto::is_canonical_uuid;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::audit;
 use crate::change_feed::{self, Change};
@@ -47,7 +47,8 @@ use crate::record_templates::template::Object;
 use crate::register::closing;
 use crate::work_records::value::has_refused_control;
 use crate::work_records::{
-    Inner, Refusal, Subject, Target, is_uuid_v7, parsed_body, writer, writer_before_the_body,
+    FAILED, Inner, Refusal, Subject, Target, is_uuid_v7, parsed_body, writer,
+    writer_before_the_body,
 };
 
 /// The path of a dataset's annotations: creation and list.
@@ -321,6 +322,8 @@ enum Deletion {
     Deleted,
     /// The annotation was deleted before.
     AlreadyDeleted,
+    /// The annotation reads as not deleted and two updates did not mark it: an invariant broke.
+    Unmarkable,
 }
 
 /// The deleting transaction. Read committed is stated: of two deletions at once, the second's
@@ -343,36 +346,54 @@ async fn mark_deleted(
     if !is_canonical_uuid(annotation) {
         return Ok(Deletion::NoAnnotation);
     }
-    let marked = sqlx::query(
-        "UPDATE annotations SET deleted_at = clock.now, updated_at = clock.now, \
-             version = version + 1 \
-         FROM (SELECT clock_timestamp() AS now) AS clock \
-         WHERE tenant_id = $1::uuid AND dataset_id = $2::uuid AND id = $3::uuid \
-             AND deleted_at IS NULL",
-    )
-    .bind(tenant)
-    .bind(dataset)
-    .bind(annotation)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        == 1;
-    if !marked {
-        let (there,): (bool,) = sqlx::query_as(
-            "SELECT EXISTS (SELECT 1 FROM annotations \
-             WHERE tenant_id = $1::uuid AND dataset_id = $2::uuid AND id = $3::uuid)",
+    // An annotation goes from absent to live to deleted and never back, and the dataset's lock
+    // keeps its row. But a creation can commit between the update that finds no row and the read
+    // that then finds it live; the second update sees that row, so it either marks it or finds
+    // that another deletion has.
+    for _ in 0..2 {
+        let marked = sqlx::query(
+            "UPDATE annotations SET deleted_at = clock.now, updated_at = clock.now, \
+                 version = version + 1 \
+             FROM (SELECT clock_timestamp() AS now) AS clock \
+             WHERE tenant_id = $1::uuid AND dataset_id = $2::uuid AND id = $3::uuid \
+                 AND deleted_at IS NULL",
         )
         .bind(tenant)
         .bind(dataset)
         .bind(annotation)
-        .fetch_one(&mut *tx)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if marked {
+            return record_deletion(tx, operator, dataset, annotation).await;
+        }
+        let found: Option<(bool,)> = sqlx::query_as(
+            "SELECT deleted_at IS NOT NULL FROM annotations \
+             WHERE tenant_id = $1::uuid AND dataset_id = $2::uuid AND id = $3::uuid",
+        )
+        .bind(tenant)
+        .bind(dataset)
+        .bind(annotation)
+        .fetch_optional(&mut *tx)
         .await?;
-        return Ok(if there {
-            Deletion::AlreadyDeleted
-        } else {
-            Deletion::NoAnnotation
-        });
+        match found {
+            None => return Ok(Deletion::NoAnnotation),
+            Some((true,)) => return Ok(Deletion::AlreadyDeleted),
+            Some((false,)) => {}
+        }
     }
+    Ok(Deletion::Unmarkable)
+}
+
+/// Writes the audit row and the change of the annotation that `tx` marked deleted, and commits.
+async fn record_deletion(
+    mut tx: Transaction<'_, Postgres>,
+    operator: &SessionOperator,
+    dataset: &str,
+    annotation: &str,
+) -> Result<Deletion, audit::WriteError> {
+    let tenant = &operator.tenant_id;
     audit::annotation_deleted(&mut tx, tenant, &operator.operator_id, annotation, dataset).await?;
     let change = Change::AnnotationDeleted { annotation };
     change_feed::append(&mut tx, tenant, dataset, change).await?;
@@ -407,6 +428,15 @@ pub async fn delete(
             tracing::info!(operator_id = %operator.operator_id, "annotation deleted");
         }
         Deletion::AlreadyDeleted => {}
+        Deletion::Unmarkable => {
+            tracing::error!(
+                tenant_id = %operator.tenant_id,
+                dataset_id = %dataset,
+                annotation_id = %annotation,
+                "a live annotation was not marked deleted by two updates"
+            );
+            return Problem::new(StatusCode::INTERNAL_SERVER_ERROR, FAILED).into_response();
+        }
         Deletion::Refused(refusal) => return inner.refused(&operator, refusal),
         Deletion::NoAnnotation => {
             return Problem::with_code(

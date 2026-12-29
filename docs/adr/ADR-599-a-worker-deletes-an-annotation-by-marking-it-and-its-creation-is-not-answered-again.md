@@ -6,9 +6,10 @@
 
 ## Context
 
-Design 6.8 gives the Operator role the editing of work records and annotations (4.4 merges both), and ADR-586 left annotations with no route that changes or
-removes one. A deletion has to say who may make it, what a repeat of it and of the annotation's
-creation answer, and how a second session learns of it.
+Design 6.8's role table gives the Operator role the editing of work records, and the adding and
+deleting of annotations. ADR-586 left annotations with no route that changes or removes one. A
+deletion has to say who may make it, what a repeat of it and of the annotation's creation answer,
+and how a second session learns of it.
 
 ## Decision
 
@@ -25,7 +26,11 @@ creation answer, and how a second session learns of it.
 4. **Repeats.** Deleting a deleted annotation is 204 again, as removing a retention setting that
    is not there is (`api/openapi.yaml`), so that a client that lost the answer can send the request again.
    The update names `deleted_at IS NULL`, so of any number of requests one marks the row, and only
-   that one writes the audit row and the change.
+   that one writes the audit row and the change. An update that marked nothing is followed by a
+   read of the row's `deleted_at`: no row is 404, a deleted one 204. A creation can commit between
+   the two statements, so a row that reads as live is updated once more, in the same transaction;
+   the second update either marks it or finds it deleted by another request. A row that is live
+   after that is a broken invariant: 500, logged with the IDs, and nothing is written.
 5. **A repeated creation** of a deleted annotation, with the same dataset, target, text and
    verdict, is 409 `ANNOTATION_DELETED`. Another dataset or content under the ID stays 422
    `ANNOTATION_ID_IN_USE`.

@@ -1396,8 +1396,9 @@ new date. No deletion touches `agent_event_cursor`.
 - **`DELETE /api/v1/datasets/{datasetId}/annotations/{annotationId}`** takes no body. One READ
   COMMITTED transaction judges the access (404, 403) with the dataset's row locked
   `FOR KEY SHARE`, sets `deleted_at` where it is null and commits that with the `annotationDeleted`
-  audit row and change (204). Where nothing was marked, an annotation of that ID in the dataset
-  is 204 with nothing written, and none is 404 `NO_SUCH_ANNOTATION`.
+  audit row and change (204). Where nothing was marked, it reads the row: a deleted one is 204
+  with nothing written, none is 404 `NO_SUCH_ANNOTATION`, and a live one, whose creation committed
+  in between, is marked by running the update once more.
 - **The list** asks for no role and writes nothing; it leaves out deleted annotations and is by
   creation time, then ID, unpaged.
 

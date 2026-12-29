@@ -877,6 +877,44 @@ async fn concurrent_deletions_of_one_annotation_write_one() {
     lab.u.finish().await;
 }
 
+// A creation can commit after the deletion's update has looked for the row and before the deletion
+// reads whether there is one.
+#[tokio::test]
+async fn a_deletion_that_overtakes_the_creation_it_names_marks_it() {
+    let lab = Lab::new().await;
+    let dataset = lab.dataset().await;
+    // A statement trigger runs even for an update of no row: the deletion's transaction waits in
+    // it, between its statements, for a lock that the test holds.
+    exec(
+        &lab.u,
+        "CREATE FUNCTION wait_here() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             PERFORM pg_advisory_xact_lock(4242); RETURN NULL; END $$; \
+         CREATE TRIGGER wait_here AFTER UPDATE ON annotations \
+             FOR EACH STATEMENT EXECUTE FUNCTION wait_here()"
+            .to_owned(),
+    )
+    .await;
+    let mut held = lab.u.w.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(4242)")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let annotation = id(1);
+    let (removal, ()) = tokio::join!(delete(&lab, &lab.alice, &dataset, &annotation), async {
+        wait_for_lock(&lab.u.w, UPDATE).await;
+        added(&add(&lab, &lab.alice, &dataset, &body(1)).await, 201);
+        held.commit().await.unwrap();
+    });
+    deleted(&removal);
+    assert_eq!(
+        listed(&lab, &lab.alice, &dataset).await,
+        Vec::<Value>::new()
+    );
+    assert_eq!(counts(&lab).await, expect(1, 1));
+    assert_eq!(deletions(&lab).await, each(1));
+    lab.u.finish().await;
+}
+
 #[tokio::test]
 async fn a_repeat_of_the_creation_beside_a_deletion_writes_one_change() {
     let lab = Lab::new().await;

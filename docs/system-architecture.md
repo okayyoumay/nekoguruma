@@ -285,7 +285,7 @@ Work record field definitions are embedded in neither IR nor screen definitions,
 - Three-way merge using per-field versions. Applies only to work records and annotations (values acquired from the vehicle are non-editable. 4.3). The user resolves only on conflict
 - `navigator.storage.persist()`, a single sync-owner tab via Web Locks, and a leave warning when unsynced
 
-**Change feed**: each creation of a work record or annotation, each applied item write and each deletion of an annotation appends a change to its tenant's feed in the same transaction, numbered in commit order, which `GET /v1/changes` serves from a cursor. A change names what to read again (its kind, the dataset, IDs and an item's version), never what was written. A client takes the head (a request without a cursor), reads its data, then follows from that cursor. Whoever may read a dataset when the feed is read gets its changes, with no role; the changes of a removed dataset are removed with it and no removal is announced (ADR-597).
+**Change feed**: each creation of a work record or annotation, each applied item write and each deletion of an annotation appends a change to its tenant's feed in the same transaction, numbered in commit order, which `GET /v1/changes` serves from a cursor. A change names what to read again (its kind, the dataset, IDs and an item's version), never what was written. A client takes the head (a request without a cursor), reads its data, then follows from that cursor. Whoever may read a dataset when the feed is read gets its changes, with no role; the changes of a removed dataset are removed with it and no removal is announced (ADR-597, ADR-599).
 
 ### 4.5 Acquisition Metadata
 
@@ -672,7 +672,7 @@ Permissions consist of three axes, **evaluated in the order role -> agent accept
 | Role | Permissions |
 |---|---|
 | Viewer | View acquired data |
-| Operator | Acquisition, configuration value writes, editing work records |
+| Operator | Acquisition, configuration value writes, editing work records, adding and deleting annotations (ADR-586, ADR-599) |
 | Reprogrammer | ECU firmware writes |
 | Actuator Tester | Actuator tests, held in addition to Operator (ADR-558) |
 | Remote Operator | Execution while not on site |

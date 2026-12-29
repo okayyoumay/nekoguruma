@@ -2,11 +2,11 @@
 
 **Date:** 2026-12-29
 **Status:** Accepted
-**Affects:** design 4.3, 4.4 and 6.8; `crates/server` (`annotations`, `change_feed`, `audit`), `web/` (`work-records`, `api`), `db/README.md`, `api/openapi.yaml`, `api/asyncapi.yaml`; refines ADR-586 items 4 and 7, extends ADR-597 item 5 and ADR-598 item 3
+**Affects:** design 4.3, 4.4 and 6.8; `crates/server` (`annotations`, `change_feed`, `audit`), `web/` (`work-records`, `api`), `db/README.md`, `api/openapi.yaml`, `api/asyncapi.yaml`; refines ADR-586 items 1, 4 and 7, extends ADR-597 item 5 and ADR-598 item 3
 
 ## Context
 
-Design 13.1's table lists editing annotations among what an operator can do, and ADR-586 left them with no route that changes or
+Design 6.8 gives the Operator role the editing of work records and annotations (4.4 merges both), and ADR-586 left annotations with no route that changes or
 removes one. A deletion has to say who may make it, what a repeat of it and of the annotation's
 creation answer, and how a second session learns of it.
 
@@ -23,7 +23,7 @@ creation answer, and how a second session learns of it.
    until its dataset is removed: the ID stays taken, and a repeated creation is told from a new
    one. The retention passes' counts of removed annotations include it.
 4. **Repeats.** Deleting a deleted annotation is 204 again, as removing a retention setting that
-   is not there is (ADR-587), so that a client that lost the answer can send the request again.
+   is not there is (`api/openapi.yaml`), so that a client that lost the answer can send the request again.
    The update names `deleted_at IS NULL`, so of any number of requests one marks the row, and only
    that one writes the audit row and the change.
 5. **A repeated creation** of a deleted annotation, with the same dataset, target, text and

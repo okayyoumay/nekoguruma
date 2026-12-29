@@ -23,7 +23,7 @@ export type Thrown = (cause: string) => void;
  * call while the page is hidden (it goes on when the page is shown again), and none after 15
  * minutes without user input until `resume` is called. The job view reads its job through one, the
  * on-site approval sends a person's choice to the agent through another (ADR-582), and the work
- * records follow the change feed through a third (ADR-597).
+ * records follow the change feed through a third (ADR-597, ADR-598).
  */
 export class Poller implements ReactiveController {
   /** Whether polling has stopped for want of user input. */

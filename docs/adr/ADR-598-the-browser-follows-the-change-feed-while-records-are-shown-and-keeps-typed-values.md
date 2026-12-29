@@ -2,7 +2,8 @@
 
 **Date:** 2026-12-29
 **Status:** Accepted
-**Affects:** design 9.6; `web/` (`work-records.ts`, `record-item.ts`, `poller.ts`, `api.ts`); extends ADR-597 item 9 (the client's contract) and ADR-585 (an item write names the version it was made against); uses ADR-573's polling rules
+**Affects:** design 9.6; `web/` (`work-records.ts`, `record-item.ts`, `poller.ts`, `api.ts`,
+`job-view.ts`, `on-site-approval.ts`); extends ADR-597 item 9 (the client's contract) and ADR-585 (an item write names the version it was made against); uses ADR-573's polling rules
 
 ## Context
 
@@ -37,17 +38,20 @@ no action of the operator, which keeps the session alive (design 6.4).
    value. One they have changed keeps what they typed; the new stored value is shown with a
    message that it changed. The save still names the version the value was typed against, so the
    server refuses it as stale, and saving again, against the version now shown, replaces the newer
-   value. A value typed while the view's own write was under way names the version that write
-   made.
+   value, unless the typed value equals the stored one (ADR-585 item 7 answers it as unchanged).
+   A value typed while the view's own write was under way names the version that write made.
 7. **Older reads.** A read that answers an item at a lower version than the one the view holds,
    as one that began before the view's own write can, is ignored for that item.
 
 ## Consequences
 
 - Another session's write is never replaced by a first save: the operator is refused once even
-  when the message already showed the new value.
+  when the message already showed the new value, unless the typed value equals the stored one
+  (ADR-585 item 7 answers it as unchanged).
 - Nothing is merged. A change to the same or another field made during an edit is compared by
-  hand; a merge is left to the work on concurrent editing (design 4.4).
+  hand.
+- A read that throws is shown with its caller's message and tried again in `poller.ts`, so this
+  also holds for the job view and the on-site approval.
 - A removed dataset is not announced (ADR-597 item 7), so an open view shows it until a read
   answers 404 or the records are reloaded.
 - An open, visible view in use sends a request every two seconds, and ends doing so early enough

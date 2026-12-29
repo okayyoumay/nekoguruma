@@ -1,7 +1,7 @@
 # ADR-570: Listing a Tenant's IR Documents
 
 **Date:** 2026-12-25
-**Status:** Accepted
+**Status:** Accepted (entries gain `kind`, a `kind` filter, and plans are listed, ADR-600)
 **Affects:** design 6.8, 8.2.6; `api/openapi.yaml` (`GET /v1/documents`); `crates/server` (`documents`, `lib`), `crates/server/docs/ngr-server.md`; extends ADR-500
 
 ## Context

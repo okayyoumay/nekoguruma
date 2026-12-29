@@ -96,9 +96,9 @@ export interface Job {
   datasetRemovedAt?: string;
 }
 
-/** The body of `POST /api/v1/jobs` for the jobs the UI creates (acquisitions). */
-export interface AcquireRequest {
-  kind: 'acquire';
+/** The body of `POST /api/v1/jobs` for the jobs the UI creates. */
+export interface JobRequest {
+  kind: 'acquire' | 'actuatorTest';
   agentId: string;
   vciId: string;
   irDigests: string[];
@@ -257,7 +257,7 @@ function jobOf(response: Response | null, expected: number): Promise<JobResponse
  * one created, so a request whose answer was lost can be sent again (ADR-477).
  */
 export async function createJob(
-  request: AcquireRequest,
+  request: JobRequest,
   idempotencyKey: string,
 ): Promise<JobResponse> {
   const response = await send('/api/v1/jobs', {

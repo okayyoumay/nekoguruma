@@ -1,14 +1,16 @@
 //! A whole server for the browser tests: a throwaway PostgreSQL, `ngr-server` with the pinned
 //! RustFS as its object server and a UI directory, one operator with the roles `worker`,
-//! `actuatorTester` and `admin` to sign in as, a real agent with the simulators, three stored
-//! documents and three more agents (ADR-572, ADR-575, ADR-582).
+//! `actuatorTester` and `admin` to sign in as, a second with the role `worker` alone, a real
+//! agent with the simulators, three stored documents and three more agents (ADR-572, ADR-575,
+//! ADR-582).
 //!
 //! The real agent is a debug `ngr-agent` registered and connected as a process, whose J2534
 //! worker loads `sim-vci` with a simulated ECU behind it. The stored documents are told apart by
 //! variant name. Two are acquisitions: `sim` reads the ECU's VIN and one other identifier and
 //! ends, and `sim-wait` reads the VIN and then waits two minutes, so that a test can cancel a job
 //! the agent is running. `sim-actuator` has the program of `sim` marked an actuator test, so that
-//! a job of it waits for on-site approval. The three other agents are rows written
+//! a job of it waits for on-site approval. The second operator is on no agent's allow-list and has
+//! the same password. The three other agents are rows written
 //! straight into the database, with no agent process behind them, so all offline. Two list the
 //! operator as an allowed user and one does not (design 6.6).
 //!
@@ -46,6 +48,9 @@ const DISPLAY_NAME: &str = "E2E Operator";
 /// The roles that may create jobs, actuator tests included, list documents and write work records,
 /// and `admin`, which may store the record template a test needs (design 6.8).
 const ROLES: [&str; 3] = ["worker", "actuatorTester", "admin"];
+/// A second user, without `actuatorTester`, for what the UI does not offer such an operator.
+const WORKER_USERNAME: &str = "e2e-worker";
+const WORKER_DISPLAY_NAME: &str = "E2E Worker";
 /// The name the real agent is registered under.
 const AGENT_NAME: &str = "E2E Bench Agent";
 /// The VCI name of the simulated VCI's registration definition.
@@ -96,11 +101,12 @@ const START_LIMIT: Duration = Duration::from_secs(120);
 const COMMAND_LIMIT: Duration = Duration::from_secs(30);
 /// How long the connected agent may take to be listed online with the simulated VCI.
 ///
-/// The Playwright configuration of `web/` waits 660 seconds for the ready line, more than the
+/// The Playwright configuration of `web/` waits 720 seconds for the ready line, more than the
 /// bounded waits before it add up to: 60 for the database's start, [`START_LIMIT`] (120) for the
-/// server, 60 each for the `user add` and `registration-code` commands, 10 for the login, 60 for
-/// each of the three documents, [`COMMAND_LIMIT`] (30) each for the agent's `identity` and
-/// `register`, and this limit plus the 10 seconds of its last request (55): 605 seconds.
+/// server, 60 each for the two `user add` commands and the `registration-code` command, 10 for the
+/// login, 60 for each of the three documents, [`COMMAND_LIMIT`] (30) each for the agent's
+/// `identity` and `register`, and this limit plus the 10 seconds of its last request (55): 665
+/// seconds.
 const ONLINE_LIMIT: Duration = Duration::from_secs(45);
 /// How long after the server's end a stop signal still explains it. A signal sent to the process
 /// group reaches the server too, which may end before this program has seen its own.
@@ -446,6 +452,13 @@ async fn run(arguments: Arguments, password: String) -> Result<(), String> {
     let config = dir.path().join("ngr-server.toml");
     let operator = binary.add_user(&config, USERNAME, DISPLAY_NAME, &ROLES, &password);
     eprintln!("ngr-e2e-server: the user {USERNAME} has the roles {ROLES:?}");
+    binary.add_user(
+        &config,
+        WORKER_USERNAME,
+        WORKER_DISPLAY_NAME,
+        &["worker"],
+        &password,
+    );
     add_agents(&database, &operator).await?;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, arguments.port));
     let cookie = login(addr, USERNAME, &password).await;

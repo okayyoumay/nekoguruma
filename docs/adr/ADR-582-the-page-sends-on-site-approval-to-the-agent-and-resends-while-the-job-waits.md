@@ -1,7 +1,7 @@
 # ADR-582: The Page Sends On-Site Approval to the Agent, and Resends While the Job Waits
 
 **Date:** 2026-12-26
-**Status:** Accepted
+**Status:** Accepted (Decision item 7 revised by ADR-595: the form also creates actuator-test jobs, and the waits are 665 seconds and 720)
 **Affects:** design 6.3, 9.6, 13.4, 16.3; `web/` (`src/on-site-approval.ts`, `src/job-view.ts`, `src/api.ts`, `e2e/`), `crates/server` (`ui`, `docs/ngr-server.md`), `crates/ngr-server-harness` (`ngr-e2e-server`); amends ADR-566 item 5; extends ADR-572 items 1 and 4 and ADR-575 item 3; uses ADR-559, ADR-579 and ADR-580
 
 ## Context

@@ -7,9 +7,9 @@ import {
   documents,
   failureMessage,
   vcisOf,
-  type AcquireRequest,
   type Agent,
   type DocumentSummary,
+  type JobRequest,
   type Refusal,
 } from './api.ts';
 import { controlStyles } from './styles.ts';
@@ -22,9 +22,11 @@ function documentLabel(document: DocumentSummary): string {
 }
 
 /**
- * The form that creates an acquisition job on an online agent's VCI from one stored IR document
- * (design 9.6). `agents` is the list the agent list read. The documents are read when the form
- * appears, and again on request. While the answer to a creation has not arrived, every request
+ * The form that creates a job on an online agent's VCI from one stored IR document (design 9.6):
+ * an acquisition, or, when `mayActuatorTest` is set, an actuator test if the operator chooses it.
+ * The documents offered are those whose actuator-test mark agrees with the kind. `agents` is the
+ * list the agent list read. The documents are read when the form appears, and again on request.
+ * While the answer to a creation has not arrived, every request
  * goes out under the same idempotency key, and the form offers to send the unanswered one again,
  * which finds the job if one was created (ADR-477). Fires `ngr-job-created` with the job's ID, and `ngr-signed-out`
  * when the server answers that there is no session.
@@ -57,6 +59,8 @@ class NgrJobForm extends LitElement {
 
   static override properties = {
     agents: { attribute: false },
+    mayActuatorTest: { attribute: false },
+    kind: { state: true },
     agentId: { state: true },
     listed: { state: true },
     truncated: { state: true },
@@ -67,9 +71,12 @@ class NgrJobForm extends LitElement {
   };
 
   declare agents: Agent[];
+  /** Whether the kind choice is offered: the operator holds the role `actuatorTester`. */
+  declare mayActuatorTest: boolean;
+  declare private kind: JobRequest['kind'];
   /** The chosen agent, whose VCIs the next control offers. */
   declare private agentId: string;
-  /** The documents a job of this form can name; null before they are read. */
+  /** The stored documents; null before they are read. */
   declare private listed: DocumentSummary[] | null;
   declare private truncated: boolean;
   declare private documentsFailure: Refusal | null;
@@ -77,11 +84,13 @@ class NgrJobForm extends LitElement {
   declare private message: string;
 
   /** The first request that may have created a job without the answer arriving, and its key. */
-  declare private unanswered: { request: AcquireRequest; key: string } | null;
+  declare private unanswered: { request: JobRequest; key: string } | null;
 
   constructor() {
     super();
     this.agents = [];
+    this.mayActuatorTest = false;
+    this.kind = 'acquire';
     this.agentId = '';
     this.listed = null;
     this.truncated = false;
@@ -107,8 +116,7 @@ class NgrJobForm extends LitElement {
     if (!this.isConnected) return;
     switch (result.kind) {
       case 'listed':
-        // An acquisition may not name an actuator test's document (ADR-558).
-        this.listed = result.documents.filter((document) => !document.actuatorTest);
+        this.listed = result.documents;
         this.truncated = result.truncated;
         break;
       case 'signedOut':
@@ -120,6 +128,21 @@ class NgrJobForm extends LitElement {
     }
   }
 
+  /** The kind of the job to create: an acquisition for whoever is not offered the choice. */
+  private chosenKind(): JobRequest['kind'] {
+    return this.mayActuatorTest ? this.kind : 'acquire';
+  }
+
+  /** The documents a job of the chosen kind may name (ADR-558). */
+  private offered(): DocumentSummary[] {
+    const marked = this.chosenKind() === 'actuatorTest';
+    return (this.listed ?? []).filter((document) => document.actuatorTest === marked);
+  }
+
+  private readonly onKind = (event: Event): void => {
+    this.kind = (event.target as HTMLInputElement).value as JobRequest['kind'];
+  };
+
   private readonly onAgent = (event: Event): void => {
     this.agentId = (event.target as HTMLSelectElement).value;
   };
@@ -130,8 +153,8 @@ class NgrJobForm extends LitElement {
     const form = new FormData(event.target as HTMLFormElement);
     const value = (name: string): string => String(form.get(name) ?? '');
     const vin = value('vin');
-    const request: AcquireRequest = {
-      kind: 'acquire',
+    const request: JobRequest = {
+      kind: this.chosenKind(),
       agentId: value('agent'),
       vciId: value('vci'),
       irDigests: [value('document')],
@@ -145,7 +168,7 @@ class NgrJobForm extends LitElement {
     await this.create(request);
   };
 
-  private async create(request: AcquireRequest): Promise<void> {
+  private async create(request: JobRequest): Promise<void> {
     if (this.pending) return;
     const held = this.unanswered;
     const key = held?.key ?? crypto.randomUUID();
@@ -177,7 +200,7 @@ class NgrJobForm extends LitElement {
       : failureMessage('Creating the job', result);
   }
 
-  private resendButton(request: AcquireRequest): TemplateResult {
+  private resendButton(request: JobRequest): TemplateResult {
     return html`<button
       type="button"
       aria-disabled=${this.pending ? 'true' : 'false'}
@@ -191,14 +214,35 @@ class NgrJobForm extends LitElement {
     if (this.documentsFailure) return '';
     if (this.listed === null) return 'Loading documents…';
     if (this.truncated) return 'There are more documents than are offered here.';
-    return this.listed.length === 0 ? 'No document is stored for acquisitions.' : '';
+    if (this.offered().length > 0) return '';
+    const kinds = this.chosenKind() === 'actuatorTest' ? 'actuator tests' : 'acquisitions';
+    return `No document is stored for ${kinds}.`;
+  }
+
+  private kindChoice(): TemplateResult {
+    const choice = (value: JobRequest['kind'], label: string): TemplateResult =>
+      html`<label>
+        <input
+          type="radio"
+          name="kind"
+          value=${value}
+          .checked=${live(this.kind === value)}
+          @change=${this.onKind}
+        />
+        ${label}
+      </label>`;
+    return html`<fieldset>
+      <legend>Job kind</legend>
+      ${choice('acquire', 'Acquisition')} ${choice('actuatorTest', 'Actuator test')}
+    </fieldset>`;
   }
 
   override render(): TemplateResult {
     const agent = this.agents.find(({ agentId }) => agentId === this.agentId);
     return html`
-      <h2 id="title">New acquisition job</h2>
+      <h2 id="title">New job</h2>
       <form method="post" aria-labelledby="title" @submit=${this.onSubmit}>
+        ${this.mayActuatorTest ? this.kindChoice() : ''}
         <label for="agent">Agent</label>
         <select
           id="agent"
@@ -233,7 +277,7 @@ class NgrJobForm extends LitElement {
         <select id="document" name="document" required>
           <option value="">Choose a document</option>
           ${repeat(
-            this.listed ?? [],
+            this.offered(),
             ({ digest }) => digest,
             (document) =>
               html`<option value=${document.digest}>${documentLabel(document)}</option>`,

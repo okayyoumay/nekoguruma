@@ -15,7 +15,7 @@ const executablePath = process.env.NGR_E2E_CHROMIUM;
 const exe = process.platform === 'win32' ? '.exe' : '';
 const simVci = { win32: 'sim_vci.dll', darwin: 'libsim_vci.dylib' }[process.platform as string];
 
-// The server the tests start takes the operator's password from the environment.
+// The server the tests start takes the test operators' password from the environment.
 process.env.NGR_E2E_PASSWORD = PASSWORD;
 
 export default defineConfig({
@@ -53,10 +53,10 @@ export default defineConfig({
     // The line the program prints once the agent is online with the simulated VCI. There is no
     // `url` beside it: Playwright takes whichever of the two comes first.
     wait: { stdout: /NGR_E2E_READY/ },
-    // Above the program's own bounded waits before that line, which add up to 605 s (the
-    // database, the server, its two commands, the login and three documents, the agent's two commands
-    // and its connection), so that a hang fails with the program's message.
-    timeout: 660_000,
+    // Above the program's own bounded waits before that line, which add up to 665 s (the
+    // database, the server, its three commands, the login and three documents, the agent's two
+    // commands and its connection), so that a hang fails with the program's message.
+    timeout: 720_000,
     stdout: 'pipe',
     // Lets the program stop the processes it started; the default kills it outright.
     // Above the program's longest stop: 90 s for the agent, then 30 s for the server, then the

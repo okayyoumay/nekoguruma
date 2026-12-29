@@ -143,6 +143,7 @@ class NgrSession extends LitElement {
       ></ngr-agent-list>
       <ngr-job-form
         .agents=${this.agents}
+        .mayActuatorTest=${this.operator.roles.includes('actuatorTester')}
         @ngr-job-created=${this.onJobCreated}
         @ngr-signed-out=${this.signedOut}
       ></ngr-job-form>

@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::document::tests::{empty_program, vin_document};
-use crate::identification::{NoPlans, PlanSourceError};
+use crate::identification::tests as plans;
 use crate::instruction;
 use crate::journal::{JobContent, Journal, StageId, StepRef};
 use crate::launch::Api;
@@ -184,6 +184,8 @@ struct FakeObjects {
     read_fails: StdMutex<Option<Answer>>,
     /// An artifact `fetch_all` lists among its objects, at this path.
     artifact: StdMutex<Option<PathBuf>>,
+    /// What `read_plan` gives; a read with none here is refused.
+    plan: StdMutex<Option<PlanObjects>>,
     gate: tokio::sync::Semaphore,
 }
 
@@ -199,6 +201,7 @@ impl FakeObjects {
             read: StdMutex::default(),
             read_fails: StdMutex::default(),
             artifact: StdMutex::default(),
+            plan: StdMutex::default(),
             gate: tokio::sync::Semaphore::new(0),
         }
     }
@@ -315,6 +318,23 @@ impl Objects for FakeObjects {
             bytes.ok_or(FetchError::Local { why: "not cached" }),
         ))
     }
+
+    fn read_plan<'a>(
+        &'a self,
+        _instruction: &'a VerifiedInstruction,
+        _attempts: u32,
+    ) -> ObjectFuture<'a, PlanObjects> {
+        let got = self
+            .plan
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(FetchError::Refused {
+                why: "scripted",
+                status: None,
+            });
+        Box::pin(std::future::ready(got))
+    }
 }
 
 /// The VCIs of a test: one name is found, its workers directory holds no worker, so a job that
@@ -340,16 +360,6 @@ impl VciLookup for FakeVcis {
     }
 }
 
-/// A plan source that holds one plan under the hash given and answers every other hash with the
-/// bytes it has, as a source that cannot be trusted does.
-struct FakePlans(Vec<u8>);
-
-impl PlanSource for FakePlans {
-    fn plan(&self, _plan_hash: &[u8; 32]) -> Result<Vec<u8>, PlanSourceError> {
-        Ok(self.0.clone())
-    }
-}
-
 /// What an intake is started over.
 struct Stores {
     dir: tempfile::TempDir,
@@ -365,7 +375,6 @@ struct Stores {
     ledger: ReceivedJobs,
     attempts: ResumeAttempts,
     decisions: OnSiteDecisions,
-    plans: Arc<dyn PlanSource + Send + Sync>,
     preset: &'static str,
     /// While set, the outbox's writes fail.
     outbox_fails: Arc<AtomicBool>,
@@ -391,7 +400,6 @@ impl Stores {
                 }),
             },
             objects: Arc::<FakeObjects>::clone(&self.objects),
-            plans: Arc::clone(&self.plans),
             vcis: Arc::<FakeVcis>::clone(&self.vcis),
             workers: Arc::new(crate::vci_shell::LaunchedWorkers),
             mode: OperatingMode::User,
@@ -423,33 +431,26 @@ impl std::ops::Deref for Rig {
 
 impl Rig {
     fn new() -> Rig {
-        Rig::with(
-            Arc::new(NoPlans),
-            Arc::new(TokioClock {
-                start: Instant::now(),
-            }),
-        )
+        Rig::with(Arc::new(TokioClock {
+            start: Instant::now(),
+        }))
     }
 
     /// A rig on the device's real clock, for a test whose blocking lock wait runs in real time.
     fn new_real_clock() -> Rig {
-        Rig::with(
-            Arc::new(NoPlans),
-            Arc::new(RealClock {
-                start: std::time::Instant::now(),
-            }),
-        )
+        Rig::with(Arc::new(RealClock {
+            start: std::time::Instant::now(),
+        }))
     }
 
-    fn with(plans: Arc<dyn PlanSource + Send + Sync>, clock: Arc<dyn Clock>) -> Rig {
-        Rig::holding(plans, clock, |_| Vec::new())
+    fn with(clock: Arc<dyn Clock>) -> Rig {
+        Rig::holding(clock, |_| Vec::new())
     }
 
     /// A rig whose intake starts holding the jobs `prepare` makes (ADR-513): it can write the
     /// ledger, the outcome record, the attempts and the journals the restart finds.
     fn holding_jobs(prepare: impl FnOnce(&Held<'_>) -> Vec<HeldJob>) -> Rig {
         Rig::holding(
-            Arc::new(NoPlans),
             Arc::new(TokioClock {
                 start: Instant::now(),
             }),
@@ -457,16 +458,11 @@ impl Rig {
         )
     }
 
-    fn holding(
-        plans: Arc<dyn PlanSource + Send + Sync>,
-        clock: Arc<dyn Clock>,
-        prepare: impl FnOnce(&Held<'_>) -> Vec<HeldJob>,
-    ) -> Rig {
-        Rig::build(plans, clock, "personal", prepare)
+    fn holding(clock: Arc<dyn Clock>, prepare: impl FnOnce(&Held<'_>) -> Vec<HeldJob>) -> Rig {
+        Rig::build(clock, "personal", prepare)
     }
 
     fn build(
-        plans: Arc<dyn PlanSource + Send + Sync>,
         clock: Arc<dyn Clock>,
         preset: &'static str,
         prepare: impl FnOnce(&Held<'_>) -> Vec<HeldJob>,
@@ -540,7 +536,6 @@ impl Rig {
             ledger,
             attempts,
             decisions,
-            plans,
             preset,
             outbox_fails,
             decisions_fail,
@@ -755,39 +750,51 @@ async fn a_program_instruction_naming_other_than_one_document_is_refused_before_
     assert_eq!(rig.vcis.found.load(Ordering::SeqCst), 0);
 }
 
-/// Without a plan hash, or with a plan source that has no plan (the production agent's), an
-/// identification instruction is refused before anything is fetched.
+/// Without a plan hash an identification instruction is refused before anything is fetched.
 #[tokio::test(start_paused = true)]
 async fn an_identification_instruction_without_a_plan_is_refused_before_any_fetch() {
     let rig = Rig::new();
     let read = reading_document();
-    let mut spec = Spec::new(1, JobKind::Identify, &[&read]);
-    rig.deliver(&spec).await;
-    spec.job = 2;
-    spec.plan = Some([7; 32]);
-    rig.deliver(&spec).await;
-    for job in [1, 2] {
-        assert_eq!(
-            rig.ended(job).await,
-            state("failed", Some("instructionRejected"))
-        );
-    }
+    rig.deliver(&Spec::new(1, JobKind::Identify, &[&read]))
+        .await;
+    assert_eq!(
+        rig.ended(1).await,
+        state("failed", Some("instructionRejected"))
+    );
     assert!(rig.objects.fetches().is_empty());
+}
+
+/// An identification instruction and the plan its hash names, with the plan's one document, as the
+/// object source gives them.
+fn planned_job(rig: &Rig) -> Spec {
+    let (document, bytes) = plans::named(plans::document(0x90, 0x7E0, 0x7E8, |_| {}));
+    let (plan_hash, plan) = plans::named(plans::plan(&[document]).encode().unwrap());
+    *rig.objects.plan.lock().unwrap() = Some(PlanObjects {
+        plan,
+        documents: vec![(document, bytes)],
+    });
+    let mut spec = Spec::new(1, JobKind::Identify, &[]);
+    spec.plan = Some(plan_hash);
+    spec
+}
+
+/// The plan and its documents come from the object source, and a plan that loads reaches the VCI
+/// lookup.
+#[tokio::test(start_paused = true)]
+async fn an_identification_jobs_plan_is_read_from_the_object_source() {
+    let rig = Rig::new();
+    let spec = planned_job(&rig);
+    rig.deliver(&spec).await;
+    rig.ended(1).await;
+    assert_eq!(rig.vcis.found.load(Ordering::SeqCst), 1);
 }
 
 /// A plan whose SHA-256 is not the instruction's plan hash is refused before the VCI is looked
 /// up, so no lock is taken and no worker launched.
 #[tokio::test(start_paused = true)]
 async fn a_plan_that_hashes_differently_from_its_plan_hash_is_refused_before_any_link() {
-    let read = reading_document();
-    let rig = Rig::with(
-        Arc::new(FakePlans(b"not the plan the hash names".to_vec())),
-        Arc::new(TokioClock {
-            start: Instant::now(),
-        }),
-    );
-    rig.objects.has(&read);
-    let mut spec = Spec::new(1, JobKind::Identify, &[&read]);
+    let rig = Rig::new();
+    let mut spec = planned_job(&rig);
     spec.plan = Some([9; 32]);
     rig.deliver(&spec).await;
     assert_eq!(
@@ -796,6 +803,20 @@ async fn a_plan_that_hashes_differently_from_its_plan_hash_is_refused_before_any
     );
     assert_eq!(rig.vcis.found.load(Ordering::SeqCst), 0);
     assert!(!rig.locks_taken());
+}
+
+/// A plan the server refused ends the job as a rejected instruction.
+#[tokio::test(start_paused = true)]
+async fn a_refused_plan_ends_the_job_without_a_run() {
+    let rig = Rig::new();
+    let mut spec = Spec::new(1, JobKind::Identify, &[]);
+    spec.plan = Some([7; 32]);
+    rig.deliver(&spec).await;
+    assert_eq!(
+        rig.ended(1).await,
+        state("failed", Some("instructionRejected"))
+    );
+    assert_eq!(rig.vcis.found.load(Ordering::SeqCst), 0);
 }
 
 // ---------------------------------------------------------------- the fetch
@@ -1240,7 +1261,6 @@ async fn an_end_that_was_recorded_and_not_reported_is_appended_at_the_next_start
         let outcomes = OutcomeRecord::open_in(&registration, AGENT_ID).unwrap();
         let (_intake, handle) = start(Parts {
             objects: Arc::new(FakeObjects::new()),
-            plans: Arc::new(NoPlans),
             workers: Arc::new(crate::vci_shell::LaunchedWorkers),
             vcis: Arc::new(FakeVcis {
                 dir: dir.path().to_owned(),
@@ -1656,7 +1676,6 @@ async fn an_end_kept_in_memory_is_appended_while_the_intake_is_idle() {
     objects.then(Answer::Refused);
     let (intake, handle) = start(Parts {
         objects: Arc::<FakeObjects>::clone(&objects),
-        plans: Arc::new(NoPlans),
         workers: Arc::new(crate::vci_shell::LaunchedWorkers),
         vcis: Arc::new(FakeVcis {
             dir: dir.path().to_owned(),
@@ -2406,7 +2425,6 @@ async fn the_wait_for_the_locks_of_a_job_no_deadline_judges_is_bounded_and_not_c
     let read = reading_document();
     let mut held_job = None;
     let rig = Rig::holding(
-        Arc::new(NoPlans),
         Arc::new(RealClock {
             start: std::time::Instant::now(),
         }),

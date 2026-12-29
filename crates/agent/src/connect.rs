@@ -85,7 +85,6 @@ use crate::control::{self, Collaborators, ControlError, SharedOutbox};
 use crate::deadline::{IssueMark, MarkError, SystemClock};
 use crate::fetch::Fetcher;
 use crate::fetch::store::{ObjectStore, StoreError};
-use crate::identification::NoPlans;
 use crate::identity::{AgentKey, IdentityError, agent_key};
 use crate::intake;
 use crate::journal::{JobKey, dir_source};
@@ -600,7 +599,6 @@ async fn run_session<S: WorkerSupply>(
                     trust: Arc::new(trust),
                 },
                 objects: Arc::new(fetcher),
-                plans: Arc::new(NoPlans),
                 vcis,
                 workers,
                 mode,

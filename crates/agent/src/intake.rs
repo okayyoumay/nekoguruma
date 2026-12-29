@@ -26,7 +26,7 @@
 //!    ends `expired`;
 //! 2. the instruction's shape: a job that needs two-person approval is a rejected instruction,
 //!    since the agent has no such step; a kind other than identification names exactly one
-//!    document, an identification instruction names a plan whose source ([`PlanSource`]) has it;
+//!    document, an identification instruction names a plan by its hash;
 //! 3. the fetch of what the instruction names ([`Objects`], the [`Fetcher`] in production): a
 //!    refusal the server proved ends the job as a rejected instruction, a fault of the agent's own
 //!    as `preconditionFailed` with `internal`, and a server that cannot be reached, with the
@@ -76,10 +76,9 @@ use crate::comm_log::CommLogStatus;
 use crate::control::{Intake, IntakeError, SharedOutbox, Taken};
 use crate::deadline::{Clock, IssueMark, Verdict};
 use crate::document::JobDocument;
-use crate::fetch::{FetchError, Fetched, Fetcher, Kind as ObjectKind};
+use crate::fetch::{FetchError, Fetched, Fetcher, Kind as ObjectKind, PlanObjects};
 use crate::identification::{
-    CheckedPlan, IdentificationReport, PlanRefused, PlanSource, check_plan, load_plan,
-    run_identification,
+    CheckedPlan, IdentificationReport, PlanRefused, check_plan, load_plan, run_identification,
 };
 use crate::inputs::ServiceSources;
 use crate::instruction::VerifiedInstruction;
@@ -150,6 +149,14 @@ pub trait Objects: Send + Sync {
         digest: &'a [u8; 32],
         attempts: u32,
     ) -> ObjectFuture<'a, Vec<u8>>;
+
+    /// An identification instruction's plan and the documents it lists
+    /// ([`Fetcher::read_plan`]).
+    fn read_plan<'a>(
+        &'a self,
+        instruction: &'a VerifiedInstruction,
+        attempts: u32,
+    ) -> ObjectFuture<'a, PlanObjects>;
 }
 
 impl Objects for Fetcher {
@@ -169,12 +176,19 @@ impl Objects for Fetcher {
     ) -> ObjectFuture<'a, Vec<u8>> {
         Box::pin(Fetcher::read_document(self, instruction, digest, attempts))
     }
+
+    fn read_plan<'a>(
+        &'a self,
+        instruction: &'a VerifiedInstruction,
+        attempts: u32,
+    ) -> ObjectFuture<'a, PlanObjects> {
+        Box::pin(Fetcher::read_plan(self, instruction, attempts))
+    }
 }
 
 /// What the intake works with.
 pub struct Parts<S = LaunchedWorkers> {
     pub objects: Arc<dyn Objects>,
-    pub plans: Arc<dyn PlanSource + Send + Sync>,
     pub vcis: Arc<dyn VciLookup + Send + Sync>,
     /// Where a job's worker comes from once its locks are held: [`LaunchedWorkers`] in the agent,
     /// a hardware check's own supply under it (ADR-514 item 4).
@@ -940,11 +954,16 @@ impl<S: WorkerSupply> Worker<S> {
         if self.expired(mode.deadline) {
             return Err(Ending::expired());
         }
-        let plan_bytes = shape(instruction, &*self.parts.plans)?;
+        shape(instruction)?;
         let fetched = self.fetch(instruction, key, mode).await?;
-        let (documents, raw) = self
-            .read_documents(instruction, plan_bytes.is_some(), key, mode)
-            .await?;
+        let documents = self.read_documents(instruction, key, mode).await?;
+        let plan = if instruction.instruction().kind == JobKind::Identify {
+            let objects = &self.parts.objects;
+            let read = || objects.read_plan(instruction, FETCH_ATTEMPTS);
+            Some(self.read_object(key, mode, "the plan", read).await?)
+        } else {
+            None
+        };
         let artifact = self.read_artifact(instruction, &fetched).await?;
         // The checks load the documents and the plan, which is work for a blocking thread.
         let first_run = mode.first_run();
@@ -952,16 +971,7 @@ impl<S: WorkerSupply> Worker<S> {
             let instruction = Arc::clone(instruction);
             let span = tracing::Span::current();
             tokio::task::spawn_blocking(move || {
-                span.in_scope(|| {
-                    prepare(
-                        &instruction,
-                        documents,
-                        plan_bytes,
-                        &raw,
-                        artifact,
-                        first_run,
-                    )
-                })
+                span.in_scope(|| prepare(&instruction, documents, plan, artifact, first_run))
             })
             .await
         };
@@ -1052,66 +1062,68 @@ impl<S: WorkerSupply> Worker<S> {
         }
     }
 
+    /// What `read` gives, read through the object source: a read the server did not answer is
+    /// waited for as a fetch is, and a refusal or a local failure ends the job.
+    async fn read_object<'o, T>(
+        &self,
+        key: &JobKey,
+        mode: &RunMode,
+        what: &'static str,
+        read: impl Fn() -> ObjectFuture<'o, T>,
+    ) -> Result<T, Ending> {
+        loop {
+            let error = tokio::select! {
+                biased;
+                ending = self.interrupted(key, mode) => return Err(ending),
+                got = read() => match got {
+                    Ok(got) => return Ok(got),
+                    Err(error) => error,
+                },
+            };
+            match fetch_class(&error) {
+                FetchClass::Refused => {
+                    tracing::warn!(what, external = external(&error), "an object was refused");
+                    return Err(Ending::rejected("the server refused an object"));
+                }
+                FetchClass::Local => {
+                    return Err(Ending::transient(
+                        FailureCode::Internal,
+                        "an object cannot be read",
+                        &error,
+                    ));
+                }
+                FetchClass::Unavailable => {
+                    if mode.deadline.is_some() {
+                        tracing::warn!(
+                            what,
+                            class = error.class(),
+                            "the server did not give an object; trying again"
+                        );
+                    }
+                    self.wait_unavailable(key, mode).await?;
+                }
+            }
+        }
+    }
+
     /// The documents the instruction names, read through the object source and nowhere else, and
-    /// checked to be exactly the named set. `keep_bytes` keeps the bytes of each, which a plan is
-    /// loaded from. A read the server did not answer is waited for as a fetch is.
+    /// checked to be exactly the named set.
     async fn read_documents(
         &self,
         instruction: &VerifiedInstruction,
-        keep_bytes: bool,
         key: &JobKey,
         mode: &RunMode,
-    ) -> Result<(Vec<JobDocument>, Vec<([u8; 32], Vec<u8>)>), Ending> {
+    ) -> Result<Vec<JobDocument>, Ending> {
         let named = &instruction.instruction().document_hashes;
         let mut documents = Vec::with_capacity(named.len());
-        let mut raw = Vec::new();
         for digest in named {
-            let bytes = loop {
-                let read = self
-                    .parts
-                    .objects
-                    .read_document(instruction, digest, FETCH_ATTEMPTS);
-                let error = tokio::select! {
-                    biased;
-                    ending = self.interrupted(key, mode) => return Err(ending),
-                    bytes = read => match bytes {
-                        Ok(bytes) => break bytes,
-                        Err(error) => error,
-                    },
-                };
-                match fetch_class(&error) {
-                    FetchClass::Refused => {
-                        tracing::warn!(external = external(&error), "a document was refused");
-                        return Err(Ending::rejected("the server refused a document"));
-                    }
-                    FetchClass::Local => {
-                        return Err(Ending::transient(
-                            FailureCode::Internal,
-                            "a document cannot be read",
-                            &error,
-                        ));
-                    }
-                    FetchClass::Unavailable => {
-                        if mode.deadline.is_some() {
-                            tracing::warn!(
-                                class = error.class(),
-                                "the server did not give a document; trying again"
-                            );
-                        }
-                        self.wait_unavailable(key, mode).await?;
-                    }
-                }
-            };
-            // A plan is loaded from the bytes, so they are kept beside the document that is
-            // built from them: at most one more copy of a document (16 MiB at most) per job. The
-            // load checks the whole document, so it runs on a blocking thread.
-            let built = tokio::task::spawn_blocking(move || {
-                let kept = keep_bytes.then(|| bytes.clone());
-                JobDocument::new(bytes).map(|document| (document, kept))
-            })
-            .await;
-            let (document, kept) = match built {
-                Ok(Ok(built)) => built,
+            let objects = &self.parts.objects;
+            let read = || objects.read_document(instruction, digest, FETCH_ATTEMPTS);
+            let bytes = self.read_object(key, mode, "a document", read).await?;
+            // The load checks the whole document, so it runs on a blocking thread.
+            let document = match tokio::task::spawn_blocking(move || JobDocument::new(bytes)).await
+            {
+                Ok(Ok(document)) => document,
                 Ok(Err(error)) => {
                     return Err(Ending::precondition(
                         FailureCode::JobRefused,
@@ -1121,9 +1133,6 @@ impl<S: WorkerSupply> Worker<S> {
                 }
                 Err(_) => return Err(Ending::panicked()),
             };
-            if let Some(bytes) = kept {
-                raw.push((*digest, bytes));
-            }
             documents.push(document);
         }
         if !held_equals_named(named, &documents) {
@@ -1133,7 +1142,7 @@ impl<S: WorkerSupply> Worker<S> {
                 &HeldSetDiffers,
             ));
         }
-        Ok((documents, raw))
+        Ok(documents)
     }
 
     /// The artifact the instruction names, from the cache, when it names one.
@@ -1792,12 +1801,8 @@ fn job_key(instruction: &VerifiedInstruction) -> JobKey {
     }
 }
 
-/// The checks of the instruction's own shape, before any fetch (ADR-511 item 2.1): the plan's
-/// bytes for an identification instruction.
-fn shape(
-    instruction: &VerifiedInstruction,
-    plans: &dyn PlanSource,
-) -> Result<Option<Vec<u8>>, Ending> {
+/// The checks of the instruction's own shape, before any fetch (ADR-511 item 2.1).
+fn shape(instruction: &VerifiedInstruction) -> Result<(), Ending> {
     let named = instruction.instruction();
     // No step of the agent takes a second person's approval (ADR-564).
     if named.confirmation_level == ConfirmationLevel::TwoPerson {
@@ -1807,26 +1812,18 @@ fn shape(
     }
     if named.kind != JobKind::Identify {
         return match named.document_hashes.len() {
-            1 => Ok(None),
+            1 => Ok(()),
             _ => Err(Ending::rejected(
                 "an instruction other than identification must name exactly one document",
             )),
         };
     }
-    let Some(plan_hash) = named.plan_hash else {
+    if named.plan_hash.is_none() {
         return Err(Ending::rejected(
             "an identification instruction names no plan hash",
         ));
-    };
-    match plans.plan(&plan_hash) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) => {
-            tracing::warn!(external = external(&error), "the plan source gave no plan");
-            Err(Ending::rejected(
-                "the agent has no plan the instruction names",
-            ))
-        }
     }
+    Ok(())
 }
 
 /// Whether the documents held are exactly the documents named: every held document's hash is
@@ -1852,27 +1849,32 @@ struct ArtifactMissing;
 fn prepare(
     instruction: &VerifiedInstruction,
     mut documents: Vec<JobDocument>,
-    plan_bytes: Option<Vec<u8>>,
-    raw: &[([u8; 32], Vec<u8>)],
+    plan: Option<PlanObjects>,
     artifact: Option<([u8; 32], Artifact)>,
     first_run: bool,
 ) -> Result<Prepared, Ending> {
     let named = instruction.instruction();
-    if let Some(plan_bytes) = plan_bytes {
-        let loaded = load_plan(&plan_bytes, raw, Some(instruction)).map_err(|error| {
-            match error {
-                // The instruction vouches for another plan than the one the source gave.
-                PlanRefused::PlanHashMismatch
-                | PlanRefused::InstructionNamesNoPlan
-                | PlanRefused::InstructionNotIdentify => {
-                    tracing::warn!(external = external(&error), "the plan is not the named one");
-                    Ending::rejected("the plan's hash differs from the instruction's")
+    if let Some(objects) = plan {
+        let loaded =
+            load_plan(&objects.plan, &objects.documents, Some(instruction)).map_err(|error| {
+                match error {
+                    // The instruction vouches for another plan than the one the source gave.
+                    PlanRefused::PlanHashMismatch
+                    | PlanRefused::InstructionNamesNoPlan
+                    | PlanRefused::InstructionNotIdentify => {
+                        tracing::warn!(
+                            external = external(&error),
+                            "the plan is not the named one"
+                        );
+                        Ending::rejected("the plan's hash differs from the instruction's")
+                    }
+                    other => Ending::precondition(
+                        FailureCode::JobRefused,
+                        "the plan does not load",
+                        &other,
+                    ),
                 }
-                other => {
-                    Ending::precondition(FailureCode::JobRefused, "the plan does not load", &other)
-                }
-            }
-        })?;
+            })?;
         let plan = check_plan(&loaded).map_err(|error| {
             Ending::precondition(FailureCode::JobRefused, "the plan is refused", &error)
         })?;

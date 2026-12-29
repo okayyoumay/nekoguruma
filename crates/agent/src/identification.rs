@@ -338,9 +338,9 @@ pub struct LoadedPlan {
     documents: Vec<(Sha256, JobDocument)>,
 }
 
-/// Where the plan bytes named by an identification instruction's plan hash come from, for the
-/// intake (ADR-511 item 10). The bytes are checked afterwards by [`load_plan`], which compares
-/// their SHA-256 with the instruction's hash, so a source is not trusted.
+/// Where an offline kit's plan bytes come from, by the plan hash the kit names
+/// ([`crate::offline_kit::judge`], ADR-593). The bytes are hashed again by the caller, so a source
+/// is not trusted. A job's plan is read through the intake's object source instead (ADR-600).
 pub trait PlanSource {
     /// The bytes of the plan whose SHA-256 is `plan_hash`.
     fn plan(&self, plan_hash: &Sha256) -> Result<Vec<u8>, PlanSourceError>;
@@ -357,9 +357,7 @@ pub enum PlanSourceError {
     NotFound(String),
 }
 
-/// The plan source of the production agent: the server serves no identification plan yet, so
-/// it has none and every request is refused with [`PlanSourceError::NoSource`] (ADR-511 item
-/// 10).
+/// A source with no plans: every request is refused with [`PlanSourceError::NoSource`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoPlans;
 
@@ -3930,7 +3928,7 @@ pub(crate) mod tests {
         service.request.as_mut().unwrap().sid = 0x2E;
     }
 
-    pub(super) fn named(bytes: Vec<u8>) -> (Sha256, Vec<u8>) {
+    pub(crate) fn named(bytes: Vec<u8>) -> (Sha256, Vec<u8>) {
         (sha2::Sha256::digest(&bytes).into(), bytes)
     }
 

@@ -563,6 +563,25 @@ async fn an_add_that_waits_for_a_held_dataset_is_unavailable() {
 }
 
 #[tokio::test]
+async fn a_deletion_that_waits_for_a_held_dataset_is_unavailable() {
+    let lab = Lab::new().await;
+    let dataset = lab.dataset().await;
+    added(&add(&lab, &lab.alice, &dataset, &body(1)).await, 201);
+    let mut hold = lab.u.w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM datasets WHERE id = $1::uuid FOR UPDATE")
+        .bind(&dataset)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let r = delete(&lab, &lab.alice, &dataset, &id(1)).await;
+    problem(&r, 503, None, "a held dataset");
+    assert_eq!(document(&r)["title"], "Annotations unavailable");
+    hold.rollback().await.unwrap();
+    assert_eq!(deletions(&lab).await, each(0));
+    lab.u.finish().await;
+}
+
+#[tokio::test]
 async fn an_id_that_is_freed_while_the_annotation_is_added_is_used() {
     let lab = Lab::new().await;
     let gone = lab.dataset().await;
@@ -688,8 +707,8 @@ async fn a_worker_deletes_an_annotation_once_and_the_list_leaves_it_out() {
         lab.u
             .w
             .sql(&format!(
-                "SELECT concat_ws('|', version, updated_at > created_at, \
-                     deleted_at > created_at, deleted_at, updated_at) \
+                "SELECT concat_ws('|', version, updated_at = deleted_at, \
+                     deleted_at > created_at, deleted_at) \
                  FROM annotations WHERE id = '{}'",
                 id(1)
             ))
@@ -820,8 +839,7 @@ async fn a_deletion_that_is_refused_marks_nothing() {
         ("no UUID", "first".to_owned()),
     ] {
         let r = delete(&lab, &lab.alice, &dataset, &annotation).await;
-        problem(&r, 404, None, what);
-        assert_eq!(document(&r)["title"], "No such annotation", "{what}");
+        problem(&r, 404, Some("NO_SUCH_ANNOTATION"), what);
     }
     let origin = pinned_origin(lab.u.s.addr.port());
     let r = delete_from(&lab, None, &origin, &dataset, &id(1)).await;

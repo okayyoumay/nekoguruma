@@ -267,6 +267,9 @@ async fn an_expired_dataset_goes_with_everything_under_it_and_is_audited_once() 
         }
         n += 10;
     }
+    // A deleted annotation goes with its dataset and is counted with the others.
+    let r = annotations::delete(&lab, &lab.alice, &expired, &record_id(1)).await;
+    assert_eq!(r.status, 204, "{} {}", r.head, r.body);
     let job = job_of(&lab, &expired).await;
     let audits = other_audits(&lab).await;
     let reads = [

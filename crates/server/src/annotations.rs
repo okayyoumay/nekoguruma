@@ -20,7 +20,7 @@
 //!
 //! A deletion is judged in this order: the request guard, the method, the session layer, the path
 //! (404), and then one transaction that judges the read rule (404), the role (403) and the
-//! annotation (404 when the dataset has none of that ID) before it marks the row and writes its
+//! annotation (404 `NO_SUCH_ANNOTATION` when the dataset has none of that ID) before it marks the row and writes its
 //! audit row and its change (204). One that is deleted already answers 204 and writes nothing.
 
 use std::sync::Arc;
@@ -261,7 +261,8 @@ async fn insert(
 }
 
 /// `POST /api/v1/datasets/{datasetId}/annotations`: 201 with the `Annotation` this request made,
-/// or 200 with it when the same request made it before.
+/// or 200 with it when the same request made it before, or 409 `ANNOTATION_DELETED` when the
+/// annotation that request made has been deleted since.
 pub async fn create(
     State(annotations): State<Annotations>,
     Extension(operator): Extension<SessionOperator>,
@@ -343,8 +344,9 @@ async fn mark_deleted(
         return Ok(Deletion::NoAnnotation);
     }
     let marked = sqlx::query(
-        "UPDATE annotations SET deleted_at = clock_timestamp(), \
-             updated_at = clock_timestamp(), version = version + 1 \
+        "UPDATE annotations SET deleted_at = clock.now, updated_at = clock.now, \
+             version = version + 1 \
+         FROM (SELECT clock_timestamp() AS now) AS clock \
          WHERE tenant_id = $1::uuid AND dataset_id = $2::uuid AND id = $3::uuid \
              AND deleted_at IS NULL",
     )
@@ -407,7 +409,12 @@ pub async fn delete(
         Deletion::AlreadyDeleted => {}
         Deletion::Refused(refusal) => return inner.refused(&operator, refusal),
         Deletion::NoAnnotation => {
-            return Problem::new(StatusCode::NOT_FOUND, "No such annotation").into_response();
+            return Problem::with_code(
+                StatusCode::NOT_FOUND,
+                "No such annotation",
+                "NO_SUCH_ANNOTATION",
+            )
+            .into_response();
         }
     }
     let mut done = StatusCode::NO_CONTENT.into_response();

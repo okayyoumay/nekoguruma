@@ -2,11 +2,11 @@
 
 **Date:** 2026-12-29
 **Status:** Accepted
-**Affects:** design 4.3 and 4.4; `crates/server` (`annotations`, `change_feed`, `audit`), `web/` (`work-records`, `api`), `db/README.md`, `api/openapi.yaml`, `api/asyncapi.yaml`; refines ADR-586 items 4 and 7, extends ADR-597 item 5 and ADR-598 item 3
+**Affects:** design 4.3, 4.4 and 6.8; `crates/server` (`annotations`, `change_feed`, `audit`), `web/` (`work-records`, `api`), `db/README.md`, `api/openapi.yaml`, `api/asyncapi.yaml`; refines ADR-586 items 4 and 7, extends ADR-597 item 5 and ADR-598 item 3
 
 ## Context
 
-Design 6.8 lets a worker edit annotations, and ADR-586 left them with no route that changes or
+Design 13.1's table lists editing annotations among what an operator can do, and ADR-586 left them with no route that changes or
 removes one. A deletion has to say who may make it, what a repeat of it and of the annotation's
 creation answer, and how a second session learns of it.
 
@@ -17,8 +17,8 @@ creation answer, and how a second session learns of it.
    seen.
 2. **Access.** That of adding one: the dataset's read rule, then the role `worker` with no scope.
    The author is not special, as any worker who reads a dataset writes its work records. A caller
-   who reads and may write gets 404 for an ID the dataset has no annotation of, another dataset's
-   annotation included.
+   who reads and may write gets 404 `NO_SUCH_ANNOTATION` for an ID the dataset has no annotation
+   of, another dataset's annotation included.
 3. **Soft delete.** `deleted_at` and `updated_at` are set and `version` is raised. The row stays
    until its dataset is removed: the ID stays taken, and a repeated creation is told from a new
    one. The retention passes' counts of removed annotations include it.

@@ -2291,7 +2291,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '404':
-          description: The caller can read no dataset of this ID, or the dataset has no annotation of this ID
+          description: The caller can read no dataset of this ID, or the dataset has no annotation of this ID (`code` `NO_SUCH_ANNOTATION`)
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -3001,6 +3001,7 @@ components:
             - RECORD_ID_IN_USE
             - ANNOTATION_ID_IN_USE
             - ANNOTATION_DELETED
+            - NO_SUCH_ANNOTATION
             - RECORD_TEMPLATE_NOT_STORED
             - RETENTION_MONTHS_OUT_OF_BOUNDS
             - NO_SUCH_ITEM

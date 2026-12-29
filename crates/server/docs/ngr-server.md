@@ -1397,7 +1397,7 @@ new date. No deletion touches `agent_event_cursor`.
   COMMITTED transaction judges the access (404, 403) with the dataset's row locked
   `FOR KEY SHARE`, sets `deleted_at` where it is null and commits that with the `annotationDeleted`
   audit row and change (204). Where nothing was marked, an annotation of that ID in the dataset
-  is 204 with nothing written, and none is 404.
+  is 204 with nothing written, and none is 404 `NO_SUCH_ANNOTATION`.
 - **The list** asks for no role and writes nothing; it leaves out deleted annotations and is by
   creation time, then ID, unpaged.
 

@@ -37,7 +37,7 @@ when a new model generation ships, since the price ratios between tiers move:
   official effort guidance suggests for simple subagent work, since it only runs commands and
   summarizes their output.
 - **Sonnet** (`scope-shaper`, `implementer`, `doc-sync-checker`): everyday reasoning at a
-  fifth of the top tier's price. `implementer` runs at `medium`, which fits implementation
+  quarter of the top tier's price. `implementer` runs at `medium`, which fits implementation
   from a distilled brief; `scope-shaper` at `high` for the scoping judgment. `doc-sync-checker`
   runs here rather than on Haiku because its audit is judgment (is an ADR needed, does a
   sentence read like spec wording, does a document update really cover the change) over a whole

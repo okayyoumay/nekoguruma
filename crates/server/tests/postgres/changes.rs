@@ -8,7 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ngr_server_harness::http::{Reply, exchange};
 use serde_json::{Value, json};
 
-use crate::annotations::{add, body, path as annotations_path};
+use crate::annotations::{add, body, delete, path as annotations_path};
 use crate::comm_log_uploads::{Who, who};
 use crate::job_read::{OTHER_TENANT, exec, other_tenant};
 use crate::jobs::wait_for_lock;
@@ -78,6 +78,10 @@ fn annotation_change(dataset: &str, n: u32) -> Value {
     json!({ "kind": "annotationAdded", "datasetId": dataset, "annotationId": id(n) })
 }
 
+fn deletion_change(dataset: &str, n: u32) -> Value {
+    json!({ "kind": "annotationDeleted", "datasetId": dataset, "annotationId": id(n) })
+}
+
 #[tokio::test]
 async fn each_write_appends_a_change_that_names_what_to_read_again() {
     let lab = lab().await;
@@ -97,6 +101,8 @@ async fn each_write_appends_a_change_that_names_what_to_read_again() {
         .await;
     assert_eq!(r.status, 200, "{} {}", r.head, r.body);
     annotate(&lab, &dataset, 2).await;
+    let r = delete(&lab, &lab.alice, &dataset, &id(2)).await;
+    assert_eq!(r.status, 204, "{} {}", r.head, r.body);
 
     let written = |version: i32| {
         json!({ "kind": "workRecordItemWritten", "datasetId": dataset, "recordId": id(1),
@@ -107,16 +113,17 @@ async fn each_write_appends_a_change_that_names_what_to_read_again() {
         written(1),
         written(2),
         annotation_change(&dataset, 2),
+        deletion_change(&dataset, 2),
     ];
-    assert_eq!(after(&lab, &lab.alice, 0).await, (all.clone(), cursor(4)));
+    assert_eq!(after(&lab, &lab.alice, 0).await, (all.clone(), cursor(5)));
     assert_eq!(
         after(&lab, &lab.alice, 2).await,
-        (all[2..].to_vec(), cursor(4))
+        (all[2..].to_vec(), cursor(5))
     );
     // At the head: nothing, and the cursor that was sent.
-    assert_eq!(after(&lab, &lab.alice, 4).await, (Vec::new(), cursor(4)));
+    assert_eq!(after(&lab, &lab.alice, 5).await, (Vec::new(), cursor(5)));
     let (none, head) = page_of(&changes(&lab, &lab.alice, "").await);
-    assert_eq!((none, head), (Vec::new(), cursor(4)));
+    assert_eq!((none, head), (Vec::new(), cursor(5)));
     lab.u.finish().await;
 }
 
@@ -171,6 +178,7 @@ async fn a_write_and_its_change_are_stored_together_or_not_at_all() {
     let lab = lab().await;
     let dataset = lab.dataset().await;
     record(&lab, &dataset, 1).await;
+    annotate(&lab, &dataset, 4).await;
     let before = feed(&lab).await;
     let stored = async || {
         lab.u
@@ -179,7 +187,9 @@ async fn a_write_and_its_change_are_stored_together_or_not_at_all() {
                 "SELECT concat_ws('|', (SELECT count(*) FROM work_records), \
                      (SELECT count(*) FROM work_record_items), \
                      (SELECT count(*) FROM work_record_history), \
-                     (SELECT count(*) FROM annotations), (SELECT count(*) FROM audit_log))",
+                     (SELECT count(*) FROM annotations), \
+                     (SELECT count(*) FROM annotations WHERE deleted_at IS NOT NULL), \
+                     (SELECT count(*) FROM audit_log))",
             )
             .await
     };
@@ -210,6 +220,8 @@ async fn a_write_and_its_change_are_stored_together_or_not_at_all() {
         problem(&r, 503, None, "item");
         let r = add(&lab, &lab.alice, &dataset, &body(3)).await;
         problem(&r, 503, None, "annotation");
+        let r = delete(&lab, &lab.alice, &dataset, &id(4)).await;
+        problem(&r, 503, None, "deletion");
         assert_eq!(stored().await, untouched, "{trigger}");
         assert_eq!(feed(&lab).await, before, "{trigger}");
         exec(
@@ -220,8 +232,8 @@ async fn a_write_and_its_change_are_stored_together_or_not_at_all() {
     }
     annotate(&lab, &dataset, 3).await;
     assert_eq!(
-        after(&lab, &lab.alice, 1).await,
-        (vec![annotation_change(&dataset, 3)], cursor(2))
+        after(&lab, &lab.alice, 2).await,
+        (vec![annotation_change(&dataset, 3)], cursor(3))
     );
     lab.u.finish().await;
 }

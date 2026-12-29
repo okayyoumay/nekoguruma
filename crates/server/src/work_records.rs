@@ -56,7 +56,7 @@ pub const MAX_BODY: usize = 4096;
 /// A refusal, or a database failure, is logged at most this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
 /// The title of the 500.
-const FAILED: &str = "The request failed";
+pub(crate) const FAILED: &str = "The request failed";
 
 /// The members of a `WorkRecord` document without `items`, of the row `r`, as a call of
 /// `json_build_object`; `$more` adds further members.

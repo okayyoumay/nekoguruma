@@ -469,6 +469,9 @@ updated or deleted; the server only writes them. The actions written today:
   `operator_id` name the caller; `agent_id`, `job_id` and `vin` are those of the dataset's job;
   `detail` has `annotationId` and `datasetId`, and nothing of what it says. The other columns are
   NULL.
+- `annotationDeleted` (`DELETE /api/v1/datasets/{datasetId}/annotations/{annotationId}`, ADR-599;
+  one row per annotation marked deleted, in the update's transaction, none for a repeat or a
+  refusal): the columns and `detail` of `annotationAdded`.
 - `recordTemplateStored` (`POST /api/v1/record-templates`, ADR-584; one row per stored version,
   in the insert's transaction, none for the same bytes again or a refusal): `tenant_id` and
   `operator_id` name the caller; `detail` has `templateId`, `version` and `digest`. The other
@@ -487,8 +490,9 @@ removed with their dataset (ADR-584).
 
 **Annotations (migration 0028, ADR-586)**
 `annotations` references its dataset with `ON DELETE CASCADE`. `created_at` and `updated_at`
-default to `clock_timestamp()`. `version`, `updated_at` and `deleted_at` have no writer: an
-annotation is added and not changed.
+default to `clock_timestamp()`. A deletion (ADR-599) sets `deleted_at` and `updated_at` and raises
+`version`; the row is kept until its dataset is removed, so the retention passes' `annotations`
+counts include deleted ones. Nothing else changes a row.
 
 **Work records (migration 0027, ADR-585)**
 `work_records` names its `procedure` dataset (`dataset_id`, required, `ON DELETE CASCADE`), a

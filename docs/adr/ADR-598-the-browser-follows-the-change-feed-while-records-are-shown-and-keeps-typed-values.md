@@ -1,7 +1,7 @@
 # ADR-598: The Browser Follows the Change Feed While Work Records Are Shown and Keeps Typed Values
 
 **Date:** 2026-12-29
-**Status:** Accepted
+**Status:** Accepted (item 3: `annotationDeleted` reads nothing either, ADR-599)
 **Affects:** design 9.6; `web/` (`work-records.ts`, `record-item.ts`, `poller.ts`, `api.ts`,
 `job-view.ts`, `on-site-approval.ts`); extends ADR-597 item 9 (the client's contract) and ADR-585 (an item write names the version it was made against); uses ADR-573's polling rules
 

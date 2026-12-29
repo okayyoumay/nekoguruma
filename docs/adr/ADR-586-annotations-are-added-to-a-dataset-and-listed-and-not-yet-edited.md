@@ -1,7 +1,7 @@
 # ADR-586: Annotations Are Added to a Dataset and Listed, and Not Yet Edited
 
 **Date:** 2026-12-27
-**Status:** Accepted (item 1: the change feed is built by ADR-597; the columns stay unused until editing is)
+**Status:** Accepted (item 1: the change feed is built by ADR-597, and annotations are deleted, using the columns, by ADR-599; items 4 and 7 refined by ADR-599 for deleted annotations)
 **Affects:** design 4.3 and 6.8; `crates/server` (`annotations`, `work_records`, `audit`), `db/migrations/0028_annotations.sql`, `db/README.md`, `api/openapi.yaml`; refines ADR-584 item 6 for annotations
 
 ## Context

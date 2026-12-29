@@ -9,7 +9,8 @@
 //! the report (ADR-520 item 6). An agent's report of an on-site approval or refusal writes one in
 //! that same transaction (ADR-562). A stored version of a record template
 //! writes one in the transaction of its insert (ADR-584), and so do a created work record
-//! (ADR-585) and an added annotation (ADR-586), and a change of a retention setting (ADR-587). A
+//! (ADR-585), an added annotation (ADR-586) and a deleted one (ADR-599), and a change of a
+//! retention setting (ADR-587). A
 //! batch of the removal of expired datasets writes one in the transaction that removes them
 //! (ADR-588), as does a batch of the removal of expired job details (ADR-589).
 
@@ -489,6 +490,28 @@ pub(crate) async fn annotation_added(
         operator_id,
         dataset_id,
         "annotationAdded",
+        detail,
+    )
+    .await
+}
+
+/// Writes the `annotationDeleted` row of an annotation marked deleted in this transaction
+/// (ADR-599). The detail holds the annotation's ID and its dataset's, and nothing of what it says
+/// ([`about_a_dataset`]).
+pub(crate) async fn annotation_deleted(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    operator_id: &str,
+    annotation_id: &str,
+    dataset_id: &str,
+) -> Result<(), WriteError> {
+    let detail = serde_json::json!({ "annotationId": annotation_id });
+    about_a_dataset(
+        tx,
+        tenant_id,
+        operator_id,
+        dataset_id,
+        "annotationDeleted",
         detail,
     )
     .await

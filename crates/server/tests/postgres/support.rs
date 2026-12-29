@@ -377,8 +377,7 @@ pub fn assert_unproved(reply: &ngr_server_harness::http::Reply, what: &str) {
     );
 }
 
-/// A raw HTTP/1 POST to `path` with the `Host` line `host`, `Connection: close`, the header lines
-/// `headers` and an optional content type.
+/// A raw HTTP/1 POST, as [`request_with`] makes it.
 pub fn post_with<H: AsRef<str>>(
     host: &str,
     path: &str,
@@ -386,7 +385,20 @@ pub fn post_with<H: AsRef<str>>(
     headers: &[H],
     body: &str,
 ) -> String {
-    let mut raw = format!("POST {path} HTTP/1.1\r\n{host}\r\nConnection: close\r\n");
+    request_with("POST", host, path, content_type, headers, body)
+}
+
+/// A raw HTTP/1 request of `method` to `path` with the `Host` line `host`, `Connection: close`,
+/// the header lines `headers` and an optional content type.
+pub fn request_with<H: AsRef<str>>(
+    method: &str,
+    host: &str,
+    path: &str,
+    content_type: Option<&str>,
+    headers: &[H],
+    body: &str,
+) -> String {
+    let mut raw = format!("{method} {path} HTTP/1.1\r\n{host}\r\nConnection: close\r\n");
     for header in headers {
         raw.push_str(&format!("{}\r\n", header.as_ref()));
     }

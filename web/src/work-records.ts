@@ -299,6 +299,7 @@ class NgrWorkRecords extends LitElement {
         return true;
       // The view shows no annotation.
       case 'annotationAdded':
+      case 'annotationDeleted':
         return true;
       default:
         return false;

@@ -2156,7 +2156,8 @@ paths:
       tags: [data]
       summary: List the annotations of a dataset (4.3, ADR-586)
       description: |
-        Answers the annotations of a `procedure` dataset, oldest first, not paged. Who may read
+        Answers the annotations of a `procedure` dataset that are not deleted, oldest first, not
+        paged. Who may read
         them is who may read the dataset (`GET /v1/datasets/{datasetId}`); everything else is the
         **404** of `GET /v1/jobs/{jobId}` for no job. It asks for no role and writes nothing.
       security:
@@ -2196,8 +2197,9 @@ paths:
         beside them. It needs the dataset's read rule and the role `worker` with no scope, both
         judged before the body is read. The client makes `annotationId`, a UUIDv7 in lowercase,
         and it is the request's idempotency key: the same ID, dataset, target, text and verdict
-        again answers **200** with the stored annotation. There is no route that edits or deletes
-        one. An added annotation has one audit record.
+        again answers **200** with the stored annotation, or **409** `ANNOTATION_DELETED` when that
+        annotation has been deleted since. There is no route that edits one. An added annotation
+        has one audit record.
 
         The body is at most 65536 bytes: **413** above that, **408** for one not complete within
         5 seconds, **400** for a broken one, for a Content-Type other than `application/json` and
@@ -2243,8 +2245,53 @@ paths:
               schema: { $ref: '#/components/schemas/Problem' }
         '408': { $ref: '#/components/responses/Problem' }
         '413': { $ref: '#/components/responses/Problem' }
+        '409':
+          description: The same request added the annotation before, and it has been deleted (`code` `ANNOTATION_DELETED`)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '422':
           description: The ID belongs to an annotation of another dataset or content (`code` `ANNOTATION_ID_IN_USE`)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+
+  /v1/datasets/{datasetId}/annotations/{annotationId}:
+    delete:
+      tags: [data]
+      summary: Delete an annotation (4.3, ADR-599)
+      description: |
+        It needs the dataset's read rule and the role `worker` with no scope; a worker may delete
+        an annotation that another operator added. The annotation is marked deleted: the list
+        leaves it out, its ID is not reused, and it is stored until its dataset is removed. A
+        deletion has one audit record and one change in the feed (`annotationDeleted`). Deleting
+        a deleted annotation again answers **204** and writes neither.
+      security:
+        - operatorSession: []
+      parameters:
+        - name: datasetId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: annotationId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '204':
+          description: The annotation is deleted, by this request or before it
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403':
+          description: The Origin is not the pinned one, or the caller is no `worker` with an empty scope
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: The caller can read no dataset of this ID, or the dataset has no annotation of this ID (`code` `NO_SUCH_ANNOTATION`)
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -2508,8 +2555,8 @@ paths:
       description: |
         Answers what changed after the cursor, in the order the changes committed. A change says
         what to read again: its kind, the dataset and IDs, with an item's version, and nothing of
-        what was written. The kinds are `workRecordCreated`, `workRecordItemWritten` and
-        `annotationAdded`; a client reads the dataset again for a kind it does not know. A write
+        what was written. The kinds are `workRecordCreated`, `workRecordItemWritten`,
+        `annotationAdded` and `annotationDeleted`; a client reads the dataset again for a kind it does not know. A write
         that changes nothing (a repeat, an unchanged value, a refusal) makes no change.
 
         Every signed-in operator of the tenant may ask, with no role. A change is served only to
@@ -2916,13 +2963,13 @@ components:
       description: |
         One change of the feed (4.4, ADR-597): what to read again. `workRecordCreated` has
         `recordId`; `workRecordItemWritten` has `recordId`, `itemId` and `itemVersion`, the
-        version the write made; `annotationAdded` has `annotationId`. A client reads the dataset
-        again for a kind it does not know.
+        version the write made; `annotationAdded` and `annotationDeleted` have `annotationId`. A
+        client reads the dataset again for a kind it does not know.
       required: [kind, datasetId]
       properties:
         kind:
           type: string
-          description: '`workRecordCreated`, `workRecordItemWritten` or `annotationAdded` today'
+          description: '`workRecordCreated`, `workRecordItemWritten`, `annotationAdded` or `annotationDeleted` today'
         datasetId: { type: string, format: uuid }
         recordId: { type: string, format: uuid }
         itemId: { type: string }
@@ -2953,6 +3000,8 @@ components:
             - RECORD_EXISTS
             - RECORD_ID_IN_USE
             - ANNOTATION_ID_IN_USE
+            - ANNOTATION_DELETED
+            - NO_SUCH_ANNOTATION
             - RECORD_TEMPLATE_NOT_STORED
             - RETENTION_MONTHS_OUT_OF_BOUNDS
             - NO_SUCH_ITEM

@@ -1020,7 +1020,8 @@ also refuses a route mounted any other way.
   `procedure` dataset, behind the operator session. See "Work records" below.
 - `POST` and `GET /api/v1/datasets/{datasetId}/annotations` (`api/openapi.yaml`;
   `annotations.rs`; design 4.3, ADR-586): the annotations of a `procedure` dataset, behind the
-  operator session. See "Annotations" below.
+  operator session. `DELETE .../annotations/{annotationId}` deletes one (ADR-599). See
+  "Annotations" below.
 - `GET /api/v1/changes` (`api/openapi.yaml`; `change_feed.rs`; design 4.4, ADR-597): the change
   feed of work records and annotations, behind the operator session. See "The change feed" below.
 - `GET /api/v1/comm-log-uploads/scope` and `POST /api/v1/comm-log-uploads` (`api/openapi.yaml`;
@@ -1379,7 +1380,7 @@ new date. No deletion touches `agent_event_cursor`.
 
 ## Annotations
 
-`annotations.rs` (design 4.3, ADR-586).
+`annotations.rs` (design 4.3, ADR-586, ADR-599).
 
 - **Access** is that of a work record; the role check, the refusals and the body reading are
   `work_records.rs`'s.
@@ -1390,8 +1391,16 @@ new date. No deletion touches `agent_event_cursor`.
   transaction judges the access again with the dataset's row locked `FOR KEY SHARE`, inserts
   `ON CONFLICT DO NOTHING` (tried once more when it made nothing and no annotation has the ID) and
   answers 200 for the same dataset and content, 422 `ANNOTATION_ID_IN_USE` for the ID on another,
-  or commits the annotation with its `annotationAdded` audit row and 201.
-- **The list** asks for no role and writes nothing; it is by creation time, then ID, unpaged.
+  or commits the annotation with its `annotationAdded` audit row and 201. The same request for a
+  deleted annotation is 409 `ANNOTATION_DELETED`.
+- **`DELETE /api/v1/datasets/{datasetId}/annotations/{annotationId}`** takes no body. One READ
+  COMMITTED transaction judges the access (404, 403) with the dataset's row locked
+  `FOR KEY SHARE`, sets `deleted_at` where it is null and commits that with the `annotationDeleted`
+  audit row and change (204). Where nothing was marked, it reads the row: a deleted one is 204
+  with nothing written, none is 404 `NO_SUCH_ANNOTATION`, and a live one, whose creation committed
+  in between, is marked by running the update once more.
+- **The list** asks for no role and writes nothing; it leaves out deleted annotations and is by
+  creation time, then ID, unpaged.
 
 ## The change feed
 
@@ -1399,7 +1408,7 @@ new date. No deletion touches `agent_event_cursor`.
 document list.
 
 - **Writing.** `change_feed::append` is the last statement before the commit of a record's
-  creation, an applied item write and an added annotation: it raises the tenant's row of
+  creation, an applied item write and an added or deleted annotation: it raises the tenant's row of
   `change_feed_head` and inserts the feed row under that number, so the tenant's writers wait for
   each other from there to the commit. A repeat, an unchanged value and a refusal append nothing,
   and a failed append fails the write.

@@ -2434,7 +2434,7 @@ async fn two_requests_at_once_for_one_key_replay_on_the_same_deadline_and_confli
 }
 
 // R9, E7, F15, E6: an expired job frees its vehicle for the next creation, its replay shows the
-// state with no failure, and the end wrote no audit row.
+// state with no failure, and the end wrote only its `jobEnded` row.
 #[tokio::test]
 async fn an_expired_job_frees_its_vehicle_and_its_replay_shows_expired_with_no_failure() {
     let lab = Lab::new().await;

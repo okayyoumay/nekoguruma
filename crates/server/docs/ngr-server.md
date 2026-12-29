@@ -907,8 +907,10 @@ range partition that waits on the default partition, makes the ending statement 
 5 second lock timeout, fail. An end whose row cannot be written does not happen, and the
 transaction that holds it rolls back whole: a delivery pass marks and queues nothing, a batch of
 agent events is neither stored nor acknowledged, the answers written with a refusal stay unwritten,
-and an expiry pass, a `reconcile` or a cancel ends nothing. The expiry task and the retired-key
-sweep run their statement only when a job may be ended.
+and an expiry pass, a `reconcile` or a cancel ends nothing. The sweep and the expiry pass do not
+run their statement with no tenant to end, that is, none with a job the pass may end (a retired
+key, or a large instruction). The statements of `reconcile` and of an agent's report that ends a
+job run whenever they are reached, and take their lock on `audit_log` even when they write no row.
 
 ## Routes
 
@@ -1940,7 +1942,8 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   failures, the 24-hour `open` boundary, a begin and a log request refused for a marked job, the
   meeting with the dataset pass and the migration's unmarking. `job_expiry.rs` covers the expiry statement and its task (ADR-487; the case names in its
   comments are the rows of the ADR's table): a job ended from its deadline and not before,
-  delivered or not, with no failure and no write to the event, cursor, feed or audit tables; the
+  delivered or not, with no failure, no write to the event, cursor or feed tables and no audit row
+  but the end's `jobEnded`; the
   deadline's own instant against the queue's take in one transaction; every other state and every
   finished job untouched and a second pass rewriting nothing; the lock row of the ended job
   deleted and no other (a job with no VIN, a row naming another job, none, another tenant's); the

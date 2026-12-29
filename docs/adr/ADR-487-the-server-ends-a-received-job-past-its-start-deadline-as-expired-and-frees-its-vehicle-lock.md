@@ -1,7 +1,7 @@
 # ADR-487: The Server Ends a Received Job Past Its Start Deadline as Expired and Frees Its Vehicle Lock
 
 **Date:** 2026-11-17
-**Status:** Accepted (item 7's order gains the store check between the bounds and the key, ADR-501; item 3's end of an acknowledged job deferred to its lock's expiry by ADR-520 item 5; item 2's pass reads the tenants and takes their retention locks before its ending statement, which ends only their jobs, ADR-587 item 5; Consequence R4 narrowed by ADR-591: the sweep ends only a job no frame was sent for, so a sent one ends `expired`)
+**Status:** Accepted (item 5's audit row written by ADR-596: every end writes `jobEnded`; item 7's order gains the store check between the bounds and the key, ADR-501; item 3's end of an acknowledged job deferred to its lock's expiry by ADR-520 item 5; item 2's pass reads the tenants and takes their retention locks before its ending statement, which ends only their jobs, ADR-587 item 5; Consequence R4 narrowed by ADR-591: the sweep ends only a job no frame was sent for, so a sent one ends `expired`)
 **Affects:** design 5.3, 8.8, 12; `api/openapi.yaml` (`POST /v1/jobs`, `JobRequest`, `Job`); `crates/server` (`job_expiry`, `jobs`, `db`, `agent_events`, `job_queue`, `lib`), `crates/server/docs/ngr-server.md`; annotates ADR-476 item 3, ADR-477 items 2 and 6 and ADR-480 item 4
 
 ## Context

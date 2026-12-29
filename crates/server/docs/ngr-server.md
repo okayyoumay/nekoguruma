@@ -892,7 +892,7 @@ ngr-server user disable --config <file> --username alice
 
 ## The audit row of a job's end
 
-Every statement that ends a job inserts its `jobEnded` row (design 5.6, `db/README.md`) as a
+Every statement that ends a job inserts its `jobEnded` row (design 5.6, ADR-596, `db/README.md`) as a
 data-modifying CTE over the ended rows (`audit::insert_job_ended`), so the end and its row commit
 or roll back together: the report's end (`agent_events`), the expiry task, the cancel of a job
 never sent, `reconcile`, and the delivery queue's sweep of retired keys, too-large instructions and

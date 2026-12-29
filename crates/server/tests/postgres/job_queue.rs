@@ -119,6 +119,39 @@ pub(crate) async fn until_row(w: &World, job: &str, expected: &str) {
     }
 }
 
+/// The `jobEnded` rows of `job` in the order written, each `level|detail`. Every row is checked
+/// to be of the job's tenant and agent, of no operator and with the job's VIN in its column only,
+/// and to hold nothing of the job's failure detail.
+pub(crate) async fn job_ends(w: &World, job: &str) -> Vec<String> {
+    let rows: Vec<(bool, String)> = sqlx::query_as(
+        "SELECT a.tenant_id = j.tenant_id AND a.agent_id = j.agent_id AND a.operator_id IS NULL \
+             AND a.vin IS NOT DISTINCT FROM j.vin \
+             AND (j.vin IS NULL OR position(j.vin IN (to_jsonb(a) - 'vin')::text) = 0) \
+             AND (j.failure_detail IS NULL \
+                  OR position(j.failure_detail IN to_jsonb(a)::text) = 0), \
+             concat_ws('|', a.confirmation_level, a.detail::text) \
+         FROM audit_log a JOIN jobs j ON j.id = a.job_id \
+         WHERE a.job_id = $1::uuid AND a.action = 'jobEnded' ORDER BY a.id",
+    )
+    .bind(job)
+    .fetch_all(&w.pool)
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(|(sound, line)| {
+            assert!(sound, "the row of {job} is not as it must be: {line}");
+            line
+        })
+        .collect()
+}
+
+/// The [`job_ends`] line of an end of a job of level `notifyOnly`.
+pub(crate) fn ended_line(state: &str, failure_code: Option<&str>, by_server: bool) -> String {
+    let code =
+        failure_code.map_or_else(String::new, |code| format!(r#""failureCode": "{code}", "#));
+    format!(r#"notifyOnly|{{"state": "{state}", {code}"endedByServer": {by_server}}}"#)
+}
+
 /// The next job command: its command ID and the stored bytes it carries.
 pub(crate) async fn command(client: &mut Client) -> (String, Vec<u8>) {
     match ServerMessage::decode(&text(client).await).unwrap() {
@@ -1302,6 +1335,15 @@ async fn a_rejection_frees_the_vehicle_lock_of_the_job_it_ends() {
     )
     .await;
     assert_eq!(holders(&u.w).await, "");
+    let ends = [ended_line("failed", Some("instructionRejected"), true)];
+    assert_eq!(job_ends(&u.w, &job).await, ends);
+    // The same refusal again, then something positive after it.
+    reject(&mut client, &id, "badSignature").await;
+    let next = add_job(&u.w, &u.id, 2, b"b").await;
+    let (next_id, _) = command(&mut client).await;
+    ack(&mut client, &next_id).await;
+    until_row(&u.w, &next, DELIVERED).await;
+    assert_eq!(job_ends(&u.w, &job).await, ends);
     u.finish().await;
 }
 
@@ -1383,6 +1425,15 @@ async fn a_sent_job_of_a_retired_key_is_ended_only_by_a_reconcile_that_does_not_
         "cancelled|1|false|false|||true"
     );
     assert_eq!(holders(&u.w).await, listed);
+    assert_eq!(
+        job_ends(&u.w, &gone).await,
+        [ended_line("failed", Some("instructionKeyRetired"), true)]
+    );
+    assert_eq!(
+        job_ends(&u.w, &cancelled).await,
+        [ended_line("cancelled", None, true)]
+    );
+    assert_eq!(job_ends(&u.w, &listed).await, Vec::<String>::new());
     // The key's end has a line of its own.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -1484,6 +1535,13 @@ async fn the_sweep_of_a_retired_key_frees_the_vehicle_lock_of_each_job_it_ends()
     assert_eq!(command(&mut client).await.1, b"fresh");
     until_row(&u.w, &stale, RETIRED).await;
     assert_eq!(holders(&u.w).await, fresh);
+    // Later passes, which end nothing, write nothing more.
+    quiet_for(&mut client, 200).await;
+    assert_eq!(
+        job_ends(&u.w, &stale).await,
+        [ended_line("failed", Some("instructionKeyRetired"), true)]
+    );
+    assert_eq!(job_ends(&u.w, &fresh).await, Vec::<String>::new());
     u.finish().await;
 }
 
@@ -1504,6 +1562,12 @@ async fn a_job_ended_as_too_large_frees_its_vehicle_lock() {
     .await;
     assert_eq!(holders(&u.w).await, "");
     until_row(&u.w, &next, SENT).await;
+    // Later passes, which end nothing, write nothing more.
+    quiet_for(&mut client, 200).await;
+    assert_eq!(
+        job_ends(&u.w, &big).await,
+        [ended_line("failed", Some("internal"), true)]
+    );
     u.finish().await;
 }
 

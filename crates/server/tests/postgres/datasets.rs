@@ -250,7 +250,9 @@ async fn a_dataset_reads_as_its_metadata_and_the_uploaded_values() {
     let mut bytes = b" \n".to_vec();
     bytes.extend_from_slice(&good());
     bytes.push(b'\n');
-    let audits = lab.fx.sql("SELECT count(*) FROM audit_log").await;
+    // The end of each job writes its own row; a dataset writes none.
+    let others = "SELECT count(*) FROM audit_log WHERE action <> 'jobEnded'";
+    let audits = lab.fx.sql(others).await;
 
     for (digests, vin, ir) in [
         (
@@ -313,7 +315,7 @@ async fn a_dataset_reads_as_its_metadata_and_the_uploaded_values() {
             })
         );
     }
-    assert_eq!(lab.fx.sql("SELECT count(*) FROM audit_log").await, audits);
+    assert_eq!(lab.fx.sql(others).await, audits);
     lab.assert_settled().await;
     lab.finish().await;
 }

@@ -410,6 +410,16 @@ updated or deleted; the server only writes them. The actions written today:
   the administrator, `agent_id`, `job_id`, `vin` and `confirmation_level` are NULL, and `detail`
   has `kind`, `previousMonths` and `months` (null where there is no setting), `jobs` and
   `datasets` (how many rows got another `retain_until`).
+- `jobEnded` (design 8.2.3; one row each time a job takes an end, in the statement that ends it:
+  the report of the job's agent, the start deadline or run limit, an operator's cancel of a job
+  never sent, the agent's `reconcile`, the agent's refusal of the command, a retired signing key or
+  an instruction too large to send): `operator_id` is NULL, since no operator ended the job (a
+  cancel has its `jobCancelRequested` row besides); `agent_id`, `job_id`, `vin` and
+  `confirmation_level` are the job's, and `detail` has `state` (the end state), `failureCode` when
+  the job has one and `endedByServer` (false for an end applied from the agent's report): no VIN
+  and no failure detail. A report that leaves the job's end state as it is writes none. A job whose
+  end a later report replaces or reopens (ADR-481, ADR-520 item 6) gets a row for each end, so the
+  latest row is the latest end. `on_site_approved` and `agent_reported_at` are NULL.
 - `jobCancelRequested` (`POST /api/v1/jobs/{jobId}/cancel`, ADR-568; one row for the first
   accepted request of a job, in the transaction that records or applies it, none for a repeat or a
   refusal): `operator_id` is the one who cancelled; `agent_id`, `job_id`, `vin` and

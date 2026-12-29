@@ -4,9 +4,10 @@
 //! transaction, so that it cannot differ from the job and is never written for a creation that
 //! rolls back. The document store writes one for a document it stored (ADR-500), in the
 //! transaction of the row's insert. An operator's cancel writes one in the transaction that
-//! records or applies it (ADR-568). A job reopened without its vehicle lock gets one in the
-//! transaction that stores the report (ADR-520 item 6). An agent's report of an on-site approval or
-//! refusal writes one in that same transaction (ADR-562). A stored version of a record template
+//! records or applies it (ADR-568). Every end of a job writes one (`jobEnded`) in the statement
+//! that ends it. A job reopened without its vehicle lock gets one in the transaction that stores
+//! the report (ADR-520 item 6). An agent's report of an on-site approval or refusal writes one in
+//! that same transaction (ADR-562). A stored version of a record template
 //! writes one in the transaction of its insert (ADR-584), and so do a created work record
 //! (ADR-585) and an added annotation (ADR-586), and a change of a retention setting (ADR-587). A
 //! batch of the removal of expired datasets writes one in the transaction that removes them
@@ -15,6 +16,39 @@
 use sqlx::PgConnection;
 
 use crate::jobs::JobError;
+
+/// The columns that a CTE named `ended`, the job update of a statement that ends jobs, returns
+/// for [`insert_job_ended`] and for the deletion of the job's vehicle lock.
+macro_rules! ended_columns {
+    () => {
+        "tenant_id, id, vin, agent_id, state, failure_code, confirmation_level"
+    };
+}
+pub(crate) use ended_columns;
+
+/// The insert of the `jobEnded` rows of the jobs that the CTE `ended` ([`ended_columns`]) ended
+/// (design 8.2.3), as part of the statement that ends them, so that neither is committed without
+/// the other. `$by_server` is `"true"` for an end the server made itself and `"false"` for one it
+/// applied from the agent's report; `$filter` is a `WHERE` clause on `ended`, or empty.
+///
+/// No operator ended the job, so `operator_id` is NULL; the agent, the job, the VIN and the
+/// confirmation level are those of the job's row. The detail holds the state, the failure code
+/// when there is one and `endedByServer`: no VIN and no failure detail.
+macro_rules! insert_job_ended {
+    ($by_server:literal, $filter:literal) => {
+        concat!(
+            "INSERT INTO audit_log (tenant_id, agent_id, job_id, vin, action, \
+                 confirmation_level, detail) \
+             SELECT tenant_id, agent_id, id, vin, 'jobEnded', confirmation_level, \
+                 jsonb_strip_nulls(jsonb_build_object('state', state, \
+                     'failureCode', failure_code, 'endedByServer', ",
+            $by_server,
+            ")) FROM ended ",
+            $filter
+        )
+    };
+}
+pub(crate) use insert_job_ended;
 
 /// Writes the `jobCreated` row of a job inserted in this transaction (ADR-484).
 ///

@@ -984,7 +984,11 @@ const CANCEL_UNSENT_SQL: &str = concat!(
     job_retain_until!("now()", "$1::uuid"),
     " \
        WHERE tenant_id = $1::uuid AND id = $2::uuid \
-       RETURNING tenant_id, id, vin) ",
+       RETURNING ",
+    audit::ended_columns!(),
+    "), audited AS (",
+    audit::insert_job_ended!("true", ""),
+    ") ",
     db::delete_own_lock!()
 );
 

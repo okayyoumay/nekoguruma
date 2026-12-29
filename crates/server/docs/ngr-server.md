@@ -890,6 +890,16 @@ ngr-server user disable --config <file> --username alice
   because the task acted on the wake late. After a restart of the server the memory is empty, so every open request is
   due. A failed pass is logged at most once a minute.
 
+## The audit row of a job's end
+
+Every statement that ends a job inserts its `jobEnded` row (design 5.6, `db/README.md`) as a
+data-modifying CTE over the ended rows (`audit::insert_job_ended`), so the end and its row commit
+or roll back together: the report's end (`agent_events`), the expiry task, the cancel of a job
+never sent, `reconcile`, and the delivery queue's sweep of retired keys, too-large instructions and
+refused commands. The report's end passes whether it changes the job's end state, since a later
+report may repeat an end it may replace; such a report writes no row. An `audit_log` that cannot
+take the row fails the statement, and the job stays unended.
+
 ## Routes
 
 Every route is mounted through `Mounts::mount` in `lib.rs`, which records its method and path.
@@ -1671,7 +1681,8 @@ connection with hyper's `with_upgrades()`.
   fragment `db::delete_own_lock!`, shared with the queue's ends and the agent's reported end). It
   compares only the database's clock, has no term for the mark or the lease, and
   leaves the failure columns, `delivered_at`, `last_reported_at` and the mark as they are. It
-  writes no `agent_events` row, moves no cursor and writes no `change_feed` or `audit_log` row. A
+  writes no `agent_events` row, moves no cursor and writes no `change_feed` row; it writes each
+  ended job's `jobEnded` audit row (below). A
   row another transaction holds is skipped and ended by the next pass. A pass that ends jobs logs
   the count at info; a failed pass writes nothing and is one gated warning (60 seconds), tried
   again at the next tick. The task ends when the stop begins, in its wait and in its statement
@@ -1988,7 +1999,8 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   showing the failure code and procedure code and no detail, and the audit row (one `jobCreated`
   row per created job with its columns and detail, none for a replay, a conflict, a refusal or a
   rolled-back creation, one per job under concurrent requests, the same VIN in two tenants, rows
-  unchanged by a job's end and by the deletion of its row, and a locked `audit_log` as a 503 that
+  left as they were by a job's end (which adds its own `jobEnded` row) and by the deletion of its
+  row, and a locked `audit_log` as a 503 that
   leaves no job and blocks no connect stamp), and the request's `startDeadline` (signed, stored
   and the lock's base in every form of one instant, refusals outside the bounds with their code
   and nothing left, 403 before 422 before 503, malformed values as 400, replays with another

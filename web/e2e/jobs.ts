@@ -51,3 +51,25 @@ export const openJob = (page: Page, jobId: string) =>
   page.evaluate((jobId) => {
     location.hash = `job=${jobId}`;
   }, jobId);
+
+/** Waits for an answer to a request of the page, behind which earlier events have arrived. */
+export const roundTrip = (page: Page) =>
+  page.evaluate(async () => (await fetch('/api/v1/me')).status);
+
+export const setVisibility = (page: Page, state: 'hidden' | 'visible') =>
+  page.evaluate((state) => {
+    Object.defineProperty(document, 'visibilityState', { value: state, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, state);
+
+/**
+ * Lets ten seconds of the page's faked clock pass, in steps that each let a read in flight finish
+ * first: the next read's timer is set only when an answer has arrived.
+ */
+export async function passTime(page: Page): Promise<void> {
+  for (let step = 0; step < 4; step += 1) {
+    await roundTrip(page);
+    await page.clock.runFor(2_500);
+  }
+  await roundTrip(page);
+}

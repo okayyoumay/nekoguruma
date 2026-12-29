@@ -14,12 +14,16 @@ const INPUT_EVENTS = ['pointerdown', 'pointermove', 'keydown', 'wheel'] as const
  */
 export type Tick = (signal: AbortSignal) => Promise<boolean>;
 
+/** Says why a read threw; the next one follows as after any read that is to be tried again. */
+export type Thrown = (cause: string) => void;
+
 /**
  * Calls `tick` when its element appears and every two seconds after that, under the rules that
  * keep an unattended screen from holding the operator's session open (design 9.6, ADR-573): no
  * call while the page is hidden (it goes on when the page is shown again), and none after 15
- * minutes without user input until `resume` is called. The job view reads its job through one, and
- * the on-site approval sends a person's choice to the agent through another (ADR-582).
+ * minutes without user input until `resume` is called. The job view reads its job through one, the
+ * on-site approval sends a person's choice to the agent through another (ADR-582), and the work
+ * records follow the change feed through a third (ADR-597, ADR-598).
  */
 export class Poller implements ReactiveController {
   /** Whether polling has stopped for want of user input. */
@@ -27,15 +31,17 @@ export class Poller implements ReactiveController {
 
   private readonly host: ReactiveControllerHost;
   private readonly tick: Tick;
+  private readonly thrown: Thrown;
   private lastInput = 0;
   /** Aborts the read on its way; replaced then, for the reads after it. */
   private current = new AbortController();
   private finished = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
 
-  constructor(host: ReactiveControllerHost, tick: Tick) {
+  constructor(host: ReactiveControllerHost, tick: Tick, thrown: Thrown) {
     this.host = host;
     this.tick = tick;
+    this.thrown = thrown;
     host.addController(this);
   }
 
@@ -63,6 +69,14 @@ export class Poller implements ReactiveController {
     this.idle = false;
     this.host.requestUpdate();
     void this.run();
+  }
+
+  /** Ends polling until `resume` is called, and aborts a read on its way. */
+  stop(): void {
+    this.cancelPending();
+    this.finished = true;
+    this.idle = false;
+    this.host.requestUpdate();
   }
 
   private cancelPending(): void {
@@ -99,7 +113,12 @@ export class Poller implements ReactiveController {
       return;
     }
     const { signal } = this.current;
-    const more = await this.tick(signal);
+    let more = true;
+    try {
+      more = await this.tick(signal);
+    } catch (error) {
+      if (!signal.aborted) this.thrown(error instanceof Error ? error.message : String(error));
+    }
     if (signal.aborted) return;
     if (!more) {
       this.finished = true;

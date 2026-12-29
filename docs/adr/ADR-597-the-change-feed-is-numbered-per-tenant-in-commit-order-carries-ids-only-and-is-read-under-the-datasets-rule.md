@@ -1,7 +1,7 @@
 # ADR-597: The Change Feed Is Numbered per Tenant in Commit Order, Carries IDs Only and Is Read Under the Dataset's Rule
 
 **Date:** 2026-12-29
-**Status:** Accepted
+**Status:** Accepted (item 9's client contract extended by ADR-598 with when the browser follows and what it does with a failed read and typed input)
 **Affects:** design 4.3, 4.3.1, 4.4 and 6.8; `crates/server` (`change_feed`, `cursor`, `work_records`, `annotations`, `dataset_retention`, `job_retention` (through `remove_datasets`), `datasets`, `jobs`, `documents`), `db/migrations/0033_change_feed.sql`, `db/README.md`, `api/openapi.yaml`, `api/asyncapi.yaml`; extends ADR-590 item 1
 
 ## Context

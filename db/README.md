@@ -258,6 +258,16 @@ object the store read back and found to match its digest. The document store rou
 `ir_documents` (migration 0015, ADR-500); nothing writes `artifacts` yet (tests seed it), and the
 download route only reads both.
 
+**Identification plans: `ir_documents.kind` and `identification_plan_documents` (migration 0034, ADR-600)**
+`ir_documents` holds ECU documents and identification plans, told apart by `kind`
+(`ecuDocument`, the default, or `identificationPlan`). A CHECK holds a plan's `variant_name`,
+`source_format`, `source_digest` and `extension_id` NULL, its lists empty and `actuator_test`
+false, and requires an ECU document's variant name and source format; a plan's `schema_version`
+is the plan format's. `identification_plan_documents` (tenant, plan digest, document digest) has
+one row per document a stored plan names, written with the plan's row. The download route reads it
+to serve those documents to the plan's job. Job creation counts only `ecuDocument` rows. A rule
+that deletes documents must delete these rows first.
+
 **Artifacts: `artifacts.software_version` (migration 0020, ADR-534)**
 The software version an artifact's image installs, as the raw bytes the ECU answers for its
 software-version field (1 to 1024 bytes; ADR-268 compares them bytewise). Job creation copies it

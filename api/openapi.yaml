@@ -1517,16 +1517,18 @@ paths:
   /v1/agent/downloads:
     post:
       tags: [agents]
-      summary: Get a presigned GET URL for a job's IR document or artifact (14.3, ADR-497)
+      summary: Get a presigned GET URL for a job's IR document, artifact or plan (14.3, ADR-497, ADR-600)
       description: |
         The body names `jobId` (a canonical UUID), `generation` (the job's ownership generation,
-        0 to 2^63-1), `kind` (`document` or `artifact`) and `sha256` (64 lowercase hex digits);
+        0 to 2^63-1), `kind` (`document`, `artifact` or `plan`) and `sha256` (64 lowercase hex digits);
         an unknown, duplicate or null member is **400**, more than 4 KiB **413**, and a body
         that does not arrive within 5 seconds **408**, all judged before the token. Token and
         agent row are judged as for the upload routes: a revoked or missing agent is **401** and
         drops its tokens. The job must be the caller's, the generation must equal the one in the
         job's stored, signed instruction, and the digest must be named by that instruction: a
-        `document` among its document hashes, an `artifact` as its artifact hash. The job's
+        `document` among its document hashes, an `artifact` as its artifact hash. An instruction of
+        the kind identification with a plan hash also names that digest as a `plan`, and as a
+        `document` each document the tenant's stored plan of that digest lists. The job's
         state plays no part. The object is found by tenant and digest among the objects the
         store has read back. An unknown job, another agent's or tenant's, another generation, a
         digest the instruction does not name and one no stored object answers are all the same
@@ -1596,7 +1598,7 @@ paths:
   /v1/documents:
     get:
       tags: [jobs]
-      summary: List the tenant's stored IR documents (8.2.6, ADR-570)
+      summary: List the tenant's stored IR documents and identification plans (8.2.6, ADR-570, ADR-600)
       description: |
         The IR documents of the caller's tenant (stored by `PUT /v1/documents/{sha256}`), for
         choosing the documents a job names. The caller must hold the role `worker` with no scope,
@@ -1605,8 +1607,10 @@ paths:
         digest. A page holds at most `limit` of them; `nextCursor` is there when more follow, and
         passing it as `cursor` with the next request gives the page after it. A document stored
         between two requests never makes a later page repeat one; it appears only if it sorts
-        after the cursor. The query holds at most one `limit` and one `cursor` and nothing else,
-        written without percent escapes (**400** otherwise, and for a cursor no page gave),
+        after the cursor. Each entry names its `kind`; an identification plan has no variant, so
+        it sorts as the empty name, and its members that describe an ECU document are null. The
+        query holds at most one `limit`, one `cursor` and one `kind`, which lists only that kind,
+        and nothing else, written without percent escapes (**400** otherwise, and for a cursor no page gave),
         judged before the permission.
       security:
         - operatorSession: []
@@ -1620,6 +1624,10 @@ paths:
           required: false
           description: The `nextCursor` of an earlier page; opaque to the client
           schema: { type: string }
+        - name: kind
+          in: query
+          required: false
+          schema: { type: string, enum: [ecuDocument, identificationPlan] }
       responses:
         '200':
           description: A page, with an empty `documents` when there is nothing to list; not cached
@@ -1631,6 +1639,7 @@ paths:
               example:
                 documents:
                   - digest: '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08'
+                    kind: ecuDocument
                     variantName: ECM_Variant_A
                     partNumbers: [12345-67890]
                     swVersions: ['1.0']
@@ -1661,7 +1670,7 @@ paths:
   /v1/documents/{sha256}:
     put:
       tags: [jobs]
-      summary: Store an IR document by its SHA-256 (8.2.6, 14.3, ADR-500)
+      summary: Store an IR document or an identification plan by its SHA-256 (8.2.6, 14.3, ADR-500, ADR-600)
       description: |
         Stores the bytes of one IR document for the caller's tenant, so that a job can name it by
         this digest (11.1, ADR-454) and the agent can fetch it (ADR-497). The path is the
@@ -1683,8 +1692,14 @@ paths:
         version, values), or whose metadata is out of bounds (a variant without a name; a text over
         256 bytes or with a control character; more than 1024 part numbers or software versions),
         is **400** with the `code` `INVALID_IR_DOCUMENT`. Neither problem repeats a value of the
-        request. A tenant that already holds the digest gets **200** with no further check and
-        nothing written; otherwise the server stores the object, reads it back and compares its
+        request. With `?kind=identificationPlan` the body is an identification plan instead
+        (8.8.2): one that `diag_ir::plan::IdentificationPlan::decode` refuses is the same **400**,
+        and one that names a document the tenant holds no ECU document for is **409** with the
+        `code` `PLAN_DOCUMENTS_MISSING` and the missing hashes in `missing`. No `kind` is
+        `ecuDocument`; the query holds at most that one parameter (**400** otherwise). A tenant
+        that already holds the digest as the same kind gets **200** with no further check and
+        nothing written, and one that holds it as the other kind **409** with the `code`
+        `DOCUMENT_KIND_CONFLICT`; otherwise the server stores the object, reads it back and compares its
         length and SHA-256, and writes the tenant's row and an audit record, and answers **201**.
         Each tenant has a row and an object of its own for a digest. Two stores of one digest at
         once leave one row and one object, and both answer success (**201** and **200**). A server
@@ -1697,6 +1712,10 @@ paths:
           in: path
           required: true
           schema: { type: string, pattern: '^[0-9a-f]{64}$' }
+        - name: kind
+          in: query
+          required: false
+          schema: { type: string, enum: [ecuDocument, identificationPlan], default: ecuDocument }
       requestBody:
         required: true
         content:
@@ -1725,6 +1744,12 @@ paths:
           headers:
             Allow: { schema: { type: string }, description: '`PUT`' }
         '408': { $ref: '#/components/responses/Problem' }
+        '409':
+          description: |
+            `DOCUMENT_KIND_CONFLICT`, or `PLAN_DOCUMENTS_MISSING` with the hashes in `missing`
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '413': { $ref: '#/components/responses/Problem' }
         '500': { $ref: '#/components/responses/Problem' }
         '503':
@@ -2816,7 +2841,7 @@ components:
       properties:
         jobId: { type: string, format: uuid }
         generation: { type: integer, format: int64, minimum: 0 }
-        kind: { type: string, enum: [document, artifact] }
+        kind: { type: string, enum: [document, artifact, plan] }
         sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
     DownloadUrl:
       type: object
@@ -2827,17 +2852,18 @@ components:
         expiresInSecs: { type: integer, description: '60: the URL lapses within 60 seconds of its issue (the signing time is cut to the second)' }
     DocumentSummary:
       type: object
-      description: What the server holds of a stored IR document (ADR-570); never its bytes or its place in the object store
+      description: What the server holds of a stored IR document or identification plan (ADR-570, ADR-600); never its bytes or its place in the object store
       additionalProperties: false
-      required: [digest, variantName, partNumbers, swVersions, sourceFormat, actuatorTest, schemaVersion]
+      required: [digest, kind, variantName, partNumbers, swVersions, sourceFormat, actuatorTest, schemaVersion]
       properties:
         digest: { type: string, pattern: '^[0-9a-f]{64}$', description: The document's SHA-256, its name }
-        variantName: { type: string }
-        partNumbers: { type: array, items: { type: string } }
-        swVersions: { type: array, items: { type: string } }
-        sourceFormat: { type: string, description: The format the document was converted from, as the document states it }
-        actuatorTest: { type: boolean, description: Whether the procedure program declares itself an actuator test (ADR-558) }
-        schemaVersion: { type: integer, description: The IR schema version }
+        kind: { type: string, enum: [ecuDocument, identificationPlan] }
+        variantName: { type: [string, 'null'], description: Null for a plan }
+        partNumbers: { type: [array, 'null'], items: { type: string }, description: Null for a plan }
+        swVersions: { type: [array, 'null'], items: { type: string }, description: Null for a plan }
+        sourceFormat: { type: [string, 'null'], description: 'The format the document was converted from, as the document states it; null for a plan' }
+        actuatorTest: { type: [boolean, 'null'], description: 'Whether the procedure program declares itself an actuator test (ADR-558); null for a plan' }
+        schemaVersion: { type: integer, description: 'The IR schema version of an ECU document, the plan format version of a plan' }
 
     DocumentPage:
       type: object
@@ -2979,6 +3005,7 @@ components:
       type: object
       description: RFC 9457. `code` holds a machine-readable value
       properties:
+        missing: { type: array, items: { type: string }, description: 'The hashes of the documents a refused plan names and the tenant lacks (ADR-600)' }
         type: { type: string }
         title: { type: string }
         status: { type: integer }
@@ -3012,6 +3039,8 @@ components:
             - REASON_REQUIRED
             - DIGEST_MISMATCH
             - INVALID_IR_DOCUMENT
+            - DOCUMENT_KIND_CONFLICT
+            - PLAN_DOCUMENTS_MISSING
             - VIN_MISMATCH
             - VARIANT_MISMATCH
             - POWER_CONDITION

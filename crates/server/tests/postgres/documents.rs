@@ -15,6 +15,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use diag_ir::IR_SCHEMA_VERSION;
 use diag_ir::declaration::{EcuDocumentT, EcuVariantT, encode_ecu_document};
+use diag_ir::plan::{IdentificationPlan, PLAN_SCHEMA_VERSION, PlanDefinition, Selection};
 use ngr_local_guard::pinned_origin;
 use ngr_server_harness::http::{Reply, document_name, host_header};
 use serde_json::Value;
@@ -23,6 +24,7 @@ use server::operator_session::{COOKIE_NAME, Holder, fingerprint};
 use server::storage::{MultipartStore, ObjectKey, StoreError};
 use sha2::{Digest, Sha256};
 use shared_crypto::random_32;
+use shared_proto::JobKind;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -30,7 +32,7 @@ use crate::comm_log_uploads::raw_get;
 use crate::downloads::{get, pin_of, url_of};
 use crate::redeem::{capture, json};
 use crate::storage::content;
-use crate::uploads::{Fail, Fx, With, begin_for};
+use crate::uploads::{Fail, Fx, Named, With, begin_for, signed_job_of};
 
 // ---------------------------------------------------------------------------------------------
 // Documents
@@ -1500,6 +1502,7 @@ async fn a_worker_sees_its_tenants_documents_with_their_metadata() {
         [
             serde_json::json!({
                 "digest": names[1],
+                "kind": "ecuDocument",
                 "variantName": "Procedure b",
                 "partNumbers": [],
                 "swVersions": [],
@@ -1509,6 +1512,7 @@ async fn a_worker_sees_its_tenants_documents_with_their_metadata() {
             }),
             serde_json::json!({
                 "digest": names[0],
+                "kind": "ecuDocument",
                 "variantName": "Variant a",
                 "partNumbers": ["PN-a", "PN-2"],
                 "swVersions": ["1.0"],
@@ -1642,5 +1646,331 @@ async fn a_bad_limit_or_cursor_is_refused() {
     // The largest limit is accepted.
     let (documents, _) = page_of(&lab, &lab.worker, "?limit=200").await;
     assert_eq!(documents.len(), 2);
+    lab.finish().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Identification plans (ADR-600)
+
+/// The bytes of a plan whose one definition lists `documents`, which differ with `tag`.
+fn plan_of(tag: &str, documents: &[&[u8]]) -> Vec<u8> {
+    let documents: Vec<[u8; 32]> = documents
+        .iter()
+        .map(|bytes| Sha256::digest(bytes).into())
+        .collect();
+    IdentificationPlan {
+        schema_version: PLAN_SCHEMA_VERSION,
+        selection: Selection::EveryEcu,
+        candidates: Vec::new(),
+        definitions: vec![PlanDefinition {
+            id: format!("ecu-{tag}"),
+            documents,
+        }],
+    }
+    .encode()
+    .expect("the plan encodes")
+}
+
+const AS_PLAN: &str = "?kind=identificationPlan";
+
+/// A store of `bytes` under their own name as `who`, with `query` after the name.
+async fn put_query(lab: &Lab, who: &Operator, bytes: &[u8], query: &str) -> Reply {
+    let target = format!("{}{query}", document_name(bytes));
+    put_as(&lab.fx, who, &target, bytes).await
+}
+
+async fn store_plan(lab: &Lab, bytes: &[u8]) -> Reply {
+    put_query(lab, &lab.worker, bytes, AS_PLAN).await
+}
+
+/// The rows of `identification_plan_documents`, as `plan document` pairs in order.
+async fn links(lab: &Lab) -> String {
+    lab.fx
+        .sql(
+            "SELECT COALESCE(string_agg(plan_digest || ' ' || document_digest, ',' \
+             ORDER BY plan_digest, document_digest), '') FROM identification_plan_documents",
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_plan_is_stored_with_the_documents_it_names() {
+    let lab = Lab::new(With::Fake).await;
+    let fx = &lab.fx;
+    let (a, b) = (doc("plan-a"), doc("plan-b"));
+    store_all(&lab, &[a.clone(), b.clone()]).await;
+    let plan = plan_of("one", &[&a, &b, &a]);
+    let name = document_name(&plan);
+    stored(&store_plan(&lab, &plan).await, 201, &name, "a plan");
+    assert_eq!(
+        fx.sql(&format!(
+            "SELECT kind || ' ' || schema_version || ' ' || COALESCE(variant_name, '-') \
+             FROM ir_documents WHERE digest = '{name}'"
+        ))
+        .await,
+        format!("identificationPlan {PLAN_SCHEMA_VERSION} -")
+    );
+    let mut named = [document_name(&a), document_name(&b)];
+    named.sort_unstable();
+    assert_eq!(
+        links(&lab).await,
+        format!("{name} {},{name} {}", named[0], named[1])
+    );
+    assert_eq!(lab.audits().await, "3");
+
+    let calls = lab.calls();
+    stored(&store_plan(&lab, &plan).await, 200, &name, "again");
+    assert_eq!(lab.calls(), calls, "no store call");
+    assert_eq!(lab.audits().await, "3");
+    lab.finish().await;
+}
+
+/// A digest has one kind: the other one is refused, whichever was stored first.
+#[tokio::test]
+async fn a_digest_stored_as_one_kind_is_refused_as_the_other() {
+    let lab = Lab::new(With::Fake).await;
+    let a = doc("kind");
+    store_all(&lab, std::slice::from_ref(&a)).await;
+    let plan = plan_of("kind", &[&a]);
+    assert_eq!(store_plan(&lab, &plan).await.status, 201);
+    let calls = lab.calls();
+    for (bytes, query, what) in [
+        (&a, AS_PLAN, "a document as a plan"),
+        (&plan, "", "a plan as a document"),
+        (&plan, "?kind=ecuDocument", "a plan named a document"),
+    ] {
+        let r = put_query(&lab, &lab.worker, bytes, query).await;
+        problem(
+            &r,
+            409,
+            Some("DOCUMENT_KIND_CONFLICT"),
+            &document_name(bytes),
+            what,
+        );
+    }
+    assert_eq!(lab.calls(), calls);
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn a_plan_whose_documents_the_tenant_lacks_is_refused_with_their_hashes() {
+    let lab = Lab::new(With::Fake).await;
+    let fx = &lab.fx;
+    let (held, absent, theirs) = (doc("held"), doc("absent"), doc("theirs"));
+    store_all(&lab, std::slice::from_ref(&held)).await;
+    // Another tenant's row is not the tenant's.
+    let (other_tenant, _) = fx.u.w.add_operator("bob").await;
+    let bob = operator(fx, &other_tenant, "bobby", &[("worker", "{}")]).await;
+    let r = put_as(fx, &bob, &document_name(&theirs), &theirs).await;
+    assert_eq!(r.status, 201, "{}", r.head);
+    // A stored plan is no document of another plan.
+    let nested = plan_of("nested", &[&held]);
+    assert_eq!(store_plan(&lab, &nested).await.status, 201);
+
+    let before = (lab.rows().await, links(&lab).await, lab.calls());
+    let plan = plan_of("missing", &[&held, &absent, &theirs, &nested]);
+    let r = store_plan(&lab, &plan).await;
+    problem(
+        &r,
+        409,
+        Some("PLAN_DOCUMENTS_MISSING"),
+        &document_name(&plan),
+        "missing",
+    );
+    assert_eq!(
+        json(&r)["missing"],
+        serde_json::json!([
+            document_name(&absent),
+            document_name(&theirs),
+            document_name(&nested)
+        ])
+    );
+    assert_eq!((lab.rows().await, links(&lab).await, lab.calls()), before);
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn a_body_that_is_no_plan_and_an_unknown_kind_are_refused() {
+    let (logs, _guard) = capture();
+    let lab = Lab::new(With::Fake).await;
+    let document = doc("not a plan");
+    for (what, bytes) in [
+        ("an ECU document", document.clone()),
+        ("junk", b"junk".to_vec()),
+        ("nothing", Vec::new()),
+    ] {
+        let r = store_plan(&lab, &bytes).await;
+        problem(
+            &r,
+            400,
+            Some("INVALID_IR_DOCUMENT"),
+            &document_name(&bytes),
+            what,
+        );
+    }
+    let text = logs.text();
+    assert!(
+        text.contains("refused: not an identification plan"),
+        "{text}"
+    );
+    for query in [
+        "?kind=plan",
+        "?kind=",
+        "?kind",
+        "?other=1",
+        "?kind=ecuDocument&kind=ecuDocument",
+    ] {
+        let r = put_query(&lab, &lab.worker, &document, query).await;
+        problem(&r, 400, None, &document_name(&document), query);
+    }
+    lab.assert_untouched("refused").await;
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn the_list_gives_each_rows_kind_and_filters_by_it() {
+    let lab = Lab::new(With::Fake).await;
+    let a = doc("listed");
+    let names = store_all(&lab, std::slice::from_ref(&a)).await;
+    let plans = [plan_of("first", &[&a]), plan_of("second", &[&a])];
+    for plan in &plans {
+        assert_eq!(store_plan(&lab, plan).await.status, 201);
+    }
+    let mut plan_names = plans.each_ref().map(|plan| document_name(plan));
+    plan_names.sort_unstable();
+
+    let (all, next) = page_of(&lab, &lab.worker, "").await;
+    assert_eq!(next, None);
+    // A plan has no variant name, so it sorts before every document.
+    assert_eq!(
+        digests(&all),
+        [&plan_names[0], &plan_names[1], &names[0]].map(String::as_str)
+    );
+    assert_eq!(
+        all[0],
+        serde_json::json!({
+            "digest": plan_names[0],
+            "kind": "identificationPlan",
+            "variantName": null,
+            "partNumbers": null,
+            "swVersions": null,
+            "sourceFormat": null,
+            "actuatorTest": null,
+            "schemaVersion": PLAN_SCHEMA_VERSION,
+        })
+    );
+    let (documents, _) = page_of(&lab, &lab.worker, "?kind=ecuDocument").await;
+    assert_eq!(digests(&documents), names);
+    // A cursor taken between two plans continues in the same order.
+    let (first, next) = page_of(&lab, &lab.worker, "?kind=identificationPlan&limit=1").await;
+    let next = next.expect("another plan");
+    let query = format!("?kind=identificationPlan&cursor={next}");
+    let (second, after) = page_of(&lab, &lab.worker, &query).await;
+    assert_eq!(after, None);
+    let mut paged = digests(&first);
+    paged.extend(digests(&second));
+    assert_eq!(paged, plan_names);
+    let r = get_list(&lab, Some(&lab.worker.cookie), "?kind=plan").await;
+    assert_eq!(r.status, 400, "{}", r.head);
+    lab.finish().await;
+}
+
+/// Asks the download route as the fixture's agent.
+async fn download(lab: &Lab, token: &str, job: &str, kind: &str, sha: &str) -> Reply {
+    let body = format!(r#"{{"jobId":"{job}","generation":1,"kind":"{kind}","sha256":"{sha}"}}"#);
+    lab.fx
+        .send(
+            "POST",
+            "/api/v1/agent/downloads",
+            Some(token),
+            Some("application/json"),
+            &body,
+        )
+        .await
+}
+
+/// An identification job's agent downloads its plan and the documents the plan names, and a
+/// document the instruction names (over the real store, which signs the URLs). Nothing else: not another agent, not a job of another kind,
+/// not a digest the plan does not name, and not through the plan links of another tenant.
+#[tokio::test]
+async fn an_identification_jobs_agent_downloads_the_plan_and_its_documents() {
+    let lab = Lab::new(With::Real).await;
+    let fx = &lab.fx;
+    let (named, unnamed, instructed) = (doc("in-plan"), doc("not-in-plan"), doc("instructed"));
+    store_all(&lab, &[named.clone(), unnamed.clone(), instructed.clone()]).await;
+    let plan = plan_of("job", &[&named]);
+    assert_eq!(store_plan(&lab, &plan).await.status, 201);
+    let hash = |bytes: &[u8]| -> [u8; 32] { Sha256::digest(bytes).into() };
+    let job = |kind, plan_hash| {
+        signed_job_of(
+            &fx.u.w,
+            &fx.u.id,
+            1,
+            Named {
+                kind,
+                document_hashes: vec![hash(&instructed)],
+                artifact_hash: None,
+                plan_hash,
+            },
+            false,
+        )
+    };
+    let identify = job(JobKind::Identify, Some(hash(&plan))).await;
+    let other_kind = job(JobKind::Acquire, Some(hash(&plan))).await;
+    let without_plan = job(JobKind::Identify, None).await;
+    let [plan_name, named, unnamed, instructed] =
+        [&plan, &named, &unnamed, &instructed].map(|bytes| document_name(bytes));
+
+    for (kind, sha, what) in [
+        ("plan", &plan_name, "the plan"),
+        ("document", &named, "a document of the plan"),
+        ("document", &instructed, "a document of the instruction"),
+    ] {
+        let r = download(&lab, &fx.token, &identify, kind, sha).await;
+        assert_eq!(r.status, 200, "{what}: {} {}", r.head, r.body);
+    }
+    let (_, other_agent) = fx.other_agent().await;
+    for (token, job, kind, sha, what) in [
+        (&other_agent, &identify, "plan", &plan_name, "another agent"),
+        (&other_agent, &identify, "document", &named, "another agent"),
+        (&fx.token, &other_kind, "plan", &plan_name, "another kind"),
+        (&fx.token, &other_kind, "document", &named, "another kind"),
+        (&fx.token, &without_plan, "plan", &plan_name, "no plan hash"),
+        (&fx.token, &without_plan, "document", &named, "no plan hash"),
+        (
+            &fx.token,
+            &identify,
+            "document",
+            &unnamed,
+            "not in the plan",
+        ),
+        (&fx.token, &identify, "plan", &named, "not the plan hash"),
+        (
+            &fx.token,
+            &identify,
+            "document",
+            &plan_name,
+            "a plan is no document",
+        ),
+    ] {
+        let r = download(&lab, token, job, kind, sha).await;
+        assert_eq!(r.status, 404, "{what} ({kind}): {} {}", r.head, r.body);
+    }
+
+    // Another tenant's links name nothing for this one: it stores a plan that lists `unnamed`,
+    // and this tenant's job names that plan without having stored it.
+    let (other_tenant, _) = fx.u.w.add_operator("bob").await;
+    let bob = operator(fx, &other_tenant, "bobby", &[("worker", "{}")]).await;
+    let bytes = doc("not-in-plan");
+    let r = put_as(fx, &bob, &unnamed, &bytes).await;
+    assert_eq!(r.status, 201, "{}", r.head);
+    let theirs = plan_of("theirs", &[&bytes]);
+    let r = put_query(&lab, &bob, &theirs, AS_PLAN).await;
+    assert_eq!(r.status, 201, "{}", r.head);
+    let borrowed = job(JobKind::Identify, Some(hash(&theirs))).await;
+    for (kind, sha) in [("plan", document_name(&theirs)), ("document", unnamed)] {
+        let r = download(&lab, &fx.token, &borrowed, kind, &sha).await;
+        assert_eq!(r.status, 404, "{kind}: {} {}", r.head, r.body);
+    }
     lab.finish().await;
 }

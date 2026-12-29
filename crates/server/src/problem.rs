@@ -1,5 +1,6 @@
 //! The RFC 9457 error body (`Problem` in `api/openapi.yaml`). It carries `type`, `title` and
-//! `status` and never repeats a value the client sent.
+//! `status`. It repeats no value the client sent, apart from the names a request refers to that
+//! the server does not hold (`missing`).
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -45,6 +46,7 @@ pub struct Problem {
     title: &'static str,
     code: Option<&'static str>,
     state: Option<String>,
+    missing: Vec<String>,
 }
 
 impl Problem {
@@ -54,6 +56,7 @@ impl Problem {
             title,
             code: None,
             state: None,
+            missing: Vec::new(),
         }
     }
 
@@ -63,6 +66,7 @@ impl Problem {
             title,
             code: Some(code),
             state: None,
+            missing: Vec::new(),
         }
     }
 }
@@ -75,6 +79,23 @@ impl Problem {
             title,
             code: None,
             state: Some(state),
+            missing: Vec::new(),
+        }
+    }
+}
+
+impl Problem {
+    /// A problem that lists what the request needs and the server does not hold (the document
+    /// store's 409 for a plan, ADR-600), by name.
+    pub fn with_missing(
+        status: StatusCode,
+        title: &'static str,
+        code: &'static str,
+        missing: Vec<String>,
+    ) -> Problem {
+        Problem {
+            missing,
+            ..Problem::with_code(status, title, code)
         }
     }
 }
@@ -91,6 +112,9 @@ impl IntoResponse for Problem {
         }
         if let Some(state) = self.state {
             body["state"] = state.into();
+        }
+        if !self.missing.is_empty() {
+            body["missing"] = self.missing.into();
         }
         let mut response = (self.status, body.to_string()).into_response();
         let headers = response.headers_mut();

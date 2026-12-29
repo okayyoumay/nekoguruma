@@ -10,7 +10,7 @@ or cancels it, and shows its result; a completed job's view lists the work recor
 with the role `worker` (`/api/v1/record-templates`) and edits a record item with a reason
 (`/api/v1/records/{recordId}/items/{itemId}`), all on the same origin. While those records are shown,
 it follows the change feed (`/api/v1/changes`) and reads again what another session changed, keeping
-what was typed and not saved (design 9.6). The server serves the built
+what was typed and not saved (design 9.6, ADR-598). The server serves the built
 `dist/` directory at `/`.
 
 While a job waits for on-site approval, its view has Approve and Refuse (`src/on-site-approval.ts`,

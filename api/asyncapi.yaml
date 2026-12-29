@@ -822,7 +822,7 @@ components:
         properties:
           cursor: { type: string }
           datasetId: { type: string }
-          kind: { type: string, enum: [workRecordCreated, workRecordItemWritten, annotationAdded] }
+          kind: { type: string, enum: [workRecordCreated, workRecordItemWritten, annotationAdded, annotationDeleted] }
           recordId: { type: string }
           itemId: { type: string }
           itemVersion: { type: integer }

@@ -90,6 +90,9 @@ pub(crate) enum Change<'a> {
     AnnotationAdded {
         annotation: &'a str,
     },
+    AnnotationDeleted {
+        annotation: &'a str,
+    },
 }
 
 impl Change<'_> {
@@ -109,6 +112,9 @@ impl Change<'_> {
             ),
             Change::AnnotationAdded { annotation } => {
                 ("annotationAdded", json!({ "annotationId": annotation }))
+            }
+            Change::AnnotationDeleted { annotation } => {
+                ("annotationDeleted", json!({ "annotationId": annotation }))
             }
         }
     }

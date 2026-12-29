@@ -1,10 +1,12 @@
-//! Annotations (design 4.3, ADR-586): `POST` and `GET /api/v1/datasets/{datasetId}/annotations`.
+//! Annotations (design 4.3, ADR-586, ADR-599): `POST` and `GET
+//! /api/v1/datasets/{datasetId}/annotations` and `DELETE` of one of them.
 //!
 //! An annotation is an operator's remark or verdict about something in a dataset, kept beside the
 //! acquired values, which cannot be edited. Each is a record of its own, so additions do not
-//! conflict. Whoever reads the dataset reads its annotations; adding one also needs the role
-//! `worker` with no scope. Annotations are removed with their dataset, and there is no route that
-//! edits or deletes one. Everyone who may not read the dataset gets the 404 of
+//! conflict. Whoever reads the dataset reads its annotations; adding or deleting one also needs
+//! the role `worker` with no scope, and a worker may delete one that another operator added. A
+//! deletion marks the row (`deleted_at`): the list leaves it out, and the row goes with its
+//! dataset. No route edits an annotation. Everyone who may not read the dataset gets the 404 of
 //! `GET /api/v1/jobs/{jobId}` for no job.
 //!
 //! A creation is judged in this order, and the first step that applies answers: the request guard,
@@ -12,8 +14,14 @@
 //! (404), the read rule (404) and the role (403) in a transaction of their own, the body (at most
 //! [`MAX_BODY`] bytes, 413; within 5 seconds, 408; broken, 400), the Content-Type and the body's
 //! members (400), and then one transaction that judges the access again (404, 403) and the
-//! annotation's ID (200 for the same request again, 422) before it inserts the annotation with its
-//! audit row and its change ([`crate::change_feed`]) (201).
+//! annotation's ID (200 for the same request again, 409 when that annotation is deleted, 422)
+//! before it inserts the annotation with its audit row and its change ([`crate::change_feed`])
+//! (201).
+//!
+//! A deletion is judged in this order: the request guard, the method, the session layer, the path
+//! (404), and then one transaction that judges the read rule (404), the role (403) and the
+//! annotation (404 when the dataset has none of that ID) before it marks the row and writes its
+//! audit row and its change (204). One that is deleted already answers 204 and writes nothing.
 
 use std::sync::Arc;
 
@@ -21,8 +29,10 @@ use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Extension, Path, Request, State};
 use axum::http::StatusCode;
+use axum::http::header::{self, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use shared_proto::is_canonical_uuid;
 use sqlx::PgPool;
 
 use crate::audit;
@@ -30,7 +40,7 @@ use crate::change_feed::{self, Change};
 use crate::datasets::Hold;
 use crate::db;
 use crate::job_results::json_bytes_response;
-use crate::jobs::{NO_SUCH_JOB, path_job_id};
+use crate::jobs::{NO_SUCH_JOB, no_such_job, path_job_id};
 use crate::operator_session::SessionOperator;
 use crate::problem::Problem;
 use crate::record_templates::template::Object;
@@ -42,6 +52,8 @@ use crate::work_records::{
 
 /// The path of a dataset's annotations: creation and list.
 pub const PATH: &str = "/api/v1/datasets/{datasetId}/annotations";
+/// The path of one annotation of a dataset: deletion.
+pub const ANNOTATION_PATH: &str = "/api/v1/datasets/{datasetId}/annotations/{annotationId}";
 /// The largest creation request, in bytes; exactly this many pass.
 pub const MAX_BODY: usize = 65_536;
 /// The longest target, in Unicode scalar values.
@@ -76,12 +88,13 @@ const ANNOTATION_SQL: &str = concat!(
     "::text FROM annotations a WHERE a.tenant_id = $1::uuid AND a.id = $2::uuid"
 );
 
-/// The annotations of a dataset (`$1` tenant, `$2` dataset), oldest first.
+/// The annotations of a dataset (`$1` tenant, `$2` dataset) that are not deleted, oldest first.
 const LIST_SQL: &str = concat!(
     "SELECT json_build_object('annotations', coalesce(json_agg(",
     annotation_object!(),
     " ORDER BY a.created_at, a.id), '[]'::json))::text \
-     FROM annotations a WHERE a.tenant_id = $1::uuid AND a.dataset_id = $2::uuid"
+     FROM annotations a WHERE a.tenant_id = $1::uuid AND a.dataset_id = $2::uuid \
+         AND a.deleted_at IS NULL"
 );
 
 /// The state of the routes.
@@ -153,6 +166,8 @@ enum Creation {
     Refused(Refusal),
     /// The annotation ID belongs to an annotation of another dataset or content.
     IdInUse,
+    /// The same request made the annotation before, and it has since been deleted.
+    Deleted,
     /// The annotation's document.
     Created(String),
     /// The annotation's document, which the same request made before.
@@ -198,9 +213,10 @@ async fn insert(
         if made {
             break true;
         }
-        let same: Option<(bool,)> = sqlx::query_as(
+        let same: Option<(bool, bool)> = sqlx::query_as(
             "SELECT dataset_id = $3::uuid AND target = $4 \
-                 AND text_body IS NOT DISTINCT FROM $5 AND verdict IS NOT DISTINCT FROM $6 \
+                 AND text_body IS NOT DISTINCT FROM $5 AND verdict IS NOT DISTINCT FROM $6, \
+                 deleted_at IS NOT NULL \
              FROM annotations WHERE tenant_id = $1::uuid AND id = $2::uuid",
         )
         .bind(tenant)
@@ -212,8 +228,9 @@ async fn insert(
         .fetch_optional(&mut *tx)
         .await?;
         match same {
-            Some((true,)) => break false,
-            Some((false,)) => return Ok(Creation::IdInUse),
+            Some((true, false)) => break false,
+            Some((true, true)) => return Ok(Creation::Deleted),
+            Some((false, _)) => return Ok(Creation::IdInUse),
             // The annotation that held the ID went with its dataset after the insert met it.
             None if retried => return Ok(Creation::IdInUse),
             None => retried = true,
@@ -286,7 +303,117 @@ pub async fn create(
             "ANNOTATION_ID_IN_USE",
         )
         .into_response(),
+        Creation::Deleted => Problem::with_code(
+            StatusCode::CONFLICT,
+            "The annotation has been deleted",
+            "ANNOTATION_DELETED",
+        )
+        .into_response(),
     }
+}
+
+/// What the deleting transaction decided. Only `Deleted` wrote anything.
+enum Deletion {
+    Refused(Refusal),
+    /// The dataset has no annotation of this ID.
+    NoAnnotation,
+    Deleted,
+    /// The annotation was deleted before.
+    AlreadyDeleted,
+}
+
+/// The deleting transaction. Read committed is stated: of two deletions at once, the second's
+/// update waits for the first to commit and then finds the row marked. `dataset` is a canonical
+/// UUID. An early return drops the transaction, which rolls back.
+async fn mark_deleted(
+    pool: &PgPool,
+    operator: &SessionOperator,
+    dataset: &str,
+    annotation: &str,
+) -> Result<Deletion, audit::WriteError> {
+    let tenant = &operator.tenant_id;
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    db::statement_timeouts(&mut tx).await?;
+    if let Some(refusal) = writer(&mut tx, operator, dataset, Hold::Dataset).await? {
+        return Ok(Deletion::Refused(refusal));
+    }
+    if !is_canonical_uuid(annotation) {
+        return Ok(Deletion::NoAnnotation);
+    }
+    let marked = sqlx::query(
+        "UPDATE annotations SET deleted_at = clock_timestamp(), \
+             updated_at = clock_timestamp(), version = version + 1 \
+         WHERE tenant_id = $1::uuid AND dataset_id = $2::uuid AND id = $3::uuid \
+             AND deleted_at IS NULL",
+    )
+    .bind(tenant)
+    .bind(dataset)
+    .bind(annotation)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if !marked {
+        let (there,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM annotations \
+             WHERE tenant_id = $1::uuid AND dataset_id = $2::uuid AND id = $3::uuid)",
+        )
+        .bind(tenant)
+        .bind(dataset)
+        .bind(annotation)
+        .fetch_one(&mut *tx)
+        .await?;
+        return Ok(if there {
+            Deletion::AlreadyDeleted
+        } else {
+            Deletion::NoAnnotation
+        });
+    }
+    audit::annotation_deleted(&mut tx, tenant, &operator.operator_id, annotation, dataset).await?;
+    let change = Change::AnnotationDeleted { annotation };
+    change_feed::append(&mut tx, tenant, dataset, change).await?;
+    tx.commit().await?;
+    Ok(Deletion::Deleted)
+}
+
+/// `DELETE /api/v1/datasets/{datasetId}/annotations/{annotationId}`: 204, whether this request
+/// deleted the annotation or it was deleted before.
+pub async fn delete(
+    State(annotations): State<Annotations>,
+    Extension(operator): Extension<SessionOperator>,
+    ids: Result<Path<(String, String)>, PathRejection>,
+) -> Response {
+    let inner = &*annotations.0;
+    let (dataset, annotation) = match ids {
+        Ok(Path(ids)) => ids,
+        Err(rejection) => {
+            tracing::debug!(error = %rejection, "an annotation's path names no IDs");
+            return no_such_job().into_response();
+        }
+    };
+    if !is_canonical_uuid(&dataset) {
+        return no_such_job().into_response();
+    }
+    let deletion = match mark_deleted(&inner.pool, &operator, &dataset, &annotation).await {
+        Ok(deletion) => deletion,
+        Err(error) => return inner.write_failure(&error),
+    };
+    match deletion {
+        Deletion::Deleted => {
+            tracing::info!(operator_id = %operator.operator_id, "annotation deleted");
+        }
+        Deletion::AlreadyDeleted => {}
+        Deletion::Refused(refusal) => return inner.refused(&operator, refusal),
+        Deletion::NoAnnotation => {
+            return Problem::new(StatusCode::NOT_FOUND, "No such annotation").into_response();
+        }
+    }
+    let mut done = StatusCode::NO_CONTENT.into_response();
+    done.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    done
 }
 
 /// `GET /api/v1/datasets/{datasetId}/annotations`: 200 with the dataset's annotations.

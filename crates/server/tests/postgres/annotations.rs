@@ -1,4 +1,4 @@
-//! Annotations (design 4.3, ADR-586) over real TCP against a throwaway PostgreSQL, with the
+//! Annotations (design 4.3, ADR-586, ADR-599) over real TCP against a throwaway PostgreSQL, with the
 //! datasets the work-record tests make.
 
 use ngr_local_guard::pinned_origin;
@@ -10,6 +10,7 @@ use crate::comm_log_uploads::{Who, who};
 use crate::job_read::{OTHER_TENANT, exec, headers, other_tenant};
 use crate::jobs::{wait_for_lock, wait_for_locks};
 use crate::redeem::json as document;
+use crate::support::request_with;
 use crate::work_records::{
     Lab, TEMPLATE, UNKNOWN, free_ids_after_an_insert, made, problem, read_of, record_id as id,
     request_body,
@@ -18,6 +19,7 @@ use crate::work_records::{
 /// The statement that the creating transaction reads and locks the dataset with.
 const DATASET_LOCK: &str = "SELECT job_id::text FROM datasets";
 const INSERT: &str = "INSERT INTO annotations";
+const UPDATE: &str = "UPDATE annotations";
 
 pub(crate) fn path(dataset: &str) -> String {
     format!("/api/v1/datasets/{dataset}/annotations")
@@ -47,6 +49,48 @@ pub(crate) async fn add(lab: &Lab, who: &Who, dataset: &str, request: &Value) ->
         &request.to_string(),
     );
     exchange(lab.u.s.addr, &raw).await
+}
+
+/// `who` deletes the annotation `annotation` (a path segment) of the dataset, sending `origin`.
+async fn delete_from(
+    lab: &Lab,
+    who: Option<&Who>,
+    origin: &str,
+    dataset: &str,
+    annotation: &str,
+) -> Reply {
+    let addr = lab.u.s.addr;
+    let mut lines = vec![format!("Origin: {origin}")];
+    lines.extend(who.map(|who| format!("Cookie: {}", who.cookie)));
+    let target = format!("{}/{annotation}", path(dataset));
+    let raw = request_with("DELETE", &host_header(addr), &target, None, &lines, "");
+    exchange(addr, &raw).await
+}
+
+pub(crate) async fn delete(lab: &Lab, who: &Who, dataset: &str, annotation: &str) -> Reply {
+    let origin = pinned_origin(lab.u.s.addr.port());
+    delete_from(lab, Some(who), &origin, dataset, annotation).await
+}
+
+fn deleted(r: &Reply) {
+    assert_eq!(r.status, 204, "{} {}", r.head, r.body);
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert_eq!(r.body, "");
+}
+
+/// The annotations marked deleted, the audit rows of deletions and the feed's deletions.
+async fn deletions(lab: &Lab) -> (String, String, String) {
+    (
+        lab.count("annotations WHERE deleted_at IS NOT NULL").await,
+        lab.count("audit_log WHERE action = 'annotationDeleted'")
+            .await,
+        lab.count("change_feed WHERE kind = 'annotationDeleted'")
+            .await,
+    )
+}
+
+fn each(n: u32) -> (String, String, String) {
+    (n.to_string(), n.to_string(), n.to_string())
 }
 
 /// The `Annotation` of a 201 or 200.
@@ -625,5 +669,227 @@ async fn removing_a_dataset_removes_its_annotations_and_nothing_else() {
     assert_eq!(lab.count("work_records").await, "1");
     // The audit rows of the removed annotations stay.
     assert_eq!(counts(&lab).await, expect(1, 3));
+    lab.u.finish().await;
+}
+
+#[tokio::test]
+async fn a_worker_deletes_an_annotation_once_and_the_list_leaves_it_out() {
+    let lab = Lab::new().await;
+    let dataset = lab.dataset().await;
+    added(&add(&lab, &lab.alice, &dataset, &body(1)).await, 201);
+    let kept = added(&add(&lab, &lab.alice, &dataset, &body(2)).await, 201);
+
+    // Not the author.
+    let bob = lab.member("bob", &["worker"]).await;
+    deleted(&delete(&lab, &bob, &dataset, &id(1)).await);
+    assert_eq!(listed(&lab, &lab.alice, &dataset).await, [kept]);
+    assert_eq!(deletions(&lab).await, each(1));
+    let row = async || {
+        lab.u
+            .w
+            .sql(&format!(
+                "SELECT concat_ws('|', version, updated_at > created_at, \
+                     deleted_at > created_at, deleted_at, updated_at) \
+                 FROM annotations WHERE id = '{}'",
+                id(1)
+            ))
+            .await
+    };
+    let marked = row().await;
+    assert!(marked.starts_with("2|t|t|"), "{marked}");
+    let audit = lab
+        .u
+        .w
+        .sql(&format!(
+            "SELECT count(*) FROM audit_log a JOIN datasets d ON d.id = '{dataset}' \
+             JOIN jobs j ON j.id = d.job_id \
+             WHERE a.action = 'annotationDeleted' AND a.operator_id = '{}' \
+             AND a.job_id = j.id AND a.agent_id = j.agent_id AND a.vin = j.vin \
+             AND a.detail = jsonb_build_object('annotationId', '{}', 'datasetId', '{dataset}')",
+            bob.id,
+            id(1)
+        ))
+        .await;
+    assert_eq!(audit, "1");
+
+    // Again, by either: the same answer, and nothing is written.
+    for caller in [&bob, &lab.alice] {
+        deleted(&delete(&lab, caller, &dataset, &id(1)).await);
+    }
+    assert_eq!(row().await, marked);
+    assert_eq!(deletions(&lab).await, each(1));
+    lab.u.finish().await;
+}
+
+#[tokio::test]
+async fn a_repeat_of_the_creation_of_a_deleted_annotation_is_refused() {
+    let lab = Lab::new().await;
+    let dataset = lab.dataset().await;
+    added(&add(&lab, &lab.alice, &dataset, &body(1)).await, 201);
+    deleted(&delete(&lab, &lab.alice, &dataset, &id(1)).await);
+
+    let r = add(&lab, &lab.alice, &dataset, &body(1)).await;
+    problem(&r, 409, Some("ANNOTATION_DELETED"), "repeat");
+    assert!(!r.body.contains("seen"), "{}", r.body);
+    // Another request under the ID is still told apart from a repeat.
+    let other = with(1, "text", Some(json!("other")));
+    let r = add(&lab, &lab.alice, &dataset, &other).await;
+    problem(&r, 422, Some("ANNOTATION_ID_IN_USE"), "another content");
+
+    assert_eq!(
+        listed(&lab, &lab.alice, &dataset).await,
+        Vec::<Value>::new()
+    );
+    assert_eq!(counts(&lab).await, expect(1, 1));
+    assert_eq!(deletions(&lab).await, each(1));
+    assert_eq!(lab.count("change_feed").await, "2");
+    lab.u.finish().await;
+}
+
+#[tokio::test]
+async fn a_deletion_that_is_refused_marks_nothing() {
+    let lab = Lab::new().await;
+    let (dataset, other) = (lab.dataset().await, lab.dataset().await);
+    added(&add(&lab, &lab.alice, &dataset, &body(1)).await, 201);
+    added(&add(&lab, &lab.alice, &other, &body(2)).await, 201);
+    let viewer = lab.member("vera", &["viewer"]).await;
+    let none = lab.member("rita", &[]).await;
+    let scoped = lab.member("sam", &[]).await;
+    exec(
+        &lab.u,
+        format!(
+            "INSERT INTO operator_roles (tenant_id, operator_id, role, scope) \
+             SELECT tenant_id, id, 'worker', '{{\"oem\":[\"X\"]}}' FROM operators \
+             WHERE id = '{}'",
+            scoped.id
+        ),
+    )
+    .await;
+    for caller in [&viewer, &none, &scoped] {
+        // Whether the annotation is there or not.
+        for n in [1, 9] {
+            let r = delete(&lab, caller, &dataset, &id(n)).await;
+            problem(&r, 403, None, "no worker");
+            assert_eq!(document(&r)["title"], "Not permitted to write annotations");
+        }
+    }
+
+    // A worker who is not on the agent's list, and one of this tenant who is on no list.
+    let outside = who(&lab.u, "mallory", &["worker", "admin"]).await;
+    other_tenant(&lab.u).await;
+    let theirs = lab
+        .dataset_row(&format!("'{OTHER_TENANT}'"), "NULL", "procedure", &lab.job)
+        .await;
+    // Another tenant's annotation of a dataset with the ID of one of this tenant's.
+    exec(
+        &lab.u,
+        format!(
+            "INSERT INTO datasets (tenant_id, id, kind, captured_at) \
+             VALUES ('{OTHER_TENANT}', '{dataset}', 'procedure', now()); \
+             INSERT INTO annotations (tenant_id, id, dataset_id, target, verdict, author_id) \
+             VALUES ('{OTHER_TENANT}', '{}', '{dataset}', 'theirs', 'ok', '{}')",
+            id(3),
+            lab.alice.id
+        ),
+    )
+    .await;
+    let upper = dataset.to_uppercase();
+    for (caller, target) in [
+        (&outside, dataset.as_str()),
+        (&lab.alice, theirs.as_str()),
+        (&lab.alice, UNKNOWN),
+        (&lab.alice, upper.as_str()),
+        (&lab.alice, "%ff"),
+    ] {
+        let no_job = lab
+            .get(Some(caller), &format!("/api/v1/jobs/{UNKNOWN}"))
+            .await;
+        let r = delete(&lab, caller, target, &id(1)).await;
+        assert_eq!(
+            (r.status, r.body.as_str()),
+            (404, no_job.body.as_str()),
+            "{target}: {}",
+            r.head
+        );
+    }
+    for (what, annotation) in [
+        ("an unknown annotation", id(9)),
+        ("an annotation of another dataset", id(2)),
+        ("another tenant's annotation", id(3)),
+        ("an ID in upper case", id(1).to_uppercase()),
+        ("no UUID", "first".to_owned()),
+    ] {
+        let r = delete(&lab, &lab.alice, &dataset, &annotation).await;
+        problem(&r, 404, None, what);
+        assert_eq!(document(&r)["title"], "No such annotation", "{what}");
+    }
+    let origin = pinned_origin(lab.u.s.addr.port());
+    let r = delete_from(&lab, None, &origin, &dataset, &id(1)).await;
+    problem(&r, 401, None, "no session");
+    let elsewhere = "http://attacker.example";
+    let r = delete_from(&lab, Some(&lab.alice), elsewhere, &dataset, &id(1)).await;
+    problem(&r, 403, None, "another origin");
+
+    assert_eq!(deletions(&lab).await, each(0));
+    lab.u.finish().await;
+}
+
+#[tokio::test]
+async fn concurrent_deletions_of_one_annotation_write_one() {
+    let lab = Lab::new().await;
+    let dataset = lab.dataset().await;
+    added(&add(&lab, &lab.alice, &dataset, &body(1)).await, 201);
+    let mut hold = lab.u.w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM annotations FOR UPDATE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let annotation = id(1);
+    let (a, b, ()) = tokio::join!(
+        delete(&lab, &lab.alice, &dataset, &annotation),
+        delete(&lab, &lab.alice, &dataset, &annotation),
+        async {
+            wait_for_locks(&lab.u.w, UPDATE, 2).await;
+            hold.commit().await.unwrap();
+        }
+    );
+    deleted(&a);
+    deleted(&b);
+    assert_eq!(deletions(&lab).await, each(1));
+    lab.u.finish().await;
+}
+
+#[tokio::test]
+async fn a_repeat_of_the_creation_beside_a_deletion_writes_one_change() {
+    let lab = Lab::new().await;
+    let dataset = lab.dataset().await;
+    added(&add(&lab, &lab.alice, &dataset, &body(1)).await, 201);
+    // Both wait for the table, then run at once.
+    let mut hold = lab.u.w.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE annotations IN EXCLUSIVE MODE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let (annotation, request) = (id(1), body(1));
+    let (removal, repeat, ()) = tokio::join!(
+        delete(&lab, &lab.alice, &dataset, &annotation),
+        add(&lab, &lab.alice, &dataset, &request),
+        async {
+            wait_for_lock(&lab.u.w, UPDATE).await;
+            wait_for_lock(&lab.u.w, INSERT).await;
+            hold.commit().await.unwrap();
+        }
+    );
+    deleted(&removal);
+    // Ordered before the deletion, or after it.
+    assert!(
+        matches!(repeat.status, 200 | 409),
+        "{} {}",
+        repeat.head,
+        repeat.body
+    );
+    assert_eq!(counts(&lab).await, expect(1, 1));
+    assert_eq!(deletions(&lab).await, each(1));
+    assert_eq!(lab.count("change_feed").await, "2");
     lab.u.finish().await;
 }

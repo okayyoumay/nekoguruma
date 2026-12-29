@@ -712,11 +712,23 @@ async fn audit_log_and_change_feed_take_rows_of_any_time_in_their_default_partit
     )
     .await;
     pg.execute(
-        "INSERT INTO change_feed (tenant_id, kind, payload, occurred_at) VALUES \
-         (gen_random_uuid(), 'now', '{\"a\": 1}', now()), \
-         (gen_random_uuid(), 'past', '{}', timestamptz '1970-01-01 00:00:00+00')",
+        "INSERT INTO change_feed (tenant_id, seq, kind, payload, occurred_at) VALUES \
+         (gen_random_uuid(), 1, 'now', '{\"a\": 1}', now()), \
+         (gen_random_uuid(), 1, 'past', '{}', timestamptz '1970-01-01 00:00:00+00')",
     )
     .await;
+    // Migration 0033: the writer gives the number, and no sequence does.
+    assert_eq!(
+        pg.scalar(
+            "SELECT concat_ws('|', (to_regclass('change_feed_seq_seq') IS NULL), \
+                 (SELECT count(*) FROM pg_attrdef a JOIN pg_attribute c \
+                      ON c.attrelid = a.adrelid AND c.attnum = a.adnum \
+                  WHERE c.attname = 'seq' \
+                      AND a.adrelid IN ('change_feed'::regclass, 'change_feed_default'::regclass)))"
+        )
+        .await,
+        "t|0"
+    );
     assert_eq!(
         pg.scalar("SELECT string_agg(action, ',' ORDER BY action) FROM audit_log")
             .await,

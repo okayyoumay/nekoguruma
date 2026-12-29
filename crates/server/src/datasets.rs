@@ -243,6 +243,20 @@ pub(crate) async fn settle_dataset(
     Ok(Settled::Done)
 }
 
+/// The SQL condition, as a string literal, for whether a row of `datasets` is of a kind that is
+/// read under its job's rule (ADR-583 item 7). `$prefix` is the row's name with its dot, or empty.
+macro_rules! procedure_dataset_condition {
+    ($prefix:literal) => {
+        concat!(
+            $prefix,
+            "kind = 'procedure' AND ",
+            $prefix,
+            "job_id IS NOT NULL"
+        )
+    };
+}
+pub(crate) use procedure_dataset_condition;
+
 /// What [`readable_job`] keeps locked until its transaction ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hold {
@@ -263,8 +277,11 @@ pub(crate) async fn readable_job(
 ) -> Result<Option<String>, sqlx::Error> {
     macro_rules! job_of_dataset {
         () => {
-            "SELECT job_id::text FROM datasets WHERE tenant_id = $1::uuid AND id = $2::uuid \
-             AND kind = 'procedure' AND job_id IS NOT NULL"
+            concat!(
+                "SELECT job_id::text FROM datasets WHERE tenant_id = $1::uuid AND id = $2::uuid \
+                 AND ",
+                procedure_dataset_condition!("")
+            )
         };
     }
     let query = match hold {

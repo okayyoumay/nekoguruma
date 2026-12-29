@@ -573,19 +573,20 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-581](ADR-581-a-completion-answered-internal-error-is-tried-twice-more.md) | A Completion Answered `InternalError` Is Tried Twice More | Accepted | `crates/server` (`storage/s3`), `crates/server/docs/ngr-server.md`; revises ADR-492 item 8 |
 | [ADR-582](ADR-582-the-page-sends-on-site-approval-to-the-agent-and-resends-while-the-job-waits.md) | The Page Sends On-Site Approval to the Agent, and Resends While the Job Waits | Accepted (Decision item 7 revised by ADR-595: the form also creates actuator-test jobs) | design 6.3, 9.6, 16.3, `web/`, `crates/server`, `crates/ngr-server-harness`; amends ADR-566 item 5; uses ADR-559, ADR-579 and ADR-580 |
 | [ADR-583](ADR-583-a-completed-jobs-result-becomes-a-dataset-that-names-its-object.md) | A Completed Job's Result Becomes a Dataset That Names Its Object | Accepted (item 8 complemented by ADR-584: work records and annotations go with their dataset; its empty `retain_until` is filled by ADR-587; item 8 amended by ADR-588: retention removes the dataset by its own date, before the result object) | design 4.3 / 4.5, `crates/server`, `db/`, `api/openapi.yaml` |
-| [ADR-584](ADR-584-record-templates-are-versioned-server-data-and-records-go-with-their-dataset.md) | Record Templates Are Versioned Server Data; Work Records and Annotations Go With Their Dataset | Accepted (item 6 refined by ADR-585 and ADR-586) | design 4.3.1 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
-| [ADR-585](ADR-585-work-records-are-bound-to-a-procedure-dataset-and-written-one-item-at-a-time.md) | Work Records Are Bound to a `procedure` Dataset and Written One Item at a Time | Accepted | design 4.3.1 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
-| [ADR-586](ADR-586-annotations-are-added-to-a-dataset-and-listed-and-not-yet-edited.md) | Annotations Are Added to a Dataset and Listed, and Not Yet Edited | Accepted | design 4.3 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
+| [ADR-584](ADR-584-record-templates-are-versioned-server-data-and-records-go-with-their-dataset.md) | Record Templates Are Versioned Server Data; Work Records and Annotations Go With Their Dataset | Accepted (item 6 refined by ADR-585 and ADR-586; the change feed it defers is built by ADR-597) | design 4.3.1 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
+| [ADR-585](ADR-585-work-records-are-bound-to-a-procedure-dataset-and-written-one-item-at-a-time.md) | Work Records Are Bound to a `procedure` Dataset and Written One Item at a Time | Accepted (item 5's locks are followed by the change-feed head row, ADR-597) | design 4.3.1 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
+| [ADR-586](ADR-586-annotations-are-added-to-a-dataset-and-listed-and-not-yet-edited.md) | Annotations Are Added to a Dataset and Listed, and Not Yet Edited | Accepted (item 1: the change feed is built by ADR-597; the columns stay unused until editing is) | design 4.3 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-587](ADR-587-a-retention-setting-per-tenant-dates-ended-jobs-and-a-change-recomputes-them.md) | A Retention Setting per Tenant Dates Ended Jobs, and a Change Recomputes Them | Accepted | design 4.3 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
-| [ADR-588](ADR-588-an-hourly-pass-removes-datasets-past-their-retention-date.md) | An Hourly Pass Removes Datasets Past Their Retention Date | Accepted | design 4.3 / 4.3.1, `crates/server`, `db/`, `api/openapi.yaml` |
+| [ADR-588](ADR-588-an-hourly-pass-removes-datasets-past-their-retention-date.md) | An Hourly Pass Removes Datasets Past Their Retention Date | Accepted (item 5 extended by ADR-597: the removal also deletes the change-feed rows of the datasets) | design 4.3 / 4.3.1, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-589](ADR-589-an-hourly-pass-removes-a-jobs-failure-detail-and-events-past-its-retention-date.md) | An Hourly Pass Removes a Job's Failure Detail and Events Past Its Retention Date | Accepted (items 2, 3 and 7 extended by ADR-590: the job batch also removes the job's objects, log requests and dataset, and the mark covers them) | design 4.3 / 5.3 / 8.11, `crates/server`, `db/` |
-| [ADR-590](ADR-590-the-job-retention-pass-removes-a-jobs-objects-log-requests-and-dataset.md) | The Job Retention Pass Removes a Job's Objects, Log Requests and Dataset | Accepted | design 4.3 / 8.11 / 14.3, `crates/server`, `db/`, `api/openapi.yaml` |
+| [ADR-590](ADR-590-the-job-retention-pass-removes-a-jobs-objects-log-requests-and-dataset.md) | The Job Retention Pass Removes a Job's Objects, Log Requests and Dataset | Accepted (item 1 extended by ADR-597: the dataset removal also deletes the datasets' change-feed rows) | design 4.3 / 8.11 / 14.3, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-591](ADR-591-a-retired-key-ends-a-sent-job-only-through-a-reconcile.md) | A Retired Key Ends a Sent Job Only Through a Reconcile | Accepted | design 5.3, `crates/server` |
 | [ADR-592](ADR-592-a-run-start-does-not-hide-the-completed-state-a-cancel-judges.md) | A Run Start Does Not Hide the Completed State a Cancel Judges | Accepted | design 5.6, `crates/agent` |
 | [ADR-593](ADR-593-the-offline-kit-is-a-signed-body-under-a-tag-of-its-own.md) | The Offline Kit Is a Signed Body Under a Tag of Its Own | Accepted | design 5.7.2 / 11.1, `crates/shared-proto`, `crates/shared-crypto`, `crates/agent` |
 | [ADR-594](ADR-594-the-agent-keeps-the-held-offline-kit-and-its-run-count-in-one-file.md) | The Agent Keeps the Held Offline Kit and Its Run Count in One File | Accepted | design 5.7.2, `crates/agent`; revises ADR-523 item 3 |
 | [ADR-595](ADR-595-the-job-form-also-creates-actuator-test-jobs-for-an-operator-with-the-role.md) | The Job Form Also Creates Actuator-Test Jobs for an Operator With the Role | Accepted | design 9.6 / 13.4, `web/`, `crates/ngr-server-harness` |
 | [ADR-596](ADR-596-every-end-of-a-job-writes-one-audit-row-in-the-statement-that-ends-it.md) | Every End of a Job Writes One Audit Row in the Statement That Ends It | Accepted | design 5.6 / 8.2.3, `crates/server`, `db/README.md` |
+| [ADR-597](ADR-597-the-change-feed-is-numbered-per-tenant-in-commit-order-carries-ids-only-and-is-read-under-the-datasets-rule.md) | The Change Feed Is Numbered per Tenant in Commit Order, Carries IDs Only and Is Read Under the Dataset's Rule | Accepted | design 4.3 / 4.3.1 / 4.4 / 6.8, `crates/server` (`change_feed`, `cursor`, `work_records`, `annotations`, `dataset_retention`, `datasets`, `jobs`, `documents`), `db/`, `api/` |
 
 ## Status Legend
 
@@ -1233,13 +1234,14 @@ the predecessor repository these ADRs came from.
 - ADR-236
 - ADR-571 (extended by ADR-583: the result also becomes a dataset)
 - ADR-583 (item 8 complemented by ADR-584: work records and annotations go with their dataset; its empty `retain_until` is filled by ADR-587; item 8 amended by ADR-588: retention removes the dataset by its own date, before the result object)
-- ADR-584 (item 6 refined by ADR-585 and ADR-586)
-- ADR-585
-- ADR-586
+- ADR-584 (item 6 refined by ADR-585 and ADR-586; the change feed it defers is built by ADR-597)
+- ADR-585 (item 5's locks are followed by the change-feed head row, ADR-597)
+- ADR-586 (item 1: the change feed is built by ADR-597; the columns stay unused until editing is)
 - ADR-587
-- ADR-588
+- ADR-588 (item 5 extended by ADR-597: the removal also deletes the change-feed rows of the datasets)
 - ADR-589 (items 2, 3 and 7 extended by ADR-590: the job batch also removes the job's objects, log requests and dataset, and the mark covers them)
-- ADR-590
+- ADR-590 (item 1 extended by ADR-597: the dataset removal also deletes the datasets' change-feed rows)
+- ADR-597
 
 ### Regulatory Scope
 - ADR-237

@@ -15,6 +15,7 @@ mod annotations;
 mod api_spec;
 mod approval_tokens;
 mod binary;
+mod changes;
 mod comm_log_requests;
 mod comm_log_uploads;
 mod control;

@@ -4,7 +4,8 @@
 //!
 //! A dataset is removed once its `retain_until` is before the database's UTC date, so it is kept
 //! through the whole of that day; one without a date is kept. The database removes its chunks,
-//! work records (with their items and history) and annotations with it. The job of the dataset
+//! work records (with their items and history) and annotations with it, and the removal deletes its
+//! change-feed rows ([`crate::change_feed`]). The job of the dataset
 //! loses `dataset_id` and gets `dataset_removed_at`, and no dataset is made for it again
 //! ([`crate::datasets`]). The job's row, its stored objects, its request rows, its events and every
 //! audit row stay here; [`crate::job_retention`] removes what it holds of them by the job's date.
@@ -18,7 +19,7 @@
 //! 2. locks the datasets past their date, skipping those another transaction holds;
 //! 3. locks their jobs' rows, again skipping held ones, and leaves a dataset whose job row it did
 //!    not get; that dataset's row stays locked until the batch ends;
-//! 4. deletes the datasets and marks the jobs;
+//! 4. deletes the datasets and marks the jobs, then deletes the datasets' change-feed rows;
 //! 5. writes one `retentionRecordsRemoved` audit row for the batch, and commits.
 //!
 //! A batch waits only for the tenant's lock, while it holds nothing, and for rows of the records
@@ -83,6 +84,12 @@ const REMOVE_SQL: &str = "WITH records AS ( \
          min(retain_until)::text, max(retain_until)::text \
      FROM gone";
 
+/// Removes the change-feed rows of the datasets `$2` of the tenant `$1` (ADR-597). It is a
+/// statement after [`REMOVE_SQL`] so that, at read committed, it sees the rows that writers
+/// committed while that statement waited for them.
+const REMOVE_CHANGES_SQL: &str =
+    "DELETE FROM change_feed WHERE tenant_id = $1::uuid AND dataset_id = ANY($2::uuid[])";
+
 /// What [`remove_datasets`] removed, and the first and last retention date (`YYYY-MM-DD`) of the
 /// datasets; a date is `None` when none of them had one.
 pub(crate) struct RemovedDatasets {
@@ -104,8 +111,13 @@ pub(crate) async fn remove_datasets<S: AsRef<str> + Sync>(
     type Removed = (i64, i64, i64, Option<String>, Option<String>);
     let (datasets, work_records, annotations, oldest, newest): Removed = sqlx::query_as(REMOVE_SQL)
         .bind(tenant)
-        .bind(ids)
-        .fetch_one(tx)
+        .bind(&ids)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query(REMOVE_CHANGES_SQL)
+        .bind(tenant)
+        .bind(&ids)
+        .execute(tx)
         .await?;
     Ok(RemovedDatasets {
         datasets,

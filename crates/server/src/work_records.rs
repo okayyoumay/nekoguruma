@@ -15,7 +15,7 @@
 //! [`MAX_BODY`] bytes, 413; within 5 seconds, 408; broken, 400), the Content-Type and the body's
 //! members (400), and then one transaction that judges the access again (404, 403), the template
 //! version (422) and the record's ID and place (200 for the same request again, 422, 409) before
-//! it inserts the record with its audit row (201).
+//! it inserts the record with its audit row and its change ([`crate::change_feed`]) (201).
 
 pub mod item;
 pub(crate) mod value;
@@ -34,6 +34,7 @@ use shared_proto::is_canonical_uuid;
 use sqlx::{PgConnection, PgPool};
 
 use crate::audit;
+use crate::change_feed::{self, Change};
 use crate::datasets::{Hold, readable_job};
 use crate::db;
 use crate::health::may_log;
@@ -491,6 +492,10 @@ async fn insert(
         new.template_version,
     )
     .await?;
+    let change = Change::WorkRecordCreated {
+        record: &new.record_id,
+    };
+    change_feed::append(&mut tx, tenant, dataset, change).await?;
     tx.commit().await?;
     Ok(Creation::Created(document))
 }

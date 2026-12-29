@@ -63,6 +63,11 @@ SELECT count(*) FROM jobs j WHERE details_removed_at IS NOT NULL AND (
   OR j.dataset_id IS NOT NULL);
 ```
 
+`migrations/0033_change_feed.sql` adds `change_feed_head`, drops the sequence of
+`change_feed.seq` and adds the indexes `change_feed_by_tenant` and `change_feed_by_dataset`
+(design 4.4, ADR-597). It does not seed `change_feed_head`: no code wrote `change_feed` before
+it.
+
 ## How migrations are applied
 
 The server embeds the files of `migrations/` when it is built (`sqlx::migrate!`; `build.rs` makes
@@ -186,7 +191,8 @@ its own before it locks a job's row or reads the setting, and a change takes the
 
 **Removal of expired datasets (migration 0030, ADR-588)**
 `dataset_chunks` references its dataset with `ON DELETE CASCADE`, as `work_records` and
-`annotations` do, so deleting a `datasets` row leaves nothing under it. The server removes the
+`annotations` do, so deleting a `datasets` row leaves nothing under it (its change-feed rows are
+deleted by the server, below). The server removes the
 datasets whose `retain_until` is before the UTC date, hourly and at most 1000 per transaction, and
 in that transaction clears `jobs.dataset_id` and sets `jobs.dataset_removed_at`, which a CHECK
 keeps from a row with `dataset_id` or `dataset_error`; the ingest makes no dataset for such a job.
@@ -500,6 +506,13 @@ item stores the item, its history row and one more `work_records.version` in one
 holds the record's row lock; an item has a row from its first applied write on, and a cleared
 value is SQL `NULL`.
 `origin` distinguishes auto-filled values (from the vehicle, not editable) from manual entries.
+
+**Change feed (migration 0033, ADR-597)**
+`change_feed_head` has one row per tenant with a change: `last_seq`, the last number given. A
+writer raises it in the statement that inserts its `change_feed` row, its last before the commit,
+so a tenant's numbers follow commit order; `change_feed.seq` has no default. `payload` holds IDs
+and an item's version, no value and no VIN. The removal of a dataset deletes its feed rows
+(`change_feed_by_dataset`) in a statement after the removal's, since no foreign key ties them.
 
 **Partition ever-growing tables**
 `change_feed` and `audit_log` are `RANGE` partitioned. They are operated by setting a retention period

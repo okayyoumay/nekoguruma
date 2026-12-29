@@ -17,10 +17,12 @@ pub(crate) mod answer_proof;
 pub mod approval_tokens;
 pub(crate) mod audit;
 pub mod cancel_requests;
+pub mod change_feed;
 pub mod comm_log_requests;
 pub mod comm_log_uploads;
 pub mod config;
 pub mod control;
+pub(crate) mod cursor;
 pub mod dataset_retention;
 pub mod datasets;
 pub mod db;
@@ -478,6 +480,18 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
             )),
         )
         .with_state(annotations::Annotations::new(state.pool.clone()));
+    // The change feed takes the same layer and has its own state (ADR-597).
+    let change_feed = mounts
+        .mount(
+            Router::new(),
+            Method::GET,
+            change_feed::PATH,
+            get(change_feed::list).route_layer(middleware::from_fn_with_state(
+                auth.clone(),
+                operator_session::require_session,
+            )),
+        )
+        .with_state(change_feed::ChangeFeed::new(state.pool.clone()));
     let operator = mounts.mount(
         Router::new(),
         Method::POST,
@@ -590,6 +604,7 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
         .merge(retention_settings)
         .merge(work_records)
         .merge(annotations)
+        .merge(change_feed)
         .merge(uploads)
         .merge(register)
         .merge(exchange)

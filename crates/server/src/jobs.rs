@@ -1455,6 +1455,25 @@ pub(crate) async fn read_listed(
     Ok(job.map(|job| (tx, job)))
 }
 
+/// The SQL condition, as a string literal, for whether the operator may read a row of `jobs`
+/// that is already held to the operator's tenant (ADR-567): the job has an agent of its tenant,
+/// revoked or not, whose allow-list names the operator. `$job` is the row's name in the query and
+/// `$operator` an SQL expression for the operator.
+macro_rules! listed_job_condition {
+    ($job:literal, $operator:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM agents a WHERE a.id = ",
+            $job,
+            ".agent_id AND a.tenant_id = ",
+            $job,
+            ".tenant_id AND ",
+            db::on_allow_list!("a.tenant_id", "a.id", $operator),
+            ")"
+        )
+    };
+}
+pub(crate) use listed_job_condition;
+
 /// The job `job_id` if `operator` may read it (ADR-567): of the operator's tenant, with an agent
 /// of that tenant, revoked or not, whose allow-list names the operator.
 pub(crate) async fn listed_job(
@@ -1463,10 +1482,8 @@ pub(crate) async fn listed_job(
     job_id: &str,
 ) -> Result<Option<Stored>, sqlx::Error> {
     let row: Option<StoredRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {JOB_COLUMNS} FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid \
-           AND EXISTS (SELECT 1 FROM agents a WHERE a.id = jobs.agent_id \
-               AND a.tenant_id = jobs.tenant_id AND {})",
-        db::on_allow_list!("a.tenant_id", "a.id", "$3::uuid")
+        "SELECT {JOB_COLUMNS} FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid AND {}",
+        listed_job_condition!("jobs", "$3::uuid")
     )))
     .bind(&operator.tenant_id)
     .bind(job_id)

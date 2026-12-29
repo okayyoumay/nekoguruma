@@ -13,7 +13,7 @@
 //! [`MAX_BODY`] bytes, 413; within 5 seconds, 408; broken, 400), the Content-Type and the body's
 //! members (400), and then one transaction that judges the access again (404, 403) and the
 //! annotation's ID (200 for the same request again, 422) before it inserts the annotation with its
-//! audit row (201).
+//! audit row and its change ([`crate::change_feed`]) (201).
 
 use std::sync::Arc;
 
@@ -26,6 +26,7 @@ use serde::Deserialize;
 use sqlx::PgPool;
 
 use crate::audit;
+use crate::change_feed::{self, Change};
 use crate::datasets::Hold;
 use crate::db;
 use crate::job_results::json_bytes_response;
@@ -234,6 +235,10 @@ async fn insert(
         dataset,
     )
     .await?;
+    let change = Change::AnnotationAdded {
+        annotation: &new.annotation_id,
+    };
+    change_feed::append(&mut tx, tenant, dataset, change).await?;
     tx.commit().await?;
     Ok(Creation::Created(document))
 }

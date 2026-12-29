@@ -1021,6 +1021,8 @@ also refuses a route mounted any other way.
 - `POST` and `GET /api/v1/datasets/{datasetId}/annotations` (`api/openapi.yaml`;
   `annotations.rs`; design 4.3, ADR-586): the annotations of a `procedure` dataset, behind the
   operator session. See "Annotations" below.
+- `GET /api/v1/changes` (`api/openapi.yaml`; `change_feed.rs`; design 4.4, ADR-597): the change
+  feed of work records and annotations, behind the operator session. See "The change feed" below.
 - `GET /api/v1/comm-log-uploads/scope` and `POST /api/v1/comm-log-uploads` (`api/openapi.yaml`;
   `comm_log_uploads.rs`; ADR-508): show the scope of a request for jobs' communication logs and
   write the request for the scope shown, behind the operator session. See "The communication-log
@@ -1291,7 +1293,8 @@ least one. A batch is one READ
 COMMITTED transaction with the 5-second timeouts: the shared retention-setting lock, the datasets
 (`FOR UPDATE SKIP LOCKED`), their jobs' rows (`FOR NO KEY UPDATE SKIP LOCKED`; a dataset whose
 job is held is left, its own row staying locked until the batch ends, so a creation for it waits
-that long), the delete with the mark on the jobs, and the `retentionRecordsRemoved`
+that long), the delete with the mark on the jobs, the delete of the removed datasets' change-feed
+rows, and the `retentionRecordsRemoved`
 audit row. A failed batch writes nothing, ends that tenant's part of the pass and is one gated
 warning (60 seconds); the next pass tries again. The stop ends the task in its wait and in a
 batch, which rolls back, before the pool closes. A pass that removes something logs the count at
@@ -1389,6 +1392,23 @@ new date. No deletion touches `agent_event_cursor`.
   answers 200 for the same dataset and content, 422 `ANNOTATION_ID_IN_USE` for the ID on another,
   or commits the annotation with its `annotationAdded` audit row and 201.
 - **The list** asks for no role and writes nothing; it is by creation time, then ID, unpaged.
+
+## The change feed
+
+`change_feed.rs` (design 4.4, ADR-597). `cursor.rs` holds the cursor text it shares with the
+document list.
+
+- **Writing.** `change_feed::append` is the last statement before the commit of a record's
+  creation, an applied item write and an added annotation: it raises the tenant's row of
+  `change_feed_head` and inserts the feed row under that number, so the tenant's writers wait for
+  each other from there to the commit. A repeat, an unchanged value and a refusal append nothing,
+  and a failed append fails the write.
+- **`GET /api/v1/changes`**, in this order: the request guard, the method (405), the session
+  layer; the query (at most one `cursor` and nothing else, else 400); then one statement (503, 500)
+  that reads the tenant's last number, the next 500 changes after the cursor and, of those, the
+  ones whose dataset the caller may read (`datasets::procedure_dataset_condition` and
+  `jobs::listed_job_condition`, the conditions of the dataset's read rule). A cursor beyond the
+  last number is 410 `CURSOR_GONE`.
 
 ## The agent's connection proof
 

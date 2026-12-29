@@ -71,6 +71,9 @@ A SAE J2534-2 protocol ID (e.g. `PROTOCOL_CAN_CH5`) representing a base protocol
 **channel_index**  
 The resolved `1..=128` index value for one of up to 128 same-protocol **Additional Channels**, now computed by decomposing a directly-named **`_CHx` protocol variant**, or (SAE J2610 SCI only) by parsing a **compound-name grammar** suffix (the field-based `ResourceData.channel_index` input route was removed by ADR-178; this is no longer a proto field, only the internal `LogicalLinkState.channel_index`'s resolved value). Mutually exclusive with **pin_select**/`dlc_pin_data` (Pin Selection). See `resources.rs::chx_protocol_id`/`chx_base_protocol_id`, ADR-156 Decision 3, ADR-178.
 
+**Change feed** (design 4.4, ADR-597)  
+The server's list, per tenant, of what changed in work records and annotations, numbered in commit order. A change names what to read again and holds no written value; `GET /api/v1/changes` serves it from a cursor, to whoever may read the change's dataset. See **Feed cursor**.
+
 **Certificate pin** (design 5.4, 13.3, ADR-505)  
 The SHA-256 of a TLS certificate's DER encoding, written as 64 lowercase hexadecimal digits. `ngr-pinned-tls` accepts the bundled object server only with the certificate a pin names. Not a DLC pin (**Pin Selection**, **pin_select**).
 
@@ -160,6 +163,9 @@ A vendor-supplied shared library (`.dll` on Windows, `.so` on Linux) that implem
 Ethernet-based diagnostic transport (ISO 13400). Supported by D-PDU API but not by J2534 v04.04.
 
 ---
+
+**Feed cursor** (ADR-597)  
+The opaque text a **Change feed** request goes on from: the last change number looked at. It grants nothing and is not signed.
 
 **Flash recovery plan** (IR)  
 The procedure part's declaration of how an interrupted flash session restarts (`diag_ir::FlashRecovery`, ADR-245): the flash session it covers, the target it is on, the journal stage and its resume limit, the **recovery boundaries**, the point from which an interruption requires on-site intervention (or none), the session timeout, teardown margin, ECU startup time and confirmation window, the version-read retry limit and the response that means no application is present. `Program::validate` checks it at load (ADR-229, ADR-245).

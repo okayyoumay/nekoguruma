@@ -1,7 +1,7 @@
 # ADR-590: The Job Retention Pass Removes a Job's Objects, Log Requests and Dataset
 
 **Date:** 2026-12-27
-**Status:** Accepted
+**Status:** Accepted (item 1 extended by ADR-597: the dataset removal also deletes the datasets' change-feed rows)
 **Affects:** design 4.3, 8.11 and 14.3; `crates/server` (`job_retention`, `dataset_retention`, `uploads`, `upload_cleanup`, `comm_log_uploads`, `job_results`, `datasets`, `jobs`, `audit`, `lib`), `db/migrations/0032_job_object_retention.sql`, `db/README.md`, `api/openapi.yaml`; amends ADR-589 items 2, 3 and 7, ADR-557 item 2, ADR-533 item 2, ADR-531 item 1 and ADR-508 items 2 and 3
 
 ## Context

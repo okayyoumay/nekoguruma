@@ -238,13 +238,14 @@ async fn children(lab: &Lab, dataset: &str) -> String {
                  (SELECT count(*) FROM work_records WHERE dataset_id = '{dataset}'), \
                  (SELECT count(*) FROM annotations WHERE dataset_id = '{dataset}'), \
                  (SELECT count(*) FROM work_record_items), \
-                 (SELECT count(*) FROM work_record_history))"
+                 (SELECT count(*) FROM work_record_history), \
+                 (SELECT count(*) FROM change_feed WHERE dataset_id = '{dataset}'))"
         ),
     )
     .await
 }
 
-// The removal takes the chunks, records, items, history and annotations
+// The removal takes the chunks, records, items, history, annotations and change-feed rows
 // with the dataset and no other row, writes one audit row that names no record, VIN or actor, and
 // leaves every earlier audit row; what was removed then reads as never made.
 #[tokio::test]
@@ -281,8 +282,8 @@ async fn an_expired_dataset_goes_with_everything_under_it_and_is_audited_once() 
     assert_eq!(run(&lab.u.w.pool, 10).await, report(1, 0));
 
     assert!(!there(&lab, &expired).await);
-    assert_eq!(children(&lab, &expired).await, "0|0|0|2|2");
-    assert_eq!(children(&lab, &kept).await, "1|2|3|2|2");
+    assert_eq!(children(&lab, &expired).await, "0|0|0|2|2|0");
+    assert_eq!(children(&lab, &kept).await, "1|2|3|2|2|5");
     assert_eq!(marks(&lab, &job).await, REMOVED);
     assert_eq!(marks(&lab, &job_of(&lab, &kept).await).await, KEPT);
     let date = day(&lab, -3).await;
@@ -766,7 +767,13 @@ async fn an_item_write_and_the_removal_take_each_other_in_turn() {
             });
             assert_eq!(removed, report(1, 0));
         }
-        for table in ["work_records", "work_record_items", "work_record_history"] {
+        // The writer's feed row committed while the removal waited for it, and went too.
+        for table in [
+            "work_records",
+            "work_record_items",
+            "work_record_history",
+            "change_feed",
+        ] {
             assert_eq!(lab.count(table).await, "0", "{table}");
         }
     }

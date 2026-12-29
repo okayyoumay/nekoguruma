@@ -2503,22 +2503,79 @@ paths:
 
   /v1/changes:
     get:
-      x-ngr-status: planned
       tags: [data]
-      summary: Change feed (4.4)
+      summary: Read the change feed of work records and annotations (4.4, ADR-597)
+      description: |
+        Answers what changed after the cursor, in the order the changes committed. A change says
+        what to read again: its kind, the dataset and IDs, with an item's version, and nothing of
+        what was written. The kinds are `workRecordCreated`, `workRecordItemWritten` and
+        `annotationAdded`; a client reads the dataset again for a kind it does not know. A write
+        that changes nothing (a repeat, an unchanged value, a refusal) makes no change.
+
+        Every signed-in operator of the tenant may ask, with no role. A change is served only to
+        a caller who may read its dataset when the change is read (`GET /v1/datasets/{datasetId}`);
+        the cursor passes the others. The removal of a dataset removes its changes and is not
+        announced.
+
+        A page looks at most at the next 500 changes of the tenant, before that rule, so it can
+        be empty while its cursor moves on. `nextCursor` is always there: the last change looked
+        at, or the cursor sent when there is none. A client is caught up when `nextCursor` is the
+        cursor it sent. To follow from now, it takes `nextCursor` of a request without a cursor
+        (which answers no change), then reads the data, then asks with that cursor. The query
+        holds at most one `cursor` and nothing else, written without percent escapes (**400**
+        otherwise, and for a cursor not in the form a page gives). A cursor beyond the tenant's last change is
+        **410** `CURSOR_GONE`: the client reads its data again and takes a new cursor.
+      security:
+        - operatorSession: []
       parameters:
         - name: cursor
           in: query
+          required: false
+          description: The `nextCursor` of an earlier page; opaque to the client
           schema: { type: string }
       responses:
         '200':
+          description: A page; not cached
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
           content:
             application/json:
               schema:
                 type: object
+                additionalProperties: false
+                required: [changes, nextCursor]
                 properties:
-                  changes: { type: array, items: { type: object } }
+                  changes:
+                    type: array
+                    items: { $ref: '#/components/schemas/Change' }
                   nextCursor: { type: string }
+              example:
+                changes:
+                  - kind: workRecordItemWritten
+                    datasetId: 4f1c2a9e-7b3d-4e8a-9c61-2d5f8b0a1e37
+                    recordId: 01890a5d-ac96-774b-8bcc-000000000001
+                    itemId: note
+                    itemVersion: 2
+                nextCursor: WzEsNDJd
+        '400': { $ref: '#/components/responses/Problem' }
+        '401':
+          description: No live session; a presented `ngr_session` is cleared
+          headers:
+            WWW-Authenticate: { schema: { type: string }, description: '`Ngr-Session`' }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '405':
+          description: A method other than GET or HEAD
+          headers:
+            Allow: { schema: { type: string }, description: '`GET,HEAD`' }
+        '410':
+          description: The feed does not reach the cursor (`code` `CURSOR_GONE`)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 
   # ------------------------------------------------------------ SOVD
   /v1/sovd/components:
@@ -2854,6 +2911,23 @@ components:
                 oneOf:
                   - { type: 'null' }
                   - { $ref: '#/components/schemas/CommLogRequestState' }
+    Change:
+      type: object
+      description: |
+        One change of the feed (4.4, ADR-597): what to read again. `workRecordCreated` has
+        `recordId`; `workRecordItemWritten` has `recordId`, `itemId` and `itemVersion`, the
+        version the write made; `annotationAdded` has `annotationId`. A client reads the dataset
+        again for a kind it does not know.
+      required: [kind, datasetId]
+      properties:
+        kind:
+          type: string
+          description: '`workRecordCreated`, `workRecordItemWritten` or `annotationAdded` today'
+        datasetId: { type: string, format: uuid }
+        recordId: { type: string, format: uuid }
+        itemId: { type: string }
+        itemVersion: { type: integer, minimum: 1 }
+        annotationId: { type: string, format: uuid }
     Problem:
       type: object
       description: RFC 9457. `code` holds a machine-readable value
@@ -2885,6 +2959,7 @@ components:
             - ITEM_NOT_WRITABLE
             - INVALID_ITEM_VALUE
             - STALE_ITEM_VERSION
+            - CURSOR_GONE
             - REASON_REQUIRED
             - DIGEST_MISMATCH
             - INVALID_IR_DOCUMENT

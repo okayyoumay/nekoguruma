@@ -549,6 +549,13 @@ export function newRecordId(): string {
   return `${time.slice(0, 8)}-${time.slice(8)}-7${random.slice(15)}`;
 }
 
+/** The body of a creation of a work record. */
+export interface WorkRecordCreate {
+  recordId: string;
+  templateId: string;
+  templateVersion: number;
+}
+
 /**
  * Creates a work record of a dataset from a stored template version. `recordId` is the
  * idempotency key: the same request again answers the record the first one created, so a request
@@ -556,7 +563,7 @@ export function newRecordId(): string {
  */
 export async function createWorkRecord(
   datasetId: string,
-  request: WorkRecordSummary,
+  request: WorkRecordCreate,
 ): Promise<RecordResponse> {
   const path = `/api/v1/datasets/${encodeURIComponent(datasetId)}/records`;
   const response = await send(path, {

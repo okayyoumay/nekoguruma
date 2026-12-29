@@ -14,6 +14,7 @@ import {
   type RecordTemplateVersion,
   type Refusal,
   type WorkRecord,
+  type WorkRecordSummary,
 } from './api.ts';
 import { RECORD_GONE } from './record-item.ts';
 import { controlStyles } from './styles.ts';
@@ -36,8 +37,9 @@ const templateKey = ({ id, version }: RecordTemplateVersion): string => `${id} $
 /**
  * The work records of a completed job's `procedure` dataset (design 4.3.1, 9.6, ADR-585), read
  * when the operator asks and not on their own, so that showing a job sends no more requests. With
- * `mayWrite`, a form then creates a record from the latest version of a stored template. A
- * record's ID is kept for each template version, so that sending a creation again, after its answer
+ * `mayWrite`, a form then creates a record from the latest version of a stored template, offering
+ * those of which no record is shown; when the server answers that the dataset has one already, the
+ * records not shown yet are read and added. A record's ID is kept for each template version, so that sending a creation again, after its answer
  * was lost, finds the record instead of making another. Fires `ngr-signed-out` when the server
  * answers that there is no session.
  */
@@ -143,19 +145,54 @@ class NgrWorkRecords extends LitElement {
     }
     const listed = await workRecords(datasetId);
     if (listed.kind !== 'records') return this.notRead(listed, DATASET_GONE);
+    const records = await this.readShown(listed.records);
+    if (records === null) return '';
+    this.records = records;
+    if (this.mayWrite) await this.readOffer(datasetId);
+    return records.length === 0 ? 'The dataset has no work record.' : '';
+  }
+
+  /** Each record with its template; null when one could not be read, which has been said. */
+  private async readShown(summaries: WorkRecordSummary[]): Promise<Shown[] | null> {
     const records: Shown[] = [];
-    for (const { recordId, templateId, templateVersion } of listed.records) {
+    for (const { recordId, templateId, templateVersion } of summaries) {
       const [record, template] = await Promise.all([
         workRecord(recordId),
         recordTemplate(templateId, templateVersion),
       ]);
-      if (record.kind !== 'record') return this.notRead(record, RECORD_GONE);
-      if (template.kind !== 'template') return this.notRead(template);
+      if (record.kind !== 'record') {
+        this.notRead(record, RECORD_GONE);
+        return null;
+      }
+      if (template.kind !== 'template') {
+        this.notRead(template);
+        return null;
+      }
       records.push({ record: record.record, template: template.template });
     }
-    this.records = records;
-    if (this.mayWrite) await this.readOffer(datasetId);
-    return records.length === 0 ? 'The dataset has no work record.' : '';
+    return records;
+  }
+
+  /** Adds to the records shown, leaving the forms of those there already as they are. */
+  private add(added: Shown[]): void {
+    this.records = [...(this.records ?? []), ...added];
+    if (this.records.length > 0) this.message = '';
+  }
+
+  /** Reads and adds the dataset's records that are not shown; false when that failed. */
+  private async addUnshown(datasetId: string): Promise<boolean> {
+    const listed = await workRecords(datasetId);
+    if (listed.kind !== 'records') {
+      this.notRead(listed, DATASET_GONE);
+      return false;
+    }
+    const shown = new Set(this.records?.map(({ record }) => record.recordId));
+    const added = await this.readShown(
+      listed.records.filter(({ recordId }) => !shown.has(recordId)),
+    );
+    if (added === null) return false;
+    this.add(added);
+    return true;
   }
 
   private async readOffer(datasetId: string): Promise<void> {
@@ -174,8 +211,17 @@ class NgrWorkRecords extends LitElement {
     this.creating = true;
     this.createMessage = 'Creating the work record…';
     this.createFailure = '';
-    this.createMessage = await this.create(offer.datasetId, template);
-    this.creating = false;
+    this.failure = '';
+    let message = '';
+    try {
+      message = await this.create(offer.datasetId, template);
+    } catch (error) {
+      const cause = error instanceof Error ? error.message : String(error);
+      this.createFailure = `Creating the work record failed: ${cause}`;
+    } finally {
+      this.createMessage = message;
+      this.creating = false;
+    }
   };
 
   /** Creates the record and adds it to those shown; answers what is to be said of it. */
@@ -185,25 +231,37 @@ class NgrWorkRecords extends LitElement {
     this.recordIds.set(key, recordId);
     const request = { recordId, templateId: id, templateVersion: version };
     const created = await createWorkRecord(datasetId, request);
-    if (created.kind !== 'record') return this.notCreated(created);
+    if (created.kind !== 'record') return this.notCreated(datasetId, created);
     const template = await recordTemplate(id, version);
-    if (template.kind !== 'template') return this.notRead(template);
-    const records = this.records ?? [];
-    // A request sent again answers a record that may be shown already.
-    if (!records.some(({ record }) => record.recordId === recordId)) {
-      this.records = [...records, { record: created.record, template: template.template }];
+    if (template.kind === 'signedOut') {
+      this.signedOut();
+      return '';
     }
-    this.message = '';
+    if (template.kind === 'failed') {
+      this.createFailure = failureMessage(
+        'The work record was created, but reading its template',
+        template,
+      );
+      return '';
+    }
+    this.add([{ record: created.record, template: template.template }]);
     return 'Work record created.';
   }
 
-  private notCreated(answer: { kind: 'signedOut' } | Refusal): string {
+  private async notCreated(
+    datasetId: string,
+    answer: { kind: 'signedOut' } | Refusal,
+  ): Promise<string> {
     if (answer.kind === 'signedOut') this.signedOut();
     else if (answer.status === 404) this.createFailure = DATASET_GONE;
     else if (answer.code === 'RECORD_EXISTS') {
+      // Another session made it (ADR-585 item 3).
+      const then = (await this.addUnshown(datasetId))
+        ? 'It is now shown.'
+        : 'Reload the work records to see it.';
       this.createFailure =
-        'The dataset already has a work record of this template version. Reload the work ' +
-        'records if it is not shown. (RECORD_EXISTS)';
+        'The dataset already has a work record of this template version. ' +
+        `${then} (RECORD_EXISTS)`;
     } else this.createFailure = failureMessage('Creating the work record', answer);
     return '';
   }
@@ -240,24 +298,34 @@ class NgrWorkRecords extends LitElement {
 
   private createForm({ templates }: Offer): TemplateResult {
     if (templates.length === 0) return html`<p>No record template is stored.</p>`;
+    const recorded = new Set(
+      this.records?.map(({ record }) =>
+        templateKey({ id: record.templateId, version: record.templateVersion }),
+      ),
+    );
+    const open = templates.filter((template) => !recorded.has(templateKey(template)));
     return html`
       <form method="post" aria-label="New work record" @submit=${this.onCreate}>
-        <label for="template">Record template</label>
-        <select id="template" name="template" required>
-          <option value="">Choose a template</option>
-          ${repeat(
-            templates,
-            templateKey,
-            (template) =>
-              html`<option value=${templateKey(template)}>
-                ${template.id}, version ${template.version}
-              </option>`,
-          )}
-        </select>
+        ${open.length === 0
+          ? html`<p>Every stored template has a work record.</p>`
+          : html`<label for="template">Record template</label>
+              <select id="template" name="template" required>
+                <option value="">Choose a template</option>
+                ${repeat(
+                  open,
+                  templateKey,
+                  (template) =>
+                    html`<option value=${templateKey(template)}>
+                      ${template.id}, version ${template.version}
+                    </option>`,
+                )}
+              </select>`}
         <p class="error" role="alert">${this.createFailure}</p>
-        <button type="submit" aria-disabled=${this.creating ? 'true' : 'false'}>
-          Create work record
-        </button>
+        ${open.length === 0
+          ? ''
+          : html`<button type="submit" aria-disabled=${this.creating ? 'true' : 'false'}>
+              Create work record
+            </button>`}
         <p role="status">${this.createMessage}</p>
       </form>
     `;
@@ -268,7 +336,7 @@ class NgrWorkRecords extends LitElement {
       <h3>Work records</h3>
       <button
         type="button"
-        aria-disabled=${this.loading ? 'true' : 'false'}
+        aria-disabled=${this.loading || this.creating ? 'true' : 'false'}
         @click=${() => void this.load()}
       >
         ${this.asked ? 'Reload work records' : 'Show work records'}

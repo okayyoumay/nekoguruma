@@ -49,7 +49,8 @@ const ITEM_SQL: &str = concat!(
 );
 
 /// Writes the item (`$1` tenant, `$2` record, `$3` item, `$4` the value's JSON, `$5` the writer,
-/// `$6` the reason) and its history row, whose base value is the one the item held before. The
+/// `$6` the reason) and its history row, whose base value is the one the item held before, and
+/// answers the version the write made. The
 /// versions are `integer`: passing `i32::MAX` takes 2^31 applied writes, and the database then
 /// refuses the write.
 const WRITE_SQL: &str = "WITH old AS ( \
@@ -65,7 +66,8 @@ const WRITE_SQL: &str = "WITH old AS ( \
      INSERT INTO work_record_history (tenant_id, record_id, item_id, version, base_value, \
          new_value, reason, editor_id, edited_at) \
      SELECT tenant_id, record_id, item_id, version, (SELECT value FROM old), value, $6, \
-         updated_by, updated_at FROM i";
+         updated_by, updated_at FROM i \
+     RETURNING version";
 
 /// The body of an item write.
 #[derive(Debug, Deserialize)]
@@ -223,14 +225,14 @@ async fn apply(
     if item.kind == ItemType::Number && held && write.reason.is_none() {
         return Ok(Written::ReasonRequired);
     }
-    sqlx::query(WRITE_SQL)
+    let (version,): (i32,) = sqlx::query_as(WRITE_SQL)
         .bind(tenant)
         .bind(record)
         .bind(item_id)
         .bind(new.as_deref())
         .bind(&operator.operator_id)
         .bind(write.reason.as_deref())
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
     sqlx::query(
         "UPDATE work_records SET version = version + 1 \
@@ -241,11 +243,10 @@ async fn apply(
     .execute(&mut *tx)
     .await?;
     let document = read_item(&mut tx, tenant, record, item_id).await?;
-    // The base version was the stored one, so the write made the next.
     let change = Change::WorkRecordItemWritten {
         record,
         item: item_id,
-        version: stored_version + 1,
+        version,
     };
     change_feed::append(&mut tx, tenant, &dataset, change).await?;
     tx.commit().await?;

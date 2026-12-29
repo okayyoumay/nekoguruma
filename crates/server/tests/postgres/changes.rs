@@ -401,6 +401,7 @@ async fn a_query_that_is_no_cursor_of_the_feed_is_refused() {
         "?cursor=nonsense".to_owned(),
         format!("?cursor={documents_cursor}"),
         format!("?cursor={good}&cursor={good}"),
+        format!("?cursor={}", URL_SAFE_NO_PAD.encode("[1, 0]")),
         format!("?cursor={good}&limit=10"),
         "?limit=10".to_owned(),
     ] {
@@ -483,12 +484,29 @@ async fn a_change_is_served_to_whoever_reads_its_dataset_when_it_is_read() {
         404
     );
 
-    // A dataset that is not read under a job's rule serves no one.
+    // The jobs of a revoked agent stay readable, and so do their changes.
     exec(
         &lab.u,
-        format!("UPDATE datasets SET kind = 'series' WHERE id = '{dataset}'"),
+        format!(
+            "UPDATE agents SET revoked_at = now() WHERE id = '{}'",
+            lab.u.id
+        ),
     )
     .await;
-    assert_eq!(after(&lab, &lab.alice, 0).await, (Vec::new(), cursor(1)));
+    assert_eq!(after(&lab, &lab.alice, 0).await, served);
+
+    // A dataset that is not read under a job's rule serves no one: of another kind, or of no job.
+    for change in ["kind = 'series'", "kind = 'procedure', job_id = NULL"] {
+        exec(
+            &lab.u,
+            format!("UPDATE datasets SET {change} WHERE id = '{dataset}'"),
+        )
+        .await;
+        assert_eq!(
+            after(&lab, &lab.alice, 0).await,
+            (Vec::new(), cursor(1)),
+            "{change}"
+        );
+    }
     lab.u.finish().await;
 }

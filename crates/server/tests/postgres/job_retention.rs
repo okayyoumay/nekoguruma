@@ -1469,7 +1469,7 @@ async fn a_read_that_straddles_the_removal_is_404() {
 
 // The pass waits for a dataset another transaction holds instead of leaving its job, so that it
 // makes progress when the dataset pass holds the datasets of the jobs it has; that pass leaves them.
-// The work records and annotations that go with a dataset are counted.
+// The work records and annotations that go with a dataset are counted, and its change-feed rows go.
 #[tokio::test]
 async fn the_pass_waits_for_a_held_dataset_and_counts_what_goes_with_it() {
     let lab = crate::work_records::Lab::new().await;
@@ -1497,6 +1497,8 @@ async fn the_pass_waits_for_a_held_dataset_and_counts_what_goes_with_it() {
     )
     .await;
     let pool = &lab.u.w.pool;
+    let changes = format!("change_feed WHERE dataset_id = '{owner}'");
+    assert_eq!(lab.count(&changes).await, "2");
 
     let held = hold(pool, "SELECT 1 FROM datasets FOR UPDATE").await;
     let (done, ()) = tokio::join!(remove_expired(pool, None, 10), async {
@@ -1525,6 +1527,7 @@ async fn the_pass_waits_for_a_held_dataset_and_counts_what_goes_with_it() {
         (&json!(1), &json!(1), &json!(1)),
         "{audit}"
     );
+    assert_eq!(lab.count(&changes).await, "0");
     lab.u.finish().await;
 }
 

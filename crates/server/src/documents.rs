@@ -722,12 +722,8 @@ struct PageQuery {
 fn page_query(query: Option<&str>) -> Result<PageQuery, QueryError> {
     let mut limit = None;
     let mut after = None;
-    let parts = query
-        .filter(|q| !q.is_empty())
-        .into_iter()
-        .flat_map(|q| q.split('&'));
-    for part in parts {
-        match part.split_once('=').ok_or(QueryError::Parameter)? {
+    for pair in cursor::query_pairs(query) {
+        match pair.ok_or(QueryError::Parameter)? {
             ("limit", value) if limit.is_none() => limit = Some(page_limit(value)?),
             ("cursor", value) if after.is_none() => after = Some(Position::parse(value)?),
             _ => return Err(QueryError::Parameter),

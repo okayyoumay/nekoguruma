@@ -586,7 +586,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-594](ADR-594-the-agent-keeps-the-held-offline-kit-and-its-run-count-in-one-file.md) | The Agent Keeps the Held Offline Kit and Its Run Count in One File | Accepted | design 5.7.2, `crates/agent`; revises ADR-523 item 3 |
 | [ADR-595](ADR-595-the-job-form-also-creates-actuator-test-jobs-for-an-operator-with-the-role.md) | The Job Form Also Creates Actuator-Test Jobs for an Operator With the Role | Accepted | design 9.6 / 13.4, `web/`, `crates/ngr-server-harness` |
 | [ADR-596](ADR-596-every-end-of-a-job-writes-one-audit-row-in-the-statement-that-ends-it.md) | Every End of a Job Writes One Audit Row in the Statement That Ends It | Accepted | design 5.6 / 8.2.3, `crates/server`, `db/README.md` |
-| [ADR-597](ADR-597-the-change-feed-is-numbered-per-tenant-in-commit-order-carries-ids-only-and-is-read-under-the-datasets-rule.md) | The Change Feed Is Numbered per Tenant in Commit Order, Carries IDs Only and Is Read Under the Dataset's Rule | Accepted | design 4.3 / 4.4 / 6.8, `crates/server`, `db/`, `api/` |
+| [ADR-597](ADR-597-the-change-feed-is-numbered-per-tenant-in-commit-order-carries-ids-only-and-is-read-under-the-datasets-rule.md) | The Change Feed Is Numbered per Tenant in Commit Order, Carries IDs Only and Is Read Under the Dataset's Rule | Accepted | design 4.3 / 4.3.1 / 4.4 / 6.8, `crates/server` (`change_feed`, `cursor`, `work_records`, `annotations`, `dataset_retention`, `datasets`, `jobs`, `documents`), `db/`, `api/` |
 
 ## Status Legend
 

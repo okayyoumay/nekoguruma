@@ -159,8 +159,8 @@ enum QueryError {
     Parameter,
     #[error(transparent)]
     Cursor(#[from] CursorError),
-    #[error("the cursor holds version {version} and number {number}")]
-    Values { version: u8, number: i64 },
+    #[error("the cursor is not one a page gives")]
+    NotGiven,
 }
 
 /// The cursor after the change numbered `number`.
@@ -172,16 +172,13 @@ fn cursor_of(number: i64) -> String {
 /// one. Nothing is percent-decoded: a cursor needs no escape.
 fn page_query(query: Option<&str>) -> Result<Option<i64>, QueryError> {
     let mut after = None;
-    let parts = query
-        .filter(|q| !q.is_empty())
-        .into_iter()
-        .flat_map(|q| q.split('&'));
-    for part in parts {
-        match part.split_once('=').ok_or(QueryError::Parameter)? {
+    for pair in cursor::query_pairs(query) {
+        match pair.ok_or(QueryError::Parameter)? {
             ("cursor", value) if after.is_none() => {
-                let (version, number): (u8, i64) = cursor::decode(value)?;
-                if version != CURSOR_VERSION || number < 0 {
-                    return Err(QueryError::Values { version, number });
+                let (_, number): (u8, i64) = cursor::decode(value)?;
+                // Only the text a page gives: that fixes the version and the spelling too.
+                if number < 0 || cursor_of(number) != value {
+                    return Err(QueryError::NotGiven);
                 }
                 after = Some(number);
             }
@@ -259,6 +256,8 @@ pub async fn list(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     #[test]
     fn a_query_takes_only_one_cursor_of_this_version() {
@@ -280,6 +279,10 @@ mod tests {
             format!("cursor={}", cursor::encode(&json!([1, 7, 8]))),
             format!("cursor={}", cursor::encode(&json!([1]))),
             format!("cursor={}", cursor::encode(&json!(["a", "b"]))),
+            // The right values in another spelling.
+            format!("cursor={}", URL_SAFE_NO_PAD.encode("[1, 7]")),
+            format!("cursor={}", URL_SAFE_NO_PAD.encode("[1,7] ")),
+            format!("cursor={}", URL_SAFE_NO_PAD.encode("[1,-0]")),
         ] {
             assert!(page_query(Some(&refused)).is_err(), "{refused}");
         }

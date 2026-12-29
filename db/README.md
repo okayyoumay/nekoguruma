@@ -65,7 +65,8 @@ SELECT count(*) FROM jobs j WHERE details_removed_at IS NOT NULL AND (
 
 `migrations/0033_change_feed.sql` adds `change_feed_head`, drops the sequence of
 `change_feed.seq` and adds the indexes `change_feed_by_tenant` and `change_feed_by_dataset`
-(design 4.4, ADR-597).
+(design 4.4, ADR-597). It does not seed `change_feed_head`: no code wrote `change_feed` before
+it.
 
 ## How migrations are applied
 

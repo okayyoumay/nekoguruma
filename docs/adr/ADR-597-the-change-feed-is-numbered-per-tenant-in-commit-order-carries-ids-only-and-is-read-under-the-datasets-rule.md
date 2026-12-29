@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-29
 **Status:** Accepted
-**Affects:** design 4.3, 4.3.1, 4.4 and 6.8; `crates/server` (`change_feed`, `cursor`, `work_records`, `annotations`, `dataset_retention`), `db/migrations/0033_change_feed.sql`, `db/README.md`, `api/openapi.yaml`, `api/asyncapi.yaml`
+**Affects:** design 4.3, 4.3.1, 4.4 and 6.8; `crates/server` (`change_feed`, `cursor`, `work_records`, `annotations`, `dataset_retention`, `datasets`, `jobs`, `documents`), `db/migrations/0033_change_feed.sql`, `db/README.md`, `api/openapi.yaml`, `api/asyncapi.yaml`
 
 ## Context
 

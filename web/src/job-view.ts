@@ -121,6 +121,7 @@ class NgrJobView extends LitElement {
 
   static override properties = {
     jobId: { attribute: false },
+    mayWrite: { attribute: false },
     takeFocus: { type: Boolean, attribute: 'takefocus' },
     current: { state: true },
     readAt: { state: true },
@@ -136,6 +137,8 @@ class NgrJobView extends LitElement {
 
   declare jobId: string;
   declare takeFocus: boolean;
+  /** Whether the operator holds the role `worker`, for the work records' create form. */
+  declare mayWrite: boolean;
   declare private current: Job | null;
   /** When the job was last read. */
   declare private readAt: Date | null;
@@ -155,6 +158,7 @@ class NgrJobView extends LitElement {
     super();
     this.jobId = '';
     this.takeFocus = false;
+    this.mayWrite = false;
     this.current = null;
     this.readAt = null;
     this.readFailure = '';
@@ -434,6 +438,7 @@ class NgrJobView extends LitElement {
       ${job?.state === 'completed' && job.kind !== 'identify'
         ? html`<ngr-work-records
             .jobId=${this.jobId}
+            .mayWrite=${this.mayWrite}
             @ngr-signed-out=${this.signedOut}
           ></ngr-work-records>`
         : ''}

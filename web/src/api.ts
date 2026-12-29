@@ -520,6 +520,66 @@ export async function workRecord(recordId: string): Promise<RecordResponse> {
   );
 }
 
+export type TemplatesResponse =
+  | { kind: 'templates'; templates: RecordTemplateVersion[] }
+  | { kind: 'signedOut' }
+  | Refusal;
+
+export interface RecordTemplateVersion {
+  id: string;
+  version: number;
+}
+
+/** The latest version of each stored record template (ADR-584). */
+export async function recordTemplates(): Promise<TemplatesResponse> {
+  return answered(
+    await send('/api/v1/record-templates'),
+    200,
+    ({ templates }: { templates: RecordTemplateVersion[] }) => ({
+      kind: 'templates' as const,
+      templates,
+    }),
+  );
+}
+
+/** A UUIDv7, which a record's ID has to be: 48 bits of the time, then random ones. */
+export function newRecordId(): string {
+  const time = Date.now().toString(16).padStart(12, '0');
+  const random = crypto.randomUUID();
+  return `${time.slice(0, 8)}-${time.slice(8)}-7${random.slice(15)}`;
+}
+
+/** The body of a creation of a work record. */
+export interface WorkRecordCreate {
+  recordId: string;
+  templateId: string;
+  templateVersion: number;
+}
+
+/**
+ * Creates a work record of a dataset from a stored template version. `recordId` is the
+ * idempotency key: the same request again answers the record the first one created, so a request
+ * whose answer was lost can be sent again (ADR-585).
+ */
+export async function createWorkRecord(
+  datasetId: string,
+  request: WorkRecordCreate,
+): Promise<RecordResponse> {
+  const path = `/api/v1/datasets/${encodeURIComponent(datasetId)}/records`;
+  const response = await send(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  });
+  // 201 for a record this request made, 200 for one the same request made before.
+  return answered(
+    response,
+    response?.status === 200 ? 200 : 201,
+    (record: WorkRecord) => ({ kind: 'record' as const, record }),
+    storedJson,
+  );
+}
+
 export type TemplateResponse =
   | { kind: 'template'; template: RecordTemplate }
   | { kind: 'signedOut' }

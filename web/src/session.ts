@@ -156,6 +156,7 @@ class NgrSession extends LitElement {
       jobId,
       html`<ngr-job-view
         .jobId=${jobId}
+        .mayWrite=${this.operator.roles.includes('worker')}
         ?takefocus=${this.moveFocus}
         @ngr-signed-out=${this.signedOut}
       ></ngr-job-view>`,

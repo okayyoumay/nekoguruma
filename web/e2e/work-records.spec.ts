@@ -3,13 +3,6 @@ import { expect, test, type Locator, type Page, type Route } from '@playwright/t
 import { createThroughPage, ONLINE_AGENT, openJob, signedIn, stateOf } from './jobs.ts';
 import { watchProblems } from './problems.ts';
 
-/** A UUIDv7, which a record's ID has to be: 48 bits of the time, then random ones. */
-function uuidv7(): string {
-  const time = Date.now().toString(16).padStart(12, '0');
-  const random = crypto.randomUUID();
-  return `${time.slice(0, 8)}-${time.slice(8)}-7${random.slice(15)}`;
-}
-
 /** Sends a request with a JSON body through the page's own `fetch`, and answers the reply. */
 const call = (page: Page, method: string, path: string, body?: unknown) =>
   page.evaluate(
@@ -36,9 +29,12 @@ const TEMPLATE = {
   ],
 };
 
+const templateChoice = (page: Page) => page.getByLabel('Record template');
+const createButton = (page: Page) => page.getByRole('button', { name: 'Create work record' });
+
 /**
- * Creates a job of the real agent, waits for its dataset and makes a work record of it from
- * `TEMPLATE`, which the UI does not do. Answers the record's ID, with the job's view open.
+ * Stores `TEMPLATE`, which the UI does not do, creates a job of the real agent and, once it has a
+ * dataset, makes a work record of it in the job's view. Answers the record's ID.
  */
 async function completedJobWithRecord(page: Page): Promise<string> {
   const stored = await call(page, 'POST', '/api/v1/record-templates', TEMPLATE);
@@ -46,21 +42,22 @@ async function completedJobWithRecord(page: Page): Promise<string> {
   const jobId = await createThroughPage(page, ONLINE_AGENT, 'acquire', 'sim');
   await openJob(page, jobId);
   await expect(stateOf(page), 'the job completes').toHaveText('completed', { timeout: 30_000 });
-  let datasetId: unknown;
-  await expect
-    .poll(
-      async () => (datasetId = (await call(page, 'GET', `/api/v1/jobs/${jobId}`)).json.datasetId),
-      { message: 'the job has a dataset', timeout: 30_000 },
-    )
-    .toBeDefined();
-  const recordId = uuidv7();
-  const created = await call(page, 'POST', `/api/v1/datasets/${String(datasetId)}/records`, {
-    recordId,
-    templateId: TEMPLATE.id,
-    templateVersion: stored.json.version,
+  // The dataset is made after the job has ended, so the records are read until it is there.
+  await expect(async () => {
+    await page.getByRole('button', { name: /^(Show|Reload) work records$/ }).click();
+    await expect(templateChoice(page)).toBeVisible({ timeout: 2_000 });
+  }).toPass({ timeout: 30_000 });
+  await templateChoice(page).selectOption({
+    label: `${TEMPLATE.id}, version ${String(stored.json.version)}`,
   });
-  expect(created.status).toBe(201);
-  return recordId;
+  const created = page.waitForResponse(
+    (response) => response.request().method() === 'POST' && response.url().endsWith('/records'),
+  );
+  await createButton(page).click();
+  const answer = await created;
+  expect(answer.status()).toBe(201);
+  await expect(page.getByRole('status').filter({ hasText: 'Work record created.' })).toBeVisible();
+  return ((await answer.json()) as { recordId: string }).recordId;
 }
 
 const itemOf = (page: Page, id: string) =>
@@ -78,8 +75,8 @@ test("a completed job's work record is shown and edited with a reason", async ({
   test.setTimeout(90_000);
   await signedIn(page);
   const recordId = await completedJobWithRecord(page);
-  await showButton(page).click();
   await expect(page.getByRole('heading', { name: `${TEMPLATE.id}, version 1` })).toBeVisible();
+  await expect(page.getByText('The dataset has no work record.')).toHaveCount(0);
 
   const voltage = itemOf(page, 'batteryVoltage');
   await expect(stored(voltage)).toHaveText('Not set');
@@ -142,7 +139,6 @@ test('a write against a value someone else changed is refused, then sent again',
   test.setTimeout(90_000);
   await signedIn(page);
   const recordId = await completedJobWithRecord(page);
-  await showButton(page).click();
   const note = itemOf(page, 'note');
   await note.getByLabel('New value').fill('mine');
   const other = await call(page, 'PUT', `/api/v1/records/${recordId}/items/note`, {
@@ -190,6 +186,10 @@ async function fakeCompletedJob(page: Page, job: Record<string, unknown>): Promi
   await page.route(`${path}/result`, (route) => route.fulfill({ json: {} }));
 }
 
+/** Answers the read of the stored templates with `templates`. */
+const fakeTemplates = (page: Page, templates: object[]) =>
+  page.route('**/api/v1/record-templates', (route) => route.fulfill({ json: { templates } }));
+
 /** Signs in and opens the view of the fake job. */
 async function openFakeJob(page: Page): Promise<void> {
   await signedIn(page);
@@ -201,6 +201,7 @@ async function openFakeJob(page: Page): Promise<void> {
 async function fakeRecord(page: Page, definitions: object[], items: object[] = []) {
   const summary = { recordId: FAKE_RECORD, templateId: 'fake', templateVersion: 1 };
   await fakeCompletedJob(page, { datasetId: FAKE_DATASET });
+  await fakeTemplates(page, [{ id: 'fake', version: 1 }]);
   await page.route(`**/api/v1/datasets/${FAKE_DATASET}/records`, (route) =>
     route.fulfill({ json: { records: [summary] } }),
   );
@@ -284,6 +285,238 @@ test('a dataset that is gone by the time its records are listed says so', async 
     'The dataset is no longer there. Reload the work records.',
   );
 });
+
+const recordsPath = `**/api/v1/datasets/${FAKE_DATASET}/records`;
+const createForm = (page: Page) => page.getByRole('form', { name: 'New work record' });
+const headingOf = (page: Page, template: string) =>
+  page.getByRole('heading', { name: `${template}, version 1` });
+
+/** A completed job whose dataset has no record yet, with `templates` to create one of. */
+async function fakeDatasetWithoutRecord(page: Page, templates = ['fake']): Promise<void> {
+  await fakeCompletedJob(page, { datasetId: FAKE_DATASET });
+  await fakeTemplates(
+    page,
+    templates.map((id) => ({ id, version: 1 })),
+  );
+  for (const id of templates) {
+    await page.route(`**/api/v1/record-templates/${id}/versions/1`, (route) =>
+      route.fulfill({ json: { id, items: [NOTE] } }),
+    );
+  }
+}
+
+/** Answers the list of records with none, and every creation through `created`. */
+const fakeCreations = (page: Page, created: (route: Route) => unknown) =>
+  page.route(recordsPath, async (route) => {
+    if (route.request().method() === 'GET') await route.fulfill({ json: { records: [] } });
+    else await created(route);
+  });
+
+/** Answers a creation as the server does, with the record it asked for. */
+const fulfilCreation = (route: Route, status = 201) =>
+  route.fulfill({
+    status,
+    json: { ...(route.request().postDataJSON() as object), items: [] },
+  });
+
+async function create(page: Page, template = 'fake'): Promise<void> {
+  await templateChoice(page).selectOption({ label: `${template}, version 1` });
+  await createButton(page).click();
+}
+
+/** Opens the fake job's records and sends the create form for the template `fake`. */
+async function createFakeRecord(page: Page): Promise<void> {
+  await openFakeJob(page);
+  await showButton(page).click();
+  await create(page);
+}
+
+test('each template gets a record ID of its own, sent again after a lost answer', async ({
+  page,
+}) => {
+  await fakeDatasetWithoutRecord(page, ['first', 'second']);
+  const sent: { recordId: string; templateId: string }[] = [];
+  await fakeCreations(page, (route) => {
+    sent.push(route.request().postDataJSON() as { recordId: string; templateId: string });
+    if (sent.length === 2) return route.abort();
+    return fulfilCreation(route, sent.length === 3 ? 200 : 201);
+  });
+  await openFakeJob(page);
+  await showButton(page).click();
+  await create(page, 'first');
+  await expect(headingOf(page, 'first')).toBeVisible();
+  await create(page, 'second');
+  await expect(createForm(page).getByRole('alert')).toHaveText(
+    'Creating the work record failed: the server could not be reached.',
+  );
+
+  await createButton(page).click();
+
+  await expect(headingOf(page, 'second')).toHaveCount(1);
+  await expect(createForm(page).getByRole('status')).toHaveText('Work record created.');
+  await expect(createForm(page)).toContainText('Every stored template has a work record.');
+  expect(sent.map(({ templateId }) => templateId)).toEqual(['first', 'second', 'second']);
+  expect(sent[1]?.recordId).not.toBe(sent[0]?.recordId);
+  expect(sent[2]).toEqual(sent[1]);
+});
+
+test('a record another session made is read and added, and its template not offered', async ({
+  page,
+}) => {
+  await fakeDatasetWithoutRecord(page, ['first', 'second', 'third']);
+  const summaries = ['first', 'second'].map((templateId, index) => ({
+    recordId: `01900000-0000-7000-8000-00000000001${index}`,
+    templateId,
+    templateVersion: 1,
+  }));
+  let made = false;
+  await page.route(recordsPath, (route) => {
+    if (route.request().method() === 'GET') {
+      return route.fulfill({ json: { records: made ? summaries : summaries.slice(0, 1) } });
+    }
+    made = true;
+    return route.fulfill(problem(409, 'The record exists', 'RECORD_EXISTS'));
+  });
+  for (const summary of summaries) {
+    await page.route(`**/api/v1/records/${summary.recordId}`, (route) =>
+      route.fulfill({ json: { ...summary, items: [] } }),
+    );
+  }
+  await openFakeJob(page);
+  await showButton(page).click();
+  const typed = itemOf(page, 'note').first().getByLabel('New value');
+  await typed.fill('not saved yet');
+
+  await create(page, 'second');
+
+  await expect(createForm(page).getByRole('alert')).toHaveText(
+    'The dataset already has a work record of this template version. It is now shown. ' +
+      '(RECORD_EXISTS)',
+  );
+  await expect(headingOf(page, 'first')).toHaveCount(1);
+  await expect(headingOf(page, 'second')).toHaveCount(1);
+  await expect(typed).toHaveValue('not saved yet');
+  await expect(templateChoice(page).getByRole('option')).toHaveText([
+    'Choose a template',
+    'third, version 1',
+  ]);
+});
+
+test('a second submit while a creation is under way sends nothing', async ({ page }) => {
+  await fakeDatasetWithoutRecord(page);
+  const held: Route[] = [];
+  await fakeCreations(page, (route) => void held.push(route));
+  await createFakeRecord(page);
+  await expect.poll(() => held.length).toBe(1);
+  await expect(createButton(page)).toHaveAttribute('aria-disabled', 'true');
+  const reload = page.getByRole('button', { name: 'Reload work records' });
+  await expect(reload).toHaveAttribute('aria-disabled', 'true');
+
+  // Playwright takes `aria-disabled` for disabled, which the page does not.
+  await createButton(page).click({ force: true });
+  await fulfilCreation(held[0]!);
+
+  await expect(createForm(page).getByRole('status')).toHaveText('Work record created.');
+  expect(held).toHaveLength(1);
+});
+
+test('a record created whose template cannot be read is said to be created', async ({ page }) => {
+  await fakeDatasetWithoutRecord(page);
+  await fakeCreations(page, (route) => fulfilCreation(route));
+  let reads = 0;
+  await page.route('**/api/v1/record-templates/fake/versions/1', (route) => {
+    reads += 1;
+    return reads === 1
+      ? route.fulfill(problem(503, 'Busy'))
+      : route.fulfill({ json: { id: 'fake', items: [NOTE] } });
+  });
+
+  await createFakeRecord(page);
+
+  await expect(createForm(page).getByRole('alert')).toHaveText(
+    'The work record was created, but reading its template failed: Busy (HTTP status 503).',
+  );
+  await createButton(page).click();
+  await expect(headingOf(page, 'fake')).toHaveCount(1);
+  await expect(createForm(page).getByRole('alert')).toHaveText('');
+});
+
+test('a creation that throws says so and can be tried again', async ({ page }) => {
+  await fakeDatasetWithoutRecord(page);
+  await fakeCreations(page, (route) => fulfilCreation(route));
+  await openFakeJob(page);
+  await showButton(page).click();
+  await templateChoice(page).selectOption({ label: 'fake, version 1' });
+  await page.evaluate(() => {
+    crypto.randomUUID = () => {
+      throw new Error('no random numbers');
+    };
+  });
+
+  await createButton(page).click();
+
+  await expect(createForm(page).getByRole('alert')).toHaveText(
+    'Creating the work record failed: no random numbers',
+  );
+  await expect(createForm(page).getByRole('status')).toHaveText('');
+  await expect(createButton(page)).toHaveAttribute('aria-disabled', 'false');
+});
+
+for (const [name, answer, message] of [
+  [
+    'a dataset that is gone',
+    problem(404, 'No such job'),
+    'The dataset is no longer there. Reload the work records.',
+  ],
+  [
+    'a caller who may not write',
+    problem(403, 'Not permitted'),
+    'Creating the work record failed: Not permitted (HTTP status 403).',
+  ],
+] as const) {
+  test(`a refused creation says why: ${name}`, async ({ page }) => {
+    await fakeDatasetWithoutRecord(page);
+    await fakeCreations(page, (route) => route.fulfill(answer));
+
+    await createFakeRecord(page);
+
+    await expect(createForm(page).getByRole('alert')).toHaveText(message);
+    await expect(headingOf(page, 'fake')).toHaveCount(0);
+  });
+}
+
+/** Signs the operator in as the server does, but with the roles `roles` in the answers. */
+async function fakeRoles(page: Page, roles: string[]): Promise<void> {
+  for (const path of ['**/api/v1/me', '**/api/v1/login']) {
+    await page.route(path, async (route) => {
+      const answer = await route.fetch();
+      const operator = (await answer.json()) as Record<string, unknown>;
+      // Before sign-in `me` is refused, which stays as it is.
+      await route.fulfill(
+        answer.ok() ? { response: answer, json: { ...operator, roles } } : { response: answer },
+      );
+    });
+  }
+}
+
+for (const [who, roles, offered] of [
+  ['the worker role alone', ['worker'], 1],
+  ['every role the UI knows but worker', ['viewer', 'admin', 'actuatorTester'], 0],
+] as const) {
+  test(`an operator with ${who} is offered ${offered} creation forms`, async ({ page }) => {
+    await fakeRoles(page, [...roles]);
+    await fakeDatasetWithoutRecord(page);
+    await fakeCreations(page, (route) => fulfilCreation(route));
+    await openFakeJob(page);
+
+    await showButton(page).click();
+
+    await expect(page.locator('ngr-work-records').getByRole('status').first()).toHaveText(
+      'The dataset has no work record.',
+    );
+    await expect(createForm(page)).toHaveCount(offered);
+  });
+}
 
 test('an item filled from the vehicle is shown and has no form', async ({ page }) => {
   await fakeRecord(

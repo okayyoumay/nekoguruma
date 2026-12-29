@@ -9,7 +9,7 @@
 //! access again (404, 403), the item (404 `NO_SUCH_ITEM`), whether it is written by hand and
 //! takes the value (422), and the stored item: the value it holds already is 200 and writes
 //! nothing, whatever `baseVersion` says; another version is 409; a number that changes needs a
-//! reason (422).
+//! reason (422). An applied write appends its change to the feed ([`crate::change_feed`]).
 
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Extension, Path, Request, State};
@@ -23,6 +23,7 @@ use super::{
     Inner, Lock, Refusal, Target, WorkRecords, item_object, parsed_body, record_dataset, value,
     writer, writer_before_the_body,
 };
+use crate::change_feed::{self, Change};
 use crate::datasets::Hold;
 use crate::db;
 use crate::job_results::json_bytes_response;
@@ -240,6 +241,13 @@ async fn apply(
     .execute(&mut *tx)
     .await?;
     let document = read_item(&mut tx, tenant, record, item_id).await?;
+    // The base version was the stored one, so the write made the next.
+    let change = Change::WorkRecordItemWritten {
+        record,
+        item: item_id,
+        version: stored_version + 1,
+    };
+    change_feed::append(&mut tx, tenant, &dataset, change).await?;
     tx.commit().await?;
     Ok(Written::Applied(document))
 }

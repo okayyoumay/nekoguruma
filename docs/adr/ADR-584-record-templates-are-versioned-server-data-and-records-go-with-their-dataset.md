@@ -1,7 +1,7 @@
 # ADR-584: Record Templates Are Versioned Server Data; Work Records and Annotations Go With Their Dataset
 
 **Date:** 2026-12-26
-**Status:** Accepted (item 6 refined by ADR-585 and ADR-586)
+**Status:** Accepted (item 6 refined by ADR-585 and ADR-586; the change feed it defers is built by ADR-597)
 **Affects:** design 4.3.1 and 6.8; `crates/server` (`record_templates`, `audit`), `db/migrations/0026_record_templates.sql`, `db/README.md`, `api/openapi.yaml`, `schemas/record-template.schema.json`; complements ADR-583 item 8
 
 ## Context

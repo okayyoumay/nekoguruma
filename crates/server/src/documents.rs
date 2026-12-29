@@ -40,8 +40,6 @@ use axum::extract::{Extension, Path, RawQuery, Request, State};
 use axum::http::header::{self, HeaderMap};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use diag_ir::declaration::{EcuDocument, load_ecu_document};
 use serde::Serialize;
 use serde_json::json;
@@ -51,6 +49,7 @@ use sqlx::PgPool;
 use tokio::sync::Semaphore;
 
 use crate::audit;
+use crate::cursor;
 use crate::db;
 use crate::health::may_log;
 use crate::operator_session::{SessionOperator, ok_json};
@@ -678,18 +677,16 @@ struct Position {
 }
 
 impl Position {
-    /// The cursor's text, which a client passes back without reading it: the unpadded base64url
-    /// of the JSON array of the two values.
+    /// The cursor's text ([`cursor`]) of the two values.
     fn cursor(&self) -> String {
-        URL_SAFE_NO_PAD.encode(json!([self.variant_name, self.digest]).to_string())
+        cursor::encode(&json!([self.variant_name, self.digest]))
     }
 
     /// The position `cursor` names, refusing a text that [`Position::cursor`] cannot have
     /// written. The two values are held to what a row may hold ([`text`], a digest), so no other
     /// value reaches the database.
     fn parse(cursor: &str) -> Result<Position, QueryError> {
-        let bytes = URL_SAFE_NO_PAD.decode(cursor)?;
-        let (variant_name, digest): (String, String) = serde_json::from_slice(&bytes)?;
+        let (variant_name, digest): (String, String) = cursor::decode(cursor)?;
         if text(&variant_name).is_none() || !is_digest(&digest) {
             return Err(QueryError::Values);
         }
@@ -707,10 +704,8 @@ enum QueryError {
     Parameter,
     #[error("limit is not a number from 1 to {MAX_LIMIT}")]
     Limit,
-    #[error("the cursor is not base64url: {0}")]
-    Encoding(#[from] base64::DecodeError),
-    #[error("the cursor does not hold two strings: {0}")]
-    Shape(#[from] serde_json::Error),
+    #[error(transparent)]
+    Cursor(#[from] cursor::CursorError),
     #[error("the cursor's values are not ones a row holds")]
     Values,
 }

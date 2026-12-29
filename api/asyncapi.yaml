@@ -814,10 +814,16 @@ components:
     ChangeFeedEvent:
       x-ngr-status: planned
       name: changeFeed
-      description: Change feed (4.4). Subscriptions are aggregated per dataset (15.3)
+      description: |
+        Change feed (4.4, ADR-597). The kinds and members are those of `Change` in openapi.yaml.
+        Subscriptions are aggregated per dataset (15.3)
       payload:
         type: object
         properties:
           cursor: { type: string }
           datasetId: { type: string }
-          kind: { type: string, enum: [annotation, record] }
+          kind: { type: string, enum: [workRecordCreated, workRecordItemWritten, annotationAdded] }
+          recordId: { type: string }
+          itemId: { type: string }
+          itemVersion: { type: integer }
+          annotationId: { type: string }

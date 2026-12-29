@@ -58,6 +58,9 @@ A per-library `config.toml` key selecting how `j2534-0404-service` maps CAN-fami
 A CAN bus extension supporting a higher-speed data phase and payloads up to 64 bytes (vs. Classic CAN's 8), addressed via the `PROTOCOL_FD_CAN_PS` `_PS`-only protocol ID — clause 21's Table 89 defines no unqualified base CAN FD id at all, unlike every other **Plan function** (ADR-336)  
 A top-level Starlark function marked `# @flashPlan`, which the lowering expands in place at its one call site in `main` to make a flash recovery plan: the functions it calls are inlined, so the plan holds no `Call` or `Ret`, and its boundaries (entry, erase point, transfer exit, post-transfer end, recovery-required point) are derived from the lowered code and the `# @erase` and `# @recoveryRequired` annotations. See **Flash recovery plan**, `crates/diag-frontend/docs/starlark-subset.md` 4.9.
 
+**Change feed** (design 4.4, ADR-597)  
+The server's list, per tenant, of what changed in work records and annotations, numbered in commit order. A change names what to read again and holds no written value; `GET /api/v1/changes` serves it from a cursor, to whoever may read the change's dataset. See **Feed cursor**.
+
 **pinned origin**  
 The one origin the local-profile server serves: `http://127.0.0.1:<port>` (no port when it is 80). `localhost:<port>` is redirected to it with 307, any other Host is refused with 421, and a request with another `Origin` is refused with 403; a missing `Origin` passes. Changing the port changes the origin and strands the browser's per-origin data. See design 13.3 and ADR-456.
 
@@ -160,6 +163,9 @@ A vendor-supplied shared library (`.dll` on Windows, `.so` on Linux) that implem
 Ethernet-based diagnostic transport (ISO 13400). Supported by D-PDU API but not by J2534 v04.04.
 
 ---
+
+**Feed cursor** (ADR-597)  
+The opaque text a **Change feed** request goes on from: the last change number looked at. It grants nothing and is not signed.
 
 **Flash recovery plan** (IR)  
 The procedure part's declaration of how an interrupted flash session restarts (`diag_ir::FlashRecovery`, ADR-245): the flash session it covers, the target it is on, the journal stage and its resume limit, the **recovery boundaries**, the point from which an interruption requires on-site intervention (or none), the session timeout, teardown margin, ECU startup time and confirmation window, the version-read retry limit and the response that means no application is present. `Program::validate` checks it at load (ADR-229, ADR-245).

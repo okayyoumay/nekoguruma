@@ -1,7 +1,7 @@
 # ADR-588: An Hourly Pass Removes Datasets Past Their Retention Date
 
 **Date:** 2026-12-27
-**Status:** Accepted
+**Status:** Accepted (item 5 extended by ADR-597: the removal also deletes the change-feed rows of the datasets)
 **Affects:** design 4.3 and 4.3.1; `crates/server` (`dataset_retention`, `datasets`, `jobs`, `audit`), `db/migrations/0030_dataset_retention.sql`, `db/README.md`, `api/openapi.yaml`; amends ADR-557 item 2 and ADR-583 item 8
 
 ## Context

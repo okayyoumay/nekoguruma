@@ -1,7 +1,7 @@
 # ADR-585: Work Records Are Bound to a `procedure` Dataset and Written One Item at a Time
 
 **Date:** 2026-12-27
-**Status:** Accepted
+**Status:** Accepted (item 5's locks are followed by the change-feed head row, ADR-597)
 **Affects:** design 4.3.1 and 6.8; `crates/server` (`work_records`, `datasets`, `audit`), `db/migrations/0027_work_records.sql`, `db/README.md`, `api/openapi.yaml`; refines ADR-584 item 6
 
 ## Context

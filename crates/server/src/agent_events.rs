@@ -412,7 +412,8 @@ const LOCK_HOLDER_SQL: &str = "SELECT l.job_id::text FROM jobs j JOIN vehicle_lo
 /// `$3` the state, `$4` the failure code, `$5` the procedure code, `$6` the detail. The job's own
 /// vehicle lock goes in the same statement (design 8.8, ADR-480); a lock another job took after
 /// this one's expired stays. The retention date is written from the same `now()` (ADR-587). The
-/// job's `jobEnded` audit row goes in the same statement when `$7` is true.
+/// job's `jobEnded` audit row goes in the same statement when `$7` is true, with `$8` the event's
+/// device time.
 const END_SQL: &str = concat!(
     "WITH ended AS ( \
        UPDATE jobs SET state = $3, failure_code = $4, procedure_code = $5, failure_detail = $6, \
@@ -425,7 +426,7 @@ const END_SQL: &str = concat!(
        RETURNING ",
     audit::ended_columns!(),
     "), audited AS (",
-    audit::insert_job_ended!("false", "WHERE $7::boolean"),
+    audit::insert_job_ended!("false", "$8::timestamptz", "WHERE $7::boolean"),
     ") ",
     delete_own_lock!()
 );
@@ -493,7 +494,7 @@ pub(crate) async fn store(
                 out.ack(event.connection, event.seq);
                 match (&event.job_id, &event.report) {
                     (Some(job), Some(report)) => {
-                        apply(&mut tx, &tenant, agent, job, event.seq, report, &mut out).await?;
+                        apply(&mut tx, &tenant, agent, job, event, report, &mut out).await?;
                     }
                     // A job ID that is not canonical names no job.
                     (None, Some(report)) => {
@@ -548,10 +549,11 @@ async fn apply(
     tenant: &str,
     agent: &AgentId,
     job: &str,
-    seq: u64,
+    event: &Event,
     report: &Report,
     out: &mut Stored,
 ) -> Result<(), sqlx::Error> {
+    let seq = event.seq;
     let row: Option<(String, bool, bool, bool)> = sqlx::query_as(JOB_LOCK_SQL)
         .bind(tenant)
         .bind(job)
@@ -591,10 +593,11 @@ async fn apply(
         }
         Decision::End => {
             // A later report may repeat the end of a job it may replace (ADR-481): the job ends
-            // as it already had, which is no news for the audit log.
+            // as it already had, which is no news for the audit log. The agent's own `expired`
+            // over the server's at a deadline is news: the end is now the agent's.
             let changed = current
                 .as_ref()
-                .is_none_or(|c| !c.finished || c.state != state);
+                .is_none_or(|c| !c.finished || c.state != state || c.expired_at_deadline);
             sqlx::query(END_SQL)
                 .bind(tenant)
                 .bind(job)
@@ -603,6 +606,7 @@ async fn apply(
                 .bind(&report.procedure_code)
                 .bind(&report.detail)
                 .bind(changed)
+                .bind(&event.occurred_at)
                 .execute(&mut *tx)
                 .await?;
             // A statement of its own: the end's own statement would not see its update.

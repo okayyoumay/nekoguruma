@@ -323,7 +323,7 @@ WITH ended AS ( \
   RETURNING ",
     ended_columns!(),
     "), audited AS (",
-    insert_job_ended!("true", ""),
+    insert_job_ended!("true", "NULL", ""),
     "), released AS ( ",
     delete_own_lock!(),
     ") \
@@ -354,7 +354,7 @@ WITH ended AS ( \
   RETURNING ",
     ended_columns!(),
     "), audited AS (",
-    insert_job_ended!("true", ""),
+    insert_job_ended!("true", "NULL", ""),
     ") ",
     delete_own_lock!()
 );
@@ -396,7 +396,7 @@ const REJECTED_SQL: &str = concat!(
     " RETURNING ",
     ended_columns!(),
     "), audited AS (",
-    insert_job_ended!("true", ""),
+    insert_job_ended!("true", "NULL", ""),
     ") ",
     delete_own_lock!()
 );
@@ -1388,24 +1388,18 @@ async fn store_reports(
     Ok(())
 }
 
-/// The second half of a pass: marks the rows that have a place for their frame, ends those whose
-/// frame cannot be sent (of the tenants in `locked`; another is left for the next pass), commits, and only then gives the marked rows back to be queued. A
-/// failure drops the places and queues nothing.
+/// The second half of a pass: ends the jobs whose frame cannot be sent (of the tenants in
+/// `locked`; another is left for the next pass), marks the rows that have a place for their frame,
+/// commits, and only then gives the marked rows back to be queued. A failure drops the places and
+/// queues nothing.
 async fn mark(
     mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
     dispatched: Dispatched,
     locked: &[String],
 ) -> Result<Vec<Marked>, sqlx::Error> {
     let mut marked = Vec::with_capacity(dispatched.reserved.len());
-    for (job, reservation) in dispatched.reserved {
-        // The take holds the row's lock, so it is there.
-        let (stamp,): (String,) = sqlx::query_as(MARK_SQL)
-            .bind(&job.tenant)
-            .bind(&job.id)
-            .fetch_one(&mut *tx)
-            .await?;
-        marked.push((job, reservation, stamp));
-    }
+    // The ends go first: their audit rows may have to wait for `audit_log`, and no row is
+    // marked while they do.
     for job in &dispatched.too_large {
         if !locked.contains(&job.tenant) {
             continue;
@@ -1416,6 +1410,15 @@ async fn mark(
             .bind(&job.id)
             .execute(&mut *tx)
             .await?;
+    }
+    for (job, reservation) in dispatched.reserved {
+        // The take holds the row's lock, so it is there.
+        let (stamp,): (String,) = sqlx::query_as(MARK_SQL)
+            .bind(&job.tenant)
+            .bind(&job.id)
+            .fetch_one(&mut *tx)
+            .await?;
+        marked.push((job, reservation, stamp));
     }
     tx.commit().await?;
     Ok(marked)

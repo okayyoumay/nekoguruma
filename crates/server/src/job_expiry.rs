@@ -13,7 +13,7 @@
 //!
 //! A pass is one transaction: it reads the tenants that have a job to end, takes each one's
 //! retention-setting lock (ADR-587), and then one statement ends the jobs of those tenants and
-//! writes their retention dates. A job of another tenant is left for the next pass. A pass judges
+//! writes their retention dates; with no such tenant no statement is run. A job of another tenant is left for the next pass. A pass judges
 //! only the database's `now()`; the
 //! process's clock paces the tick and nothing else. The rows are locked with `FOR UPDATE SKIP
 //! LOCKED`, as the retired-key sweep's are ([`crate::job_queue`]): a row a delivery's take, an
@@ -86,7 +86,7 @@ WITH ended AS ( \
   RETURNING ",
     ended_columns!(),
     "), audited AS (",
-    insert_job_ended!("true", ""),
+    insert_job_ended!("true", "NULL", ""),
     "), released AS ( ",
     delete_own_lock!(),
     ") \
@@ -126,6 +126,12 @@ pub async fn expire(pool: &PgPool) -> Result<u64, sqlx::Error> {
     let tenants: Vec<String> = sqlx::query_scalar(EXPIRING_TENANTS_SQL)
         .fetch_all(&mut *tx)
         .await?;
+    // The statement ends only jobs of these tenants. With none it is not run, so that a pass with
+    // nothing to end never waits for `audit_log`.
+    if tenants.is_empty() {
+        tx.commit().await?;
+        return Ok(0);
+    }
     retention_settings::lock_shared_each(&mut tx, &tenants).await?;
     let (ended,): (i64,) = sqlx::query_as(EXPIRE_SQL)
         .bind(&tenants)

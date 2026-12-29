@@ -75,7 +75,7 @@ const END_SQL: &str = concat!(
        RETURNING ",
     ended_columns!(),
     "), audited AS (",
-    insert_job_ended!("true", ""),
+    insert_job_ended!("true", "NULL", ""),
     "), released AS ( ",
     delete_own_lock!(),
     ") \

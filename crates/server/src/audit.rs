@@ -29,17 +29,21 @@ pub(crate) use ended_columns;
 /// The insert of the `jobEnded` rows of the jobs that the CTE `ended` ([`ended_columns`]) ended
 /// (design 8.2.3), as part of the statement that ends them, so that neither is committed without
 /// the other. `$by_server` is `"true"` for an end the server made itself and `"false"` for one it
-/// applied from the agent's report; `$filter` is a `WHERE` clause on `ended`, or empty.
+/// applied from the agent's report; `$reported_at` is the expression of `agent_reported_at`, the
+/// device's time of that report (design 16.3), and `"NULL"` for the server's own ends; `$filter`
+/// is a `WHERE` clause on `ended`, or empty.
 ///
 /// No operator ended the job, so `operator_id` is NULL; the agent, the job, the VIN and the
 /// confirmation level are those of the job's row. The detail holds the state, the failure code
 /// when there is one and `endedByServer`: no VIN and no failure detail.
 macro_rules! insert_job_ended {
-    ($by_server:literal, $filter:literal) => {
+    ($by_server:literal, $reported_at:literal, $filter:literal) => {
         concat!(
             "INSERT INTO audit_log (tenant_id, agent_id, job_id, vin, action, \
-                 confirmation_level, detail) \
-             SELECT tenant_id, agent_id, id, vin, 'jobEnded', confirmation_level, \
+                 confirmation_level, agent_reported_at, detail) \
+             SELECT tenant_id, agent_id, id, vin, 'jobEnded', confirmation_level, ",
+            $reported_at,
+            ", \
                  jsonb_strip_nulls(jsonb_build_object('state', state, \
                      'failureCode', failure_code, 'endedByServer', ",
             $by_server,

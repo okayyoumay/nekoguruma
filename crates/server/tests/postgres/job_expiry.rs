@@ -477,9 +477,11 @@ async fn a_row_another_transaction_holds_is_skipped_at_once_and_ended_by_the_nex
 #[tokio::test]
 async fn two_passes_at_once_end_each_job_once_and_free_each_lock_once() {
     let u = quiet().await;
+    let mut jobs = Vec::new();
     for n in 0..40 {
         let job = job(&u, -1).await;
         hold(&u, &job, &format!("1HGCM82633A{n:06}")).await;
+        jobs.push(job);
     }
     let (a, b) = (u.w.pg.pool(), u.w.pg.pool());
     let (first, second) = tokio::join!(expire(&a), expire(&b));
@@ -490,6 +492,12 @@ async fn two_passes_at_once_end_each_job_once_and_free_each_lock_once() {
         "40"
     );
     assert_eq!(u.w.sql("SELECT count(*) FROM vehicle_locks").await, "0");
+    for job in &jobs {
+        assert_eq!(
+            job_ends(&u.w, job).await,
+            [ended_line("expired", None, true)]
+        );
+    }
     u.finish().await;
 }
 

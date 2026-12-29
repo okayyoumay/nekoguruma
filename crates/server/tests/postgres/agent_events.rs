@@ -1345,7 +1345,24 @@ async fn each_end_an_agent_reports_writes_one_audit_row_and_what_changes_no_end_
     let mut seq = 0;
     for (job, (state, extra, _)) in jobs.iter().zip(ends) {
         seq += 1;
-        say(&mut client, seq, job, state, extra).await;
+        // A device time, one that is not a strict date-time, and none.
+        let time = match seq {
+            1 => format!(r#","occurredAtAgent":"{DECIDED_AT}""#),
+            2 => r#","occurredAtAgent":"yesterday""#.to_owned(),
+            _ => String::new(),
+        };
+        say(&mut client, seq, job, state, &format!("{extra}{time}")).await;
+    }
+    for (n, job) in jobs.iter().take(3).enumerate() {
+        let kept =
+            r.u.w
+                .sql(&format!(
+                    "SELECT coalesce(to_char(agent_reported_at AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), '-') \
+             FROM audit_log WHERE job_id = '{job}' AND action = 'jobEnded'"
+                ))
+                .await;
+        assert_eq!(kept, if n == 0 { DECIDED_AT } else { "-" }, "{n}");
     }
     // A redelivery of the last event, then new reports that change no end: any report on a final
     // job, and the same needsOnSiteRecovery again.
@@ -1838,10 +1855,14 @@ async fn the_agents_own_end_replaces_a_deadline_end_and_is_final() {
         "{warning}"
     );
     assert!(!warning.contains("received"), "{warning}");
-    // The agent's `expired` leaves the job's end state as it was: the server's row stays alone.
+    // The agent's `expired` replaced the server's end: a row of its own, since the end is now
+    // the agent's.
     assert_eq!(
-        audit_rows(&r.u, &job).await,
-        r#"jobEnded:{"state": "expired", "endedByServer": true}"#
+        job_ends(&r.u.w, &job).await,
+        [
+            ended_line("expired", None, true),
+            ended_line("expired", None, false),
+        ]
     );
     r.finish().await;
 }

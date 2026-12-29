@@ -864,9 +864,10 @@ ngr-server user disable --config <file> --username alice
   already recorded writes nothing. Otherwise a job that was never put on a connection (`received`,
   `delivery_attempts` 0, no mark, no delivery time) is set `cancelled` with its end time and loses
   its vehicle lock in one statement; any other job gets only `cancel_requested_at` and
-  `cancel_requested_by`. Both cases set those two columns and write one `audit_log` row,
-  `jobCancelRequested`, whose detail `endedByServer` tells them apart. 202 with the `Job`, as a
-  creation's, for the first request and every repeat.
+  `cancel_requested_by`. Both cases set those two columns and write one `jobCancelRequested`
+  row of `audit_log`, whose detail `endedByServer` tells them apart; the job the server ends also
+  gets its `jobEnded` row, written after the request's. 202 with the `Job`, as a creation's, for
+  the first request and every repeat.
 - **What a recorded request changes.** The `Job` shows `cancelRequested` while the job is
   unfinished, while the `state` column keeps the agent's reports, so a later report cannot take
   it back and the expiry task and the retired-key sweep judge the row as before. A `reconcile`
@@ -896,9 +897,18 @@ Every statement that ends a job inserts its `jobEnded` row (design 5.6, ADR-596,
 data-modifying CTE over the ended rows (`audit::insert_job_ended`), so the end and its row commit
 or roll back together: the report's end (`agent_events`), the expiry task, the cancel of a job
 never sent, `reconcile`, and the delivery queue's sweep of retired keys, too-large instructions and
-refused commands. The report's end passes whether it changes the job's end state, since a later
-report may repeat an end it may replace; such a report writes no row. An `audit_log` that cannot
-take the row fails the statement, and the job stays unended.
+refused commands. The report's end passes whether it changes the job's end, since a later
+report may repeat an end it may replace; such a report writes no row, except the agent's `expired`
+over the server's at a deadline, which makes the end the agent's. The report's row holds the
+event's device time in `agent_reported_at`.
+
+Ending a job therefore depends on `audit_log` (ADR-596): a lock on the table, or an attach of a
+range partition that waits on the default partition, makes the ending statement wait and, past the
+5 second lock timeout, fail. An end whose row cannot be written does not happen, and the
+transaction that holds it rolls back whole: a delivery pass marks and queues nothing, a batch of
+agent events is neither stored nor acknowledged, the answers written with a refusal stay unwritten,
+and an expiry pass, a `reconcile` or a cancel ends nothing. The expiry task and the retired-key
+sweep run their statement only when a job may be ended.
 
 ## Routes
 

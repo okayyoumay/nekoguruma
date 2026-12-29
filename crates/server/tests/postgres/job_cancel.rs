@@ -329,6 +329,14 @@ async fn a_job_never_sent_is_ended_by_the_server_frees_its_vehicle_and_is_never_
     );
     let ends = [ended_line("cancelled", None, true)];
     assert_eq!(job_ends(&u.w, &job).await, ends);
+    // The request's row comes before the end's.
+    assert_eq!(
+        u.w.sql(&format!(
+            "SELECT string_agg(action, ',' ORDER BY id) FROM audit_log WHERE job_id = '{job}'"
+        ))
+        .await,
+        "jobCreated,jobCancelRequested,jobEnded"
+    );
     // The job ended as the request asked: a repeat is accepted and writes nothing.
     assert_eq!(cancelled(u, &creator, &job).await, "cancelled");
     assert_eq!(job_ends(&u.w, &job).await, ends);

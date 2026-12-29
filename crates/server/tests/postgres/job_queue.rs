@@ -48,6 +48,26 @@ async fn up(lease: Duration) -> Up {
     Up::with_queue(2, Some(settings(lease))).await
 }
 
+/// [`up`] with the count of the passes that finished.
+async fn up_counting(lease: Duration) -> (Up, Arc<AtomicU64>) {
+    let passes = Arc::new(AtomicU64::new(0));
+    let counted = Settings {
+        passes: Some(Arc::clone(&passes)),
+        ..settings(lease)
+    };
+    (Up::with_queue(2, Some(counted)).await, passes)
+}
+
+/// Waits until five more passes have finished.
+async fn more_passes(passes: &AtomicU64) {
+    let before = passes.load(Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while passes.load(Ordering::Relaxed) < before + 5 {
+        assert!(Instant::now() < deadline, "no passes ran");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A job row for `agent`, created `order` seconds after an arbitrary earlier moment, so that a
 /// smaller `order` is delivered first; its instruction is the bytes `bytes`.
 pub(crate) async fn add_job_with(
@@ -121,14 +141,15 @@ pub(crate) async fn until_row(w: &World, job: &str, expected: &str) {
 
 /// The `jobEnded` rows of `job` in the order written, each `level|detail`. Every row is checked
 /// to be of the job's tenant and agent, of no operator and with the job's VIN in its column only,
-/// and to hold nothing of the job's failure detail.
+/// and to hold nothing of the job's failure detail, and a server end no device time.
 pub(crate) async fn job_ends(w: &World, job: &str) -> Vec<String> {
     let rows: Vec<(bool, String)> = sqlx::query_as(
         "SELECT a.tenant_id = j.tenant_id AND a.agent_id = j.agent_id AND a.operator_id IS NULL \
              AND a.vin IS NOT DISTINCT FROM j.vin \
              AND (j.vin IS NULL OR position(j.vin IN (to_jsonb(a) - 'vin')::text) = 0) \
              AND (j.failure_detail IS NULL \
-                  OR position(j.failure_detail IN to_jsonb(a)::text) = 0), \
+                  OR position(j.failure_detail IN to_jsonb(a)::text) = 0) \
+             AND (a.agent_reported_at IS NULL OR a.detail->>'endedByServer' = 'false'), \
              concat_ws('|', a.confirmation_level, a.detail::text) \
          FROM audit_log a JOIN jobs j ON j.id = a.job_id \
          WHERE a.job_id = $1::uuid AND a.action = 'jobEnded' ORDER BY a.id",
@@ -629,12 +650,7 @@ async fn with_no_active_key_nothing_is_ended_or_taken_until_one_is_active_again(
     let fresh = add_job(&u.w, &u.id, 2, b"fresh").await;
     let mut client = open(u.s.addr, &token(&u).await).await;
     // Several passes complete after the rows exist; the rows stay as they are.
-    let before = passes.load(Ordering::Relaxed);
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while passes.load(Ordering::Relaxed) < before + 5 {
-        assert!(Instant::now() < deadline, "no passes ran");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    more_passes(&passes).await;
     assert_eq!(row(&u.w, &stale).await, FRESH);
     assert_eq!(row(&u.w, &fresh).await, FRESH);
     sqlx::query("UPDATE instruction_keys SET retired_at = NULL")
@@ -1198,12 +1214,7 @@ async fn an_answer_that_could_not_be_written_is_retried_and_its_job_is_not_sent_
     // Passes keep running for longer than the lease, the write keeps failing, and the job is
     // neither sent again nor settled.
     tokio::time::sleep(lease + lease / 2).await;
-    let before = passes.load(Ordering::Relaxed);
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while passes.load(Ordering::Relaxed) < before + 5 {
-        assert!(Instant::now() < deadline, "no passes ran");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    more_passes(&passes).await;
     quiet_for(&mut client, 100).await;
     assert_eq!(row(&u.w, &job).await, SENT);
     // The database accepts the write again: the kept answer is written without another ack.
@@ -1517,7 +1528,7 @@ async fn a_reconcile_judges_a_retired_key_only_by_an_earlier_mark_and_an_active_
 // V15: the sweep of a retired key frees the lock, and the other jobs' locks stay.
 #[tokio::test]
 async fn the_sweep_of_a_retired_key_frees_the_vehicle_lock_of_each_job_it_ends() {
-    let u = up(LONG).await;
+    let (u, passes) = up_counting(LONG).await;
     // The sweep runs at every tick, connected agent or not, so the job's key is retired only
     // once the job holds its lock: a sweep between a retired-key insert and the lock would end
     // the job with no lock to free, and the test would prove nothing.
@@ -1536,7 +1547,7 @@ async fn the_sweep_of_a_retired_key_frees_the_vehicle_lock_of_each_job_it_ends()
     until_row(&u.w, &stale, RETIRED).await;
     assert_eq!(holders(&u.w).await, fresh);
     // Later passes, which end nothing, write nothing more.
-    quiet_for(&mut client, 200).await;
+    more_passes(&passes).await;
     assert_eq!(
         job_ends(&u.w, &stale).await,
         [ended_line("failed", Some("instructionKeyRetired"), true)]
@@ -1548,7 +1559,7 @@ async fn the_sweep_of_a_retired_key_frees_the_vehicle_lock_of_each_job_it_ends()
 // V15: a job whose instruction is too large to send is ended and frees its lock.
 #[tokio::test]
 async fn a_job_ended_as_too_large_frees_its_vehicle_lock() {
-    let u = up(LONG).await;
+    let (u, passes) = up_counting(LONG).await;
     let big = add_job(&u.w, &u.id, 1, &vec![0u8; 200_000]).await;
     let next = add_job(&u.w, &u.id, 2, b"next").await;
     hold_lock(&u.w, &big, LOCK_VIN).await;
@@ -1563,7 +1574,7 @@ async fn a_job_ended_as_too_large_frees_its_vehicle_lock() {
     assert_eq!(holders(&u.w).await, "");
     until_row(&u.w, &next, SENT).await;
     // Later passes, which end nothing, write nothing more.
-    quiet_for(&mut client, 200).await;
+    more_passes(&passes).await;
     assert_eq!(
         job_ends(&u.w, &big).await,
         [ended_line("failed", Some("internal"), true)]

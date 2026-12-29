@@ -18,8 +18,9 @@ export type Tick = (signal: AbortSignal) => Promise<boolean>;
  * Calls `tick` when its element appears and every two seconds after that, under the rules that
  * keep an unattended screen from holding the operator's session open (design 9.6, ADR-573): no
  * call while the page is hidden (it goes on when the page is shown again), and none after 15
- * minutes without user input until `resume` is called. The job view reads its job through one, and
- * the on-site approval sends a person's choice to the agent through another (ADR-582).
+ * minutes without user input until `resume` is called. The job view reads its job through one, the
+ * on-site approval sends a person's choice to the agent through another (ADR-582), and the work
+ * records follow the change feed through a third (ADR-597).
  */
 export class Poller implements ReactiveController {
   /** Whether polling has stopped for want of user input. */
@@ -63,6 +64,14 @@ export class Poller implements ReactiveController {
     this.idle = false;
     this.host.requestUpdate();
     void this.run();
+  }
+
+  /** Ends polling until `resume` is called, and aborts a read on its way. */
+  stop(): void {
+    this.cancelPending();
+    this.finished = true;
+    this.idle = false;
+    this.host.requestUpdate();
   }
 
   private cancelPending(): void {

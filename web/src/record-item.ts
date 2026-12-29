@@ -1,4 +1,4 @@
-import { css, html, LitElement, nothing, type TemplateResult } from 'lit';
+import { css, html, LitElement, nothing, type PropertyValues, type TemplateResult } from 'lit';
 
 import {
   failureMessage,
@@ -15,6 +15,9 @@ import { controlStyles } from './styles.ts';
 
 /** What a view says of a record that a read or a write no longer finds. */
 export const RECORD_GONE = 'The record is no longer there. Reload the work records.';
+
+const CHANGED_ELSEWHERE =
+  'The stored value has changed since you started editing. What you typed is kept.';
 
 /** What the refusals of a write mean to the operator (ADR-585). */
 const REFUSALS: Record<string, string> = {
@@ -49,10 +52,12 @@ function allowed({ type, criteria }: TemplateItem): string {
 /**
  * One item of a work record: the value it holds and, unless it is not written by hand, a form that
  * writes another one with a reason (design 4.3.1, ADR-585). The form is filled from `stored` when
- * it arrives and after a write, which keeps what was typed while it was under way. A write against
- * a version that is no longer the item's is refused; the element then reads the item again and
- * leaves what was typed, so that the operator can compare the two and save again. Fires
- * `ngr-signed-out` when the server answers that there is no session.
+ * it arrives, after a write and when `stored` changes, but a value the operator has typed and not
+ * saved stays, and the element says that the stored one has changed. A write names the version the
+ * form's value was taken from or typed against; one that is no longer the item's is refused, and
+ * the element then reads the item again and leaves what was typed, so that the operator can compare
+ * the two and save again. An older `stored` than the one held is ignored. Fires `ngr-signed-out`
+ * when the server answers that there is no session.
  */
 class NgrRecordItem extends LitElement {
   static override styles = [
@@ -118,6 +123,8 @@ class NgrRecordItem extends LitElement {
 
   /** Whether the value control has been changed since it was last filled. */
   private changed = false;
+  /** The item's version that the value control was filled from, which a write names. */
+  private baseVersion = 0;
   /** How often each control has been changed, to tell input typed while a write is under way. */
   private valueEdits = 0;
   private reasonEdits = 0;
@@ -135,6 +142,18 @@ class NgrRecordItem extends LitElement {
 
   override firstUpdated(): void {
     this.fill();
+  }
+
+  override willUpdate(properties: PropertyValues<this>): void {
+    if (!this.hasUpdated || !properties.has('stored')) return;
+    // A read that began before a write of this element answers the item as it was.
+    const previous = properties.get('stored');
+    if (previous !== undefined && this.version() < previous.version) this.stored = previous;
+    if (!this.changed) this.fill();
+  }
+
+  private version(): number {
+    return this.stored?.version ?? 0;
   }
 
   private control(): HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null {
@@ -158,6 +177,7 @@ class NgrRecordItem extends LitElement {
       control.value = value === null ? '' : String(value);
     }
     this.changed = false;
+    this.baseVersion = this.version();
   }
 
   /** The value the control holds, `null` for an empty one. */
@@ -223,7 +243,7 @@ class NgrRecordItem extends LitElement {
     const reason = form.elements.namedItem('reason') as HTMLInputElement;
     const { valueEdits, reasonEdits } = this;
     const answer = await writeRecordItem(this.recordId, this.definition.id, {
-      baseVersion: this.stored?.version ?? 0,
+      baseVersion: this.baseVersion,
       value: this.entered(control.value),
       reason: reason.value,
     });
@@ -233,8 +253,11 @@ class NgrRecordItem extends LitElement {
         this.dispatchEvent(new CustomEvent('ngr-signed-out'));
         break;
       case 'item':
-        this.stored = answer.item;
+        // The item may have been written again, and read, while this write was under way.
+        if (answer.item.version >= this.version()) this.stored = answer.item;
         if (this.valueEdits === valueEdits) this.fill();
+        // What was typed meanwhile follows this write.
+        else this.baseVersion = answer.item.version;
         if (this.reasonEdits === reasonEdits) reason.value = '';
         this.message = 'Saved.';
         break;
@@ -275,6 +298,8 @@ class NgrRecordItem extends LitElement {
       return;
     }
     this.stored = answer.record.items.find(({ itemId }) => itemId === this.definition.id);
+    // The operator is shown the item's value now, and saving again replaces it.
+    this.baseVersion = this.version();
     this.failure =
       'The item was changed by someone else, so nothing was saved. Compare the stored value ' +
       'with yours, and save again to replace it. (STALE_ITEM_VERSION)';
@@ -333,6 +358,11 @@ class NgrRecordItem extends LitElement {
     }
   }
 
+  /** Whether what was typed was typed against an older value than the stored one. */
+  private outdated(): boolean {
+    return this.changed && !this.pending && this.version() > this.baseVersion;
+  }
+
   private form(): TemplateResult {
     const range = allowed(this.definition);
     return html`
@@ -355,7 +385,7 @@ class NgrRecordItem extends LitElement {
         />
         <p id="error" class="error" role="alert">${this.failure}</p>
         <button type="submit" aria-disabled=${this.pending ? 'true' : 'false'}>Save</button>
-        <p role="status">${this.message}</p>
+        <p role="status">${this.outdated() ? CHANGED_ELSEWHERE : this.message}</p>
       </form>
     `;
   }

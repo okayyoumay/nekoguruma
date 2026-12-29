@@ -2,6 +2,7 @@ import { css, html, LitElement, type TemplateResult } from 'lit';
 import { repeat } from 'lit/directives/repeat.js';
 
 import {
+  changes,
   createWorkRecord,
   failureMessage,
   job as readJob,
@@ -12,10 +13,12 @@ import {
   workRecords,
   type RecordTemplate,
   type RecordTemplateVersion,
+  type Change,
   type Refusal,
   type WorkRecord,
   type WorkRecordSummary,
 } from './api.ts';
+import { Poller } from './poller.ts';
 import { RECORD_GONE } from './record-item.ts';
 import { controlStyles } from './styles.ts';
 
@@ -30,7 +33,16 @@ interface Offer {
   templates: RecordTemplateVersion[];
 }
 
+/** A read that got no answer to show; `gone` is what a 404 of it means. */
+interface Unread {
+  answer: { kind: 'signedOut' } | Refusal;
+  gone?: string;
+}
+
 const DATASET_GONE = 'The dataset is no longer there. Reload the work records.';
+
+/** The most pages of the change feed, 500 changes each, that one read takes. */
+const FEED_PAGES = 20;
 
 const templateKey = ({ id, version }: RecordTemplateVersion): string => `${id} ${version}`;
 
@@ -40,8 +52,12 @@ const templateKey = ({ id, version }: RecordTemplateVersion): string => `${id} $
  * `mayWrite`, a form then creates a record from the latest version of a stored template, offering
  * those of which no record is shown; when the server answers that the dataset has one already, the
  * records not shown yet are read and added. A record's ID is kept for each template version, so that sending a creation again, after its answer
- * was lost, finds the record instead of making another. Fires `ngr-signed-out` when the server
- * answers that there is no session.
+ * was lost, finds the record instead of making another.
+ *
+ * While the records of a dataset are shown, the change feed is followed (design 4.4, ADR-597)
+ * under the rules of `Poller`, and a record that the feed names is read again and a new one added.
+ * What was typed into an item's form and not saved stays there (`ngr-record-item`). Fires
+ * `ngr-signed-out` when the server answers that there is no session.
  */
 class NgrWorkRecords extends LitElement {
   static override styles = [
@@ -98,6 +114,13 @@ class NgrWorkRecords extends LitElement {
   declare private loading: boolean;
   /** Whether the records have been asked for, which names the button. */
   declare private asked: boolean;
+  /** The dataset whose records are shown, which the change feed is followed for. */
+  private datasetId: string | null = null;
+  /** The feed's cursor; null when the records are to be read again before it is followed. */
+  private cursor: string | null = null;
+  /** Whether `failure` says that following the feed failed, which the next success takes back. */
+  private followFailed = false;
+  private readonly follower: Poller;
 
   constructor() {
     super();
@@ -112,6 +135,7 @@ class NgrWorkRecords extends LitElement {
     this.failure = '';
     this.loading = false;
     this.asked = false;
+    this.follower = new Poller(this, (signal) => this.follow(signal));
   }
 
   /** Reads the records anew, which empties the forms. */
@@ -125,9 +149,18 @@ class NgrWorkRecords extends LitElement {
     this.createFailure = '';
     this.failure = '';
     this.message = 'Loading work records…';
+    this.follower.stop();
+    this.datasetId = null;
+    this.cursor = null;
+    this.followFailed = false;
+    // The feed's head is taken before the data is read, so that no change falls between them. When
+    // that fails, the first read of the feed takes it and reads the records again.
+    const head = await changes();
+    if (head.kind === 'changes') this.cursor = head.nextCursor;
     const message = await this.read();
     this.loading = false;
     this.message = message;
+    if (this.datasetId !== null && this.isConnected) this.follower.resume();
   }
 
   /** Fills `records`, and answers what is to be said of the read. */
@@ -146,28 +179,23 @@ class NgrWorkRecords extends LitElement {
     const listed = await workRecords(datasetId);
     if (listed.kind !== 'records') return this.notRead(listed, DATASET_GONE);
     const records = await this.readShown(listed.records);
-    if (records === null) return '';
+    if (!Array.isArray(records)) return this.notRead(records.answer, records.gone);
     this.records = records;
+    this.datasetId = datasetId;
     if (this.mayWrite) await this.readOffer(datasetId);
     return records.length === 0 ? 'The dataset has no work record.' : '';
   }
 
-  /** Each record with its template; null when one could not be read, which has been said. */
-  private async readShown(summaries: WorkRecordSummary[]): Promise<Shown[] | null> {
+  /** Each record with its template, or the first of them that could not be read. */
+  private async readShown(summaries: WorkRecordSummary[]): Promise<Shown[] | Unread> {
     const records: Shown[] = [];
     for (const { recordId, templateId, templateVersion } of summaries) {
       const [record, template] = await Promise.all([
         workRecord(recordId),
         recordTemplate(templateId, templateVersion),
       ]);
-      if (record.kind !== 'record') {
-        this.notRead(record, RECORD_GONE);
-        return null;
-      }
-      if (template.kind !== 'template') {
-        this.notRead(template);
-        return null;
-      }
+      if (record.kind !== 'record') return { answer: record, gone: RECORD_GONE };
+      if (template.kind !== 'template') return { answer: template };
       records.push({ record: record.record, template: template.template });
     }
     return records;
@@ -175,23 +203,136 @@ class NgrWorkRecords extends LitElement {
 
   /** Adds to the records shown, leaving the forms of those there already as they are. */
   private add(added: Shown[]): void {
-    this.records = [...(this.records ?? []), ...added];
+    const shown = this.shownIds();
+    this.records = [
+      ...(this.records ?? []),
+      ...added.filter(({ record }) => !shown.has(record.recordId)),
+    ];
     if (this.records.length > 0) this.message = '';
+  }
+
+  private shownIds(): Set<string> {
+    return new Set(this.records?.map(({ record }) => record.recordId));
+  }
+
+  /** The dataset's records that are not shown. */
+  private async readUnshown(datasetId: string): Promise<Shown[] | Unread> {
+    const listed = await workRecords(datasetId);
+    if (listed.kind !== 'records') return { answer: listed, gone: DATASET_GONE };
+    const shown = this.shownIds();
+    return this.readShown(listed.records.filter(({ recordId }) => !shown.has(recordId)));
   }
 
   /** Reads and adds the dataset's records that are not shown; false when that failed. */
   private async addUnshown(datasetId: string): Promise<boolean> {
-    const listed = await workRecords(datasetId);
-    if (listed.kind !== 'records') {
-      this.notRead(listed, DATASET_GONE);
+    const added = await this.readUnshown(datasetId);
+    if (!Array.isArray(added)) {
+      this.notRead(added.answer, added.gone);
       return false;
     }
-    const shown = new Set(this.records?.map(({ record }) => record.recordId));
-    const added = await this.readShown(
-      listed.records.filter(({ recordId }) => !shown.has(recordId)),
-    );
-    if (added === null) return false;
     this.add(added);
+    return true;
+  }
+
+  /**
+   * One read of the change feed, and of what it names in the dataset shown. The cursor moves only
+   * when all of that was read, so that a failed read is made again. False ends the following.
+   */
+  private async follow(signal: AbortSignal): Promise<boolean> {
+    const datasetId = this.datasetId;
+    if (datasetId === null) return false;
+    let cursor = this.cursor;
+    const named = new Set<string>();
+    let everything = cursor === null;
+    for (let page = 0; page < FEED_PAGES; page += 1) {
+      const sent = cursor ?? undefined;
+      const answer = await changes(sent);
+      if (signal.aborted) return false;
+      if (answer.kind !== 'changes') {
+        if (answer.kind === 'failed' && answer.status === 410) {
+          this.cursor = null;
+          return true;
+        }
+        return this.notFollowed({ answer });
+      }
+      cursor = answer.nextCursor;
+      for (const change of answer.changes) {
+        if (change.datasetId !== datasetId) continue;
+        if (!this.note(change, named)) everything = true;
+      }
+      if (sent === undefined || cursor === sent) break;
+    }
+    const unread = await this.readAgain(datasetId, named, everything, signal);
+    if (signal.aborted) return false;
+    if (unread !== null) return this.notFollowed(unread);
+    this.cursor = cursor;
+    if (this.followFailed) this.failure = '';
+    this.followFailed = false;
+    return true;
+  }
+
+  /** Puts the record `change` names into `named`; false for a kind that is not known. */
+  private note({ kind, recordId }: Change, named: Set<string>): boolean {
+    switch (kind) {
+      case 'workRecordCreated':
+      case 'workRecordItemWritten':
+        if (recordId !== undefined) named.add(recordId);
+        return true;
+      // The view shows no annotation.
+      case 'annotationAdded':
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /**
+   * Reads again the records `named` of those shown, or all of them with `everything`, and adds the
+   * dataset's records that are not shown where one may be. Answers the read that failed, if any.
+   */
+  private async readAgain(
+    datasetId: string,
+    named: Set<string>,
+    everything: boolean,
+    signal: AbortSignal,
+  ): Promise<Unread | null> {
+    const shown = this.shownIds();
+    const again = [...shown].filter((recordId) => everything || named.has(recordId));
+    const answers = await Promise.all(again.map((recordId) => workRecord(recordId)));
+    if (signal.aborted) return null;
+    const read = new Map<string, WorkRecord>();
+    for (const answer of answers) {
+      if (answer.kind !== 'record') return { answer, gone: RECORD_GONE };
+      read.set(answer.record.recordId, answer.record);
+    }
+    if (read.size > 0) {
+      this.records =
+        this.records?.map((one) => ({
+          ...one,
+          record: read.get(one.record.recordId) ?? one.record,
+        })) ?? null;
+    }
+    if (everything || [...named].some((recordId) => !shown.has(recordId))) {
+      const added = await this.readUnshown(datasetId);
+      if (signal.aborted) return null;
+      if (!Array.isArray(added)) return added;
+      this.add(added);
+    }
+    return null;
+  }
+
+  /** Says why the following failed; true when it is to be tried again. */
+  private notFollowed({ answer, gone }: Unread): boolean {
+    if (answer.kind === 'signedOut') {
+      this.signedOut();
+      return false;
+    }
+    if (answer.status === 404 && gone !== undefined) {
+      this.failure = gone;
+      return false;
+    }
+    this.failure = failureMessage('Updating the work records', answer);
+    this.followFailed = true;
     return true;
   }
 
@@ -331,6 +472,19 @@ class NgrWorkRecords extends LitElement {
     `;
   }
 
+  /** Says that the following stopped for want of input, and offers to go on. */
+  private updates(): TemplateResult {
+    const { idle } = this.follower;
+    return html`
+      <p role="status">
+        ${idle ? 'Updates of the work records stopped after 15 minutes without input.' : ''}
+      </p>
+      ${idle
+        ? html`<button type="button" @click=${() => this.follower.resume()}>Resume updates</button>`
+        : ''}
+    `;
+  }
+
   override render(): TemplateResult {
     return html`
       <h3>Work records</h3>
@@ -343,6 +497,7 @@ class NgrWorkRecords extends LitElement {
       </button>
       <p role="status">${this.message}</p>
       <p class="error" role="alert">${this.failure}</p>
+      ${this.datasetId === null ? '' : this.updates()}
       ${this.offer === null ? '' : this.createForm(this.offer)}
       ${repeat(
         this.records ?? [],

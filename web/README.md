@@ -8,7 +8,9 @@ from a stored IR document (`/api/v1/documents`, `/api/v1/jobs`), follows
 or cancels it, and shows its result; a completed job's view lists the work records of its dataset
 (`/api/v1/datasets/{datasetId}/records`), creates one from a stored record template for an operator
 with the role `worker` (`/api/v1/record-templates`) and edits a record item with a reason
-(`/api/v1/records/{recordId}/items/{itemId}`), all on the same origin. The server serves the built
+(`/api/v1/records/{recordId}/items/{itemId}`), all on the same origin. While those records are shown,
+it follows the change feed (`/api/v1/changes`) and reads again what another session changed, keeping
+what was typed and not saved (design 9.6). The server serves the built
 `dist/` directory at `/`.
 
 While a job waits for on-site approval, its view has Approve and Refuse (`src/on-site-approval.ts`,
@@ -22,7 +24,8 @@ The agent list is read when it appears and when the user presses Refresh, never 
 that an unattended screen does not keep the session alive (design 9.6). The job view does read
 its job every 2 seconds until the server changes the job no more, but not while the page is hidden
 and not after 15 minutes without user input, until Resume is pressed, a cancel is asked for or an on-site
-approval is chosen (`src/poller.ts`, ADR-573, ADR-582).
+approval is chosen (`src/poller.ts`, ADR-573, ADR-582). The work records follow the change feed under
+the same rules, with a Resume updates button of their own.
 
 ## Commands
 

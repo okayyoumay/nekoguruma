@@ -1,6 +1,6 @@
 /**
  * The routes of the server's Web API that the UI calls (design 13.3; `api/openapi.yaml`: login,
- * logout, me, agents, documents, jobs, work records and their templates). The types are written by
+ * logout, me, agents, documents, jobs, work records and their templates, the change feed). The types are written by
  * hand from the schemas of the same names. Requests to the server are same-origin, so the browser sends the session cookie and the
  * `Origin` header. One request goes elsewhere: an on-site decision, to the agent's listener on the
  * loopback address (`api/asyncapi.yaml` `localOffline`).
@@ -660,4 +660,35 @@ export function failureMessage(action: string, failure: Failure | Refusal): stri
   const title = 'title' in failure && failure.title !== null ? `: ${failure.title}` : '';
   const code = 'code' in failure && failure.code !== null ? `, ${failure.code}` : '';
   return `${action} failed${title} (HTTP status ${failure.status}${code}).`;
+}
+
+/** A change of the feed: what to read again (design 4.4, ADR-597). */
+export interface Change {
+  /** `workRecordCreated`, `workRecordItemWritten`, `annotationAdded` or one added later. */
+  kind: string;
+  datasetId: string;
+  /** Present for a change of a work record. */
+  recordId?: string;
+}
+
+export type ChangesResponse =
+  | { kind: 'changes'; changes: Change[]; nextCursor: string }
+  | { kind: 'signedOut' }
+  | Refusal;
+
+/**
+ * The changes after `cursor`; without one, no change and the cursor to follow from. A status of
+ * 410 means the feed does not reach the cursor.
+ */
+export async function changes(cursor?: string): Promise<ChangesResponse> {
+  const query = cursor === undefined ? '' : `?cursor=${encodeURIComponent(cursor)}`;
+  return answered(
+    await send(`/api/v1/changes${query}`),
+    200,
+    ({ changes, nextCursor }: { changes: Change[]; nextCursor: string }) => ({
+      kind: 'changes' as const,
+      changes,
+      nextCursor,
+    }),
+  );
 }

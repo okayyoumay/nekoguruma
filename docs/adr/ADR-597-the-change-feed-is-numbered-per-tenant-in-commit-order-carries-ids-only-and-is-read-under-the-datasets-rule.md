@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-29
 **Status:** Accepted
-**Affects:** design 4.3, 4.3.1, 4.4 and 6.8; `crates/server` (`change_feed`, `cursor`, `work_records`, `annotations`, `dataset_retention`, `datasets`, `jobs`, `documents`), `db/migrations/0033_change_feed.sql`, `db/README.md`, `api/openapi.yaml`, `api/asyncapi.yaml`
+**Affects:** design 4.3, 4.3.1, 4.4 and 6.8; `crates/server` (`change_feed`, `cursor`, `work_records`, `annotations`, `dataset_retention`, `job_retention` (through `remove_datasets`), `datasets`, `jobs`, `documents`), `db/migrations/0033_change_feed.sql`, `db/README.md`, `api/openapi.yaml`, `api/asyncapi.yaml`; extends ADR-590 item 1
 
 ## Context
 
@@ -21,7 +21,7 @@ become visible after a higher one.
    one. `change_feed.seq` loses its sequence default. The writers need READ COMMITTED, which they
    already state.
 2. **Lock order.** The dataset `FOR KEY SHARE` (a creation) or the record `FOR UPDATE` (an item
-   write), then the rows written and the audit row, then the head row, then the commit. No record
+   write), then the rows written (and, for a creation, the audit row), then the head row, then the commit. No record
    or annotation writer takes the retention-setting lock, and no removal takes the head row, so no
    cycle forms through it.
 3. **Cursor.** Opaque text: the unpadded base64url of the JSON array `[1, n]`, the form of the

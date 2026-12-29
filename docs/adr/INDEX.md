@@ -579,7 +579,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-587](ADR-587-a-retention-setting-per-tenant-dates-ended-jobs-and-a-change-recomputes-them.md) | A Retention Setting per Tenant Dates Ended Jobs, and a Change Recomputes Them | Accepted | design 4.3 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-588](ADR-588-an-hourly-pass-removes-datasets-past-their-retention-date.md) | An Hourly Pass Removes Datasets Past Their Retention Date | Accepted (item 5 extended by ADR-597: the removal also deletes the change-feed rows of the datasets) | design 4.3 / 4.3.1, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-589](ADR-589-an-hourly-pass-removes-a-jobs-failure-detail-and-events-past-its-retention-date.md) | An Hourly Pass Removes a Job's Failure Detail and Events Past Its Retention Date | Accepted (items 2, 3 and 7 extended by ADR-590: the job batch also removes the job's objects, log requests and dataset, and the mark covers them) | design 4.3 / 5.3 / 8.11, `crates/server`, `db/` |
-| [ADR-590](ADR-590-the-job-retention-pass-removes-a-jobs-objects-log-requests-and-dataset.md) | The Job Retention Pass Removes a Job's Objects, Log Requests and Dataset | Accepted | design 4.3 / 8.11 / 14.3, `crates/server`, `db/`, `api/openapi.yaml` |
+| [ADR-590](ADR-590-the-job-retention-pass-removes-a-jobs-objects-log-requests-and-dataset.md) | The Job Retention Pass Removes a Job's Objects, Log Requests and Dataset | Accepted (item 1 extended by ADR-597: the dataset removal also deletes the datasets' change-feed rows) | design 4.3 / 8.11 / 14.3, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-591](ADR-591-a-retired-key-ends-a-sent-job-only-through-a-reconcile.md) | A Retired Key Ends a Sent Job Only Through a Reconcile | Accepted | design 5.3, `crates/server` |
 | [ADR-592](ADR-592-a-run-start-does-not-hide-the-completed-state-a-cancel-judges.md) | A Run Start Does Not Hide the Completed State a Cancel Judges | Accepted | design 5.6, `crates/agent` |
 | [ADR-593](ADR-593-the-offline-kit-is-a-signed-body-under-a-tag-of-its-own.md) | The Offline Kit Is a Signed Body Under a Tag of Its Own | Accepted | design 5.7.2 / 11.1, `crates/shared-proto`, `crates/shared-crypto`, `crates/agent` |
@@ -1240,7 +1240,7 @@ the predecessor repository these ADRs came from.
 - ADR-587
 - ADR-588 (item 5 extended by ADR-597: the removal also deletes the change-feed rows of the datasets)
 - ADR-589 (items 2, 3 and 7 extended by ADR-590: the job batch also removes the job's objects, log requests and dataset, and the mark covers them)
-- ADR-590
+- ADR-590 (item 1 extended by ADR-597: the dataset removal also deletes the datasets' change-feed rows)
 - ADR-597
 
 ### Regulatory Scope

@@ -2523,7 +2523,7 @@ paths:
         cursor it sent. To follow from now, it takes `nextCursor` of a request without a cursor
         (which answers no change), then reads the data, then asks with that cursor. The query
         holds at most one `cursor` and nothing else, written without percent escapes (**400**
-        otherwise, and for a cursor no page gave). A cursor beyond the tenant's last change is
+        otherwise, and for a cursor not in the form a page gives). A cursor beyond the tenant's last change is
         **410** `CURSOR_GONE`: the client reads its data again and takes a new cursor.
       security:
         - operatorSession: []

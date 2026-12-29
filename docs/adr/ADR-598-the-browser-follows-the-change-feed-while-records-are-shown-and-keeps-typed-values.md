@@ -28,9 +28,11 @@ no action of the operator, which keeps the session alive (design 6.4).
    view's own session are not told apart.
 4. **Cursor.** It moves only after every read the changes named has succeeded, so a failed read
    is named again. One read of the feed takes at most 20 pages; the rest is taken by the next.
-5. **Failures.** On 410 the next read takes the head again and reads the dataset again. A 404 of
-   the dataset's record list or of a record ends the following and says that it is gone. Any
-   other failure is shown and tried again; a lost session ends the following.
+5. **Failures.** On 410, or on 400 for a cursor the server no longer accepts, the next read takes
+   the head again and reads the dataset again. A 404 of the dataset's record list or of a record
+   ends the following and says that it is gone. Any other failure, an answer the view cannot use
+   included, is shown and tried again; a 404 of a record template is one of these, as templates
+   are never removed. A lost session ends the following.
 6. **Typed values.** A value control the operator has not changed is refilled with a newer stored
    value. One they have changed keeps what they typed; the new stored value is shown with a
    message that it changed. The save still names the version the value was typed against, so the
@@ -49,7 +51,8 @@ no action of the operator, which keeps the session alive (design 6.4).
 - A removed dataset is not announced (ADR-597 item 7), so an open view shows it until a read
   answers 404 or the records are reloaded.
 - An open, visible view in use sends a request every two seconds, and ends doing so early enough
-  for the server's idle logout to run.
+  for the server's idle logout to run. A read that finds changes sends at least two requests of
+  the feed (until it is caught up) and then the reads the changes name.
 - A view that shows annotations has to read them again on `annotationAdded`.
 
 Rejected:

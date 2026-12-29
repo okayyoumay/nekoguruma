@@ -64,7 +64,13 @@ class NgrOnSiteApproval extends LitElement {
     this.jobId = '';
     this.message = '';
     this.failure = '';
-    this.sender = new Poller(this, (signal) => this.attempt(signal));
+    this.sender = new Poller(
+      this,
+      (signal) => this.attempt(signal),
+      (cause) => {
+        this.failure = `Sending it to the agent failed: ${cause}`;
+      },
+    );
   }
 
   private choose(decision: Decision): void {

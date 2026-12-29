@@ -842,24 +842,29 @@ async function fakeFollowedRecord(page: Page) {
   return { served, record };
 }
 
-test('a cursor that is gone is replaced by the head, and the records are read again', async ({
-  page,
-}) => {
-  const { served, record } = await fakeFollowedRecord(page);
-  const feed = await fakeFeed(page);
-  await openFakeRecord(page);
-  const note = itemOf(page, 'note');
-  await expect(stored(note)).toHaveText('old');
+for (const [name, refusal] of [
+  ['gone', problem(410, 'The feed does not reach the cursor', 'CURSOR_GONE')],
+  ['refused', problem(400, 'Bad cursor')],
+] as const) {
+  test(`a cursor that is ${name} is replaced by the head, and the records are read again`, async ({
+    page,
+  }) => {
+    const { served, record } = await fakeFollowedRecord(page);
+    const feed = await fakeFeed(page);
+    await openFakeRecord(page);
+    const note = itemOf(page, 'note');
+    await expect(stored(note)).toHaveText('old');
 
-  served.record = record('new', 2);
-  feed.queued.push(problem(410, 'The feed does not reach the cursor', 'CURSOR_GONE'));
+    served.record = record('new', 2);
+    feed.queued.push(refusal);
 
-  await expect(stored(note)).toHaveText('new');
-  await expect(note.getByLabel('New value')).toHaveValue('new');
-  // The head is asked for again: once by the load and once after the refusal.
-  expect(feed.sent.filter((cursor) => cursor === null)).toHaveLength(2);
-  await expect(page.locator('ngr-work-records').getByRole('alert').first()).toHaveText('');
-});
+    await expect(stored(note)).toHaveText('new');
+    await expect(note.getByLabel('New value')).toHaveValue('new');
+    // The head is asked for again: once by the load and once after the refusal.
+    expect(feed.sent.filter((cursor) => cursor === null)).toHaveLength(2);
+    await expect(page.locator('ngr-work-records').getByRole('alert').first()).toHaveText('');
+  });
+}
 
 test('a change of a kind the view does not know reads the dataset again', async ({ page }) => {
   const { served, record } = await fakeFollowedRecord(page);
@@ -948,11 +953,215 @@ test('a read that answers an older item than the one written is ignored', async 
   await save(note, 'Checked');
   await expect(note.getByRole('status')).toHaveText('Saved.');
   await held[0]!.fulfill(record('old', 1));
-  // The read has been taken when the feed is asked from its cursor.
-  await expect.poll(() => feed.sent).toContain('1');
+  // A read of the feed asks from '1' before it reads the record, and the next one does so only
+  // once that record has been taken.
+  await expect.poll(() => feed.sent.filter((cursor) => cursor === '1').length).toBeGreaterThan(1);
 
   await expect(stored(note)).toHaveText('mine');
   await expect(note.getByLabel('New value')).toHaveValue('mine');
+});
+
+test('records are read again when the head could not be had before the load', async ({
+  page,
+}) => {
+  const { served, record } = await fakeFollowedRecord(page);
+  let heads = 0;
+  await page.route('**/api/v1/changes**', (route) => {
+    const cursor = new URL(route.request().url()).searchParams.get('cursor');
+    if (cursor === null) {
+      heads += 1;
+      if (heads === 1) return route.fulfill(problem(503, 'Busy'));
+      // Written after the load read the record, and before the head that now follows.
+      served.record = record('new', 2);
+    }
+    return route.fulfill({ json: { changes: [], nextCursor: cursor ?? 'head' } });
+  });
+
+  await openFakeRecord(page);
+
+  await expect(stored(itemOf(page, 'note'))).toHaveText('new');
+});
+
+test('what the feed names is read although the feed goes on moving', async ({ page }) => {
+  const { served, record } = await fakeFollowedRecord(page);
+  let pages = 0;
+  await page.route('**/api/v1/changes**', (route) => {
+    const cursor = new URL(route.request().url()).searchParams.get('cursor');
+    if (cursor === null) return route.fulfill({ json: { changes: [], nextCursor: 'head' } });
+    pages += 1;
+    if (pages > 1) return route.fulfill({ json: { changes: [], nextCursor: String(pages) } });
+    served.record = record('new', 2);
+    return route.fulfill(noteWritten('1'));
+  });
+
+  await openFakeRecord(page);
+
+  await expect(stored(itemOf(page, 'note'))).toHaveText('new');
+});
+
+for (const [gone, path, kind, message] of [
+  [
+    'record',
+    `**/api/v1/records/${FAKE_RECORD}`,
+    'workRecordItemWritten',
+    'The record is no longer there. Reload the work records.',
+  ],
+  [
+    'record list',
+    `**/api/v1/datasets/${FAKE_DATASET}/records`,
+    'somethingNew',
+    'The dataset is no longer there. Reload the work records.',
+  ],
+] as const) {
+  test(`a ${gone} that is gone ends the following and says so`, async ({ page }) => {
+    await page.clock.install();
+    await fakeFollowedRecord(page);
+    const feed = await fakeFeed(page);
+    await openFakeRecord(page);
+    await page.route(path, (route) => route.fulfill(problem(404, 'No such job')));
+
+    feed.queued.push(changed('1', { kind, recordId: FAKE_RECORD }));
+    await page.clock.runFor(2_500);
+
+    await expect(page.locator('ngr-work-records').getByRole('alert').first()).toHaveText(message);
+    await roundTrip(page);
+    const ended = feed.sent.length;
+    await passTime(page);
+    expect(feed.sent.length).toBe(ended);
+  });
+}
+
+for (const from of ['the feed', 'a record read again']) {
+  test(`a lost session that ${from} answers signs the page out`, async ({ page }) => {
+    await fakeFollowedRecord(page);
+    const feed = await fakeFeed(page);
+    await openFakeRecord(page);
+    const unauthorized = problem(401, 'No session');
+    if (from === 'the feed') {
+      feed.queued.push(unauthorized);
+    } else {
+      await page.route(`**/api/v1/records/${FAKE_RECORD}`, (route) =>
+        route.fulfill(unauthorized),
+      );
+      feed.queued.push(noteWritten('1'));
+    }
+
+    await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible();
+    await expect(page.locator('ngr-work-records')).toHaveCount(0);
+  });
+}
+
+test('a read of the feed that throws says so and the following goes on', async ({ page }) => {
+  const { served, record } = await fakeFollowedRecord(page);
+  const feed = await fakeFeed(page);
+  await openFakeRecord(page);
+  const alert = page.locator('ngr-work-records').getByRole('alert').first();
+
+  // An answer that is JSON and no page of the feed.
+  feed.queued.push({ json: {} });
+
+  await expect(alert).toContainText('Updating the work records failed: ');
+  served.record = record('new', 2);
+  feed.queued.push(noteWritten('1'));
+  await expect(stored(itemOf(page, 'note'))).toHaveText('new');
+  await expect(alert).toHaveText('');
+});
+
+test('a success of the following leaves the failure of another read', async ({ page }) => {
+  await fakeFollowedRecord(page);
+  await fakeTemplates(page, [
+    { id: 'fake', version: 1 },
+    { id: 'other', version: 1 },
+  ]);
+  const held: Route[] = [];
+  let failed = false;
+  let hold = false;
+  const sent: (string | null)[] = [];
+  await page.route('**/api/v1/changes**', (route) => {
+    const cursor = new URL(route.request().url()).searchParams.get('cursor');
+    sent.push(cursor);
+    if (cursor !== null && !failed) {
+      failed = true;
+      hold = true;
+      return route.fulfill(problem(503, 'Busy'));
+    }
+    if (cursor !== null && hold) return void held.push(route);
+    return route.fulfill({ json: { changes: [], nextCursor: cursor ?? 'head' } });
+  });
+  await openFakeRecord(page);
+  const alert = page.locator('ngr-work-records').getByRole('alert').first();
+  await expect(alert).toHaveText('Updating the work records failed: Busy (HTTP status 503).');
+  await expect.poll(() => held.length).toBe(1);
+  await page.route(recordsPath, (route) =>
+    route.fulfill(
+      route.request().method() === 'GET'
+        ? problem(503, 'Down')
+        : problem(409, 'The record exists', 'RECORD_EXISTS'),
+    ),
+  );
+  await create(page, 'other');
+  const other = 'Reading the work records failed: Down (HTTP status 503).';
+  await expect(alert).toHaveText(other);
+
+  hold = false;
+  const asked = sent.length;
+  await held[0]!.fulfill({ json: { changes: [], nextCursor: 'head' } });
+  await expect.poll(() => sent.length).toBeGreaterThan(asked);
+
+  await expect(alert).toHaveText(other);
+});
+
+test('a record that the feed and its creation both bring is shown once, at its latest', async ({
+  page,
+}) => {
+  await fakeDatasetWithoutRecord(page);
+  const feed = await fakeFeed(page);
+  const creations: Route[] = [];
+  const reads: Route[] = [];
+  let summary: { recordId: string; templateId: string; templateVersion: number } | undefined;
+  await page.route(recordsPath, (route) => {
+    if (route.request().method() === 'GET') {
+      return route.fulfill({ json: { records: summary === undefined ? [] : [summary] } });
+    }
+    summary = route.request().postDataJSON() as typeof summary;
+    return void creations.push(route);
+  });
+  await page.route('**/api/v1/records/*', (route) => void reads.push(route));
+  await createFakeRecord(page);
+  await expect.poll(() => creations.length).toBe(1);
+  feed.queued.push(changed('1', { kind: 'workRecordCreated', recordId: summary!.recordId }));
+  await expect.poll(() => reads.length).toBe(1);
+
+  await fulfilCreation(creations[0]!);
+  const note = itemOf(page, 'note');
+  await expect(stored(note)).toHaveText('Not set');
+  await reads[0]!.fulfill({ json: { ...summary, items: [fakeItem('note', 'written', 1)] } });
+
+  await expect(stored(note)).toHaveText('written');
+  await expect(headingOf(page, 'fake')).toHaveCount(1);
+});
+
+test('a later version read while a write is under way outlasts the write’s answer', async ({
+  page,
+}) => {
+  const { served, record } = await fakeFollowedRecord(page);
+  const feed = await fakeFeed(page);
+  await openFakeRecord(page);
+  const note = itemOf(page, 'note');
+  const held: Route[] = [];
+  await page.route(`**/api/v1/records/${FAKE_RECORD}/items/note`, (route) => void held.push(route));
+  await note.getByLabel('New value').fill('mine');
+  await save(note, 'Checked');
+  await expect.poll(() => held.length).toBe(1);
+  served.record = record('theirs', 3);
+  feed.queued.push(noteWritten('1'));
+  await expect(stored(note)).toHaveText('theirs');
+
+  await held[0]!.fulfill({ json: fakeItem('note', 'mine', 2) });
+
+  await expect(note.getByRole('status')).toHaveText('Saved.');
+  await expect(stored(note)).toHaveText('theirs');
+  await expect(note.getByLabel('New value')).toHaveValue('theirs');
 });
 
 test('the feed is followed only while the records are on a visible page and in use', async ({

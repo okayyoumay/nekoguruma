@@ -169,7 +169,13 @@ class NgrJobView extends LitElement {
     this.resultGivenUp = false;
     this.downloading = false;
     this.downloadMessage = '';
-    this.poller = new Poller(this, (signal) => this.read(signal));
+    this.poller = new Poller(
+      this,
+      (signal) => this.read(signal),
+      (cause) => {
+        this.readFailure = `Reading the job failed: ${cause}`;
+      },
+    );
   }
 
   override firstUpdated(): void {

@@ -44,6 +44,12 @@ const DATASET_GONE = 'The dataset is no longer there. Reload the work records.';
 /** The most pages of the change feed, 500 changes each, that one read takes. */
 const FEED_PAGES = 20;
 
+/** Whether every item of `than` is in `record` at the same version or a later one. */
+const notOlder = (record: WorkRecord, than: WorkRecord): boolean =>
+  than.items.every(({ itemId, version }) =>
+    record.items.some((item) => item.itemId === itemId && item.version >= version),
+  );
+
 const templateKey = ({ id, version }: RecordTemplateVersion): string => `${id} ${version}`;
 
 /**
@@ -118,8 +124,8 @@ class NgrWorkRecords extends LitElement {
   private datasetId: string | null = null;
   /** The feed's cursor; null when the records are to be read again before it is followed. */
   private cursor: string | null = null;
-  /** Whether `failure` says that following the feed failed, which the next success takes back. */
-  private followFailed = false;
+  /** What following the feed last put into `failure`, which its next success takes back. */
+  private followFailure = '';
   private readonly follower: Poller;
 
   constructor() {
@@ -135,7 +141,11 @@ class NgrWorkRecords extends LitElement {
     this.failure = '';
     this.loading = false;
     this.asked = false;
-    this.follower = new Poller(this, (signal) => this.follow(signal));
+    this.follower = new Poller(
+      this,
+      (signal) => this.follow(signal),
+      (cause) => this.showFollowFailure(`Updating the work records failed: ${cause}`),
+    );
   }
 
   /** Reads the records anew, which empties the forms. */
@@ -152,7 +162,7 @@ class NgrWorkRecords extends LitElement {
     this.follower.stop();
     this.datasetId = null;
     this.cursor = null;
-    this.followFailed = false;
+    this.followFailure = '';
     // The feed's head is taken before the data is read, so that no change falls between them. When
     // that fails, the first read of the feed takes it and reads the records again.
     const head = await changes();
@@ -201,14 +211,20 @@ class NgrWorkRecords extends LitElement {
     return records;
   }
 
-  /** Adds to the records shown, leaving the forms of those there already as they are. */
+  /**
+   * Adds to the records shown, leaving the forms of those there already as they are. One that is
+   * shown is replaced unless an item of the added copy is older.
+   */
   private add(added: Shown[]): void {
-    const shown = this.shownIds();
-    this.records = [
-      ...(this.records ?? []),
-      ...added.filter(({ record }) => !shown.has(record.recordId)),
-    ];
-    if (this.records.length > 0) this.message = '';
+    const records = [...(this.records ?? [])];
+    for (const one of added) {
+      const at = records.findIndex(({ record }) => record.recordId === one.record.recordId);
+      const held = records[at];
+      if (held === undefined) records.push(one);
+      else if (notOlder(one.record, held.record)) records[at] = one;
+    }
+    this.records = records;
+    if (records.length > 0) this.message = '';
   }
 
   private shownIds(): Set<string> {
@@ -249,7 +265,10 @@ class NgrWorkRecords extends LitElement {
       const answer = await changes(sent);
       if (signal.aborted) return false;
       if (answer.kind !== 'changes') {
-        if (answer.kind === 'failed' && answer.status === 410) {
+        // A cursor the feed does not reach, or no longer takes, is replaced by the head.
+        const refused =
+          answer.kind === 'failed' && (answer.status === 410 || answer.status === 400);
+        if (sent !== undefined && refused) {
           this.cursor = null;
           return true;
         }
@@ -266,8 +285,8 @@ class NgrWorkRecords extends LitElement {
     if (signal.aborted) return false;
     if (unread !== null) return this.notFollowed(unread);
     this.cursor = cursor;
-    if (this.followFailed) this.failure = '';
-    this.followFailed = false;
+    if (this.failure === this.followFailure) this.failure = '';
+    this.followFailure = '';
     return true;
   }
 
@@ -331,9 +350,13 @@ class NgrWorkRecords extends LitElement {
       this.failure = gone;
       return false;
     }
-    this.failure = failureMessage('Updating the work records', answer);
-    this.followFailed = true;
+    this.showFollowFailure(failureMessage('Updating the work records', answer));
     return true;
+  }
+
+  private showFollowFailure(text: string): void {
+    this.failure = text;
+    this.followFailure = text;
   }
 
   private async readOffer(datasetId: string): Promise<void> {

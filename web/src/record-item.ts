@@ -253,8 +253,8 @@ class NgrRecordItem extends LitElement {
         this.dispatchEvent(new CustomEvent('ngr-signed-out'));
         break;
       case 'item':
-        // The item may have been written again, and read, while this write was under way.
-        if (answer.item.version >= this.version()) this.stored = answer.item;
+        // Should the item have been read at a later version meanwhile, `willUpdate` keeps that one.
+        this.stored = answer.item;
         if (this.valueEdits === valueEdits) this.fill();
         // What was typed meanwhile follows this write.
         else this.baseVersion = answer.item.version;

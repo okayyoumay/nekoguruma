@@ -6,7 +6,8 @@ It signs a local operator in and out against the server's operator API (`api/ope
 creates an acquisition job or, for an operator with the role `actuatorTester`, an actuator-test job
 from a stored IR document (`/api/v1/documents`, `/api/v1/jobs`), follows
 or cancels it, and shows its result; a completed job's view lists the work records of its dataset
-(`/api/v1/datasets/{datasetId}/records`) and edits a record item with a reason
+(`/api/v1/datasets/{datasetId}/records`), creates one from a stored record template for an operator
+with the role `worker` (`/api/v1/record-templates`) and edits a record item with a reason
 (`/api/v1/records/{recordId}/items/{itemId}`), all on the same origin. The server serves the built
 `dist/` directory at `/`.
 

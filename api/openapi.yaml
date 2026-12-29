@@ -1695,7 +1695,8 @@ paths:
         request. With `?kind=identificationPlan` the body is an identification plan instead
         (8.8.2): one that `diag_ir::plan::IdentificationPlan::decode` refuses is the same **400**,
         and one that names a document the tenant holds no ECU document for is **409** with the
-        `code` `PLAN_DOCUMENTS_MISSING` and the missing hashes in `missing`. No `kind` is
+        `code` `PLAN_DOCUMENTS_MISSING`, the first 100 missing hashes in the plan's order in
+        `missing` and their total in `missingCount`. No `kind` is
         `ecuDocument`; the query holds at most that one parameter (**400** otherwise). A tenant
         that already holds the digest as the same kind gets **200** with no further check and
         nothing written, and one that holds it as the other kind **409** with the `code`
@@ -1746,7 +1747,7 @@ paths:
         '408': { $ref: '#/components/responses/Problem' }
         '409':
           description: |
-            `DOCUMENT_KIND_CONFLICT`, or `PLAN_DOCUMENTS_MISSING` with the hashes in `missing`
+            `DOCUMENT_KIND_CONFLICT`, or `PLAN_DOCUMENTS_MISSING` with `missing` and `missingCount`
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -3005,7 +3006,8 @@ components:
       type: object
       description: RFC 9457. `code` holds a machine-readable value
       properties:
-        missing: { type: array, items: { type: string }, description: 'The hashes of the documents a refused plan names and the tenant lacks (ADR-600)' }
+        missing: { type: array, maxItems: 100, items: { type: string }, description: 'The first 100 hashes, in the plan''s order, of the documents a refused plan names and the tenant lacks (ADR-600)' }
+        missingCount: { type: integer, minimum: 1, description: 'How many documents a refused plan names and the tenant lacks; present with `missing`' }
         type: { type: string }
         title: { type: string }
         status: { type: integer }

@@ -23,7 +23,8 @@ route and served through the download route to the agent of an identification jo
 2. **A plan is stored only after its documents.** Every document the plan names
    (`IdentificationPlan::document_hashes`; `decode` holds rule sources to the same set) must be a
    row of the kind `ecuDocument` of the same tenant, else 409 `PLAN_DOCUMENTS_MISSING` whose
-   `missing` member lists the absent hashes in the plan's order. The check comes before the object
+   `missing` member lists the first 100 absent hashes in the plan's order and whose `missingCount`
+   member gives the total, so the answer does not grow with the plan. The check comes before the object
    store is called and needs no lock: a row never changes its kind and nothing deletes one.
 3. **A digest has one kind.** A store of a digest the tenant holds as the same kind is 200 with no
    further check, as before. As the other kind it is 409 `DOCUMENT_KIND_CONFLICT`: answering 200
@@ -65,8 +66,10 @@ route and served through the download route to the agent of an identification jo
 
 ## Consequences
 
-- No job of the kind identification is created by the Web API yet, so the agent's side runs only
+- No job of the kind identification is created by the Web API, so the agent's side runs only
   on instructions made by tests.
 - Nothing deletes a document or a plan. A retention or deletion rule for them has to delete the
   plan's `identification_plan_documents` rows first.
-- The store's refusal log may name an identifier or a document hash of the refused plan.
+- The store's refusal log may name an identifier or a document hash of the refused plan. The
+  logged cause is cut at 512 characters and marked as truncated.
+- The `documentStored` audit row's detail also holds the row's kind (extends ADR-500 item 12).

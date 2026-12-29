@@ -17,7 +17,8 @@
 //! ADR-471), `journal` (the write-job journal, [`crate::journal::journal_dir`]) and `outbox` (the
 //! events the server has not confirmed, [`crate::outbox`], ADR-478), `uploads` (the results and
 //! communication logs the server has not received, [`crate::upload_ledger`], ADR-493) and `objects`
-//! (the documents and artifacts fetched for jobs, [`crate::fetch`], ADR-497).
+//! (the documents, artifacts and identification plans fetched for jobs, [`crate::fetch`], ADR-497,
+//! ADR-600).
 //!
 //! A debug build reads `NGR_AGENT_STATE_DIR`, an absolute directory that replaces the root for
 //! both modes, so tests keep their state in a temporary directory. A release build never reads

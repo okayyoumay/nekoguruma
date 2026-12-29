@@ -787,7 +787,7 @@ ngr-server user disable --config <file> --username alice
   60 to 86400 seconds after it, both inclusive, else 422 with the Problem `code`
   `START_DEADLINE_OUT_OF_BOUNDS` (nothing written, the key unbound, no audit row, no lock). Then
   one read of what the job names (ADR-501): every named IR digest must have an `ir_documents` row
-  of the session's tenant, else 422 with the `code` `DOCUMENT_NOT_STORED`, then each row's `actuator_test` mark must
+  of the kind `ecuDocument` of the session's tenant, else 422 with the `code` `DOCUMENT_NOT_STORED`, then each row's `actuator_test` mark must
   agree with the kind (every document marked for `actuatorTest`, none for another kind), else
   422 with `ACTUATOR_TEST_MISMATCH` (ADR-558), and the artifact digest,
   when present, an `artifacts` row of the tenant, else 422 with `ARTIFACT_NOT_STORED`, and that
@@ -1225,7 +1225,8 @@ store set after the router is built does not reach it; its slots and log gates a
   when it is of the request's kind, with no parse, no store call and no write, and 409
   `DOCUMENT_KIND_CONFLICT` when it is not. For a plan, `IdentificationPlan::decode` must accept the
   body (`INVALID_IR_DOCUMENT`, the cause logged) and every document it names must be an
-  `ecuDocument` row of the tenant (409 `PLAN_DOCUMENTS_MISSING` with `missing`); the transaction
+  `ecuDocument` row of the tenant (409 `PLAN_DOCUMENTS_MISSING` with `missing` and
+  `missingCount`); the transaction
   below also writes `identification_plan_documents` (ADR-600). For a document,
   `load_ecu_document` must accept the body
   and its metadata must be within bounds (`INVALID_IR_DOCUMENT`, 400): a variant with a name, every
@@ -1238,7 +1239,7 @@ store set after the router is built does not reach it; its slots and log gates a
   object, best effort. Last, one transaction inserts the row (`extension_id` NULL) with
   `ON CONFLICT (tenant_id, digest) DO NOTHING`, guarded by `NOT EXISTS` on the key in `artifacts`,
   `job_objects` and `ir_documents`, and the `documentStored` audit row (`audit::document_stored`: operator,
-  detail with the digest and the size), then commits: 201. No row inserted means either a
+  detail with the digest, the size and the kind), then commits: 201. No row inserted means either a
   concurrent store won (the row is there: the object is deleted, 200) or the guard held the key back
   (500, the object kept, since it may be another row's). A statement that fails before the commit
   rolls back and deletes the object (503, or 500 for a fault in this code). A commit that fails
@@ -1246,8 +1247,9 @@ store set after the router is built does not reach it; its slots and log gates a
 - **The answer** is `{"sha256": <name>}` with `Cache-Control: no-store`, 201 for the store that
   wrote the row and 200 otherwise, with no `Location`. A problem carries a `code` for
   `DIGEST_MISMATCH`, `INVALID_IR_DOCUMENT`, `DOCUMENT_KIND_CONFLICT` and
-  `PLAN_DOCUMENTS_MISSING`; the last lists the plan's missing document hashes, and no problem
-  repeats another value of the request.
+  `PLAN_DOCUMENTS_MISSING`; the last lists the first 100 of the plan's missing document hashes, in
+  the plan's order, with their total in `missingCount`, and no problem repeats another value of
+  the request.
 - **Logging.** Each reason has its own gate, once a minute: the refusal of a caller without the
   role (the operator's ID), the database unavailable, a statement that failed, the store, a key
   another table holds, an object that could not be deleted and a body that is no plan (whose

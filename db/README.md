@@ -488,7 +488,8 @@ updated or deleted; the server only writes them. The actions written today:
   columns are NULL.
 - `documentStored` (`PUT /api/v1/documents/{sha256}`, ADR-500; one row per stored document, in the
   insert's transaction, none for a second store or a refusal): `tenant_id` and `operator_id`
-  name the caller; `detail` has `digest` and `size` (bytes). `agent_id`, `job_id`, `vin`,
+  name the caller; `detail` has `digest`, `size` (bytes) and `kind` (`ecuDocument` or
+  `identificationPlan`). `agent_id`, `job_id`, `vin`,
   `confirmation_level`, `on_site_approved` and `agent_reported_at` are NULL.
 
 **Record templates (migration 0026, ADR-584)**

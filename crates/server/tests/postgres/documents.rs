@@ -1080,6 +1080,7 @@ async fn a_stored_document_has_its_row_its_columns_and_its_audit_record() {
     assert_eq!(audit("tenant_id::text").await, lab.tenant);
     assert_eq!(audit("operator_id::text").await, lab.worker.id);
     assert_eq!(audit("detail->>'digest'").await, name);
+    assert_eq!(audit("detail->>'kind'").await, "ecuDocument");
     assert_eq!(
         audit("(detail->>'size')::bigint").await,
         bytes.len().to_string()
@@ -1717,6 +1718,13 @@ async fn a_plan_is_stored_with_the_documents_it_names() {
         format!("{name} {},{name} {}", named[0], named[1])
     );
     assert_eq!(lab.audits().await, "3");
+    assert_eq!(
+        fx.sql(&format!(
+            "SELECT detail->>'kind' FROM audit_log WHERE detail->>'digest' = '{name}'"
+        ))
+        .await,
+        "identificationPlan"
+    );
 
     let calls = lab.calls();
     stored(&store_plan(&lab, &plan).await, 200, &name, "again");
@@ -1785,7 +1793,31 @@ async fn a_plan_whose_documents_the_tenant_lacks_is_refused_with_their_hashes() 
             document_name(&nested)
         ])
     );
+    assert_eq!(json(&r)["missingCount"], 3);
     assert_eq!((lab.rows().await, links(&lab).await, lab.calls()), before);
+    lab.finish().await;
+}
+
+/// The 409 does not grow with the plan: it lists the first 100 missing hashes and counts all.
+#[tokio::test]
+async fn a_long_list_of_missing_documents_is_cut_and_counted() {
+    let lab = Lab::new(With::Fake).await;
+    let documents: Vec<Vec<u8>> = (0..101)
+        .map(|i| format!("absent {i}").into_bytes())
+        .collect();
+    let named: Vec<&[u8]> = documents.iter().map(Vec::as_slice).collect();
+    let plan = plan_of("many", &named);
+    let r = store_plan(&lab, &plan).await;
+    problem(
+        &r,
+        409,
+        Some("PLAN_DOCUMENTS_MISSING"),
+        &document_name(&plan),
+        "many missing",
+    );
+    let first: Vec<String> = documents[..100].iter().map(|d| document_name(d)).collect();
+    assert_eq!(json(&r)["missing"], serde_json::json!(first));
+    assert_eq!(json(&r)["missingCount"], 101);
     lab.finish().await;
 }
 

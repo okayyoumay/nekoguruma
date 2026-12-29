@@ -1,7 +1,7 @@
 //! The download URL route: `POST /api/v1/agent/downloads` (design 5.2, 13.3). An agent names a job,
-//! the job's ownership generation, what it wants (`document` or `artifact`) and the SHA-256 of it,
-//! and gets a presigned URL to GET the object from, valid for [`GET_URL_EXPIRY`]. An
-//! identification job's agent also asks for its `plan` (ADR-600).
+//! the job's ownership generation, what it wants (`document`, `artifact` or, for an
+//! identification job, `plan`; ADR-600) and the SHA-256 of it, and gets a presigned URL to GET
+//! the object from, valid for [`GET_URL_EXPIRY`].
 //!
 //! A request is judged in this order, and the first step that applies answers: the request guard
 //! (before routing), the method (405), the body (at most [`MAX_BODY`] bytes, 413; within 5 seconds,

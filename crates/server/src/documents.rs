@@ -18,7 +18,8 @@
 //! other kind, 409 `DOCUMENT_KIND_CONFLICT`), the body as its kind (400 `INVALID_IR_DOCUMENT` for
 //! what `diag_ir::declaration::load_ecu_document` refuses and for metadata out of bounds, or for
 //! what `diag_ir::plan::IdentificationPlan::decode` refuses), for a plan the documents it names
-//! (409 `PLAN_DOCUMENTS_MISSING` listing those the tenant holds no ECU document for), the object
+//! (409 `PLAN_DOCUMENTS_MISSING` listing the first of those the tenant holds no ECU document for,
+//! and their number), the object
 //! store (503), the store's begin, part and completion, which
 //! reads the object back (503; the object is deleted when a step after `begin` fails), and the
 //! row's insert with its audit row and, for a plan, its document rows (201; 200 or 409 as above
@@ -41,7 +42,8 @@
 //!
 //! Never logged or put in a problem: the body, the digest in the path, an object key or an upload
 //! ID. A refused plan's reason, which is logged, may name one of its identifiers or document
-//! hashes, and the 409 for missing documents lists their hashes.
+//! hashes (the logged text is cut at [`MAX_LOGGED_REASON`] characters), and the 409 for missing
+//! documents lists their hashes.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -101,6 +103,8 @@ pub const MAX_TEXT: usize = 256;
 pub const MAX_LIST: usize = 1024;
 /// A refusal reason, or a failure, is logged at most this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
+/// The most characters of a refused plan's reason that are logged; it can quote the body.
+const MAX_LOGGED_REASON: usize = 512;
 
 // ---------------------------------------------------------------------------------------------
 // The document
@@ -254,6 +258,15 @@ fn judge(kind: DocumentKind, bytes: &[u8]) -> Result<Judged, Invalid> {
             })
         }
     }
+}
+
+/// `reason` cut after [`MAX_LOGGED_REASON`] characters, with a mark when it was cut.
+fn bounded_reason(mut reason: String) -> String {
+    if let Some((end, _)) = reason.char_indices().nth(MAX_LOGGED_REASON) {
+        reason.truncate(end);
+        reason.push_str("... (truncated)");
+    }
+    reason
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -625,7 +638,15 @@ async fn record(
         .execute(&mut *tx)
         .await?;
     }
-    audit::document_stored(&mut tx, tenant, operator, digest, size).await?;
+    audit::document_stored(
+        &mut tx,
+        tenant,
+        operator,
+        digest,
+        size,
+        judged.kind().name(),
+    )
+    .await?;
     tx.commit().await.map_err(RecordFailure::Commit)?;
     Ok(Recorded::Won)
 }
@@ -756,7 +777,7 @@ pub async fn store(
                 Warning::BadPlan,
                 who,
                 "refused: not an identification plan",
-                &error.to_string(),
+                &bounded_reason(error.to_string()),
             );
             return invalid_document();
         }
@@ -1069,6 +1090,17 @@ mod tests {
         document.source_digest = Some(digest.to_owned());
         document.variant = Some(Box::new(variant));
         encode_ecu_document(&document)
+    }
+
+    #[test]
+    fn a_logged_reason_is_cut_and_says_so() {
+        let short = "a".repeat(MAX_LOGGED_REASON);
+        assert_eq!(bounded_reason(short.clone()), short);
+        // Cut between characters, not inside one.
+        let long = "\u{e9}".repeat(100_000);
+        let cut = bounded_reason(long);
+        assert!(cut.ends_with("(truncated)"), "{cut}");
+        assert!(cut.chars().count() < MAX_LOGGED_REASON + 20);
     }
 
     fn document(variant: EcuVariantT) -> Vec<u8> {

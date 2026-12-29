@@ -399,10 +399,14 @@ pub fn load_plan(
     }
     let plan = IdentificationPlan::decode(plan_bytes)?;
     let mut documents = Vec::new();
+    // Of several documents supplied under one hash, the first counts.
+    let mut by_hash = HashMap::with_capacity(supplied.len());
+    for (hash, bytes) in supplied {
+        by_hash.entry(*hash).or_insert(bytes);
+    }
     for named in plan.document_hashes() {
-        let (_, bytes) = supplied
-            .iter()
-            .find(|(hash, _)| *hash == named)
+        let bytes = *by_hash
+            .get(&named)
             .ok_or_else(|| PlanRefused::MissingDocument(hex(&named)))?;
         let actual: Sha256 = sha2::Sha256::digest(bytes).into();
         if actual != named {

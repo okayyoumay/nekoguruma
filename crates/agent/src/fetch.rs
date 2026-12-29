@@ -265,7 +265,7 @@ struct State {
     holder: Holder,
     /// The documents the plan of the call in progress lists, which are named as the
     /// instruction's own are; empty outside [`Fetcher::plan_objects`] and after it.
-    planned: Vec<[u8; 32]>,
+    planned: HashSet<[u8; 32]>,
     /// Digest mismatches in a row, per object.
     mismatches: HashMap<(Kind, [u8; 32]), u8>,
     /// A cached file that failed its check is warned about once per kind.
@@ -347,7 +347,7 @@ impl Fetcher {
             },
             state: Mutex::new(State {
                 holder: Holder::new("fetch"),
-                planned: Vec::new(),
+                planned: HashSet::new(),
                 mismatches: HashMap::new(),
                 warned: HashSet::new(),
             }),
@@ -525,12 +525,10 @@ impl Fetcher {
         })
         .await
         .map_err(FetchError::Task)?;
-        state.planned = listed;
+        state.planned = listed.iter().copied().collect();
         let mut fetched = vec![object];
         let mut documents = Vec::new();
-        let mut next = 0;
-        while let Some(digest) = state.planned.get(next).copied() {
-            next += 1;
+        for digest in listed {
             let (object, bytes) = self
                 .retrying(state, instruction, Kind::Document, &digest, attempts, keep)
                 .await?;

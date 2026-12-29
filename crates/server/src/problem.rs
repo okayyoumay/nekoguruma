@@ -1,6 +1,7 @@
 //! The RFC 9457 error body (`Problem` in `api/openapi.yaml`). It carries `type`, `title` and
 //! `status`. It repeats no value the client sent, apart from the names a request refers to that
-//! the server does not hold (`missing`).
+//! the server does not hold (`missing`, at most [`MAX_MISSING`] of them, with their number in
+//! `missingCount`).
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -47,7 +48,12 @@ pub struct Problem {
     code: Option<&'static str>,
     state: Option<String>,
     missing: Vec<String>,
+    /// How many names are missing, `missing` holding the first of them.
+    missing_count: usize,
 }
+
+/// The most names a problem lists in `missing`.
+const MAX_MISSING: usize = 100;
 
 impl Problem {
     pub fn new(status: StatusCode, title: &'static str) -> Problem {
@@ -57,6 +63,7 @@ impl Problem {
             code: None,
             state: None,
             missing: Vec::new(),
+            missing_count: 0,
         }
     }
 
@@ -67,6 +74,7 @@ impl Problem {
             code: Some(code),
             state: None,
             missing: Vec::new(),
+            missing_count: 0,
         }
     }
 }
@@ -80,21 +88,26 @@ impl Problem {
             code: None,
             state: Some(state),
             missing: Vec::new(),
+            missing_count: 0,
         }
     }
 }
 
 impl Problem {
     /// A problem that lists what the request needs and the server does not hold (the document
-    /// store's 409 for a plan, ADR-600), by name.
+    /// store's 409 for a plan, ADR-600), by name: the first [`MAX_MISSING`] of `missing` in its
+    /// order, and how many there are in all.
     pub fn with_missing(
         status: StatusCode,
         title: &'static str,
         code: &'static str,
-        missing: Vec<String>,
+        mut missing: Vec<String>,
     ) -> Problem {
+        let missing_count = missing.len();
+        missing.truncate(MAX_MISSING);
         Problem {
             missing,
+            missing_count,
             ..Problem::with_code(status, title, code)
         }
     }
@@ -115,6 +128,7 @@ impl IntoResponse for Problem {
         }
         if !self.missing.is_empty() {
             body["missing"] = self.missing.into();
+            body["missingCount"] = self.missing_count.into();
         }
         let mut response = (self.status, body.to_string()).into_response();
         let headers = response.headers_mut();

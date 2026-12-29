@@ -664,7 +664,10 @@ export function failureMessage(action: string, failure: Failure | Refusal): stri
 
 /** A change of the feed: what to read again (design 4.4, ADR-597). */
 export interface Change {
-  /** `workRecordCreated`, `workRecordItemWritten`, `annotationAdded` or one added later. */
+  /**
+   * `workRecordCreated`, `workRecordItemWritten`, `annotationAdded`, `annotationDeleted` or one
+   * added later.
+   */
   kind: string;
   datasetId: string;
   /** Present for a change of a work record. */

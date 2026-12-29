@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-29
 **Status:** Accepted
-**Affects:** design 4.3 and 4.4; `crates/server` (`annotations`, `change_feed`, `audit`), `db/README.md`, `api/openapi.yaml`, `api/asyncapi.yaml`; refines ADR-586 items 4 and 7, extends ADR-597 item 5
+**Affects:** design 4.3 and 4.4; `crates/server` (`annotations`, `change_feed`, `audit`), `web/` (`work-records`, `api`), `db/README.md`, `api/openapi.yaml`, `api/asyncapi.yaml`; refines ADR-586 items 4 and 7, extends ADR-597 item 5 and ADR-598 item 3
 
 ## Context
 
@@ -33,12 +33,15 @@ creation answer, and how a second session learns of it.
 7. **Records of it.** One audit row, `annotationDeleted`, with the columns and detail of
    `annotationAdded`, and one change of the kind `annotationDeleted` with `annotationId`, both in
    the update's transaction. The change is appended last, as every writer's is (ADR-597 item 2).
+8. **The browser.** The work-record view reads nothing on `annotationDeleted`, as on
+   `annotationAdded` (ADR-598 item 3): it shows no annotation.
 
 ## Consequences
 
 - A deleted annotation's target, text and verdict stay stored until the dataset is removed. No
   route reads or restores them.
-- A browser that does not know `annotationDeleted` reads its records again (ADR-597 item 5).
+- A client that does not know `annotationDeleted` reads the dataset again (ADR-597 item 5).
+- A view that shows annotations has to read them again on `annotationDeleted` too.
 
 Rejected:
 

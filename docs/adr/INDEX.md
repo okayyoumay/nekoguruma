@@ -587,8 +587,8 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-595](ADR-595-the-job-form-also-creates-actuator-test-jobs-for-an-operator-with-the-role.md) | The Job Form Also Creates Actuator-Test Jobs for an Operator With the Role | Accepted | design 9.6 / 13.4, `web/`, `crates/ngr-server-harness` |
 | [ADR-596](ADR-596-every-end-of-a-job-writes-one-audit-row-in-the-statement-that-ends-it.md) | Every End of a Job Writes One Audit Row in the Statement That Ends It | Accepted | design 5.6 / 8.2.3, `crates/server`, `db/README.md` |
 | [ADR-597](ADR-597-the-change-feed-is-numbered-per-tenant-in-commit-order-carries-ids-only-and-is-read-under-the-datasets-rule.md) | The Change Feed Is Numbered per Tenant in Commit Order, Carries IDs Only and Is Read Under the Dataset's Rule | Accepted (item 5's kinds extended by ADR-599; item 9's client contract extended by ADR-598 with when the browser follows and what it does with a failed read and typed input) | design 4.3 / 4.3.1 / 4.4 / 6.8, `crates/server` (`change_feed`, `cursor`, `work_records`, `annotations`, `dataset_retention`, `datasets`, `jobs`, `documents`), `db/`, `api/` |
-| [ADR-598](ADR-598-the-browser-follows-the-change-feed-while-records-are-shown-and-keeps-typed-values.md) | The Browser Follows the Change Feed While Work Records Are Shown and Keeps Typed Values | Accepted | design 9.6, `web/`; extends ADR-597 item 9 and ADR-585 |
-| [ADR-599](ADR-599-a-worker-deletes-an-annotation-by-marking-it-and-its-creation-cannot-be-repeated.md) | A Worker Deletes an Annotation by Marking It, and Its Creation Is Not Answered Again | Accepted | design 4.3 / 4.4, `crates/server` (`annotations`, `change_feed`, `audit`), `db/`, `api/`; refines ADR-586, extends ADR-597 |
+| [ADR-598](ADR-598-the-browser-follows-the-change-feed-while-records-are-shown-and-keeps-typed-values.md) | The Browser Follows the Change Feed While Work Records Are Shown and Keeps Typed Values | Accepted (item 3: `annotationDeleted` reads nothing either, ADR-599) | design 9.6, `web/`; extends ADR-597 item 9 and ADR-585 |
+| [ADR-599](ADR-599-a-worker-deletes-an-annotation-by-marking-it-and-its-creation-cannot-be-repeated.md) | A Worker Deletes an Annotation by Marking It, and Its Creation Is Not Answered Again | Accepted | design 4.3 / 4.4, `crates/server` (`annotations`, `change_feed`, `audit`), `web/`, `db/`, `api/`; refines ADR-586, extends ADR-597 and ADR-598 |
 
 ## Status Legend
 
@@ -1244,7 +1244,7 @@ the predecessor repository these ADRs came from.
 - ADR-589 (items 2, 3 and 7 extended by ADR-590: the job batch also removes the job's objects, log requests and dataset, and the mark covers them)
 - ADR-590 (item 1 extended by ADR-597: the dataset removal also deletes the datasets' change-feed rows)
 - ADR-597 (item 5's kinds extended by ADR-599; item 9's client contract extended by ADR-598 with when the browser follows and what it does with a failed read and typed input)
-- ADR-598
+- ADR-598 (item 3: `annotationDeleted` reads nothing either, ADR-599)
 - ADR-599
 
 ### Regulatory Scope

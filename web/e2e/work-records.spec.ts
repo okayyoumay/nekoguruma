@@ -906,6 +906,25 @@ test('a change of a kind the view does not know reads the dataset again', async 
   await expect(stored(itemOf(page, 'note'))).toHaveText('new');
 });
 
+for (const kind of ['annotationAdded', 'annotationDeleted']) {
+  test(`a change of the kind ${kind} reads nothing again`, async ({ page }) => {
+    const { served } = await fakeFollowedRecord(page);
+    const feed = await fakeFeed(page);
+    await openFakeRecord(page);
+    await expect(stored(itemOf(page, 'note'))).toHaveText('old');
+    const readsBefore = served.reads;
+
+    feed.queued.push(
+      changed('1', { kind, annotationId: '01900000-0000-7000-8000-000000000005' }),
+    );
+
+    // The feed is asked from '1' once by the read that takes the change, before it reads what the
+    // change names, and again only after that.
+    await expect.poll(() => feed.sent.filter((cursor) => cursor === '1').length).toBeGreaterThan(1);
+    expect(served.reads).toBe(readsBefore);
+  });
+}
+
 test('a change that could not be read is read again', async ({ page }) => {
   const { served, record } = await fakeFollowedRecord(page);
   // As the server does, the same page is answered for as long as the same cursor is sent.

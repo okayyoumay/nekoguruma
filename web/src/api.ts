@@ -87,6 +87,8 @@ export interface Job {
   state: JobState;
   progressPermille?: number;
   confirmation?: { level: 'notifyOnly' | 'gracePeriod' | 'onSiteApproval' | 'twoPerson' };
+  /** When the server's hold before delivery ends, for a job with a grace period (ADR-603). */
+  graceEndsAt?: string;
   failure?: { code: string; procedureCode?: string };
   /** The `procedure` dataset of a completed job, once its result is stored (ADR-583). */
   datasetId?: string;
@@ -229,7 +231,13 @@ export async function documents(): Promise<DocumentsResult> {
   return { kind: 'listed', documents: listed, truncated: true };
 }
 
-export type JobResponse = { kind: 'job'; job: Job } | { kind: 'signedOut' } | Refusal;
+export type JobResponse =
+  /**
+   * `graceUntil` is the time, by this device's clock (`Date.now()`), at which the job's grace
+   * period ends at the latest, never later than it does at the server, and null for a job
+   * without one.
+   */
+  { kind: 'job'; job: Job; graceUntil: number | null } | { kind: 'signedOut' } | Refusal;
 
 /** The JSON body of an answer with the status `expected`, as `result` of it. */
 async function answered<Body, Result>(
@@ -247,9 +255,31 @@ async function answered<Body, Result>(
   }
 }
 
-/** The `Job` of an answer with the status `expected`. */
-function jobOf(response: Response | null, expected: number): Promise<JobResponse> {
-  return answered(response, expected, (job: Job) => ({ kind: 'job' as const, job }));
+/**
+ * The time left to `end` at the server that answered `response`, from the answer's `Date` so that
+ * a device whose clock is wrong still counts right; by the device's clock without one.
+ *
+ * `Date` is in whole seconds, rounded down, so the answer may be up to 1 s later than it says.
+ * That second is taken off, so that the rounding errs toward showing the hold as over, never
+ * toward offering a cancel of a job that is no longer held.
+ */
+function timeLeft(response: Response | null, end: string | undefined): number | null {
+  if (end === undefined) return null;
+  const answeredAt = Date.parse(response?.headers.get('Date') ?? '');
+  return Date.parse(end) - (Number.isNaN(answeredAt) ? Date.now() : answeredAt + 1000);
+}
+
+/**
+ * The `Job` of an answer with the status `expected`, to a request sent at `sentAt` by this
+ * device's clock. The time left is counted from `sentAt`, not from the answer's arrival: the
+ * server answered after the request left, so its travel time and the answer's both make the
+ * shown end earlier, never later.
+ */
+function jobOf(response: Response | null, expected: number, sentAt: number): Promise<JobResponse> {
+  return answered(response, expected, (job: Job) => {
+    const left = timeLeft(response, job.graceEndsAt);
+    return { kind: 'job' as const, job, graceUntil: left === null ? null : sentAt + left };
+  });
 }
 
 /**
@@ -260,21 +290,24 @@ export async function createJob(
   request: JobRequest,
   idempotencyKey: string,
 ): Promise<JobResponse> {
+  const sentAt = Date.now();
   const response = await send('/api/v1/jobs', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey },
     body: JSON.stringify(request),
   });
-  return jobOf(response, 202);
+  return jobOf(response, 202, sentAt);
 }
 
 export async function job(jobId: string): Promise<JobResponse> {
-  return jobOf(await send(`/api/v1/jobs/${encodeURIComponent(jobId)}`), 200);
+  const sentAt = Date.now();
+  return jobOf(await send(`/api/v1/jobs/${encodeURIComponent(jobId)}`), 200, sentAt);
 }
 
 export async function cancelJob(jobId: string): Promise<JobResponse> {
   const path = `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`;
-  return jobOf(await send(path, { method: 'POST' }), 202);
+  const sentAt = Date.now();
+  return jobOf(await send(path, { method: 'POST' }), 202, sentAt);
 }
 
 /** What a person at the vehicle decides of a job that waits for them (design 6.3, ADR-580). */

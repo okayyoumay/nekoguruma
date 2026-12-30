@@ -27,6 +27,10 @@
 //! locks of the tenants of the commands it refuses; its deliveries and releases end nothing and
 //! take none (ADR-587).
 //!
+//! A job whose confirmation level has a grace period is not taken before its `deliver_after`
+//! (ADR-603). The time is a column of the row, so a restart of the server keeps the hold, and a
+//! cancel during it finds the job never put on a connection.
+//!
 //! A job an operator has asked to cancel is not taken, so that it is not put on a connection
 //! again (ADR-568); an applied `reconcile`, and a queued job frame, wake the task that sends the
 //! cancel.
@@ -170,6 +174,7 @@ macro_rules! deliverable {
          AND (t.delivery_sent_at IS NULL \
            OR t.delivery_sent_at < now() - make_interval(secs => $2::float8)) \
          AND t.start_deadline > now() \
+         AND (t.deliver_after IS NULL OR t.deliver_after <= now()) \
          AND t.signing_key_id = (SELECT key_id FROM instruction_keys WHERE retired_at IS NULL) \
          AND t.cancel_requested_at IS NULL \
          AND t.id <> ALL($3::uuid[])"
@@ -217,7 +222,8 @@ SELECT j.tenant_id::text, j.id::text, j.agent_id::text, j.signed_job, j.delivery
 FROM chosen c JOIN jobs j ON j.tenant_id = c.tenant_id AND j.id = c.id \
 WHERE j.state = 'received' AND j.finished_at IS NULL AND j.delivered_at IS NULL \
   AND (j.delivery_sent_at IS NULL OR j.delivery_sent_at < now() - make_interval(secs => $2::float8)) \
-  AND j.start_deadline > now() AND j.cancel_requested_at IS NULL \
+  AND j.start_deadline > now() AND (j.deliver_after IS NULL OR j.deliver_after <= now()) \
+  AND j.cancel_requested_at IS NULL \
 ORDER BY c.pos, c.created_at, c.id \
 FOR UPDATE OF j SKIP LOCKED"
 );

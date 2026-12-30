@@ -774,6 +774,7 @@ async fn an_acquisition_job_and_a_write_job_created_through_the_web_api_run_on_t
         &request("writeSettings", &lab.agent_id, &coding),
     )
     .await;
+    lab.world.pg.end_grace_period(&second).await;
     assert_ne!(first, second);
     lab.until_completed(&second, &mut agent).await;
     assert_eq!(
@@ -854,6 +855,7 @@ async fn a_write_job_created_through_the_web_api_rolls_back_when_its_read_back_i
         &request("writeSettings", &lab.agent_id, &coding),
     )
     .await;
+    lab.world.pg.end_grace_period(&job).await;
     assert_eq!(
         lab.until_failed(&job, &mut agent).await,
         (
@@ -1440,6 +1442,7 @@ async fn an_agent_comes_back_after_jittered_waits_and_its_jobs_cut_off_end_once(
         &request("writeSettings", &lab.agent_id, &coding),
     )
     .await;
+    lab.world.pg.end_grace_period(&second).await;
     lab.until("the run to wait for the write", &mut agent, || async {
         sim.requests().iter().any(|line| line == "uds 2E 0120")
     })
@@ -1558,6 +1561,7 @@ async fn an_acquisition_job_and_a_write_job_run_once_across_a_cut_and_a_slow_lin
         &request("writeSettings", &lab.agent_id, &coding),
     )
     .await;
+    lab.world.pg.end_grace_period(&second).await;
     lab.until("the run to wait for the write", &mut agent, || async {
         lab.event_states(&second).await == ["received", "running"]
             && sim.requests().iter().any(|line| line == "uds 2E 0120")

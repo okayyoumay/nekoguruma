@@ -431,6 +431,8 @@ fn a_session_run_with_a_harness_supply_runs_jobs_from_the_web_api_through_the_gu
         .await;
         assert_eq!(reply.status, 202, "{} {}", reply.head, reply.body);
         let second = reply.json_field("jobId");
+        // The server holds a configuration write for its grace period (ADR-603).
+        pg.end_grace_period(&second).await;
         let ended = until_ended(
             &pg,
             &second,

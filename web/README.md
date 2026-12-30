@@ -28,6 +28,9 @@ ADR-582): the choice gets a token from the server, which the page sends to the l
 agent on the same device, `http://127.0.0.1:<approvalPort>`, the one request that leaves the
 server's origin.
 
+While the server holds a job for its grace period (`graceEndsAt`, ADR-603), its view counts the
+seconds left by the server's clock, beside the cancel button.
+
 The URL fragment `#job=<id>` shows one job (`src/route.ts`), so that a reload finds it again.
 
 The agent list is read when it appears and when the user presses Refresh, never on a timer, so

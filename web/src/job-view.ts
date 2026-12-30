@@ -70,7 +70,8 @@ interface Result {
 
 /**
  * One job (design 9.6): its state, read every two seconds until the server changes it no more
- * (see `Poller`), a button that asks to cancel it, Approve and Refuse while it waits for on-site
+ * (see `Poller`), the seconds left of its grace period before delivery, a button that asks to
+ * cancel it, Approve and Refuse while it waits for on-site
  * approval (`ngr-on-site-approval`), the communication logs of a job that has ended
  * (`ngr-comm-logs`), and the result and work records (`ngr-work-records`) of a completed job of a
  * kind that has a dataset. Everything the server sends
@@ -154,6 +155,9 @@ class NgrJobView extends LitElement {
   declare private downloadMessage: string;
 
   private resultReads = 0;
+  /** When the grace period ends by this device's clock. */
+  private graceUntil: number | null = null;
+  private countdown: ReturnType<typeof setTimeout> | undefined;
   private readonly poller: Poller;
 
   constructor() {
@@ -184,6 +188,24 @@ class NgrJobView extends LitElement {
     if (this.takeFocus) this.renderRoot.querySelector('h2')?.focus();
   }
 
+  override disconnectedCallback(): void {
+    super.disconnectedCallback();
+    clearTimeout(this.countdown);
+  }
+
+  // Renders again when the shown number of seconds is due to change.
+  override updated(): void {
+    clearTimeout(this.countdown);
+    const left = this.graceMsLeft();
+    if (left > 0) this.countdown = setTimeout(() => this.requestUpdate(), left % 1000 || 1000);
+  }
+
+  /** How long the job is still held before delivery; 0 when it is not held. */
+  private graceMsLeft(): number {
+    if (this.current?.state !== 'received' || this.graceUntil === null) return 0;
+    return Math.max(0, this.graceUntil - Date.now());
+  }
+
   private signedOut(): void {
     this.dispatchEvent(new CustomEvent('ngr-signed-out'));
   }
@@ -209,14 +231,19 @@ class NgrJobView extends LitElement {
         this.readFailure = failureMessage('Reading the job', answer);
         return true;
       }
-      this.show(answer.job);
+      this.show(answer.job, answer.graceUntil);
       if (!isFinal(answer.job)) return true;
     }
     if (this.current?.state !== 'completed' || this.result !== null) return false;
     return this.readResult(signal);
   }
 
-  private show(job: Job): void {
+  private show(job: Job, graceUntil: number | null): void {
+    if (graceUntil !== null) {
+      // Readings differ by the rounding of `Date` and the requests' travel times; the earliest is
+      // kept, which errs toward showing the hold as over.
+      this.graceUntil = Math.min(graceUntil, this.graceUntil ?? graceUntil);
+    }
     this.current = job;
     this.readAt = new Date();
     this.readFailure = '';
@@ -273,7 +300,7 @@ class NgrJobView extends LitElement {
       return;
     }
     if (answer.kind === 'job') {
-      this.show(answer.job);
+      this.show(answer.job, answer.graceUntil);
     } else if (answer.code === 'JOB_FINISHED') {
       this.cancelMessage = 'The job has already ended, so it cannot be cancelled.';
     } else if (answer.status === 403) {
@@ -314,6 +341,7 @@ class NgrJobView extends LitElement {
 
   private details(job: Job): TemplateResult {
     const { failure, progressPermille } = job;
+    const held = Math.ceil(this.graceMsLeft() / 1000);
     return html`
       <dl>
         <dt>Job ID</dt>
@@ -322,6 +350,10 @@ class NgrJobView extends LitElement {
         <dd>${job.kind}</dd>
         <dt>State</dt>
         <dd><span role="status">${job.state}</span></dd>
+        ${held === 0
+          ? ''
+          : html`<dt>Delivery</dt>
+              <dd>Held for ${held} s more, in which the job can be cancelled.</dd>`}
         ${progressPermille === undefined
           ? ''
           : html`<dt>Progress</dt>

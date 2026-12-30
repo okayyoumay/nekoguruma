@@ -94,6 +94,33 @@ test('a job that no agent has taken is cancelled from its view', async ({ page }
   await expect(cancelButton(page)).toHaveCount(0);
 });
 
+test('a configuration write is held with a countdown, and a cancel ends it undelivered', async ({
+  page,
+}) => {
+  // The browser's clock is an hour ahead of the server's: the countdown follows the server's.
+  await page.clock.install({ time: Date.now() + 3_600_000 });
+  await signedIn(page);
+  const jobId = await createThroughPage(page, ONLINE_AGENT, 'writeSettings', 'sim');
+  await openJob(page, jobId);
+  const delivery = page.getByRole('definition').filter({ hasText: 'Held for' });
+  const secondsLeft = async () => Number(/\d+/.exec(await delivery.innerText())?.[0]);
+  await expect(delivery).toBeVisible();
+  const first = await secondsLeft();
+  expect(first).toBeGreaterThan(30);
+  expect(first).toBeLessThanOrEqual(61);
+
+  await passTime(page);
+  await expect.poll(secondsLeft).toBeLessThanOrEqual(first - 9);
+  await expect(stateOf(page)).toHaveText('received');
+
+  await cancelButton(page).click();
+
+  // `cancelled` at once, not `cancelRequested`: the agent, which is online, never had the job.
+  await expect(stateOf(page)).toHaveText('cancelled');
+  await expect(delivery).toHaveCount(0);
+  await expect(cancelButton(page)).toHaveCount(0);
+});
+
 /** The states of a job that has ended. */
 const ENDED_STATES = [
   'completed',

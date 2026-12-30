@@ -18,11 +18,12 @@
 //! (422, ADR-487), whether the named IR documents are stored for the tenant (422, ADR-501),
 //! whether their actuator-test marks agree with the kind (422, ADR-558), whether the named
 //! artifact is stored for the tenant (422, ADR-501), the active instruction key (503), the kind's confirmation level from
-//! `confirmation_defaults` (500 without a row, ADR-488), the signing of the instruction and the
+//! `confirmation_defaults` (500 without a row, ADR-488), whether a level with a grace period
+//! leaves time before the start deadline (422, ADR-603), the signing of the instruction and the
 //! insert, which loses to a concurrent insert of the same key and then answers like the first
 //! read. A 400 means the request can never be valid, a 422 that the key belongs to another
-//! request, that the deadline lies outside the bounds or that a named object is not stored. A
-//! job's ID is made here, never taken from the client.
+//! request, that the deadline lies outside the bounds or within the grace period, or that a named
+//! object is not stored. A job's ID is made here, never taken from the client.
 //!
 //! `POST /api/v1/jobs/{jobId}/cancel` (design 5.6, 6.8; ADR-568) needs what a creation needs of the
 //! operator: the role `worker` and a place on the allow-list of the job's agent. It is judged in
@@ -93,6 +94,11 @@ pub const MIN_START_SECS: i64 = 60;
 /// The most a request's `startDeadline` may lie after the job's issue time, in seconds (24
 /// hours), inclusive.
 pub const MAX_START_SECS: i64 = 86_400;
+/// The least a job's start deadline may lie after the end of its grace period, in seconds
+/// (ADR-603), inclusive: several periods of the delivery queue and some difference between the
+/// agent's clock and the database's, since the agent refuses a deadline its own clock has
+/// reached.
+pub const GRACE_DELIVERY_MARGIN_SECS: i64 = 10;
 /// A refusal reason, or a failure, is logged at most this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
 /// The job instruction layout this route writes, and the ownership generation of a new job
@@ -488,15 +494,21 @@ pub fn instruction(
         intended_software_version,
         plan_hash: None,
         issued_at,
-        start_deadline: match spec.start_deadline {
-            // The bounds are judged before signing (`deadline_in_bounds`), so a request's deadline
-            // is never negative here.
-            Some(deadline) => {
-                debug_assert!(deadline >= 0, "a deadline is checked before it is signed");
-                u64::try_from(deadline).unwrap_or(issued_at + START_WINDOW_SECS)
-            }
-            None => issued_at + START_WINDOW_SECS,
-        },
+        start_deadline: start_deadline_of(spec, issued_at),
+    }
+}
+
+/// The job's start deadline in seconds since the epoch: the request's, or [`START_WINDOW_SECS`]
+/// after `issued_at`. The caller has judged a request's deadline against the bounds
+/// ([`deadline_in_bounds`]).
+fn start_deadline_of(spec: &Spec, issued_at: u64) -> u64 {
+    match spec.start_deadline {
+        // The bounds are judged first, so a request's deadline is never negative here.
+        Some(deadline) => {
+            debug_assert!(deadline >= 0, "a deadline is checked before it is signed");
+            u64::try_from(deadline).unwrap_or(issued_at + START_WINDOW_SECS)
+        }
+        None => issued_at + START_WINDOW_SECS,
     }
 }
 
@@ -512,6 +524,17 @@ fn deadline_in_bounds(deadline: Option<i64>, issued_at: u64) -> bool {
         .is_some_and(|after| (MIN_START_SECS..=MAX_START_SECS).contains(&after))
 }
 
+/// Whether the start deadline, in seconds since the epoch, is at least
+/// [`GRACE_DELIVERY_MARGIN_SECS`] after `deliver_after_micros`, the end of the job's grace
+/// period in microseconds since the epoch (ADR-603).
+fn deadline_leaves_delivery_time(start_deadline: u64, deliver_after_micros: i64) -> bool {
+    i64::try_from(start_deadline)
+        .ok()
+        .and_then(|secs| secs.checked_mul(1_000_000))
+        .and_then(|micros| micros.checked_sub(deliver_after_micros))
+        .is_some_and(|left| left >= GRACE_DELIVERY_MARGIN_SECS * 1_000_000)
+}
+
 /// The job columns every read and the insert return, in the order of [`Stored`]. The state shown
 /// is `cancelRequested` while an open job has a recorded cancel, whatever its agent last reported
 /// (ADR-568).
@@ -523,7 +546,8 @@ const JOB_COLUMNS: &str = concat!(
      operator_id::text, request_hash, failure_code, procedure_code, agent_id::text, \
      dataset_id::text, dataset_error, ",
     db::utc_micros!("dataset_removed_at"),
-    ", to_char(CASE WHEN details_removed_at IS NULL THEN retain_until END, 'YYYY-MM-DD')"
+    ", to_char(CASE WHEN details_removed_at IS NULL THEN retain_until END, 'YYYY-MM-DD'), ",
+    db::utc_micros!("deliver_after")
 );
 
 type StoredRow = (
@@ -537,6 +561,7 @@ type StoredRow = (
     Option<String>,
     Option<String>,
     String,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -569,6 +594,8 @@ pub(crate) struct Stored {
     /// retention pass has removed the job's details (ADR-590), since a later change of the setting
     /// can move the date past a result that is gone.
     retain_until: Option<String>,
+    /// When the job's grace period ends (ADR-603), if its level had one.
+    grace_ends_at: Option<String>,
 }
 
 impl From<StoredRow> for Stored {
@@ -588,6 +615,7 @@ impl From<StoredRow> for Stored {
             dataset_error: row.11,
             dataset_removed_at: row.12,
             retain_until: row.13,
+            grace_ends_at: row.14,
         }
     }
 }
@@ -623,6 +651,9 @@ impl Stored {
         }
         if let Some(date) = &self.retain_until {
             document["retainUntil"] = Value::from(date.as_str());
+        }
+        if let Some(ends) = &self.grace_ends_at {
+            document["graceEndsAt"] = Value::from(ends.as_str());
         }
         document
     }
@@ -763,6 +794,9 @@ enum Outcome {
     /// The request's `startDeadline` is not between 1 minute and 24 hours after the issue time
     /// (ADR-487); nothing was written.
     DeadlineOutOfBounds,
+    /// The job's start deadline is not after the end of the grace period of its level (ADR-603);
+    /// nothing was written.
+    DeadlineWithinGrace,
     /// A named IR document has no `ir_documents` row of an ECU document for the tenant (ADR-501,
     /// ADR-600); nothing was
     /// written.
@@ -852,6 +886,12 @@ pub async fn create(
             StatusCode::UNPROCESSABLE_ENTITY,
             "startDeadline must be 1 minute to 24 hours after the issue time",
             "START_DEADLINE_OUT_OF_BOUNDS",
+        )
+        .into_response(),
+        Ok(Outcome::DeadlineWithinGrace) => Problem::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "startDeadline must be at least 10 seconds after the grace period ends",
+            "START_DEADLINE_WITHIN_GRACE",
         )
         .into_response(),
         Ok(Outcome::DocumentNotStored) => Problem::with_code(
@@ -1233,21 +1273,33 @@ impl Inner {
             return Ok(Outcome::KeyNotActive);
         }
         // The kind's confirmation level (design 6.3), read from the product-wide defaults in the
-        // creating transaction (ADR-488), before anything is
-        // signed. A `gracePeriod` is recorded and not enforced. A kind
-        // without a row is a fault of the installation, not a refusal of the request: it fails
-        // the creation as 500, and the transaction's end leaves nothing inserted.
-        let level: Option<(String,)> =
-            sqlx::query_as("SELECT level FROM confirmation_defaults WHERE kind = $1")
-                .bind(spec.kind.name())
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some((level,)) = level else {
+        // creating transaction (ADR-488), before anything is signed, and with it the end of the
+        // level's grace period by the database's clock (ADR-603), null for a level without one.
+        // A kind without a row is a fault of the installation, not a refusal of the request: it
+        // fails the creation as 500, and the transaction's end leaves nothing inserted.
+        let level: Option<(String, Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT d.level, g.deliver_after::text, \
+                 (extract(epoch FROM g.deliver_after) * 1000000)::bigint \
+             FROM confirmation_defaults d CROSS JOIN LATERAL ( \
+                 SELECT statement_timestamp() \
+                     + make_interval(secs => d.grace_seconds::float8) AS deliver_after) g \
+             WHERE d.kind = $1",
+        )
+        .bind(spec.kind.name())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((level, deliver_after, deliver_after_micros)) = level else {
             return Err(JobError::Internal(format!(
                 "no confirmation default for kind {}",
                 spec.kind.name()
             )));
         };
+        // A job there would be no time to deliver before its deadline is refused (ADR-603).
+        if deliver_after_micros.is_some_and(|ends| {
+            !deadline_leaves_delivery_time(start_deadline_of(spec, issued_at), ends)
+        }) {
+            return Ok(Outcome::DeadlineWithinGrace);
+        }
         // Parsed once: the row's column and the instruction's signed field are this value.
         let Some(level) = ConfirmationLevel::from_name(&level) else {
             return Err(JobError::Internal(format!(
@@ -1279,10 +1331,11 @@ impl Inner {
         let inserted: Option<StoredRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO jobs (tenant_id, id, kind, agent_id, operator_id, vci_id, vin, \
                  ir_digests, artifact_digest, confirmation_level, start_deadline, signed_job, \
-                 signing_key_id, idempotency_key, request_hash, run_until) \
+                 signing_key_id, idempotency_key, request_hash, run_until, deliver_after) \
              VALUES ($1::uuid, $2::uuid, $3, $4::uuid, $5::uuid, $6, $7, $8, $9, $10, \
                  to_timestamp($11::bigint::float8), $12, $13, $14, $15, \
-                 to_timestamp($11::bigint::float8) + make_interval(secs => $16::float8)) \
+                 to_timestamp($11::bigint::float8) + make_interval(secs => $16::float8), \
+                 $17::timestamptz) \
              ON CONFLICT (tenant_id, idempotency_key) DO NOTHING RETURNING {JOB_COLUMNS}"
         )))
         .bind(&operator.tenant_id)
@@ -1303,6 +1356,7 @@ impl Inner {
         // The run limit (ADR-520 item 5): the deadline plus the kind's allowance, the lock's
         // expiry below.
         .bind(spec.kind.lock_secs() as f64)
+        .bind(&deliver_after)
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(row) = inserted {
@@ -1523,6 +1577,16 @@ async fn taken_key(
 mod tests {
     use super::*;
     use shared_crypto::SigningKey;
+
+    #[test]
+    fn a_deadline_leaves_delivery_time_from_the_margin_after_the_grace_period_on() {
+        let ends_at = 1_000;
+        let deadline = ends_at + u64::try_from(GRACE_DELIVERY_MARGIN_SECS).unwrap();
+        let ends = i64::try_from(ends_at).unwrap() * 1_000_000;
+        assert!(deadline_leaves_delivery_time(deadline, ends));
+        assert!(!deadline_leaves_delivery_time(deadline, ends + 1));
+        assert!(!deadline_leaves_delivery_time(deadline - 1, ends));
+    }
 
     const AGENT: &str = "0a1b2c3d-4e5f-4a6b-8c7d-0123456789ab";
     const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -2210,6 +2274,7 @@ mod tests {
             dataset_error: None,
             dataset_removed_at: None,
             retain_until: None,
+            grace_ends_at: None,
         };
         assert_eq!(
             stored.document(),
@@ -2238,6 +2303,7 @@ mod tests {
             dataset_error: None,
             dataset_removed_at: None,
             retain_until: None,
+            grace_ends_at: None,
         };
         assert_eq!(
             stored.document()["failure"],

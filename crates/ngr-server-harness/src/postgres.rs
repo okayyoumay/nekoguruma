@@ -295,6 +295,29 @@ impl TestPostgres {
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 
+    /// Ends the grace period of the job `job` (ADR-603) by moving the time the delivery queue
+    /// holds it until to now, so that a test does not wait it out. Panics unless the job has a
+    /// grace period.
+    pub async fn end_grace_period(&self, job: &str) {
+        let options = self.options();
+        let mut conn = PgConnection::connect_with(&options)
+            .await
+            .expect("connect to the test database");
+        let ended = sqlx::query(
+            "UPDATE jobs SET deliver_after = now() \
+             WHERE id = $1::uuid AND deliver_after IS NOT NULL",
+        )
+        .bind(job)
+        .execute(&mut conn)
+        .await
+        .unwrap_or_else(|e| panic!("end the grace period of job {job}: {e}"));
+        assert_eq!(
+            ended.rows_affected(),
+            1,
+            "job {job} is held for a grace period"
+        );
+    }
+
     /// The text of the first column of the first row of `sql`, as the superuser.
     pub async fn scalar(&self, sql: &str) -> String {
         let options = self.options();

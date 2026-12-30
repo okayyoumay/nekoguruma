@@ -19,6 +19,7 @@ mod changes;
 mod comm_log_requests;
 mod comm_log_uploads;
 mod comm_logs;
+mod confirmation_grace;
 mod control;
 mod dataset_retention;
 mod datasets;

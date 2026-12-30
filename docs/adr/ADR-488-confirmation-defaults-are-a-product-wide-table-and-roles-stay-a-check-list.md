@@ -1,7 +1,7 @@
 # ADR-488: Confirmation Defaults Are a Product-Wide Table and Roles Stay a CHECK List
 
 **Date:** 2026-11-17
-**Status:** Accepted (its role list and confirmation defaults gain the actuator test, ADR-558)
+**Status:** Accepted (its role list and confirmation defaults gain the actuator test, ADR-558; item 1's table gains the column `grace_seconds`, ADR-603)
 **Affects:** design 5.1, 6.3, 6.8; `db/migrations/0012_confirmation_defaults.sql`, `db/README.md`; `crates/server` (`jobs`), `crates/server/docs/ngr-server.md`; details ADR-477 item 7
 
 ## Context

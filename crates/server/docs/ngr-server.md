@@ -796,8 +796,10 @@ ngr-server user disable --config <file> --username alice
   documents are judged first, then the artifact's row, then its version, the problem names no
   digest, nothing is written and the key stays unbound. The read takes no row lock, since nothing deletes those rows. A key that is not the
   active one is 503 and one logged error, judged after these. (c) The kind's confirmation level is read from
-  `confirmation_defaults` (ADR-488); a kind without a row is 500 and nothing is signed or
-  written. The ID (UUIDv7 from the database's milliseconds and ten random bytes) and the instruction (layout version 4, generation 1, the session's operator, the level read above, the
+  `confirmation_defaults` (ADR-488) with, for a level that has one, the end of its grace period
+  (`statement_timestamp() + grace_seconds`); a kind without a row is 500 and nothing is signed or
+  written, and a start deadline less than 10 seconds after that end is 422 with the `code`
+  `START_DEADLINE_WITHIN_GRACE` (ADR-603), judged here, with nothing written and the key unbound. The ID (UUIDv7 from the database's milliseconds and ten random bytes) and the instruction (layout version 4, generation 1, the session's operator, the level read above, the
   sorted unique hashes, the artifact's recorded software version as its bytes when the job names
   an artifact, no plan, issued at the database's second, start deadline the request's
   second or, with none, 900 seconds later) are sealed; a signer's failure is 500 and nothing is written. (d) `INSERT ... ON
@@ -815,16 +817,22 @@ ngr-server user disable --config <file> --username alice
 - **The row and the answer.** The row holds the signed bytes, the key's ID, the sorted hashes as
   hex (`ir_digests`), the confirmation level (read in the same transaction from
   `confirmation_defaults` for the kind, step (c), ADR-488: `notifyOnly` for `acquire`,
-  `gracePeriod` for `writeSettings` and `onSiteApproval` for `actuatorTest` as seeded, recorded and not enforced by the server; the agent holds a job for `onSiteApproval` after delivery, ADR-564) and `request_hash`: SHA-256 over a tagged, length-prefixed
+  `gracePeriod` for `writeSettings` and `onSiteApproval` for `actuatorTest` as seeded; the server holds a `gracePeriod` job before delivery, see **The grace period** below, and the agent holds a job for `onSiteApproval` after delivery, ADR-564) and `request_hash`: SHA-256 over a tagged, length-prefixed
   encoding of the normalized request (kind, agent, VCI, VIN, hashes, artifact, and, only when the
   request names one, the name `startDeadline` and its normalized seconds, so that a request
   without it hashes as before and another deadline, or the field added or dropped, is another
   request: the existing 422), with the operator left out (the row's operator is compared). A
   replay is answered before the bounds are judged. The 202 body is the `Job`
-  (`jobId`, `kind`, `state`, `progressPermille`, `confirmation.level`, and `failure.code` and
+  (`jobId`, `kind`, `state`, `progressPermille`, `confirmation.level`, `graceEndsAt` when the job
+  had a grace period, and `failure.code` and
   `failure.procedureCode` when the job has a failure code, never the detail), built by one function
   from the row for a creation, a replay and a read, the last two showing the current state;
   `Cache-Control: no-store` and `Location: /api/v1/jobs/{jobId}`. The delivery queue sends the stored bytes (ADR-476).
+- **The grace period** (design 6.3, ADR-603). The creation writes `jobs.deliver_after`, null for
+  a level without a grace period. The queue's take, and the reads that share its conditions, leave a
+  job with a `deliver_after` in the future, so it stays `received` with no attempt and no mark and a
+  cancel ends it as a job never sent. The column outlives a restart. The `Job` shows it as
+  `graceEndsAt`, also after the period.
 - **The vehicle lock** (design 8.8, ADR-480). After the insert wins, a job with a VIN runs one
   `INSERT INTO vehicle_locks ... ON CONFLICT (tenant_id, vin) DO UPDATE ... WHERE expires_at <=
   now() RETURNING 1`. A new row, or an expired one replaced, is the take; no returned row means a
@@ -1633,6 +1641,7 @@ connection with hyper's `with_upgrades()`.
   queue's 16), ranks them within the agent and keeps the first 64 of all by (rank, creation time,
   ID): every agent with work gets its oldest job into the pass before any agent gets its second,
   an idle agent takes no place, the transaction stays short and no state is kept between passes.
+  A job whose `deliver_after` is still ahead is not among them (ADR-603).
   Those two steps lock nothing (a window function cannot be combined with `FOR UPDATE`, and locking
   before the limit would hold rows the limit drops); a last step locks the chosen rows `FOR UPDATE
   SKIP LOCKED` and checks their conditions again, so a row another pass holds is skipped and

@@ -70,6 +70,11 @@ SELECT count(*) FROM jobs j WHERE details_removed_at IS NOT NULL AND (
 (design 4.4, ADR-597). It does not seed `change_feed_head`: no code wrote `change_feed` before
 it.
 
+`migrations/0036_confirmation_grace.sql` adds `confirmation_defaults.grace_seconds`, the grace
+period of a `gracePeriod` level, and `jobs.deliver_after`, the time before which the queue does not
+deliver a job (design 6.3, ADR-603). The job column is nullable with no default, so no row is
+rewritten.
+
 ## How migrations are applied
 
 The server embeds the files of `migrations/` when it is built (`sqlx::migrate!`; `build.rs` makes
@@ -555,10 +560,10 @@ in that range, so those rows are moved out of it before the range partition is a
 
 ## Column values
 
-- Seed data (ADR-488). `confirmation_defaults (kind, level)` is product-wide (no tenant ID) and
+- Seed data (ADR-488). `confirmation_defaults (kind, level, grace_seconds)` is product-wide (no tenant ID) and
   holds the default confirmation level of each job kind (design 6.3, 5.1): `acquire`,
   `monitorSession` and `monitorCapture` are `notifyOnly`, `runSequence` and `writeSettings`
-  are `gracePeriod`, `reprogram` and `actuatorTest` are `onSiteApproval`. `identify` has no row, since no route creates
+  are `gracePeriod`, `reprogram` and `actuatorTest` are `onSiteApproval`. A `gracePeriod` row, and no other, has `grace_seconds` above 0, 60 as seeded (`0036`, ADR-603). `identify` has no row, since no route creates
   it. A job creation reads its level here and fails without a row. The design's row for a firmware
   write to an unattended device is an agent-side condition and not a kind, so it is not seeded.
   Organization and per-agent policies may only tighten these defaults (a later item).

@@ -24,8 +24,13 @@ export interface LogStart {
 
 /** The most bytes of one message that are written out. */
 const SHOWN_BYTES = 256;
-/** The most characters of one line that are held while it is read. */
+/** The most characters of one row's text that are shown. */
+const SHOWN_CHARACTERS = 1_000;
+/** The most characters of one line that are read. */
 const LINE_LIMIT = 1_000_000;
+
+/** A line of the log is longer than [`LINE_LIMIT`], so the log cannot be shown. */
+export class LineTooLong extends Error {}
 
 type Fields = Record<string, unknown>;
 
@@ -54,6 +59,19 @@ function bytes(message: unknown): string {
   return `${shown}${more}${kept}`;
 }
 
+const bounded = (value: string): string =>
+  value.length > SHOWN_CHARACTERS
+    ? `${value.slice(0, SHOWN_CHARACTERS)}… (truncated)`
+    : value;
+
+/** The name and code of a negative response's NRC, as far as an outcome gives them. */
+function nrc(outcome: unknown): string[] {
+  const { nrc_name, nrc: code } = fields(outcome);
+  return [text(nrc_name), text(code)];
+}
+
+const joined = (parts: string[]): string => parts.filter((part) => part !== '').join(' · ');
+
 /** The rows of an `exchange` entry: its request, then each response it holds. */
 function exchangeRows(seq: string, entry: Fields): LogRow[] {
   const request = fields(entry.request);
@@ -71,15 +89,17 @@ function exchangeRows(seq: string, entry: Fields): LogRow[] {
       'Request',
       time(agent.before_wall_unix_ms),
       request.bytes,
-      said.filter((part) => part !== '').join(' · '),
+      joined(said),
     ),
   ];
   const outcome = fields(entry.outcome);
   if (outcome.response !== undefined) {
-    rows.push(row('Response', ended, outcome.response, text(outcome.result)));
+    const details = joined([text(outcome.result), ...nrc(outcome)]);
+    rows.push(row('Response', ended, outcome.response, details));
   }
   for (const answer of list(entry.answers).map(fields)) {
-    rows.push(row('Response', ended, answer.response, text(answer.classification)));
+    const details = joined([text(answer.classification), ...nrc(answer.outcome)]);
+    rows.push(row('Response', ended, answer.response, details));
   }
   for (const rejected of list(entry.rejected).map(fields)) {
     rows.push(row('Rejected response', ended, rejected.response, text(rejected.reason)));
@@ -87,8 +107,18 @@ function exchangeRows(seq: string, entry: Fields): LogRow[] {
   return rows;
 }
 
-/** The rows of one line. */
+/** The rows of one line, each text bounded. */
 export function rowsOf(line: string): LogRow[] {
+  return unboundedRows(line).map((row) => ({
+    ...row,
+    seq: bounded(row.seq),
+    event: bounded(row.event),
+    bytes: bounded(row.bytes),
+    details: bounded(row.details),
+  }));
+}
+
+function unboundedRows(line: string): LogRow[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -109,17 +139,19 @@ export function rowsOf(line: string): LogRow[] {
   // An item that no exchange took: what the tester sent, or what it received.
   const sent = entry.item === 'transmit_indication' || entry.item === 'loopback';
   const direction = entry.message === undefined ? '' : sent ? 'Request' : 'Response';
-  const details = [entry.item, entry.outcome, entry.message, entry.text, entry.error_event]
-    .map((part) => (typeof part === 'string' ? part : ''))
-    .filter((part) => part !== '')
-    .join(' · ');
+  const details = joined(
+    [entry.item, entry.outcome, entry.message, entry.text, entry.error_event].map((part) =>
+      typeof part === 'string' ? part : '',
+    ),
+  );
   return [{ seq, time: time(clock), event, direction, bytes: bytes(entry.message), details }];
 }
 
 /**
  * The rows of the first `lines` lines of a log. The rest of the stream is cancelled, so it is
- * neither received nor checked. Throws when the stream fails before that, as when the server
- * breaks the transfer off (ADR-601).
+ * neither received nor checked. Throws [`LineTooLong`] for a line over the bound, and the
+ * stream's error when it fails before that, as when the server breaks the transfer off
+ * (ADR-601).
  */
 export async function readLogStart(
   body: ReadableStream<Uint8Array<ArrayBuffer>>,
@@ -134,6 +166,10 @@ export async function readLogStart(
     const complete = `${rest}${value ?? ''}`.split('\n');
     // The last piece is a line that may still go on, or at the end a line without its newline.
     rest = done ? '' : (complete.pop() ?? '');
+    if ([rest, ...complete].some((line) => line.length > LINE_LIMIT)) {
+      await reader.cancel();
+      throw new LineTooLong('a line of the log is too long');
+    }
     for (const line of complete) {
       if (line === '') continue;
       if (read === lines) {
@@ -144,9 +180,5 @@ export async function readLogStart(
       rows.push(...rowsOf(line));
     }
     if (done) return { rows, truncated: false };
-    if (rest.length > LINE_LIMIT) {
-      await reader.cancel();
-      throw new Error('a line of the log is too long');
-    }
   }
 }

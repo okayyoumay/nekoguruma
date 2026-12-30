@@ -6,11 +6,14 @@
 //! of `GET /api/v1/jobs/{jobId}` (ADR-567: the same 404 for every job the caller may not read).
 //! The list then answers every ownership generation that has a request row or a stored log, in
 //! generation order. The body then asks for the finished `commLog` object of the generation (404
-//! `COMM_LOG_NOT_AVAILABLE`, which a generation that is no number gets too), the object store
-//! (503), the reads that run at once (at most [`MAX_CONCURRENT`], else 503 with `Retry-After`)
-//! and the object's opening (when the store holds no finished object under the key, the row is
-//! read once more: 500 if it still names the object, else 404, for the retention pass deleted it,
-//! ADR-590; any other failure 503). Nothing is written.
+//! `COMM_LOG_NOT_AVAILABLE`, which a generation that is no canonical decimal number gets too),
+//! the row's storage key and digest (500 when one does not parse), the object store (503), the
+//! reads that run at once (at most [`MAX_CONCURRENT`], else 503 with `Retry-After`), the object's
+//! opening (when the store holds no finished object under the key, the row is read once more:
+//! 500 if it still names the object, else 404, for the retention pass deleted it, ADR-590; any
+//! other failure 503) and the length the store announces (500 when it is not the row's). A path
+//! segment that does not decode as text gets the job read's 404 in place of the job step. Nothing
+//! is written.
 //!
 //! The body is sent as it is read from the store, so its memory does not grow with the log. The
 //! answer carries the recorded length, and the last piece read is held back until the store has
@@ -233,9 +236,11 @@ async fn lookup(
     Ok(log.map_or(Found::NoLog, |log| Found::Log(generation, log)))
 }
 
-/// The generation a path names: decimal digits that the database's column can hold.
+/// The generation a path names: decimal digits without a leading zero that the database's column
+/// can hold.
 fn parse_generation(text: &str) -> Option<u64> {
-    if !text.bytes().all(|b| b.is_ascii_digit()) {
+    let leading_zero = text.len() > 1 && text.starts_with('0');
+    if leading_zero || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let generation = text.parse::<i64>().ok()?;
@@ -325,6 +330,16 @@ async fn serve(
             return store_error_response(&error);
         }
     };
+    if body.length != object.size {
+        return inner.damaged(
+            job,
+            "the stored log does not match its record",
+            &format!(
+                "the store announces {} bytes, {} are recorded",
+                body.length, object.size
+            ),
+        );
+    }
     let mut transfer = Transfer {
         reader: body.reader,
         hasher: Sha256::new(),

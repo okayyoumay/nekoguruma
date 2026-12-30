@@ -237,15 +237,20 @@ async fn a_generation_without_a_finished_log_has_none() {
 
     let job = fx.job().await;
     fx.row(&job, 1, "commLog", 2, "finished", 1024).await;
-    for text in ["-1", "+1", "one", "99999999999999999999", "%FF"] {
-        let r = log(&fx, &rita, &job, text).await;
-        assert_eq!(r.status, 404, "{text}: {} {}", r.head, r.body);
+    // Each would be generation 1, or none, to a laxer reading.
+    for text in ["-1", "+1", "01", "001", "one", "99999999999999999999"] {
+        assert_not_available(&log(&fx, &rita, &job, text).await, text);
     }
+    // A segment that does not decode as text is answered as a job there is not.
+    let r = log(&fx, &rita, &job, "%FF").await;
+    let unknown = get(&fx, &path(UNKNOWN), Some(&rita.cookie)).await;
+    assert_eq!((r.status, &r.body), (404, &unknown.body), "{}", r.head);
     fx.finish().await;
 }
 
-/// The head promises the recorded length, so a body that ends before it is an incomplete
-/// transfer to any client, and the log names the cause.
+/// The store announces the recorded length and then gives other bytes. The head is already sent,
+/// so a body that ends before its length is an incomplete transfer to any client, and the log
+/// names the cause.
 #[tokio::test]
 async fn an_object_that_is_not_what_was_uploaded_is_broken_off_before_its_last_piece() {
     let recorded = log_bytes(1 << 20);
@@ -267,7 +272,7 @@ async fn an_object_that_is_not_what_was_uploaded_is_broken_off_before_its_last_p
         let rita = reader(&fx).await;
         let job = fx.job().await;
         fake_log(&fx, &job, &recorded).await;
-        fx.wrap.serve_get(Some(served));
+        fx.wrap.serve_get_announcing(served, recorded.len() as u64);
 
         let (head, body) = transfer(&fx, &log_path(&job, "1"), &rita.cookie)
             .await
@@ -296,6 +301,42 @@ async fn an_object_that_is_not_what_was_uploaded_is_broken_off_before_its_last_p
                 .unwrap();
             assert!(body == recorded, "{cause}: {} bytes", body.len());
         }
+        fx.finish().await;
+    }
+}
+
+/// A store that announces another length than the row's is found out before the answer.
+#[tokio::test]
+async fn an_object_of_another_length_than_recorded_is_500() {
+    let recorded = log_bytes(1 << 20);
+    for served in [
+        recorded[..recorded.len() - 100].to_vec(),
+        log_bytes(recorded.len() + 100),
+    ] {
+        let length = served.len();
+        let (captured, _guard) = capture();
+        let fx = Fx::new(With::Fake).await;
+        let rita = reader(&fx).await;
+        let job = fx.job().await;
+        fake_log(&fx, &job, &recorded).await;
+        fx.wrap.serve_get(Some(served));
+
+        // More than run at once: a refused read keeps no slot.
+        for _ in 0..=server::comm_logs::MAX_CONCURRENT {
+            let r = log(&fx, &rita, &job, "1").await;
+            assert_eq!(r.status, 500, "{length}: {} {}", r.head, r.body);
+        }
+
+        let cause = format!(
+            "the store announces {length} bytes, {} are recorded",
+            recorded.len()
+        );
+        let text = captured.text();
+        assert!(
+            text.lines()
+                .any(|line| line.contains("communication log read:") && line.contains(&cause)),
+            "{cause}: {text}"
+        );
         fx.finish().await;
     }
 }
@@ -350,6 +391,37 @@ async fn a_store_that_cannot_read_is_503_and_one_that_lost_the_object_500() {
         "{}",
         captured.text()
     );
+    fx.finish().await;
+}
+
+/// The retention pass marks the row and then deletes the object (ADR-590); a read that found the
+/// row before that, and the store after, answers as for a log that was never there.
+#[tokio::test]
+async fn a_log_removed_between_the_row_and_the_object_is_404() {
+    let fx = Fx::new(With::Real).await;
+    let rita = reader(&fx).await;
+    let job = fx.job().await;
+    requested(&fx, &job, 1, "accepted").await;
+    upload(&fx, &job, "commLog", b"{}\n").await;
+    let key = fx.sql("SELECT storage_key FROM job_objects").await;
+    let hold = fx.wrap.hold_gets();
+
+    let (r, ()) = tokio::join!(log(&fx, &rita, &job, "1"), async {
+        hold.entered().await;
+        exec(
+            &fx.u,
+            "UPDATE job_objects SET state = 'removing', verdict = NULL, finished_at = NULL"
+                .to_owned(),
+        )
+        .await;
+        fx.wrap
+            .delete(&ObjectKey::parse(&key).unwrap())
+            .await
+            .unwrap();
+        hold.release();
+    });
+
+    assert_not_available(&r, "removed while it was opened");
     fx.finish().await;
 }
 

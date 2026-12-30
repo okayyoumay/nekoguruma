@@ -180,6 +180,8 @@ pub(crate) struct Wrap {
     /// A failure of `get`.
     /// The bytes every `get` gives in place of the stored object's.
     get_bytes: Mutex<Option<Vec<u8>>>,
+    /// The length `get` announces for `get_bytes` in place of their own.
+    get_length: Mutex<Option<u64>>,
     /// The length of each object a fake (no real store) has completed, by key. It holds zeros.
     completed: Mutex<HashMap<String, u64>>,
     get_fail: Mutex<Option<Fail>>,
@@ -246,7 +248,14 @@ impl Wrap {
 
     /// Makes every later `get` give `bytes` in place of the stored object's.
     pub(crate) fn serve_get(&self, bytes: Option<Vec<u8>>) {
+        *self.get_length.lock().unwrap() = None;
         *self.get_bytes.lock().unwrap() = bytes;
+    }
+
+    /// [`Wrap::serve_get`] of an object that announces `length` bytes, whatever `bytes` holds.
+    pub(crate) fn serve_get_announcing(&self, bytes: Vec<u8>, length: u64) {
+        self.serve_get(Some(bytes));
+        *self.get_length.lock().unwrap() = Some(length);
     }
 
     pub(crate) fn fail_put(&self, fail: Option<Fail>) {
@@ -417,8 +426,9 @@ impl MultipartStore for Wrap {
             }
             let bytes = self.get_bytes.lock().unwrap().clone();
             if let Some(bytes) = bytes {
+                let length = *self.get_length.lock().unwrap();
                 return Ok(ObjectBody {
-                    length: bytes.len() as u64,
+                    length: length.unwrap_or(bytes.len() as u64),
                     reader: Box::pin(io::Cursor::new(bytes)),
                 });
             }

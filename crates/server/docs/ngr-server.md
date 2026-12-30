@@ -379,7 +379,8 @@ hand, so `Arc<dyn MultipartStore>` works, and `Server::object_store()` returns t
   warning `the object store retries a completion` at most once a minute; the third such answer is the error,
   and any other answer is the error at once (ADR-581).
 - `get(key)` returns the object's length (from its `content-length`) and an `AsyncRead` that
-  fails after 30 seconds without a byte and has no total bound. It verifies nothing; `NotFound`
+  fails when one wait for the store's next bytes lasts 30 seconds, and has no total bound; the
+  time its reader takes between reads does not count. It verifies nothing; `NotFound`
   for a missing key.
 - `delete(key)` takes the key's lock, lists the uploads whose key starts with the key, aborts
   those whose key is exactly it, repeats while any were found (at most 3 rounds), then deletes
@@ -973,7 +974,8 @@ also refuses a route mounted any other way.
   `comm_logs.rs`; design 8.11, ADR-601): what is known of the job's communication logs per
   ownership generation, and one stored log as `application/x-ndjson`, behind the operator session
   and under the job read's rule (the same 404). A generation without a finished `commLog` object
-  is 404 `COMM_LOG_NOT_AVAILABLE`. The body is streamed from the object store with the recorded
+  is 404 `COMM_LOG_NOT_AVAILABLE`. A store that announces another length than the row records is
+  500 before the answer. The body is streamed from the object store with the recorded
   size as `Content-Length`; its last piece is sent only once the length and SHA-256 matched the
   row, else the body ends with an error and a warning names the job and the cause. Two logs at
   most are sent at once, apart from the results' slots; one more is 503 with `Retry-After`.

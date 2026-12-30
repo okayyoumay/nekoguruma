@@ -377,10 +377,12 @@ paths:
       description: |
         Answers the stored `commLog` object of the ownership generation as the agent uploaded it:
         JSON Lines, one entry per line (8.11). Who may read it is who may read the job
-        (`GET /v1/jobs/{jobId}`, ADR-567), and a caller who may not gets that route's **404**. A
-        caller who may, for a generation with no stored log (no upload, one still open or being
-        completed, a failed one, or a path segment that is no generation number), gets **404**
-        with the `code` `COMM_LOG_NOT_AVAILABLE`.
+        (`GET /v1/jobs/{jobId}`, ADR-567), and a caller who may not gets that route's **404**, as
+        does a `jobId` or `generation` segment whose percent-decoded bytes are not UTF-8. A caller
+        who may read the job, for a generation with no stored log, gets **404** with the `code`
+        `COMM_LOG_NOT_AVAILABLE`: no upload, one still open or being completed, a failed one, or
+        a `generation` segment that is not a decimal number of the schema written without a sign
+        or a leading zero.
 
         The body is sent as it is read from the object store, after a `Content-Length` of the
         stored size. The server hashes it on the way and holds back the last piece until the
@@ -388,7 +390,8 @@ paths:
         long, has another digest or cannot be read to its end makes the body end short of
         `Content-Length`: **a client must treat a shorter body as a failure**, although the status
         was 200. The server logs the cause. An empty log is judged before the answer, so a
-        damaged one is **500**. An object the store no longer holds while the job's row still
+        damaged one is **500**, and so is an object whose length in the store is not the recorded
+        one, judged before the answer. An object the store no longer holds while the job's row still
         names it is **500**; once the retention pass has removed it (ADR-590), **404**. At most two
         logs are sent at once, counted apart from the results; a further request is **503** with
         `Retry-After`. Reading writes nothing and makes no audit record.
@@ -3158,6 +3161,8 @@ components:
             - ACTUATOR_TEST_MISMATCH
             - ARTIFACT_NOT_STORED
             - ARTIFACT_VERSION_NOT_RECORDED
+            - RESULT_NOT_AVAILABLE
+            - COMM_LOG_NOT_AVAILABLE
             - RECORD_EXISTS
             - RECORD_ID_IN_USE
             - ANNOTATION_ID_IN_USE

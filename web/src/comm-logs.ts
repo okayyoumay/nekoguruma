@@ -11,7 +11,7 @@ import {
   type CommLogScope,
   type Refusal,
 } from './api.ts';
-import { readLogStart, type LogStart } from './comm-log.ts';
+import { LineTooLong, readLogStart, type LogStart } from './comm-log.ts';
 import { Poller } from './poller.ts';
 import { controlStyles } from './styles.ts';
 
@@ -40,7 +40,8 @@ function stateText(log: CommLogEntry): string {
 /**
  * The communication logs of a job that has ended (design 8.11, ADR-601): the state of each
  * generation, read every two seconds while one is on its way (see `Poller`), a request for the
- * log after its scope was shown (ADR-455), and of a stored log its first lines as a table and a
+ * log after its scope was shown (ADR-455), a list read again on request once nothing is on its
+ * way, and of a stored log its first lines as a table and a
  * download of the whole. Everything the server and the log hold is put into the page as text.
  * Fires `ngr-signed-out` when the server answers that there is no session.
  */
@@ -226,10 +227,12 @@ class NgrCommLogs extends LitElement {
       if (signal.aborted) return;
       this.shown = { ...start, generation };
       this.viewMessage = '';
-    } catch {
+    } catch (error) {
       if (signal.aborted) return;
       this.viewMessage =
-        'Opening the log failed: the transfer broke off, so what arrived is not shown.';
+        error instanceof LineTooLong
+          ? 'Opening the log failed: one of its lines is too long to show. Download the log instead.'
+          : 'Opening the log failed: the transfer broke off, so what arrived is not shown.';
     }
   }
 
@@ -339,17 +342,22 @@ class NgrCommLogs extends LitElement {
     `;
   }
 
+  /** The control that reads the list again when nothing else will. */
+  private reread(logs: CommLogEntry[] | null): TemplateResult | string {
+    const idle = this.poller.idle;
+    if (!idle && (logs === null || logs.some(waiting))) return '';
+    return html`<button type="button" @click=${() => this.poller.resume()}>
+      ${idle ? 'Check the log state again' : 'Refresh logs'}
+    </button>`;
+  }
+
   override render(): TemplateResult {
     const logs = this.logs;
     return html`
       <h3 id="comm-logs">Communication log</h3>
       <p class="error" role="alert">${this.listMessage}</p>
       ${logs === null ? '' : this.generations(logs)}
-      ${this.poller.idle
-        ? html`<button type="button" @click=${() => this.poller.resume()}>
-            Check the log state again
-          </button>`
-        : ''}
+      ${this.reread(logs)}
       <p role="status">${this.requestMessage}</p>
       ${logs === null ? '' : this.request(logs)}
       <p role="status">${this.viewMessage}</p>

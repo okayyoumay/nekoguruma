@@ -16,7 +16,8 @@ what was typed and not saved (design 9.6, ADR-598). The server serves the built
 The view of a job that has ended lists its communication logs by ownership generation
 (`/api/v1/jobs/{jobId}/comm-logs`, ADR-601). An operator with the role `worker` asks for the log
 (`/api/v1/comm-log-uploads/scope`, then `/api/v1/comm-log-uploads` once the shown scope is
-confirmed), and the list is read again while the log is on its way. A stored log opens as a table
+confirmed), and the list is read again while the log is on its way, and afterwards when the
+user presses Refresh logs. A stored log opens as a table
 of its first 5,000 lines, read off the response stream, which is then cancelled; Download is a
 plain link to the same route, so the whole log never sits in the page's memory.
 

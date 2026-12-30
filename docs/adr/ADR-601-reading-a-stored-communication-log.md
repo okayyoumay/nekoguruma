@@ -20,10 +20,14 @@ first byte of the answer (ADR-571).
 2. **Who reads them** is who reads the job (ADR-567, decided by the maintainer), as for the result
    (ADR-571): every other case is the job read's 404. Asking for a log keeps ADR-508's narrower
    rule. A generation without a finished log is 404 `COMM_LOG_NOT_AVAILABLE`, judged after the
-   job, so the code tells nothing to a caller who cannot read the job.
+   job, so the code tells nothing to a caller who cannot read the job. The generation is named in
+   one way only, as the job's ID is: a decimal number with a leading zero or a sign is a
+   generation without a log. A path segment that does not decode as UTF-8 text is the job read's
+   404, as on the other job routes.
 3. **The body is streamed.** It is `application/x-ndjson`, an attachment named
    `<jobId>.g<generation>.commlog.jsonl`, with the result route's `Content-Security-Policy`,
-   `no-store` and the recorded size as `Content-Length`. The server reads the object in pieces and
+   `no-store` and the recorded size as `Content-Length`. A store that announces another length
+   for the object is 500 before the answer. Otherwise the server reads the object in pieces and
    hashes them on the way, holding one piece back. The last piece goes out only when the object
    has ended with the recorded length and SHA-256. If it ends early, runs long, differs or cannot
    be read, the body ends with an error: the client receives fewer bytes than the length says,
@@ -53,7 +57,8 @@ Alternatives rejected:
 
 ## Consequences
 
-- The status is 200 before the object has been judged. A client that does not compare the bytes
+- The status is 200 before the object's content has been judged; only its announced length is
+  checked before it. A client that does not compare the bytes
   it received with `Content-Length` can take a damaged log for a shorter one.
 - The viewer's lines, and any part of a download read before its end, have not been verified. A
   viewer that shows a truncated log never reaches the check, and says so.

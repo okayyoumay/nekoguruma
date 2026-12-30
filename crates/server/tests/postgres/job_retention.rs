@@ -1220,6 +1220,16 @@ async fn a_due_jobs_objects_requests_and_dataset_are_removed_with_the_rest() {
     let r = web_get(&lab.fx, &format!("{}/result", path(&gone)), cookie).await;
     assert_eq!(r.status, 404, "{} {}", r.head, r.body);
     assert!(r.body.contains("RESULT_NOT_AVAILABLE"), "{}", r.body);
+    let r = web_get(&lab.fx, &format!("{}/comm-logs", path(&gone)), cookie).await;
+    assert_eq!(
+        (r.status, r.body.as_str()),
+        (200, r#"{"commLogs":[]}"#),
+        "{}",
+        r.head
+    );
+    let r = web_get(&lab.fx, &format!("{}/comm-logs/1", path(&gone)), cookie).await;
+    assert_eq!(r.status, 404, "{} {}", r.head, r.body);
+    assert!(r.body.contains("COMM_LOG_NOT_AVAILABLE"), "{}", r.body);
     let r = web_get(&lab.fx, &dataset_path(&dataset), cookie).await;
     assert_eq!(r.status, 404, "{} {}", r.head, r.body);
     let document = job_document(&lab.fx, &rita, &gone).await;

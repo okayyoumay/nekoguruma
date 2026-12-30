@@ -101,6 +101,56 @@ test('a log whose transfer breaks off shows an error and no lines', async ({ pag
   await expect(lineTable(page)).toHaveCount(0);
 });
 
+test('a negative response shows its NRC, and a long text is cut', async ({ page }) => {
+  const negative = JSON.stringify({
+    seq: 1,
+    event: 'exchange',
+    request: { service: 'x'.repeat(1_500), bytes: { clear: '2701' } },
+    outcome: {
+      result: 'negative',
+      response: { clear: '7F2735' },
+      nrc: '0x35',
+      nrc_name: 'invalidKey',
+    },
+  });
+  await fakeEndedJob(page, () => [stored]);
+  await page.route(`${JOB_URL}/comm-logs/1`, (route) => route.fulfill({ body: `${negative}\n` }));
+  await openFakeJob(page);
+
+  await page.getByRole('button', { name: 'Open' }).click();
+
+  const rows = lineTable(page).getByRole('row');
+  await expect(rows.nth(1).getByRole('cell').last()).toHaveText(
+    `${'x'.repeat(1_000)}… (truncated)`,
+  );
+  await expect(rows.nth(2)).toContainText('negative · invalidKey · 0x35');
+});
+
+test('a log with an over-long line is not shown, and says why', async ({ page }) => {
+  await fakeEndedJob(page, () => [stored]);
+  await page.route(`${JOB_URL}/comm-logs/1`, (route) =>
+    route.fulfill({ body: `${'x'.repeat(1_000_001)}\n` }),
+  );
+  await openFakeJob(page);
+
+  await page.getByRole('button', { name: 'Open' }).click();
+
+  await expect(page.getByText('one of its lines is too long to show')).toBeVisible();
+  await expect(lineTable(page)).toHaveCount(0);
+});
+
+test('Refresh reads a settled list again', async ({ page }) => {
+  let logs: object[] = [];
+  await fakeEndedJob(page, () => logs);
+  await openFakeJob(page);
+  await expect(page.getByText('No log has been requested.')).toBeVisible();
+
+  logs = [stored];
+  await page.getByRole('button', { name: 'Refresh logs' }).click();
+
+  await expect(page.getByRole('cell', { name: 'Stored' })).toBeVisible();
+});
+
 const SCOPE = {
   jobs: [
     {

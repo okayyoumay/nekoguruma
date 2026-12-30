@@ -26,8 +26,7 @@ use agent::JobDocument;
 use agent::comm_log::comm_log_path;
 use agent::control::{Intake, SharedOutbox};
 use agent::deadline::{IssueMark, SystemClock};
-use agent::fetch::{FetchError, Fetched, Kind as ObjectKind};
-use agent::identification::NoPlans;
+use agent::fetch::{FetchError, Fetched, Kind as ObjectKind, PlanObjects};
 use agent::instruction::{self, VerifiedInstruction};
 use agent::intake::{self, ObjectFuture, Objects, Parts, Resume, Trust};
 use agent::journal::{JobContent, JobKey, Journal};
@@ -119,6 +118,16 @@ impl Objects for Served {
                 .cloned()
                 .ok_or(FetchError::Local { why: "not served" }),
         ))
+    }
+
+    fn read_plan<'a>(
+        &'a self,
+        _instruction: &'a VerifiedInstruction,
+        _attempts: u32,
+    ) -> ObjectFuture<'a, PlanObjects> {
+        Box::pin(std::future::ready(Err(FetchError::Local {
+            why: "not served",
+        })))
     }
 }
 
@@ -268,7 +277,6 @@ async fn flow(root: &Path) {
             documents: HashMap::from([(hash, bytes)]),
             artifact: artifact_path,
         }),
-        plans: Arc::new(NoPlans),
         vcis: Arc::new(SimVci {
             workers: root.join("workers"),
             locks,

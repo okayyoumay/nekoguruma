@@ -787,7 +787,7 @@ ngr-server user disable --config <file> --username alice
   60 to 86400 seconds after it, both inclusive, else 422 with the Problem `code`
   `START_DEADLINE_OUT_OF_BOUNDS` (nothing written, the key unbound, no audit row, no lock). Then
   one read of what the job names (ADR-501): every named IR digest must have an `ir_documents` row
-  of the session's tenant, else 422 with the `code` `DOCUMENT_NOT_STORED`, then each row's `actuator_test` mark must
+  of the kind `ecuDocument` of the session's tenant, else 422 with the `code` `DOCUMENT_NOT_STORED`, then each row's `actuator_test` mark must
   agree with the kind (every document marked for `actuatorTest`, none for another kind), else
   422 with `ACTUATOR_TEST_MISMATCH` (ADR-558), and the artifact digest,
   when present, an `artifacts` row of the tenant, else 422 with `ARTIFACT_NOT_STORED`, and that
@@ -995,14 +995,15 @@ also refuses a route mounted any other way.
   it registered none (ADR-578). Nothing is written. The `onSiteApproved` or `onSiteRefused` audit row is written when the
   agent's `onSiteDecision` event is stored ("The control channel" below, `agent_events.rs`).
 - `PUT /api/v1/documents/{sha256}` (`api/openapi.yaml`; `documents.rs`; ADR-500): stores an IR
-  document for the caller's tenant behind the operator session. See "Storing a document" below.
+  document, or an identification plan (`?kind=identificationPlan`, ADR-600), for the caller's
+  tenant behind the operator session. See "Storing a document" below.
 - `GET /api/v1/documents` (`api/openapi.yaml`; `documents.rs`; design 8.2.6, ADR-570): a page of
-  the IR documents of the caller's tenant, behind the operator session, with
+  the IR documents and identification plans of the caller's tenant, behind the operator session, with
   `Cache-Control: no-store`. The session layer answers first, then the query (400: at most one
   `limit`, digits from 1 to `documents::MAX_LIMIT`, 200, default `documents::DEFAULT_LIMIT`, 50,
-  and at most one `cursor`, nothing else, no percent decoding), then the permission (the role
+  at most one `cursor` and at most one `kind`, nothing else, no percent decoding), then the permission (the role
   `worker` with an empty scope, else 403), then one read (503, 500 for a fault). The order is
-  variant name then digest, both `COLLATE "C"`; the read takes one row more than the limit to
+  variant name then digest, both `COLLATE "C"`, a plan having the empty name (ADR-600); the read takes one row more than the limit to
   know whether `nextCursor` is written. The cursor is the unpadded base64url of the JSON array of
   the last document's variant name and digest, both held to what a row may hold before they reach
   the database. A refused query is logged at `debug`; the 403 and the database failures share the
@@ -1033,7 +1034,7 @@ also refuses a route mounted any other way.
   (`api/openapi.yaml`; `uploads.rs`; ADR-493): the data channel's begin, part URL, status and
   completion. See "The data channel" below.
 - `POST /api/v1/agent/downloads` (`api/openapi.yaml`; `downloads.rs`; ADR-497): a presigned GET
-  URL for a job's IR document or artifact. See "The download route" below.
+  URL for a job's IR document, artifact or identification plan. See "The download route" below.
 
 ## The data channel
 
@@ -1107,8 +1108,11 @@ within 5 seconds: 413, 408, 400), the shape (`jobId`, `generation`, `kind`, `sha
 duplicate or null member is 400), the token and the agent's row (401, 503 or 500 as for the
 uploads), then the job: unknown or another agent's or tenant's, an instruction generation other
 than the request's, a digest the stored instruction does not name (a `document` among its
-document hashes, an `artifact` as its artifact hash) and a digest with no `ir_documents` or
-`artifacts` row for the tenant are all one 404 with one body. A stored instruction that does not
+document hashes, an `artifact` as its artifact hash; for an identification instruction with a
+plan hash, that digest as a `plan` and as a `document` the digests
+`identification_plan_documents` holds for the tenant and that plan, ADR-600) and a digest with no
+`ir_documents` row of the kind asked for, or `artifacts` row, for the tenant are all one 404 with
+one body. A stored instruction that does not
 decode and a stored key that does not parse are 500; no store is 503. The job's state plays no
 part. The answer is 200 with the URL, the `certificatePin` of the object server and `expiresInSecs: 60` and `Cache-Control: no-store`; the
 route writes nothing and calls the store for no I/O. Nothing logs the URL, the token, the digest or
@@ -1207,7 +1211,8 @@ store set after the router is built does not reach it; its slots and log gates a
 
 - **`PUT /api/v1/documents/{sha256}`, in this order, the first step that applies answers.** The
   guard; the method (405 with `Allow: PUT`); the session layer of "Logging in" (403 for the
-  Origin, 401, 503, 500); the path (64 lowercase hex digits, else 400); exactly one `Content-Type`
+  Origin, 401, 503, 500); the path (64 lowercase hex digits, else 400); the query (nothing, or one
+  `kind` of `ecuDocument` or `identificationPlan`, else 400); exactly one `Content-Type`
   of `application/octet-stream`, parameters allowed (400); the declared length (over
   `documents::MAX_BYTES`, 16 MiB, 413, and exactly 16 MiB passes); the permission (the role
   `worker` with an empty scope, as job creation needs, else 403); the slots (two stores at a
@@ -1216,8 +1221,14 @@ store set after the router is built does not reach it; its slots and log gates a
   `Backend::with_document_body_timeout`); then the work below. Every refusal up to the body
   closes the connection and leaves the body unread.
 - **The work.** The body is hashed (off the runtime's threads) and compared with the path
-  (`DIGEST_MISMATCH`, 400, even when a row exists). A row of the tenant for the digest is a 200,
-  with no parse, no store call and no write. Otherwise `load_ecu_document` must accept the body
+  (`DIGEST_MISMATCH`, 400, even when a row exists). A row of the tenant for the digest is a 200
+  when it is of the request's kind, with no parse, no store call and no write, and 409
+  `DOCUMENT_KIND_CONFLICT` when it is not. For a plan, `IdentificationPlan::decode` must accept the
+  body (`INVALID_IR_DOCUMENT`, the cause logged) and every document it names must be an
+  `ecuDocument` row of the tenant (409 `PLAN_DOCUMENTS_MISSING` with `missing` and
+  `missingCount`); the transaction
+  below also writes `identification_plan_documents` (ADR-600). For a document,
+  `load_ecu_document` must accept the body
   and its metadata must be within bounds (`INVALID_IR_DOCUMENT`, 400): a variant with a name, every
   text at most 256 bytes without a control character, at most 1024 part numbers and 1024 software
   versions. The row also records whether the procedure program declares itself an actuator test
@@ -1228,18 +1239,22 @@ store set after the router is built does not reach it; its slots and log gates a
   object, best effort. Last, one transaction inserts the row (`extension_id` NULL) with
   `ON CONFLICT (tenant_id, digest) DO NOTHING`, guarded by `NOT EXISTS` on the key in `artifacts`,
   `job_objects` and `ir_documents`, and the `documentStored` audit row (`audit::document_stored`: operator,
-  detail with the digest and the size), then commits: 201. No row inserted means either a
+  detail with the digest, the size and the kind), then commits: 201. No row inserted means either a
   concurrent store won (the row is there: the object is deleted, 200) or the guard held the key back
   (500, the object kept, since it may be another row's). A statement that fails before the commit
   rolls back and deletes the object (503, or 500 for a fault in this code). A commit that fails
   has an unknown outcome: 503 and the object is kept.
 - **The answer** is `{"sha256": <name>}` with `Cache-Control: no-store`, 201 for the store that
   wrote the row and 200 otherwise, with no `Location`. A problem carries a `code` for
-  `DIGEST_MISMATCH` and `INVALID_IR_DOCUMENT` and never a value of the request.
+  `DIGEST_MISMATCH`, `INVALID_IR_DOCUMENT`, `DOCUMENT_KIND_CONFLICT` and
+  `PLAN_DOCUMENTS_MISSING`; the last lists the first 100 of the plan's missing document hashes, in
+  the plan's order, with their total in `missingCount`, and no problem repeats another value of
+  the request.
 - **Logging.** Each reason has its own gate, once a minute: the refusal of a caller without the
   role (the operator's ID), the database unavailable, a statement that failed, the store, a key
-  another table holds and an object that could not be deleted. `document stored` is logged at
-  info with the operator's ID. The body, the digest, a key and an upload ID are never logged.
+  another table holds, an object that could not be deleted and a body that is no plan (whose
+  reason may name one of the plan's identifiers or document hashes). `document stored` is logged
+  at info with the operator's ID. The body, the digest, a key and an upload ID are never logged.
 
 ## Record templates
 

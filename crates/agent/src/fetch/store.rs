@@ -1,5 +1,5 @@
 //! The object cache on disk (design 4.1, 8.2.6, ADR-497 item 7): `<state>/objects/documents/<hex>`,
-//! `<state>/objects/artifacts/<hex>` and the download's working area `<state>/objects/tmp/`.
+//! `<state>/objects/artifacts/<hex>`, `<state>/objects/plans/<hex>` and the download's working area `<state>/objects/tmp/`.
 //!
 //! - **One owner.** [`ObjectStore::open`] takes the directory's lock (one per state root), so two
 //!   processes never write the cache or sweep `tmp` under each other. The sweep of `tmp` runs
@@ -148,7 +148,12 @@ impl ObjectStore {
             JournalError::Io(error) => StoreError::Io(error.kind()),
             _ => StoreError::Io(io::ErrorKind::Other),
         })?;
-        for name in [Kind::Document.dir(), Kind::Artifact.dir(), TMP_DIR] {
+        for name in [
+            Kind::Document.dir(),
+            Kind::Artifact.dir(),
+            Kind::Plan.dir(),
+            TMP_DIR,
+        ] {
             state::prepare_subdir(root, false, name)?;
         }
         let store = Self {

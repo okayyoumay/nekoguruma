@@ -408,6 +408,17 @@ impl crate::intake::Objects for NoObjects {
             status: Some(404),
         })))
     }
+
+    fn read_plan<'a>(
+        &'a self,
+        _instruction: &'a VerifiedInstruction,
+        _attempts: u32,
+    ) -> crate::intake::ObjectFuture<'a, crate::fetch::PlanObjects> {
+        Box::pin(std::future::ready(Err(crate::fetch::FetchError::Refused {
+            why: "test",
+            status: Some(404),
+        })))
+    }
 }
 
 /// A VCI lookup that knows no VCI.
@@ -438,7 +449,6 @@ fn job_intake(
     let journal = fx.dir.path().join("journal");
     crate::intake::start(crate::intake::Parts {
         objects: Arc::new(NoObjects),
-        plans: Arc::new(crate::identification::NoPlans),
         vcis: Arc::new(NoVcis),
         workers: Arc::new(crate::vci_shell::LaunchedWorkers),
         mode: OperatingMode::User,

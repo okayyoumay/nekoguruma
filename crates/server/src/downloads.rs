@@ -1,6 +1,7 @@
 //! The download URL route: `POST /api/v1/agent/downloads` (design 5.2, 13.3). An agent names a job,
-//! the job's ownership generation, what it wants (`document` or `artifact`) and the SHA-256 of it,
-//! and gets a presigned URL to GET the object from, valid for [`GET_URL_EXPIRY`].
+//! the job's ownership generation, what it wants (`document`, `artifact` or, for an
+//! identification job, `plan`; ADR-600) and the SHA-256 of it, and gets a presigned URL to GET
+//! the object from, valid for [`GET_URL_EXPIRY`].
 //!
 //! A request is judged in this order, and the first step that applies answers: the request guard
 //! (before routing), the method (405), the body (at most [`MAX_BODY`] bytes, 413; within 5 seconds,
@@ -13,9 +14,11 @@
 //!
 //! What a job names is its stored instruction, decoded as the upload routes decode it for the
 //! generation: a document is named when its digest is among the instruction's document hashes, an
-//! artifact when it is the instruction's artifact hash. The plan hash and the objects the agent
-//! uploads (`job_objects`) are not downloads. The job's state plays no part: only the generation
-//! must be the one the agent declares.
+//! artifact when it is the instruction's artifact hash. For an instruction of the kind
+//! identification that carries a plan hash, the plan of that hash is named as a `plan`, and the
+//! documents recorded for the tenant's stored plan (`identification_plan_documents`) are named as
+//! documents. The objects the agent uploads (`job_objects`) are not downloads. The job's state
+//! plays no part: only the generation must be the one the agent declares.
 //!
 //! The route only reads. A digest has a row in `ir_documents` or `artifacts` only for an object the
 //! store read back, and the row holds the store's key. The route does no object-store I/O: the
@@ -35,7 +38,7 @@ use axum::response::{IntoResponse, Response};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::json;
 use shared_crypto::answer::body_digest;
-use shared_proto::{JobInstruction, is_canonical_uuid};
+use shared_proto::{JobInstruction, JobKind, is_canonical_uuid};
 use sqlx::PgPool;
 
 use crate::agent_caller::{self, Caller, Refusal};
@@ -166,14 +169,25 @@ impl<'de> Deserialize<'de> for Raw {
 enum Kind {
     Document,
     Artifact,
+    /// The identification plan of an identification job.
+    Plan,
 }
 
 impl Kind {
-    /// The table that maps a tenant's digests of this kind to store keys.
-    fn table(self) -> &'static str {
+    /// The read of the store key of a tenant's digest (`$1`, `$2`) of this kind.
+    fn key_sql(self) -> &'static str {
         match self {
-            Kind::Document => "ir_documents",
-            Kind::Artifact => "artifacts",
+            Kind::Document => {
+                "SELECT storage_key FROM ir_documents \
+                 WHERE tenant_id = $1::uuid AND digest = $2 AND kind = 'ecuDocument'"
+            }
+            Kind::Plan => {
+                "SELECT storage_key FROM ir_documents \
+                 WHERE tenant_id = $1::uuid AND digest = $2 AND kind = 'identificationPlan'"
+            }
+            Kind::Artifact => {
+                "SELECT storage_key FROM artifacts WHERE tenant_id = $1::uuid AND digest = $2"
+            }
         }
     }
 }
@@ -202,6 +216,7 @@ fn shape(headers: &HeaderMap, body: &[u8]) -> Option<Wanted> {
     let kind = match raw.kind?.as_str() {
         "document" => Kind::Document,
         "artifact" => Kind::Artifact,
+        "plan" => Kind::Plan,
         _ => return None,
     };
     let digest = raw.sha256.filter(|d| is_digest(d))?;
@@ -249,18 +264,17 @@ async fn lookup(
     if instruction.ownership_generation != wanted.generation {
         return Ok(Lookup::OtherGeneration);
     }
-    if !names(&instruction, wanted.kind, &hash) {
+    if !names(&instruction, wanted.kind, &hash)
+        && !(wanted.kind == Kind::Document
+            && plan_names(&mut tx, tenant, &instruction, &wanted.digest).await?)
+    {
         return Ok(Lookup::NotNamed);
     }
-    // The table name is one of two constants.
-    let key: Option<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT storage_key FROM {} WHERE tenant_id = $1::uuid AND digest = $2",
-        wanted.kind.table()
-    )))
-    .bind(tenant)
-    .bind(&wanted.digest)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let key: Option<(String,)> = sqlx::query_as(wanted.kind.key_sql())
+        .bind(tenant)
+        .bind(&wanted.digest)
+        .fetch_optional(&mut *tx)
+        .await?;
     Ok(key.map_or(Lookup::NoRow, |(key,)| Lookup::Key(key)))
 }
 
@@ -269,7 +283,39 @@ fn names(instruction: &JobInstruction, kind: Kind, hash: &[u8; 32]) -> bool {
     match kind {
         Kind::Document => instruction.document_hashes.contains(hash),
         Kind::Artifact => instruction.artifact_hash.as_ref() == Some(hash),
+        Kind::Plan => identification_plan(instruction) == Some(hash),
     }
+}
+
+/// The plan hash of an identification instruction.
+fn identification_plan(instruction: &JobInstruction) -> Option<&[u8; 32]> {
+    instruction
+        .plan_hash
+        .as_ref()
+        .filter(|_| instruction.kind == JobKind::Identify)
+}
+
+/// Whether the plan an identification instruction names is stored for the tenant and names the
+/// document `digest` (ADR-600).
+async fn plan_names(
+    tx: &mut sqlx::PgConnection,
+    tenant: &str,
+    instruction: &JobInstruction,
+    digest: &str,
+) -> Result<bool, sqlx::Error> {
+    let Some(plan) = identification_plan(instruction) else {
+        return Ok(false);
+    };
+    let (named,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM identification_plan_documents \
+         WHERE tenant_id = $1::uuid AND plan_digest = $2 AND document_digest = $3)",
+    )
+    .bind(tenant)
+    .bind(diag_ir::plan::hex(plan))
+    .bind(digest)
+    .fetch_one(tx)
+    .await?;
+    Ok(named)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -484,14 +530,25 @@ mod tests {
     }
 
     #[test]
-    fn an_instruction_names_a_document_or_the_artifact_and_nothing_else() {
-        let mut i = JobInstruction {
+    fn a_plan_is_named_by_an_identification_instructions_plan_hash_alone() {
+        let mut i = instruction();
+        assert!(!names(&i, Kind::Plan, &[4; 32]));
+        i.kind = JobKind::Identify;
+        assert!(names(&i, Kind::Plan, &[4; 32]));
+        assert!(!names(&i, Kind::Plan, &[1; 32]));
+        assert!(!names(&i, Kind::Document, &[4; 32]));
+        i.plan_hash = None;
+        assert!(!names(&i, Kind::Plan, &[4; 32]));
+    }
+
+    fn instruction() -> JobInstruction {
+        JobInstruction {
             version: shared_proto::INSTRUCTION_VERSION,
             job_id: shared_proto::JobId(JOB.to_owned()),
             ownership_generation: 3,
             agent_id: shared_proto::AgentId(JOB.to_owned()),
             operator_id: "op".to_owned(),
-            kind: shared_proto::JobKind::Acquire,
+            kind: JobKind::Acquire,
             confirmation_level: shared_proto::ConfirmationLevel::GracePeriod,
             vci: shared_proto::VciId("v".to_owned()),
             vin: None,
@@ -501,7 +558,12 @@ mod tests {
             plan_hash: Some([4; 32]),
             issued_at: 1,
             start_deadline: 2,
-        };
+        }
+    }
+
+    #[test]
+    fn an_instruction_names_a_document_or_the_artifact_and_nothing_else() {
+        let mut i = instruction();
         assert!(names(&i, Kind::Document, &[1; 32]));
         assert!(names(&i, Kind::Document, &[2; 32]));
         assert!(!names(&i, Kind::Document, &[3; 32]));

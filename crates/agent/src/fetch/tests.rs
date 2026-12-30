@@ -20,7 +20,7 @@ use ngr_pinned_tls::CertPin;
 use ngr_pinned_tls::test_server::{Acceptor, Identity, Key};
 use sha2::{Digest, Sha256};
 use shared_crypto::{PublicKey, SigningKey, instruction as envelope};
-use shared_proto::{AgentId, INSTRUCTION_VERSION, JobId, JobInstruction, JobKind, VciId, Vin};
+use shared_proto::{AgentId, INSTRUCTION_VERSION, JobId, VciId, Vin};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::time::Instant;
@@ -531,6 +531,15 @@ impl Rig {
 }
 
 fn sign(documents: Vec<[u8; 32]>, artifact: Option<[u8; 32]>) -> (VerifiedInstruction, PublicKey) {
+    sign_of(JobKind::RunSequence, documents, artifact, None)
+}
+
+fn sign_of(
+    kind: JobKind,
+    documents: Vec<[u8; 32]>,
+    artifact: Option<[u8; 32]>,
+    plan_hash: Option<[u8; 32]>,
+) -> (VerifiedInstruction, PublicKey) {
     let key = SigningKey::generate().unwrap();
     let body = JobInstruction {
         version: INSTRUCTION_VERSION,
@@ -538,14 +547,14 @@ fn sign(documents: Vec<[u8; 32]>, artifact: Option<[u8; 32]>) -> (VerifiedInstru
         ownership_generation: 3,
         agent_id: AgentId(AGENT_ID.to_owned()),
         operator_id: "operator".to_owned(),
-        kind: JobKind::RunSequence,
+        kind,
         confirmation_level: shared_proto::ConfirmationLevel::GracePeriod,
         vci: VciId("vci".to_owned()),
         vin: Some(Vin("VIN".to_owned())),
         document_hashes: documents,
         artifact_hash: artifact,
         intended_software_version: artifact.map(|_| b"SW 1.0".to_vec()),
-        plan_hash: None,
+        plan_hash,
         issued_at: 1,
         start_deadline: 2,
     };
@@ -1689,4 +1698,84 @@ async fn an_unproved_404_over_a_real_socket_is_retried_and_not_refused() {
     assert!(error.may_retry());
     assert_eq!((rig.downloads(), rig.gets(), rig.tmp_files()), (1, 0, 0));
     server.abort();
+}
+
+// ---------------------------------------------------------------- identification plans (ADR-600)
+
+/// A rig for an instruction of the kind `kind` whose plan hash names a plan that lists two
+/// documents, with the plan's bytes and the documents' in the order the plan lists them.
+fn planned(kind: JobKind) -> (Rig, Vec<u8>, [Vec<u8>; 2]) {
+    let documents = [b"variant one".to_vec(), b"variant two".to_vec()];
+    let plan = crate::identification::tests::plan(&[digest(&documents[0]), digest(&documents[1])])
+        .encode()
+        .unwrap();
+    let mut rig = Rig::new(Vec::new(), None);
+    rig.verified = sign_of(kind, Vec::new(), None, Some(digest(&plan))).0;
+    (rig, plan, documents)
+}
+
+fn answers(rig: &Rig, bodies: &[&[u8]]) {
+    let mut script = rig.script.lock().unwrap();
+    script.objects = bodies.iter().map(|body| Obj::Raw(ok(body))).collect();
+}
+
+/// The plan and the documents it lists are fetched and cached, the plan under its own kind, and
+/// read again without a request.
+#[tokio::test(start_paused = true)]
+async fn an_identification_plan_and_its_documents_are_fetched_and_cached() {
+    let (rig, plan, documents) = planned(JobKind::Identify);
+    answers(&rig, &[&plan, &documents[0], &documents[1]]);
+    let fetched = rig.fetcher.fetch_all(&rig.verified, 1).await.unwrap();
+    let kinds: Vec<Kind> = fetched.iter().map(|object| object.kind).collect();
+    assert_eq!(kinds, [Kind::Plan, Kind::Document, Kind::Document]);
+    assert_eq!(fs::read(rig.cached(Kind::Plan, &plan)).unwrap(), plan);
+    for bytes in &documents {
+        assert_eq!(&fs::read(rig.cached(Kind::Document, bytes)).unwrap(), bytes);
+    }
+    let requests = rig.downloads();
+    let got = rig.fetcher.read_plan(&rig.verified, 1).await.unwrap();
+    assert_eq!(got.plan, plan);
+    let read: Vec<([u8; 32], Vec<u8>)> = documents
+        .iter()
+        .map(|bytes| (digest(bytes), bytes.clone()))
+        .collect();
+    assert_eq!(got.documents, read);
+    assert_eq!(rig.downloads(), requests);
+}
+
+/// A document the plan lists whose bytes differ from its hash is not cached and not handed out,
+/// and neither is a plan that differs from the instruction's plan hash.
+#[tokio::test(start_paused = true)]
+async fn bytes_that_do_not_hash_to_what_names_them_are_refused() {
+    let (rig, plan, documents) = planned(JobKind::Identify);
+    answers(&rig, &[&plan, b"not variant one"]);
+    let refused = rig.fetcher.read_plan(&rig.verified, 1).await;
+    assert!(matches!(refused, Err(FetchError::Mismatch)), "{refused:?}");
+    assert!(!rig.cached(Kind::Document, &documents[0]).exists());
+
+    let (rig, plan, _) = planned(JobKind::Identify);
+    answers(&rig, &[b"not the plan"]);
+    let refused = rig.fetcher.fetch_all(&rig.verified, 1).await;
+    assert!(matches!(refused, Err(FetchError::Mismatch)), "{refused:?}");
+    assert!(!rig.cached(Kind::Plan, &plan).exists());
+    assert_eq!(rig.gets(), 1, "no document is asked for without the plan");
+}
+
+/// A plan's documents are named only for an identification instruction, and only through its
+/// plan: nothing is sent for them otherwise.
+#[tokio::test(start_paused = true)]
+async fn a_plan_names_nothing_outside_an_identification_instruction() {
+    let (rig, _, _) = planned(JobKind::RunSequence);
+    let refused = rig.fetcher.read_plan(&rig.verified, 1).await;
+    assert!(matches!(refused, Err(FetchError::NotNamed)), "{refused:?}");
+    assert_eq!(rig.downloads(), 0);
+
+    let (rig, plan, documents) = planned(JobKind::Identify);
+    answers(&rig, &[&plan, &documents[0], &documents[1]]);
+    rig.fetcher.read_plan(&rig.verified, 1).await.unwrap();
+    let outside = rig
+        .fetcher
+        .fetch(&rig.verified, Kind::Document, &digest(&documents[0]))
+        .await;
+    assert!(matches!(outside, Err(FetchError::NotNamed)), "{outside:?}");
 }

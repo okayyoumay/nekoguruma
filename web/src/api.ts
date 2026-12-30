@@ -204,12 +204,12 @@ export type DocumentsResult =
   | { kind: 'signedOut' }
   | Refusal;
 
-/** The tenant's stored IR documents, up to `DOCUMENT_PAGES` pages of them. */
+/** The tenant's stored ECU documents, which a job may name, up to `DOCUMENT_PAGES` pages. */
 export async function documents(): Promise<DocumentsResult> {
   const listed: DocumentSummary[] = [];
   let cursor: string | undefined;
   for (let page = 0; page < DOCUMENT_PAGES; page += 1) {
-    const query = new URLSearchParams({ limit: '200' });
+    const query = new URLSearchParams({ limit: '200', kind: 'ecuDocument' });
     if (cursor !== undefined) query.set('cursor', cursor);
     const response = await send(`/api/v1/documents?${query}`);
     if (response?.status === 401) return { kind: 'signedOut' };

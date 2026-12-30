@@ -12,13 +12,14 @@ use ngr_pinned_tls::CertPin;
 use ngr_server_harness::http::Reply;
 use rusty_s3::{Bucket, Credentials as S3Credentials, S3Action, UrlStyle};
 use server::storage::{GET_URL_EXPIRY, MultipartStore, ObjectKey};
+use shared_proto::JobKind;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::control::{nonce_line, token};
 use crate::redeem::{Agent, bytes_of, capture, json};
 use crate::storage::{content, part_len, put, sha256};
 use crate::support::assert_unproved;
-use crate::uploads::{Call, Fail, Fx, With, bad_nonce_lines, hex, problem, v4};
+use crate::uploads::{Call, Fail, Fx, With, bad_nonce_lines, hex, problem, signed_job_of, v4};
 
 const PATH: &str = "/api/v1/agent/downloads";
 
@@ -434,6 +435,53 @@ async fn what_the_job_does_not_name_is_one_404() {
     }
     // Nothing reached the store.
     assert_eq!(fx.wrap.calls(), [0, 0, 0, 0]);
+    fx.finish().await;
+}
+
+/// A row of `ir_documents` of the plan kind, with a key that no object has.
+async fn plan_row(fx: &Fx, digest: &str) {
+    sqlx::query(
+        "INSERT INTO ir_documents (tenant_id, digest, schema_version, storage_key, kind) \
+         SELECT tenant_id, $2, 1, $3, 'identificationPlan' FROM agents WHERE id = $1::uuid",
+    )
+    .bind(&fx.u.id)
+    .bind(digest)
+    .bind(v4())
+    .execute(&fx.u.w.pool)
+    .await
+    .unwrap();
+}
+
+/// An identification job's instruction naming `documents` and the plan hash `plan`.
+async fn identification_job(fx: &Fx, documents: Vec<[u8; 32]>, plan: [u8; 32]) -> String {
+    let named = crate::uploads::Named {
+        kind: JobKind::Identify,
+        document_hashes: documents,
+        artifact_hash: None,
+        plan_hash: Some(plan),
+    };
+    signed_job_of(&fx.u.w, &fx.u.id, 1, named, false).await
+}
+
+/// A digest the instruction names is served only from a row of the asked kind: an ECU document
+/// named by the plan hash is no `plan`, and a plan among the document hashes no `document`
+/// (ADR-600).
+#[tokio::test]
+async fn a_digest_is_served_only_as_the_kind_its_row_has() {
+    let fx = Fx::new(With::Real).await;
+    let (document, plan) = ([21; 32], [22; 32]);
+    row_of(&fx, "ir_documents", &fx.u.id, &hex(&document), &v4()).await;
+    plan_row(&fx, &hex(&plan)).await;
+    let right = identification_job(&fx, vec![document], plan).await;
+    let swapped = identification_job(&fx, vec![plan], document).await;
+    for (kind, digest) in [("document", document), ("plan", plan)] {
+        let r = ask(&fx, &body(&right, 1, kind, &hex(&digest))).await;
+        assert_eq!(r.status, 200, "{kind}: {}", r.head);
+    }
+    let r = ask(&fx, &body(&swapped, 1, "plan", &hex(&document))).await;
+    problem(&r, 404, "an ECU document as a plan");
+    let r = ask(&fx, &body(&swapped, 1, "document", &hex(&plan))).await;
+    problem(&r, 404, "a plan as a document");
     fx.finish().await;
 }
 

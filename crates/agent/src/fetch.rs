@@ -1,6 +1,7 @@
 //! The agent's download leg (design 4.1, 8.2.6, 14.3, ADR-497 items 6 to 8): fetching what a
 //! verified job instruction names, a document by its hash or the artifact by its hash, from the
-//! object store through a presigned GET URL the server answers.
+//! object store through a presigned GET URL the server answers. An identification instruction also
+//! names its plan by its hash, and through the plan the documents the plan lists (ADR-600).
 //!
 //! - [`route`]: `POST /api/v1/agent/downloads`, its strict answer and its classes
 //! - [`store`]: the cache under `<state>/objects/`: the directory lock, the temporary area, the
@@ -26,18 +27,19 @@
 //! - [`FetchError::Mismatch`]: the full download's digest differs from the instruction's hash; the
 //!   temporary file is deleted and one more attempt is allowed. A second mismatch in a row for
 //!   the object is [`FetchError::MismatchTwice`], and the object fails until a restart
-//! - [`FetchError::NotNamed`]: the instruction does not name the digest; nothing is sent
+//! - [`FetchError::NotNamed`]: neither the instruction nor its plan names the digest; nothing is
+//!   sent
 //!
 //! The library classes and the caller bounds: [`Fetcher::fetch_retrying`] is the simple bounded
 //! loop with the control channel's back-off ([`Backoff`]). A stop is dropping the future: the
 //! temporary file is deleted best effort and nothing is reported (the sweep at the next open
 //! takes what this cannot). One fetch runs at a time per [`Fetcher`]; a second request for the
 //! same digest then finds the cache. The job intake ([`crate::intake`], ADR-511) calls
-//! [`Fetcher::fetch_all`] before a job's run and [`Fetcher::read_document`] for each document it
-//! runs; `connect` gives it the one `Fetcher` over the open cache.
+//! [`Fetcher::fetch_all`] before a job's run, [`Fetcher::read_document`] for each document it
+//! runs and [`Fetcher::read_plan`] for an identification job's plan; `connect` gives it the one `Fetcher` over the open cache.
 //!
 //! No interface here returns bytes that were not hashed against the instruction's hash:
-//! [`Fetcher::read_document`] returns only bytes that matched, and [`Fetched`] names a file that
+//! [`Fetcher::read_document`] and [`Fetcher::read_plan`] return only bytes that matched, and [`Fetched`] names a file that
 //! matched when it was returned (a reader of the path hashes it again, as `Artifact` does).
 //!
 //! Nothing here logs a URL, a token, a digest or a body: an event holds the kind, the class, a
@@ -47,9 +49,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use diag_ir::plan::IdentificationPlan;
 use shared_crypto::{RandomError, Signer};
-use shared_proto::{MAX_ARTIFACT_BYTES, MAX_DOCUMENT_BYTES};
-use tokio::sync::Mutex;
+use shared_proto::{JobInstruction, JobKind, MAX_ARTIFACT_BYTES, MAX_DOCUMENT_BYTES};
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::answer_proof::Verifier;
 use crate::control::ControlError;
@@ -71,11 +74,14 @@ pub mod command;
 pub mod route;
 pub mod store;
 
-/// What an object is: the instruction names documents and an artifact.
+/// What an object is: the instruction names documents, an artifact and, for identification, a
+/// plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Document,
     Artifact,
+    /// An identification plan (`diag_ir::plan`).
+    Plan,
 }
 
 impl Kind {
@@ -84,6 +90,7 @@ impl Kind {
         match self {
             Kind::Document => "document",
             Kind::Artifact => "artifact",
+            Kind::Plan => "plan",
         }
     }
 
@@ -92,6 +99,7 @@ impl Kind {
         match self {
             Kind::Document => "documents",
             Kind::Artifact => "artifacts",
+            Kind::Plan => "plans",
         }
     }
 }
@@ -102,6 +110,24 @@ pub struct Fetched {
     pub kind: Kind,
     pub path: PathBuf,
     pub length: u64,
+}
+
+/// An identification job's plan and the documents it lists, each as bytes that hashed to the hash
+/// that names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanObjects {
+    pub plan: Vec<u8>,
+    /// The documents in the order [`IdentificationPlan::document_hashes`] gives; none when the
+    /// plan's bytes do not decode, which whoever loads the plan reports.
+    pub documents: Vec<([u8; 32], Vec<u8>)>,
+}
+
+/// The plan hash of an identification instruction.
+fn identification_plan(instruction: &JobInstruction) -> Option<&[u8; 32]> {
+    instruction
+        .plan_hash
+        .as_ref()
+        .filter(|_| instruction.kind == JobKind::Identify)
 }
 
 /// Why an attempt gave no object. The class is the variant; no text holds a URL, a token, a
@@ -226,7 +252,7 @@ struct Limits {
 impl Limits {
     fn of(self, kind: Kind) -> u64 {
         match kind {
-            Kind::Document => self.document,
+            Kind::Document | Kind::Plan => self.document,
             Kind::Artifact => self.artifact,
         }
     }
@@ -237,6 +263,9 @@ impl Limits {
 struct State {
     /// The token, held only while a call has work; dropped at its end and by a 401.
     holder: Holder,
+    /// The documents the plan of the call in progress lists, which are named as the
+    /// instruction's own are; empty outside [`Fetcher::plan_objects`] and after it.
+    planned: HashSet<[u8; 32]>,
     /// Digest mismatches in a row, per object.
     mismatches: HashMap<(Kind, [u8; 32]), u8>,
     /// A cached file that failed its check is warned about once per kind.
@@ -318,6 +347,7 @@ impl Fetcher {
             },
             state: Mutex::new(State {
                 holder: Holder::new("fetch"),
+                planned: HashSet::new(),
                 mismatches: HashMap::new(),
                 warned: HashSet::new(),
             }),
@@ -331,6 +361,15 @@ impl Fetcher {
         self
     }
 
+    /// The lock, with no token and no plan's documents left from an earlier call (one that was
+    /// dropped left them).
+    async fn begin_call(&self) -> MutexGuard<'_, State> {
+        let mut state = self.state.lock().await;
+        state.holder.clear();
+        state.planned.clear();
+        state
+    }
+
     /// One attempt to have the object `digest` of `kind` in the cache. Only a digest the
     /// instruction names is fetched.
     pub async fn fetch(
@@ -341,8 +380,7 @@ impl Fetcher {
     ) -> Result<Fetched, FetchError> {
         #[cfg(test)]
         let _gate = tests::gate();
-        let mut state = self.state.lock().await;
-        state.holder.clear();
+        let mut state = self.begin_call().await;
         let got = self
             .attempt(&mut state, instruction, kind, digest, false)
             .await;
@@ -362,8 +400,7 @@ impl Fetcher {
     ) -> Result<Fetched, FetchError> {
         #[cfg(test)]
         let _gate = tests::gate();
-        let mut state = self.state.lock().await;
-        state.holder.clear();
+        let mut state = self.begin_call().await;
         let got = self
             .retrying(&mut state, instruction, kind, digest, attempts, false)
             .await;
@@ -371,8 +408,10 @@ impl Fetcher {
         got.map(|(object, _)| object)
     }
 
-    /// Every document the instruction names, then its artifact, each as [`Fetcher::fetch_retrying`]
-    /// with `attempts`; the first object that fails ends it. The order is the instruction's.
+    /// Every document the instruction names, then its artifact, then an identification
+    /// instruction's plan and the documents the plan lists, each as [`Fetcher::fetch_retrying`]
+    /// with `attempts`; the first object that fails ends it. The order is the instruction's, then
+    /// the plan's.
     pub async fn fetch_all(
         &self,
         instruction: &VerifiedInstruction,
@@ -391,8 +430,7 @@ impl Fetcher {
             );
         #[cfg(test)]
         let _gate = tests::gate();
-        let mut state = self.state.lock().await;
-        state.holder.clear();
+        let mut state = self.begin_call().await;
         let mut fetched = Vec::new();
         let mut outcome = Ok(());
         for (kind, digest) in wanted {
@@ -405,6 +443,15 @@ impl Fetcher {
                     outcome = Err(error);
                     break;
                 }
+            }
+        }
+        if outcome.is_ok() && identification_plan(named).is_some() {
+            match self
+                .plan_objects(&mut state, instruction, attempts, false)
+                .await
+            {
+                Ok((objects, _)) => fetched.extend(objects),
+                Err(error) => outcome = Err(error),
             }
         }
         state.holder.clear();
@@ -423,8 +470,7 @@ impl Fetcher {
     ) -> Result<Vec<u8>, FetchError> {
         #[cfg(test)]
         let _gate = tests::gate();
-        let mut state = self.state.lock().await;
-        state.holder.clear();
+        let mut state = self.begin_call().await;
         let got = self
             .retrying(
                 &mut state,
@@ -437,6 +483,62 @@ impl Fetcher {
             .await;
         state.holder.clear();
         got.map(|(_, bytes)| bytes)
+    }
+
+    /// The plan of an identification instruction and the documents it lists, fetched when the
+    /// cache lacks them: only bytes that hashed to the instruction's plan hash and, for a
+    /// document, to the hash the plan lists it by.
+    pub async fn read_plan(
+        &self,
+        instruction: &VerifiedInstruction,
+        attempts: u32,
+    ) -> Result<PlanObjects, FetchError> {
+        #[cfg(test)]
+        let _gate = tests::gate();
+        let mut state = self.begin_call().await;
+        let got = self
+            .plan_objects(&mut state, instruction, attempts, true)
+            .await;
+        state.holder.clear();
+        got.map(|(_, objects)| objects)
+    }
+
+    /// The plan, then each document it lists; the documents' bytes are kept only with `keep`.
+    async fn plan_objects(
+        &self,
+        state: &mut State,
+        instruction: &VerifiedInstruction,
+        attempts: u32,
+        keep: bool,
+    ) -> Result<(Vec<Fetched>, PlanObjects), FetchError> {
+        let hash = *identification_plan(instruction.instruction()).ok_or(FetchError::NotNamed)?;
+        let (object, plan) = self
+            .retrying(state, instruction, Kind::Plan, &hash, attempts, true)
+            .await?;
+        // The bytes hashed to the signed plan hash, so the documents they list are named by the
+        // instruction. Bytes that do not decode list none: the plan's loader says why.
+        let (plan, listed) = tokio::task::spawn_blocking(move || {
+            let listed = IdentificationPlan::decode(&plan)
+                .map(|decoded| decoded.document_hashes())
+                .unwrap_or_default();
+            (plan, listed)
+        })
+        .await
+        .map_err(FetchError::Task)?;
+        state.planned = listed.iter().copied().collect();
+        let mut fetched = vec![object];
+        let mut documents = Vec::new();
+        for digest in listed {
+            let (object, bytes) = self
+                .retrying(state, instruction, Kind::Document, &digest, attempts, keep)
+                .await?;
+            fetched.push(object);
+            if keep {
+                documents.push((digest, bytes));
+            }
+        }
+        state.planned.clear();
+        Ok((fetched, PlanObjects { plan, documents }))
     }
 
     async fn retrying(
@@ -499,8 +601,11 @@ impl Fetcher {
     ) -> Result<(Fetched, Vec<u8>), FetchError> {
         let named = instruction.instruction();
         let is_named = match kind {
-            Kind::Document => named.document_hashes.contains(digest),
+            Kind::Document => {
+                named.document_hashes.contains(digest) || state.planned.contains(digest)
+            }
             Kind::Artifact => named.artifact_hash.as_ref() == Some(digest),
+            Kind::Plan => identification_plan(named) == Some(digest),
         };
         if !is_named {
             return Err(FetchError::NotNamed);

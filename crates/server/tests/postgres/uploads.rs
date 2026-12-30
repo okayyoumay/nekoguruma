@@ -491,6 +491,32 @@ pub(crate) async fn signed_job(
     plan_hash: Option<[u8; 32]>,
     ended: bool,
 ) -> String {
+    let named = Named {
+        kind: JobKind::Acquire,
+        document_hashes,
+        artifact_hash,
+        plan_hash,
+    };
+    signed_job_of(w, agent, generation, named, ended).await
+}
+
+/// The kind of a signed instruction and what it names.
+pub(crate) struct Named {
+    pub(crate) kind: JobKind,
+    pub(crate) document_hashes: Vec<[u8; 32]>,
+    pub(crate) artifact_hash: Option<[u8; 32]>,
+    pub(crate) plan_hash: Option<[u8; 32]>,
+}
+
+/// [`signed_job`] with an instruction of the kind `named` gives. The job's row is an `acquire`
+/// whatever the instruction says: the routes that read the instruction judge it, not the row.
+pub(crate) async fn signed_job_of(
+    w: &World,
+    agent: &str,
+    generation: u64,
+    named: Named,
+    ended: bool,
+) -> String {
     let id: String = sqlx::query_scalar("SELECT gen_random_uuid()::text")
         .fetch_one(&w.pool)
         .await
@@ -501,14 +527,14 @@ pub(crate) async fn signed_job(
         ownership_generation: generation,
         agent_id: AgentId(agent.to_owned()),
         operator_id: "operator".to_owned(),
-        kind: JobKind::Acquire,
+        kind: named.kind,
         confirmation_level: shared_proto::ConfirmationLevel::GracePeriod,
         vci: VciId("vci".to_owned()),
         vin: None,
-        document_hashes,
-        artifact_hash,
-        intended_software_version: artifact_hash.map(|_| b"SW 1.0".to_vec()),
-        plan_hash,
+        intended_software_version: named.artifact_hash.map(|_| b"SW 1.0".to_vec()),
+        document_hashes: named.document_hashes,
+        artifact_hash: named.artifact_hash,
+        plan_hash: named.plan_hash,
         issued_at: 1,
         start_deadline: 2,
     };

@@ -70,7 +70,7 @@ fn a_sweep_that_cannot_remove_an_entry_goes_on() {
 fn the_layout_is_one_directory_per_kind_and_a_tmp_area_all_owner_only() {
     let (_temp, root) = objects();
     let store = ObjectStore::open_in(&root).unwrap();
-    for name in ["documents", "artifacts", "tmp"] {
+    for name in ["documents", "artifacts", "plans", "tmp"] {
         assert!(root.join(name).is_dir(), "{name}");
     }
     let path = put(&store, Kind::Document, b"doc");
@@ -81,7 +81,7 @@ fn the_layout_is_one_directory_per_kind_and_a_tmp_area_all_owner_only() {
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        for name in ["documents", "artifacts", "tmp"] {
+        for name in ["documents", "artifacts", "plans", "tmp"] {
             assert_eq!(mode(&root.join(name)), 0o700, "{name}");
         }
         assert_eq!(mode(&path), 0o600);

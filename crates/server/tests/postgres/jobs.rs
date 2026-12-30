@@ -2671,6 +2671,25 @@ async fn a_document_stored_through_the_route_can_be_named_by_a_job() {
     lab.finish().await;
 }
 
+/// A stored identification plan is no document a job can name (ADR-600).
+#[tokio::test]
+async fn a_stored_plan_is_not_a_document_a_job_names() {
+    let lab = Lab::new().await;
+    let cookie = lab.login("alice").await;
+    let plan = "9".repeat(64);
+    lab.exec(&format!(
+        "INSERT INTO ir_documents (tenant_id, digest, kind, schema_version, storage_key) \
+         SELECT tenant_id, '{plan}', 'identificationPlan', 1, gen_random_uuid()::text \
+         FROM agents LIMIT 1"
+    ))
+    .await;
+    let body = lab.body(&json!({ "irDigests": [plan] }));
+    let r = lab.post(&cookie, "k", &body).await;
+    assert_problem(&r, 422, "a plan");
+    assert_eq!(json(&r)["code"], "DOCUMENT_NOT_STORED");
+    lab.finish().await;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Actuator tests (ADR-558)
 

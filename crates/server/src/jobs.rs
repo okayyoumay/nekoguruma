@@ -763,7 +763,8 @@ enum Outcome {
     /// The request's `startDeadline` is not between 1 minute and 24 hours after the issue time
     /// (ADR-487); nothing was written.
     DeadlineOutOfBounds,
-    /// A named IR document has no `ir_documents` row for the tenant (ADR-501); nothing was
+    /// A named IR document has no `ir_documents` row of an ECU document for the tenant (ADR-501,
+    /// ADR-600); nothing was
     /// written.
     DocumentNotStored,
     /// A named IR document's actuator-test mark disagrees with the kind (ADR-558); nothing was
@@ -1191,7 +1192,8 @@ impl Inner {
             Option<Vec<u8>>,
         ) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM ir_documents \
-                           WHERE tenant_id = $1::uuid AND digest = ANY($2)), \
+                           WHERE tenant_id = $1::uuid AND digest = ANY($2) \
+                               AND kind = 'ecuDocument'), \
                         (SELECT count(*) FROM ir_documents \
                            WHERE tenant_id = $1::uuid AND digest = ANY($2) AND actuator_test), \
                         $3::text IS NULL OR EXISTS (SELECT 1 FROM artifacts \

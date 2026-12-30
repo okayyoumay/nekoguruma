@@ -91,7 +91,7 @@ pub(crate) async fn job_created(
 /// (design 8.2.6, ADR-500).
 ///
 /// `ir_documents` records no importer, so this row is the record of who stored the document. The
-/// detail holds the digest and the size in bytes; the row has no job, agent or VIN. A store that
+/// detail holds the digest, the size in bytes and the row's kind (`ir_documents.kind`, ADR-600); the row has no job, agent or VIN. A store that
 /// finds the document already stored writes none.
 pub(crate) async fn document_stored(
     tx: &mut PgConnection,
@@ -99,16 +99,18 @@ pub(crate) async fn document_stored(
     operator_id: &str,
     digest: &str,
     size: u64,
+    kind: &str,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO audit_log (tenant_id, operator_id, action, detail) \
          VALUES ($1::uuid, $2::uuid, 'documentStored', \
-                 jsonb_build_object('digest', $3::text, 'size', $4::bigint))",
+                 jsonb_build_object('digest', $3::text, 'size', $4::bigint, 'kind', $5::text))",
     )
     .bind(tenant_id)
     .bind(operator_id)
     .bind(digest)
     .bind(i64::try_from(size).unwrap_or(i64::MAX))
+    .bind(kind)
     .execute(tx)
     .await?;
     Ok(())

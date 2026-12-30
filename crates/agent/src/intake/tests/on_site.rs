@@ -26,12 +26,7 @@ impl Clock for ManualClock {
 /// A rig whose device clock stands at `NOW` until the test sets it.
 pub(super) fn rig_on_a_manual_clock(preset: &'static str) -> (Rig, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock(AtomicU64::new(NOW)));
-    let rig = Rig::build(
-        Arc::new(NoPlans),
-        Arc::<ManualClock>::clone(&clock),
-        preset,
-        |_| Vec::new(),
-    );
+    let rig = Rig::build(Arc::<ManualClock>::clone(&clock), preset, |_| Vec::new());
     (rig, clock)
 }
 

@@ -2,20 +2,28 @@
 //! list of what a tenant has stored, `GET /api/v1/documents` (ADR-570; [`list`]). An
 //! operator who may start jobs puts the bytes of one IR document, named by their SHA-256, and the
 //! server keeps it in the object store and in `ir_documents` for the tenant, so that a job can
-//! name it (ADR-454) and the download route can sign it (ADR-497).
+//! name it (ADR-454) and the download route can sign it (ADR-497). With `?kind=identificationPlan`
+//! the bytes are an identification plan (design 8.8.2, ADR-600), whose row is of that kind and
+//! whose named documents are recorded in `identification_plan_documents`.
 //!
 //! A store request is judged in this order, and the first step that applies answers: the request
 //! guard (before routing), the method (405), the session layer (403 for the Origin, 401, 503,
-//! 500), the name (64 lowercase hex digits, else 400), the Content-Type (exactly one
+//! 500), the name (64 lowercase hex digits, else 400), the query (nothing, or one `kind` of
+//! `ecuDocument` or `identificationPlan`, else 400), the Content-Type (exactly one
 //! `application/octet-stream`, else 400), the declared length (over [`MAX_BYTES`], 413), the
 //! caller's permission (the role `worker` with no scope, as job creation needs, else 403), the
 //! concurrent stores (at most [`MAX_CONCURRENT`], else 503 with `Retry-After`), the body (413,
 //! 408 after [`BODY_TIMEOUT`], 400), its hash against the name (400 `DIGEST_MISMATCH`), the
-//! tenant's row (a stored digest answers 200 and nothing more happens), the document (400
-//! `INVALID_IR_DOCUMENT` for what `diag_ir::declaration::load_ecu_document` refuses and for
-//! metadata out of bounds), the object store (503), the store's begin, part and completion, which
+//! tenant's row (a digest stored as the same kind answers 200 and nothing more happens; as the
+//! other kind, 409 `DOCUMENT_KIND_CONFLICT`), the body as its kind (400 `INVALID_IR_DOCUMENT` for
+//! what `diag_ir::declaration::load_ecu_document` refuses and for metadata out of bounds, or for
+//! what `diag_ir::plan::IdentificationPlan::decode` refuses), for a plan the documents it names
+//! (409 `PLAN_DOCUMENTS_MISSING` listing the first of those the tenant holds no ECU document for,
+//! and their number), the object
+//! store (503), the store's begin, part and completion, which
 //! reads the object back (503; the object is deleted when a step after `begin` fails), and the
-//! row's insert with its audit row (201; 200 when a concurrent store won; 500 when the key is
+//! row's insert with its audit row and, for a plan, its document rows (201; 200 or 409 as above
+//! when a concurrent store won; 500 when the key is
 //! held by another table).
 //!
 //! The permission is judged before the body is read, so a refused caller costs no 16 MiB read.
@@ -23,13 +31,19 @@
 //! the store directly: a document is bounded at [`MAX_BYTES`] and the server must parse it
 //! before it keeps it (ADR-500 item 2).
 //!
-//! No transaction is open while the object store is called: the existing-row check, and the
-//! insert with its audit row, are transactions of their own. The key a row names is only ever
+//! The documents a plan names are checked before the object store is called and not again: a row
+//! of `ir_documents` never changes its kind and nothing deletes one.
+//!
+//! No transaction is open while the object store is called: the existing-row check, the check of
+//! a plan's documents, and the insert with its audit row, are transactions of their own. The key a row names is only ever
 //! one this request's `begin` issued, so a failure after the read-back deletes the object, which
 //! no row names yet. The one exception is a commit whose outcome is unknown: the row may exist,
 //! so the object is kept (a later store of the same bytes finds the row, or stores them again).
 //!
-//! Never logged or put in a problem: the body, the digest, an object key or an upload ID.
+//! Never logged or put in a problem: the body, the digest in the path, an object key or an upload
+//! ID. A refused plan's reason, which is logged, may name one of its identifiers or document
+//! hashes (the logged text is cut at [`MAX_LOGGED_REASON`] characters), and the 409 for missing
+//! documents lists their hashes.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -41,6 +55,7 @@ use axum::http::header::{self, HeaderMap};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use diag_ir::declaration::{EcuDocument, load_ecu_document};
+use diag_ir::plan::{IdentificationPlan, PlanError};
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -88,6 +103,8 @@ pub const MAX_TEXT: usize = 256;
 pub const MAX_LIST: usize = 1024;
 /// A refusal reason, or a failure, is logged at most this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
+/// The most characters of a refused plan's reason that are logged; it can quote the body.
+const MAX_LOGGED_REASON: usize = 512;
 
 // ---------------------------------------------------------------------------------------------
 // The document
@@ -102,6 +119,61 @@ struct Meta {
     source_format: String,
     source_digest: String,
     actuator_test: bool,
+}
+
+/// What a row of `ir_documents` holds, as `?kind=` and the column `kind` name it (ADR-600).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DocumentKind {
+    /// The bytes of one ECU variant's IR document.
+    #[default]
+    EcuDocument,
+    /// An identification plan (`diag_ir::plan`).
+    IdentificationPlan,
+}
+
+impl DocumentKind {
+    fn name(self) -> &'static str {
+        match self {
+            DocumentKind::EcuDocument => "ecuDocument",
+            DocumentKind::IdentificationPlan => "identificationPlan",
+        }
+    }
+
+    fn parse(name: &str) -> Option<DocumentKind> {
+        [DocumentKind::EcuDocument, DocumentKind::IdentificationPlan]
+            .into_iter()
+            .find(|kind| kind.name() == name)
+    }
+}
+
+/// What a store request's body was judged to be: what its row, and for a plan its document
+/// rows, hold.
+#[derive(Debug)]
+enum Judged {
+    Ecu(Meta),
+    Plan {
+        schema_version: i32,
+        /// The documents the plan names, each once, as lowercase hex.
+        documents: Vec<String>,
+    },
+}
+
+impl Judged {
+    fn kind(&self) -> DocumentKind {
+        match self {
+            Judged::Ecu(_) => DocumentKind::EcuDocument,
+            Judged::Plan { .. } => DocumentKind::IdentificationPlan,
+        }
+    }
+}
+
+/// Why a body is not what its `kind` says.
+#[derive(Debug, thiserror::Error)]
+enum Invalid {
+    #[error("not an ECU document this server accepts")]
+    Document,
+    #[error("not an identification plan: {0}")]
+    Plan(#[from] PlanError),
 }
 
 /// A character a name shown to an operator may not hold: a control character, or one that changes
@@ -167,8 +239,34 @@ fn meta(document: &EcuDocument<'_>) -> Option<Meta> {
 }
 
 /// The row for a document the loader accepts, or `None` for anything else.
-fn judge(bytes: &[u8]) -> Option<Meta> {
+fn judge_document(bytes: &[u8]) -> Option<Meta> {
     meta(&load_ecu_document(bytes).ok()?)
+}
+
+/// What the body is, read as `kind` says.
+fn judge(kind: DocumentKind, bytes: &[u8]) -> Result<Judged, Invalid> {
+    match kind {
+        DocumentKind::EcuDocument => judge_document(bytes)
+            .map(Judged::Ecu)
+            .ok_or(Invalid::Document),
+        DocumentKind::IdentificationPlan => {
+            let plan = IdentificationPlan::decode(bytes)?;
+            Ok(Judged::Plan {
+                schema_version: i32::try_from(plan.schema_version)
+                    .expect("`decode` accepts only this build's plan version, which fits an i32"),
+                documents: plan.document_hashes().iter().map(|h| hex(h)).collect(),
+            })
+        }
+    }
+}
+
+/// `reason` cut after [`MAX_LOGGED_REASON`] characters, with a mark when it was cut.
+fn bounded_reason(mut reason: String) -> String {
+    if let Some((end, _)) = reason.char_indices().nth(MAX_LOGGED_REASON) {
+        reason.truncate(end);
+        reason.push_str("... (truncated)");
+    }
+    reason
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -194,7 +292,7 @@ struct Inner {
     store: Option<Arc<dyn MultipartStore>>,
     body_timeout: Duration,
     slots: Arc<Semaphore>,
-    gates: [Mutex<Option<Instant>>; 6],
+    gates: [Mutex<Option<Instant>>; 7],
 }
 
 /// Why the route warns; each reason has its own log gate, so a flood of one cannot silence
@@ -213,6 +311,8 @@ enum Warning {
     KeyHeld = 4,
     /// The object of a refused or lost store could not be deleted.
     Cleanup = 5,
+    /// The body of a plan's store is not a plan (400).
+    BadPlan = 6,
 }
 
 impl Documents {
@@ -254,6 +354,34 @@ fn invalid_document() -> Response {
         "INVALID_IR_DOCUMENT",
     )
     .into_response()
+}
+
+fn kind_conflict() -> Response {
+    Problem::with_code(
+        StatusCode::CONFLICT,
+        "The name is stored as another kind of document",
+        "DOCUMENT_KIND_CONFLICT",
+    )
+    .into_response()
+}
+
+fn documents_missing(missing: Vec<String>) -> Response {
+    Problem::with_missing(
+        StatusCode::CONFLICT,
+        "The plan names documents that are not stored",
+        "PLAN_DOCUMENTS_MISSING",
+        missing,
+    )
+    .into_response()
+}
+
+/// The answer for a digest the tenant already holds as `held`, to a request for `asked`.
+fn already_stored(held: DocumentKind, asked: DocumentKind, name: &str) -> Response {
+    if held == asked {
+        stored(StatusCode::OK, name)
+    } else {
+        kind_conflict()
+    }
 }
 
 fn digest_mismatch() -> Response {
@@ -349,34 +477,63 @@ async fn is_unscoped_worker(
     .await
 }
 
-/// Whether the tenant holds a row for the digest.
-async fn has_row(pool: &PgPool, tenant: &str, digest: &str) -> Result<bool, sqlx::Error> {
+/// The kind of the tenant's row for the digest, when it holds one.
+async fn stored_kind(
+    pool: &PgPool,
+    tenant: &str,
+    digest: &str,
+) -> Result<Option<DocumentKind>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     db::statement_timeouts(&mut tx).await?;
-    row_exists(&mut tx, tenant, digest).await
+    row_kind(&mut tx, tenant, digest).await
 }
 
-async fn row_exists(
+async fn row_kind(
     tx: &mut sqlx::PgConnection,
     tenant: &str,
     digest: &str,
-) -> Result<bool, sqlx::Error> {
-    let (found,): (bool,) = sqlx::query_as(
-        "SELECT EXISTS (SELECT 1 FROM ir_documents WHERE tenant_id = $1::uuid AND digest = $2)",
+) -> Result<Option<DocumentKind>, sqlx::Error> {
+    let kind: Option<(String,)> =
+        sqlx::query_as("SELECT kind FROM ir_documents WHERE tenant_id = $1::uuid AND digest = $2")
+            .bind(tenant)
+            .bind(digest)
+            .fetch_optional(tx)
+            .await?;
+    kind.map(|(kind,)| {
+        DocumentKind::parse(&kind).ok_or_else(|| {
+            sqlx::Error::Decode("ir_documents.kind holds a kind this build does not know".into())
+        })
+    })
+    .transpose()
+}
+
+/// Those of `documents` the tenant holds no ECU document for, in the order given.
+async fn missing_documents(
+    pool: &PgPool,
+    tenant: &str,
+    documents: &[String],
+) -> Result<Vec<String>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    db::statement_timeouts(&mut tx).await?;
+    let missing: Vec<(String,)> = sqlx::query_as(
+        "SELECT named.digest FROM unnest($2::text[]) WITH ORDINALITY AS named (digest, position) \
+         WHERE NOT EXISTS (SELECT 1 FROM ir_documents d WHERE d.tenant_id = $1::uuid \
+             AND d.digest = named.digest AND d.kind = 'ecuDocument') \
+         ORDER BY named.position",
     )
     .bind(tenant)
-    .bind(digest)
-    .fetch_one(tx)
+    .bind(documents)
+    .fetch_all(&mut *tx)
     .await?;
-    Ok(found)
+    Ok(missing.into_iter().map(|(digest,)| digest).collect())
 }
 
 /// What the insert came to.
 enum Recorded {
     /// This request's row is committed, with its audit row.
     Won,
-    /// A concurrent store committed the digest's row first; nothing was written.
-    Lost,
+    /// A concurrent store committed the digest's row first, of this kind; nothing was written.
+    Lost(DocumentKind),
     /// The key is held by `artifacts` or `job_objects`; nothing was written.
     KeyHeld,
 }
@@ -394,7 +551,7 @@ impl From<sqlx::Error> for RecordFailure {
     }
 }
 
-/// The row, then its audit row, in one transaction. The insert loses quietly to a row of the same
+/// The row, then a plan's document rows and the audit row, in one transaction. The insert loses quietly to a row of the same
 /// tenant and digest, and does not happen at all when another table already holds the key (the
 /// unique index of `ir_documents` covers its own table only, ADR-500 item 13).
 async fn record(
@@ -403,17 +560,22 @@ async fn record(
     operator: &str,
     digest: &str,
     size: u64,
-    meta: &Meta,
+    judged: &Judged,
     key: &ObjectKey,
 ) -> Result<Recorded, RecordFailure> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
     db::statement_timeouts(&mut tx).await?;
+    let (ecu, schema_version) = match judged {
+        Judged::Ecu(meta) => (Some(meta), meta.schema_version),
+        Judged::Plan { schema_version, .. } => (None, *schema_version),
+    };
     let inserted = sqlx::query(
         "INSERT INTO ir_documents (tenant_id, digest, extension_id, schema_version, variant_name, \
-             part_numbers, sw_versions, source_format, source_digest, storage_key, actuator_test) \
-         SELECT $1::uuid, $2, NULL::text, $3, $4, $5, $6, $7, $8, $9, $10 \
+             part_numbers, sw_versions, source_format, source_digest, storage_key, actuator_test, \
+             kind) \
+         SELECT $1::uuid, $2, NULL::text, $3, $4, $5, $6, $7, $8, $9, $10, $11 \
          WHERE NOT EXISTS (SELECT 1 FROM artifacts WHERE storage_key = $9) \
            AND NOT EXISTS (SELECT 1 FROM job_objects WHERE storage_key = $9) \
            AND NOT EXISTS (SELECT 1 FROM ir_documents WHERE storage_key = $9) \
@@ -421,14 +583,15 @@ async fn record(
     )
     .bind(tenant)
     .bind(digest)
-    .bind(meta.schema_version)
-    .bind(&meta.variant_name)
-    .bind(&meta.part_numbers)
-    .bind(&meta.sw_versions)
-    .bind(&meta.source_format)
-    .bind(&meta.source_digest)
+    .bind(schema_version)
+    .bind(ecu.map(|meta| meta.variant_name.as_str()))
+    .bind(ecu.map_or(&[][..], |meta| meta.part_numbers.as_slice()))
+    .bind(ecu.map_or(&[][..], |meta| meta.sw_versions.as_slice()))
+    .bind(ecu.map(|meta| meta.source_format.as_str()))
+    .bind(ecu.map(|meta| meta.source_digest.as_str()))
     .bind(key.as_str())
-    .bind(meta.actuator_test)
+    .bind(ecu.is_some_and(|meta| meta.actuator_test))
+    .bind(judged.kind().name())
     .execute(&mut *tx)
     .await;
     let inserted = match inserted {
@@ -458,14 +621,32 @@ async fn record(
         if held {
             return Ok(Recorded::KeyHeld);
         }
-        return Ok(if row_exists(&mut tx, tenant, digest).await? {
-            Recorded::Lost
-        } else {
+        return Ok(match row_kind(&mut tx, tenant, digest).await? {
+            Some(kind) => Recorded::Lost(kind),
             // Neither: not reachable; treated as a fault and the object is kept.
-            Recorded::KeyHeld
+            None => Recorded::KeyHeld,
         });
     }
-    audit::document_stored(&mut tx, tenant, operator, digest, size).await?;
+    if let Judged::Plan { documents, .. } = judged {
+        sqlx::query(
+            "INSERT INTO identification_plan_documents (tenant_id, plan_digest, document_digest) \
+             SELECT $1::uuid, $2, unnest($3::text[])",
+        )
+        .bind(tenant)
+        .bind(digest)
+        .bind(documents)
+        .execute(&mut *tx)
+        .await?;
+    }
+    audit::document_stored(
+        &mut tx,
+        tenant,
+        operator,
+        digest,
+        size,
+        judged.kind().name(),
+    )
+    .await?;
     tx.commit().await.map_err(RecordFailure::Commit)?;
     Ok(Recorded::Won)
 }
@@ -473,12 +654,24 @@ async fn record(
 // ---------------------------------------------------------------------------------------------
 // The route
 
+/// The kind a store request's query names: none is an ECU document, else exactly one `kind`.
+/// Nothing is percent-decoded: neither value needs an escape.
+fn store_query(query: Option<&str>) -> Option<DocumentKind> {
+    let mut pairs = cursor::query_pairs(query);
+    match (pairs.next(), pairs.next()) {
+        (None, _) => Some(DocumentKind::default()),
+        (Some(Some(("kind", value))), None) => DocumentKind::parse(value),
+        _ => None,
+    }
+}
+
 /// `PUT /api/v1/documents/{sha256}`: 201 with `{"sha256": ...}` when this request stored the
 /// document, 200 with the same body when the tenant already held it.
 pub async fn store(
     State(docs): State<Documents>,
     Extension(operator): Extension<SessionOperator>,
     path: Result<Path<String>, PathRejection>,
+    RawQuery(query): RawQuery,
     request: Request,
 ) -> Response {
     let inner = &*docs.0;
@@ -492,6 +685,12 @@ pub async fn store(
             "The name must be 64 lowercase hexadecimal digits",
         );
     }
+    let Some(kind) = store_query(query.as_deref()) else {
+        return closed(
+            StatusCode::BAD_REQUEST,
+            "The query may hold one kind, ecuDocument or identificationPlan, and nothing else",
+        );
+    };
     if !is_octet_stream(&parts.headers) {
         return closed(
             StatusCode::BAD_REQUEST,
@@ -557,23 +756,40 @@ pub async fn store(
         return digest_mismatch();
     }
 
-    match has_row(&inner.pool, &operator.tenant_id, &name).await {
-        Ok(true) => return stored(StatusCode::OK, &name),
-        Ok(false) => {}
+    match stored_kind(&inner.pool, &operator.tenant_id, &name).await {
+        Ok(Some(held)) => return already_stored(held, kind, &name),
+        Ok(None) => {}
         Err(error) => return db_failure(inner, who, &error),
     }
 
-    let Ok((bytes, meta)) = tokio::task::spawn_blocking(move || {
-        let meta = judge(&bytes);
-        (bytes, meta)
+    let Ok((bytes, judged)) = tokio::task::spawn_blocking(move || {
+        let judged = judge(kind, &bytes);
+        (bytes, judged)
     })
     .await
     else {
         return internal();
     };
-    let Some(meta) = meta else {
-        return invalid_document();
+    let judged = match judged {
+        Ok(judged) => judged,
+        Err(error @ Invalid::Plan(_)) => {
+            inner.warn(
+                Warning::BadPlan,
+                who,
+                "refused: not an identification plan",
+                &bounded_reason(error.to_string()),
+            );
+            return invalid_document();
+        }
+        Err(Invalid::Document) => return invalid_document(),
     };
+    if let Judged::Plan { documents, .. } = &judged {
+        match missing_documents(&inner.pool, &operator.tenant_id, documents).await {
+            Ok(missing) if missing.is_empty() => {}
+            Ok(missing) => return documents_missing(missing),
+            Err(error) => return db_failure(inner, who, &error),
+        }
+    }
     let size = bytes.len() as u64;
 
     let Some(store) = inner.store.as_deref() else {
@@ -605,7 +821,7 @@ pub async fn store(
         who,
         &name,
         size,
-        &meta,
+        &judged,
         &upload.key,
     )
     .await
@@ -614,10 +830,10 @@ pub async fn store(
             tracing::info!(operator_id = %who, "document stored");
             stored(StatusCode::CREATED, &name)
         }
-        Ok(Recorded::Lost) => {
+        Ok(Recorded::Lost(held)) => {
             // The winner's object is the row's; this request's is in no row.
             discard(inner, store, &upload.key, who).await;
-            stored(StatusCode::OK, &name)
+            already_stored(held, kind, &name)
         }
         Ok(Recorded::KeyHeld) => {
             // The key may be another row's object: it is not deleted.
@@ -646,26 +862,35 @@ pub async fn store(
 // The list
 
 /// The read: `$1` the tenant, `$2` and `$3` the name and digest of the last document of the page
-/// before, both null for the first page, `$4` the most rows. The order and the comparison with
-/// the cursor are byte order, whatever the database's collation.
-const LIST_SQL: &str = "SELECT digest, variant_name, part_numbers, sw_versions, source_format, \
-         actuator_test, schema_version \
+/// before, both null for the first page, `$4` the most rows, `$5` the only kind listed, or null
+/// for all. The order and the comparison with the cursor are byte order, whatever the database's
+/// collation; a plan, which has no variant name, sorts as the empty name, before every document.
+const LIST_SQL: &str = "SELECT digest, kind, variant_name, \
+         CASE WHEN kind = 'ecuDocument' THEN part_numbers END AS part_numbers, \
+         CASE WHEN kind = 'ecuDocument' THEN sw_versions END AS sw_versions, \
+         source_format, \
+         CASE WHEN kind = 'ecuDocument' THEN actuator_test END AS actuator_test, \
+         schema_version \
      FROM ir_documents \
      WHERE tenant_id = $1::uuid \
-       AND ($2::text IS NULL OR (variant_name COLLATE \"C\", digest COLLATE \"C\") > ($2, $3)) \
-     ORDER BY variant_name COLLATE \"C\", digest COLLATE \"C\" \
+       AND ($5::text IS NULL OR kind = $5) \
+       AND ($2::text IS NULL \
+           OR (COALESCE(variant_name, '') COLLATE \"C\", digest COLLATE \"C\") > ($2, $3)) \
+     ORDER BY COALESCE(variant_name, '') COLLATE \"C\", digest COLLATE \"C\" \
      LIMIT $4";
 
-/// A listed document: what its row holds that a caller is shown.
+/// A listed document: what its row holds that a caller is shown. The members that describe an
+/// ECU document are null for a plan.
 #[derive(Debug, sqlx::FromRow, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Summary {
     digest: String,
-    variant_name: String,
-    part_numbers: Vec<String>,
-    sw_versions: Vec<String>,
-    source_format: String,
-    actuator_test: bool,
+    kind: String,
+    variant_name: Option<String>,
+    part_numbers: Option<Vec<String>>,
+    sw_versions: Option<Vec<String>>,
+    source_format: Option<String>,
+    actuator_test: Option<bool>,
     schema_version: i32,
 }
 
@@ -704,6 +929,8 @@ enum QueryError {
     Parameter,
     #[error("limit is not a number from 1 to {MAX_LIMIT}")]
     Limit,
+    #[error("kind is not ecuDocument or identificationPlan")]
+    Kind,
     #[error(transparent)]
     Cursor(#[from] cursor::CursorError),
     #[error("the cursor's values are not ones a row holds")]
@@ -715,23 +942,30 @@ enum QueryError {
 struct PageQuery {
     limit: usize,
     after: Option<Position>,
+    kind: Option<DocumentKind>,
 }
 
-/// The query of a list request: at most one `limit` (1 to [`MAX_LIMIT`], in digits) and at most
-/// one `cursor`, and nothing else. Nothing is percent-decoded: neither value needs an escape.
+/// The query of a list request: at most one `limit` (1 to [`MAX_LIMIT`], in digits), one
+/// `cursor` and one `kind`, and nothing else. Nothing is percent-decoded: no value needs an
+/// escape.
 fn page_query(query: Option<&str>) -> Result<PageQuery, QueryError> {
     let mut limit = None;
     let mut after = None;
+    let mut kind = None;
     for pair in cursor::query_pairs(query) {
         match pair.ok_or(QueryError::Parameter)? {
             ("limit", value) if limit.is_none() => limit = Some(page_limit(value)?),
             ("cursor", value) if after.is_none() => after = Some(Position::parse(value)?),
+            ("kind", value) if kind.is_none() => {
+                kind = Some(DocumentKind::parse(value).ok_or(QueryError::Kind)?);
+            }
             _ => return Err(QueryError::Parameter),
         }
     }
     Ok(PageQuery {
         limit: limit.unwrap_or(DEFAULT_LIMIT),
         after,
+        kind,
     })
 }
 
@@ -762,6 +996,7 @@ async fn read_page(
         .bind(after.map(|p| p.digest.as_str()))
         // At most `MAX_LIMIT + 1`, so it fits.
         .bind(i64::try_from(query.limit + 1).unwrap_or(i64::MAX))
+        .bind(query.kind.map(DocumentKind::name))
         .fetch_all(&mut *tx)
         .await
 }
@@ -772,7 +1007,7 @@ fn page(mut rows: Vec<Summary>, limit: usize) -> serde_json::Value {
     rows.truncate(limit);
     let next = rows.last().filter(|_| more).map(|last| {
         Position {
-            variant_name: last.variant_name.clone(),
+            variant_name: last.variant_name.clone().unwrap_or_default(),
             digest: last.digest.clone(),
         }
         .cursor()
@@ -802,8 +1037,8 @@ pub async fn list(
             tracing::debug!(error = %error, "a document list's query is refused");
             return problem(
                 StatusCode::BAD_REQUEST,
-                "The query may hold one limit from 1 to 200 and one cursor of an earlier page, \
-                 and nothing else",
+                "The query may hold one limit from 1 to 200, one cursor of an earlier page and \
+                 one kind, and nothing else",
             );
         }
     };
@@ -857,6 +1092,17 @@ mod tests {
         encode_ecu_document(&document)
     }
 
+    #[test]
+    fn a_logged_reason_is_cut_and_says_so() {
+        let short = "a".repeat(MAX_LOGGED_REASON);
+        assert_eq!(bounded_reason(short.clone()), short);
+        // Cut between characters, not inside one.
+        let long = "\u{e9}".repeat(100_000);
+        let cut = bounded_reason(long);
+        assert!(cut.ends_with("(truncated)"), "{cut}");
+        assert!(cut.chars().count() < MAX_LOGGED_REASON + 20);
+    }
+
     fn document(variant: EcuVariantT) -> Vec<u8> {
         encoded("odx", &"ab".repeat(32), variant)
     }
@@ -868,7 +1114,7 @@ mod tests {
     }
 
     fn judged(variant: EcuVariantT) -> Option<Meta> {
-        judge(&document(variant))
+        judge_document(&document(variant))
     }
 
     // R12
@@ -950,9 +1196,9 @@ mod tests {
 
         // The header strings of the document.
         let bytes = encoded("od\0x", "", named("Engine"));
-        assert!(judge(&bytes).is_none());
+        assert!(judge_document(&bytes).is_none());
         let bytes = encoded("odx", &"d".repeat(MAX_TEXT + 1), named("Engine"));
-        assert!(judge(&bytes).is_none());
+        assert!(judge_document(&bytes).is_none());
     }
 
     #[test]

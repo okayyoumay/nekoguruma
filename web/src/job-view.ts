@@ -9,6 +9,7 @@ import {
   type JobState,
   type Refusal,
 } from './api.ts';
+import './comm-logs.ts';
 import './on-site-approval.ts';
 import { Poller } from './poller.ts';
 import { decodeResult, type DecodedValue } from './result.ts';
@@ -70,8 +71,9 @@ interface Result {
 /**
  * One job (design 9.6): its state, read every two seconds until the server changes it no more
  * (see `Poller`), a button that asks to cancel it, Approve and Refuse while it waits for on-site
- * approval (`ngr-on-site-approval`), and the result and work records (`ngr-work-records`) of a
- * completed job of a kind that has a dataset. Everything the server sends
+ * approval (`ngr-on-site-approval`), the communication logs of a job that has ended
+ * (`ngr-comm-logs`), and the result and work records (`ngr-work-records`) of a completed job of a
+ * kind that has a dataset. Everything the server sends
  * is put into the page as text. Fires `ngr-signed-out` when the server answers that there is no
  * session. With `takefocus` the heading has the focus when the view appears.
  */
@@ -137,7 +139,7 @@ class NgrJobView extends LitElement {
 
   declare jobId: string;
   declare takeFocus: boolean;
-  /** Whether the operator holds the role `worker`, for the work records' create form. */
+  /** Whether the operator holds the role `worker`, to create work records and request logs. */
   declare mayWrite: boolean;
   declare private current: Job | null;
   /** When the job was last read. */
@@ -441,6 +443,13 @@ class NgrJobView extends LitElement {
         : ''}
       <p class="error" role="alert">${this.cancelMessage}</p>
       ${job === null ? '' : this.cancelButton(job)} ${this.resultSection()}
+      ${job !== null && ENDED.has(job.state)
+        ? html`<ngr-comm-logs
+            .jobId=${this.jobId}
+            .mayRequest=${this.mayWrite}
+            @ngr-signed-out=${this.signedOut}
+          ></ngr-comm-logs>`
+        : ''}
       ${job?.state === 'completed' && job.kind !== 'identify'
         ? html`<ngr-work-records
             .jobId=${this.jobId}

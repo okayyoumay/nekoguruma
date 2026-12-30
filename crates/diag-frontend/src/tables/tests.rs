@@ -2096,6 +2096,29 @@ fn services_one_call_cannot_tell_apart_are_rejected() {
 }
 
 #[test]
+fn routine_control_services_need_constants_of_their_own() {
+    let (files, _) = with_fields(
+        &[
+            // Named unlike any other request, so only the constants can clash.
+            "request:again,kind,,,uint,8,,,,,,0x01",
+            "request:again,id,,,uint,16,,,,,,0xFF00",
+            "request:own,kind,,,uint,8,,,,,,0x03",
+            "request:own,id,,,uint,16,,,,,,0xFF00",
+            "request:twin,a,,,uint,8,,,,,,0x03",
+            "request:twin,b,,,uint,16,,,,,,0xFF00",
+        ],
+        &[",again,0x31", ",own,0x31", ",twin,0x31"],
+    );
+    assert_eq!(
+        resolved(files),
+        vec![
+            at(Duplicate, "services.csv", Some(10), Some("name")),
+            at(Duplicate, "services.csv", Some(12), Some("name")),
+        ]
+    );
+}
+
+#[test]
 fn field_rules_report_each_cell_once_and_follow_the_ir() {
     const L: &str = "layout:watchdogReset";
     let rows = [
@@ -2187,6 +2210,8 @@ fn constants_are_compared_by_value_across_services() {
             at(Duplicate, "services.csv", Some(10), Some("name")),
             // The same request fields as the generated vin.write.
             at(Duplicate, "services.csv", Some(13), Some("name")),
+            // The same constants as the generated eraseMemory.start (ADR-605).
+            at(Duplicate, "services.csv", Some(14), Some("name")),
         ]
     );
 }

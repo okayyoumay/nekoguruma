@@ -530,6 +530,9 @@ The signature with which the server shows an agent that an answer came from the 
 **Session token** (design 6.4, 14.4, ADR-466)  
 The bearer token that `POST /api/v1/agent/session` gives an agent in exchange for a valid **Connection proof**: 32 random bytes, kept by the server only as a SHA-256 and in its memory, valid 300 seconds and reported as a relative time because the device clock is untrusted. The agent sends it as `Authorization: Bearer` on the upgrade of the **Control channel**. It is not the worker's **Bearer Token** (a different mechanism on a different link).
 
+**Settling NRC** (ADR-605)  
+A negative response code that the definition lists for one IO control item (`released_nrcs` of `io_controls.csv`) or routine (`stopped_nrcs` of `routines.csv`) as showing, like a positive response to returnControlToECU or stopRoutine, that the output is returned or the routine is not running. The declaration part carries the list on that service (`Service.settling_nrcs`).
+
 **Signal** (time series)  
 One decoded value recorded over time during monitoring or acquisition, such as engine speed or coolant temperature. Signals are not stored directly: the stored original is the *record*, one response received from the vehicle with its monotonic timestamp and source, and signals are decoded from records with the IR's decode plans (design 4.3, 8.2.2; ADR-236). Not to be confused with a J2534 channel (a communication path opened with `PassThruConnect`).
 

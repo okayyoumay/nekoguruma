@@ -7,7 +7,7 @@ mod layouts;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::error::{ErrorCode, Errors};
-use super::resolve::Definition;
+use super::resolve::{Definition, VariantRows};
 use super::rows::*;
 use super::{Tables, values};
 
@@ -802,6 +802,54 @@ impl<'a> Checker<'a> {
                     );
                 }
             }
+            self.routine_prefixes(variant, &requests, &mut reported);
+        }
+    }
+
+    /// Two RoutineControl services of one variant with the same constant request prefix, which
+    /// the IR loader refuses (ADR-605): a `services.csv` row with SID 0x31 against a
+    /// `routines.csv` service or an earlier row. The later `services.csv` row is reported.
+    fn routine_prefixes(
+        &mut self,
+        variant: &VariantRows,
+        requests: &HashMap<&Container, Vec<&FieldRow>>,
+        reported: &mut HashSet<Line>,
+    ) {
+        let t = self.t;
+        let mut prefixes: HashSet<Vec<u8>> = HashSet::new();
+        for &i in &variant.routines {
+            let r = &t.routines[i];
+            let [high, low] = r.rid.to_be_bytes();
+            for (on, sub) in [(r.start, 0x01), (r.stop, 0x02), (r.results, 0x03)] {
+                if on {
+                    prefixes.insert(vec![sub, high, low]);
+                }
+            }
+        }
+        for &i in &variant.services {
+            let s = &t.services[i];
+            if s.sid != 0x31 {
+                continue;
+            }
+            // A broken constant is reported by its own rule, so no clash is made up from it.
+            let prefix: Option<Vec<Vec<u8>>> = requests
+                .get(&Container::Request(s.name.clone()))
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f.constant.as_deref().map(|c| constant_bytes(f, c)))
+                .collect();
+            if let Some(prefix) = prefix
+                && !prefixes.insert(prefix.concat())
+                && reported.insert(s.line)
+            {
+                self.error(
+                    ErrorCode::Duplicate,
+                    "services.csv",
+                    s.line,
+                    "name",
+                    "another RoutineControl service of the variant sends the same constants".into(),
+                );
+            }
         }
     }
 }
@@ -834,6 +882,20 @@ pub(crate) fn constant_value(f: &FieldRow, value: &str) -> Option<Constant> {
             (bytes.len() as u64 * 8 == u64::from(bits)).then_some(Constant::Bytes(bytes))
         }
         _ => None,
+    }
+}
+
+/// A constant's bytes as a request carries them, big-endian (5.3), or `None` if it breaks a
+/// constant rule.
+pub(crate) fn constant_bytes(f: &FieldRow, value: &str) -> Option<Vec<u8>> {
+    match constant_value(f, value)? {
+        Constant::Integer(v) => {
+            let width = usize::try_from(f.bits? / 8).ok()?;
+            v.to_be_bytes()
+                .get(8usize.checked_sub(width)?..)
+                .map(<[u8]>::to_vec)
+        }
+        Constant::Bytes(bytes) => Some(bytes),
     }
 }
 

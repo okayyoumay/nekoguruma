@@ -25,7 +25,7 @@ use crate::tables::rows::{
     Timing,
 };
 use crate::tables::{
-    Constant, Definition, Generated, IoControl, ServiceName, constant_value, values,
+    Constant, Definition, Generated, IoControl, ServiceName, constant_bytes, constant_value, values,
 };
 
 /// The services, layouts and variant patterns of one variant's document.
@@ -89,6 +89,8 @@ struct ServiceSpec<'a> {
     mask_of: Option<usize>,
     /// `Service.control_time_limit_millis`.
     control_time_limit: u32,
+    /// `Service.settling_nrcs`: those of a returnControl or a stop service.
+    settling_nrcs: &'a [u8],
 }
 
 impl<'a> Index<'a> {
@@ -397,6 +399,7 @@ impl<'a> Index<'a> {
                 shift: 0,
                 mask_of: None,
                 control_time_limit: 0,
+                settling_nrcs: &[],
                 sid: s.sid,
                 session: s.session,
                 security: s.security,
@@ -421,6 +424,7 @@ impl<'a> Index<'a> {
                     shift: 0,
                     mask_of: None,
                     control_time_limit: 0,
+                    settling_nrcs: &[],
                     sid: 0x22,
                     session: d.read_session,
                     security: d.read_security,
@@ -437,6 +441,7 @@ impl<'a> Index<'a> {
                     shift: 0,
                     mask_of: None,
                     control_time_limit: 0,
+                    settling_nrcs: &[],
                     sid: 0x2E,
                     session: d.write_session,
                     security: d.write_security,
@@ -475,6 +480,11 @@ impl<'a> Index<'a> {
                     shift: 0,
                     mask_of: None,
                     control_time_limit: 0,
+                    settling_nrcs: if part == RoutinePart::Stop {
+                        &r.stopped_nrcs
+                    } else {
+                        &[]
+                    },
                     sid: 0x31,
                     session: r.session,
                     security: r.security,
@@ -525,6 +535,11 @@ impl<'a> Index<'a> {
                 shift: 1,
                 mask_of: Some(row),
                 control_time_limit: if takes_control { item.time_limit_ms } else { 0 },
+                settling_nrcs: if takes_control {
+                    &[]
+                } else {
+                    &item.released_nrcs
+                },
             });
         }
     }
@@ -587,7 +602,9 @@ impl<'a> Index<'a> {
             {
                 let f = &self.definition.tables.fields[i];
                 match f.constant.as_deref() {
-                    Some(value) => prefix.extend(constant_bytes(f, value)),
+                    Some(value) => {
+                        prefix.extend(constant_bytes(f, value).expect("a valid constant"));
+                    }
                     None => fields.push(self.field(i, spec.shift)),
                 }
             }
@@ -636,6 +653,8 @@ impl<'a> Index<'a> {
         service.p2_millis = spec.timing.p2_ms;
         service.p2_star_millis = spec.timing.p2_star_ms;
         service.control_time_limit_millis = spec.control_time_limit;
+        service.settling_nrcs =
+            (!spec.settling_nrcs.is_empty()).then(|| spec.settling_nrcs.to_vec());
         service
     }
 
@@ -904,17 +923,6 @@ fn short_name(service: &ServiceName) -> String {
     match service.generated {
         None => service.name.clone(),
         Some(generated) => format!("{}.{}", service.name, generated.suffix()),
-    }
-}
-
-/// A constant's bytes, big-endian (5.3).
-fn constant_bytes(f: &FieldRow, value: &str) -> Vec<u8> {
-    match constant_value(f, value).expect("a valid constant") {
-        Constant::Integer(v) => {
-            let width = (f.bits.expect("a constant has a width") / 8) as usize;
-            v.to_be_bytes()[8 - width..].to_vec()
-        }
-        Constant::Bytes(bytes) => bytes,
     }
 }
 

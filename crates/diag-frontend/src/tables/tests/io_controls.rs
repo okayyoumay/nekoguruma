@@ -127,6 +127,52 @@ fn an_item_states_its_controls_session_and_time_limit() {
 }
 
 #[test]
+fn the_nrcs_that_settle_a_control_or_a_stop_are_not_transient() {
+    let header = format!("{HEADER},released_nrcs");
+    for (list, accepted) in [
+        ("", true),
+        ("0x31;0x33", true),
+        ("0x21", false),
+        ("0x31;0x78", false),
+        ("120", false),
+        ("0", false),
+        ("0x31;0x31", false),
+    ] {
+        let row = format!(",coolingFan,freeze,0x03,,1000,{list}");
+        let expected = if accepted {
+            vec![]
+        } else {
+            vec![cell(BadValue, 2, "released_nrcs")]
+        };
+        assert_eq!(
+            table_errors("io_controls.csv", &header, &[&row]),
+            expected,
+            "{list}"
+        );
+    }
+    let header = "name,rid,start,stop,stopped_nrcs";
+    for (row, accepted) in [
+        ("lamp,0x0601,yes,yes,0x24;0x33", true),
+        ("lamp,0x0601,yes,no,", true),
+        ("lamp,0x0601,yes,yes,0x21", false),
+        ("lamp,0x0601,yes,yes,0x78", false),
+        // A routine with no stop has nothing for the list to settle.
+        ("lamp,0x0601,yes,no,0x24", false),
+    ] {
+        let expected = if accepted {
+            vec![]
+        } else {
+            vec![cell(BadValue, 2, "stopped_nrcs")]
+        };
+        assert_eq!(
+            table_errors("routines.csv", header, &[row]),
+            expected,
+            "{row}"
+        );
+    }
+}
+
+#[test]
 fn services_csv_does_not_declare_an_io_control() {
     assert_eq!(
         table_errors("services.csv", "name,sid", &["ioControl,0x2F"]),

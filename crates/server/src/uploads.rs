@@ -1193,6 +1193,8 @@ pub(crate) enum StoredInstruction {
     NoJob,
     /// The stored instruction does not decode.
     Undecodable,
+    /// The job's VIN was deleted, and its instruction with it (ADR-604).
+    Redacted,
     Instruction(Box<JobInstruction>),
 }
 
@@ -1204,7 +1206,7 @@ pub(crate) async fn stored_instruction(
     job: &str,
     agent: &str,
 ) -> Result<StoredInstruction, sqlx::Error> {
-    let signed: Option<(Vec<u8>,)> = sqlx::query_as(
+    let signed: Option<(Option<Vec<u8>>,)> = sqlx::query_as(
         "SELECT signed_job FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid \
          AND agent_id = $3::uuid",
     )
@@ -1215,6 +1217,9 @@ pub(crate) async fn stored_instruction(
     .await?;
     let Some((signed,)) = signed else {
         return Ok(StoredInstruction::NoJob);
+    };
+    let Some(signed) = signed else {
+        return Ok(StoredInstruction::Redacted);
     };
     Ok(
         decode_instruction(&signed).map_or(StoredInstruction::Undecodable, |i| {
@@ -1241,7 +1246,7 @@ async fn lookup_job(
     let mut tx = pool.begin().await?;
     db::statement_timeouts(&mut tx).await?;
     let instruction = match stored_instruction(&mut tx, tenant, &declared.job_id, agent).await? {
-        StoredInstruction::NoJob => return Ok(JobLookup::NoJob),
+        StoredInstruction::NoJob | StoredInstruction::Redacted => return Ok(JobLookup::NoJob),
         StoredInstruction::Undecodable => return Ok(JobLookup::Undecodable),
         StoredInstruction::Instruction(instruction) => instruction,
     };

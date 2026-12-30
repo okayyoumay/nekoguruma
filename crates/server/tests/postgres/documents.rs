@@ -98,7 +98,7 @@ pub(crate) fn document_of(total: usize) -> Vec<u8> {
 // The lab
 
 pub(crate) struct Operator {
-    id: String,
+    pub(crate) id: String,
     tenant: String,
     pub(crate) cookie: String,
 }

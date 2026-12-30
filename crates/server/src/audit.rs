@@ -16,6 +16,8 @@
 
 use sqlx::PgConnection;
 
+use crate::db;
+
 use crate::jobs::JobError;
 
 /// The columns that a CTE named `ended`, the job update of a statement that ends jobs, returns
@@ -175,6 +177,54 @@ pub(crate) async fn retention_setting_changed(
     .bind(change.months)
     .bind(i64::try_from(change.jobs).unwrap_or(i64::MAX))
     .bind(i64::try_from(change.datasets).unwrap_or(i64::MAX))
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// Writes the `vinDeletionRequested` row of a VIN deletion request made in this transaction
+/// (design 4.3, ADR-604). It is not of one job and holds no VIN-derived value.
+pub(crate) async fn vin_deletion_requested(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    operator_id: &str,
+    request_id: &str,
+    jobs: u64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, operator_id, action, detail) \
+         VALUES ($1::uuid, $2::uuid, 'vinDeletionRequested', \
+                 jsonb_build_object('requestId', $3::text, 'jobs', $4::bigint))",
+    )
+    .bind(tenant_id)
+    .bind(operator_id)
+    .bind(request_id)
+    .bind(i64::try_from(jobs).unwrap_or(i64::MAX))
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// Writes the `vinDeletionCompleted` row of the request that this transaction completes (design
+/// 4.3, ADR-604): the requester, the request's ID and time and the counts, all read from the
+/// request's row. It is not of one job and holds no VIN-derived value.
+pub(crate) async fn vin_deletion_completed(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    request_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(concat!(
+        "INSERT INTO audit_log (tenant_id, operator_id, action, detail) \
+         SELECT tenant_id, requested_by, 'vinDeletionCompleted', \
+             jsonb_build_object('requestId', id, 'requestedAt', ",
+        db::utc_micros!("requested_at"),
+        ", 'jobsRedacted', jobs_redacted, 'eventsDeleted', events_deleted, \
+             'objectsRemoved', objects_removed, 'datasetsRemoved', datasets_removed, \
+             'auditRowsRedacted', audit_rows_redacted, 'locksRemoved', locks_removed) \
+         FROM vin_deletion_requests WHERE tenant_id = $1::uuid AND id = $2::uuid"
+    ))
+    .bind(tenant_id)
+    .bind(request_id)
     .execute(tx)
     .await?;
     Ok(())

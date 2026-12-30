@@ -103,7 +103,7 @@ pub const GRACE_DELIVERY_MARGIN_SECS: i64 = 10;
 const LOG_EVERY: Duration = Duration::from_secs(60);
 /// The job instruction layout this route writes, and the ownership generation of a new job
 /// (ADR-229).
-const FIRST_GENERATION: u64 = 1;
+pub(crate) const FIRST_GENERATION: u64 = 1;
 /// The domain tag at the start of a request's hash.
 const HASH_TAG: &[u8] = b"ngr-job-request-v1";
 

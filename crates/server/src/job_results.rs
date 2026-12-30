@@ -160,6 +160,8 @@ async fn lookup(
     let generation = match stored_instruction(&mut tx, tenant, job_id, &job.agent_id).await? {
         StoredInstruction::NoJob => return Ok(Found::NoSuchJob),
         StoredInstruction::Undecodable => return Ok(Found::Undecodable),
+        // The result was removed with the VIN.
+        StoredInstruction::Redacted => return Ok(Found::NoResult),
         StoredInstruction::Instruction(instruction) => instruction.ownership_generation,
     };
     let result = finished_result(&mut tx, tenant, job_id, generation).await?;

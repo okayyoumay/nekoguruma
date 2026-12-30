@@ -51,7 +51,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::watch;
 
 use crate::audit;
-use crate::dataset_retention;
+use crate::dataset_retention::{self, RemovedDatasets};
 use crate::db::{failure, statement_timeouts};
 use crate::health::may_log;
 use crate::retention_pass::{self, Gate, LOG_EVERY, Settings};
@@ -276,77 +276,119 @@ async fn job_batch(
     if jobs.is_empty() {
         return Ok(None);
     }
-    let abandoned = sqlx::query(ABANDONED_SQL)
-        .bind(tenant)
-        .bind(&jobs)
-        .bind(UNFINISHED_AGE.as_secs_f64())
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    // A statement of its own, after the jobs are locked: a begin holds its job's row shared, so no
-    // kept job gets another upload before the commit.
-    let kept: Vec<String> = sqlx::query_scalar(KEPT_SQL)
-        .bind(tenant)
-        .bind(&jobs)
-        .fetch_all(&mut *tx)
-        .await?;
-    if kept.is_empty() {
+    let Some(removed) = remove_job_details(&mut tx, tenant, &jobs).await? else {
         return Ok(next);
-    }
-    let datasets: Vec<String> = sqlx::query_scalar(DATASETS_SQL)
-        .bind(tenant)
-        .bind(&kept)
-        .fetch_all(&mut *tx)
-        .await?;
-    let objects = changed(&mut tx, OBJECTS_SQL, tenant, &kept).await?
-        + i64::try_from(abandoned).unwrap_or(i64::MAX);
-    let comm_log_requests = changed(&mut tx, REQUESTS_SQL, tenant, &kept).await?;
-    // Apart from the statement that marks: each writes the jobs' rows.
-    let datasets = dataset_retention::remove_datasets(&mut tx, tenant, &datasets).await?;
-    type Removed = (i64, i64, Option<String>, Option<String>);
-    let (events, failure_details, oldest, newest): Removed = sqlx::query_as(REMOVE_SQL)
-        .bind(tenant)
-        .bind(&kept)
-        .fetch_one(&mut *tx)
-        .await?;
+    };
+    let datasets = &removed.datasets;
     let removed_something = [
-        events,
-        failure_details,
-        objects,
-        comm_log_requests,
+        removed.events,
+        removed.failure_details,
+        removed.objects,
+        removed.comm_log_requests,
         datasets.datasets,
     ]
     .iter()
     .any(|&n| n > 0);
-    if let (Some(oldest), Some(newest)) = (oldest, newest)
+    if let (Some(oldest), Some(newest)) = (&removed.oldest, &removed.newest)
         && removed_something
     {
         audit::retention_job_details_removed(
             &mut tx,
             tenant,
             &audit::JobDetailsRemoval {
-                events,
+                events: removed.events,
                 events_without_job: 0,
-                failure_details,
-                objects,
-                comm_log_requests,
+                failure_details: removed.failure_details,
+                objects: removed.objects,
+                comm_log_requests: removed.comm_log_requests,
                 datasets: datasets.datasets,
                 work_records: datasets.work_records,
                 annotations: datasets.annotations,
-                oldest_retain_until: &oldest,
-                newest_retain_until: &newest,
+                oldest_retain_until: oldest,
+                newest_retain_until: newest,
             },
         )
         .await?;
     }
     tx.commit().await?;
-    report.jobs += kept.len() as u64;
-    report.events += counted(events);
-    report.failure_details += counted(failure_details);
-    report.objects += counted(objects);
-    report.comm_log_requests += counted(comm_log_requests);
+    report.jobs += removed.jobs;
+    report.events += counted(removed.events);
+    report.failure_details += counted(removed.failure_details);
+    report.objects += counted(removed.objects);
+    report.comm_log_requests += counted(removed.comm_log_requests);
     report.datasets += counted(datasets.datasets);
     Ok(next)
+}
+
+/// What [`remove_job_details`] removed.
+pub(crate) struct RemovedDetails {
+    /// The jobs it removed the details of and marked.
+    pub(crate) jobs: u64,
+    pub(crate) events: i64,
+    pub(crate) failure_details: i64,
+    /// The uploads handed to the sweep.
+    pub(crate) objects: i64,
+    pub(crate) comm_log_requests: i64,
+    pub(crate) datasets: RemovedDatasets,
+    /// The first and last retention date of the marked jobs that have one.
+    oldest: Option<String>,
+    newest: Option<String>,
+}
+
+/// Removes what the server holds of the ended jobs `jobs` of `tenant` (their events, failure
+/// detail, stored objects, log requests and procedure datasets) and marks them with
+/// `details_removed_at`; the objects go to the sweep. This transaction holds the jobs' rows. A job
+/// with an upload that may still finish is left as it is; `None` says every job was left, and
+/// then the transaction is to be dropped. The retention pass and the VIN deletion
+/// ([`crate::vin_deletion`]) both remove a job's details with it.
+pub(crate) async fn remove_job_details(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: &str,
+    jobs: &[String],
+) -> Result<Option<RemovedDetails>, sqlx::Error> {
+    let abandoned = sqlx::query(ABANDONED_SQL)
+        .bind(tenant)
+        .bind(jobs)
+        .bind(UNFINISHED_AGE.as_secs_f64())
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    // A statement of its own, after the jobs are locked: a begin holds its job's row shared, so no
+    // kept job gets another upload before the commit.
+    let kept: Vec<String> = sqlx::query_scalar(KEPT_SQL)
+        .bind(tenant)
+        .bind(jobs)
+        .fetch_all(&mut **tx)
+        .await?;
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    let datasets: Vec<String> = sqlx::query_scalar(DATASETS_SQL)
+        .bind(tenant)
+        .bind(&kept)
+        .fetch_all(&mut **tx)
+        .await?;
+    let objects = changed(tx, OBJECTS_SQL, tenant, &kept).await?
+        + i64::try_from(abandoned).unwrap_or(i64::MAX);
+    let comm_log_requests = changed(tx, REQUESTS_SQL, tenant, &kept).await?;
+    // Apart from the statement that marks: each writes the jobs' rows.
+    let datasets = dataset_retention::remove_datasets(tx, tenant, &datasets).await?;
+    type Removed = (i64, i64, Option<String>, Option<String>);
+    let (events, failure_details, oldest, newest): Removed = sqlx::query_as(REMOVE_SQL)
+        .bind(tenant)
+        .bind(&kept)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(Some(RemovedDetails {
+        jobs: kept.len() as u64,
+        events,
+        failure_details,
+        objects,
+        comm_log_requests,
+        datasets,
+        oldest,
+        newest,
+    }))
 }
 
 /// One batch of receipt-dated events of `tenant`, committed if it removed one. Answers the number
@@ -428,7 +470,7 @@ impl SweepCursor {
 }
 
 /// The deleting of the `removing` uploads' objects and rows within one pass.
-struct Sweep<'a> {
+pub(crate) struct Sweep<'a> {
     pool: &'a PgPool,
     store: &'a dyn MultipartStore,
     /// The log gate of the uploads left.
@@ -445,7 +487,25 @@ const REMOVING_SQL: &str = "SELECT tenant_id::text, id::text, storage_key FROM j
      WHERE state = 'removing' AND (tenant_id, id) > ($1::uuid, $2::uuid) \
      ORDER BY job_objects.tenant_id, job_objects.id LIMIT $3";
 
-impl Sweep<'_> {
+impl<'a> Sweep<'a> {
+    /// A sweep of the `removing` rows of every tenant, from `store`; a row it leaves is warned
+    /// about through `gate`.
+    pub(crate) fn new(
+        pool: &'a PgPool,
+        store: &'a dyn MultipartStore,
+        gate: &'a Gate,
+        cursor: &'a SweepCursor,
+    ) -> Sweep<'a> {
+        Sweep {
+            pool,
+            store,
+            gate,
+            left: HashSet::new(),
+            failures_in_a_row: 0,
+            cursor,
+        }
+    }
+
     /// Sweeps the rows not left yet, once round from the cursor, adding to `report`. It stops
     /// early after [`STORE_FAILURES`] store failures in a row, the cursor at the last row tried.
     async fn run(&mut self, report: &mut Report) -> Result<(), sqlx::Error> {
@@ -552,7 +612,7 @@ impl Sweep<'_> {
 }
 
 /// Runs `sweep`, if the server has a store. A failure of the database is counted and warned about.
-async fn swept(sweep: &mut Option<Sweep<'_>>, gate: &Gate, report: &mut Report) {
+pub(crate) async fn swept(sweep: &mut Option<Sweep<'_>>, gate: &Gate, report: &mut Report) {
     let Some(sweep) = sweep else { return };
     if let Err(error) = sweep.run(report).await {
         report.sweep_failures += 1;
@@ -578,14 +638,7 @@ async fn pass(
     cursor: &SweepCursor,
 ) -> Result<Report, sqlx::Error> {
     let mut report = Report::default();
-    let mut sweep = store.map(|store| Sweep {
-        pool,
-        store,
-        gate: store_gate,
-        left: HashSet::new(),
-        failures_in_a_row: 0,
-        cursor,
-    });
+    let mut sweep = store.map(|store| Sweep::new(pool, store, store_gate, cursor));
     // First what an earlier pass left, whatever tenants have a setting now.
     swept(&mut sweep, gate, &mut report).await;
     for tenant in retention_pass::tenants(pool, TENANTS_SQL).await? {

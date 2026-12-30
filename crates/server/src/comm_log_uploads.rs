@@ -54,6 +54,7 @@ use crate::audit;
 use crate::comm_log_requests::{self, RequestState, Written};
 use crate::db;
 use crate::health::may_log;
+use crate::jobs::FIRST_GENERATION;
 use crate::jobs::{JobError, hex, length_prefix, no_such_job, parse_digest, put_once, put_text};
 use crate::operator_session::SessionOperator;
 use crate::problem::Problem;
@@ -209,7 +210,8 @@ pub(crate) struct ScopeJob {
     delivered: bool,
     /// The job's agent is revoked, or the caller is no longer on the agent's allow-list.
     barred: bool,
-    /// The retention pass has removed the job's details (ADR-590), so no log could be stored.
+    /// The retention pass has removed the job's details (ADR-590), or its VIN was deleted
+    /// (ADR-604), so no log could be stored.
     removed: bool,
     /// The state of the job's `commLog` object at this generation: the live object's state, else
     /// `failed` when only failed attempts exist, else `none`.
@@ -234,7 +236,8 @@ const SCOPE_SQL: &str = concat!(
          j.delivered_at IS NOT NULL AS delivered, (a.revoked_at IS NOT NULL OR NOT ",
     db::on_allow_list!("j.tenant_id", "j.agent_id", "$2::uuid"),
     ") AS barred, \
-         j.details_removed_at IS NOT NULL AS removed, j.signed_job, \
+         (j.details_removed_at IS NOT NULL OR j.vin_redacted_at IS NOT NULL) AS removed, \
+         j.signed_job, \
          coalesce(o.generations, '{}') AS object_generations, \
          coalesce(o.states, '{}') AS object_states, \
          coalesce(r.generations, '{}') AS request_generations, \
@@ -268,7 +271,8 @@ struct ScopeRow {
     delivered: bool,
     barred: bool,
     removed: bool,
-    signed_job: Vec<u8>,
+    /// Null for a job whose VIN was deleted (ADR-604).
+    signed_job: Option<Vec<u8>>,
     object_generations: Vec<i64>,
     object_states: Vec<String>,
     request_generations: Vec<i64>,
@@ -298,8 +302,13 @@ impl ScopeJob {
     /// The job of a row, or `None` when its stored instruction does not decode (or names a
     /// generation the table cannot hold).
     fn from_row(row: ScopeRow) -> Option<ScopeJob> {
-        let generation =
-            i64::try_from(decode_instruction(&row.signed_job)?.ownership_generation).ok()?;
+        // A job whose VIN was deleted has no instruction; its generation is the only one the
+        // server issues, and the job is judged as one whose details were removed.
+        let generation = match &row.signed_job {
+            Some(signed) => decode_instruction(signed)?.ownership_generation,
+            None => FIRST_GENERATION,
+        };
+        let generation = i64::try_from(generation).ok()?;
         let request = row
             .request_generations
             .into_iter()
@@ -669,7 +678,7 @@ impl Inner {
         // read again, so that neither a report that reopens a job nor the retention pass that
         // marks one comes between what is judged here and the write of its request (ADR-590).
         let locked: Vec<(bool, Option<i64>, Option<String>)> = sqlx::query_as(concat!(
-            "SELECT details_removed_at IS NOT NULL, \
+            "SELECT details_removed_at IS NOT NULL OR vin_redacted_at IS NOT NULL, \
              (extract(epoch FROM finished_at) * 1000000)::bigint, ",
             db::utc_micros!("finished_at"),
             " FROM jobs WHERE tenant_id = $1::uuid AND id = ANY($2::uuid[]) ORDER BY id FOR SHARE"

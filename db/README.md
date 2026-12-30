@@ -75,6 +75,10 @@ period of a `gracePeriod` level, and `jobs.deliver_after`, the time before which
 deliver a job (design 6.3, ADR-603). The job column is nullable with no default, so no row is
 rewritten.
 
+`migrations/0037_vin_deletion.sql` adds `vin_deletion_requests` and `vin_deletion_jobs`, adds
+`jobs.vin_redacted_at` and makes `jobs.signed_job` nullable, with a `NOT VALID` CHECK that it is
+null only beside `vin_redacted_at`, so that no stored row is scanned (design 4.3, ADR-604).
+
 ## How migrations are applied
 
 The server embeds the files of `migrations/` when it is built (`sqlx::migrate!`; `build.rs` makes
@@ -393,12 +397,23 @@ The job row keeps the same time as `run_until` (migration 0017), for a job witho
 expiry task ends a `received` job whose delivery was acknowledged only once `run_until` has
 passed, and a job that a report reopens after the expiry task ended it takes its lock again with
 `run_until` as `expires_at` (ADR-520 items 5 and 6). A row whose `expires_at` has passed is
-replaced by the next take for the VIN; no sweeper deletes expired rows. The job's end deletes its own row, whether the server writes it (the delivery queue's ends, ADR-480, and the
+replaced by the next take for the VIN; no sweeper deletes expired rows, and a VIN deletion
+deletes the VIN's row unless a job it does not target, which has not ended, holds it (ADR-604). The job's end deletes its own row, whether the server writes it (the delivery queue's ends, ADR-480, and the
 expiry of a job past its start deadline, ADR-487, the cancel of a job it never sent, ADR-568, and the
 end of a job a `reconcile` no longer names, ADR-520, ADR-569 and ADR-591) or the agent reports it (ADR-481); a reopened needsOnSiteRecovery job holds no row, and a reopened deadline end holds one only when no other job's unexpired row holds the VIN. A new job
 kind that the route creates needs a `confirmation_defaults` row from a migration and its
 `Kind::lock_secs` arm.
 The columns hold no foreign keys and a stale row keeps its VIN until a take replaces it.
+
+**VIN deletion requests (design 4.3, ADR-604)**
+`vin_deletion_requests` holds a tenant's requests: who asked, a state (`pending`, `waiting`,
+`completed`), the times and the counts of what was removed or redacted. `vin` is held while the
+request is in progress and is null once it is `completed` (a CHECK); `vin_deletion_requests_open`
+is a partial unique index on `(tenant_id, vin)`, so one request per tenant and VIN is in progress.
+`vin_deletion_jobs` holds the jobs a request targets, those that named the VIN when it was made,
+with `done_at` once redacted. A redacted job has `vin_redacted_at` and a null `vin`,
+`request_hash`, `signed_job` and `failure_detail`; its `details_removed_at` is set as by
+retention.
 
 **`audit_log`: one row per recorded action, written by the transaction that does it**
 The server writes a row inside the transaction of the action, so a rolled-back action leaves none
@@ -407,12 +422,13 @@ The server writes a row inside the transaction of the action, so a rolled-back a
 order: `recorded_at` is the transaction's start time, earlier than its commit by any lock waits, so a
 reader that pages by keyset must allow for rows that commit late. Columns as the server fills them:
 `tenant_id`, `operator_id`, `agent_id` and `job_id` name the job's own values (NULL where a row has no job or agent, as `documentStored`'s), except that `operator_id` of an `onSiteApproved` or `onSiteRefused` row is the one the agent reported, not the job's creator, and that of a `jobEnded` row is NULL; `vin` is the job's
-VIN in clear, NULL when the job has none, and is the one column a VIN deletion redacts (design
+VIN in clear, NULL when the job has none or once it is deleted, and is the one column a VIN deletion redacts (design
 4.3); `action` is free text with no CHECK, so a new action needs no migration; `confirmation_level`
 is the job's level; `on_site_approved` and `agent_reported_at` are NULL for `jobCreated`; `offline_executed` is false; `recorded_at` is the database's
 `now()` (the job's `created_at` for `jobCreated`, since one transaction has one `now()`); `detail`
 is JSON that never holds a VIN or a value derived from it. Nothing enforces that rows are never
-updated or deleted; the server only writes them. The actions written today:
+deleted, and the one update of a row is a VIN deletion's nulling of `vin` (ADR-604). The actions
+written today:
 
 - `retentionJobDetailsRemoved` (the removal of a job's failure detail, events, objects, log
   requests and dataset, ADR-589 and ADR-590; one
@@ -423,6 +439,12 @@ updated or deleted; the server only writes them. The actions written today:
   A transaction takes jobs or receipt-dated events, never both, so one of the event counts is 0.
   A job batch also has `objects` (rows moved to `removing`), `commLogRequests`, `datasets`,
   `workRecords` and `annotations`; they are 0 in a receipt-dated batch.
+- `vinDeletionRequested` (`POST /api/v1/vin-deletions`, ADR-604; one row per request made, none
+  for one already in progress) and `vinDeletionCompleted` (in the transaction that completes it):
+  `operator_id` is the administrator who asked, `agent_id`, `job_id`, `vin` and
+  `confirmation_level` are NULL, and `detail` has `requestId` and, for the first, `jobs` (how
+  many are targeted), for the second `requestedAt`, `jobsRedacted`, `eventsDeleted`,
+  `objectsRemoved`, `datasetsRemoved`, `auditRowsRedacted` and `locksRemoved`.
 - `retentionRecordsRemoved` (the removal of expired datasets, ADR-588; one row per tenant and
   committed transaction that removed something): `operator_id`, `agent_id`, `job_id`, `vin` and
   `confirmation_level` are NULL, and `detail` has `datasets`, `workRecords`, `annotations`,

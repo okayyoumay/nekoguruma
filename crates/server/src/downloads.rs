@@ -257,7 +257,7 @@ async fn lookup(
     let mut tx = pool.begin().await?;
     db::statement_timeouts(&mut tx).await?;
     let instruction = match stored_instruction(&mut tx, tenant, &wanted.job_id, agent).await? {
-        StoredInstruction::NoJob => return Ok(Lookup::NoJob),
+        StoredInstruction::NoJob | StoredInstruction::Redacted => return Ok(Lookup::NoJob),
         StoredInstruction::Undecodable => return Ok(Lookup::Undecodable),
         StoredInstruction::Instruction(instruction) => instruction,
     };

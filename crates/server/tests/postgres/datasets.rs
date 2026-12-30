@@ -57,9 +57,14 @@ pub(crate) fn good() -> Vec<u8> {
 /// Waits for the acknowledgement of the event `seq`. The queue may first send the command of a
 /// job it took before the test marked it delivered.
 async fn acked(client: &mut Client, seq: u64) {
+    assert_eq!(next_ack(client).await, seq);
+}
+
+/// The number of the next `eventAck`, past any command.
+async fn next_ack(client: &mut Client) -> u64 {
     loop {
         match ServerMessage::decode(&text(client).await).unwrap() {
-            ServerMessage::EventAck { seq: got } => return assert_eq!(got, seq),
+            ServerMessage::EventAck { seq } => return seq,
             ServerMessage::JobCommand { .. } => {}
             other => panic!("an eventAck was due: {other:?}"),
         }
@@ -104,6 +109,12 @@ impl Lab {
         self.seq += 1;
         send(&mut self.client, &frame_of(self.seq, job, state, "")).await;
         acked(&mut self.client, self.seq).await;
+    }
+
+    /// The agent sends the event `seq` again; the number the server acknowledges.
+    pub(crate) async fn resend(&mut self, seq: u64, job: &str, state: &str) -> u64 {
+        send(&mut self.client, &frame_of(seq, job, state, "")).await;
+        next_ack(&mut self.client).await
     }
 
     pub(crate) async fn complete(&self, id: &str) {

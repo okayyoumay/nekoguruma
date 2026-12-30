@@ -1034,6 +1034,9 @@ also refuses a route mounted any other way.
 - `GET /api/v1/retention-settings`, `PUT` and `DELETE /api/v1/retention-settings/{kind}`
   (`api/openapi.yaml`; `retention_settings.rs`; design 4.3, ADR-587): the tenant's retention
   settings, behind the operator session. See "Retention settings" below.
+- `POST /api/v1/vin-deletions` and `GET /api/v1/vin-deletions/{id}` (`api/openapi.yaml`;
+  `vin_deletion.rs`; design 4.3, ADR-604): VIN deletion requests, behind the operator session.
+  See "VIN deletion" below.
 - `POST` and `GET /api/v1/datasets/{datasetId}/records`, `GET /api/v1/records/{recordId}`,
   `PUT /api/v1/records/{recordId}/items/{itemId}` and `GET /api/v1/records/{recordId}/history`
   (`api/openapi.yaml`; `work_records.rs`; design 4.3.1, ADR-585): the work records of a
@@ -1370,7 +1373,35 @@ it started; both log-request writes lock the jobs `FOR SHARE` in ID order and an
 also counts `objects`, `commLogRequests`, `datasets`, `workRecords` and `annotations`. A
 failed batch is undone whole, ends that tenant's part and is one gated warning. `agent_events.rs`'s
 move, reopen and end statements clear the mark, so a job opened or ended again is taken again at its
-new date. No deletion touches `agent_event_cursor`.
+new date. No deletion touches `agent_event_cursor`. The removal of a set of jobs' details is
+`remove_job_details`, which the VIN deletion calls too.
+
+## VIN deletion
+
+`vin_deletion.rs` (design 4.3, ADR-604).
+
+- **Requests**, both for the role `admin` with an empty scope, in this order: the request guard,
+  the method (405), the session layer; the permission (403, logged once a minute); for `POST`, the
+  body (at most `vin_deletion::MAX_BODY`, 1024 bytes, 413; 408; broken, 400), the Content-Type and
+  an object of exactly the text `vin` (else 400), then its form (400 `Invalid vin`); for `GET`, the
+  ID (404). The serde error of a refused body is not logged, since it can quote a VIN. `POST` is
+  one READ COMMITTED transaction: it judges the permission again, inserts the request unless the
+  VIN has one in progress (`ON CONFLICT DO NOTHING` on the partial unique index), and for a new
+  one records its target jobs and the `vinDeletionRequested` audit row. It answers 202.
+- **The task** is one of the hub's set (`Server::start` turns it on, `Server::bind` leaves it off,
+  a test turns it on with `with_vin_deletion`; `vin_deletion_enabled` tells). It passes at start
+  and then every `vin_deletion::PERIOD` (10 seconds), with `retention_pass`'s loop, stop and
+  `Settings`; `limit` is the page of jobs it reads at a time. `vin_deletion::delete_requested`
+  runs one pass for a test.
+- **A pass** takes each request in progress: every ended target that is not done, in a
+  transaction of its own (`retention_pass::begin_batch`, the job `FOR NO KEY UPDATE SKIP LOCKED`,
+  `job_retention::remove_job_details`, the audit rows, the job's columns, the target's `done_at`
+  and the request's counts). A failed job is warned about (once a minute, with no VIN) and the
+  others go on. Then it sweeps the `removing` rows with the retention sweep, and last judges each
+  request in one transaction: `waiting`, `pending`, or the completion of ADR-604 item 5.
+- **A redacted job** has no `signed_job`: `uploads::stored_instruction` answers `Redacted`, which
+  a result read takes as no result and the upload and download routes as no job, and the
+  communication-log scope shows generation 1 and judges the job as one whose details were removed.
 
 ## Work records
 

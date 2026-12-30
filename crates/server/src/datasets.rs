@@ -210,7 +210,7 @@ pub(crate) async fn settle_dataset(
         return Ok(Settled::Done);
     };
     let generation = match stored_instruction(tx, tenant, job, &agent).await? {
-        StoredInstruction::NoJob => return Ok(Settled::Done),
+        StoredInstruction::NoJob | StoredInstruction::Redacted => return Ok(Settled::Done),
         StoredInstruction::Undecodable => return Ok(Settled::Undecodable),
         StoredInstruction::Instruction(instruction) => instruction.ownership_generation,
     };

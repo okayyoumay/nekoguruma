@@ -5,7 +5,8 @@
 //! rolls back. The document store writes one for a document it stored (ADR-500), in the
 //! transaction of the row's insert. An operator's cancel writes one in the transaction that
 //! records or applies it (ADR-568). Every end of a job writes one (`jobEnded`) in the statement
-//! that ends it. A job reopened without its vehicle lock gets one in the transaction that stores
+//! that ends it. A report on a job whose VIN was deleted gets one in the transaction that stores it
+//! (ADR-604). A job reopened without its vehicle lock gets one in the transaction that stores
 //! the report (ADR-520 item 6). An agent's report of an on-site approval or refusal writes one in
 //! that same transaction (ADR-562). A stored version of a record template
 //! writes one in the transaction of its insert (ADR-584), and so do a created work record
@@ -219,7 +220,12 @@ pub(crate) async fn vin_deletion_completed(
              jsonb_build_object('requestId', id, 'requestedAt', ",
         db::utc_micros!("requested_at"),
         ", 'jobsRedacted', jobs_redacted, 'eventsDeleted', events_deleted, \
-             'objectsRemoved', objects_removed, 'datasetsRemoved', datasets_removed, \
+             'failureDetailsRemoved', failure_details_removed, \
+             'objectsRemoved', objects_removed, \
+             'commLogRequestsRemoved', comm_log_requests_removed, \
+             'datasetsRemoved', datasets_removed, \
+             'workRecordsRemoved', work_records_removed, \
+             'annotationsRemoved', annotations_removed, \
              'auditRowsRedacted', audit_rows_redacted, 'locksRemoved', locks_removed) \
          FROM vin_deletion_requests WHERE tenant_id = $1::uuid AND id = $2::uuid"
     ))
@@ -410,6 +416,29 @@ pub(crate) async fn job_reopened_without_lock(
     .bind(job_id)
     .bind(state)
     .bind(holder)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// Writes the `jobReportAfterVinDeletion` row of a report that changed nothing because its job's
+/// VIN was deleted (ADR-604), in the transaction that stores the report. The detail holds the
+/// reported state only.
+pub(crate) async fn job_report_after_vin_deletion(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    job_id: &str,
+    state: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, agent_id, job_id, action, detail) \
+         SELECT tenant_id, agent_id, id, 'jobReportAfterVinDeletion', \
+             jsonb_build_object('state', $3::text) \
+         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid",
+    )
+    .bind(tenant_id)
+    .bind(job_id)
+    .bind(state)
     .execute(tx)
     .await?;
     Ok(())

@@ -9,11 +9,15 @@ use ngr_server_harness::http::{Reply, exchange, post_job};
 use serde_json::{Value, json};
 use server::storage::{MultipartStore, ObjectKey, StoreError};
 use server::uploads::PART_BYTES;
-use server::vin_deletion::{Report, delete_requested};
+use server::vin_deletion::{Report, delete_requested, lock_for_creation, lock_for_request};
+use shared_proto::ServerMessage;
+use sqlx::{PgConnection, Postgres, Transaction};
 
-use crate::agent_events::{own_job, say};
-use crate::comm_log_uploads::{alice, raw_get};
-use crate::control::{open, token};
+use crate::agent_events::{frame_of, own_job, say, send};
+use crate::comm_log_uploads::{
+    self, alice, digest_of, lock_watch, raw_get, scope, spawn_post, wait_for_lock,
+};
+use crate::control::{Client, open, text, token};
 use crate::dataset_retention::{server_with, task, until_at_least};
 use crate::datasets::good;
 use crate::documents::{Operator, operator_at};
@@ -342,9 +346,13 @@ async fn a_deletion_removes_what_is_held_of_the_vehicle_and_redacts_the_vin() {
     for (member, count) in [
         ("jobsRedacted", 1),
         ("eventsDeleted", 1),
+        ("failureDetailsRemoved", 0),
         ("objectsRemoved", 2),
+        ("commLogRequestsRemoved", 1),
         // The job's and the one without a job.
         ("datasetsRemoved", 2),
+        ("workRecordsRemoved", 1),
+        ("annotationsRemoved", 0),
         ("locksRemoved", 1),
         ("jobsWaiting", 0),
     ] {
@@ -390,14 +398,18 @@ async fn a_deletion_removes_what_is_held_of_the_vehicle_and_redacts_the_vin() {
     assert_eq!(
         members,
         [
+            "annotationsRemoved",
             "auditRowsRedacted",
+            "commLogRequestsRemoved",
             "datasetsRemoved",
             "eventsDeleted",
+            "failureDetailsRemoved",
             "jobsRedacted",
             "locksRemoved",
             "objectsRemoved",
             "requestId",
             "requestedAt",
+            "workRecordsRemoved",
         ]
     );
 
@@ -456,6 +468,7 @@ async fn only_an_unscoped_administrator_of_the_tenant_makes_and_reads_a_request(
         format!(r#""{VIN}""#),
         r#"{"vin":"1HGCM82633A00435"}"#.to_owned(),
         r#"{"vin":"IHGCM82633A004352"}"#.to_owned(),
+        format!(r#"{{"vin":"{}"}}"#, VIN.to_lowercase()),
     ] {
         let r = post(&lab.u, Some(&lab.admin), &bad).await;
         assert_eq!(r.status, 400, "{bad}: {} {}", r.head, r.body);
@@ -756,6 +769,328 @@ async fn a_redacted_job_is_not_replayed_and_takes_no_log_or_upload() {
     problem(&r, 404, "redacted");
     assert_eq!(fx.wrap.calls()[0], 0, "the store was not called");
     fx.finish().await;
+}
+
+/// The body of a creation of an acquisition job that names [`VIN`].
+fn creation_body(agent: &str) -> String {
+    json!({
+        "kind": "acquire",
+        "agentId": agent,
+        "vciId": "vci-1",
+        "vin": VIN,
+        "irDigests": [DIGEST_A],
+    })
+    .to_string()
+}
+
+// A redacted job has no VIN to lock its vehicle by, so no report opens it again: one that would
+// have reopened a job expired at its deadline changes nothing, is recorded and is answered with a
+// cancel while the agent still has the job. The vehicle is free for a new job.
+#[tokio::test]
+async fn a_report_on_a_redacted_job_leaves_it_ended_and_cancels_it() {
+    let lab = Lab::new().await;
+    let mut client = open(lab.u.s.addr, &token(&lab.u).await).await;
+    let creator = alice(&lab.u).await;
+    hold_named(&lab.u.w.pool, &lab.u.id).await;
+    let job = lab.open_job(VIN).await;
+    lab.exec(format!(
+        "UPDATE jobs SET state = 'expired', finished_at = now(), expired_at_deadline = true, \
+             failure_detail = NULL \
+         WHERE id = '{job}'"
+    ))
+    .await;
+    ask(&lab.u, &lab.admin, VIN).await;
+    assert_eq!(lab.pass().await.completed, 1);
+    let row = format!("SELECT to_jsonb(j)::text FROM jobs j WHERE id = '{job}'");
+    let before = lab.sql(&row).await;
+    let recorded = format!(
+        "SELECT coalesce(string_agg(concat_ws('|', detail::text, agent_id, vin IS NULL), ';' \
+             ORDER BY id), '') \
+         FROM audit_log WHERE action = 'jobReportAfterVinDeletion' AND job_id = '{job}'"
+    );
+    let entry = |state: &str| format!(r#"{{"state": "{state}"}}|{}|t"#, lab.u.id);
+    // Sends a report whose answer is its acknowledgement and a cancel, in either order.
+    let held = async |client: &mut Client, seq, state| {
+        send(client, &frame_of(seq, &job, state, "")).await;
+        let (mut acked, mut cancelled) = (false, false);
+        while !(acked && cancelled) {
+            match ServerMessage::decode(&text(client).await).unwrap() {
+                ServerMessage::EventAck { seq: got } if got == seq && !acked => acked = true,
+                ServerMessage::CancelCommand { job_id } if job_id.0 == job && !cancelled => {
+                    cancelled = true;
+                }
+                other => panic!("{state}: an acknowledgement and one cancel were due: {other:?}"),
+            }
+        }
+    };
+
+    held(&mut client, 1, "running").await;
+    // An end is recorded and needs no cancel: one sent for it would be read in place of a later
+    // frame.
+    say(&mut client, 2, &job, "completed", "").await;
+    held(&mut client, 3, "verifying").await;
+    say(&mut client, 4, &job, "failed", "").await;
+    assert_eq!(lab.sql(&row).await, before);
+    assert_eq!(lab.holder(VIN).await, "-");
+    assert_eq!(
+        lab.sql(&recorded).await,
+        ["running", "completed", "verifying", "failed"]
+            .map(entry)
+            .join(";")
+    );
+
+    let r = post_job(
+        lab.u.s.addr,
+        &creator.cookie,
+        "key-1",
+        &creation_body(&lab.u.id),
+    )
+    .await;
+    assert_eq!(r.status, 202, "{} {}", r.head, r.body);
+    assert_eq!(lab.holder(VIN).await, created_id(&r));
+    lab.finish().await;
+}
+
+// Audit rows of a redacted job that still hold the VIN, and what has no job, are all gone when
+// the request completes, in batches no larger than the pass's limit.
+#[tokio::test]
+async fn the_completion_redacts_stragglers_and_removes_what_has_no_job_in_batches() {
+    let lab = Lab::new().await;
+    let first = lab.ended_job(VIN).await;
+    let second = lab.open_job(VIN).await;
+    for _ in 0..3 {
+        lab.exec(format!(
+            "INSERT INTO audit_log (tenant_id, vin, action) VALUES ('{t}', '{VIN}', 'jobless'); \
+             INSERT INTO datasets (tenant_id, id, kind, vin, captured_at) \
+             VALUES ('{t}', gen_random_uuid(), 'snapshot', '{VIN}', now())",
+            t = lab.tenant
+        ))
+        .await;
+    }
+    let id = id_of(&ask(&lab.u, &lab.admin, VIN).await);
+    assert_eq!(lab.pass().await.jobs, 1);
+    // A writer that ran beside the first job's redaction copied its VIN.
+    lab.exec(format!(
+        "INSERT INTO audit_log (tenant_id, job_id, vin, action) \
+         VALUES ('{}', '{first}', '{VIN}', 'late')",
+        lab.tenant
+    ))
+    .await;
+    lab.end(&second).await;
+    lab.exec(
+        "CREATE FUNCTION one_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF (SELECT count(*) FROM changed) > 1 THEN RAISE EXCEPTION 'too many rows'; END IF; \
+             RETURN NULL; END $$; \
+         CREATE TRIGGER one_audit AFTER UPDATE ON audit_log REFERENCING NEW TABLE AS changed \
+             FOR EACH STATEMENT EXECUTE FUNCTION one_row(); \
+         CREATE TRIGGER one_dataset AFTER DELETE ON datasets REFERENCING OLD TABLE AS changed \
+             FOR EACH STATEMENT EXECUTE FUNCTION one_row()"
+            .to_owned(),
+    )
+    .await;
+
+    let done = delete_requested(&lab.u.w.pool, None, 1).await.unwrap();
+    assert_eq!(
+        done,
+        Report {
+            jobs: 1,
+            completed: 1,
+            ..NOTHING
+        }
+    );
+    assert_eq!(
+        lab.sql(&format!(
+            "SELECT concat_ws('|', \
+                 (SELECT count(*) FROM audit_log WHERE vin = '{VIN}'), \
+                 (SELECT count(*) FROM datasets WHERE vin = '{VIN}'))"
+        ))
+        .await,
+        "0|0"
+    );
+    let counts = status(&lab.u, &lab.admin, &id).await["counts"].clone();
+    assert_eq!(counts["auditRowsRedacted"], 4, "{counts}");
+    assert_eq!(counts["datasetsRemoved"], 3, "{counts}");
+    assert_eq!(counts["failureDetailsRemoved"], 2, "{counts}");
+    lab.finish().await;
+}
+
+/// A transaction on the lab's database that holds what `lock` takes for the lab's tenant.
+async fn locked_vehicle<'a>(
+    lab: &'a Lab,
+    lock: impl AsyncFnOnce(&mut PgConnection, &str, &str) -> Result<(), sqlx::Error>,
+) -> Transaction<'a, Postgres> {
+    let mut tx = lab.u.w.pool.begin().await.unwrap();
+    lock(&mut tx, &lab.tenant, VIN).await.unwrap();
+    tx
+}
+
+// A creation that began before a request and commits after it was asked is a target: the request
+// waits for it.
+#[tokio::test]
+async fn a_request_waits_for_a_creation_in_flight_and_targets_its_job() {
+    let lab = Lab::new().await;
+    let template = lab.ended_job(OTHER_VIN).await;
+    let watch = lock_watch(&lab.u).await;
+    let mut creation = locked_vehicle(&lab, lock_for_creation).await;
+    let job: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO jobs SELECT n.* FROM jobs t, LATERAL jsonb_populate_record(NULL::jobs, \
+             to_jsonb(t) || jsonb_build_object('id', gen_random_uuid(), 'vin', '{VIN}', \
+                 'idempotency_key', 'in-flight')) n \
+         WHERE t.id = '{template}' RETURNING id::text"
+    )))
+    .fetch_one(&mut *creation)
+    .await
+    .unwrap();
+
+    let origin = pinned_origin(lab.u.s.addr.port());
+    let raw = request(
+        lab.u.s.addr,
+        "POST",
+        PATH,
+        Some(&lab.admin),
+        Some(&origin),
+        Some("application/json"),
+        &json!({ "vin": VIN }).to_string(),
+    );
+    let addr = lab.u.s.addr;
+    let asked = tokio::spawn(async move { exchange(addr, &raw).await });
+    wait_for_lock(&watch, "SELECT pg_advisory_xact_lock(", Some(&asked)).await;
+    creation.commit().await.unwrap();
+
+    let r = asked.await.unwrap();
+    assert_eq!(r.status, 202, "{} {}", r.head, r.body);
+    assert_eq!(
+        lab.sql("SELECT string_agg(job_id::text, ',') FROM vin_deletion_jobs")
+            .await,
+        job
+    );
+    lab.finish().await;
+}
+
+// The creation takes the same lock: while a request holds it, a job of the VIN is not made.
+#[tokio::test]
+async fn a_creation_waits_for_a_request_in_flight() {
+    let lab = Lab::new().await;
+    let creator = alice(&lab.u).await;
+    hold_named(&lab.u.w.pool, &lab.u.id).await;
+    let watch = lock_watch(&lab.u).await;
+    let held = locked_vehicle(&lab, lock_for_request).await;
+
+    let (addr, body) = (lab.u.s.addr, creation_body(&lab.u.id));
+    let made = tokio::spawn(async move { post_job(addr, &creator.cookie, "key-1", &body).await });
+    wait_for_lock(&watch, "SELECT pg_advisory_xact_lock_shared(", Some(&made)).await;
+    assert_eq!(lab.sql("SELECT count(*) FROM jobs").await, "0");
+    held.commit().await.unwrap();
+
+    let r = made.await.unwrap();
+    assert_eq!(r.status, 202, "{} {}", r.head, r.body);
+    lab.finish().await;
+}
+
+// Requests made at once for one VIN are one request.
+#[tokio::test]
+async fn requests_made_at_once_are_one_request() {
+    let lab = Lab::new().await;
+    lab.ended_job(VIN).await;
+    let body = json!({ "vin": VIN }).to_string();
+    let post = || post(&lab.u, Some(&lab.admin), &body);
+    let (a, b, c, d) = tokio::join!(post(), post(), post(), post());
+    let ids: Vec<String> = [a, b, c, d]
+        .iter()
+        .map(|r| {
+            assert_eq!(r.status, 202, "{} {}", r.head, r.body);
+            id_of(&json(r))
+        })
+        .collect();
+    assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+    assert_eq!(
+        lab.sql(
+            "SELECT concat_ws('|', (SELECT count(*) FROM vin_deletion_requests), \
+                 (SELECT count(*) FROM audit_log WHERE action = 'vinDeletionRequested'))"
+        )
+        .await,
+        "1|1"
+    );
+    lab.finish().await;
+}
+
+// A request that finds the VIN taken each time and no request in progress when it reads gives up
+// with 503 and leaves nothing. The trigger stands for a request that completes in between.
+#[tokio::test]
+async fn a_request_whose_rival_is_always_gone_is_503() {
+    let lab = Lab::new().await;
+    lab.exec(
+        "CREATE FUNCTION taken() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             RETURN NULL; END $$; \
+         CREATE TRIGGER taken BEFORE INSERT ON vin_deletion_requests \
+             FOR EACH ROW EXECUTE FUNCTION taken()"
+            .to_owned(),
+    )
+    .await;
+    let body = json!({ "vin": VIN }).to_string();
+    let r = post(&lab.u, Some(&lab.admin), &body).await;
+    assert_eq!(r.status, 503, "{} {}", r.head, r.body);
+    assert_eq!(
+        lab.sql("SELECT count(*) FROM audit_log WHERE action = 'vinDeletionRequested'")
+            .await,
+        "0"
+    );
+    lab.finish().await;
+}
+
+// A job redacted between a log request's read of its scope and its write is refused: the read
+// that holds the jobs' rows sees the redaction. The held agent row stops the request between the
+// two.
+#[tokio::test]
+async fn a_log_request_refuses_a_job_redacted_while_it_is_being_made() {
+    let lab = Lab::new().await;
+    let creator = alice(&lab.u).await;
+    hold_named(&lab.u.w.pool, &lab.u.id).await;
+    let r = post_job(
+        lab.u.s.addr,
+        &creator.cookie,
+        "key-1",
+        &creation_body(&lab.u.id),
+    )
+    .await;
+    assert_eq!(r.status, 202, "{} {}", r.head, r.body);
+    let job = created_id(&r);
+    lab.exec(format!(
+        "UPDATE jobs SET state = 'failed', finished_at = now(), delivered_at = now() \
+         WHERE id = '{job}'"
+    ))
+    .await;
+    let shown = scope(&lab.u, &creator, &[&job]).await;
+    assert_eq!(shown.status, 200, "{} {}", shown.head, shown.body);
+    let body = comm_log_uploads::body(&[&job], &digest_of(&shown));
+
+    let watch = lock_watch(&lab.u).await;
+    let mut held = lab.u.w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM agents WHERE id = $1::uuid FOR UPDATE")
+        .bind(&lab.u.id)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let requested = spawn_post(&lab.u, &creator, &body);
+    wait_for_lock(
+        &watch,
+        "SELECT 1 FROM agents WHERE id = ANY",
+        Some(&requested),
+    )
+    .await;
+    lab.exec(format!(
+        "UPDATE jobs SET vin = NULL, request_hash = NULL, signed_job = NULL, \
+             vin_redacted_at = now() \
+         WHERE id = '{job}'"
+    ))
+    .await;
+    held.commit().await.unwrap();
+
+    let r = requested.await.unwrap();
+    assert_eq!(r.status, 422, "{} {}", r.head, r.body);
+    assert_eq!(json(&r)["code"], "JOB_RETENTION_PASSED", "{}", r.body);
+    assert_eq!(lab.sql("SELECT count(*) FROM comm_log_requests").await, "0");
+    lab.finish().await;
 }
 
 // Neither a log line of a pass that fails nor one of a refused body holds the VIN.

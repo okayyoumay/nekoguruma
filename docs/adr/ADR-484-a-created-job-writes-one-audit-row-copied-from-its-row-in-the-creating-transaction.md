@@ -1,7 +1,7 @@
 # ADR-484: A Created Job Writes One Audit Row, Copied From Its Row in the Creating Transaction
 
 **Date:** 2026-11-17
-**Status:** Accepted (the last Consequence no longer holds: ADR-562, ADR-568, ADR-596)
+**Status:** Accepted (the last Consequence no longer holds: ADR-562, ADR-568, ADR-596; item 7: a VIN deletion nulls `audit_log.vin`, ADR-604)
 **Affects:** design 4.3, 5.1, 8.2.3; `db/README.md`; `crates/server` (`audit`, `jobs`), `crates/server/docs/ngr-server.md`; annotates ADR-477 item 7 and its last consequence
 
 ## Context

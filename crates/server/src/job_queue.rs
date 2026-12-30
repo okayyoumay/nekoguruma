@@ -876,6 +876,23 @@ fn answer(
             "a report reopened a job the server had expired at its deadline; another job holds its vehicle lock"
         );
     }
+    // A job whose VIN was deleted is not opened again (ADR-604). While the agent still has it, it
+    // is asked to cancel it; a command that is not queued is sent again for its next report.
+    for after in &stored.after_deletion {
+        tracing::warn!(
+            agent_id = %agent.0, job_id = %after.job_id, reported = after.reported,
+            "a report on a job whose VIN was deleted changed nothing"
+        );
+        if after.held
+            && let Err(error) =
+                hub.send_cancel_command(agent, &shared_proto::JobId(after.job_id.clone()))
+        {
+            tracing::debug!(
+                agent_id = %agent.0, job_id = %after.job_id, %error,
+                "the cancel of a job whose VIN was deleted was not queued"
+            );
+        }
+    }
     // One line per answer, with the count and the first report's names, never the frame's text.
     if let Some(first) = stored.unapplied.first()
         && may_log(unapplied_gate, now(), LOG_EVERY)

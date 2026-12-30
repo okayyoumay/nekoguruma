@@ -6,7 +6,8 @@
 //! order, the last report wins while the job is open, and the first end is final, except two ends
 //! a later report may replace: an agent's needsOnSiteRecovery, and an `expired` the server's expiry
 //! task wrote at a deadline (ADR-520 item 6), which a report past `received` replaces because the
-//! agent may have started the job before its report reached the server.
+//! agent may have started the job before its report reached the server. A job whose VIN was
+//! deleted takes no report at all (ADR-604).
 //!
 //! Never logged: the detail, which is vehicle data (design 4.3).
 
@@ -114,6 +115,8 @@ pub(crate) struct Current {
     /// Whether the end is the server's for a job the agent no longer held (ADR-520 item 4): the
     /// failure code `notHeldByAgent`, which the server writes on that end whatever its state.
     pub(crate) not_held: bool,
+    /// Whether the job's VIN was deleted (`vin_redacted_at`, ADR-604).
+    pub(crate) redacted: bool,
 }
 
 /// The one write a report leads to.
@@ -137,6 +140,10 @@ pub(crate) enum Decision {
     /// item 6): as [`Decision::Move`], and the job takes its vehicle lock again when no other job
     /// holds it.
     Reopen,
+    /// A report other than `received` on a job whose VIN was deleted (ADR-604): the job is not
+    /// written; the report gets an audit row, a warning and, while the agent holds the job, a
+    /// cancel.
+    AfterDeletion,
 }
 
 /// The write for `report` on a job in `current` (none: the agent has no such job).
@@ -148,6 +155,14 @@ pub(crate) fn decide(current: Option<&Current>, report: &Report) -> Decision {
         return Decision::Ignore { warn: true };
     };
     let received = *state == JobState::Received;
+    // A redacted job has no VIN to lock its vehicle by, so it is never opened again.
+    if current.redacted {
+        return if received {
+            Decision::Ignore { warn: false }
+        } else {
+            Decision::AfterDeletion
+        };
+    }
     // The ends that a later report may replace; every other end is final.
     let deadline_end =
         current.finished && current.state == "expired" && current.expired_at_deadline;
@@ -205,6 +220,7 @@ mod tests {
             finished: false,
             expired_at_deadline: false,
             not_held: false,
+            redacted: false,
         }
     }
 
@@ -214,6 +230,7 @@ mod tests {
             finished: true,
             expired_at_deadline: false,
             not_held: false,
+            redacted: false,
         }
     }
 
@@ -231,6 +248,7 @@ mod tests {
             finished: true,
             expired_at_deadline: true,
             not_held: false,
+            redacted: false,
         }
     }
 
@@ -402,6 +420,23 @@ mod tests {
                         warn: reported != "received"
                     },
                     "not held, {current} <- {reported}"
+                );
+            }
+            // A job whose VIN was deleted takes no report, whatever its end (ADR-604).
+            for ended in [finished(reported), expired_at_deadline()] {
+                let redacted = Current {
+                    redacted: true,
+                    ..ended
+                };
+                let expected = if reported == "received" {
+                    Decision::Ignore { warn: false }
+                } else {
+                    Decision::AfterDeletion
+                };
+                assert_eq!(
+                    decide(Some(&redacted), &r),
+                    expected,
+                    "redacted <- {reported}"
                 );
             }
             // The expiry task's own end (ADR-520 item 6): a later `received` is quiet, an end

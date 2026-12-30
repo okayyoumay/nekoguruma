@@ -5,7 +5,9 @@
 //!
 //! The request's transaction records what it targets: the tenant's jobs that name the VIN at that
 //! moment (`vin_deletion_jobs`) and the request's time. A job created afterwards with the same VIN
-//! is not targeted. While a request is in progress, a second one for the same VIN answers the
+//! is not targeted. So that no job created before is missed, the request and every creation of a
+//! job with a VIN take one advisory lock of the tenant and the VIN, the request's exclusive and a
+//! creation's shared, held until their transactions end ([`lock_for_creation`]). While a request is in progress, a second one for the same VIN answers the
 //! first.
 //!
 //! The task passes as the server starts and then every [`PERIOD`]. All it needs is in the rows, so
@@ -20,13 +22,15 @@
 //!    job's `vin`, `request_hash` and `signed_job`. A job that has not ended, and one with an
 //!    upload that may still finish, is left for a later pass.
 //! 2. A sweep of the `removing` objects, as the retention pass makes.
-//! 3. A transaction over the request: while a targeted job has not ended it is `waiting`; while
+//! 3. Transactions over the request: while a targeted job has not ended it is `waiting`; while
 //!    one is not done, or an object of one is still to be deleted from the store, it is `pending`.
-//!    Otherwise it removes the datasets of the VIN that have no job, nulls the VIN of the audit
-//!    rows without a job (both only of what was stored before the request), nulls the VIN of the
-//!    targeted jobs' checkpoints, deletes the vehicle's lock unless a job that is not targeted
-//!    and has not ended holds it, writes the `vinDeletionCompleted` audit row and completes the
-//!    request, which drops the VIN from the request's own row.
+//!    Otherwise each removes a batch of the datasets of the VIN that have no job, and nulls the
+//!    VIN of a batch of audit rows: those without a job (both only of what was stored before the
+//!    request) and those of the targeted jobs that still hold it. The one whose batches are not
+//!    full also nulls the VIN of the targeted jobs' checkpoints, deletes the vehicle's lock
+//!    unless a job that is not targeted and has not ended holds it, writes the
+//!    `vinDeletionCompleted` audit row and completes the request, which drops the VIN from the
+//!    request's own row.
 //!
 //! Neither an answer nor a log line holds the VIN.
 
@@ -40,7 +44,7 @@ use axum::http::header::{self, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use shared_proto::{is_canonical_uuid, is_well_formed_vin};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use tokio::sync::watch;
 
 use crate::audit;
@@ -78,7 +82,12 @@ const DOCUMENT_SQL: &str = concat!(
     db::utc_micros!("r.completed_at"),
     ", 'counts', json_build_object( \
              'jobsRedacted', r.jobs_redacted, 'eventsDeleted', r.events_deleted, \
-             'objectsRemoved', r.objects_removed, 'datasetsRemoved', r.datasets_removed, \
+             'failureDetailsRemoved', r.failure_details_removed, \
+             'objectsRemoved', r.objects_removed, \
+             'commLogRequestsRemoved', r.comm_log_requests_removed, \
+             'datasetsRemoved', r.datasets_removed, \
+             'workRecordsRemoved', r.work_records_removed, \
+             'annotationsRemoved', r.annotations_removed, \
              'auditRowsRedacted', r.audit_rows_redacted, 'locksRemoved', r.locks_removed, \
              'jobsWaiting', (SELECT count(*) FROM vin_deletion_jobs d \
                  JOIN jobs j ON j.tenant_id = d.tenant_id AND j.id = d.job_id \
@@ -187,6 +196,57 @@ enum Creation {
     Contended,
 }
 
+/// The SQL expression, as a string literal, for the key of the advisory lock of the VIN `$2` of
+/// the tenant `$1`. The key is a hash that PostgreSQL holds in memory while the lock is held;
+/// nothing derived from the VIN is stored.
+macro_rules! vin_lock_key {
+    () => {
+        "hashtextextended('vinDeletion/' || $1 || '/' || $2, 0)"
+    };
+}
+
+/// Takes the lock of `vin` of `tenant` in the shared form until the transaction ends. A
+/// transaction that creates a job with a VIN takes it before it inserts the job, while it holds
+/// no row lock, so that a VIN deletion request either targets the job or was made before it. Public
+/// for a test that holds it at a moment it chooses.
+#[doc(hidden)]
+pub async fn lock_for_creation(
+    tx: &mut PgConnection,
+    tenant: &str,
+    vin: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(concat!(
+        "SELECT pg_advisory_xact_lock_shared(",
+        vin_lock_key!(),
+        ")"
+    ))
+    .bind(tenant)
+    .bind(vin)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// Takes the lock of [`lock_for_creation`] exclusively: a request reads its targets after every
+/// creation that inserted a job of the VIN has ended. Public as that function is.
+#[doc(hidden)]
+pub async fn lock_for_request(
+    tx: &mut PgConnection,
+    tenant: &str,
+    vin: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(concat!(
+        "SELECT pg_advisory_xact_lock(",
+        vin_lock_key!(),
+        ")"
+    ))
+    .bind(tenant)
+    .bind(vin)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
 /// Makes the request for `vin`, or finds the one in progress. A request made records its targets
 /// and its `vinDeletionRequested` audit row in the same transaction. Read committed is stated:
 /// the read after an insert that found the VIN taken must see the row another request committed.
@@ -203,6 +263,8 @@ async fn make(
     if !db::holds_role_in(&mut tx, ADMIN_SQL, tenant, &operator.operator_id).await? {
         return Ok(Creation::Refused);
     }
+    // Before the targets are read, which at read committed sees what committed while this waited.
+    lock_for_request(&mut tx, tenant, vin).await?;
     // The request in the way can complete between the insert and the read; then it is made anew.
     for _ in 0..3 {
         let made: Option<String> = sqlx::query_scalar(
@@ -436,7 +498,11 @@ async fn redact_job(
         "UPDATE vin_deletion_requests SET jobs_redacted = jobs_redacted + 1, \
              events_deleted = events_deleted + $3, objects_removed = objects_removed + $4, \
              datasets_removed = datasets_removed + $5, \
-             audit_rows_redacted = audit_rows_redacted + $6 \
+             audit_rows_redacted = audit_rows_redacted + $6, \
+             failure_details_removed = failure_details_removed + $7, \
+             comm_log_requests_removed = comm_log_requests_removed + $8, \
+             work_records_removed = work_records_removed + $9, \
+             annotations_removed = annotations_removed + $10 \
          WHERE tenant_id = $1::uuid AND id = $2::uuid",
     )
     .bind(tenant)
@@ -445,6 +511,10 @@ async fn redact_job(
     .bind(removed.objects)
     .bind(removed.datasets.datasets)
     .bind(db::bigint(audit_rows)?)
+    .bind(removed.failure_details)
+    .bind(removed.comm_log_requests)
+    .bind(removed.datasets.work_records)
+    .bind(removed.datasets.annotations)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -506,9 +576,42 @@ async fn set_state(
     Ok(())
 }
 
-/// Sets the request's state, and completes it when nothing of its jobs is left, in one
-/// transaction. Answers whether it completed it.
-async fn finish(pool: &PgPool, tenant: &str, request: &str) -> Result<bool, sqlx::Error> {
+/// At most `$4` datasets of the VIN `$2` of the tenant `$1` that have no job and were stored
+/// before `$3`.
+const JOBLESS_DATASETS_SQL: &str = "SELECT id::text FROM datasets \
+     WHERE tenant_id = $1::uuid AND vin = $2 AND job_id IS NULL AND created_at < $3::timestamptz \
+     ORDER BY id LIMIT $4 FOR UPDATE";
+
+/// Nulls the VIN of at most `$5` audit rows of the VIN `$2` of the tenant `$1`: those without a
+/// job recorded before `$3`, and those of the jobs the request `$4` targets, which a writer that
+/// ran beside a job's redaction can have copied the VIN to.
+const AUDIT_SQL: &str = "UPDATE audit_log SET vin = NULL \
+     WHERE tenant_id = $1::uuid AND vin = $2 AND id IN ( \
+         SELECT a.id FROM audit_log a WHERE a.tenant_id = $1::uuid AND a.vin = $2 \
+             AND ((a.job_id IS NULL AND a.recorded_at < $3::timestamptz) \
+                 OR a.job_id IN (SELECT d.job_id FROM vin_deletion_jobs d \
+                     WHERE d.tenant_id = $1::uuid AND d.request_id = $4::uuid)) \
+         LIMIT $5)";
+
+/// What one transaction of [`finish`] did.
+enum Finished {
+    /// The request is completed.
+    Completed,
+    /// A batch was removed and there may be more: the next transaction goes on.
+    More,
+    /// Nothing to do in this pass: a targeted job or an object of one is left, or another server
+    /// holds the request.
+    Left,
+}
+
+/// Sets the request's state, or removes a batch of at most `limit` datasets and audit rows of
+/// what has no job, and completes the request when nothing is left, in one transaction.
+async fn finish(
+    pool: &PgPool,
+    tenant: &str,
+    request: &str,
+    limit: u32,
+) -> Result<Finished, sqlx::Error> {
     let mut tx = retention_pass::begin_batch(pool, tenant).await?;
     let open: Option<(String, String)> = sqlx::query_as(
         "SELECT vin, requested_at::text FROM vin_deletion_requests \
@@ -520,7 +623,7 @@ async fn finish(pool: &PgPool, tenant: &str, request: &str) -> Result<bool, sqlx
     .fetch_optional(&mut *tx)
     .await?;
     let Some((vin, requested_at)) = open else {
-        return Ok(false);
+        return Ok(Finished::Left);
     };
     let (unended, undone, removing): (i64, i64, bool) = sqlx::query_as(
         "SELECT count(*) FILTER (WHERE j.finished_at IS NULL), \
@@ -541,29 +644,46 @@ async fn finish(pool: &PgPool, tenant: &str, request: &str) -> Result<bool, sqlx
         let state = if unended > 0 { "waiting" } else { "pending" };
         set_state(&mut tx, tenant, request, state).await?;
         tx.commit().await?;
-        return Ok(false);
+        return Ok(Finished::Left);
     }
-    // What has no job and was stored before the request.
-    let datasets: Vec<String> = sqlx::query_scalar(
-        "SELECT id::text FROM datasets WHERE tenant_id = $1::uuid AND vin = $2 \
-             AND job_id IS NULL AND created_at < $3::timestamptz ORDER BY id FOR UPDATE",
-    )
-    .bind(tenant)
-    .bind(&vin)
-    .bind(&requested_at)
-    .fetch_all(&mut *tx)
-    .await?;
+    let datasets: Vec<String> = sqlx::query_scalar(JOBLESS_DATASETS_SQL)
+        .bind(tenant)
+        .bind(&vin)
+        .bind(&requested_at)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+    let full_of_datasets = datasets.len() as u64 >= u64::from(limit);
     let datasets = dataset_retention::remove_datasets(&mut tx, tenant, &datasets).await?;
-    let audit_rows = sqlx::query(
-        "UPDATE audit_log SET vin = NULL WHERE tenant_id = $1::uuid AND vin = $2 \
-             AND job_id IS NULL AND recorded_at < $3::timestamptz",
+    let audit_rows = sqlx::query(AUDIT_SQL)
+        .bind(tenant)
+        .bind(&vin)
+        .bind(&requested_at)
+        .bind(request)
+        .bind(i64::from(limit))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    sqlx::query(
+        "UPDATE vin_deletion_requests SET datasets_removed = datasets_removed + $3, \
+             work_records_removed = work_records_removed + $4, \
+             annotations_removed = annotations_removed + $5, \
+             audit_rows_redacted = audit_rows_redacted + $6 \
+         WHERE tenant_id = $1::uuid AND id = $2::uuid",
     )
     .bind(tenant)
-    .bind(&vin)
-    .bind(&requested_at)
+    .bind(request)
+    .bind(datasets.datasets)
+    .bind(datasets.work_records)
+    .bind(datasets.annotations)
+    .bind(db::bigint(audit_rows)?)
     .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    .await?;
+    if full_of_datasets || audit_rows >= u64::from(limit) {
+        set_state(&mut tx, tenant, request, "pending").await?;
+        tx.commit().await?;
+        return Ok(Finished::More);
+    }
     sqlx::query(
         "UPDATE job_checkpoints c SET vin = NULL FROM vin_deletion_jobs d \
          WHERE d.tenant_id = $1::uuid AND d.request_id = $2::uuid \
@@ -596,20 +716,17 @@ async fn finish(pool: &PgPool, tenant: &str, request: &str) -> Result<bool, sqlx
     .rows_affected();
     sqlx::query(
         "UPDATE vin_deletion_requests SET state = 'completed', completed_at = now(), vin = NULL, \
-             datasets_removed = datasets_removed + $3, \
-             audit_rows_redacted = audit_rows_redacted + $4, locks_removed = $5 \
+             locks_removed = $3 \
          WHERE tenant_id = $1::uuid AND id = $2::uuid",
     )
     .bind(tenant)
     .bind(request)
-    .bind(datasets.datasets)
-    .bind(db::bigint(audit_rows)?)
     .bind(db::bigint(locks)?)
     .execute(&mut *tx)
     .await?;
     audit::vin_deletion_completed(&mut tx, tenant, request).await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(Finished::Completed)
 }
 
 fn failed(gate: &Gate, tenant: &str, error: &sqlx::Error, report: &mut Report) {
@@ -653,15 +770,20 @@ async fn pass(
     report.swept = swept.swept;
     report.sweep_failures = swept.sweep_failures;
     for (tenant, request) in &open {
-        match finish(pool, tenant, request).await {
-            Ok(done) => report.completed += u64::from(done),
-            Err(error) => failed(gate, tenant, &error, &mut report),
+        loop {
+            match finish(pool, tenant, request, limit).await {
+                Ok(Finished::More) => continue,
+                Ok(Finished::Completed) => report.completed += 1,
+                Ok(Finished::Left) => {}
+                Err(error) => failed(gate, tenant, &error, &mut report),
+            }
+            break;
         }
     }
     Ok(report)
 }
 
-/// One pass with pages of at most `limit` jobs, for a test that needs it at a moment it chooses.
+/// One pass with pages of at most `limit` jobs and batches of at most `limit` rows, for a test that needs it at a moment it chooses.
 /// Tests only.
 #[doc(hidden)]
 pub async fn delete_requested(

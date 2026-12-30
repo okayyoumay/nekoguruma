@@ -355,7 +355,7 @@ for (const [name, job, message] of [
   [
     'whose dataset was removed',
     { datasetRemovedAt: '2026-12-01T00:00:00Z' },
-    'The dataset and its work records were removed when their retention ended.',
+    'The dataset and its work records have been removed.',
   ],
   ['whose result made no dataset', { datasetError: 'malformed' }, 'The job has no dataset (malformed).'],
   ['that has no dataset yet', {}, 'The job has no dataset yet.'],

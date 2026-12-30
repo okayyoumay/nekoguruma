@@ -71,6 +71,7 @@ use crate::operator_session::{SessionOperator, ok_json};
 use crate::problem::{Problem, database_failure};
 use crate::register::{bounded_body_within, is_json};
 use crate::retention_settings::{self, job_retain_until};
+use crate::vin_deletion;
 
 /// The route's path.
 pub const PATH: &str = "/api/v1/jobs";
@@ -1327,6 +1328,12 @@ impl Inner {
             .seal(&instruction)
             .await
             .map_err(|e| JobError::Internal(e.to_string()))?;
+
+        // Before the insert and while this transaction holds no row lock, so that a VIN deletion
+        // request made meanwhile waits for this job or this job comes after it (ADR-604).
+        if let Some(vin) = &spec.vin {
+            vin_deletion::lock_for_creation(&mut tx, &operator.tenant_id, vin).await?;
+        }
 
         let inserted: Option<StoredRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO jobs (tenant_id, id, kind, agent_id, operator_id, vci_id, vin, \

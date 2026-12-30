@@ -144,7 +144,8 @@ The job's ID (`jobs.id`, UUIDv7) is made by the server when it creates the job; 
 comment called it client-generated, and the column's comment now says the server makes it (design
 4.4). The client's token for a job is `idempotency_key`, unique per tenant and kept for the row's
 life. `request_hash` is the SHA-256 of the normalized request that created the job (32 bytes, a
-CHECK; null for a row inserted by other means, which no request replays): a request that finds its
+CHECK; null for a row inserted by other means and for one whose VIN was deleted (ADR-604), which no
+request replays): a request that finds its
 key taken replays the stored job only for the same operator with an equal hash (ADR-477), and only
 while the job's agent lists that operator (ADR-567).
 `ir_digests` holds the job's IR documents as lowercase hex SHA-256, ascending and without
@@ -371,7 +372,7 @@ The server applies a stored `jobState` event to the sender's own job (ADR-481): 
 no CHECK: the server keeps only what its rule allows, and a bound in the column would turn a bad
 report into a failure of the agent's whole transaction. `failure_detail` is vehicle data (design
 4.3): the retention pass nulls it and deletes the job's stored events (below, ADR-589), and the
-VIN deletion of design 4.3 must cover both. A job the agent reports as needsOnSiteRecovery has
+VIN deletion of design 4.3 covers both (below, ADR-604). A job the agent reports as needsOnSiteRecovery has
 `finished_at` set; a later report that reopens it clears `finished_at` and the failure columns.
 An `expired` end the expiry task wrote has `expired_at_deadline` true (migration 0017, ADR-520):
 a later report past `received` replaces that end, or reopens the job and takes its vehicle lock
@@ -403,7 +404,8 @@ expiry of a job past its start deadline, ADR-487, the cancel of a job it never s
 end of a job a `reconcile` no longer names, ADR-520, ADR-569 and ADR-591) or the agent reports it (ADR-481); a reopened needsOnSiteRecovery job holds no row, and a reopened deadline end holds one only when no other job's unexpired row holds the VIN. A new job
 kind that the route creates needs a `confirmation_defaults` row from a migration and its
 `Kind::lock_secs` arm.
-The columns hold no foreign keys and a stale row keeps its VIN until a take replaces it.
+The columns hold no foreign keys and a stale row keeps its VIN until a take replaces it or a VIN
+deletion removes it.
 
 **VIN deletion requests (design 4.3, ADR-604)**
 `vin_deletion_requests` holds a tenant's requests: who asked, a state (`pending`, `waiting`,
@@ -413,7 +415,7 @@ is a partial unique index on `(tenant_id, vin)`, so one request per tenant and V
 `vin_deletion_jobs` holds the jobs a request targets, those that named the VIN when it was made,
 with `done_at` once redacted. A redacted job has `vin_redacted_at` and a null `vin`,
 `request_hash`, `signed_job` and `failure_detail`; its `details_removed_at` is set as by
-retention.
+retention. They stay so: no later report is applied to a redacted job (ADR-604).
 
 **`audit_log`: one row per recorded action, written by the transaction that does it**
 The server writes a row inside the transaction of the action, so a rolled-back action leaves none
@@ -444,7 +446,12 @@ written today:
   `operator_id` is the administrator who asked, `agent_id`, `job_id`, `vin` and
   `confirmation_level` are NULL, and `detail` has `requestId` and, for the first, `jobs` (how
   many are targeted), for the second `requestedAt`, `jobsRedacted`, `eventsDeleted`,
-  `objectsRemoved`, `datasetsRemoved`, `auditRowsRedacted` and `locksRemoved`.
+  `failureDetailsRemoved`, `objectsRemoved`, `commLogRequestsRemoved`, `datasetsRemoved`,
+  `workRecordsRemoved`, `annotationsRemoved`, `auditRowsRedacted` and `locksRemoved`.
+- `jobReportAfterVinDeletion` (a stored `jobState` report other than `received` on a job whose VIN
+  was deleted, which changes nothing of the job, ADR-604; one row per such report, in the
+  transaction that stores it): `operator_id`, `vin` and `confirmation_level` are NULL, `agent_id`
+  and `job_id` are the job's, and `detail` has `state` (the reported state) only.
 - `retentionRecordsRemoved` (the removal of expired datasets, ADR-588; one row per tenant and
   committed transaction that removed something): `operator_id`, `agent_id`, `job_id`, `vin` and
   `confirmation_level` are NULL, and `detail` has `datasets`, `workRecords`, `annotations`,

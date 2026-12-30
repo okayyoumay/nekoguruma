@@ -486,6 +486,30 @@ async fn a_digest_is_served_only_as_the_kind_its_row_has() {
 }
 
 /// R8: a stored instruction that does not decode is a 500 and a warning.
+// A job whose VIN was deleted has no instruction to name an object, and is answered as a job
+// that does not exist (ADR-604).
+#[tokio::test]
+async fn a_redacted_jobs_download_is_the_unknown_jobs_404() {
+    let fx = Fx::new(With::Real).await;
+    let n = named(&fx, 5).await;
+    let r = ask(&fx, &n.doc(5)).await;
+    assert_eq!(r.status, 200, "{} {}", r.head, r.body);
+    sqlx::query(
+        "UPDATE jobs SET state = 'failed', finished_at = now(), signed_job = NULL, \
+             vin_redacted_at = now() \
+         WHERE id = $1::uuid",
+    )
+    .bind(&n.job)
+    .execute(&fx.u.w.pool)
+    .await
+    .unwrap();
+    let redacted = ask(&fx, &n.doc(5)).await;
+    problem(&redacted, 404, "redacted");
+    let unknown = ask(&fx, &body(&v4(), 5, "document", &n.document)).await;
+    assert_eq!(redacted.body, unknown.body);
+    fx.finish().await;
+}
+
 #[tokio::test]
 async fn a_stored_instruction_that_does_not_decode_is_500() {
     let (log, _guard) = capture();

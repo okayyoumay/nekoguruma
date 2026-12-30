@@ -156,8 +156,8 @@ dir = "/opt/nekoguruma/ui"   # absolute; holds index.html
    most `shutdown_grace_secs`, and exit 0. A second signal during the grace period ends the wait
    at once (still exit 0). What is still open then is aborted: the HTTP connections first, then
    the hub's tasks (the control channel sessions, the revocation pass, the completion pass, the delivery queue, the
-   job expiry task, the removal of expired datasets, the communication-log task and the cancel
-   delivery task), then the object server is stopped (SIGTERM, at most 10 seconds, then SIGKILL;
+   job expiry task, the removal of expired datasets, the removal of expired job details, the VIN
+   deletion task, the communication-log task and the cancel delivery task), then the object server is stopped (SIGTERM, at most 10 seconds, then SIGKILL;
    a second signal kills it at once), then the database pool is closed (see "The control channel"
    below). The tasks are started by `Server::run` before it accepts a request, and each one ends
    at the stop, so none runs against a closed pool. A connection that has not delivered a complete
@@ -822,7 +822,8 @@ ngr-server user disable --config <file> --username alice
   request names one, the name `startDeadline` and its normalized seconds, so that a request
   without it hashes as before and another deadline, or the field added or dropped, is another
   request: the existing 422), with the operator left out (the row's operator is compared). A
-  replay is answered before the bounds are judged. The 202 body is the `Job`
+  replay is answered before the bounds are judged. A job whose VIN was deleted has no hash, so a
+  repeat of its request is that 422 (ADR-604). The 202 body is the `Job`
   (`jobId`, `kind`, `state`, `progressPermille`, `confirmation.level`, `graceEndsAt` when the job
   had a grace period, and `failure.code` and
   `failure.procedureCode` when the job has a failure code, never the detail), built by one function
@@ -843,7 +844,9 @@ ngr-server user disable --config <file> --username alice
   concurrent take of the same VIN waits for the other transaction and re-checks the row it left;
   a wait past the 5 second lock timeout is 503. A replay answers 202 before any lock is read,
   and a job with no VIN takes no lock. The take comes before the agent and key locks, so its wait
-  holds neither. No sweeper removes expired rows: the next take replaces them.
+  holds neither. No sweeper removes expired rows: the next take replaces them, and a VIN deletion
+  removes the VIN's row. A creation with a VIN also takes `vin_deletion::lock_for_creation`
+  before the insert, while it holds no row lock (see "VIN deletion").
 - **The audit row** (design 8.2.3, 4.3, ADR-484). The first statement after the job insert
   wins, before the vehicle lock is taken, in `audit.rs`: `INSERT INTO audit_log ... SELECT ...
   FROM jobs` for the job just inserted, so the row is the job's own values: tenant, operator,
@@ -961,7 +964,7 @@ also refuses a route mounted any other way.
   agent; no role is asked for, the caller need not be the creator, and a revoked agent's jobs
   stay readable. Every other case (no such job, an ID that is not a lowercase UUID, another
   tenant's job, a caller not listed) is the same 404. A replay of a creation follows the same
-  rule (ADR-567). A failed read is 503 (500 for a fault of
+  rule (ADR-567), except that a job whose VIN was deleted replays for nobody (422, ADR-604). A failed read is 503 (500 for a fault of
   the query or its row), each logged at most once a minute. Nothing is written, the audit log
   included.
 - `GET /api/v1/jobs/{jobId}/result` (`api/openapi.yaml`; `job_results.rs`; design 6.8, ADR-571):
@@ -1373,7 +1376,7 @@ it started; both log-request writes lock the jobs `FOR SHARE` in ID order and an
 also counts `objects`, `commLogRequests`, `datasets`, `workRecords` and `annotations`. A
 failed batch is undone whole, ends that tenant's part and is one gated warning. `agent_events.rs`'s
 move, reopen and end statements clear the mark, so a job opened or ended again is taken again at its
-new date. No deletion touches `agent_event_cursor`. The removal of a set of jobs' details is
+new date (none of them runs for a job whose VIN was deleted, ADR-604). No deletion touches `agent_event_cursor`. The removal of a set of jobs' details is
 `remove_job_details`, which the VIN deletion calls too.
 
 ## VIN deletion
@@ -1385,23 +1388,30 @@ new date. No deletion touches `agent_event_cursor`. The removal of a set of jobs
   body (at most `vin_deletion::MAX_BODY`, 1024 bytes, 413; 408; broken, 400), the Content-Type and
   an object of exactly the text `vin` (else 400), then its form (400 `Invalid vin`); for `GET`, the
   ID (404). The serde error of a refused body is not logged, since it can quote a VIN. `POST` is
-  one READ COMMITTED transaction: it judges the permission again, inserts the request unless the
+  one READ COMMITTED transaction: it judges the permission again, takes the advisory lock of the
+  tenant and VIN exclusively (a creation of a job with a VIN takes it shared until it commits, so
+  no job created before is missed), inserts the request unless the
   VIN has one in progress (`ON CONFLICT DO NOTHING` on the partial unique index), and for a new
   one records its target jobs and the `vinDeletionRequested` audit row. It answers 202.
 - **The task** is one of the hub's set (`Server::start` turns it on, `Server::bind` leaves it off,
   a test turns it on with `with_vin_deletion`; `vin_deletion_enabled` tells). It passes at start
   and then every `vin_deletion::PERIOD` (10 seconds), with `retention_pass`'s loop, stop and
-  `Settings`; `limit` is the page of jobs it reads at a time. `vin_deletion::delete_requested`
+  `Settings`; `limit` is the page of jobs it reads at a time and the rows of one completion batch. `vin_deletion::delete_requested`
   runs one pass for a test.
 - **A pass** takes each request in progress: every ended target that is not done, in a
   transaction of its own (`retention_pass::begin_batch`, the job `FOR NO KEY UPDATE SKIP LOCKED`,
   `job_retention::remove_job_details`, the audit rows, the job's columns, the target's `done_at`
   and the request's counts). A failed job is warned about (once a minute, with no VIN) and the
   others go on. Then it sweeps the `removing` rows with the retention sweep, and last judges each
-  request in one transaction: `waiting`, `pending`, or the completion of ADR-604 item 5.
+  request: `waiting`, `pending`, or the completion of ADR-604 item 5, in as many transactions as
+  the datasets and audit rows without a job take, `limit` of each at most in one.
 - **A redacted job** has no `signed_job`: `uploads::stored_instruction` answers `Redacted`, which
   a result read takes as no result and the upload and download routes as no job, and the
   communication-log scope shows generation 1 and judges the job as one whose details were removed.
+  It is also final: `job_state::decide` answers `AfterDeletion` for any report but `received`,
+  which `agent_events.rs` records as a `jobReportAfterVinDeletion` audit row, and after the commit
+  `job_queue.rs` warns and, when the reported state is not an end, queues one `cancelCommand`
+  (ADR-604).
 
 ## Work records
 
@@ -1744,7 +1754,8 @@ connection with hyper's `with_upgrades()`.
   (`last_reported_at`, `delivered_at` when null; never the state), the report time alone (the
   state is the row's), a move (the state and both stamps; on a reopened needsOnSiteRecovery also
   the end and the failure columns cleared, no lock taken again), a reopen of an `expired` the
-  expiry task wrote at a deadline (`expired_at_deadline`, ADR-520 item 6: the state and both
+  expiry task wrote at a deadline (`expired_at_deadline`, ADR-520 item 6, never for a job whose
+  VIN was deleted, ADR-604: the state and both
   stamps, the end cleared, and in the same statement the vehicle lock taken again under the
   creation's rule with the job's run limit as its expiry; when another job holds an unexpired lock
   the job stays open without it, a `jobReopenedWithoutLock` audit row names the holder, and the
@@ -1804,6 +1815,7 @@ connection with hyper's `with_upgrades()`.
   (the dropped statement rolls back), before the pool closes. A report past `received` that the
   agent sends after this end replaces it (an end) or reopens the job (any other state), since the
   agent may have started the job before its report arrived (`job_state::decide`, ADR-520 item 6).
+  A job whose VIN was deleted takes neither (ADR-604).
 - **The communication-log Web API (`comm_log_uploads.rs`, ADR-508 items 1 and 2).**
   `GET /api/v1/comm-log-uploads/scope?jobId=...` and `POST /api/v1/comm-log-uploads`, both behind
   the operator session layer (the POST also checks the Origin). Both take 1 to 32 distinct
@@ -2043,7 +2055,10 @@ a new migration file rebuilds the crate. How migrations are written and applied 
   and a re-end, receipt-dated events, the cursor and a repeat of a removed event, held rows, two
   passes at once, the batch limit, the audit rows and the stop, the sweep and its crash points and store
   failures, the 24-hour `open` boundary, a begin and a log request refused for a marked job, the
-  meeting with the dataset pass and the migration's unmarking. `job_expiry.rs` covers the expiry statement and its task (ADR-487; the case names in its
+  meeting with the dataset pass and the migration's unmarking. `vin_deletion.rs` covers the VIN
+  deletion requests (ADR-604): what is removed and redacted, who may ask, waiting for a running
+  job, the batches, the advisory lock against job creation, and a redacted job's replay, uploads,
+  downloads, log requests and later reports. `job_expiry.rs` covers the expiry statement and its task (ADR-487; the case names in its
   comments are the rows of the ADR's table): a job ended from its deadline and not before,
   delivered or not, with no failure, no write to the event, cursor or feed tables and no audit row
   but the end's `jobEnded`; the

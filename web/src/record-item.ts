@@ -10,7 +10,10 @@ import {
   type StoredValue,
   type Refusal,
   type TemplateItem,
+  type Verdict,
+  type WorkRecord,
 } from './api.ts';
+import { verdictOf } from './judgement.ts';
 import { controlStyles } from './styles.ts';
 
 /** What a view says of a record that a read or a write no longer finds. */
@@ -37,6 +40,8 @@ function shown(value: StoredValue): string {
   return String(value);
 }
 
+const VERDICTS: Record<Verdict, string> = { ok: 'OK', ng: 'NG' };
+
 /** What a number or a text item's criteria allow, or nothing. */
 function allowed({ type, criteria }: TemplateItem): string {
   const { min, max, maxLength } = criteria ?? {};
@@ -56,8 +61,12 @@ function allowed({ type, criteria }: TemplateItem): string {
  * saved stays, and the element says that the stored one has changed. A write names the version the
  * form's value was taken from or typed against; one that is no longer the item's is refused, and
  * the element then reads the item again and leaves what was typed, so that the operator can compare
- * the two and save again. An older `stored` than the one held is ignored. Fires `ngr-signed-out`
- * when the server answers that there is no session.
+ * the two and save again. An older `stored` than the one held is ignored. An item with a pass
+ * condition shows the stored value's verdict as the server answered it, and, while a value is
+ * typed, the verdict that value would get (ADR-602). Fires `ngr-item-saved` after a write the
+ * server took and `ngr-record-read`, with the record as its detail, when it has read the record
+ * again after a refused one, so that what the view says of the whole record can follow. Fires
+ * `ngr-signed-out` when the server answers that there is no session.
  */
 class NgrRecordItem extends LitElement {
   static override styles = [
@@ -109,6 +118,7 @@ class NgrRecordItem extends LitElement {
     message: { state: true },
     failure: { state: true },
     refusedPart: { state: true },
+    typedVerdict: { state: true },
   };
 
   declare recordId: string;
@@ -120,6 +130,8 @@ class NgrRecordItem extends LitElement {
   declare private failure: string;
   /** The control a refusal is about. */
   declare private refusedPart: 'value' | 'reason' | null;
+  /** The verdict of what has been typed and not saved. */
+  declare private typedVerdict: Verdict | null;
 
   /** Whether the value control has been changed since it was last filled. */
   private changed = false;
@@ -138,6 +150,7 @@ class NgrRecordItem extends LitElement {
     this.message = '';
     this.failure = '';
     this.refusedPart = null;
+    this.typedVerdict = null;
   }
 
   override firstUpdated(): void {
@@ -177,6 +190,7 @@ class NgrRecordItem extends LitElement {
       control.value = value === null ? '' : String(value);
     }
     this.changed = false;
+    this.typedVerdict = null;
     this.baseVersion = this.version();
   }
 
@@ -202,9 +216,17 @@ class NgrRecordItem extends LitElement {
     this.failure = '';
   }
 
+  /** The verdict of the control's value; none for a number that cannot be sent as written. */
+  private judgeTyped(): Verdict | null {
+    const text = this.control()?.value ?? '';
+    if (this.definition.type === 'number' && text !== '' && !sentAsWritten(text)) return null;
+    return verdictOf(this.definition, this.entered(text));
+  }
+
   private readonly onValue = (): void => {
     this.changed = true;
     this.valueEdits += 1;
+    this.typedVerdict = this.judgeTyped();
     this.corrected('value');
   };
 
@@ -260,6 +282,7 @@ class NgrRecordItem extends LitElement {
         else this.baseVersion = answer.item.version;
         if (this.reasonEdits === reasonEdits) reason.value = '';
         this.message = 'Saved.';
+        this.dispatchEvent(new CustomEvent('ngr-item-saved'));
         break;
       case 'failed':
         if (answer.code === 'STALE_ITEM_VERSION') await this.conflicted();
@@ -297,6 +320,7 @@ class NgrRecordItem extends LitElement {
           : failureMessage('The item was changed by someone else; reading it again', answer);
       return;
     }
+    this.dispatchEvent(new CustomEvent<WorkRecord>('ngr-record-read', { detail: answer.record }));
     this.stored = answer.record.items.find(({ itemId }) => itemId === this.definition.id);
     // The operator is shown the item's value now, and saving again replaces it.
     this.baseVersion = this.version();
@@ -369,6 +393,11 @@ class NgrRecordItem extends LitElement {
       <form method="post" aria-labelledby="item" @submit=${this.onSubmit}>
         <label for="value">New value</label>
         ${this.valueControl()} ${range === '' ? '' : html`<p>Allowed: ${range}</p>`}
+        <p class="hint" aria-live="polite">
+          ${this.typedVerdict === null
+            ? ''
+            : `Verdict of what is typed: ${VERDICTS[this.typedVerdict]}`}
+        </p>
         <label for="reason">Reason</label>
         <input
           id="reason"
@@ -390,12 +419,22 @@ class NgrRecordItem extends LitElement {
     `;
   }
 
+  /** The stored value's verdict, for an item that has a pass condition. */
+  private verdict(): TemplateResult | typeof nothing {
+    if (this.definition.criteria?.pass === undefined) return nothing;
+    const verdict = this.stored?.verdict ?? null;
+    return html`<p>
+      Verdict: <span class="verdict">${verdict === null ? 'None' : VERDICTS[verdict]}</span>
+    </p>`;
+  }
+
   override render(): TemplateResult {
-    const { id, type, autoFill } = this.definition;
+    const { id, type, autoFill, required } = this.definition;
     const byHand = type !== 'attachment' && autoFill === undefined;
     return html`
-      <h5 id="item">${id}</h5>
+      <h5 id="item">${id}${required === true ? ' (required)' : ''}</h5>
       <p>Stored value: <span class="stored">${shown(this.stored?.value ?? null)}</span></p>
+      ${this.verdict()}
       ${byHand && this.stored?.origin !== 'autoFilled'
         ? this.form()
         : html`<p>This item is not edited by hand.</p>`}

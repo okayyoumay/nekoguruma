@@ -2445,7 +2445,7 @@ paths:
       summary: List the work records of a dataset (4.3.1, ADR-585)
       description: |
         Answers the records of a `procedure` dataset without their items, oldest first, not
-        paged. Who may read them is who may read the dataset (`GET /v1/datasets/{datasetId}`);
+        paged, each with whether it is `complete` and how many items failed (ADR-602). Who may read them is who may read the dataset (`GET /v1/datasets/{datasetId}`);
         everything else is the **404** of `GET /v1/jobs/{jobId}` for no job. It asks for no role
         and writes nothing.
       security:
@@ -2469,13 +2469,14 @@ paths:
                 properties:
                   records:
                     type: array
-                    items: { $ref: '#/components/schemas/WorkRecordSummary' }
+                    items: { $ref: '#/components/schemas/WorkRecordListEntry' }
         '401': { $ref: '#/components/responses/Problem' }
         '404':
           description: The caller can read no dataset of this ID
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
     post:
       tags: [data]
@@ -2553,7 +2554,8 @@ paths:
       summary: Read a work record with its items (4.3.1, ADR-585)
       description: |
         `items` holds each item that has been written, in the byte order of the item IDs; an item
-        never written is absent. Read under the rule of the record's dataset; everything else is
+        never written is absent. The record is judged against its template version (ADR-602):
+        `complete`, `missingRequired` and `failed`. Read under the rule of the record's dataset; everything else is
         the **404** of `GET /v1/jobs/{jobId}` for no job. It asks for no role and writes nothing.
       security:
         - operatorSession: []
@@ -2576,6 +2578,7 @@ paths:
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
 
   /v1/records/{recordId}/items/{itemId}:
@@ -2588,8 +2591,9 @@ paths:
         is read. The value is judged against the record's template version: a number within
         `criteria.min` and `criteria.max`, one of the `choice` item's values, `true` or `false`,
         or a text of at most `criteria.maxLength` Unicode scalar values and with no control
-        character but line feed, carriage return and tab; `null` clears the item. `required` and
-        `criteria.pass` are not judged. An `attachment` item, an item that declares `autoFill`
+        character but line feed, carriage return and tab; `null` clears the item, a required one
+        included. A value that fails `criteria.pass` is accepted: the answer's `verdict`, stored
+        with the item and its history entry, says `ng` (ADR-602). An `attachment` item, an item that declares `autoFill`
         and an auto-filled value are not written. The value the item holds already (numbers by
         value) answers **200** and changes nothing, whatever `baseVersion` says; another value
         against a version that is not the item's is **409**. A number that exists needs a
@@ -3618,11 +3622,11 @@ components:
         templateId: { type: string, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*$' }
         templateVersion: { type: integer, minimum: 1, maximum: 2147483647 }
 
-    WorkRecordSummary:
+    WorkRecordListEntry:
       type: object
-      description: A work record without its items (4.3.1)
+      description: A work record in a dataset's list (4.3.1, ADR-602)
       additionalProperties: false
-      required: [recordId, datasetId, templateId, templateVersion, version, createdBy, createdAt]
+      required: [recordId, datasetId, templateId, templateVersion, version, createdBy, createdAt, complete, failedCount]
       properties:
         recordId: { type: string, format: uuid }
         datasetId: { type: string, format: uuid }
@@ -3631,12 +3635,14 @@ components:
         version: { type: integer, minimum: 1, description: 1 when created, one more for each applied item write }
         createdBy: { type: string, format: uuid, description: The operator's ID }
         createdAt: { type: string, format: date-time }
+        complete: { type: boolean, description: Whether every required item of the template version has a value }
+        failedCount: { type: integer, minimum: 0, description: The number of items whose verdict is `ng` }
 
     WorkRecord:
       type: object
       description: Work record based on a record template (4.3.1)
       additionalProperties: false
-      required: [recordId, datasetId, templateId, templateVersion, version, createdBy, createdAt, items]
+      required: [recordId, datasetId, templateId, templateVersion, version, createdBy, createdAt, items, complete, missingRequired, failed]
       properties:
         recordId: { type: string, format: uuid }
         datasetId: { type: string, format: uuid }
@@ -3648,6 +3654,15 @@ components:
         items:
           type: array
           items: { $ref: '#/components/schemas/WorkRecordItem' }
+        complete: { type: boolean, description: Whether every required item has a value (ADR-602) }
+        missingRequired:
+          type: array
+          items: { type: string }
+          description: The IDs of the required items without a value, in the template's order
+        failed:
+          type: array
+          items: { type: string }
+          description: The IDs of the items whose verdict is `ng`, in the template's order
 
     WorkRecordItem:
       type: object
@@ -3655,11 +3670,17 @@ components:
         An item that has been written. The answer to a write of `null` to an item never written
         has `version` 0 and no `origin`, `updatedBy` or `updatedAt`.
       additionalProperties: false
-      required: [itemId, value, version]
+      required: [itemId, value, version, verdict]
       properties:
         itemId: { type: string }
         value: { description: 'Of the item''s type; `null` when cleared' }
         version: { type: integer, minimum: 0, description: 'One more for each applied write; 0 for an item never written' }
+        verdict:
+          type: [string, 'null']
+          enum: [ok, ng, null]
+          description: |
+            Whether the value meets every condition of the item's `criteria.pass`; `null` for
+            an item without one and for an empty value (`null` or only white space). ADR-602
         origin: { type: string, enum: [manual, autoFilled] }
         updatedBy: { type: [string, 'null'], format: uuid, description: The operator's ID }
         updatedAt: { type: string, format: date-time }
@@ -3679,12 +3700,16 @@ components:
     WorkRecordEdit:
       type: object
       additionalProperties: false
-      required: [itemId, version, baseValue, newValue, reason, editorId, editedAt]
+      required: [itemId, version, baseValue, newValue, verdict, reason, editorId, editedAt]
       properties:
         itemId: { type: string }
         version: { type: integer, minimum: 1, description: The item's version that the edit made }
         baseValue: { description: 'The value before the edit; `null` when there was none' }
         newValue: { description: 'The value the edit wrote; `null` when it cleared the item' }
+        verdict:
+          type: [string, 'null']
+          enum: [ok, ng, null]
+          description: The verdict of `newValue` as the edit stored it; `null` also for an edit made before verdicts were stored
         reason: { type: [string, 'null'] }
         editorId: { type: string, format: uuid }
         editedAt: { type: string, format: date-time }

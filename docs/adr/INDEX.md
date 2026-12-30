@@ -574,7 +574,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-582](ADR-582-the-page-sends-on-site-approval-to-the-agent-and-resends-while-the-job-waits.md) | The Page Sends On-Site Approval to the Agent, and Resends While the Job Waits | Accepted (Decision item 7 revised by ADR-595: the form also creates actuator-test jobs) | design 6.3, 9.6, 16.3, `web/`, `crates/server`, `crates/ngr-server-harness`; amends ADR-566 item 5; uses ADR-559, ADR-579 and ADR-580 |
 | [ADR-583](ADR-583-a-completed-jobs-result-becomes-a-dataset-that-names-its-object.md) | A Completed Job's Result Becomes a Dataset That Names Its Object | Accepted (item 8 complemented by ADR-584: work records and annotations go with their dataset; its empty `retain_until` is filled by ADR-587; item 8 amended by ADR-588: retention removes the dataset by its own date, before the result object) | design 4.3 / 4.5, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-584](ADR-584-record-templates-are-versioned-server-data-and-records-go-with-their-dataset.md) | Record Templates Are Versioned Server Data; Work Records and Annotations Go With Their Dataset | Accepted (item 6 refined by ADR-585 and ADR-586; the change feed it defers is built by ADR-597) | design 4.3.1 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
-| [ADR-585](ADR-585-work-records-are-bound-to-a-procedure-dataset-and-written-one-item-at-a-time.md) | Work Records Are Bound to a `procedure` Dataset and Written One Item at a Time | Accepted (item 5's locks are followed by the change-feed head row, ADR-597; item 6's `baseVersion` chosen by ADR-598 for a value typed in the browser) | design 4.3.1 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
+| [ADR-585](ADR-585-work-records-are-bound-to-a-procedure-dataset-and-written-one-item-at-a-time.md) | Work Records Are Bound to a `procedure` Dataset and Written One Item at a Time | Accepted (item 5's locks are followed by the change-feed head row, ADR-597; item 6's `baseVersion` chosen by ADR-598 for a value typed in the browser; item 8's not judging `required` and `criteria.pass` superseded by ADR-602) | design 4.3.1 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-586](ADR-586-annotations-are-added-to-a-dataset-and-listed-and-not-yet-edited.md) | Annotations Are Added to a Dataset and Listed, and Not Yet Edited | Accepted (item 1: the change feed is built by ADR-597, and annotations are deleted, using the columns, by ADR-599; items 4 and 7 refined by ADR-599 for deleted annotations) | design 4.3 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-587](ADR-587-a-retention-setting-per-tenant-dates-ended-jobs-and-a-change-recomputes-them.md) | A Retention Setting per Tenant Dates Ended Jobs, and a Change Recomputes Them | Accepted | design 4.3 / 6.8, `crates/server`, `db/`, `api/openapi.yaml` |
 | [ADR-588](ADR-588-an-hourly-pass-removes-datasets-past-their-retention-date.md) | An Hourly Pass Removes Datasets Past Their Retention Date | Accepted (item 5 extended by ADR-597: the removal also deletes the change-feed rows of the datasets) | design 4.3 / 4.3.1, `crates/server`, `db/`, `api/openapi.yaml` |
@@ -591,6 +591,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-599](ADR-599-a-worker-deletes-an-annotation-by-marking-it-and-its-creation-is-not-answered-again.md) | A Worker Deletes an Annotation by Marking It, and Its Creation Is Not Answered Again | Accepted | design 4.3 / 4.4 / 6.8, `crates/server` (`annotations`, `change_feed`, `audit`), `web/`, `db/`, `api/`; refines ADR-586, extends ADR-597 and ADR-598 |
 | [ADR-600](ADR-600-an-identification-plan-is-a-kind-of-stored-document-and-reaches-its-jobs-agent-by-the-download-route.md) | An Identification Plan Is a Kind of Stored Document and Reaches Its Job's Agent by the Download Route | Accepted | design 8.2.6, 8.8.2, 14.3; `crates/server`, `crates/agent`, `db/migrations`, `api/openapi.yaml`; extends ADR-497, ADR-500 and ADR-570; amends ADR-501 and ADR-511 |
 | [ADR-601](ADR-601-reading-a-stored-communication-log.md) | A Stored Communication Log Is Read per Generation Under the Job's Rule and Streamed, Broken Off Before Its Last Piece If It Is Not What Was Uploaded | Accepted | design 8.11, `api/openapi.yaml`, `crates/server` (`comm_logs`, `storage`), `web/` |
+| [ADR-602](ADR-602-the-server-judges-work-record-values-against-pass-and-computes-completeness-on-read.md) | The Server Judges Work-Record Values Against `pass` and Computes Completeness on Read | Accepted | design 4.3.1 / 9.6, `crates/server` (`work_records`), `db/`, `api/openapi.yaml`, `web/`; supersedes part of ADR-585 item 8 |
 
 ## Status Legend
 
@@ -1240,7 +1241,7 @@ the predecessor repository these ADRs came from.
 - ADR-571 (extended by ADR-583: the result also becomes a dataset; the rejection of hashing while streaming holds for results, and ADR-601 streams communication logs)
 - ADR-583 (item 8 complemented by ADR-584: work records and annotations go with their dataset; its empty `retain_until` is filled by ADR-587; item 8 amended by ADR-588: retention removes the dataset by its own date, before the result object)
 - ADR-584 (item 6 refined by ADR-585 and ADR-586; the change feed it defers is built by ADR-597)
-- ADR-585 (item 5's locks are followed by the change-feed head row, ADR-597; item 6's `baseVersion` chosen by ADR-598 for a value typed in the browser)
+- ADR-585 (item 5's locks are followed by the change-feed head row, ADR-597; item 6's `baseVersion` chosen by ADR-598 for a value typed in the browser; item 8's not judging `required` and `criteria.pass` superseded by ADR-602)
 - ADR-586 (item 1: the change feed is built by ADR-597, and annotations are deleted, using the columns, by ADR-599; items 4 and 7 refined by ADR-599 for deleted annotations)
 - ADR-587
 - ADR-588 (item 5 extended by ADR-597: the removal also deletes the change-feed rows of the datasets)
@@ -1249,6 +1250,7 @@ the predecessor repository these ADRs came from.
 - ADR-597 (item 5's kinds extended by ADR-599; item 9's client contract extended by ADR-598 with when the browser follows and what it does with a failed read and typed input)
 - ADR-598 (item 3: `annotationDeleted` reads nothing either, ADR-599)
 - ADR-599
+- ADR-602
 
 ### Regulatory Scope
 - ADR-237

@@ -257,6 +257,9 @@ async fn a_record_is_created_once_per_id_and_a_repeat_answers_it() {
             "createdBy": lab.alice.id,
             // The template's auto-filled items get no row.
             "items": [],
+            "complete": false,
+            "missingRequired": ["swVersionAfter", "batteryVoltage", "dtcCleared", "verdict"],
+            "failed": [],
         })
     );
     assert_eq!(lab.count("work_record_items").await, "0");
@@ -461,7 +464,11 @@ async fn a_record_reads_with_the_items_that_were_written() {
     let older = made(&lab.post(&lab.alice, &dataset, &body).await, 201);
     let mut without_items = [newer.clone(), older.clone()];
     for record in &mut without_items {
-        record.as_object_mut().unwrap().remove("items");
+        let members = record.as_object_mut().unwrap();
+        for member in ["items", "missingRequired", "failed"] {
+            members.remove(member);
+        }
+        members.insert("failedCount".to_owned(), json!(0));
     }
     let audits = lab.count("audit_log").await;
     // Oldest first, whatever the IDs.
@@ -501,6 +508,7 @@ async fn a_record_reads_with_the_items_that_were_written() {
             "value": "a note",
             "version": 1,
             "origin": "manual",
+            "verdict": null,
             "updatedBy": lab.alice.id,
             "updatedAt": at,
         })

@@ -73,7 +73,7 @@
             "maxLength": { "type": "integer" },
             "pass": {
               "type": "object",
-              "description": "Pass/fail condition. Judged ok if met, ng if not",
+              "description": "Pass/fail condition. A value is judged ok when it meets every condition stated (min and max are inclusive bounds of a number) and ng otherwise. An empty value has no verdict, and the verdict refuses no value",
               "additionalProperties": false,
               "properties": {
                 "min": { "type": "number" },

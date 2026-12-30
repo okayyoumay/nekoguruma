@@ -40,6 +40,8 @@ sent none, and the on-site approval token then carries the default, 8099.
 `work_records.template_version` an integer (design 4.3.1, ADR-584).
 `migrations/0027_work_records.sql` binds work records to their dataset and template version and
 removes them with the dataset (ADR-585).
+`migrations/0035_work_record_verdicts.sql` adds the verdict of a work record item and of its
+history entry (ADR-602).
 `migrations/0028_annotations.sql` removes annotations with their dataset (ADR-586).
 `migrations/0029_retention_settings.sql` adds `retention_settings` and `jobs.retain_until` (design
 4.3, ADR-587).
@@ -514,6 +516,12 @@ is unique. `work_record_items` and `work_record_history` reference their record 
 the item's version that the edit made; `(tenant_id, record_id, item_id, version)` is its key.
 `work_records.created_at`, `work_record_items.updated_at` and `work_record_history.edited_at`
 default to `clock_timestamp()`.
+
+**Verdicts (migration 0035, ADR-602)**
+`work_record_items.verdict` and `work_record_history.verdict` hold `ok`, `ng` or SQL `NULL`: the
+verdict of the value the write stored, set by the write's statement. Rows written before the
+migration stay `NULL`; an item's verdict is then computed when it is read. The check constraints
+are added `NOT VALID`, so the migration reads no existing row.
 
 **Version work records per item**
 The unit of 3-way merge (4.4) is the item, so `work_record_items.version` exists. A write of one

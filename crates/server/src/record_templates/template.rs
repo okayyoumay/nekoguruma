@@ -8,7 +8,7 @@ use std::marker::PhantomData;
 use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Deserializer, MapAccess, Visitor};
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 /// The only `schemaVersion` there is.
 const SCHEMA_VERSION: u64 = 1;
@@ -190,9 +190,9 @@ pub struct Criteria {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Pass {
     #[serde(default, deserialize_with = "present")]
-    pub min: Option<f64>,
+    pub min: Option<Number>,
     #[serde(default, deserialize_with = "present")]
-    pub max: Option<f64>,
+    pub max: Option<Number>,
     #[serde(default, deserialize_with = "present")]
     pub equals: Option<Value>,
     #[serde(default, deserialize_with = "present")]

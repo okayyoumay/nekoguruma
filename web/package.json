@@ -10,6 +10,7 @@
     "check": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
     "build": "npm run check && vite build",
     "licences": "node scripts/check-licences.mjs",
+    "test:judgement": "node --test scripts/record-judgement.test.mjs",
     "test:licences": "node --test scripts/check-licences.test.mjs",
     "e2e": "playwright test"
   },

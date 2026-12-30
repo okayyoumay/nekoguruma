@@ -16,7 +16,7 @@ import {
   type Change,
   type Refusal,
   type WorkRecord,
-  type WorkRecordSummary,
+  type WorkRecordListEntry,
 } from './api.ts';
 import { Poller } from './poller.ts';
 import { RECORD_GONE } from './record-item.ts';
@@ -62,8 +62,10 @@ const templateKey = ({ id, version }: RecordTemplateVersion): string => `${id} $
  *
  * While the records of a dataset are shown, the change feed is followed (design 4.4, ADR-597)
  * under the rules of `Poller`, and a record that the feed names is read again and a new one added.
- * What was typed into an item's form and not saved stays there (`ngr-record-item`). Fires
- * `ngr-signed-out` when the server answers that there is no session.
+ * A record is also read again after a write of one of its items, so that its completeness and
+ * failed items do not wait for the feed. What was typed into an item's form and not saved stays
+ * there (`ngr-record-item`). Fires `ngr-signed-out` when the server answers that there is no
+ * session.
  */
 class NgrWorkRecords extends LitElement {
   static override styles = [
@@ -197,9 +199,9 @@ class NgrWorkRecords extends LitElement {
   }
 
   /** Each record with its template, or the first of them that could not be read. */
-  private async readShown(summaries: WorkRecordSummary[]): Promise<Shown[] | Unread> {
+  private async readShown(entries: WorkRecordListEntry[]): Promise<Shown[] | Unread> {
     const records: Shown[] = [];
-    for (const { recordId, templateId, templateVersion } of summaries) {
+    for (const { recordId, templateId, templateVersion } of entries) {
       const [record, template] = await Promise.all([
         workRecord(recordId),
         recordTemplate(templateId, templateVersion),
@@ -225,6 +227,23 @@ class NgrWorkRecords extends LitElement {
     }
     this.records = records;
     if (records.length > 0) this.message = '';
+  }
+
+  /** Puts each record read into its place among those shown, unless what is there is newer. */
+  private replace(read: ReadonlyMap<string, WorkRecord>): void {
+    this.records =
+      this.records?.map((one) => {
+        const record = read.get(one.record.recordId);
+        return record !== undefined && notOlder(record, one.record) ? { ...one, record } : one;
+      }) ?? null;
+  }
+
+  /** Reads a record after a write of one of its items, for what is said of the whole of it. */
+  private async readSaved(recordId: string): Promise<void> {
+    const answer = await workRecord(recordId);
+    if (!this.isConnected) return;
+    if (answer.kind === 'record') this.replace(new Map([[recordId, answer.record]]));
+    else this.notFollowed({ answer, gone: RECORD_GONE });
   }
 
   private shownIds(): Set<string> {
@@ -325,13 +344,7 @@ class NgrWorkRecords extends LitElement {
       if (answer.kind !== 'record') return { answer, gone: RECORD_GONE };
       read.set(answer.record.recordId, answer.record);
     }
-    if (read.size > 0) {
-      this.records =
-        this.records?.map((one) => ({
-          ...one,
-          record: read.get(one.record.recordId) ?? one.record,
-        })) ?? null;
-    }
+    if (read.size > 0) this.replace(read);
     if (everything || [...named].some((recordId) => !shown.has(recordId))) {
       const added = await this.readUnshown(datasetId);
       if (signal.aborted) return null;
@@ -447,6 +460,14 @@ class NgrWorkRecords extends LitElement {
     const stored = new Map(record.items.map((item) => [item.itemId, item]));
     return html`
       <h4>${record.templateId}, version ${record.templateVersion}</h4>
+      <p class="completeness">
+        ${record.complete
+          ? 'Complete: every required item has a value.'
+          : `Incomplete. Required items without a value: ${record.missingRequired.join(', ')}.`}
+      </p>
+      ${record.failed.length === 0
+        ? ''
+        : html`<p class="failed">Items with the verdict NG: ${record.failed.join(', ')}.</p>`}
       ${repeat(
         template.items,
         ({ id }) => id,
@@ -455,6 +476,9 @@ class NgrWorkRecords extends LitElement {
             .recordId=${record.recordId}
             .definition=${definition}
             .stored=${stored.get(definition.id)}
+            @ngr-item-saved=${() => void this.readSaved(record.recordId)}
+            @ngr-record-read=${({ detail }: CustomEvent<WorkRecord>) =>
+              this.replace(new Map([[detail.recordId, detail]]))}
             @ngr-signed-out=${this.signedOut}
           ></ngr-record-item>`,
       )}

@@ -1386,6 +1386,13 @@ new date. No deletion touches `agent_event_cursor`.
 - **The reads** ask for no role and write nothing. The list is by creation time, then ID, without
   items and unpaged; the read of one record carries the items that have a row, in the byte order
   of their IDs. The history is by edit time, then item ID, then item version, unpaged.
+- **Verdicts and completeness** (ADR-602). `work_records/judgement.rs` is the rule; the write
+  judges with it, and `work_records/document.rs` judges an item that has no stored verdict and
+  adds `complete`, `missingRequired` and `failed` (in a list, `complete` and `failedCount`) to a
+  record. A record's document, its items and its template version come from one statement, so a
+  concurrent write cannot make them disagree. The stored values pass through as the database's
+  text. A template version that does not read back is a 500, logged, for the record, the list and
+  a creation's answer. The history answers the stored verdicts only.
 - **`PUT /api/v1/records/{recordId}/items/{itemId}`, in this order, the first step that applies
   answers** (`work_records/item.rs`). The request guard, the method (405), the session layer; the
   path (404); the read rule (404) and the role (403) in a transaction of their own; the body (at
@@ -1399,7 +1406,8 @@ new date. No deletion touches `agent_event_cursor`.
   work-record values is to use (422 `INVALID_ITEM_VALUE`); the stored item: an `autoFilled` row
   (422 `ITEM_NOT_WRITABLE`), the same value (200, nothing written), another `baseVersion` (409
   `STALE_ITEM_VERSION`), a numeric value that changes without a reason (422 `REASON_REQUIRED`).
-  An applied write stores the item, its history row and the record's next version together.
+  An applied write stores the item with its verdict, its history row with the same verdict and the
+  record's next version together.
 - **Numbers** are stored as the value they denote: the body's text is parsed with round-trip
   precision (serde_json's `float_roundtrip`), so a value written back as it was read is the same
   value.

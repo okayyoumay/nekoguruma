@@ -969,6 +969,15 @@ also refuses a route mounted any other way.
   read until the answer's bytes are dropped; one more is 503 with `Retry-After`. A warning names
   the job and the cause, at most once a minute per reason, never the content, digest or key.
   Nothing is written.
+- `GET /api/v1/jobs/{jobId}/comm-logs` and `.../comm-logs/{generation}` (`api/openapi.yaml`;
+  `comm_logs.rs`; design 8.11, ADR-601): what is known of the job's communication logs per
+  ownership generation, and one stored log as `application/x-ndjson`, behind the operator session
+  and under the job read's rule (the same 404). A generation without a finished `commLog` object
+  is 404 `COMM_LOG_NOT_AVAILABLE`. The body is streamed from the object store with the recorded
+  size as `Content-Length`; its last piece is sent only once the length and SHA-256 matched the
+  row, else the body ends with an error and a warning names the job and the cause. Two logs at
+  most are sent at once, apart from the results' slots; one more is 503 with `Retry-After`.
+  Nothing is written.
 - `GET /api/v1/datasets/{datasetId}` (`api/openapi.yaml`; `datasets.rs`; design 4.3, ADR-583):
   answers the dataset's metadata with `values`, the job's result as uploaded, behind the operator
   session and under the job read's rule, judged on the dataset's job (the same 404, also for an

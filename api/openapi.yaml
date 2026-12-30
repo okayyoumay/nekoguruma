@@ -324,6 +324,118 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
 
+  /v1/jobs/{jobId}/comm-logs:
+    get:
+      tags: [comm-logs]
+      summary: List a job's communication logs (8.11, ADR-601)
+      description: |
+        Answers what is known of the job's communication logs, one entry per ownership generation
+        that has a request (`POST /v1/comm-log-uploads`) or a stored log, in ascending generation
+        order. `requestState` is the request row's state and is absent for a generation without
+        one. `sizeBytes` and `sha256` are present once the generation's log is stored (its upload
+        is finished), and that log is then read at
+        `GET /v1/jobs/{jobId}/comm-logs/{generation}`.
+
+        Who may read it is who may read the job (`GET /v1/jobs/{jobId}`, ADR-567), and a caller
+        who may not gets that route's **404**. Reading writes nothing and makes no audit record.
+        Like every operator route on the local deployment it needs a live session.
+      security:
+        - operatorSession: []
+      parameters:
+        - $ref: '#/components/parameters/JobId'
+      responses:
+        '200':
+          description: The list, empty when no log was requested or stored; not cached
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CommLogList' }
+        '401':
+          description: No live session; a presented `ngr_session` is cleared
+          headers:
+            WWW-Authenticate: { schema: { type: string }, description: '`Ngr-Session`' }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: The caller can read no job of this ID (the document `GET /v1/jobs/{jobId}` answers)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '405':
+          description: A method other than GET or HEAD
+          headers:
+            Allow: { schema: { type: string }, description: '`GET,HEAD`' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+
+  /v1/jobs/{jobId}/comm-logs/{generation}:
+    get:
+      tags: [comm-logs]
+      summary: Get a job's stored communication log (8.11, ADR-601)
+      description: |
+        Answers the stored `commLog` object of the ownership generation as the agent uploaded it:
+        JSON Lines, one entry per line (8.11). Who may read it is who may read the job
+        (`GET /v1/jobs/{jobId}`, ADR-567), and a caller who may not gets that route's **404**. A
+        caller who may, for a generation with no stored log (no upload, one still open or being
+        completed, a failed one, or a path segment that is no generation number), gets **404**
+        with the `code` `COMM_LOG_NOT_AVAILABLE`.
+
+        The body is sent as it is read from the object store, after a `Content-Length` of the
+        stored size. The server hashes it on the way and holds back the last piece until the
+        object has ended with the recorded length and SHA-256. An object that ends early, runs
+        long, has another digest or cannot be read to its end makes the body end short of
+        `Content-Length`: **a client must treat a shorter body as a failure**, although the status
+        was 200. The server logs the cause. An empty log is judged before the answer, so a
+        damaged one is **500**. An object the store no longer holds while the job's row still
+        names it is **500**; once the retention pass has removed it (ADR-590), **404**. At most two
+        logs are sent at once, counted apart from the results; a further request is **503** with
+        `Retry-After`. Reading writes nothing and makes no audit record.
+      security:
+        - operatorSession: []
+      parameters:
+        - $ref: '#/components/parameters/JobId'
+        - name: generation
+          in: path
+          required: true
+          schema: { type: integer, minimum: 0 }
+      responses:
+        '200':
+          description: The log's bytes; not cached
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+            Content-Disposition: { schema: { type: string }, description: '`attachment; filename="<jobId>.g<generation>.commlog.jsonl"`' }
+            Content-Length: { schema: { type: integer }, description: The stored size }
+            Content-Security-Policy: { schema: { type: string }, description: "`default-src 'none'; sandbox`" }
+          content:
+            application/x-ndjson:
+              schema: { type: string, description: One JSON object per line }
+        '401':
+          description: No live session; a presented `ngr_session` is cleared
+          headers:
+            WWW-Authenticate: { schema: { type: string }, description: '`Ngr-Session`' }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404':
+          description: The caller can read no job of this ID (the document `GET /v1/jobs/{jobId}` answers), or the generation has no stored log (`code` `COMM_LOG_NOT_AVAILABLE`)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '405':
+          description: A method other than GET or HEAD
+          headers:
+            Allow: { schema: { type: string }, description: '`GET,HEAD`' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503':
+          description: The database or the object store is unavailable, or too many logs are being read (then with `Retry-After`)
+          headers:
+            Retry-After: { schema: { type: integer }, description: Only for too many reads at once }
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
   /v1/jobs/{jobId}/on-site-approval-token:
     post:
       tags: [jobs]
@@ -2920,6 +3032,26 @@ components:
           type: string
           enum: [unknownJob, noLog, busy, tooLarge]
           description: Present when the state is `refused`; the agent's reason
+    CommLogList:
+      type: object
+      additionalProperties: false
+      required: [commLogs]
+      properties:
+        commLogs:
+          type: array
+          description: In ascending generation order
+          items:
+            type: object
+            additionalProperties: false
+            required: [generation]
+            properties:
+              generation: { type: integer, minimum: 0, description: The job's ownership generation }
+              requestState:
+                type: string
+                enum: [requested, accepted, refused, expired]
+                description: The request row's state; absent without one
+              sizeBytes: { type: integer, minimum: 0, description: The stored log's size; present once stored }
+              sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: The stored log's SHA-256; present once stored }
     CommLogScope:
       type: object
       additionalProperties: false

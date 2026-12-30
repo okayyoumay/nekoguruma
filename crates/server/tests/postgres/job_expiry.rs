@@ -678,6 +678,7 @@ async fn start_turns_the_expiry_task_on_and_bind_leaves_it_off() {
     assert!(started.job_expiry_enabled());
     assert!(started.dataset_retention_enabled());
     assert!(started.job_retention_enabled());
+    assert!(started.vin_deletion_enabled());
     Running::spawn(started).finish().await;
     let bound = Server::bind(&config.http, pg.pool_connected().await, instruction_key())
         .await
@@ -685,4 +686,5 @@ async fn start_turns_the_expiry_task_on_and_bind_leaves_it_off() {
     assert!(!bound.job_expiry_enabled());
     assert!(!bound.dataset_retention_enabled());
     assert!(!bound.job_retention_enabled());
+    assert!(!bound.vin_deletion_enabled());
 }

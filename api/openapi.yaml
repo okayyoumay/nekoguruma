@@ -97,7 +97,8 @@ paths:
         the job (`GET /v1/jobs/{jobId}`: on the allowed-user list of the job's agent, revoked or
         not), whatever the caller's roles have become; otherwise the **403** of an operator who
         is not on that list, with no data of the job (ADR-567). Any other request that uses the
-        key is **422** with no data of the job, also for a job another operator created. A
+        key is **422** with no data of the job, also for a job another operator created, and so
+        is a repeat of the request that created a job whose VIN was since deleted (ADR-604). A
         request whose key no job uses is permission-checked before anything is written.
 
         A job that gives a `vin` takes the server's lock on that vehicle in the same transaction
@@ -109,7 +110,9 @@ paths:
         rejection, a retired instruction key, an instruction too large to send, a job past its start
         deadline) and when the agent
         reports an end (5.6, ADR-481). A replay never takes a lock, and a job with no `vin`
-        takes none. The answer names no holder, expiry or VIN, and there is no override.
+        takes none. The answer names no holder, expiry or VIN, and there is no override. A VIN
+        deletion (ADR-604) removes the vehicle's lock too, unless a job made after its request
+        that has not ended holds it.
 
         **Start deadline** (5.3, ADR-487). The server normalizes `startDeadline` to UTC whole
         seconds (a fraction is floored) and signs and stores that second. It must lie 60 to 86400
@@ -167,7 +170,7 @@ paths:
             schema: { $ref: '#/components/schemas/JobRequest' }
       responses:
         '202':
-          description: Accepted (delivery is asynchronous); not cached. A replay answers the stored job with its current state
+          description: Accepted (delivery is asynchronous); not cached. A replay answers the stored job with its current state (**422** once the job's VIN was deleted)
           headers:
             Cache-Control: { schema: { type: string }, description: '`no-store`' }
             Location: { schema: { type: string }, description: '`/api/v1/jobs/{jobId}` of the job' }
@@ -211,7 +214,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '422':
-          description: The idempotency key belongs to another request or operator (the answer holds no data of the job), or `startDeadline` is not 60 to 86400 seconds after the issue time (`code` `START_DEADLINE_OUT_OF_BOUNDS`) or less than 10 seconds after the end of the job's grace period (`code` `START_DEADLINE_WITHIN_GRACE`), or a named IR document or the named artifact is not stored for the tenant (`code` `DOCUMENT_NOT_STORED` or `ARTIFACT_NOT_STORED`), or the named artifact records no software version (`code` `ARTIFACT_VERSION_NOT_RECORDED`), or the kind and a named document's actuator-test mark disagree (`code` `ACTUATOR_TEST_MISMATCH`); nothing was created and the idempotency key is not used
+          description: The idempotency key belongs to another request or operator, or to a job whose VIN was deleted (the answer holds no data of the job), or `startDeadline` is not 60 to 86400 seconds after the issue time (`code` `START_DEADLINE_OUT_OF_BOUNDS`) or less than 10 seconds after the end of the job's grace period (`code` `START_DEADLINE_WITHIN_GRACE`), or a named IR document or the named artifact is not stored for the tenant (`code` `DOCUMENT_NOT_STORED` or `ARTIFACT_NOT_STORED`), or the named artifact records no software version (`code` `ARTIFACT_VERSION_NOT_RECORDED`), or the kind and a named document's actuator-test mark disagree (`code` `ACTUATOR_TEST_MISMATCH`); nothing was created and the idempotency key is not used
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -288,7 +291,7 @@ paths:
         agent declared before it sends any of it. An object that does not match, one the object
         store no longer holds while the job's row still names it, or one recorded as over 64 MiB, is
         **500**; once the retention pass has removed the job's objects (ADR-590), the answer is **404**
-        `RESULT_NOT_AVAILABLE`. At most two results are held in memory at once; a further request is
+        `RESULT_NOT_AVAILABLE`, as it is once a VIN deletion has removed them (ADR-604). At most two results are held in memory at once; a further request is
         **503** with `Retry-After`. Reading writes nothing and makes no audit record.
 
         Like every operator route on the local deployment it needs a live session, as `GET /v1/me`
@@ -399,7 +402,8 @@ paths:
         was 200. The server logs the cause. An empty log is judged before the answer, so a
         damaged one is **500**, and so is an object whose length in the store is not the recorded
         one, judged before the answer. An object the store no longer holds while the job's row still
-        names it is **500**; once the retention pass has removed it (ADR-590), **404**. At most two
+        names it is **500**; once the retention pass (ADR-590) or a VIN deletion (ADR-604) has
+        removed it, **404**. At most two
         logs are sent at once, counted apart from the results; a further request is **503** with
         `Retry-After`. Reading writes nothing and makes no audit record.
       security:
@@ -663,8 +667,9 @@ paths:
         `completing` or `finished`, the last being a stored log). The `request` is the request row
         of that generation, or null. `requestable` says whether `POST` would accept the job: the
         job's agent is not revoked and still lists the caller among its allowed operators, the agent acknowledged its delivery, the job has ended, by
-        its times and not by the name of its state, and the retention pass has not removed the job's
-        details (ADR-590). A job that is not `requestable` is listed all
+        its times and not by the name of its state, and neither the retention pass (ADR-590) nor a
+        VIN deletion (ADR-604) has removed the job's details. A job whose VIN was deleted shows
+        `vin` null and the ownership generation 1. A job that is not `requestable` is listed all
         the same, so that a client can see which of the jobs stops the request. `period` runs from
         the earliest creation to the latest end of the listed jobs; `to` is null while any of them
         has not ended.
@@ -737,7 +742,8 @@ paths:
         instruction that does not decode is **500**; a job whose agent is revoked, or whose agent no longer lists the caller among its allowed operators, is **403** (the same document as the missing role's), judged with the agents' rows held until the commit; a job
         the agent never acknowledged is **422** with the `code` `JOB_NOT_DELIVERED`, then a job
         that has not ended is **422** with `JOB_NOT_ENDED`, then a job whose details the retention
-        pass has removed is **422** with `JOB_RETENTION_PASSED` (ADR-590, judged with the jobs' rows
+        pass has removed, or whose VIN was deleted (ADR-604), is **422** with
+        `JOB_RETENTION_PASSED` (ADR-590, judged with the jobs' rows
         held until the commit); and a `scopeDigest` that is not the
         digest of the named jobs as they are now (another job set, or a job that ended or was
         otherwise changed since it was shown) is **409** with the `code` `SCOPE_CHANGED`, which
@@ -796,7 +802,7 @@ paths:
               schema: { $ref: '#/components/schemas/Problem' }
         '413': { $ref: '#/components/responses/Problem' }
         '422':
-          description: A job was never acknowledged by its agent (`code` `JOB_NOT_DELIVERED`), has not ended (`code` `JOB_NOT_ENDED`) or is past its retention date and its details are removed (`code` `JOB_RETENTION_PASSED`); nothing was written
+          description: A job was never acknowledged by its agent (`code` `JOB_NOT_DELIVERED`), has not ended (`code` `JOB_NOT_ENDED`) or has had its details removed, by retention or a VIN deletion (`code` `JOB_RETENTION_PASSED`); nothing was written
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -1289,8 +1295,8 @@ paths:
         names another ownership generation than the one declared is **404**, in any state of
         the job, and so is a `commLog` for a job and generation that no operator has requested
         from this agent (a request in any state but `refused`; ADR-508), whose
-        begin starts nothing in the store, and a job whose details the retention pass has removed
-        (ADR-590), judged with the job's row held while the row is written; a length over 4 GiB, or for a `result` over 64 MiB
+        begin starts nothing in the store, and a job whose details the retention pass (ADR-590) or
+        a VIN deletion (ADR-604) has removed, judged with the job's row held while the row is written; a length over 4 GiB, or for a `result` over 64 MiB
         (67108864 bytes, ADR-571), is **413**. A length written
         with a fraction or an exponent is judged as a double: an integral value of 2^64 or more
         (`18446744073709551616`, `1e30`) is over the limit (**413**), any other (`1.5`, `5e9`, a
@@ -2131,6 +2137,95 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
 
   # ------------------------------------------------------------ Artifacts and extensions
+  /v1/vin-deletions:
+    post:
+      tags: [data]
+      summary: Ask for a VIN to be deleted from what the server holds (4.3, 15.2, ADR-604)
+      description: |
+        Makes a request for the caller's tenant and answers it, **202**. It targets the tenant's
+        jobs that name the VIN when the request is made; a job created afterwards with the same
+        VIN is not targeted. While a request for the VIN is in progress, the answer is that
+        request and nothing new is made.
+
+        The server then works on it in the background. Of each targeted job that has ended it
+        removes the stored events, the failure detail, the `result` and `commLog` objects, the
+        communication-log requests and the procedure dataset, and clears the VIN, the request hash
+        and the signed instruction of the job and the VIN of its audit records, which stay. After
+        that, a repeat of the request that created such a job no longer replays it (it is a
+        **422** of the idempotency key), its result is `RESULT_NOT_AVAILABLE`, no log of it can be
+        requested and no upload for it begins.
+
+        The request needs a live session, the pinned Origin (**403**) and the role `admin` with
+        no scope (**403**), judged before the body is read. The body is read within 5 seconds
+        (**408**) and is at most 1024 bytes (**413**). **400** for another Content-Type than
+        `application/json`, for a body that is not an object of exactly one text `vin`, and for a
+        `vin` that is not 17 characters of the digits and the capital letters without `I`, `O`
+        and `Q`. The answer never holds the VIN.
+      security:
+        - operatorSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [vin]
+              properties:
+                vin: { type: string, pattern: '^[A-HJ-NPR-Z0-9]{17}$' }
+      responses:
+        '202':
+          description: The request, new or in progress
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VinDeletion' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '405':
+          description: A method other than POST
+          headers:
+            Allow: { schema: { type: string }, description: '`POST`' }
+        '408': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+
+  /v1/vin-deletions/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: The request's ID; anything that names no request of the caller's tenant is **404**
+        schema: { type: string, format: uuid }
+    get:
+      tags: [data]
+      summary: Read how far a VIN deletion request is (4.3, ADR-604)
+      description: |
+        The request needs a live session and the role `admin` with no scope (**403**), judged
+        before the ID (**404**, also for another tenant's request). The answer never holds the VIN.
+      security:
+        - operatorSession: []
+      responses:
+        '200':
+          description: The request
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VinDeletion' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '405':
+          description: A method other than GET or HEAD
+          headers:
+            Allow: { schema: { type: string }, description: '`GET,HEAD`' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+
   /v1/artifacts:
     post:
       x-ngr-status: planned
@@ -2220,8 +2315,8 @@ paths:
 
         The server reads the whole object and checks its length and SHA-256 before it sends any
         of it: an object that does not match, or that the object store no longer holds while its row still
-        names it, is **500**; a dataset the retention pass removed with its object is **404**
-        (ADR-590). It shares the slots of the job result's reads: at most two results are held in
+        names it, is **500**; a dataset the retention pass (ADR-590) or a VIN deletion (ADR-604)
+        removed with its object is **404**. It shares the slots of the job result's reads: at most two results are held in
         memory at once, and a further request is **503** with `Retry-After`. Reading writes
         nothing and makes no audit record.
 
@@ -2899,6 +2994,34 @@ components:
           schema: { $ref: '#/components/schemas/Problem' }
 
   schemas:
+    VinDeletion:
+      type: object
+      additionalProperties: false
+      required: [id, state, requestedAt, counts]
+      properties:
+        id: { type: string, format: uuid }
+        state:
+          type: string
+          enum: [pending, waiting, completed]
+          description: '`pending`: being worked on; `waiting`: a targeted job has not ended yet; `completed`'
+        requestedAt: { type: string, format: date-time }
+        completedAt: { type: string, format: date-time, description: Present once completed }
+        counts:
+          type: object
+          additionalProperties: false
+          required: [jobsRedacted, eventsDeleted, failureDetailsRemoved, objectsRemoved, commLogRequestsRemoved, datasetsRemoved, workRecordsRemoved, annotationsRemoved, auditRowsRedacted, locksRemoved, jobsWaiting]
+          properties:
+            jobsRedacted: { type: integer, minimum: 0 }
+            eventsDeleted: { type: integer, minimum: 0 }
+            failureDetailsRemoved: { type: integer, minimum: 0, description: Jobs whose failure detail was cleared }
+            objectsRemoved: { type: integer, minimum: 0, description: Stored objects handed to the deletion from the object store }
+            commLogRequestsRemoved: { type: integer, minimum: 0 }
+            datasetsRemoved: { type: integer, minimum: 0 }
+            workRecordsRemoved: { type: integer, minimum: 0, description: Work records removed with the datasets }
+            annotationsRemoved: { type: integer, minimum: 0, description: Annotations removed with the datasets }
+            auditRowsRedacted: { type: integer, minimum: 0 }
+            locksRemoved: { type: integer, minimum: 0 }
+            jobsWaiting: { type: integer, minimum: 0, description: Targeted jobs that have not ended }
     RetentionSetting:
       type: object
       additionalProperties: false
@@ -3307,9 +3430,10 @@ components:
           format: date-time
           description: |
             When the server removed the job's dataset because its retention date had passed
-            (ADR-588), with its work records and annotations. No dataset is made for the job
-            again. The job's result stays readable at `GET /v1/jobs/{jobId}/result` until the job's
-            own retention pass removes it (ADR-590).
+            (ADR-588) or for a VIN deletion (ADR-604), with its work records and annotations. No
+            dataset is made for the job again. After a removal by the dataset's date the job's
+            result stays readable at `GET /v1/jobs/{jobId}/result` until the job's own retention
+            pass removes it (ADR-590); a VIN deletion removes the result too.
         retainUntil:
           type: string
           format: date
@@ -3317,7 +3441,7 @@ components:
             The last UTC day the job's result is kept (ADR-587). From the next day the retention
             passes remove its dataset, failure detail, events, stored objects and log requests
             (ADR-589, ADR-590). Absent while the job has not ended or no `jobResult` period is set, and
-            once the retention pass has removed the job's details.
+            once the retention pass or a VIN deletion has removed the job's details.
         datasetError:
           type: string
           enum: [malformed, unknownSchemaVersion]

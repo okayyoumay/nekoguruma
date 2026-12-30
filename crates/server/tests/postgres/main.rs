@@ -50,5 +50,6 @@ mod session;
 mod storage;
 mod support;
 mod uploads;
+mod vin_deletion;
 mod work_record_items;
 mod work_records;

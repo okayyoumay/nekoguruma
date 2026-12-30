@@ -1,7 +1,7 @@
 # ADR-567: A Job Is Read Back by the Operators Its Agent Lists, and a Replay Follows the Same Rule
 
 **Date:** 2026-12-24
-**Status:** Accepted
+**Status:** Accepted (a replay of a job whose VIN was deleted is a 422, ADR-604)
 **Affects:** design 6.8; `api/openapi.yaml` (`POST /v1/jobs`, `GET /v1/jobs/{jobId}`); `crates/server` (`jobs`, `approval_tokens`), `crates/server/docs/ngr-server.md`; revises ADR-477
 
 ## Context

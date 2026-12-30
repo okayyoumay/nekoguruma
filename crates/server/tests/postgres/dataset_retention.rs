@@ -33,7 +33,10 @@ const AUDIT: &str = "INSERT INTO audit_log";
 const REMOVAL: &str = "WITH records AS";
 const SHARED_LOCK: &str = "SELECT pg_advisory_xact_lock_shared(";
 const CHANGE_LOCK: &str = "SELECT pg_advisory_xact_lock(";
-const DATASET_LOCK: &str = "SELECT job_id::text FROM datasets";
+/// The statement a write about a dataset locks its job's row with, before the dataset's: where it
+/// waits for a removal, which holds both.
+const WRITER_JOB_LOCK: &str =
+    "SELECT 1 FROM jobs WHERE tenant_id = $1::uuid AND id = (SELECT job_id";
 
 fn report(datasets: u64, failed_tenants: u64) -> Report {
     Report {
@@ -685,7 +688,7 @@ async fn a_creation_that_waits_for_the_removal_is_404_after_it() {
             lab.create(&lab.alice, &owner, 1),
             annotations::add(&lab, &lab.alice, &owner, &body),
             async {
-                wait_for_locks(&lab.u.w, DATASET_LOCK, 2).await;
+                wait_for_locks(&lab.u.w, WRITER_JOB_LOCK, 2).await;
                 held.commit().await.unwrap();
             }
         );
@@ -707,7 +710,7 @@ async fn a_creation_that_waits_for_a_removal_that_rolls_back_is_made() {
     let (removed, ()) = tokio::join!(run(&pool, 10), async {
         wait_for_lock(&lab.u.w, AUDIT).await;
         let (record, ()) = tokio::join!(lab.create(&lab.alice, &owner, 1), async {
-            wait_for_lock(&lab.u.w, DATASET_LOCK).await;
+            wait_for_lock(&lab.u.w, WRITER_JOB_LOCK).await;
             assert_eq!(
                 sql(
                     &lab,

@@ -35,8 +35,8 @@ another request, and what each refusal answers.
    takes `worker` with no scope, since a dataset carries no model or OEM to judge a scope with.
    Whoever may not read gets the 404 of a job that does not exist. The read rule and the role are
    judged before the body is read, and again in the writing transaction, so that a removal of the
-   dataset is either seen (404) or waits and takes the record. Creation locks the dataset row
-   (`FOR KEY SHARE`); an item write locks the record row (`FOR UPDATE`) and takes no lock on the
+   dataset is either seen (404) or waits and takes the record. Creation locks the job's row
+   (`FOR SHARE`, ADR-604 item 5) and then the dataset row (`FOR KEY SHARE`); an item write locks the record row (`FOR UPDATE`) and takes no lock on the
    dataset, since a removal locks the dataset before its cascade reaches the record, and a dataset
    lock taken after the record lock could deadlock with it.
 6. **One item per request.** `baseVersion` is the item's version, 0 for an item with no row.

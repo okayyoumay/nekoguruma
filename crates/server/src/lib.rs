@@ -57,6 +57,7 @@ pub mod storage;
 pub mod ui;
 pub mod upload_cleanup;
 pub mod uploads;
+pub mod vin_deletion;
 pub mod work_records;
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -434,6 +435,27 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
         .with_state(retention_settings::RetentionSettings::new(
             state.pool.clone(),
         ));
+    // The VIN-deletion routes take the same layer and have their own state (ADR-604).
+    let vin_deletions = mounts.mount(
+        Router::new(),
+        Method::POST,
+        vin_deletion::PATH,
+        post(vin_deletion::create).route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            operator_session::require_session,
+        )),
+    );
+    let vin_deletions = mounts
+        .mount(
+            vin_deletions,
+            Method::GET,
+            vin_deletion::REQUEST_PATH,
+            get(vin_deletion::read).route_layer(middleware::from_fn_with_state(
+                auth.clone(),
+                operator_session::require_session,
+            )),
+        )
+        .with_state(vin_deletion::VinDeletions::new(state.pool.clone()));
     // The work-record routes take the same layer and have their own state (ADR-585).
     let work_records = mounts.mount(
         Router::new(),
@@ -635,6 +657,7 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
         .merge(documents)
         .merge(record_templates)
         .merge(retention_settings)
+        .merge(vin_deletions)
         .merge(work_records)
         .merge(annotations)
         .merge(change_feed)
@@ -718,6 +741,9 @@ pub struct Server {
     /// The settings of the task that removes the details of expired jobs (ADR-589); `None`
     /// leaves it off (`bind`, which tests use).
     job_retention: Option<retention_pass::Settings>,
+    /// The settings of the task that works on VIN deletion requests (ADR-604); `None` leaves it
+    /// off (`bind`, which tests use).
+    vin_deletion: Option<retention_pass::Settings>,
     /// The communication-log delivery task's settings; `None` leaves it off (`bind`, which tests
     /// use). It needs the delivery queue, which hands it the agents' answers.
     comm_log_requests: Option<comm_log_requests::Settings>,
@@ -838,6 +864,7 @@ impl Server {
         server.job_expiry = Some(job_expiry::Settings::default());
         server.dataset_retention = Some(retention_pass::Settings::default());
         server.job_retention = Some(retention_pass::Settings::default());
+        server.vin_deletion = Some(vin_deletion::default_settings());
         server.comm_log_requests = Some(comm_log_requests::Settings::default());
         server.cancel_requests = Some(cancel_requests::Settings::default());
         Ok(server)
@@ -971,6 +998,7 @@ impl Server {
             job_expiry: None,
             dataset_retention: None,
             job_retention: None,
+            vin_deletion: None,
             comm_log_requests: None,
             cancel_requests: None,
             uploads,
@@ -1007,6 +1035,20 @@ impl Server {
     #[doc(hidden)]
     pub fn with_job_retention(mut self, settings: retention_pass::Settings) -> Server {
         self.job_retention = Some(settings);
+        self
+    }
+
+    /// Whether the task that works on VIN deletion requests is on (ADR-604). Tests only.
+    #[doc(hidden)]
+    pub fn vin_deletion_enabled(&self) -> bool {
+        self.vin_deletion.is_some()
+    }
+
+    /// Turns the task that works on VIN deletion requests on with `settings` (ADR-604); `start`
+    /// does so with the defaults. Tests only.
+    #[doc(hidden)]
+    pub fn with_vin_deletion(mut self, settings: retention_pass::Settings) -> Server {
+        self.vin_deletion = Some(settings);
         self
     }
 
@@ -1089,6 +1131,7 @@ impl Server {
             job_expiry,
             dataset_retention,
             job_retention,
+            vin_deletion,
             comm_log_requests,
             cancel_requests,
             uploads,
@@ -1177,6 +1220,15 @@ impl Server {
         // The removal of the details of expired jobs runs beside it (ADR-589).
         if let Some(settings) = job_retention {
             hub.adopt(job_retention::run(
+                pool.clone(),
+                retention_store.clone(),
+                hub.stopping(),
+                settings,
+            ));
+        }
+        // So do the VIN deletions (ADR-604).
+        if let Some(settings) = vin_deletion {
+            hub.adopt(vin_deletion::run(
                 pool.clone(),
                 retention_store,
                 hub.stopping(),

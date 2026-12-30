@@ -416,7 +416,7 @@ async fn audits(u: &Up) -> i64 {
 /// A session of its own on the test database, opened before a test's requests start, from which
 /// [`wait_for_lock`] reads what waits. Every check reuses it: a session opened per check would put
 /// a session's start, which on Windows starts a PostgreSQL process, between two samples.
-async fn lock_watch(u: &Up) -> sqlx::PgPool {
+pub(crate) async fn lock_watch(u: &Up) -> sqlx::PgPool {
     u.w.pg.pool_connected().await
 }
 
@@ -425,7 +425,11 @@ async fn lock_watch(u: &Up) -> sqlx::PgPool {
 /// would wait for) has answered first, the panic lists what every other session of the database
 /// was doing and for how long: a request whose transaction began after the holder's had ended
 /// came too late, and one that began earlier waited unseen.
-async fn wait_for_lock(watch: &sqlx::PgPool, prefix: &str, holder: Option<&JoinHandle<Reply>>) {
+pub(crate) async fn wait_for_lock(
+    watch: &sqlx::PgPool,
+    prefix: &str,
+    holder: Option<&JoinHandle<Reply>>,
+) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let waiting: i64 = sqlx::query_scalar(
@@ -464,7 +468,7 @@ async fn wait_for_lock(watch: &sqlx::PgPool, prefix: &str, holder: Option<&JoinH
     }
 }
 
-fn spawn_post(u: &Up, who: &Who, body: &str) -> JoinHandle<Reply> {
+pub(crate) fn spawn_post(u: &Up, who: &Who, body: &str) -> JoinHandle<Reply> {
     let (addr, raw) = (u.s.addr, raw_request(u, who, body));
     tokio::spawn(async move { exchange(addr, &raw).await })
 }

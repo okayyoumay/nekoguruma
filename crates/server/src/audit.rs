@@ -5,7 +5,8 @@
 //! rolls back. The document store writes one for a document it stored (ADR-500), in the
 //! transaction of the row's insert. An operator's cancel writes one in the transaction that
 //! records or applies it (ADR-568). Every end of a job writes one (`jobEnded`) in the statement
-//! that ends it. A job reopened without its vehicle lock gets one in the transaction that stores
+//! that ends it. A report on a job whose VIN was deleted gets one in the transaction that stores it
+//! (ADR-604). A job reopened without its vehicle lock gets one in the transaction that stores
 //! the report (ADR-520 item 6). An agent's report of an on-site approval or refusal writes one in
 //! that same transaction (ADR-562). A stored version of a record template
 //! writes one in the transaction of its insert (ADR-584), and so do a created work record
@@ -13,8 +14,15 @@
 //! retention setting (ADR-587). A
 //! batch of the removal of expired datasets writes one in the transaction that removes them
 //! (ADR-588), as does a batch of the removal of expired job details (ADR-589).
+//!
+//! A row copies a job's VIN only under the job row's lock, which conflicts with the one a VIN
+//! deletion redacts the job under (ADR-604 item 5): the copying statement locks the row it reads,
+//! or ([`job_created`], [`insert_job_ended`]) its transaction inserted or updates it. So a row is
+//! either committed before the redaction, which nulls its VIN, or copies the nulled one.
 
 use sqlx::PgConnection;
+
+use crate::db;
 
 use crate::jobs::JobError;
 
@@ -180,6 +188,59 @@ pub(crate) async fn retention_setting_changed(
     Ok(())
 }
 
+/// Writes the `vinDeletionRequested` row of a VIN deletion request made in this transaction
+/// (design 4.3, ADR-604). It is not of one job and holds no VIN-derived value.
+pub(crate) async fn vin_deletion_requested(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    operator_id: &str,
+    request_id: &str,
+    jobs: u64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, operator_id, action, detail) \
+         VALUES ($1::uuid, $2::uuid, 'vinDeletionRequested', \
+                 jsonb_build_object('requestId', $3::text, 'jobs', $4::bigint))",
+    )
+    .bind(tenant_id)
+    .bind(operator_id)
+    .bind(request_id)
+    .bind(i64::try_from(jobs).unwrap_or(i64::MAX))
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// Writes the `vinDeletionCompleted` row of the request that this transaction completes (design
+/// 4.3, ADR-604): the requester, the request's ID and time and the counts, all read from the
+/// request's row. It is not of one job and holds no VIN-derived value.
+pub(crate) async fn vin_deletion_completed(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    request_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(concat!(
+        "INSERT INTO audit_log (tenant_id, operator_id, action, detail) \
+         SELECT tenant_id, requested_by, 'vinDeletionCompleted', \
+             jsonb_build_object('requestId', id, 'requestedAt', ",
+        db::utc_micros!("requested_at"),
+        ", 'jobsRedacted', jobs_redacted, 'eventsDeleted', events_deleted, \
+             'failureDetailsRemoved', failure_details_removed, \
+             'objectsRemoved', objects_removed, \
+             'commLogRequestsRemoved', comm_log_requests_removed, \
+             'datasetsRemoved', datasets_removed, \
+             'workRecordsRemoved', work_records_removed, \
+             'annotationsRemoved', annotations_removed, \
+             'auditRowsRedacted', audit_rows_redacted, 'locksRemoved', locks_removed) \
+         FROM vin_deletion_requests WHERE tenant_id = $1::uuid AND id = $2::uuid"
+    ))
+    .bind(tenant_id)
+    .bind(request_id)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
 /// What a batch of the removal of expired datasets removed, and the first and last retention date
 /// (`YYYY-MM-DD`) of what it removed.
 pub(crate) struct RetentionRemoval<'a> {
@@ -289,7 +350,7 @@ pub(crate) async fn comm_log_upload_requested(
              confirmation_level, detail) \
          SELECT tenant_id, $3::uuid, agent_id, id, vin, 'commLogUploadRequested', \
              confirmation_level, jsonb_build_object('generation', $4::bigint) \
-         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid",
+         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid FOR SHARE",
     )
     .bind(tenant_id)
     .bind(job_id)
@@ -324,7 +385,7 @@ pub(crate) async fn job_cancel_requested(
              confirmation_level, detail) \
          SELECT tenant_id, $3::uuid, agent_id, id, vin, 'jobCancelRequested', \
              confirmation_level, jsonb_build_object('endedByServer', $4::boolean) \
-         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid",
+         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid FOR SHARE",
     )
     .bind(tenant_id)
     .bind(job_id)
@@ -354,7 +415,7 @@ pub(crate) async fn job_reopened_without_lock(
              detail) \
          SELECT tenant_id, agent_id, id, vin, 'jobReopenedWithoutLock', confirmation_level, \
              jsonb_build_object('state', $3::text, 'lockHeldBy', $4::text) \
-         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid",
+         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid FOR SHARE",
     )
     .bind(tenant_id)
     .bind(job_id)
@@ -365,11 +426,35 @@ pub(crate) async fn job_reopened_without_lock(
     Ok(())
 }
 
+/// Writes the `jobReportAfterVinDeletion` row of a report that changed nothing because its job's
+/// VIN was deleted (ADR-604), in the transaction that stores the report. The detail holds the
+/// reported state only.
+pub(crate) async fn job_report_after_vin_deletion(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    job_id: &str,
+    state: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, agent_id, job_id, action, detail) \
+         SELECT tenant_id, agent_id, id, 'jobReportAfterVinDeletion', \
+             jsonb_build_object('state', $3::text) \
+         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid",
+    )
+    .bind(tenant_id)
+    .bind(job_id)
+    .bind(state)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
 /// Writes the `onSiteApproved` or `onSiteRefused` row of a decision that `agent_id` reported about
 /// its own job (design 6.3, ADR-559, ADR-562), in the transaction that stores the report. The
 /// operator, the decision and the device time are the report's; the agent, the job, the VIN and
-/// the confirmation level are copied from the job's row. `false` when the tenant has no such job
-/// of that agent: nothing is written.
+/// the confirmation level are copied from the job's row, which stays locked until the transaction
+/// ends, in the mode a report's own lock of its job takes, so that neither upgrades the other's.
+/// `false` when the tenant has no such job of that agent: nothing is written.
 pub(crate) async fn on_site_decision(
     tx: &mut PgConnection,
     tenant_id: &str,
@@ -389,7 +474,8 @@ pub(crate) async fn on_site_decision(
              confirmation_level, on_site_approved, agent_reported_at) \
          SELECT tenant_id, $4::uuid, agent_id, id, vin, $5, confirmation_level, $6, \
              $7::timestamptz \
-         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid AND agent_id = $3::uuid",
+         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid AND agent_id = $3::uuid \
+         FOR UPDATE",
     )
     .bind(tenant_id)
     .bind(job_id)
@@ -418,6 +504,7 @@ pub(crate) enum WriteError {
 /// The row names the operator who made it; the job, the agent and the VIN are copied from the job
 /// of the dataset. The detail is `detail`, an object, with the dataset's ID as `datasetId`. A
 /// count other than one row is [`WriteError::Count`]: what was made is not committed without it.
+/// The caller took the job's row lock before the dataset's ([`crate::datasets::Hold::Dataset`]).
 async fn about_a_dataset(
     tx: &mut PgConnection,
     tenant_id: &str,
@@ -431,7 +518,7 @@ async fn about_a_dataset(
          SELECT j.tenant_id, $3::uuid, j.agent_id, j.id, j.vin, $4, \
              $5::jsonb || jsonb_build_object('datasetId', d.id) \
          FROM datasets d JOIN jobs j ON j.tenant_id = d.tenant_id AND j.id = d.job_id \
-         WHERE d.tenant_id = $1::uuid AND d.id = $2::uuid",
+         WHERE d.tenant_id = $1::uuid AND d.id = $2::uuid FOR SHARE OF j",
     )
     .bind(tenant_id)
     .bind(dataset_id)

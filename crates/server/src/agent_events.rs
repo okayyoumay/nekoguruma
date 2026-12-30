@@ -311,8 +311,23 @@ pub(crate) struct Stored {
     /// The jobs a report reopened without their vehicle lock, which another job held (ADR-520
     /// item 6): each one's ID and the holder's, logged by the caller after the commit.
     pub(crate) lock_conflicts: Vec<(String, String)>,
+    /// The reports on jobs whose VIN was deleted (ADR-604), for the caller to log, and to cancel
+    /// the job of, after the commit.
+    pub(crate) after_deletion: Vec<AfterDeletion>,
     /// The jobs a report completed, each with what became of its dataset (ADR-583).
     datasets: Vec<(String, Settled)>,
+}
+
+/// A report on a job whose VIN was deleted, which changed nothing of the job.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AfterDeletion {
+    pub(crate) job_id: String,
+    /// The reported state's name.
+    pub(crate) reported: &'static str,
+    /// Whether the agent is asked to cancel the job: the report says the agent still has it (its
+    /// state is not an end) and the server had ended it at its deadline. A held
+    /// needsOnSiteRecovery job is a recovery run, which is never cancelled (ADR-569).
+    pub(crate) cancel: bool,
 }
 
 /// A report that was stored and not applied to its job, as the caller logs it: names only, never
@@ -368,7 +383,7 @@ const COMPARE_SQL: &str = "SELECT body = $4 FROM agent_events \
      WHERE tenant_id = $1::uuid AND agent_id = $2::uuid AND seq = $3";
 /// The sender's own job, locked: `$3` is the sender, so another agent's job is no row.
 const JOB_LOCK_SQL: &str = "SELECT state, finished_at IS NOT NULL, expired_at_deadline, \
-     failure_code IS NOT DISTINCT FROM 'notHeldByAgent' FROM jobs \
+     failure_code IS NOT DISTINCT FROM 'notHeldByAgent', vin_redacted_at IS NOT NULL FROM jobs \
      WHERE tenant_id = $1::uuid AND id = $2::uuid AND agent_id = $3::uuid FOR UPDATE";
 /// `received`: the stamps, never the state. The times are the transaction's, not the device's
 /// (design 16.3).
@@ -554,18 +569,21 @@ async fn apply(
     out: &mut Stored,
 ) -> Result<(), sqlx::Error> {
     let seq = event.seq;
-    let row: Option<(String, bool, bool, bool)> = sqlx::query_as(JOB_LOCK_SQL)
+    let row: Option<(String, bool, bool, bool, bool)> = sqlx::query_as(JOB_LOCK_SQL)
         .bind(tenant)
         .bind(job)
         .bind(&agent.0)
         .fetch_optional(&mut *tx)
         .await?;
-    let current = row.map(|(state, finished, expired_at_deadline, not_held)| Current {
-        state,
-        finished,
-        expired_at_deadline,
-        not_held,
-    });
+    let current = row.map(
+        |(state, finished, expired_at_deadline, not_held, redacted)| Current {
+            state,
+            finished,
+            expired_at_deadline,
+            not_held,
+            redacted,
+        },
+    );
     let state = report.name();
     let query = match decide(current.as_ref(), report) {
         Decision::NoJob => {
@@ -581,6 +599,21 @@ async fn apply(
             } else {
                 out.ignored += 1;
             }
+            return Ok(());
+        }
+        Decision::AfterDeletion => {
+            audit::job_report_after_vin_deletion(tx, tenant, job, state).await?;
+            out.ignored += 1;
+            out.after_deletion.push(AfterDeletion {
+                job_id: job.to_owned(),
+                reported: state,
+                // A recovery run is never asked to cancel (ADR-569): stopping it may leave the
+                // ECU unusable. Only a job the server ended at its deadline is.
+                cancel: !report.state.as_ref().is_some_and(JobState::is_terminal)
+                    && current
+                        .as_ref()
+                        .is_some_and(|c| c.state == "expired" && c.expired_at_deadline),
+            });
             return Ok(());
         }
         Decision::Delivered => sqlx::query(DELIVERED_SQL).bind(tenant).bind(job),

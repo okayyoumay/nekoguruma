@@ -182,7 +182,7 @@ class NgrWorkRecords extends LitElement {
     const { datasetId, datasetError, datasetRemovedAt } = answer.job;
     if (datasetId === undefined) {
       if (datasetRemovedAt !== undefined) {
-        return 'The dataset and its work records were removed when their retention ended.';
+        return 'The dataset and its work records have been removed.';
       }
       return datasetError === undefined
         ? 'The job has no dataset yet.'

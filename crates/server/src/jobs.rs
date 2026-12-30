@@ -71,6 +71,7 @@ use crate::operator_session::{SessionOperator, ok_json};
 use crate::problem::{Problem, database_failure};
 use crate::register::{bounded_body_within, is_json};
 use crate::retention_settings::{self, job_retain_until};
+use crate::vin_deletion;
 
 /// The route's path.
 pub const PATH: &str = "/api/v1/jobs";
@@ -103,7 +104,7 @@ pub const GRACE_DELIVERY_MARGIN_SECS: i64 = 10;
 const LOG_EVERY: Duration = Duration::from_secs(60);
 /// The job instruction layout this route writes, and the ownership generation of a new job
 /// (ADR-229).
-const FIRST_GENERATION: u64 = 1;
+pub(crate) const FIRST_GENERATION: u64 = 1;
 /// The domain tag at the start of a request's hash.
 const HASH_TAG: &[u8] = b"ngr-job-request-v1";
 
@@ -1327,6 +1328,12 @@ impl Inner {
             .seal(&instruction)
             .await
             .map_err(|e| JobError::Internal(e.to_string()))?;
+
+        // Before the insert and while this transaction holds no row lock, so that a VIN deletion
+        // request made meanwhile waits for this job or this job comes after it (ADR-604).
+        if let Some(vin) = &spec.vin {
+            vin_deletion::lock_for_creation(&mut tx, &operator.tenant_id, vin).await?;
+        }
 
         let inserted: Option<StoredRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO jobs (tenant_id, id, kind, agent_id, operator_id, vci_id, vin, \

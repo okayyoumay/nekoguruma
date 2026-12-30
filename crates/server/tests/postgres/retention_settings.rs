@@ -234,7 +234,7 @@ async fn person(u: &Up, tenant: &str, name: &str, roles: &[(&str, &str)]) -> Ope
 }
 
 /// A request of the routes with the headers given.
-fn request(
+pub(crate) fn request(
     addr: SocketAddr,
     method: &str,
     path: &str,

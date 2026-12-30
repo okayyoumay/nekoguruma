@@ -2024,6 +2024,41 @@ async fn a_slow_get_body_that_keeps_progressing_has_no_total_bound() {
 }
 
 #[tokio::test]
+async fn the_time_a_reader_takes_between_reads_is_not_a_stalled_get_body() {
+    // The reader pauses for 1.4 s under a 1 s idle timeout and then waits 0.4 s for the rest.
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = Peer::new();
+    let pin = peer.pin;
+    let task = tokio::spawn(async move {
+        let mut stream = peer.accept(&listener).await;
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf).await;
+        stream
+            .write_all(b"HTTP/1.1 200 X\r\ncontent-length: 4\r\nconnection: close\r\n\r\nab")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        stream.write_all(b"cd").await.unwrap();
+        stream.flush().await.unwrap();
+    });
+    let mut tuning = fast();
+    tuning.read_idle_timeout = Duration::from_secs(1);
+    let store = store_with(port, &pin, tuning);
+    let mut body = store.get(&ObjectKey::generate().unwrap()).await.unwrap();
+    let mut first = [0u8; 2];
+    body.reader.read_exact(&mut first).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let mut rest = Vec::new();
+    body.reader.read_to_end(&mut rest).await.unwrap();
+    assert_eq!((&first, rest.as_slice()), (b"ab", b"cd".as_slice()));
+    task.abort();
+}
+
+#[tokio::test]
 async fn a_get_answer_with_no_length_is_refused() {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await

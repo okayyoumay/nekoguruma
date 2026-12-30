@@ -210,13 +210,15 @@ impl Response {
     }
 
     /// The body as a reader whose every wait for the next bytes is bounded by `idle` and has no
-    /// total bound: a body may take as long as it makes progress.
+    /// total bound: a body may take as long as it makes progress. The time the caller takes
+    /// between its reads is not a wait.
     pub(super) fn into_reader(self, idle: Duration) -> BodyReader {
         BodyReader {
             body: self.body,
             idle,
             sleep: Box::pin(tokio::time::sleep(idle)),
             pending: Bytes::new(),
+            waiting: false,
             done: false,
             _driver: self._driver,
         }
@@ -229,6 +231,8 @@ pub(super) struct BodyReader {
     idle: Duration,
     sleep: Pin<Box<tokio::time::Sleep>>,
     pending: Bytes,
+    /// Whether `sleep` is timing a wait for the next frame.
+    waiting: bool,
     done: bool,
     _driver: EndOnDrop,
 }
@@ -249,12 +253,14 @@ impl AsyncRead for BodyReader {
             if this.done {
                 return Poll::Ready(Ok(()));
             }
-            match Pin::new(&mut this.body).poll_frame(cx) {
+            let frame = Pin::new(&mut this.body).poll_frame(cx);
+            if frame.is_ready() {
+                this.waiting = false;
+            }
+            match frame {
                 Poll::Ready(Some(Ok(frame))) => {
                     if let Ok(data) = frame.into_data() {
                         this.pending = data;
-                        let next = tokio::time::Instant::now() + this.idle;
-                        this.sleep.as_mut().reset(next);
                     }
                 }
                 Poll::Ready(Some(Err(error))) => {
@@ -262,6 +268,11 @@ impl AsyncRead for BodyReader {
                 }
                 Poll::Ready(None) => this.done = true,
                 Poll::Pending => {
+                    if !this.waiting {
+                        this.waiting = true;
+                        let limit = tokio::time::Instant::now() + this.idle;
+                        this.sleep.as_mut().reset(limit);
+                    }
                     return if this.sleep.as_mut().poll(cx).is_ready() {
                         Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::TimedOut,

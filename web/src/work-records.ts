@@ -447,6 +447,14 @@ class NgrWorkRecords extends LitElement {
     const stored = new Map(record.items.map((item) => [item.itemId, item]));
     return html`
       <h4>${record.templateId}, version ${record.templateVersion}</h4>
+      <p class="completeness">
+        ${record.complete
+          ? 'Complete: every required item has a value.'
+          : `Incomplete. Required items without a value: ${record.missingRequired.join(', ')}.`}
+      </p>
+      ${record.failed.length === 0
+        ? ''
+        : html`<p class="failed">Items with the verdict NG: ${record.failed.join(', ')}.</p>`}
       ${repeat(
         template.items,
         ({ id }) => id,

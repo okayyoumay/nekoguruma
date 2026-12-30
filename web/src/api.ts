@@ -492,12 +492,23 @@ export async function openCommLog(
   return { kind: 'body', body: response.body };
 }
 
+/** The condition of a pass (`criteria.pass`): a value passes when it meets every one stated. */
+export interface PassCondition {
+  min?: number;
+  max?: number;
+  equals?: unknown;
+  oneOf?: unknown[];
+}
+
+export type Verdict = 'ok' | 'ng';
+
 /** One field of a record template (`schemas/record-template.schema.json`, design 4.3.1). */
 export interface TemplateItem {
   id: string;
   type: 'number' | 'choice' | 'boolean' | 'text' | 'attachment';
+  required?: boolean;
   choices?: { value: string }[];
-  criteria?: { min?: number; max?: number; maxLength?: number };
+  criteria?: { min?: number; max?: number; maxLength?: number; pass?: PassCondition };
   /** Present for an item that is filled from acquired values, which nobody writes by hand. */
   autoFill?: object;
 }
@@ -569,6 +580,8 @@ export interface RecordItem {
   itemId: string;
   value: StoredValue;
   version: number;
+  /** `null` for an empty value and for an item without a pass condition (ADR-602). */
+  verdict: Verdict | null;
   origin?: 'manual' | 'autoFilled';
 }
 
@@ -580,6 +593,12 @@ export interface WorkRecordSummary {
 
 export interface WorkRecord extends WorkRecordSummary {
   items: RecordItem[];
+  /** Whether every required item has a value. */
+  complete: boolean;
+  /** The IDs of the required items without a value. */
+  missingRequired: string[];
+  /** The IDs of the items whose verdict is `ng`. */
+  failed: string[];
 }
 
 export type RecordsResponse =

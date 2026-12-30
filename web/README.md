@@ -8,7 +8,9 @@ from a stored IR document (`/api/v1/documents`, `/api/v1/jobs`), follows
 or cancels it, and shows its result; a completed job's view lists the work records of its dataset
 (`/api/v1/datasets/{datasetId}/records`), creates one from a stored record template for an operator
 with the role `worker` (`/api/v1/record-templates`) and edits a record item with a reason
-(`/api/v1/records/{recordId}/items/{itemId}`), all on the same origin. While those records are shown,
+(`/api/v1/records/{recordId}/items/{itemId}`), all on the same origin. It shows whether a record
+is complete and which items failed as the server answers, and, while a value is typed, the verdict
+it would get (`src/judgement.ts`, the server's rule, ADR-602). While those records are shown,
 it follows the change feed (`/api/v1/changes`) and reads again what another session changed, keeping
 what was typed and not saved (design 9.6, ADR-598). The server serves the built
 `dist/` directory at `/`.
@@ -47,6 +49,7 @@ Node 26 or later. Run them in this directory.
 | `npm run build` | Type-check, then build into `dist/` |
 | `npm run licences` | Check every package's licence against the allow-list in `../deny.toml`; `licence-exceptions.json` lists the development-only packages allowed otherwise, which `src/` must not import, each with its reason (ADR-566 item 8) |
 | `npm run test:licences` | Tests of the licence check |
+| `npm run test:judgement` | Tests of `src/judgement.ts` against the cases it shares with the server, `../crates/server/tests/data/record-judgement-cases.json` (Node's test runner, which reads the TypeScript) |
 | `npm run e2e` | Run the Playwright tests (below) |
 
 Dependencies are pinned to exact versions.

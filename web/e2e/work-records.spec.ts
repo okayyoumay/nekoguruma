@@ -33,8 +33,13 @@ const TEMPLATE = {
   schemaVersion: 1,
   id: 'e2e.work-record',
   items: [
-    { id: 'batteryVoltage', type: 'number', criteria: { min: 0, max: 20 } },
-    { id: 'dtcCleared', type: 'boolean' },
+    {
+      id: 'batteryVoltage',
+      type: 'number',
+      required: true,
+      criteria: { min: 0, max: 20, pass: { min: 12 } },
+    },
+    { id: 'dtcCleared', type: 'boolean', required: true },
     { id: 'verdict', type: 'choice', choices: [{ value: 'ok' }, { value: 'ng' }] },
     { id: 'note', type: 'text' },
     { id: 'photo', type: 'attachment' },
@@ -92,6 +97,12 @@ test("a completed job's work record is shown and edited with a reason", async ({
   await expect(page.getByText('The dataset has no work record.')).toHaveCount(0);
 
   const voltage = itemOf(page, 'batteryVoltage');
+  const completeness = page.locator('ngr-work-records .completeness');
+  await expect(completeness).toHaveText(
+    'Incomplete. Required items without a value: batteryVoltage, dtcCleared.',
+  );
+  await expect(voltage.getByRole('heading')).toHaveText('batteryVoltage (required)');
+  await expect(voltage.locator('.verdict')).toHaveText('None');
   await expect(stored(voltage)).toHaveText('Not set');
   await expect(itemOf(page, 'photo')).toContainText('not edited by hand');
   await expect(itemOf(page, 'photo').getByRole('button')).toHaveCount(0);
@@ -101,7 +112,10 @@ test("a completed job's work record is shown and edited with a reason", async ({
   page.on('request', (request) => {
     if (request.method() === 'PUT') writes.push(request.url());
   });
+  await voltage.getByLabel('New value').fill('11');
+  await expect(voltage.locator('.hint')).toHaveText('Verdict of what is typed: NG');
   await voltage.getByLabel('New value').fill('12.6');
+  await expect(voltage.locator('.hint')).toHaveText('Verdict of what is typed: OK');
   await voltage.getByRole('button', { name: 'Save' }).click();
   await save(voltage, '   ');
   await expect(voltage.getByLabel('Reason')).toBeFocused();
@@ -111,6 +125,20 @@ test("a completed job's work record is shown and edited with a reason", async ({
   await expect(voltage.getByRole('status')).toHaveText('Saved.');
   await expect(stored(voltage)).toHaveText('12.6');
   await expect(voltage.getByLabel('Reason')).toHaveValue('');
+  await expect(voltage.locator('.verdict')).toHaveText('OK');
+  await expect(voltage.locator('.hint')).toHaveText('');
+
+  // A value that fails the pass is stored, and the record says which item failed.
+  await voltage.getByLabel('New value').fill('11.5');
+  await save(voltage, 'Below the pass');
+  await expect(voltage.locator('.verdict')).toHaveText('NG');
+  await expect(page.locator('ngr-work-records .failed')).toHaveText(
+    'Items with the verdict NG: batteryVoltage.',
+  );
+  await voltage.getByLabel('New value').fill('12.6');
+  await save(voltage, 'Measured again');
+  await expect(voltage.locator('.verdict')).toHaveText('OK');
+  await expect(page.locator('ngr-work-records .failed')).toHaveCount(0);
 
   await voltage.getByLabel('New value').fill('25');
   await save(voltage, 'A value out of range');
@@ -129,6 +157,7 @@ test("a completed job's work record is shown and edited with a reason", async ({
     await save(item, 'Checked');
     await expect(stored(item)).toHaveText(expected);
   }
+  await expect(completeness).toHaveText('Complete: every required item has a value.');
 
   await page.reload();
   await showButton(page).click();
@@ -181,8 +210,12 @@ const fakeItem = (itemId: string, value: unknown, version: number, origin = 'man
   itemId,
   value,
   version,
+  verdict: null,
   origin,
 });
+
+/** What the server says of a record with nothing required and nothing failed. */
+const JUDGED = { complete: true, missingRequired: [], failed: [] };
 
 const problem = (status: number, title: string, code?: string) => ({
   status,
@@ -220,7 +253,7 @@ async function fakeRecord(page: Page, definitions: object[], items: object[] = [
     route.fulfill({ json: { records: [summary] } }),
   );
   await page.route(`**/api/v1/records/${FAKE_RECORD}`, (route) =>
-    route.fulfill({ json: { ...summary, items } }),
+    route.fulfill({ json: { ...summary, ...JUDGED, items } }),
   );
   await page.route('**/api/v1/record-templates/fake/versions/1', (route) =>
     route.fulfill({ json: { id: 'fake', items: definitions } }),
@@ -330,7 +363,7 @@ const fakeCreations = (page: Page, created: (route: Route) => unknown) =>
 const fulfilCreation = (route: Route, status = 201) =>
   route.fulfill({
     status,
-    json: { ...(route.request().postDataJSON() as object), items: [] },
+    json: { ...(route.request().postDataJSON() as object), ...JUDGED, items: [] },
   });
 
 async function create(page: Page, template = 'fake'): Promise<void> {
@@ -393,7 +426,7 @@ test('a record another session made is read and added, and its template not offe
   });
   for (const summary of summaries) {
     await page.route(`**/api/v1/records/${summary.recordId}`, (route) =>
-      route.fulfill({ json: { ...summary, items: [] } }),
+      route.fulfill({ json: { ...summary, ...JUDGED, items: [] } }),
     );
   }
   await openFakeJob(page);
@@ -655,7 +688,7 @@ test('a stored number the browser cannot hold is shown as written and never sent
   await page.route(`**/api/v1/records/${FAKE_RECORD}`, (route) =>
     route.fulfill({
       contentType: 'application/json',
-      body: `${JSON.stringify(summary).slice(0, -1)},"items":${items}}`,
+      body: `${JSON.stringify({ ...summary, ...JUDGED }).slice(0, -1)},"items":${items}}`,
     }),
   );
   const sent: unknown[] = [];
@@ -855,7 +888,7 @@ async function fakeFollowedRecord(page: Page) {
   await fakeRecord(page, [NOTE]);
   const summary = { recordId: FAKE_RECORD, templateId: 'fake', templateVersion: 1 };
   const record = (value: string, version: number) => ({
-    json: { ...summary, items: [fakeItem('note', value, version)] },
+    json: { ...summary, ...JUDGED, items: [fakeItem('note', value, version)] },
   });
   const served = { record: record('old', 1), reads: 0 };
   await page.route(`**/api/v1/records/${FAKE_RECORD}`, (route) => {
@@ -905,7 +938,7 @@ test('a change of a kind the view does not know reads the dataset again', async 
     }),
   );
   await page.route(`**/api/v1/records/${second.recordId}`, (route) =>
-    route.fulfill({ json: { ...second, items: [] } }),
+    route.fulfill({ json: { ...second, ...JUDGED, items: [] } }),
   );
   await page.route('**/api/v1/record-templates/second/versions/1', (route) =>
     route.fulfill({ json: { id: 'second', items: [COUNT] } }),
@@ -1177,7 +1210,7 @@ test('a record that the feed and its creation both bring is shown once, at its l
   await fulfilCreation(creations[0]!);
   const note = itemOf(page, 'note');
   await expect(stored(note)).toHaveText('Not set');
-  await reads[0]!.fulfill({ json: { ...summary, items: [fakeItem('note', 'written', 1)] } });
+  await reads[0]!.fulfill({ json: { ...summary, ...JUDGED, items: [fakeItem('note', 'written', 1)] } });
 
   await expect(stored(note)).toHaveText('written');
   await expect(headingOf(page, 'fake')).toHaveCount(1);

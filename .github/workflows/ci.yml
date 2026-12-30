@@ -231,6 +231,8 @@ jobs:
         working-directory: web
       - run: npm run test:licences
         working-directory: web
+      - run: npm run test:judgement
+        working-directory: web
       - run: npm run licences
         working-directory: web
       - run: npm run build

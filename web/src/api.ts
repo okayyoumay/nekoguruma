@@ -87,6 +87,8 @@ export interface Job {
   state: JobState;
   progressPermille?: number;
   confirmation?: { level: 'notifyOnly' | 'gracePeriod' | 'onSiteApproval' | 'twoPerson' };
+  /** When the server's hold before delivery ends, for a job with a grace period (ADR-603). */
+  graceEndsAt?: string;
   failure?: { code: string; procedureCode?: string };
   /** The `procedure` dataset of a completed job, once its result is stored (ADR-583). */
   datasetId?: string;
@@ -229,7 +231,12 @@ export async function documents(): Promise<DocumentsResult> {
   return { kind: 'listed', documents: listed, truncated: true };
 }
 
-export type JobResponse = { kind: 'job'; job: Job } | { kind: 'signedOut' } | Refusal;
+export type JobResponse =
+  /**
+   * `graceLeftMs` is how long the job's grace period had left at the server when it answered,
+   * negative once it has passed, and null for a job without one.
+   */
+  { kind: 'job'; job: Job; graceLeftMs: number | null } | { kind: 'signedOut' } | Refusal;
 
 /** The JSON body of an answer with the status `expected`, as `result` of it. */
 async function answered<Body, Result>(
@@ -247,9 +254,23 @@ async function answered<Body, Result>(
   }
 }
 
+/**
+ * The time left to `end` at the server that answered `response`, from the answer's `Date` so that
+ * a device whose clock is wrong still counts right; by the device's clock without one.
+ */
+function timeLeft(response: Response | null, end: string | undefined): number | null {
+  if (end === undefined) return null;
+  const answeredAt = Date.parse(response?.headers.get('Date') ?? '');
+  return Date.parse(end) - (Number.isNaN(answeredAt) ? Date.now() : answeredAt);
+}
+
 /** The `Job` of an answer with the status `expected`. */
 function jobOf(response: Response | null, expected: number): Promise<JobResponse> {
-  return answered(response, expected, (job: Job) => ({ kind: 'job' as const, job }));
+  return answered(response, expected, (job: Job) => ({
+    kind: 'job' as const,
+    job,
+    graceLeftMs: timeLeft(response, job.graceEndsAt),
+  }));
 }
 
 /**

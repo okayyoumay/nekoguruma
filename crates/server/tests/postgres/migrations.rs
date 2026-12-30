@@ -761,8 +761,8 @@ async fn audit_log_and_change_feed_take_rows_of_any_time_in_their_default_partit
     db::close(&pool).await;
 }
 
-// Migrations 0012 and 0021: a fresh database holds exactly the seeded defaults, and the CHECKs refuse a
-// kind or level outside the lists.
+// Migrations 0012, 0021 and 0036: a fresh database holds exactly the seeded defaults, and the CHECKs
+// refuse a kind or level outside the lists and a grace period on any level but `gracePeriod`.
 #[tokio::test]
 async fn confirmation_defaults_hold_the_seeded_rows_and_refuse_an_unknown_kind_or_level() {
     let pg = TestPostgres::start();
@@ -779,6 +779,24 @@ async fn confirmation_defaults_hold_the_seeded_rows_and_refuse_an_unknown_kind_o
         "acquire=notifyOnly,actuatorTest=onSiteApproval,monitorCapture=notifyOnly,monitorSession=notifyOnly,\
          reprogram=onSiteApproval,runSequence=gracePeriod,writeSettings=gracePeriod"
     );
+    assert_eq!(
+        pg.scalar(
+            "SELECT string_agg(kind || '=' || grace_seconds, ',' ORDER BY kind) \
+             FROM confirmation_defaults WHERE grace_seconds IS NOT NULL"
+        )
+        .await,
+        "runSequence=60,writeSettings=60"
+    );
+    // A grace period and the level `gracePeriod` go together, and the period is above 0.
+    for sql in [
+        "UPDATE confirmation_defaults SET grace_seconds = NULL WHERE kind = 'writeSettings'",
+        "UPDATE confirmation_defaults SET grace_seconds = 0 WHERE kind = 'writeSettings'",
+        "UPDATE confirmation_defaults SET grace_seconds = 60 WHERE kind = 'acquire'",
+        "UPDATE confirmation_defaults SET level = 'notifyOnly' WHERE kind = 'writeSettings'",
+    ] {
+        let outcome = sqlx::query(sql).execute(&pool).await;
+        assert_eq!(sqlstate(&outcome).as_deref(), Some("23514"), "{sql}");
+    }
     for (sql, what) in [
         (
             "INSERT INTO confirmation_defaults VALUES ('unknownKind', 'notifyOnly')",

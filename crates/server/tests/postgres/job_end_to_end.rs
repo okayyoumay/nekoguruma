@@ -707,6 +707,24 @@ fn request(kind: &str, agent_id: &str, document: &[u8]) -> String {
     .to_string()
 }
 
+/// Ends the grace period of a `writeSettings` job (ADR-603) by moving the time the queue holds
+/// it until to now, so that a test does not wait it out; the wait itself is tested in
+/// `confirmation_grace`.
+async fn end_grace_period(lab: &Lab, job: &str) {
+    let ended = sqlx::query(
+        "UPDATE jobs SET deliver_after = now() WHERE id = $1::uuid AND deliver_after IS NOT NULL",
+    )
+    .bind(job)
+    .execute(&lab.world.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        ended.rows_affected(),
+        1,
+        "job {job} is held for a grace period"
+    );
+}
+
 /// Creates a job through the route and returns its ID.
 async fn create(lab: &Lab, cookie: &str, key: &str, body: &str) -> String {
     let reply = post_job(lab.addr(), cookie, key, body).await;
@@ -774,6 +792,7 @@ async fn an_acquisition_job_and_a_write_job_created_through_the_web_api_run_on_t
         &request("writeSettings", &lab.agent_id, &coding),
     )
     .await;
+    end_grace_period(&lab, &second).await;
     assert_ne!(first, second);
     lab.until_completed(&second, &mut agent).await;
     assert_eq!(
@@ -854,6 +873,7 @@ async fn a_write_job_created_through_the_web_api_rolls_back_when_its_read_back_i
         &request("writeSettings", &lab.agent_id, &coding),
     )
     .await;
+    end_grace_period(&lab, &job).await;
     assert_eq!(
         lab.until_failed(&job, &mut agent).await,
         (
@@ -1440,6 +1460,7 @@ async fn an_agent_comes_back_after_jittered_waits_and_its_jobs_cut_off_end_once(
         &request("writeSettings", &lab.agent_id, &coding),
     )
     .await;
+    end_grace_period(&lab, &second).await;
     lab.until("the run to wait for the write", &mut agent, || async {
         sim.requests().iter().any(|line| line == "uds 2E 0120")
     })
@@ -1558,6 +1579,7 @@ async fn an_acquisition_job_and_a_write_job_run_once_across_a_cut_and_a_slow_lin
         &request("writeSettings", &lab.agent_id, &coding),
     )
     .await;
+    end_grace_period(&lab, &second).await;
     lab.until("the run to wait for the write", &mut agent, || async {
         lab.event_states(&second).await == ["received", "running"]
             && sim.requests().iter().any(|line| line == "uds 2E 0120")

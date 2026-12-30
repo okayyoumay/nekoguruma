@@ -583,8 +583,9 @@ const JOBLESS_DATASETS_SQL: &str = "SELECT id::text FROM datasets \
      ORDER BY id LIMIT $4 FOR UPDATE";
 
 /// Nulls the VIN of at most `$5` audit rows of the VIN `$2` of the tenant `$1`: those without a
-/// job recorded before `$3`, and those of the jobs the request `$4` targets, which a writer that
-/// ran beside a job's redaction can have copied the VIN to.
+/// job recorded before `$3`, and those of the jobs the request `$4` targets. The latter is a second
+/// line of defence: a writer copies a job's VIN only under the job row's lock ([`crate::audit`]),
+/// so a job's redaction leaves none.
 const AUDIT_SQL: &str = "UPDATE audit_log SET vin = NULL \
      WHERE tenant_id = $1::uuid AND vin = $2 AND id IN ( \
          SELECT a.id FROM audit_log a WHERE a.tenant_id = $1::uuid AND a.vin = $2 \

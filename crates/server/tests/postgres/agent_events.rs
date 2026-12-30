@@ -2173,7 +2173,7 @@ async fn a_job_delivered_on_the_reconciling_connection_is_not_ended() {
 
 const DECIDED_AT: &str = "2026-11-14T10:20:30Z";
 
-fn decision(seq: u64, job: &str, operator: &str, approved: bool) -> String {
+pub(crate) fn decision(seq: u64, job: &str, operator: &str, approved: bool) -> String {
     format!(
         r#"{{"type":"agentEvent","seq":{seq},"kind":"onSiteDecision","jobId":"{job}","operatorId":"{operator}","approved":{approved},"decidedAt":"{DECIDED_AT}"}}"#
     )

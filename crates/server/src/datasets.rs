@@ -262,7 +262,9 @@ pub(crate) use procedure_dataset_condition;
 pub(crate) enum Hold {
     Nothing,
     /// The dataset's row, so that it is not removed while the caller writes something that names
-    /// it (ADR-585).
+    /// it (ADR-585), and before it its job's row, shared, under which the write's audit row
+    /// copies the job's VIN (ADR-604). The job comes first, as in the passes that hold a job and
+    /// then remove its datasets.
     Dataset,
 }
 
@@ -283,6 +285,18 @@ pub(crate) async fn readable_job(
                 procedure_dataset_condition!("")
             )
         };
+    }
+    if hold == Hold::Dataset {
+        sqlx::query(concat!(
+            "SELECT 1 FROM jobs WHERE tenant_id = $1::uuid AND id = \
+             (SELECT job_id FROM datasets WHERE tenant_id = $1::uuid AND id = $2::uuid AND ",
+            procedure_dataset_condition!(""),
+            ") FOR SHARE"
+        ))
+        .bind(&operator.tenant_id)
+        .bind(dataset)
+        .execute(&mut *tx)
+        .await?;
     }
     let query = match hold {
         Hold::Nothing => job_of_dataset!(),

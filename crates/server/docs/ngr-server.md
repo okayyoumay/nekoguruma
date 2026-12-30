@@ -1401,7 +1401,8 @@ new date (none of them runs for a job whose VIN was deleted, ADR-604). No deleti
 - **A pass** takes each request in progress: every ended target that is not done, in a
   transaction of its own (`retention_pass::begin_batch`, the job `FOR NO KEY UPDATE SKIP LOCKED`,
   `job_retention::remove_job_details`, the audit rows, the job's columns, the target's `done_at`
-  and the request's counts). A failed job is warned about (once a minute, with no VIN) and the
+  and the request's counts). An audit row copies a job's VIN only under the job row's lock
+  (`audit.rs`, ADR-604 item 5), so a writer and the redaction of a job do not pass each other. A failed job is warned about (once a minute, with no VIN) and the
   others go on. Then it sweeps the `removing` rows with the retention sweep, and last judges each
   request: `waiting`, `pending`, or the completion of ADR-604 item 5, in as many transactions as
   the datasets and audit rows without a job take, `limit` of each at most in one.
@@ -1426,8 +1427,8 @@ new date (none of them runs for a job whose VIN was deleted, ADR-604). No deleti
   read rule (404) and the role (403) in a transaction of their own; the body (at most
   `work_records::MAX_BODY`, 4096 bytes, 413; 408; broken, 400); the Content-Type and the body
   (exactly `recordId`, `templateId` and `templateVersion`, the ID a UUIDv7, else 400); then one
-  READ COMMITTED transaction (503, 500): the access again, with the dataset's row locked
-  `FOR KEY SHARE`; the template version (422 `RECORD_TEMPLATE_NOT_STORED`); the insert
+  READ COMMITTED transaction (503, 500): the access again, with the job's row locked
+  `FOR SHARE` and then the dataset's `FOR KEY SHARE`; the template version (422 `RECORD_TEMPLATE_NOT_STORED`); the insert
   `ON CONFLICT DO NOTHING`, tried once more when it made nothing and no record has the ID (the
   record that held it may have gone with its dataset). An insert that made nothing answers 200 for a record of the same ID,
   dataset and template version, 422 `RECORD_ID_IN_USE` for the ID on another, and 409
@@ -1472,14 +1473,15 @@ new date (none of them runs for a job whose VIN was deleted, ADR-604). No deleti
   creation, with a body of at most `annotations::MAX_BODY`, 65536 bytes: `annotationId` (a
   UUIDv7), `target` (one line) and at least one of `text` and `verdict`, neither string white space
   alone, else 400. One READ COMMITTED
-  transaction judges the access again with the dataset's row locked `FOR KEY SHARE`, inserts
+  transaction judges the access again with the job's row locked `FOR SHARE` and then the
+  dataset's `FOR KEY SHARE`, inserts
   `ON CONFLICT DO NOTHING` (tried once more when it made nothing and no annotation has the ID) and
   answers 200 for the same dataset and content, 422 `ANNOTATION_ID_IN_USE` for the ID on another,
   or commits the annotation with its `annotationAdded` audit row and 201. The same request for a
   deleted annotation is 409 `ANNOTATION_DELETED`.
 - **`DELETE /api/v1/datasets/{datasetId}/annotations/{annotationId}`** takes no body. One READ
-  COMMITTED transaction judges the access (404, 403) with the dataset's row locked
-  `FOR KEY SHARE`, sets `deleted_at` where it is null and commits that with the `annotationDeleted`
+  COMMITTED transaction judges the access (404, 403) with the job's row locked `FOR SHARE` and
+  then the dataset's `FOR KEY SHARE`, sets `deleted_at` where it is null and commits that with the `annotationDeleted`
   audit row and change (204). Where nothing was marked, it reads the row: a deleted one is 204
   with nothing written, none is 404 `NO_SUCH_ANNOTATION`, and a live one, whose creation committed
   in between, is marked by running the update once more.

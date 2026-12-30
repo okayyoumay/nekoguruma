@@ -14,6 +14,11 @@
 //! retention setting (ADR-587). A
 //! batch of the removal of expired datasets writes one in the transaction that removes them
 //! (ADR-588), as does a batch of the removal of expired job details (ADR-589).
+//!
+//! A row copies a job's VIN only under the job row's lock, which conflicts with the one a VIN
+//! deletion redacts the job under (ADR-604 item 5): the copying statement locks the row it reads,
+//! or ([`job_created`], [`insert_job_ended`]) its transaction inserted or updates it. So a row is
+//! either committed before the redaction, which nulls its VIN, or copies the nulled one.
 
 use sqlx::PgConnection;
 
@@ -345,7 +350,7 @@ pub(crate) async fn comm_log_upload_requested(
              confirmation_level, detail) \
          SELECT tenant_id, $3::uuid, agent_id, id, vin, 'commLogUploadRequested', \
              confirmation_level, jsonb_build_object('generation', $4::bigint) \
-         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid",
+         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid FOR SHARE",
     )
     .bind(tenant_id)
     .bind(job_id)
@@ -380,7 +385,7 @@ pub(crate) async fn job_cancel_requested(
              confirmation_level, detail) \
          SELECT tenant_id, $3::uuid, agent_id, id, vin, 'jobCancelRequested', \
              confirmation_level, jsonb_build_object('endedByServer', $4::boolean) \
-         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid",
+         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid FOR SHARE",
     )
     .bind(tenant_id)
     .bind(job_id)
@@ -410,7 +415,7 @@ pub(crate) async fn job_reopened_without_lock(
              detail) \
          SELECT tenant_id, agent_id, id, vin, 'jobReopenedWithoutLock', confirmation_level, \
              jsonb_build_object('state', $3::text, 'lockHeldBy', $4::text) \
-         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid",
+         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid FOR SHARE",
     )
     .bind(tenant_id)
     .bind(job_id)
@@ -447,8 +452,9 @@ pub(crate) async fn job_report_after_vin_deletion(
 /// Writes the `onSiteApproved` or `onSiteRefused` row of a decision that `agent_id` reported about
 /// its own job (design 6.3, ADR-559, ADR-562), in the transaction that stores the report. The
 /// operator, the decision and the device time are the report's; the agent, the job, the VIN and
-/// the confirmation level are copied from the job's row. `false` when the tenant has no such job
-/// of that agent: nothing is written.
+/// the confirmation level are copied from the job's row, which stays locked until the transaction
+/// ends, in the mode a report's own lock of its job takes, so that neither upgrades the other's.
+/// `false` when the tenant has no such job of that agent: nothing is written.
 pub(crate) async fn on_site_decision(
     tx: &mut PgConnection,
     tenant_id: &str,
@@ -468,7 +474,8 @@ pub(crate) async fn on_site_decision(
              confirmation_level, on_site_approved, agent_reported_at) \
          SELECT tenant_id, $4::uuid, agent_id, id, vin, $5, confirmation_level, $6, \
              $7::timestamptz \
-         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid AND agent_id = $3::uuid",
+         FROM jobs WHERE tenant_id = $1::uuid AND id = $2::uuid AND agent_id = $3::uuid \
+         FOR UPDATE",
     )
     .bind(tenant_id)
     .bind(job_id)
@@ -497,6 +504,7 @@ pub(crate) enum WriteError {
 /// The row names the operator who made it; the job, the agent and the VIN are copied from the job
 /// of the dataset. The detail is `detail`, an object, with the dataset's ID as `datasetId`. A
 /// count other than one row is [`WriteError::Count`]: what was made is not committed without it.
+/// The caller took the job's row lock before the dataset's ([`crate::datasets::Hold::Dataset`]).
 async fn about_a_dataset(
     tx: &mut PgConnection,
     tenant_id: &str,
@@ -510,7 +518,7 @@ async fn about_a_dataset(
          SELECT j.tenant_id, $3::uuid, j.agent_id, j.id, j.vin, $4, \
              $5::jsonb || jsonb_build_object('datasetId', d.id) \
          FROM datasets d JOIN jobs j ON j.tenant_id = d.tenant_id AND j.id = d.job_id \
-         WHERE d.tenant_id = $1::uuid AND d.id = $2::uuid",
+         WHERE d.tenant_id = $1::uuid AND d.id = $2::uuid FOR SHARE OF j",
     )
     .bind(tenant_id)
     .bind(dataset_id)

@@ -13,7 +13,7 @@ use server::vin_deletion::{Report, delete_requested, lock_for_creation, lock_for
 use shared_proto::ServerMessage;
 use sqlx::{PgConnection, Postgres, Transaction};
 
-use crate::agent_events::{frame_of, own_job, say, send};
+use crate::agent_events::{decision, frame_of, own_job, read_ack, say, send};
 use crate::comm_log_uploads::{
     self, alice, digest_of, lock_watch, raw_get, scope, spawn_post, wait_for_lock,
 };
@@ -948,6 +948,137 @@ async fn the_completion_redacts_stragglers_and_removes_what_has_no_job_in_batche
     assert_eq!(counts["datasetsRemoved"], 3, "{counts}");
     assert_eq!(counts["failureDetailsRemoved"], 2, "{counts}");
     lab.finish().await;
+}
+
+/// Makes the insert of an audit row of `action` wait for the advisory lock that the answered
+/// transaction holds, so that the writer's transaction stays open with its row uncommitted.
+async fn hold_audit_insert<'a>(u: &'a Up, action: &str) -> Transaction<'a, Postgres> {
+    exec(
+        u,
+        format!(
+            "CREATE FUNCTION wait_here() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                 IF NEW.action = '{action}' THEN PERFORM pg_advisory_xact_lock(4242); END IF; \
+                 RETURN NULL; END $$; \
+             CREATE TRIGGER wait_here AFTER INSERT ON audit_log \
+                 FOR EACH ROW EXECUTE FUNCTION wait_here()"
+        ),
+    )
+    .await;
+    let mut held = u.w.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(4242)")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    held
+}
+
+// The row of an on-site decision copies the job's VIN. While the transaction that stores it is
+// open, the deletion leaves the job; once it has committed, the row loses the VIN with the job's.
+#[tokio::test]
+async fn a_deletion_waits_for_an_on_site_decision_being_recorded() {
+    let lab = Lab::new().await;
+    let mut client = open(lab.u.s.addr, &token(&lab.u).await).await;
+    let job = lab.ended_job(VIN).await;
+    let held = hold_audit_insert(&lab.u, "onSiteRefused").await;
+    send(&mut client, &decision(1, &job, &lab.admin.id, false)).await;
+    let watch = lock_watch(&lab.u).await;
+    wait_for_lock(&watch, "INSERT INTO audit_log", None).await;
+
+    let id = id_of(&ask(&lab.u, &lab.admin, VIN).await);
+    assert_eq!(lab.pass().await, NOTHING);
+    assert_eq!(lab.job_line(&job).await, KEPT);
+
+    held.commit().await.unwrap();
+    assert_eq!(read_ack(&mut client).await, 1);
+    assert_eq!(lab.pass().await.completed, 1);
+    assert_eq!(lab.state(&id).await, "completed");
+    assert_eq!(
+        lab.sql(&format!(
+            "SELECT count(*) || '|' || count(vin) FROM audit_log \
+             WHERE job_id = '{job}' AND action = 'onSiteRefused'"
+        ))
+        .await,
+        "1|0"
+    );
+    lab.finish().await;
+}
+
+// The same for a write about a dataset of the job, whose row copies the VIN through the dataset.
+#[tokio::test]
+async fn a_deletion_waits_for_an_annotation_being_added() {
+    let lab = crate::work_records::Lab::new().await;
+    let tenant = tenant_of(&lab.u).await;
+    let admin = admin_of(&lab.u, &tenant, "ada").await;
+    let dataset = lab.dataset().await;
+    exec(
+        &lab.u,
+        format!(
+            "UPDATE jobs SET vin = '{VIN}', state = 'completed', finished_at = now() \
+                 WHERE id = (SELECT job_id FROM datasets WHERE id = '{dataset}'); \
+             UPDATE datasets SET vin = '{VIN}' WHERE id = '{dataset}'"
+        ),
+    )
+    .await;
+    let held = hold_audit_insert(&lab.u, "annotationAdded").await;
+    let request = crate::annotations::body(1);
+    let watch = lock_watch(&lab.u).await;
+    let (added, ()) = tokio::join!(
+        crate::annotations::add(&lab, &lab.alice, &dataset, &request),
+        async {
+            wait_for_lock(&watch, "INSERT INTO audit_log", None).await;
+            ask(&lab.u, &admin, VIN).await;
+            let done = delete_requested(&lab.u.w.pool, None, 10).await.unwrap();
+            assert_eq!(done, NOTHING);
+            held.commit().await.unwrap();
+        }
+    );
+    assert_eq!(added.status, 201, "{} {}", added.head, added.body);
+    let done = delete_requested(&lab.u.w.pool, None, 10).await.unwrap();
+    assert_eq!((done.jobs, done.completed), (1, 1));
+    assert_eq!(
+        lab.u
+            .w
+            .sql(
+                "SELECT count(*) || '|' || count(vin) FROM audit_log \
+                 WHERE action = 'annotationAdded'"
+            )
+            .await,
+        "1|0"
+    );
+    lab.u.finish().await;
+}
+
+// A write about a dataset asks for the job's lock before it holds the dataset's: a redaction
+// holds the job while it removes the datasets, and the other order would deadlock with it.
+#[tokio::test]
+async fn an_annotation_holds_no_dataset_lock_while_it_waits_for_the_job() {
+    let lab = crate::work_records::Lab::new().await;
+    let dataset = lab.dataset().await;
+    let request = crate::annotations::body(1);
+    let watch = lock_watch(&lab.u).await;
+    let mut held = lab.u.w.pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT 1 FROM jobs WHERE id = (SELECT job_id FROM datasets WHERE id = $1::uuid) \
+         FOR NO KEY UPDATE",
+    )
+    .bind(&dataset)
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    let (added, ()) = tokio::join!(
+        crate::annotations::add(&lab, &lab.alice, &dataset, &request),
+        async {
+            wait_for_lock(&watch, "SELECT 1 FROM jobs WHERE tenant_id", None).await;
+            sqlx::query("SELECT 1 FROM datasets WHERE id = $1::uuid FOR UPDATE NOWAIT")
+                .bind(&dataset)
+                .execute(&mut *held)
+                .await
+                .unwrap();
+            held.commit().await.unwrap();
+        }
+    );
+    assert_eq!(added.status, 201, "{} {}", added.head, added.body);
+    lab.u.finish().await;
 }
 
 /// A transaction on the lab's database that holds what `lock` takes for the lab's tenant.

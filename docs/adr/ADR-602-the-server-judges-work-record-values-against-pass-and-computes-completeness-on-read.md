@@ -15,8 +15,11 @@ nothing said whether a record was finished.
 1. **The server judges, and a failing value is accepted.** At each item write the value is judged
    against `criteria.pass` of the record's template version. All conditions stated must hold for
    `ok`, otherwise the verdict is `ng`: `min` and `max` are inclusive bounds, `equals` is JSON
-   equality and `oneOf` membership by the same equality, in which numbers are equal by value. A
-   pass that states no condition is met. An item without `pass`, and an empty value, have no
+   equality and `oneOf` membership by the same equality. All four compare numbers by one rule,
+   the exact value as parsed: a 64-bit integer is itself, any other number the 64-bit float
+   nearest to its text. So `12` is `12.0`, equality is transitive, and `max: 9007199254740992`
+   fails the value `9007199254740993`. A number that is no 64-bit integer carries no more
+   precision than that float. A pass that states no condition is met. An item without `pass`, and an empty value, have no
    verdict. The verdict refuses nothing: `criteria.min`, `criteria.max` and `criteria.maxLength`
    stay the bounds that refuse.
 2. **A condition the value's type cannot meet is not met.** `min` or `max` on a text, choice or
@@ -54,9 +57,14 @@ Rejected:
 - A required item that nobody can write keeps its record incomplete: an `attachment` item, and an
   item with `autoFill` while nothing fills it. The work that lets either hold a value decides when
   it counts.
-- Reading a record now needs its template to read back; a damaged one fails the read and the
-  dataset's list with a 500, as it already failed a write.
+- Reading a record now needs its template to read back; a damaged one fails the read with a 500,
+  as it already failed a write.
 - A list of records reads each record's items and template.
-- The browser cannot tell apart integers beyond a 64-bit float's precision, so its hint for such a
-  value may differ from the server's answer, which counts.
+- A list of a dataset's records parses every record's template. A stored template version that a
+  later, stricter parser rejects therefore fails the whole list with a 500, where it failed only
+  writes before.
+- JavaScript reads every number as a 64-bit float, so the browser cannot tell apart integers
+  beyond that precision, in a value or in a template's condition. Its form sends no such value,
+  and its hint may differ from the server's answer for such a condition; the server's answer
+  counts.
 - Nothing is signed off or locked: a complete record can still be edited.

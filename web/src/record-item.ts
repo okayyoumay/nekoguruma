@@ -11,6 +11,7 @@ import {
   type Refusal,
   type TemplateItem,
   type Verdict,
+  type WorkRecord,
 } from './api.ts';
 import { verdictOf } from './judgement.ts';
 import { controlStyles } from './styles.ts';
@@ -62,8 +63,10 @@ function allowed({ type, criteria }: TemplateItem): string {
  * the element then reads the item again and leaves what was typed, so that the operator can compare
  * the two and save again. An older `stored` than the one held is ignored. An item with a pass
  * condition shows the stored value's verdict as the server answered it, and, while a value is
- * typed, the verdict that value would get (ADR-602). Fires `ngr-signed-out` when the server
- * answers that there is no session.
+ * typed, the verdict that value would get (ADR-602). Fires `ngr-item-saved` after a write the
+ * server took and `ngr-record-read`, with the record as its detail, when it has read the record
+ * again after a refused one, so that what the view says of the whole record can follow. Fires
+ * `ngr-signed-out` when the server answers that there is no session.
  */
 class NgrRecordItem extends LitElement {
   static override styles = [
@@ -279,6 +282,7 @@ class NgrRecordItem extends LitElement {
         else this.baseVersion = answer.item.version;
         if (this.reasonEdits === reasonEdits) reason.value = '';
         this.message = 'Saved.';
+        this.dispatchEvent(new CustomEvent('ngr-item-saved'));
         break;
       case 'failed':
         if (answer.code === 'STALE_ITEM_VERSION') await this.conflicted();
@@ -316,6 +320,7 @@ class NgrRecordItem extends LitElement {
           : failureMessage('The item was changed by someone else; reading it again', answer);
       return;
     }
+    this.dispatchEvent(new CustomEvent<WorkRecord>('ngr-record-read', { detail: answer.record }));
     this.stored = answer.record.items.find(({ itemId }) => itemId === this.definition.id);
     // The operator is shown the item's value now, and saving again replaces it.
     this.baseVersion = this.version();

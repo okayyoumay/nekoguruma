@@ -201,6 +201,40 @@ test('a write against a value someone else changed is refused, then sent again',
   await expect(stored(note)).toHaveText('mine');
 });
 
+test('the header follows a save and a refused one without the change feed', async ({ page }) => {
+  test.setTimeout(90_000);
+  await signedIn(page);
+  const { recordId } = await completedJobWithRecord(page);
+  const voltage = itemOf(page, 'batteryVoltage');
+  const completeness = page.locator('ngr-work-records .completeness');
+  const failed = page.locator('ngr-work-records .failed');
+  // From here the feed names no change, so that only the items' own writes can move the header.
+  await page.route('**/api/v1/changes*', (route) => {
+    const after = new URL(route.request().url()).searchParams.get('after');
+    return route.fulfill({ json: { changes: [], nextCursor: after ?? 'head' } });
+  });
+
+  await voltage.getByLabel('New value').fill('12.6');
+  await save(voltage, 'Measured');
+
+  await expect(completeness).toHaveText(
+    'Incomplete. Required items without a value: dtcCleared.',
+  );
+
+  const other = await call(page, 'PUT', `/api/v1/records/${recordId}/items/batteryVoltage`, {
+    baseVersion: 1,
+    value: 11,
+    reason: 'Another session',
+  });
+  expect(other.status).toBe(200);
+  await expect(failed).toHaveCount(0);
+  await voltage.getByLabel('New value').fill('13');
+  await save(voltage, 'Against the old value');
+
+  await expect(voltage.getByRole('alert')).toContainText('STALE_ITEM_VERSION');
+  await expect(failed).toHaveText('Items with the verdict NG: batteryVoltage.');
+});
+
 // The answers below are faked in the browser: the real server does not give them on demand.
 const FAKE_JOB = '01900000-0000-7000-8000-000000000001';
 const FAKE_DATASET = '01900000-0000-7000-8000-000000000002';
@@ -287,6 +321,34 @@ test('a view with work records loads with no CSP violation and no console error'
 
   await expect(itemOf(page, 'photo')).toContainText('not edited by hand');
   expect(problems).toEqual([]);
+});
+
+test('a choice and a boolean show the verdict of what is selected', async ({ page }) => {
+  await fakeRecord(page, [
+    {
+      id: 'result',
+      type: 'choice',
+      choices: [{ value: 'ok' }, { value: 'ng' }],
+      criteria: { pass: { equals: 'ok' } },
+    },
+    { id: 'cleared', type: 'boolean', criteria: { pass: { equals: false } } },
+  ]);
+  await openFakeRecord(page);
+
+  for (const [id, passing, failing] of [
+    ['result', 'ok', 'ng'],
+    ['cleared', 'No', 'Yes'],
+  ] as const) {
+    const item = itemOf(page, id);
+    const value = item.getByLabel('New value');
+    const hint = item.locator('.hint');
+    await value.selectOption({ label: passing });
+    await expect(hint).toHaveText('Verdict of what is typed: OK');
+    await value.selectOption({ label: failing });
+    await expect(hint).toHaveText('Verdict of what is typed: NG');
+    await value.selectOption({ label: 'Not set' });
+    await expect(hint).toHaveText('');
+  }
 });
 
 for (const [name, job, message] of [

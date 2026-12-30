@@ -4,6 +4,8 @@
   {"name": "number at max", "item": {"id": "a", "type": "number", "criteria": {"pass": {"min": 12.5, "max": 14}}}, "value": 14, "verdict": "ok", "empty": false},
   {"name": "number below min", "item": {"id": "a", "type": "number", "criteria": {"pass": {"min": 12.5, "max": 14}}}, "value": 12.4, "verdict": "ng", "empty": false},
   {"name": "number above max", "item": {"id": "a", "type": "number", "criteria": {"pass": {"min": 12.5, "max": 14}}}, "value": 14.1, "verdict": "ng", "empty": false},
+  {"name": "integer below a fractional min", "item": {"id": "a", "type": "number", "criteria": {"pass": {"min": 12.5}}}, "value": 12, "verdict": "ng", "empty": false},
+  {"name": "negative fraction above an integer max", "item": {"id": "a", "type": "number", "criteria": {"pass": {"max": -3}}}, "value": -2.5, "verdict": "ng", "empty": false},
   {"name": "number null", "item": {"id": "a", "type": "number", "criteria": {"pass": {"min": 12.5, "max": 14}}}, "value": null, "verdict": null, "empty": true},
   {"name": "zero is a value", "item": {"id": "a", "type": "number", "criteria": {"pass": {"min": 1}}}, "value": 0, "verdict": "ng", "empty": false},
   {"name": "zero passes equals", "item": {"id": "a", "type": "number", "criteria": {"pass": {"equals": 0}}}, "value": 0, "verdict": "ok", "empty": false},

@@ -585,16 +585,20 @@ export interface RecordItem {
   origin?: 'manual' | 'autoFilled';
 }
 
-export interface WorkRecordSummary {
+/** A work record in a dataset's list. */
+export interface WorkRecordListEntry {
   recordId: string;
   templateId: string;
   templateVersion: number;
-}
-
-export interface WorkRecord extends WorkRecordSummary {
-  items: RecordItem[];
   /** Whether every required item has a value. */
   complete: boolean;
+  /** The number of items whose verdict is `ng`. */
+  failedCount: number;
+}
+
+export interface WorkRecord
+  extends Pick<WorkRecordListEntry, 'recordId' | 'templateId' | 'templateVersion' | 'complete'> {
+  items: RecordItem[];
   /** The IDs of the required items without a value. */
   missingRequired: string[];
   /** The IDs of the items whose verdict is `ng`. */
@@ -602,14 +606,14 @@ export interface WorkRecord extends WorkRecordSummary {
 }
 
 export type RecordsResponse =
-  | { kind: 'records'; records: WorkRecordSummary[] }
+  | { kind: 'records'; records: WorkRecordListEntry[] }
   | { kind: 'signedOut' }
   | Refusal;
 
 /** The work records of a dataset, oldest first, without their items. */
 export async function workRecords(datasetId: string): Promise<RecordsResponse> {
   const path = `/api/v1/datasets/${encodeURIComponent(datasetId)}/records`;
-  return answered(await send(path), 200, ({ records }: { records: WorkRecordSummary[] }) => ({
+  return answered(await send(path), 200, ({ records }: { records: WorkRecordListEntry[] }) => ({
     kind: 'records' as const,
     records,
   }));

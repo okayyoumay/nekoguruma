@@ -67,6 +67,17 @@ impl Lab {
         edits.iter().map(|edit| edit["verdict"].clone()).collect()
     }
 
+    /// The numbers of records, audit records and change-feed rows.
+    async fn creations(&self) -> String {
+        self.u
+            .w
+            .sql(
+                "SELECT concat_ws(',', (SELECT count(*) FROM work_records), \
+                 (SELECT count(*) FROM audit_log), (SELECT count(*) FROM change_feed))",
+            )
+            .await
+    }
+
     /// The stored verdicts of the items, in the order of their IDs.
     async fn stored_verdicts(&self) -> String {
         self.u
@@ -199,5 +210,24 @@ async fn a_record_is_judged_against_its_tenants_template_and_a_damaged_one_fails
         let r = lab.get(Some(&lab.alice), &path).await;
         problem(&r, 500, None, &path);
     }
+    lab.u.finish().await;
+}
+
+#[tokio::test]
+async fn a_creation_from_a_template_that_does_not_read_back_stores_nothing() {
+    let (lab, _, _) = lab().await;
+    exec(
+        &lab.u,
+        "UPDATE record_templates SET body = '{}' WHERE id = 'judged'".to_owned(),
+    )
+    .await;
+    let dataset = lab.dataset().await;
+    let stored = lab.creations().await;
+
+    let body = request_body(&record_id(2), "judged", 1);
+    let r = lab.post(&lab.alice, &dataset, &body).await;
+
+    problem(&r, 500, None, "a template that does not read back");
+    assert_eq!(lab.creations().await, stored);
     lab.u.finish().await;
 }

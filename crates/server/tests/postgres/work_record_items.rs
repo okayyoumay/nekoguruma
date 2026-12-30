@@ -128,7 +128,7 @@ async fn an_item_is_written_changed_and_cleared_one_version_at_a_time() {
     assert_eq!(
         first,
         json!({ "itemId": "note", "value": "one", "version": 1, "origin": "manual",
-            "updatedBy": lab.alice.id, "updatedAt": at })
+            "verdict": null, "updatedBy": lab.alice.id, "updatedAt": at })
     );
     let body = reasoned(1, &json!("two"), "typo");
     let path = item_path(&record, "note");
@@ -189,7 +189,7 @@ async fn an_item_is_written_changed_and_cleared_one_version_at_a_time() {
         .collect();
     let edit = |item: &str, version: i32, base: Value, new: Value, reason: Value, editor: &str| {
         json!({ "itemId": item, "version": version, "baseValue": base, "newValue": new,
-            "reason": reason, "editorId": editor })
+            "verdict": null, "reason": reason, "editorId": editor })
     };
     let alice = lab.alice.id.as_str();
     let null = Value::Null;
@@ -227,7 +227,7 @@ async fn a_stale_item_version_is_refused_and_the_same_value_changes_nothing() {
             .await;
         assert_eq!(
             item_of(&r),
-            json!({ "itemId": "note", "value": null, "version": 0 }),
+            json!({ "itemId": "note", "value": null, "version": 0, "verdict": null }),
             "{base}"
         );
     }

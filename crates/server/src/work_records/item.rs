@@ -9,7 +9,8 @@
 //! access again (404, 403), the item (404 `NO_SUCH_ITEM`), whether it is written by hand and
 //! takes the value (422), and the stored item: the value it holds already is 200 and writes
 //! nothing, whatever `baseVersion` says; another version is 409; a number that changes needs a
-//! reason (422). An applied write appends its change to the feed ([`crate::change_feed`]).
+//! reason (422). An applied write stores the value's verdict ([`super::judgement`]) with the item
+//! and its history row, and appends its change to the feed ([`crate::change_feed`]).
 
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Extension, Path, Request, State};
@@ -19,9 +20,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
+use super::document::{DamagedTemplate, stored_template};
 use super::{
-    Inner, Lock, Refusal, Target, WorkRecords, item_object, parsed_body, record_dataset, value,
-    writer, writer_before_the_body,
+    Inner, Lock, ReadError, Refusal, Target, WorkRecords, document, item_object, judgement,
+    parsed_body, record_dataset, value, writer, writer_before_the_body,
 };
 use crate::change_feed::{self, Change};
 use crate::datasets::Hold;
@@ -30,7 +32,7 @@ use crate::job_results::json_bytes_response;
 use crate::jobs::NO_SUCH_JOB;
 use crate::operator_session::SessionOperator;
 use crate::problem::Problem;
-use crate::record_templates::template::{self, ItemType, Object, present};
+use crate::record_templates::template::{Item, ItemType, Object, present};
 use crate::register::closing;
 
 /// The path of one item of a record.
@@ -49,24 +51,25 @@ const ITEM_SQL: &str = concat!(
 );
 
 /// Writes the item (`$1` tenant, `$2` record, `$3` item, `$4` the value's JSON, `$5` the writer,
-/// `$6` the reason) and its history row, whose base value is the one the item held before, and
-/// answers the version the write made. The
+/// `$6` the reason, `$7` the verdict) and its history row, whose base value is the one the item
+/// held before, and answers the version the write made. The
 /// versions are `integer`: passing `i32::MAX` takes 2^31 applied writes, and the database then
 /// refuses the write.
 const WRITE_SQL: &str = "WITH old AS ( \
        SELECT value FROM work_record_items \
        WHERE tenant_id = $1::uuid AND record_id = $2::uuid AND item_id = $3), \
      i AS ( \
-       INSERT INTO work_record_items (tenant_id, record_id, item_id, value, origin, updated_by) \
-       VALUES ($1::uuid, $2::uuid, $3, $4::jsonb, 'manual', $5::uuid) \
+       INSERT INTO work_record_items (tenant_id, record_id, item_id, value, origin, updated_by, \
+           verdict) \
+       VALUES ($1::uuid, $2::uuid, $3, $4::jsonb, 'manual', $5::uuid, $7) \
        ON CONFLICT (tenant_id, record_id, item_id) DO UPDATE SET value = excluded.value, \
            version = work_record_items.version + 1, updated_by = excluded.updated_by, \
-           updated_at = clock_timestamp() \
+           updated_at = clock_timestamp(), verdict = excluded.verdict \
        RETURNING *) \
      INSERT INTO work_record_history (tenant_id, record_id, item_id, version, base_value, \
-         new_value, reason, editor_id, edited_at) \
+         new_value, reason, editor_id, edited_at, verdict) \
      SELECT tenant_id, record_id, item_id, version, (SELECT value FROM old), value, $6, \
-         updated_by, updated_at FROM i \
+         updated_by, updated_at, verdict FROM i \
      RETURNING version";
 
 /// The body of an item write.
@@ -117,11 +120,7 @@ enum Written {
     Refused(Refusal),
     NoItem,
     /// The record's template version does not read back as a template.
-    DamagedTemplate {
-        id: String,
-        version: i32,
-        error: template::Invalid,
-    },
+    DamagedTemplate(DamagedTemplate),
     /// The item is not written by hand, or holds no value at all.
     NotWritable,
     InvalidValue,
@@ -142,7 +141,7 @@ async fn apply(
     record: &str,
     item_id: &str,
     write: &ItemWrite,
-) -> Result<Written, sqlx::Error> {
+) -> Result<Written, ReadError> {
     let tenant = &operator.tenant_id;
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -164,15 +163,9 @@ async fn apply(
     .bind(record)
     .fetch_one(&mut *tx)
     .await?;
-    let template = match template::judge(body.as_bytes()) {
+    let template = match stored_template(template_id, version, &body) {
         Ok(template) => template,
-        Err(error) => {
-            return Ok(Written::DamagedTemplate {
-                id: template_id,
-                version,
-                error,
-            });
-        }
+        Err(damaged) => return Ok(Written::DamagedTemplate(damaged)),
     };
     let Some((place, Object(item))) = template
         .items
@@ -213,9 +206,9 @@ async fn apply(
     };
     if same {
         let document = if stored.is_none() {
-            json!({ "itemId": item_id, "value": null, "version": 0 }).to_string()
+            json!({ "itemId": item_id, "value": null, "version": 0, "verdict": null }).to_string()
         } else {
-            read_item(&mut tx, tenant, record, item_id).await?
+            read_item(&mut tx, tenant, record, item).await?
         };
         return Ok(Written::Unchanged(document));
     }
@@ -232,6 +225,7 @@ async fn apply(
         .bind(new.as_deref())
         .bind(&operator.operator_id)
         .bind(write.reason.as_deref())
+        .bind(judgement::verdict(item, &write.value).map(judgement::Verdict::name))
         .fetch_one(&mut *tx)
         .await?;
     sqlx::query(
@@ -242,7 +236,7 @@ async fn apply(
     .bind(record)
     .execute(&mut *tx)
     .await?;
-    let document = read_item(&mut tx, tenant, record, item_id).await?;
+    let document = read_item(&mut tx, tenant, record, item).await?;
     let change = Change::WorkRecordItemWritten {
         record,
         item: item_id,
@@ -253,20 +247,20 @@ async fn apply(
     Ok(Written::Applied(document))
 }
 
-/// The document of an item that has a row.
+/// The document of an item that has a row, with its verdict.
 async fn read_item(
     tx: &mut sqlx::PgConnection,
     tenant: &str,
     record: &str,
-    item_id: &str,
-) -> Result<String, sqlx::Error> {
+    item: &Item,
+) -> Result<String, ReadError> {
     let (document,): (String,) = sqlx::query_as(ITEM_SQL)
         .bind(tenant)
         .bind(record)
-        .bind(item_id)
+        .bind(&item.id)
         .fetch_one(tx)
         .await?;
-    Ok(document)
+    Ok(document::item(&document, item)?)
 }
 
 fn unprocessable(title: &'static str, code: &'static str) -> Response {
@@ -287,15 +281,7 @@ fn respond(inner: &Inner, operator: &SessionOperator, written: Written) -> Respo
             "NO_SUCH_ITEM",
         )
         .into_response(),
-        Written::DamagedTemplate { id, version, error } => {
-            tracing::error!(
-                template_id = %id,
-                template_version = version,
-                error = %error,
-                "work records failed: a stored record template does not read back"
-            );
-            Problem::new(StatusCode::INTERNAL_SERVER_ERROR, super::FAILED).into_response()
-        }
+        Written::DamagedTemplate(damaged) => damaged.answer().into_response(),
         Written::NotWritable => {
             unprocessable("The item is not written by hand", "ITEM_NOT_WRITABLE")
         }
@@ -343,6 +329,6 @@ pub async fn write(
     };
     match apply(&inner.pool, &operator, &record, &item, &write).await {
         Ok(written) => respond(inner, &operator, written),
-        Err(error) => inner.database_failure(&error),
+        Err(error) => inner.read_failure(error),
     }
 }

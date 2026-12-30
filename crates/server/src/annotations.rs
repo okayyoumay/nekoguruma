@@ -47,7 +47,7 @@ use crate::record_templates::template::Object;
 use crate::register::closing;
 use crate::work_records::value::has_refused_control;
 use crate::work_records::{
-    FAILED, Inner, Refusal, Subject, Target, is_uuid_v7, parsed_body, writer,
+    FAILED, Inner, List, Refusal, Subject, Target, is_uuid_v7, parsed_body, writer,
     writer_before_the_body,
 };
 
@@ -461,6 +461,6 @@ pub async fn list(
 ) -> Response {
     annotations
         .0
-        .answer_list(&operator, dataset_id, LIST_SQL)
+        .answer_list(&operator, dataset_id, List::Document(LIST_SQL))
         .await
 }

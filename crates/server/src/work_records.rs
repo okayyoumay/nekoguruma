@@ -16,8 +16,13 @@
 //! members (400), and then one transaction that judges the access again (404, 403), the template
 //! version (422) and the record's ID and place (200 for the same request again, 422, 409) before
 //! it inserts the record with its audit row and its change ([`crate::change_feed`]) (201).
+//!
+//! A record that is answered is judged against its template version ([`judgement`]): `complete`,
+//! `missingRequired` and `failed`, or `failedCount` in a list (design 4.3.1, ADR-602).
 
+mod document;
 pub mod item;
+mod judgement;
 pub(crate) mod value;
 
 use std::sync::{Arc, Mutex};
@@ -30,6 +35,7 @@ use axum::http::StatusCode;
 use axum::http::header::{self, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use shared_proto::is_canonical_uuid;
 use sqlx::{PgConnection, PgPool};
 
@@ -44,6 +50,7 @@ use crate::operator_session::SessionOperator;
 use crate::problem::{Problem, database_failure};
 use crate::record_templates::template::{self, Object};
 use crate::register::{bounded_body_within, closing, is_json};
+use document::{DamagedTemplate, stored_template};
 
 /// The path of a dataset's records: creation and list.
 pub const PATH: &str = "/api/v1/datasets/{datasetId}/records";
@@ -58,27 +65,12 @@ const LOG_EVERY: Duration = Duration::from_secs(60);
 /// The title of the 500.
 pub(crate) const FAILED: &str = "The request failed";
 
-/// The members of a `WorkRecord` document without `items`, of the row `r`, as a call of
-/// `json_build_object`; `$more` adds further members.
-macro_rules! record_object {
-    ($($more:expr),*) => {
-        concat!(
-            "json_build_object('recordId', r.id, 'datasetId', r.dataset_id, \
-             'templateId', r.template_id, 'templateVersion', r.template_version, \
-             'version', r.version, 'createdBy', r.created_by, 'createdAt', ",
-            db::utc_micros!("r.created_at"),
-            $($more,)*
-            ")"
-        )
-    };
-}
-
 /// The members of a `WorkRecordItem` document of the row `i`, as a call of `json_build_object`.
 macro_rules! item_object {
     () => {
         concat!(
             "json_build_object('itemId', i.item_id, 'value', i.value, 'version', i.version, \
-             'origin', i.origin, 'updatedBy', i.updated_by, 'updatedAt', ",
+             'verdict', i.verdict, 'origin', i.origin, 'updatedBy', i.updated_by, 'updatedAt', ",
             db::utc_micros!("i.updated_at"),
             ")"
         )
@@ -86,34 +78,45 @@ macro_rules! item_object {
 }
 use item_object;
 
-/// One record with the items that have a row, in the byte order of their IDs (`$1` tenant, `$2`
-/// record).
-const RECORD_SQL: &str = concat!(
-    "SELECT ",
-    record_object!(
-        ", 'items', coalesce((SELECT json_agg(",
-        item_object!(),
-        " ORDER BY i.item_id COLLATE \"C\") \
-         FROM work_record_items i \
-         WHERE i.tenant_id = r.tenant_id AND i.record_id = r.id), '[]'::json)"
-    ),
-    "::text FROM work_records r WHERE r.tenant_id = $1::uuid AND r.id = $2::uuid"
-);
+/// Each record that `$filter` names of the tenant (`$1`), oldest first: its `WorkRecord` document
+/// with the items that have a row, in the byte order of their IDs, and its template version's ID,
+/// number and body. One statement, so that each record is judged as it was at one moment.
+macro_rules! records_sql {
+    ($filter:literal) => {
+        concat!(
+            "SELECT json_build_object('recordId', r.id, 'datasetId', r.dataset_id, \
+             'templateId', r.template_id, 'templateVersion', r.template_version, \
+             'version', r.version, 'createdBy', r.created_by, 'createdAt', ",
+            db::utc_micros!("r.created_at"),
+            ", 'items', coalesce((SELECT json_agg(",
+            item_object!(),
+            " ORDER BY i.item_id COLLATE \"C\") \
+             FROM work_record_items i \
+             WHERE i.tenant_id = r.tenant_id AND i.record_id = r.id), '[]'::json))::text, \
+             t.id, t.version, t.body \
+             FROM work_records r \
+             JOIN record_templates t ON t.tenant_id = r.tenant_id AND t.id = r.template_id \
+                 AND t.version = r.template_version \
+             WHERE r.tenant_id = $1::uuid AND ",
+            $filter,
+            " ORDER BY r.created_at, r.id"
+        )
+    };
+}
 
-/// The records of a dataset (`$1` tenant, `$2` dataset), oldest first.
-const LIST_SQL: &str = concat!(
-    "SELECT json_build_object('records', coalesce(json_agg(",
-    record_object!(),
-    " ORDER BY r.created_at, r.id), '[]'::json))::text \
-     FROM work_records r WHERE r.tenant_id = $1::uuid AND r.dataset_id = $2::uuid"
-);
+/// The record `$2`.
+const RECORD_SQL: &str = records_sql!("r.id = $2::uuid");
+
+/// The records of the dataset `$2`.
+const LIST_SQL: &str = records_sql!("r.dataset_id = $2::uuid");
 
 /// The history of a record (`$1` tenant, `$2` record), by the time of the edit, then item ID,
 /// then item version.
 const HISTORY_SQL: &str = concat!(
     "SELECT json_build_object('history', coalesce((SELECT json_agg(json_build_object( \
          'itemId', h.item_id, 'version', h.version, 'baseValue', h.base_value, \
-         'newValue', h.new_value, 'reason', h.reason, 'editorId', h.editor_id, 'editedAt', ",
+         'newValue', h.new_value, 'verdict', h.verdict, 'reason', h.reason, \
+         'editorId', h.editor_id, 'editedAt', ",
     db::utc_micros!("h.edited_at"),
     ") ORDER BY h.edited_at, h.item_id COLLATE \"C\", h.version) \
      FROM work_record_history h \
@@ -220,25 +223,105 @@ impl Inner {
         }
     }
 
-    /// The answer of a list of what is bound to a dataset: `query` makes its document of the
-    /// tenant (`$1`) and the dataset (`$2`), and is run when the caller reads the dataset.
+    /// The answer to a read that failed.
+    fn read_failure(&self, error: ReadError) -> Response {
+        match error {
+            ReadError::Database(error) => self.database_failure(&error),
+            ReadError::Template(damaged) => damaged.answer().into_response(),
+            ReadError::Document(error) => {
+                tracing::error!(error = %error, "{} failed", self.subject.many);
+                Problem::new(StatusCode::INTERNAL_SERVER_ERROR, FAILED).into_response()
+            }
+        }
+    }
+
+    /// The answer of a list of what is bound to a dataset: `list` is read when the caller reads
+    /// the dataset.
     pub(crate) async fn answer_list(
         &self,
         operator: &SessionOperator,
         dataset_id: Result<Path<String>, PathRejection>,
-        query: &'static str,
+        list: List,
     ) -> Response {
         let dataset = match path_job_id(dataset_id) {
             Ok(dataset) if is_canonical_uuid(&dataset) => dataset,
             Ok(_) => return no_such_job().into_response(),
             Err(problem) => return problem.into_response(),
         };
-        match read_list(&self.pool, operator, &dataset, query).await {
+        match read_list(&self.pool, operator, &dataset, list).await {
             Ok(Some(document)) => json_bytes_response(Bytes::from(document)),
             Ok(None) => no_such_job().into_response(),
-            Err(error) => self.database_failure(&error),
+            Err(error) => self.read_failure(error),
         }
     }
+}
+
+/// What a list of a dataset is read from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum List {
+    /// The query makes the document of the tenant (`$1`) and the dataset (`$2`).
+    Document(&'static str),
+    /// The dataset's work records, each judged.
+    WorkRecords,
+}
+
+/// Why a read of work records or annotations failed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ReadError {
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    Template(#[from] DamagedTemplate),
+    #[error("a stored document does not read back: {0}")]
+    Document(#[from] serde_json::Error),
+}
+
+/// A row of [`records_sql`]: the document, then the template version's ID, number and body.
+type RecordRow = (String, String, i32, String);
+
+/// The `WorkRecord` of one row.
+fn judged_record((document, id, version, body): RecordRow) -> Result<String, ReadError> {
+    let template = stored_template(id, version, &body)?;
+    Ok(document::judge(&document, &template)?.record()?)
+}
+
+/// The `WorkRecord` of a record, `None` when there is none.
+async fn record_document(
+    tx: &mut PgConnection,
+    tenant: &str,
+    record: &str,
+) -> Result<Option<String>, ReadError> {
+    let row: Option<RecordRow> = sqlx::query_as(RECORD_SQL)
+        .bind(tenant)
+        .bind(record)
+        .fetch_optional(tx)
+        .await?;
+    row.map(judged_record).transpose()
+}
+
+/// The list of a dataset's work records.
+async fn record_list(
+    tx: &mut PgConnection,
+    tenant: &str,
+    dataset: &str,
+) -> Result<String, ReadError> {
+    #[derive(serde::Serialize)]
+    struct Records {
+        records: Vec<Box<RawValue>>,
+    }
+    let rows: Vec<RecordRow> = sqlx::query_as(LIST_SQL)
+        .bind(tenant)
+        .bind(dataset)
+        .fetch_all(tx)
+        .await?;
+    let records = rows
+        .into_iter()
+        .map(|(document, id, version, body)| {
+            let template = stored_template(id, version, &body)?;
+            Ok(document::judge(&document, &template)?.summary()?)
+        })
+        .collect::<Result<_, ReadError>>()?;
+    Ok(serde_json::to_string(&Records { records })?)
 }
 
 /// A creation request.
@@ -397,6 +480,8 @@ enum Creation {
     IdInUse,
     /// The dataset has a record of this template version under another ID.
     RecordExists,
+    /// The record's document cannot be made; a record this request made is not kept.
+    Unreadable(ReadError),
     /// The record's document.
     Created(String),
     /// The record's document, which the same request made before.
@@ -474,11 +559,12 @@ async fn insert(
             None => retried = true,
         }
     };
-    let (document,): (String,) = sqlx::query_as(RECORD_SQL)
-        .bind(tenant)
-        .bind(&new.record_id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let document = match record_document(&mut tx, tenant, &new.record_id).await {
+        Ok(Some(document)) => document,
+        // The record was inserted or found under the dataset's lock, so it is there.
+        Ok(None) => return Err(sqlx::Error::RowNotFound.into()),
+        Err(error) => return Ok(Creation::Unreadable(error)),
+    };
     if !made {
         return Ok(Creation::Repeated(document));
     }
@@ -547,6 +633,7 @@ pub async fn create(
         }
         Creation::Repeated(document) => record_response(StatusCode::OK, &new.record_id, document),
         Creation::Refused(refusal) => inner.refused(&operator, refusal),
+        Creation::Unreadable(error) => inner.read_failure(error),
         Creation::TemplateNotStored => Problem::with_code(
             StatusCode::UNPROCESSABLE_ENTITY,
             "The named record template version is not stored",
@@ -568,13 +655,13 @@ pub async fn create(
     }
 }
 
-/// The list document `query` makes of a dataset the caller reads. `dataset` is a canonical UUID.
+/// The list document of a dataset the caller reads. `dataset` is a canonical UUID.
 async fn read_list(
     pool: &PgPool,
     operator: &SessionOperator,
     dataset: &str,
-    query: &'static str,
-) -> Result<Option<String>, sqlx::Error> {
+    list: List,
+) -> Result<Option<String>, ReadError> {
     let mut tx = pool.begin().await?;
     db::statement_timeouts(&mut tx).await?;
     if readable_job(&mut tx, operator, dataset, Hold::Nothing)
@@ -583,22 +670,34 @@ async fn read_list(
     {
         return Ok(None);
     }
-    let (document,): (String,) = sqlx::query_as(query)
-        .bind(&operator.tenant_id)
-        .bind(dataset)
-        .fetch_one(&mut *tx)
-        .await?;
+    let document = match list {
+        List::Document(query) => {
+            let (document,): (String,) = sqlx::query_as(query)
+                .bind(&operator.tenant_id)
+                .bind(dataset)
+                .fetch_one(&mut *tx)
+                .await?;
+            document
+        }
+        List::WorkRecords => record_list(&mut tx, &operator.tenant_id, dataset).await?,
+    };
     Ok(Some(document))
 }
 
-/// The document `query` makes of a record whose dataset the caller reads. `record` is a
-/// canonical UUID; `query` is [`RECORD_SQL`] or [`HISTORY_SQL`].
+/// What is read of one record.
+#[derive(Debug, Clone, Copy)]
+enum Read {
+    Record,
+    History,
+}
+
+/// The document of a record whose dataset the caller reads. `record` is a canonical UUID.
 async fn read_of_record(
     pool: &PgPool,
     operator: &SessionOperator,
     record: &str,
-    query: &'static str,
-) -> Result<Option<String>, sqlx::Error> {
+    read: Read,
+) -> Result<Option<String>, ReadError> {
     let mut tx = pool.begin().await?;
     db::statement_timeouts(&mut tx).await?;
     let Some(dataset) = record_dataset(&mut tx, &operator.tenant_id, record, Lock::Nothing).await?
@@ -612,30 +711,38 @@ async fn read_of_record(
         return Ok(None);
     }
     // No row when the dataset was removed since the first read.
-    let document: Option<(String,)> = sqlx::query_as(query)
-        .bind(&operator.tenant_id)
-        .bind(record)
-        .fetch_optional(&mut *tx)
-        .await?;
-    Ok(document.map(|(document,)| document))
+    Ok(match read {
+        Read::Record => record_document(&mut tx, &operator.tenant_id, record).await?,
+        Read::History => {
+            let document: Option<(String,)> = sqlx::query_as(HISTORY_SQL)
+                .bind(&operator.tenant_id)
+                .bind(record)
+                .fetch_optional(&mut *tx)
+                .await?;
+            document.map(|(document,)| document)
+        }
+    })
 }
 
 /// `GET /api/v1/datasets/{datasetId}/records`: 200 with the dataset's records, without their
-/// items.
+/// items, each with `complete` and `failedCount`.
 pub async fn list(
     State(records): State<WorkRecords>,
     Extension(operator): Extension<SessionOperator>,
     dataset_id: Result<Path<String>, PathRejection>,
 ) -> Response {
-    records.0.answer_list(&operator, dataset_id, LIST_SQL).await
+    records
+        .0
+        .answer_list(&operator, dataset_id, List::WorkRecords)
+        .await
 }
 
-/// The answer of a read of one record. `query` is as [`read_of_record`] takes it.
+/// The answer of a read of one record.
 async fn answer_read(
     records: &WorkRecords,
     operator: &SessionOperator,
     record_id: Result<Path<String>, PathRejection>,
-    query: &'static str,
+    read: Read,
 ) -> Response {
     let inner = &*records.0;
     let record = match path_job_id(record_id) {
@@ -643,10 +750,10 @@ async fn answer_read(
         Ok(_) => return no_such_job().into_response(),
         Err(problem) => return problem.into_response(),
     };
-    match read_of_record(&inner.pool, operator, &record, query).await {
+    match read_of_record(&inner.pool, operator, &record, read).await {
         Ok(Some(document)) => json_bytes_response(Bytes::from(document)),
         Ok(None) => no_such_job().into_response(),
-        Err(error) => inner.database_failure(&error),
+        Err(error) => inner.read_failure(error),
     }
 }
 
@@ -656,7 +763,7 @@ pub async fn read(
     Extension(operator): Extension<SessionOperator>,
     record_id: Result<Path<String>, PathRejection>,
 ) -> Response {
-    answer_read(&records, &operator, record_id, RECORD_SQL).await
+    answer_read(&records, &operator, record_id, Read::Record).await
 }
 
 /// `GET /api/v1/records/{recordId}/history`: 200 with the record's edits.
@@ -665,7 +772,7 @@ pub async fn history(
     Extension(operator): Extension<SessionOperator>,
     record_id: Result<Path<String>, PathRejection>,
 ) -> Response {
-    answer_read(&records, &operator, record_id, HISTORY_SQL).await
+    answer_read(&records, &operator, record_id, Read::History).await
 }
 
 #[cfg(test)]

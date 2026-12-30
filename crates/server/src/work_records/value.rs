@@ -32,7 +32,8 @@ pub(crate) fn has_refused_control(text: &str) -> bool {
 
 /// Judges `value` for `item`. `null`, which clears an item, passes every type but `attachment`.
 /// `criteria.min`, `criteria.max` and `criteria.maxLength` bound a value (inclusive, a length in
-/// Unicode scalar values); `criteria.pass` is judgement and refuses nothing.
+/// Unicode scalar values); `criteria.pass` refuses nothing: it gives the value's verdict
+/// ([`super::judgement`]).
 pub(crate) fn judge(item: &Item, value: &Value) -> Result<(), Refused> {
     if value.is_null() && item.kind != ItemType::Attachment {
         return Ok(());

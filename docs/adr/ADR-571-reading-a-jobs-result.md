@@ -1,7 +1,7 @@
 # ADR-571: A Job's Result Is the Current Generation's Uploaded Object, Read Under the Job's Rule and Verified Before It Is Sent
 
 **Date:** 2026-12-25
-**Status:** Accepted (extended by ADR-583: the result also becomes a dataset)
+**Status:** Accepted (extended by ADR-583: the result also becomes a dataset; the rejection of hashing while streaming holds for results, and ADR-601 streams communication logs)
 **Affects:** design 6.8; `api/openapi.yaml` (`GET /v1/jobs/{jobId}/result`, the upload begin); revises ADR-493 item 3; `crates/server` (`job_results`, `jobs`, `uploads`), `crates/server/docs/ngr-server.md`
 
 ## Context

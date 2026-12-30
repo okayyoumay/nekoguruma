@@ -923,12 +923,13 @@ pub(crate) fn no_such_job() -> Problem {
     Problem::new(StatusCode::NOT_FOUND, NO_SUCH_JOB)
 }
 
-/// The job ID of a route's path. A segment that does not decode as text is no job's ID, so it
-/// is [`no_such_job`] too; the rejection's cause is logged at `debug` (ADR-510), since any
-/// signed-in caller can send one.
-pub(crate) fn path_job_id(path: Result<Path<String>, PathRejection>) -> Result<String, Problem> {
+/// What a route that names a job takes from its path: the job ID, with what follows it where the
+/// route has more. A segment that does not decode as text names nothing of a job, so it is
+/// [`no_such_job`]; the rejection's cause is logged at `debug` (ADR-510), since any signed-in
+/// caller can send one.
+pub(crate) fn path_job_id<T>(path: Result<Path<T>, PathRejection>) -> Result<T, Problem> {
     path.map(|Path(job_id)| job_id).map_err(|rejection| {
-        tracing::debug!(error = %rejection, "a job route's path names no job ID");
+        tracing::debug!(error = %rejection, "a job route's path does not decode as text");
         no_such_job()
     })
 }

@@ -20,6 +20,7 @@ pub mod cancel_requests;
 pub mod change_feed;
 pub mod comm_log_requests;
 pub mod comm_log_uploads;
+pub mod comm_logs;
 pub mod config;
 pub mod control;
 pub(crate) mod cursor;
@@ -287,6 +288,28 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
             state.pool.clone(),
             &state.uploads,
         ));
+    // A job's communication logs take the same layer; their state reads the object store and
+    // holds its own slots (ADR-601).
+    let comm_logs = mounts.mount(
+        Router::new(),
+        Method::GET,
+        comm_logs::LIST_PATH,
+        get(comm_logs::list).route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            operator_session::require_session,
+        )),
+    );
+    let comm_logs = mounts
+        .mount(
+            comm_logs,
+            Method::GET,
+            comm_logs::PATH,
+            get(comm_logs::read).route_layer(middleware::from_fn_with_state(
+                auth.clone(),
+                operator_session::require_session,
+            )),
+        )
+        .with_state(comm_logs::CommLogs::new(state.pool.clone(), &state.uploads));
     // The approval token route takes the same layer and has its own state.
     let approval_tokens = mounts
         .mount(
@@ -606,6 +629,7 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
         .merge(agents)
         .merge(jobs)
         .merge(job_results)
+        .merge(comm_logs)
         .merge(approval_tokens)
         .merge(comm_log_uploads)
         .merge(documents)

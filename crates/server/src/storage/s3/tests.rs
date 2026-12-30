@@ -2024,6 +2024,47 @@ async fn a_slow_get_body_that_keeps_progressing_has_no_total_bound() {
 }
 
 #[tokio::test]
+async fn the_time_a_reader_takes_between_reads_is_not_a_stalled_get_body() {
+    // Under a 3 s idle timeout the reader pauses for 4 s, past it, and only then does the server
+    // send the rest, 500 ms after the reader says it reads again. A loaded machine lengthens the
+    // pause, which counts for nothing; the wait that is timed has 2.5 s to spare. The 500 ms make
+    // the reader find nothing there when it first looks, which is when it judges the timeout.
+    let (resumed, resume) = tokio::sync::oneshot::channel::<()>();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = Peer::new();
+    let pin = peer.pin;
+    let task = tokio::spawn(async move {
+        let mut stream = peer.accept(&listener).await;
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf).await;
+        stream
+            .write_all(b"HTTP/1.1 200 X\r\ncontent-length: 4\r\nconnection: close\r\n\r\nab")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        resume.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stream.write_all(b"cd").await.unwrap();
+        stream.flush().await.unwrap();
+    });
+    let mut tuning = fast();
+    tuning.read_idle_timeout = Duration::from_secs(3);
+    let store = store_with(port, &pin, tuning);
+    let mut body = store.get(&ObjectKey::generate().unwrap()).await.unwrap();
+    let mut first = [0u8; 2];
+    body.reader.read_exact(&mut first).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    resumed.send(()).unwrap();
+    let mut rest = Vec::new();
+    body.reader.read_to_end(&mut rest).await.unwrap();
+    assert_eq!((&first, rest.as_slice()), (b"ab", b"cd".as_slice()));
+    task.abort();
+}
+
+#[tokio::test]
 async fn a_get_answer_with_no_length_is_refused() {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await

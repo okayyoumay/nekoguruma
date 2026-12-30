@@ -54,6 +54,8 @@ sha2.workspace = true
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash", "std"] }
 # Reads a request body frame by frame, so the registration route can bound its size and time.
 http-body-util = "0.1"
+# Makes a response body of a stream, so that a communication log is sent as it is read (ADR-601).
+futures-util = { version = "0.3", default-features = false }
 # The server serves HTTP/1 only (ADR-456), so it drives hyper directly instead of `axum::serve`,
 # which also accepts HTTP/2 whenever another crate in the build turns that feature on.
 # The `client` feature is for the object store's requests to the bundled object server: one HTTP/1

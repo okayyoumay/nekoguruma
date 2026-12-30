@@ -401,6 +401,97 @@ export async function jobResult(jobId: string): Promise<JobResultResponse> {
   }
 }
 
+/** One ownership generation of a job's communication logs (ADR-601). */
+export interface CommLogEntry {
+  generation: number;
+  /** Absent for a generation without a request. */
+  requestState?: 'requested' | 'accepted' | 'refused' | 'expired';
+  /** Present, with `sha256`, once the generation's log is stored. */
+  sizeBytes?: number;
+  sha256?: string;
+}
+
+export type CommLogsResponse =
+  | { kind: 'logs'; logs: CommLogEntry[] }
+  | { kind: 'signedOut' }
+  | Refusal;
+
+const jobPath = (jobId: string): string => `/api/v1/jobs/${encodeURIComponent(jobId)}`;
+
+/** What is known of a job's communication logs, in generation order. */
+export async function commLogs(jobId: string): Promise<CommLogsResponse> {
+  return answered(
+    await send(`${jobPath(jobId)}/comm-logs`),
+    200,
+    ({ commLogs }: { commLogs: CommLogEntry[] }) => ({ kind: 'logs' as const, logs: commLogs }),
+  );
+}
+
+/** What a request for a job's log would cover (ADR-455, ADR-508). */
+export interface CommLogScope {
+  jobs: {
+    jobId: string;
+    generation: number;
+    agentId: string;
+    vin: string | null;
+    created: string;
+    ended: string | null;
+    log: { state: 'none' | 'failed' | 'open' | 'completing' | 'finished' };
+    requestable: boolean;
+  }[];
+  scopeDigest: string;
+}
+
+export type CommLogScopeResponse =
+  | { kind: 'scope'; scope: CommLogScope }
+  | { kind: 'signedOut' }
+  | Refusal;
+
+export async function commLogScope(jobId: string): Promise<CommLogScopeResponse> {
+  const query = new URLSearchParams({ jobId });
+  return answered(
+    await send(`/api/v1/comm-log-uploads/scope?${query}`),
+    200,
+    (scope: CommLogScope) => ({ kind: 'scope' as const, scope }),
+  );
+}
+
+export type CommLogRequestResponse = { kind: 'requested' } | { kind: 'signedOut' } | Refusal;
+
+/** Asks for a job's log, for the scope that was shown. */
+export async function requestCommLog(
+  jobId: string,
+  scopeDigest: string,
+): Promise<CommLogRequestResponse> {
+  const response = await send('/api/v1/comm-log-uploads', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jobIds: [jobId], scopeDigest }),
+  });
+  return answered(response, 202, () => ({ kind: 'requested' as const }));
+}
+
+/** Where a stored log's bytes are, as a download of the server's own origin. */
+export const commLogPath = (jobId: string, generation: number): string =>
+  `${jobPath(jobId)}/comm-logs/${generation}`;
+
+export type CommLogBodyResponse =
+  /** Reading `body` fails when the server breaks the transfer off (ADR-601). */
+  | { kind: 'body'; body: ReadableStream<Uint8Array<ArrayBuffer>> }
+  | { kind: 'signedOut' }
+  | Refusal;
+
+export async function openCommLog(
+  jobId: string,
+  generation: number,
+  signal: AbortSignal,
+): Promise<CommLogBodyResponse> {
+  const response = await send(commLogPath(jobId, generation), { signal });
+  if (response?.status === 401) return { kind: 'signedOut' };
+  if (response?.status !== 200 || response.body === null) return refused(response);
+  return { kind: 'body', body: response.body };
+}
+
 /** One field of a record template (`schemas/record-template.schema.json`, design 4.3.1). */
 export interface TemplateItem {
   id: string;

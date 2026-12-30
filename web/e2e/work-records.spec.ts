@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises';
+
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 
 import { newRecordId } from '../src/api.ts';
@@ -195,6 +197,7 @@ async function fakeCompletedJob(page: Page, job: Record<string, unknown>): Promi
     route.fulfill({ json: { jobId: FAKE_JOB, kind: 'acquire', state: 'completed', ...job } }),
   );
   await page.route(`${path}/result`, (route) => route.fulfill({ json: {} }));
+  await page.route(`${path}/comm-logs`, (route) => route.fulfill({ json: { commLogs: [] } }));
 }
 
 /** Answers the read of the stored templates with `templates`. */
@@ -730,7 +733,8 @@ test('a second session sees what the first one changes, without reloading', asyn
   page,
   browser,
 }) => {
-  test.setTimeout(90_000);
+  // The log is asked for at the end, and the server tells the agent every 10 seconds.
+  test.setTimeout(150_000);
   await signedIn(page);
   const { jobId, recordId } = await completedJobWithRecord(page);
   const context = await browser.newContext();
@@ -790,6 +794,25 @@ test('a second session sees what the first one changes, without reloading', asyn
         name: `${template.id}, version ${String(storedTemplate.json.version)}`,
       }),
     ).toBeVisible();
+    // The job's communication log is asked for, after its scope was shown, and opened.
+    await second.getByRole('button', { name: 'Request communication log' }).click();
+    await second.getByRole('button', { name: 'Send the request' }).click();
+    await second.getByRole('button', { name: 'Open' }).click({ timeout: 40_000 });
+    const lines = second.getByRole('table', { name: 'Log of generation 1' });
+    // The procedure reads the VIN first (DID 0xF190), which the ECU answers.
+    await expect(lines.getByRole('row').filter({ hasText: 'Request' }).first()).toContainText(
+      '22 F1 90',
+    );
+    await expect(lines.getByRole('row').filter({ hasText: 'Response' }).first()).toContainText(
+      '62 F1 90',
+    );
+    const download = second.waitForEvent('download');
+    await second.getByRole('link', { name: 'Download' }).click();
+    const file = await download;
+    expect(file.suggestedFilename()).toBe(`${jobId}.g1.commlog.jsonl`);
+    const saved = (await readFile(await file.path(), 'utf8')).trimEnd().split('\n');
+    expect(JSON.parse(saved[0] ?? '')).toMatchObject({ event: 'header' });
+
     // The refused save above is the one error, which Chromium logs.
     expect(problems.filter((problem) => !problem.includes('409 (Conflict)'))).toEqual([]);
   } finally {

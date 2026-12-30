@@ -349,6 +349,9 @@ const fakeJob = ({ state, failure, confirmation }: FakeState) => ({
 /** Answers every read of the fake job with what `current` then says. */
 async function fakeReads(page: Page, current: () => FakeState): Promise<void> {
   await page.route(FAKE_JOB_URL, (route) => route.fulfill({ json: fakeJob(current()) }));
+  await page.route(`${FAKE_JOB_URL}/comm-logs`, (route) =>
+    route.fulfill({ json: { commLogs: [] } }),
+  );
 }
 
 const openFakeJob = (page: Page) => page.goto(`/#job=${FAKE_JOB}`);

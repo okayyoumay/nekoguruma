@@ -13,6 +13,14 @@ it follows the change feed (`/api/v1/changes`) and reads again what another sess
 what was typed and not saved (design 9.6, ADR-598). The server serves the built
 `dist/` directory at `/`.
 
+The view of a job that has ended lists its communication logs by ownership generation
+(`/api/v1/jobs/{jobId}/comm-logs`, ADR-601). An operator with the role `worker` asks for the log
+(`/api/v1/comm-log-uploads/scope`, then `/api/v1/comm-log-uploads` once the shown scope is
+confirmed), and the list is read again while the log is on its way, and afterwards when the
+user presses Refresh logs. A stored log opens as a table
+of its first 5,000 lines, read off the response stream, which is then cancelled; Download is a
+plain link to the same route, so the whole log never sits in the page's memory.
+
 While a job waits for on-site approval, its view has Approve and Refuse (`src/on-site-approval.ts`,
 ADR-582): the choice gets a token from the server, which the page sends to the listener of the
 agent on the same device, `http://127.0.0.1:<approvalPort>`, the one request that leaves the
@@ -24,7 +32,8 @@ The agent list is read when it appears and when the user presses Refresh, never 
 that an unattended screen does not keep the session alive (design 9.6). The job view does read
 its job every 2 seconds until the server changes the job no more, but not while the page is hidden
 and not after 15 minutes without user input, until Resume is pressed, a cancel is asked for or an on-site
-approval is chosen (`src/poller.ts`, ADR-573, ADR-582). The work records follow the change feed under
+approval is chosen (`src/poller.ts`, ADR-573, ADR-582). The communication logs are listed
+under the same rules, and the work records follow the change feed under
 the same rules, with a Resume updates button of their own.
 
 ## Commands

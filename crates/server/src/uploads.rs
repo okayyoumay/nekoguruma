@@ -108,6 +108,8 @@ pub const COMPLETE_WAIT: Duration = Duration::from_secs(20);
 pub const PASS_PERIOD: Duration = Duration::from_secs(60);
 /// The `kind` of a job's result object.
 const RESULT_KIND: &str = "result";
+/// The `kind` of a job's communication log.
+pub(crate) const COMM_LOG_KIND: &str = "commLog";
 /// The most `completing` rows one completion pass takes.
 const PASS_BATCH: i64 = 100;
 /// A failure is logged at most this often.
@@ -1260,7 +1262,7 @@ async fn lookup_job(
         .as_ref()
         .is_none_or(|row| row.verdict(agent, declared) == Verdict::Replace);
     if needs_request
-        && declared.kind == "commLog"
+        && declared.kind == COMM_LOG_KIND
         && !is_requested(&mut tx, tenant, agent, declared).await?
     {
         return Ok(JobLookup::NotRequested);
@@ -1405,7 +1407,18 @@ pub(crate) async fn finished_result(
     job: &str,
     generation: u64,
 ) -> Result<Option<FinishedObject>, sqlx::Error> {
-    let row = live_row(tx, tenant, job, generation, RESULT_KIND).await?;
+    finished_object(tx, tenant, job, generation, RESULT_KIND).await
+}
+
+/// The object of `kind` of the job's ownership generation, if its upload is `finished`.
+pub(crate) async fn finished_object(
+    tx: &mut sqlx::PgConnection,
+    tenant: &str,
+    job: &str,
+    generation: u64,
+    kind: &str,
+) -> Result<Option<FinishedObject>, sqlx::Error> {
+    let row = live_row(tx, tenant, job, generation, kind).await?;
     Ok(row
         .filter(|row| row.state == "finished")
         .map(|row| FinishedObject {

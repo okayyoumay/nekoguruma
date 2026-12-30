@@ -55,7 +55,7 @@ pub const RETRY_AFTER_SECS: u64 = 5;
 /// A refusal reason, or a failure, is logged at most this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
 /// The answer's policy: a browser that opens the bytes as a page runs and loads nothing of them.
-const POLICY: &str = "default-src 'none'; sandbox";
+pub(crate) const POLICY: &str = "default-src 'none'; sandbox";
 
 /// The route's state: the pool, the object store, the slots and the log gates of this router.
 #[derive(Clone)]
@@ -108,12 +108,33 @@ impl Inner {
     }
 }
 
-fn store_unavailable() -> Response {
+pub(crate) fn store_unavailable() -> Response {
     Problem::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "The object store is unavailable",
     )
     .into_response()
+}
+
+/// The 503 of a read refused because as many run as may run at once, with `Retry-After`.
+pub(crate) fn too_many_reads(title: &'static str) -> Response {
+    let mut response = Problem::new(StatusCode::SERVICE_UNAVAILABLE, title).into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(RETRY_AFTER_SECS));
+    response
+}
+
+/// Where a finished object is and what it has to hash to, from its row. `Err` says which of the
+/// two the row holds wrongly, and why.
+pub(crate) fn object_address(
+    object: &FinishedObject,
+) -> Result<(ObjectKey, [u8; 32]), (&'static str, String)> {
+    let key = ObjectKey::parse(&object.storage_key)
+        .map_err(|error| ("the stored object key does not parse", error.to_string()))?;
+    let digest = parse_sha256(&object.digest)
+        .ok_or(("the recorded digest does not parse", String::new()))?;
+    Ok((key, digest))
 }
 
 /// What the database says of the job's result for a caller.
@@ -264,20 +285,8 @@ impl JobResults {
                 &format!("{} bytes", object.size),
             )));
         }
-        let key = ObjectKey::parse(&object.storage_key).map_err(|error| {
-            Unread::Refused(self.damaged(
-                job,
-                "the stored object key does not parse",
-                &error.to_string(),
-            ))
-        })?;
-        let Some(digest) = parse_sha256(&object.digest) else {
-            return Err(Unread::Refused(self.damaged(
-                job,
-                "the recorded digest does not parse",
-                "",
-            )));
-        };
+        let (key, digest) = object_address(object)
+            .map_err(|(what, why)| Unread::Refused(self.damaged(job, what, &why)))?;
         let Some(store) = inner.store.as_deref() else {
             return Err(Unread::Refused(store_unavailable()));
         };
@@ -288,15 +297,9 @@ impl JobResults {
                 "refused: too many results are being read",
                 "",
             );
-            let mut response = Problem::new(
-                StatusCode::SERVICE_UNAVAILABLE,
+            return Err(Unread::Refused(too_many_reads(
                 "Too many results are being read",
-            )
-            .into_response();
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from(RETRY_AFTER_SECS));
-            return Err(Unread::Refused(response));
+            )));
         };
         let start = prefix.len();
         let mut bytes = read_whole(store, &key, object.size, prefix, suffix.len())

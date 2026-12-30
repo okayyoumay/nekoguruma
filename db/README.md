@@ -560,7 +560,7 @@ in that range, so those rows are moved out of it before the range partition is a
 
 ## Column values
 
-- Seed data (ADR-488). `confirmation_defaults (kind, level)` is product-wide (no tenant ID) and
+- Seed data (ADR-488). `confirmation_defaults (kind, level, grace_seconds)` is product-wide (no tenant ID) and
   holds the default confirmation level of each job kind (design 6.3, 5.1): `acquire`,
   `monitorSession` and `monitorCapture` are `notifyOnly`, `runSequence` and `writeSettings`
   are `gracePeriod`, `reprogram` and `actuatorTest` are `onSiteApproval`. A `gracePeriod` row, and no other, has `grace_seconds` above 0, 60 as seeded (`0036`, ADR-603). `identify` has no row, since no route creates

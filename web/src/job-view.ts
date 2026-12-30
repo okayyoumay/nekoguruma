@@ -240,8 +240,8 @@ class NgrJobView extends LitElement {
 
   private show(job: Job, graceLeftMs: number | null): void {
     if (graceLeftMs !== null) {
-      // An answer's `Date` is in whole seconds, rounded down, so each reading is at or past the
-      // true end; the earliest one is the nearest.
+      // Readings differ by the rounding of `Date` and the answer's travel time; the earliest is
+      // kept, which errs toward showing the hold as over.
       const until = Date.now() + graceLeftMs;
       this.graceUntil = Math.min(until, this.graceUntil ?? until);
     }

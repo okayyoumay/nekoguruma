@@ -257,11 +257,16 @@ async function answered<Body, Result>(
 /**
  * The time left to `end` at the server that answered `response`, from the answer's `Date` so that
  * a device whose clock is wrong still counts right; by the device's clock without one.
+ *
+ * `Date` is in whole seconds, rounded down, so the answer may be up to 1 s later than it says.
+ * That second is taken off, so that the rounding errs toward showing the hold as over, never
+ * toward offering a cancel of a job that is no longer held. The answer's travel time is not
+ * measured.
  */
 function timeLeft(response: Response | null, end: string | undefined): number | null {
   if (end === undefined) return null;
   const answeredAt = Date.parse(response?.headers.get('Date') ?? '');
-  return Date.parse(end) - (Number.isNaN(answeredAt) ? Date.now() : answeredAt);
+  return Date.parse(end) - (Number.isNaN(answeredAt) ? Date.now() : answeredAt + 1000);
 }
 
 /** The `Job` of an answer with the status `expected`. */

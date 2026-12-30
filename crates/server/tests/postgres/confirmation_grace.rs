@@ -78,6 +78,17 @@ impl Rig {
         created_id(&r)
     }
 
+    /// The time `secs` seconds from now on the database's clock, in whole seconds, rounded down.
+    async fn deadline(&self, secs: u32) -> String {
+        self.u
+            .w
+            .sql(&format!(
+                "SELECT to_char((now() + interval '{secs} seconds') AT TIME ZONE 'UTC', \
+                     'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
+            ))
+            .await
+    }
+
     async fn two_passes(&self) {
         let from = self.passes.load(Ordering::Relaxed);
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -103,16 +114,6 @@ impl Rig {
         self.two_passes().await;
         quiet_for(client, 200).await;
         assert_eq!(row(&self.u.w, held).await, "received|0|false|false|||false");
-    }
-
-    async fn end_grace(&self, job: &str) {
-        exec(
-            &self.u,
-            format!(
-                "UPDATE jobs SET deliver_after = now() - interval '1 second' WHERE id = '{job}'"
-            ),
-        )
-        .await;
     }
 }
 
@@ -160,7 +161,7 @@ async fn a_write_is_held_while_an_acquisition_created_after_it_goes_and_is_sent_
     assert_eq!(rig.take(&mut client).await, acquisition);
     rig.assert_held(&mut client, &held).await;
 
-    rig.end_grace(&held).await;
+    rig.u.w.pg.end_grace_period(&held).await;
     assert_eq!(rig.take(&mut client).await, held);
     until_row(&rig.u.w, &held, "received|1|true|true|||false").await;
     // The time stays on the job after it has passed.
@@ -207,7 +208,7 @@ async fn a_cancel_during_the_period_ends_the_job_undelivered() {
     assert_eq!(json(&cancel)["state"], "cancelled");
 
     // Even past the period, a job created later is the next frame and the cancelled one is not.
-    rig.end_grace(&held).await;
+    rig.u.w.pg.end_grace_period(&held).await;
     let next = rig.create("acquire", "acquire").await;
     assert_eq!(rig.take(&mut client).await, next);
     rig.two_passes().await;
@@ -260,7 +261,7 @@ async fn a_hold_is_kept_over_a_restart_of_the_server() {
     let after = crate::job_queue::add_job(&rig.u.w, &rig.u.id, 7200, b"after").await;
     assert_eq!(rig.take(&mut client).await, after);
     rig.assert_held(&mut client, &held).await;
-    rig.end_grace(&held).await;
+    rig.u.w.pg.end_grace_period(&held).await;
     assert_eq!(rig.take(&mut client).await, held);
     rig.u.finish().await;
 }
@@ -274,15 +275,7 @@ async fn a_start_deadline_inside_the_period_is_refused_and_leaves_nothing() {
         "UPDATE confirmation_defaults SET grace_seconds = 600 WHERE kind = 'writeSettings'".into(),
     )
     .await;
-    let deadline = |secs: u32| {
-        let sql = format!(
-            "SELECT to_char((now() + interval '{secs} seconds') AT TIME ZONE 'UTC', \
-                 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
-        );
-        let w = &rig.u.w;
-        async move { w.sql(&sql).await }
-    };
-    let inside = json!({ "vin": VIN, "startDeadline": deadline(300).await });
+    let inside = json!({ "vin": VIN, "startDeadline": rig.deadline(300).await });
     let r = rig.post("writeSettings", "write", inside).await;
     assert_eq!(r.status, 422, "{} {}", r.head, r.body);
     assert_eq!(json(&r)["code"], "START_DEADLINE_WITHIN_GRACE");
@@ -298,11 +291,11 @@ async fn a_start_deadline_inside_the_period_is_refused_and_leaves_nothing() {
         "0|0|0"
     );
     // The key is still free: another request under it creates a job.
-    let outside = json!({ "vin": VIN, "startDeadline": deadline(900).await });
+    let outside = json!({ "vin": VIN, "startDeadline": rig.deadline(900).await });
     let r = rig.post("writeSettings", "write", outside).await;
     assert_eq!(r.status, 202, "{} {}", r.head, r.body);
     // An acquisition has no period, so the same short deadline is accepted for it.
-    let short = json!({ "startDeadline": deadline(300).await });
+    let short = json!({ "startDeadline": rig.deadline(300).await });
     let r = rig.post("acquire", "acquire", short).await;
     assert_eq!(r.status, 202, "{} {}", r.head, r.body);
     assert_eq!(
@@ -310,5 +303,54 @@ async fn a_start_deadline_inside_the_period_is_refused_and_leaves_nothing() {
         "2",
         "only the two accepted requests are stored"
     );
+    rig.u.finish().await;
+}
+
+#[tokio::test]
+async fn a_start_deadline_needs_the_delivery_margin_after_the_period() {
+    let rig = Rig::new().await;
+    // The least deadline a request may name, 60 seconds, ends with the default period.
+    let least = json!({ "startDeadline": rig.deadline(65).await });
+    let r = rig.post("writeSettings", "least", least).await;
+    assert_eq!(r.status, 422, "{} {}", r.head, r.body);
+    assert_eq!(json(&r)["code"], "START_DEADLINE_WITHIN_GRACE");
+
+    exec(
+        &rig.u,
+        "UPDATE confirmation_defaults SET grace_seconds = 600 WHERE kind = 'writeSettings'".into(),
+    )
+    .await;
+    // After the end of the period, but by less than the margin of 10 seconds.
+    let under = json!({ "startDeadline": rig.deadline(609).await });
+    let r = rig.post("writeSettings", "under", under).await;
+    assert_eq!(r.status, 422, "{} {}", r.head, r.body);
+    assert_eq!(json(&r)["code"], "START_DEADLINE_WITHIN_GRACE");
+    let over = json!({ "startDeadline": rig.deadline(620).await });
+    let r = rig.post("writeSettings", "over", over).await;
+    assert_eq!(r.status, 202, "{} {}", r.head, r.body);
+    rig.u.finish().await;
+}
+
+#[tokio::test]
+async fn a_caller_without_permission_is_not_told_that_the_deadline_is_within_the_period() {
+    let rig = Rig::new().await;
+    let body = json!({ "startDeadline": rig.deadline(65).await });
+    let r = rig.post("writeSettings", "write", body.clone()).await;
+    assert_eq!(r.status, 422, "{} {}", r.head, r.body);
+    exec(&rig.u, "DELETE FROM agent_allowed_operators".into()).await;
+    let r = rig.post("writeSettings", "write", body).await;
+    assert_eq!(r.status, 403, "{} {}", r.head, r.body);
+    rig.u.finish().await;
+}
+
+#[tokio::test]
+async fn a_replayed_creation_shows_the_same_end_of_the_period() {
+    let rig = Rig::new().await;
+    let first = rig.post("writeSettings", "write", json!({})).await;
+    assert_eq!(first.status, 202, "{} {}", first.head, first.body);
+    let again = rig.post("writeSettings", "write", json!({})).await;
+    assert_eq!(again.status, 202, "{} {}", again.head, again.body);
+    assert!(json(&first)["graceEndsAt"].is_string(), "{}", first.body);
+    assert_eq!(json(&again)["graceEndsAt"], json(&first)["graceEndsAt"]);
     rig.u.finish().await;
 }

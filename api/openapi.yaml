@@ -126,7 +126,7 @@ paths:
         (`writeSettings`) is held by the server for 60 seconds from its creation, on the server's
         clock: it is `received`, shows `graceEndsAt` and is not delivered before that time. Only
         `POST /v1/jobs/{jobId}/cancel` ends the hold early, and the job then ends `cancelled`,
-        never delivered. A start deadline that is not after the end of the grace period is **422**
+        never delivered. A start deadline less than 10 seconds after the end of the grace period is **422**
         with the `code` `START_DEADLINE_WITHIN_GRACE`, judged after the instruction key (**503**),
         with nothing created and the key still free. A restart of the server keeps the hold.
 
@@ -211,7 +211,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '422':
-          description: The idempotency key belongs to another request or operator (the answer holds no data of the job), or `startDeadline` is not 60 to 86400 seconds after the issue time (`code` `START_DEADLINE_OUT_OF_BOUNDS`) or not after the end of the job's grace period (`code` `START_DEADLINE_WITHIN_GRACE`), or a named IR document or the named artifact is not stored for the tenant (`code` `DOCUMENT_NOT_STORED` or `ARTIFACT_NOT_STORED`), or the named artifact records no software version (`code` `ARTIFACT_VERSION_NOT_RECORDED`), or the kind and a named document's actuator-test mark disagree (`code` `ACTUATOR_TEST_MISMATCH`); nothing was created and the idempotency key is not used
+          description: The idempotency key belongs to another request or operator (the answer holds no data of the job), or `startDeadline` is not 60 to 86400 seconds after the issue time (`code` `START_DEADLINE_OUT_OF_BOUNDS`) or less than 10 seconds after the end of the job's grace period (`code` `START_DEADLINE_WITHIN_GRACE`), or a named IR document or the named artifact is not stored for the tenant (`code` `DOCUMENT_NOT_STORED` or `ARTIFACT_NOT_STORED`), or the named artifact records no software version (`code` `ARTIFACT_VERSION_NOT_RECORDED`), or the kind and a named document's actuator-test mark disagree (`code` `ACTUATOR_TEST_MISMATCH`); nothing was created and the idempotency key is not used
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -3243,7 +3243,7 @@ components:
             The latest time the job may be started, 60 to 86400 seconds after its issue time;
             default 900 seconds after it. Normalized to UTC whole seconds, signed into the
             instruction and stored on the row (ADR-487). For a kind with a grace period it must
-            also be after the period's end (ADR-603).
+            be at least 10 seconds after the period's end (ADR-603).
         executionWindow:
           type: object
           properties:

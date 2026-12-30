@@ -94,6 +94,11 @@ pub const MIN_START_SECS: i64 = 60;
 /// The most a request's `startDeadline` may lie after the job's issue time, in seconds (24
 /// hours), inclusive.
 pub const MAX_START_SECS: i64 = 86_400;
+/// The least a job's start deadline may lie after the end of its grace period, in seconds
+/// (ADR-603), inclusive: several periods of the delivery queue and some difference between the
+/// agent's clock and the database's, since the agent refuses a deadline its own clock has
+/// reached.
+pub const GRACE_DELIVERY_MARGIN_SECS: i64 = 10;
 /// A refusal reason, or a failure, is logged at most this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
 /// The job instruction layout this route writes, and the ownership generation of a new job
@@ -519,6 +524,17 @@ fn deadline_in_bounds(deadline: Option<i64>, issued_at: u64) -> bool {
         .is_some_and(|after| (MIN_START_SECS..=MAX_START_SECS).contains(&after))
 }
 
+/// Whether the start deadline, in seconds since the epoch, is at least
+/// [`GRACE_DELIVERY_MARGIN_SECS`] after `deliver_after_micros`, the end of the job's grace
+/// period in microseconds since the epoch (ADR-603).
+fn deadline_leaves_delivery_time(start_deadline: u64, deliver_after_micros: i64) -> bool {
+    i64::try_from(start_deadline)
+        .ok()
+        .and_then(|secs| secs.checked_mul(1_000_000))
+        .and_then(|micros| micros.checked_sub(deliver_after_micros))
+        .is_some_and(|left| left >= GRACE_DELIVERY_MARGIN_SECS * 1_000_000)
+}
+
 /// The job columns every read and the insert return, in the order of [`Stored`]. The state shown
 /// is `cancelRequested` while an open job has a recorded cancel, whatever its agent last reported
 /// (ADR-568).
@@ -874,7 +890,7 @@ pub async fn create(
         .into_response(),
         Ok(Outcome::DeadlineWithinGrace) => Problem::with_code(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "startDeadline must be after the grace period before delivery ends",
+            "startDeadline must be at least 10 seconds after the grace period ends",
             "START_DEADLINE_WITHIN_GRACE",
         )
         .into_response(),
@@ -1261,28 +1277,27 @@ impl Inner {
         // level's grace period by the database's clock (ADR-603), null for a level without one.
         // A kind without a row is a fault of the installation, not a refusal of the request: it
         // fails the creation as 500, and the transaction's end leaves nothing inserted.
-        let deadline = i64::try_from(start_deadline_of(spec, issued_at))
-            .map_err(|e| JobError::Internal(format!("start deadline: {e}")))?;
-        let level: Option<(String, Option<String>, bool)> = sqlx::query_as(
+        let level: Option<(String, Option<String>, Option<i64>)> = sqlx::query_as(
             "SELECT d.level, g.deliver_after::text, \
-                 coalesce(g.deliver_after >= to_timestamp($2::bigint::float8), false) \
+                 (extract(epoch FROM g.deliver_after) * 1000000)::bigint \
              FROM confirmation_defaults d CROSS JOIN LATERAL ( \
                  SELECT statement_timestamp() \
                      + make_interval(secs => d.grace_seconds::float8) AS deliver_after) g \
              WHERE d.kind = $1",
         )
         .bind(spec.kind.name())
-        .bind(deadline)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((level, deliver_after, deadline_within_grace)) = level else {
+        let Some((level, deliver_after, deliver_after_micros)) = level else {
             return Err(JobError::Internal(format!(
                 "no confirmation default for kind {}",
                 spec.kind.name()
             )));
         };
-        // A job that could not start once it is delivered is refused (ADR-603).
-        if deadline_within_grace {
+        // A job there would be no time to deliver before its deadline is refused (ADR-603).
+        if deliver_after_micros.is_some_and(|ends| {
+            !deadline_leaves_delivery_time(start_deadline_of(spec, issued_at), ends)
+        }) {
             return Ok(Outcome::DeadlineWithinGrace);
         }
         // Parsed once: the row's column and the instruction's signed field are this value.
@@ -1562,6 +1577,16 @@ async fn taken_key(
 mod tests {
     use super::*;
     use shared_crypto::SigningKey;
+
+    #[test]
+    fn a_deadline_leaves_delivery_time_from_the_margin_after_the_grace_period_on() {
+        let ends_at = 1_000;
+        let deadline = ends_at + u64::try_from(GRACE_DELIVERY_MARGIN_SECS).unwrap();
+        let ends = i64::try_from(ends_at).unwrap() * 1_000_000;
+        assert!(deadline_leaves_delivery_time(deadline, ends));
+        assert!(!deadline_leaves_delivery_time(deadline, ends + 1));
+        assert!(!deadline_leaves_delivery_time(deadline - 1, ends));
+    }
 
     const AGENT: &str = "0a1b2c3d-4e5f-4a6b-8c7d-0123456789ab";
     const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

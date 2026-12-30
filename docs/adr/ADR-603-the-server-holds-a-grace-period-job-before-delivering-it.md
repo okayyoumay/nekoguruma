@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-30
 **Status:** Accepted
-**Affects:** design 5.1, 5.3, 6.3; `db/migrations/0036_confirmation_grace.sql`, `db/README.md`; `crates/server` (`jobs`, `job_queue`), `crates/server/docs/ngr-server.md`; `api/openapi.yaml` (`Job.graceEndsAt`, `START_DEADLINE_WITHIN_GRACE`); `web/` (the job view's countdown); supersedes part of ADR-477
+**Affects:** design 5.1, 5.3, 6.3; `db/migrations/0036_confirmation_grace.sql`, `db/README.md`; `crates/server` (`jobs`, `job_queue`), `crates/server/docs/ngr-server.md`; `api/openapi.yaml` (`Job.graceEndsAt`, `START_DEADLINE_WITHIN_GRACE`); `web/` (the job view's countdown); supersedes part of ADR-477; annotates ADR-476, ADR-487 and ADR-488
 
 ## Context
 
@@ -18,16 +18,22 @@ grace period asks nobody at the vehicle for anything.
    reaches an agent.
 2. **The period is a product value beside the level.** `confirmation_defaults.grace_seconds` is
    60 for each `gracePeriod` row (`runSequence`, `writeSettings`) and null for every other level,
-   which a `CHECK` keeps. Policies per agent or organization are not applied to it yet.
+   which a `CHECK` keeps. Nothing else changes it.
 3. **It is counted from creation on the database's clock.** The creating transaction reads the
    seconds with the level and writes `jobs.deliver_after` as the statement's time plus them. The
    queue's take leaves a job whose `deliver_after` is ahead, so it stays `received` with no
-   attempt and no mark, and the hold is kept over a restart with no state in the server.
+   attempt and no mark, and the hold is kept over a restart with no state in the server. The period
+   counts from the start of the creation's statement that reads the level (`statement_timestamp`),
+   so a slow signature or a wait for a lock later in the same transaction shortens the window
+   slightly.
 4. **The start deadline still runs from creation.** The period is inside it. A request whose
-   start deadline is not after the end of the period could never be delivered in time, so it is
-   refused with 422 and `START_DEADLINE_WITHIN_GRACE`, with nothing written and the key free. The
-   default deadline, 900 seconds, is well past the period; a request that names the least
-   allowed deadline, 60 seconds, for such a job is refused.
+   start deadline is less than 10 seconds after the end of the period
+   (`GRACE_DELIVERY_MARGIN_SECS`) is refused with 422 and `START_DEADLINE_WITHIN_GRACE`, with
+   nothing written and the key free. A deadline just after the period would be accepted and then
+   almost never met: the queue looks for work every 2 seconds, and the agent refuses a deadline
+   its own clock, which may differ from the database's, has reached. The margin covers several
+   queue periods and that difference. The default deadline, 900 seconds, is well past it; a
+   request that names the least allowed deadline, 60 seconds, for such a job is refused.
 5. **Only a cancel ends the period early.** A held job was never put on a connection, so the
    cancel's existing branch for such a job ends it `cancelled` (ADR-568, ADR-569). There is no
    route or setting that skips the wait.

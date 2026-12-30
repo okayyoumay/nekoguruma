@@ -798,7 +798,7 @@ ngr-server user disable --config <file> --username alice
   active one is 503 and one logged error, judged after these. (c) The kind's confirmation level is read from
   `confirmation_defaults` (ADR-488) with, for a level that has one, the end of its grace period
   (`statement_timestamp() + grace_seconds`); a kind without a row is 500 and nothing is signed or
-  written, and a start deadline that is not after that end is 422 with the `code`
+  written, and a start deadline less than 10 seconds after that end is 422 with the `code`
   `START_DEADLINE_WITHIN_GRACE` (ADR-603), judged here, with nothing written and the key unbound. The ID (UUIDv7 from the database's milliseconds and ten random bytes) and the instruction (layout version 4, generation 1, the session's operator, the level read above, the
   sorted unique hashes, the artifact's recorded software version as its bytes when the job names
   an artifact, no plan, issued at the database's second, start deadline the request's

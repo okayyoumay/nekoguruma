@@ -25,9 +25,10 @@ use serial_test::serial;
 use tonic::Code;
 use vci_service_interface::{
     CllCreateFlag, CllCreateFlagBit, ComLogicalLinkHandle, ComPrimitiveCtrlData,
-    ConnectComLogicalLinkRequest, CreateComLogicalLinkRequest, DataItem, ExpectedResponseData,
-    IoBytearray, ModuleHandle, PinData, ResourceData, StartComPrimitiveRequest,
-    create_com_logical_link_request, data_item, io_ctl_request, resource_data,
+    ComPrimitiveHandle, ConnectComLogicalLinkRequest, CreateComLogicalLinkRequest, DataItem,
+    ExpectedResponseData, IoBytearray, ModuleHandle, PinData, ResourceData,
+    StartComPrimitiveRequest, create_com_logical_link_request, data_item, io_ctl_request,
+    resource_data,
 };
 
 use crate::harness::*;
@@ -137,13 +138,15 @@ async fn create_and_connect_j1939_cll_raw_mode(
 
 /// Issues `CoptStartcomm` with no optional message -- non-negotiated
 /// (`CP_J1939_ADDR_NEG_RULE = 0b10` already staged by the caller), so this
-/// completes without ever attempting an address claim.
+/// completes without ever attempting an address claim. Returns the COP handle;
+/// the caller waits for it to finish before sending, because the StartComm
+/// cancels a send still queued behind it.
 async fn start_comm(
     client: &mut vci_service_interface::vci_service_client::VciServiceClient<
         tonic::transport::Channel,
     >,
     cll_handle: ComLogicalLinkHandle,
-) {
+) -> ComPrimitiveHandle {
     client
         .start_com_primitive(StartComPrimitiveRequest {
             cop_tag: None,
@@ -153,7 +156,10 @@ async fn start_comm(
             cop_ctrl_data: None,
         })
         .await
-        .expect("start_com_primitive(CoptStartcomm) should succeed");
+        .expect("start_com_primitive(CoptStartcomm) should succeed")
+        .into_inner()
+        .cop_handle
+        .expect("start_com_primitive should return the COP handle")
 }
 
 /// ADR-200: RawMode=ON is now accepted at `CreateComLogicalLink` for SAE
@@ -192,7 +198,8 @@ async fn raw_mode_j1939_tx_derives_da_from_ps_byte_for_pdu1() {
         1,
     )
     .await;
-    start_comm(&mut client, cll_handle).await;
+    let start_comm_cop = start_comm(&mut client, cll_handle).await;
+    wait_for_cop_finished(&mut client, start_comm_cop).await;
 
     // Client-composed raw CAN ID: byte0 = 0x18 (priority/data-page bits),
     // PF (byte1) = 0x00 (< 240, PDU1), PS (byte2) = 0x21 (=> derived DA),
@@ -230,7 +237,8 @@ async fn raw_mode_j1939_tx_derives_da_as_broadcast_for_pdu2() {
         1,
     )
     .await;
-    start_comm(&mut client, cll_handle).await;
+    let start_comm_cop = start_comm(&mut client, cll_handle).await;
+    wait_for_cop_finished(&mut client, start_comm_cop).await;
 
     // PF (byte1) = 0xF0 (>= 240, PDU2); PS (byte2) = 0x99 must be IGNORED.
     let cop_data = vec![0x18, 0xF0, 0x99, 0x80, 0x01, 0x02];
@@ -266,7 +274,8 @@ async fn raw_mode_j1939_tx_rejects_cop_data_shorter_than_four_bytes() {
         1,
     )
     .await;
-    start_comm(&mut client, cll_handle).await;
+    let start_comm_cop = start_comm(&mut client, cll_handle).await;
+    wait_for_cop_finished(&mut client, start_comm_cop).await;
 
     let status = send_data_expect_rejected(&mut client, cll_handle, vec![0x18, 0x00, 0x21]).await;
     assert_eq!(status.code(), Code::InvalidArgument);
@@ -295,7 +304,8 @@ async fn raw_mode_j1939_rx_drops_destination_address() {
         1,
     )
     .await;
-    start_comm(&mut client, cll_handle).await;
+    let start_comm_cop = start_comm(&mut client, cll_handle).await;
+    wait_for_cop_finished(&mut client, start_comm_cop).await;
     // A receive-only monitor: NumSendCycles == 0, so its own 4-byte dummy
     // cop_data is never actually transmitted (still validated synchronously
     // against the >= 4-byte RawMode J1939 floor, ADR-100 Decision §5 (S8)'s
@@ -364,7 +374,8 @@ async fn raw_mode_j1939_ps_and_chx_links_use_the_destination_address_shim() {
             1,
         )
         .await;
-        start_comm(&mut client, cll_handle).await;
+        let start_comm_cop = start_comm(&mut client, cll_handle).await;
+        wait_for_cop_finished(&mut client, start_comm_cop).await;
 
         let cop_data = vec![0x18, 0x00, 0x21, 0x80, 0x01, 0x02];
         send_data(&mut client, cll_handle, cop_data, vec![]).await;

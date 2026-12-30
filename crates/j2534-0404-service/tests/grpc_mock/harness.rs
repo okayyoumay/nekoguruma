@@ -3079,7 +3079,8 @@ pub(crate) async fn wait_for_cop_finished(
 /// until the COP is `PduCopstFinished` (the poll task writes after the RPC
 /// returns, and each native call takes a hop to the native thread), for at most
 /// 2 s -- a COP that is held back on purpose stays unfinished -- and then keeps
-/// a short sleep.
+/// a short sleep. Panics at once if the COP is `PduCopstCancelled`: it ended
+/// without finishing, so what the caller is about to inspect may never come.
 async fn settle_after_send(client: &mut VciServiceClient<Channel>, cop_handle: ComPrimitiveHandle) {
     for _ in 0..200 {
         let status = client
@@ -3096,6 +3097,13 @@ async fn settle_after_send(client: &mut VciServiceClient<Channel>, cop_handle: C
         {
             break;
         }
+        assert_ne!(
+            status.status,
+            Some(status_response::Status::CopStatus(
+                vci_service_interface::PduComPrimitiveStatus::PduCopstCancelled as i32,
+            )),
+            "{cop_handle:?} was cancelled (PduCopstCancelled) instead of finishing"
+        );
         tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
     }
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;

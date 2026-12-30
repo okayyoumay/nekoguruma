@@ -1,5 +1,6 @@
 //! IR schema, bytecode definitions and VM. Shared by the server and the agent (8.2).
 //!
+//! - [`control`]: the IO control and routine services, and which of them a request is (ADR-605).
 //! - Declaration part: FlatBuffers (`schema/ir.fbs`), read through [`declaration`]; responses
 //!   are decoded with it by [`decode`], and request operands encoded by [`encode`]. This file handles the procedure part.
 //! - [`dry_run`]: a procedure run with vehicle access mocked (12.1, ADR-328).
@@ -13,6 +14,7 @@
 // The FlatBuffers bindings of the declaration part name `alloc::` paths (`declaration`).
 extern crate alloc;
 
+pub mod control;
 pub mod declaration;
 pub mod decode;
 pub mod dry_run;
@@ -70,7 +72,9 @@ use crate::declaration::{EcuVariant, Shape};
 /// 24: `Service` gained `control_time_limit_millis` (ADR-574); a document of version 23 would
 /// read every IO control service without its time limit.
 /// 25: `EcuVariant` gained `attributes`; a document of version 24 has none.
-pub const IR_SCHEMA_VERSION: u32 = 25;
+/// 26: `Service` gained `settling_nrcs` (ADR-605); a document of version 25 has none, and was
+/// not checked for the IO control and routine rules of [`control`].
+pub const IR_SCHEMA_VERSION: u32 = 26;
 
 /// The step budget of one run of a procedure, shared by the agent's default job limit and the
 /// conversion's dry run (ADR-391), so a procedure the conversion accepts does not run out of

@@ -5561,6 +5561,7 @@ pub mod diag {
             pub const VT_P2_MILLIS: ::flatbuffers::VOffsetT = 18;
             pub const VT_P2_STAR_MILLIS: ::flatbuffers::VOffsetT = 20;
             pub const VT_CONTROL_TIME_LIMIT_MILLIS: ::flatbuffers::VOffsetT = 22;
+            pub const VT_SETTLING_NRCS: ::flatbuffers::VOffsetT = 24;
 
             #[inline]
             pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -5573,6 +5574,7 @@ pub mod diag {
                 args: &'args ServiceArgs<'args>
             ) -> ::flatbuffers::WIPOffset<Service<'bldr>> {
                 let mut builder = ServiceBuilder::new(_fbb);
+                if let Some(x) = args.settling_nrcs { builder.add_settling_nrcs(x); }
                 builder.add_control_time_limit_millis(args.control_time_limit_millis);
                 builder.add_p2_star_millis(args.p2_star_millis);
                 builder.add_p2_millis(args.p2_millis);
@@ -5605,6 +5607,9 @@ pub mod diag {
                 let p2_millis = self.p2_millis();
                 let p2_star_millis = self.p2_star_millis();
                 let control_time_limit_millis = self.control_time_limit_millis();
+                let settling_nrcs = self.settling_nrcs().map(|x| {
+                    x.into_iter().collect()
+                });
                 ServiceT {
                     id,
                     short_name,
@@ -5616,6 +5621,7 @@ pub mod diag {
                     p2_millis,
                     p2_star_millis,
                     control_time_limit_millis,
+                    settling_nrcs,
                 }
             }
 
@@ -5698,6 +5704,14 @@ pub mod diag {
                 // which contains a valid value in this slot
                 unsafe { self._tab.get::<u32>(Service::VT_CONTROL_TIME_LIMIT_MILLIS, Some(0)).unwrap()}
             }
+
+            #[inline]
+            pub fn settling_nrcs(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
+                // Safety:
+                // Created from valid Table for this object
+                // which contains a valid value in this slot
+                unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(Service::VT_SETTLING_NRCS, None)}
+            }
         }
 
         impl ::flatbuffers::Verifiable for Service<'_> {
@@ -5716,6 +5730,7 @@ pub mod diag {
                     .visit_field::<u32>("p2_millis", Self::VT_P2_MILLIS, false)?
                     .visit_field::<u32>("p2_star_millis", Self::VT_P2_STAR_MILLIS, false)?
                     .visit_field::<u32>("control_time_limit_millis", Self::VT_CONTROL_TIME_LIMIT_MILLIS, false)?
+                    .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("settling_nrcs", Self::VT_SETTLING_NRCS, false)?
                     .finish();
                 Ok(())
             }
@@ -5732,6 +5747,7 @@ pub mod diag {
             pub p2_millis: u32,
             pub p2_star_millis: u32,
             pub control_time_limit_millis: u32,
+            pub settling_nrcs: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
         }
 
         impl<'a> Default for ServiceArgs<'a> {
@@ -5748,6 +5764,7 @@ pub mod diag {
                     p2_millis: 50,
                     p2_star_millis: 5000,
                     control_time_limit_millis: 0,
+                    settling_nrcs: None,
                 }
             }
         }
@@ -5809,6 +5826,11 @@ pub mod diag {
             }
 
             #[inline]
+            pub fn add_settling_nrcs(&mut self, settling_nrcs: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , u8>>) {
+                self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(Service::VT_SETTLING_NRCS, settling_nrcs);
+            }
+
+            #[inline]
             pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> ServiceBuilder<'a, 'b, A> {
                 let start = _fbb.start_table();
                 ServiceBuilder {
@@ -5837,6 +5859,7 @@ pub mod diag {
                 ds.field("p2_millis", &self.p2_millis());
                 ds.field("p2_star_millis", &self.p2_star_millis());
                 ds.field("control_time_limit_millis", &self.control_time_limit_millis());
+                ds.field("settling_nrcs", &self.settling_nrcs());
                 ds.finish()
             }
         }
@@ -5854,6 +5877,7 @@ pub mod diag {
             pub p2_millis: u32,
             pub p2_star_millis: u32,
             pub control_time_limit_millis: u32,
+            pub settling_nrcs: Option<alloc::vec::Vec<u8>>,
         }
 
         impl Default for ServiceT {
@@ -5869,6 +5893,7 @@ pub mod diag {
                     p2_millis: 50,
                     p2_star_millis: 5000,
                     control_time_limit_millis: 0,
+                    settling_nrcs: None,
                 }
             }
         }
@@ -5896,6 +5921,9 @@ pub mod diag {
                 let p2_millis = self.p2_millis;
                 let p2_star_millis = self.p2_star_millis;
                 let control_time_limit_millis = self.control_time_limit_millis;
+                let settling_nrcs = self.settling_nrcs.as_ref().map(|x|{
+                    _fbb.create_vector(x)
+                });
                 Service::create(_fbb, &ServiceArgs{
                     id,
                     short_name,
@@ -5907,6 +5935,7 @@ pub mod diag {
                     p2_millis,
                     p2_star_millis,
                     control_time_limit_millis,
+                    settling_nrcs,
                 })
             }
         }

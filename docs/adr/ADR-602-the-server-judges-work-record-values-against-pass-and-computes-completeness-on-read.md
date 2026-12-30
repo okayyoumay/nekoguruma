@@ -17,7 +17,8 @@ nothing said whether a record was finished.
    `ok`, otherwise the verdict is `ng`: `min` and `max` are inclusive bounds, `equals` is JSON
    equality and `oneOf` membership by the same equality. All four compare numbers by one rule,
    the exact value as parsed: a 64-bit integer is itself, any other number the 64-bit float
-   nearest to its text. So `12` is `12.0`, equality is transitive, and `max: 9007199254740992`
+   nearest to its text. The value judged is the one the database answers for it (item 3), and
+   the text is the one that answer has. So `12` is `12.0`, equality is transitive, and `max: 9007199254740992`
    fails the value `9007199254740993`. A number that is no 64-bit integer carries no more
    precision than that float. A pass that states no condition is met. An item without `pass`, and an empty value, have no
    verdict. The verdict refuses nothing: `criteria.min`, `criteria.max` and `criteria.maxLength`
@@ -28,6 +29,12 @@ nothing said whether a record was finished.
    them is needed in any case, and one rule covers both.
 3. **The verdict is stored** in a nullable column of the item and of the history row, written by
    the statement that writes the value, in the same transaction. The migration rewrites nothing.
+   It is judged on the stored representation: the writing transaction first asks the database for
+   the value as `jsonb` returns it. A `jsonb` number is a `numeric`, which keeps the digits of
+   the text it was given, so a float sent with an exponent can read back as another number:
+   `1.0000000000000001e+18` is parsed to the float 1000000000000000128 and read back as the
+   integer 1000000000000000100. Judging the request's value would give such a write a verdict
+   other than the one the same stored value gets on read.
 4. **Empty** is `null` or a string of only Unicode white space; `false` and 0 are values. An
    `attachment` item holds no value yet, so it is always empty. Clearing a required item is
    accepted.

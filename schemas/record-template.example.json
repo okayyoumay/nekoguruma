@@ -17,7 +17,7 @@
       "type": "number",
       "unitId": 11,
       "required": true,
-      "criteria": { "min": 0, "max": 20, "pass": { "min": 12.5 } },
+      "criteria": { "min": 0, "max": 20, "pass": { "min": 12.5, "max": 15 } },
       "autoFill": {
         "source": "monitorSet",
         "fieldId": 4201,
@@ -47,7 +47,8 @@
         { "value": "ok", "labelId": 1007 },
         { "value": "needsCheck", "labelId": 1008 },
         { "value": "ng", "labelId": 1009 }
-      ]
+      ],
+      "criteria": { "pass": { "oneOf": ["ok", "needsCheck"] } }
     },
     { "id": "note", "labelId": 1010, "type": "text", "criteria": { "maxLength": 2000 } },
     { "id": "photo", "labelId": 1011, "type": "attachment" }

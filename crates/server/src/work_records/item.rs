@@ -9,8 +9,9 @@
 //! access again (404, 403), the item (404 `NO_SUCH_ITEM`), whether it is written by hand and
 //! takes the value (422), and the stored item: the value it holds already is 200 and writes
 //! nothing, whatever `baseVersion` says; another version is 409; a number that changes needs a
-//! reason (422). An applied write stores the value's verdict ([`super::judgement`]) with the item
-//! and its history row, and appends its change to the feed ([`crate::change_feed`]).
+//! reason (422). An applied write stores the value's verdict ([`super::judgement`]), judged on the
+//! value as the database stores it, with the item and its history row, and appends its change to
+//! the feed ([`crate::change_feed`]).
 
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Extension, Path, Request, State};
@@ -218,6 +219,8 @@ async fn apply(
     if item.kind == ItemType::Number && held && write.reason.is_none() {
         return Ok(Written::ReasonRequired);
     }
+    let held_from_now = as_stored(&mut tx, new.as_deref()).await?;
+    let verdict = judgement::verdict(item, &held_from_now).map(judgement::Verdict::name);
     let (version,): (i32,) = sqlx::query_as(WRITE_SQL)
         .bind(tenant)
         .bind(record)
@@ -225,7 +228,7 @@ async fn apply(
         .bind(new.as_deref())
         .bind(&operator.operator_id)
         .bind(write.reason.as_deref())
-        .bind(judgement::verdict(item, &write.value).map(judgement::Verdict::name))
+        .bind(verdict)
         .fetch_one(&mut *tx)
         .await?;
     sqlx::query(
@@ -245,6 +248,21 @@ async fn apply(
     change_feed::append(&mut tx, tenant, &dataset, change).await?;
     tx.commit().await?;
     Ok(Written::Applied(document))
+}
+
+/// The value that a `jsonb` column answers once it holds `value`; `null` for none. A `jsonb`
+/// number is a `numeric`, which keeps the digits of the text it is given, so it can read back as
+/// another number than a float written with an exponent was parsed to. A verdict is judged on
+/// this value, which is the one a read judges.
+async fn as_stored(tx: &mut sqlx::PgConnection, value: Option<&str>) -> Result<Value, ReadError> {
+    let (stored,): (Option<String>,) = sqlx::query_as("SELECT $1::jsonb::text")
+        .bind(value)
+        .fetch_one(tx)
+        .await?;
+    Ok(match stored {
+        Some(stored) => serde_json::from_str(&stored)?,
+        None => Value::Null,
+    })
 }
 
 /// The document of an item that has a row, with its verdict.

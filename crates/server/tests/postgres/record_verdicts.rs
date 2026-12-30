@@ -181,6 +181,40 @@ async fn a_value_stored_without_a_verdict_is_judged_when_it_is_read() {
 }
 
 #[tokio::test]
+async fn a_number_is_judged_as_the_database_stores_it() {
+    let (lab, dataset, _) = lab().await;
+    // The float nearest to 1.0000000000000001e18 is 1000000000000000128, above the bound; the
+    // database keeps the digits of the text it was given, 1000000000000000100, below it.
+    let template = r#"{"schemaVersion":1,"id":"large","items":[
+        {"id":"written","type":"number","criteria":{"pass":{"max":1000000000000000110}}},
+        {"id":"legacy","type":"number","criteria":{"pass":{"max":1000000000000000110}}}
+    ]}"#;
+    lab.template_of("large", 1, template).await;
+    let record = record_id(2);
+    let body = request_body(&record, "large", 1);
+    made(&lab.post(&lab.alice, &dataset, &body).await, 201);
+    let float = json!(1.000_000_000_000_000_1e18);
+    let digits = json!(1_000_000_000_000_000_100_u64);
+
+    let written = lab.judged(&record, "written", 0, float).await;
+    // As a row written before the verdicts were stored.
+    lab.write_item(&record, "legacy", "'1.0000000000000001e+18'")
+        .await;
+
+    let read = lab.record(&record).await;
+    for item in read["items"].as_array().unwrap() {
+        assert_eq!(item["value"], digits, "{item}");
+        assert_eq!(item["verdict"], "ok", "{item}");
+    }
+    assert_eq!(written, "ok");
+    // The stored digits are the value held, so writing them changes nothing.
+    assert_eq!(lab.judged(&record, "written", 0, digits).await, "ok");
+    assert_eq!(lab.stored_verdicts().await, "legacy=-,written=ok");
+    assert_eq!(lab.history_verdicts(&record).await, json!(["ok", null]));
+    lab.u.finish().await;
+}
+
+#[tokio::test]
 async fn a_record_is_judged_against_its_tenants_template_and_a_damaged_one_fails_the_reads() {
     let (lab, dataset, record) = lab().await;
     // The same template ID and version of another tenant, with nothing required.

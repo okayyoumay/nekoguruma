@@ -324,8 +324,10 @@ pub(crate) struct AfterDeletion {
     pub(crate) job_id: String,
     /// The reported state's name.
     pub(crate) reported: &'static str,
-    /// Whether the report says the agent still has the job: its state is not an end.
-    pub(crate) held: bool,
+    /// Whether the agent is asked to cancel the job: the report says the agent still has it (its
+    /// state is not an end) and the server had ended it at its deadline. A held
+    /// needsOnSiteRecovery job is a recovery run, which is never cancelled (ADR-569).
+    pub(crate) cancel: bool,
 }
 
 /// A report that was stored and not applied to its job, as the caller logs it: names only, never
@@ -605,7 +607,12 @@ async fn apply(
             out.after_deletion.push(AfterDeletion {
                 job_id: job.to_owned(),
                 reported: state,
-                held: !report.state.as_ref().is_some_and(JobState::is_terminal),
+                // A recovery run is never asked to cancel (ADR-569): stopping it may leave the
+                // ECU unusable. Only a job the server ended at its deadline is.
+                cancel: !report.state.as_ref().is_some_and(JobState::is_terminal)
+                    && current
+                        .as_ref()
+                        .is_some_and(|c| c.state == "expired" && c.expired_at_deadline),
             });
             return Ok(());
         }

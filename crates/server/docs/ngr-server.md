@@ -1410,8 +1410,9 @@ new date (none of them runs for a job whose VIN was deleted, ADR-604). No deleti
   communication-log scope shows generation 1 and judges the job as one whose details were removed.
   It is also final: `job_state::decide` answers `AfterDeletion` for any report but `received`,
   which `agent_events.rs` records as a `jobReportAfterVinDeletion` audit row, and after the commit
-  `job_queue.rs` warns and, when the reported state is not an end, queues one `cancelCommand`
-  (ADR-604).
+  `job_queue.rs` warns and, when the reported state is not an end and the server had ended the
+  job at its deadline, queues one `cancelCommand`; a recovery run on a `needsOnSiteRecovery` job
+  is never cancelled (ADR-569, ADR-604).
 
 ## Work records
 

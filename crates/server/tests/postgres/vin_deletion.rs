@@ -851,6 +851,42 @@ async fn a_report_on_a_redacted_job_leaves_it_ended_and_cancels_it() {
     lab.finish().await;
 }
 
+// A recovery run is never cancelled (ADR-569): a report that the agent still runs a redacted
+// needsOnSiteRecovery job is recorded and answered with its acknowledgement alone. A cancel
+// queued for it would be read here in place of the next acknowledgement.
+#[tokio::test]
+async fn a_recovery_run_on_a_redacted_job_is_recorded_and_not_cancelled() {
+    let lab = Lab::new().await;
+    let mut client = open(lab.u.s.addr, &token(&lab.u).await).await;
+    hold_named(&lab.u.w.pool, &lab.u.id).await;
+    let job = lab.open_job(VIN).await;
+    lab.exec(format!(
+        "UPDATE jobs SET state = 'needsOnSiteRecovery', finished_at = now(), \
+             failure_detail = NULL \
+         WHERE id = '{job}'"
+    ))
+    .await;
+    ask(&lab.u, &lab.admin, VIN).await;
+    assert_eq!(lab.pass().await.completed, 1);
+    let row = format!("SELECT to_jsonb(j)::text FROM jobs j WHERE id = '{job}'");
+    let before = lab.sql(&row).await;
+
+    say(&mut client, 1, &job, "running", "").await;
+    say(&mut client, 2, &job, "verifying", "").await;
+    say(&mut client, 3, &job, "completed", "").await;
+    assert_eq!(lab.sql(&row).await, before);
+    assert_eq!(lab.holder(VIN).await, "-");
+    assert_eq!(
+        lab.sql(&format!(
+            "SELECT count(*) FROM audit_log \
+             WHERE action = 'jobReportAfterVinDeletion' AND job_id = '{job}'"
+        ))
+        .await,
+        "3"
+    );
+    lab.finish().await;
+}
+
 // Audit rows of a redacted job that still hold the VIN, and what has no job, are all gone when
 // the request completes, in batches no larger than the pass's limit.
 #[tokio::test]

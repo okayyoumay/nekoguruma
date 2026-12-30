@@ -231,19 +231,18 @@ class NgrJobView extends LitElement {
         this.readFailure = failureMessage('Reading the job', answer);
         return true;
       }
-      this.show(answer.job, answer.graceLeftMs);
+      this.show(answer.job, answer.graceUntil);
       if (!isFinal(answer.job)) return true;
     }
     if (this.current?.state !== 'completed' || this.result !== null) return false;
     return this.readResult(signal);
   }
 
-  private show(job: Job, graceLeftMs: number | null): void {
-    if (graceLeftMs !== null) {
-      // Readings differ by the rounding of `Date` and the answer's travel time; the earliest is
+  private show(job: Job, graceUntil: number | null): void {
+    if (graceUntil !== null) {
+      // Readings differ by the rounding of `Date` and the requests' travel times; the earliest is
       // kept, which errs toward showing the hold as over.
-      const until = Date.now() + graceLeftMs;
-      this.graceUntil = Math.min(until, this.graceUntil ?? until);
+      this.graceUntil = Math.min(graceUntil, this.graceUntil ?? graceUntil);
     }
     this.current = job;
     this.readAt = new Date();
@@ -301,7 +300,7 @@ class NgrJobView extends LitElement {
       return;
     }
     if (answer.kind === 'job') {
-      this.show(answer.job, answer.graceLeftMs);
+      this.show(answer.job, answer.graceUntil);
     } else if (answer.code === 'JOB_FINISHED') {
       this.cancelMessage = 'The job has already ended, so it cannot be cancelled.';
     } else if (answer.status === 403) {

@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-30
 **Status:** Accepted
-**Affects:** design 5.6, 8.2.2, 8.2.5; `crates/diag-ir` (`control`, `Service.settling_nrcs`, schema 26, the loader), `crates/diag-frontend` (`io_controls.csv`, `routines.csv`, `docs/csv-tables.md`), `crates/agent` (runner, journal, restart, `intake`), `crates/sim-ecu`, the job failure codes of the server API; decides ADR-574 item 2's enforcement, realizes ADR-558 item 5, revises ADR-576 items 2, 4 and 5, amends ADR-335 items 4 and 5, extends ADR-244's record set, extends ADR-295's table format and adds to ADR-296's checks
+**Affects:** design 5.6, 8.2.2, 8.2.5; `crates/diag-ir` (`control`, `Service.settling_nrcs`, schema 26, the loader), `crates/diag-frontend` (`io_controls.csv`, `routines.csv`, `docs/csv-tables.md`), `crates/agent` (runner, journal, restart, `intake`), `crates/sim-ecu`, the job failure codes of the server API; decides ADR-574 item 2's enforcement, realizes ADR-558 item 5, revises ADR-576 items 2, 4 and 5, amends ADR-335 items 4 and 5, extends ADR-244's record set, amends the no-record-follows rule of ADR-280, ADR-286 and ADR-288 for the control records, extends ADR-295's table format and adds to ADR-296's checks
 
 ## Context
 

@@ -1248,8 +1248,8 @@ When the procedure ends itself as failed (`Op::Fail`, ADR-280), the runner commi
 procedure-failure record before it returns `JobError::ProcedureFailed { pc, code, detail }`: the
 `Fail` instruction's position and the procedure's code and detail, the detail decoded lossily and
 the code and detail cut to 128 and 1024 bytes (`Program::validate` already keeps the code within
-128 bytes and non-empty). It is the journal's last record: it must come
-after the last step, and the journal refuses every record after it, in a commit and when it reads
+128 bytes and non-empty). It is the journal's last record except the control records below: it must come
+after the last step, and the journal refuses every other record after it, in a commit and when it reads
 the file back (`RecoveryFacts::procedure_failed`). A job without a journal (`ngr-agent run`, or a
 plain start of a missing journal, "Restart classification" below) ends in the same error with
 nothing recorded.
@@ -1258,7 +1258,7 @@ A run that stops on the step limit (`JobError::StepLimit`) or on an instruction 
 (`JobError::Vm`) commits a run-stop record the same way before it returns its error (ADR-288): the
 instruction it stopped at, the step count it had reached and the reason (`RunStop::StepLimit` or
 `RunStop::Vm` with the VM's error). It is terminal like the procedure-failure record
-(`RecoveryFacts::run_stopped`): it must come after the last step, nothing may follow it, and a
+(`RecoveryFacts::run_stopped`): it must come after the last step, nothing but the control records may follow it, and a
 commit that fails ends the job in `JobError::Journal` instead. A VM error found before the run
 (the program's or the journaled state's schema version) is not a run's stop and is not recorded.
 
@@ -1266,7 +1266,7 @@ A restart that ends in `JobError::IdentityMismatch { identity }` (the gates of s
 commits an identity-abort record first (`Journal::commit_identity_mismatch`, ADR-286): the
 `IdentityKind` only (a VIN or a hardware part number; the journal refuses a software version), with
 no position, VIN or value. It is terminal like the procedure-failure record: the journal refuses
-every record after it and after a procedure failure, in a commit and when it reads the file back.
+every record except the control records after it and after a procedure failure, in a commit and when it reads the file back.
 `RecoveryFacts::identity_mismatch` and `RecoveryFacts::procedure_failed` hold the two endings. A commit that fails ends the job in `JobError::Journal`, and the mismatch is only
 logged. No on-site ending is journaled.
 
@@ -1325,9 +1325,25 @@ settle that names mask bits leaves the other bits held; an item that was not ret
 with the reason. `OpenControl::cleanup_request()` is the request followed by the bits still held.
 Both records may follow a terminal record, and they change no `RecoveryFacts` field, so the handover
 summary carries none of them. A commit is refused, and a file that holds such a record is corrupt,
-when a settle names no open item or a mask of another width, when a start changes the width of an
-open item's mask, or when a start has an empty request, an empty mask, or a mask on a routine. The
-runner does not commit these records.
+when a settle names no open item or a mask of another width, when a `NotTaken` settle has a mask or
+no start to undo, when a start changes the width of an open item's mask, or when a start has a
+target beyond `MAX_TARGETS`, a request that is not the returnControlToECU or stopRoutine of its
+item, a mask with no bit, or a mask on a routine. A refused commit changes nothing. The runner does
+not commit these records.
+
+Further properties of the format:
+
+- `NotTaken` undoes the item's newest start alone: the item goes back to the mask bits and the
+  not-returned reason it had before that start, and is removed if that start opened it. Any other
+  outcome of the item after a start leaves nothing to undo.
+- The records hold no step position: the record order is the order of the starts.
+- The open items are kept outside `RecoveryFacts`.
+
+An agent that predates these records reads a journal that holds one as corrupt
+(`UnreadableJournal`) and ends the job on site, as with the earlier record additions (ADR-268,
+ADR-272). A crash after a `ControlStarted` is durable and before its request is sent leaves the item
+open, so a cleanup after the restart returns a control that was never taken: the ECU either accepts
+that, or answers with an NRC the item does not list, which ends the job on site.
 
 ## Outbox
 

@@ -508,7 +508,7 @@ pub(crate) fn stopped_error(stopped: &StoppedRun) -> JobError {
 }
 
 /// `error`, a run's stop at `at` for `reason`, as the run returns it: journaled first, as the
-/// job's last record, when the job has a journal, so a later resume ends in the same error
+/// job's last record except the control records, when the job has a journal, so a later resume ends in the same error
 /// without sending anything (ADR-288). A commit that fails is the job's error instead; the stop
 /// is then only logged.
 fn stop_run<S: Store>(
@@ -886,12 +886,12 @@ pub async fn run_program_journaled<W: WorkerSource>(
 /// - an identity abort (`RestartDecision::Aborted`, ADR-286) ends the job in
 ///   [`JobError::IdentityMismatch`] the same way, nothing sent and no resume counted. The abort
 ///   is journaled by the resume that met it: a gate (step 2) or step 3a that ends in
-///   [`JobError::IdentityMismatch`] commits it as the journal's last record first, and a commit
+///   [`JobError::IdentityMismatch`] commits it as the journal's last record (except the control records) first, and a commit
 ///   that fails ends the job in [`JobError::Journal`] instead;
 /// - a run's stop on the step limit or on an instruction the VM refused
 ///   (`RestartDecision::Stopped`, ADR-288) ends the job in the error that run returned
 ///   ([`JobError::StepLimit`] or [`JobError::Vm`]), nothing sent and no resume counted. Every run
-///   with a journal commits such a stop as the journal's last record before it returns the
+///   with a journal commits such a stop as the journal's last record (except the control records) before it returns the
 ///   error, and a commit that fails ends the job in [`JobError::Journal`] instead;
 /// - a plain start runs the program from its start on the same journal, its step count going on
 ///   after the journal's last record (`restart::next_steps`). On an existing journal it is

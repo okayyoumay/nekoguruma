@@ -2105,7 +2105,7 @@ fn the_probe_reads_a_journal_without_the_program() {
                 .commit_control_started(ControlStart {
                     target: 0,
                     item: ControlItem::IoControl { did },
-                    request: vec![0x2F, 0x11, 0x00, 0x00],
+                    request: [&[0x2F][..], &did.to_be_bytes(), &[0x00]].concat(),
                     mask: None,
                 })
                 .unwrap();
@@ -2119,8 +2119,13 @@ fn the_probe_reads_a_journal_without_the_program() {
             .unwrap();
     });
     let probe = |job| resume::read_probe(dir.path(), &key_of(job, 1)).unwrap();
-    assert_eq!(probe(6).open_controls, 1);
-    assert_eq!(probe(5).open_controls, 0);
+    assert_eq!(probe(6).open_controls, Some(1));
+    assert_eq!(probe(5).open_controls, Some(0));
+    assert_eq!(probe(1).open_controls, Some(0));
+    // A journal that cannot be read may hold controls.
+    let stem = crate::journal::job_file_stem(&key_of(7, 1)).unwrap();
+    std::fs::write(dir.path().join(format!("{stem}.journal")), b"damaged").unwrap();
+    assert_eq!(probe(7).open_controls, None);
     // No journal: nothing to resume from, and nothing an attempt was counted against.
     let missing = probe(1);
     assert!(!missing.exists && !missing.begun);

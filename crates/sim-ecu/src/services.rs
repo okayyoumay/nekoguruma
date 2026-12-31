@@ -10,8 +10,8 @@ use crate::{
     DID_VIN, DTC_STATUS_AFTER_CLEAR, DTC_STATUS_AVAILABILITY_MASK, Download, FLASH_SIZE,
     FLASH_START, Fault, FlashPhase, HeldIo, IoControl, MAX_BLOCK_LENGTH, MAX_DIDS_PER_READ,
     MAX_RESPONSE_LENGTH, MAX_SECURITY_ATTEMPTS, Nrc, PART_NUMBER_LENGTH, POSITIVE_RESPONSE_OFFSET,
-    RID_CHECK_PROGRAMMING_DEPENDENCIES, RID_ERASE_MEMORY, SUPPRESS_POS_RSP, SW_VERSION_LENGTH,
-    ServiceResult, Session, SimEcu, StartedRoutine, fixed_width, is_builtin_did,
+    RID_CHECK_PROGRAMMING_DEPENDENCIES, RID_ERASE_MEMORY, Routine, SUPPRESS_POS_RSP,
+    SW_VERSION_LENGTH, ServiceResult, Session, SimEcu, StartedRoutine, fixed_width, is_builtin_did,
     is_builtin_routine,
 };
 
@@ -657,7 +657,7 @@ impl SimEcu {
         if message.len() != 4 + option_length {
             return Err(Nrc::IncorrectMessageLengthOrInvalidFormat);
         }
-        let started = self.routines.iter().position(|r| r.rid == rid);
+        let started = self.routines.iter().position(|r| r.started.rid == rid);
         let mut data = vec![sf.value];
         data.extend_from_slice(&rid.to_be_bytes());
         match sf.value {
@@ -665,14 +665,24 @@ impl SimEcu {
                 if routine.requires_engine_stopped && self.config.engine_running {
                     return Err(Nrc::EngineIsRunning);
                 }
-                let entry = StartedRoutine { rid, active: true };
+                let entry = Routine {
+                    started: StartedRoutine { rid, active: true },
+                    until: routine.run_time_ms.map(|ms| {
+                        self.clock
+                            .now()
+                            .saturating_add(Duration::from_millis(ms.into()))
+                    }),
+                };
                 match started {
                     Some(at) => self.routines[at] = entry,
                     None => self.routines.push(entry),
                 }
             }
             0x02 => match started {
-                Some(at) if self.routines[at].active => self.routines[at].active = false,
+                Some(at) if self.routines[at].started.active => {
+                    self.routines[at].started.active = false;
+                    self.routines[at].until = None;
+                }
                 _ => return Err(Nrc::RequestSequenceError),
             },
             _ => {

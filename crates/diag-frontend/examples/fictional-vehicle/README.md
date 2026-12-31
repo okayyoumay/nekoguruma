@@ -430,7 +430,8 @@ in it (`0x34` first behind the locked gateway), not with the `0x11` of section 4
 
 `sim/ecm.json` configures the IO control items `1100` to `1102` of section 6.3, with the same
 security level and time limits, at rest (fan off, idle speed target 800 rpm, pump relay off), and
-the routine `0210`, whose results report it completed. The simulator refuses its start with NRC
+the routine `0210`, whose results report it completed and which ends by itself 5 s after its
+start, the duration `actuator-test.star` asks for. The simulator refuses its start with NRC
 `0x83` when the configuration's `engine_running` is set, which the file sets to false; that flag is
 separate from the value of DID `1006`. With the gateway locked the engine controller answers
 `0x2F` and `0x31` with NRC `0x34`.

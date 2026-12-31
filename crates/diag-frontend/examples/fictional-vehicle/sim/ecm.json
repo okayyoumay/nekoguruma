@@ -47,7 +47,8 @@
       "security_level": 1,
       "start_option_length": 1,
       "results": "02",
-      "requires_engine_stopped": true
+      "requires_engine_stopped": true,
+      "run_time_ms": 5000
     }
   ],
   "fail_checksum": false,

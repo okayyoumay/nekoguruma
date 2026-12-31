@@ -221,6 +221,10 @@ pub struct RoutineConfig {
     /// startRoutine is refused while [`EcuConfig::engine_running`] is set.
     #[serde(default)]
     pub requires_engine_stopped: bool,
+    /// How long a started routine stays active, in ms from the last startRoutine, after which
+    /// it has ended by itself. Absent: until it is stopped or forgotten.
+    #[serde(default)]
+    pub run_time_ms: Option<u32>,
 }
 
 /// An IO control item (clause 12.2): the signals behind one data identifier, which a tester can
@@ -557,6 +561,9 @@ impl EcuConfig {
             if routine.security_level.is_some_and(|level| level != 1) {
                 return Err(format!("{name} security_level must be 1"));
             }
+            if routine.run_time_ms == Some(0) {
+                return Err(format!("{name} run_time_ms must not be 0"));
+            }
             if routine.security_level.is_some() && routine.session == Session::Default {
                 return Err(format!(
                     "{name} needs a non-default session for its security level"
@@ -745,8 +752,26 @@ struct HeldIo {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct StartedRoutine {
     rid: u16,
-    /// Not stopped yet: stopRoutine needs this, requestRoutineResults does not.
+    /// Neither stopped nor ended by its run time: stopRoutine needs this,
+    /// requestRoutineResults does not.
     active: bool,
+}
+
+#[derive(Debug)]
+struct Routine {
+    started: StartedRoutine,
+    /// When the routine's run time ends it, on the ECU clock's time line.
+    until: Option<Duration>,
+}
+
+/// What a tester controls of one IO control item, from [`SimEcu::controlled_dids`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlledDid {
+    pub did: u16,
+    /// The bits of the item's state under tester control, one bit per bit of the state.
+    pub controlled: Vec<u8>,
+    /// The values those bits are held at; every other bit is zero.
+    pub state: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -790,7 +815,7 @@ pub struct SimEcu {
     /// The IO control items a tester controls now, one entry per DID.
     io_controls: Vec<IoControl>,
     /// The configured routines that are started, one entry per identifier.
-    routines: Vec<StartedRoutine>,
+    routines: Vec<Routine>,
     /// Set by `drop_at_block` and [`Fault::PowerLoss`]: the ECU answers nothing until
     /// [`SimEcu::reconnect`].
     silent: bool,
@@ -839,8 +864,9 @@ pub struct EcuSnapshot {
     /// The IO controls in force, each with the time left of its limit.
     #[serde(default)]
     io_controls: Vec<(HeldIo, Option<Duration>)>,
+    /// The started routines, each with the time left of its run.
     #[serde(default)]
-    routines: Vec<StartedRoutine>,
+    routines: Vec<(StartedRoutine, Option<Duration>)>,
     silent: bool,
     armed: Vec<Fault>,
     #[serde(default)]
@@ -913,7 +939,7 @@ impl EcuSnapshot {
                 return invalid("IO control of another length than its item");
             }
         }
-        for started in &self.routines {
+        for (started, _) in &self.routines {
             let Some(routine) = self
                 .config
                 .routines
@@ -1122,9 +1148,47 @@ impl SimEcu {
         self.security_delay_until.is_some()
     }
 
+    /// The IO control items a tester controls now, ordered by DID. Timers that have run out are
+    /// applied first.
+    pub fn controlled_dids(&mut self) -> Vec<ControlledDid> {
+        self.check_timers();
+        let mut dids: Vec<ControlledDid> = self
+            .io_controls
+            .iter()
+            .map(|IoControl { held, .. }| ControlledDid {
+                did: held.did,
+                controlled: held.controlled.clone(),
+                state: held
+                    .state
+                    .iter()
+                    .zip(&held.controlled)
+                    .map(|(value, mask)| value & mask)
+                    .collect(),
+            })
+            .collect();
+        dids.sort_unstable_by_key(|held| held.did);
+        dids
+    }
+
+    /// The routine identifiers of the configured routines that are active now (started, and
+    /// neither stopped, ended by their run time nor forgotten), in ascending order. Timers that
+    /// have run out are applied first.
+    pub fn active_routines(&mut self) -> Vec<u16> {
+        self.check_timers();
+        let mut rids: Vec<u16> = self
+            .routines
+            .iter()
+            .filter(|routine| routine.started.active)
+            .map(|routine| routine.started.rid)
+            .collect();
+        rids.sort_unstable();
+        rids
+    }
+
     /// Applies the timers that have run out by now: a non-default session whose tS3_Server
     /// expired falls back to the default session, an IO control past its time limit returns to
-    /// the ECU, and an expired security delay ends.
+    /// the ECU, a routine past its run time is no longer active, and an expired security delay
+    /// ends.
     /// [`SimEcu::exchange`] does this before it handles a request; a test that reads the state
     /// directly after advancing its clock calls it first.
     pub fn check_timers(&mut self) {
@@ -1137,6 +1201,12 @@ impl SimEcu {
         }
         self.io_controls
             .retain(|control| control.until.is_none_or(|until| now < until));
+        for routine in &mut self.routines {
+            if routine.until.is_some_and(|until| now >= until) {
+                routine.started.active = false;
+                routine.until = None;
+            }
+        }
         if self.security_delay_until.is_some_and(|until| now >= until) {
             self.expire_security_delay();
         }
@@ -1202,7 +1272,11 @@ impl SimEcu {
                 .iter()
                 .map(|control| (control.held.clone(), control.until.map(left)))
                 .collect(),
-            routines: self.routines.clone(),
+            routines: self
+                .routines
+                .iter()
+                .map(|routine| (routine.started, routine.until.map(left)))
+                .collect(),
             silent: self.silent,
             armed: self.armed.clone(),
             armed_for_request: self.armed_for_request.clone(),
@@ -1251,7 +1325,14 @@ impl SimEcu {
                 until: left.map(at),
             })
             .collect();
-        ecu.routines = snapshot.routines;
+        ecu.routines = snapshot
+            .routines
+            .into_iter()
+            .map(|(started, left)| Routine {
+                started,
+                until: left.map(at),
+            })
+            .collect();
         ecu.silent = snapshot.silent;
         ecu.armed = snapshot.armed;
         ecu.armed_for_request = snapshot.armed_for_request;
@@ -1598,7 +1679,7 @@ impl SimEcu {
         self.security_unlocked = false;
         self.pending_seed = None;
         let routines = &self.config.routines;
-        self.routines.retain(|started| {
+        self.routines.retain(|Routine { started, .. }| {
             target != Session::Default
                 && routines.iter().any(|r| {
                     r.rid == started.rid && r.session == target && r.security_level.is_none()

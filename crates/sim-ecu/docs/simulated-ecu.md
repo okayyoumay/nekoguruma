@@ -21,11 +21,13 @@ the ECU is off or starting up after a reset, nor when a bus error or `drop_at_bl
 `sim-vci` gives such a request no TxDone when it is segmented, since no flow control would come
 (ADR-352).
 
-The ECU's own timers (the session timeout and the security delay, below) run on a `Clock`.
+The ECU's own timers (the session timeout, the security delay, the time limit of an IO control
+and the run time of a routine, below) run on a `Clock`.
 `SimEcu::new` uses real time (`SystemClock`); `SimEcu::with_clock(config, clock)` takes another,
 such as a `ManualClock` that moves only when a test calls `advance` (design 13.4, clock
 substitution). Timers are evaluated when the next request arrives, or when a test calls
-`check_timers()` before reading the state directly.
+`check_timers()` before reading the state directly (`controlled_dids()` and `active_routines()`
+evaluate them themselves).
 
 General behaviour (clause 7.7):
 
@@ -243,6 +245,11 @@ returnControlToECU (NRC 33).
 
 A snapshot keeps the control in force and the time left of each limit.
 
+`SimEcu::controlled_dids()` lists, by DID, what a tester controls now: each item's `did`, the
+bits of its state under control (`controlled`) and the values they are held at (`state`, zero in
+every other bit). The inputOutputControlParameter and the enable mask of the request are not
+kept.
+
 ## Security access
 
 One level (01/02). The seed is 4 bytes, deterministic per `SimEcu` instance and never zero; the
@@ -284,7 +291,8 @@ when an earlier SecurityAccess failed on a single false key; the simulator does 
 ### Configured routines
 
 `EcuConfig::routines` adds routines beyond FF00 and FF01, which a configuration cannot replace.
-There are none by default. A routine does nothing: the ECU only remembers that it was started.
+There are none by default. A routine does nothing: the ECU only remembers that it was started,
+and whether it is still active.
 Each entry has:
 
 | Field | Meaning |
@@ -295,6 +303,7 @@ Each entry has:
 | `start_option_length` | optional: the length in bytes of the routineControlOptionRecord startRoutine takes, default 0; its content is not looked at |
 | `results` | the routineStatusRecord requestRoutineResults answers with, written as a DID's `value` |
 | `requires_engine_stopped` | optional: startRoutine is refused with NRC 83 while `EcuConfig::engine_running` is set |
+| `run_time_ms` | optional: how long a started routine stays active; absent means until it is stopped or forgotten |
 
 `EcuConfig::engine_running` (default false) is a switch of the configuration: the simulator has no
 engine model, and the flag does not follow or change a configured data identifier that reports the
@@ -303,12 +312,14 @@ engine state.
 ```json
 {"engine_running": false,
  "routines": [{"rid": "0x0210", "session": "extended", "security_level": 1,
-               "start_option_length": 1, "results": "02", "requires_engine_stopped": true}]}
+               "start_option_length": 1, "results": "02", "requires_engine_stopped": true,
+               "run_time_ms": 5000}]}
 ```
 
 `EcuConfig::validate` refuses FF00 and FF01, an identifier declared twice, an empty `results` or
-one too long for a response (4091 bytes), a `security_level` other than 1, and one in the default
-session. A routine is checked in this order, after gateway authentication (NRC 34): a request
+one too long for a response (4091 bytes), a `security_level` other than 1, one in the default
+session, and a `run_time_ms` of 0. A routine is checked in this order, after gateway
+authentication (NRC 34): a request
 shorter than 4 bytes (NRC 13), another session (NRC 31), security (NRC 33), a SubFunction other
 than 01, 02 or 03 (NRC 12), the length (01: 4 bytes plus `start_option_length`; 02 and 03: 4
 bytes; NRC 13), then:
@@ -316,14 +327,20 @@ bytes; NRC 13), then:
 | SubFunction | Refused | Positive response after `71`, the SubFunction and the identifier |
 |---|---|---|
 | 01 startRoutine | NRC 83 (engine running, above); starting a started routine again is accepted | nothing |
-| 02 stopRoutine | NRC 24 unless the routine was started and not stopped since | nothing |
-| 03 requestRoutineResults | NRC 24 unless the routine was started (stopped or not) | `results` |
+| 02 stopRoutine | NRC 24 unless the routine is active (started, and neither stopped nor ended by its run time since) | nothing |
+| 03 requestRoutineResults | NRC 24 unless the routine was started (still active or not) | `results` |
+
+A routine with `run_time_ms` stops being active that long after the last startRoutine, on the
+ECU's `Clock`, from the request and not from a delayed response. It then stands as a stopped one
+does, and the `results` it answers with are the same whether it is active or not.
+`SimEcu::active_routines()` lists the identifiers of the configured routines that are active.
 
 A session start, a restart of the active session included, forgets a started routine that has a
 `security_level`, since security is relocked, and one whose `session` is not the session started
 (ISO 14229-1 (2026) 9.2.1). A started routine without a `security_level` therefore stays started
 across a restart of its non-default session. The default session, which the S3 timeout and a power
-cycle also lead to, forgets every one. A snapshot keeps what is started.
+cycle also lead to, forgets every one. A snapshot keeps what is started and the time left of each
+run.
 
 ## Interruption and resume
 

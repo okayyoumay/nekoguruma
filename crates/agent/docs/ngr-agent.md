@@ -1310,6 +1310,25 @@ the journal exists, instead of running the program again.
 
 The restart's use of the records is the classification of a plain procedure, below.
 
+The journal also holds what a job has taken control of or started and has to give back (ADR-605
+item 3), in two records appended to the format, with no version change
+(`Journal::commit_control_started` and `Journal::commit_control_settled`):
+
+| Record | Meaning |
+|---|---|
+| `ControlStarted(ControlStart)` | a request that takes control or starts a routine is about to be sent: the target's index, the item (`ControlItem`, a data identifier or a routine identifier), the returnControlToECU or stopRoutine request without its mask, and the mask bits the request takes |
+| `ControlSettled { target, item, outcome }` | how an attempt on an open item ended: settled (`SettledBy`: a positive answer, a listed NRC, the end of the session, or a start that was not taken), for the whole item or for the mask bits it names, or not returned (`NotReturned`: an NRC, no answer, or not sent) |
+
+`JournalState::open_controls()` folds them into the items not fully settled, in the order they were
+first started. A later start of an open item adds its mask bits and keeps the item's place; a
+settle that names mask bits leaves the other bits held; an item that was not returned stays open
+with the reason. `OpenControl::cleanup_request()` is the request followed by the bits still held.
+Both records may follow a terminal record, and they change no `RecoveryFacts` field, so the handover
+summary carries none of them. A commit is refused, and a file that holds such a record is corrupt,
+when a settle names no open item or a mask of another width, when a start changes the width of an
+open item's mask, or when a start has an empty request, an empty mask, or a mask on a routine. The
+runner does not commit these records.
+
 ## Outbox
 
 The `agent` library's `outbox` module keeps the events the server has not confirmed (design 5.3, ADR-478): one file per agent ID, `<state>/outbox/<agent-id>.outbox`, in the journal's frame format (length, CRC-32, payload). A header frame holds the format version, the agent ID, a protection field that is 0 and the floor, the number of the last event the file no longer holds; each event frame is its number followed by the exact text of the control frame that carries it, so a resend is byte-identical. `Outbox::open(mode, agent_id)` takes an exclusive lock on the sidecar `outbox.lock` of the directory (a second opener gets `InUse`), creates the file whole when it is missing, cuts a frame that a crash left unfinished (the last frame, also when it is complete but fails its checksum, as in the journal; a damaged length field or zeroed block followed by a whole event is not torn but `Corrupt`), syncs the file, then the rename (the directory on Unix, the final file on Windows; a failure fails the open), once before its frames count as pending, removes a stale temporary file, and leaves the files of other agent IDs alone with one warning that counts them. A file whose header names another agent ID, whose format version or protection is unknown, whose frame fails its checksum before the last one or whose numbers are not contiguous is `Corrupt`: it is not repaired, replaced or set aside, and the owner registers the agent again.

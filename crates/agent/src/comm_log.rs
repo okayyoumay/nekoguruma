@@ -1522,6 +1522,7 @@ pub(crate) fn error_outcome_name(error: &JobError) -> &'static str {
         JobError::Refused { .. } => "Refused",
         JobError::Cancelled => "Cancelled",
         JobError::ControlRefused { .. } => "ControlRefused",
+        JobError::ControlTimeLimit { .. } => "ControlTimeLimit",
         JobError::StartDeadlinePassed => "StartDeadlinePassed",
         JobError::SeveralTargets { .. } => "SeveralTargets",
         JobError::Journal(_) => "Journal",
@@ -8400,6 +8401,7 @@ pub(crate) mod tests {
             },
             JobError::Cancelled => JobError::Cancelled,
             JobError::ControlRefused { .. } => JobError::ControlRefused { pc: 7, did: 0x1100 },
+            JobError::ControlTimeLimit { .. } => JobError::ControlTimeLimit { pc: 7, did: 0x1100 },
             JobError::StartDeadlinePassed => JobError::StartDeadlinePassed,
             JobError::SeveralTargets { .. } => JobError::SeveralTargets { count: 2 },
             JobError::Journal(_) => {

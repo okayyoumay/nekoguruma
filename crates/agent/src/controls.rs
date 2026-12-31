@@ -6,8 +6,9 @@
 //! settles an entry when its return or stop is answered. The registry it keeps lives in the host
 //! ([`ProcedurePosition::controls`]), so it outlives a run that panics.
 //!
-//! [`clean_up`] sends the returnControlToECU or stopRoutine of every entry left when the run is
-//! over, before the job's link closes.
+//! [`return_expired`] sends the returnControlToECU of a control held past its time limit, and
+//! [`clean_up`] the returnControlToECU or stopRoutine of every entry left when the run is over,
+//! before the job's link closes.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -123,16 +124,21 @@ where
             }),
         };
         match action {
-            ControlAction::TakeControl { did, mask } => {
+            ControlAction::TakeControl {
+                did,
+                mask,
+                time_limit_millis,
+            } => {
                 // A mask that takes no bit takes nothing.
                 if mask.is_some_and(|mask| mask.iter().all(|&byte| byte == 0)) {
                     return send(self.host);
                 }
                 let item = ControlItem::IoControl { did };
-                self.take(item, mask.map(<[u8]>::to_vec), send)
+                let limit = Duration::from_millis(time_limit_millis.into());
+                self.take(item, mask.map(<[u8]>::to_vec), Some(limit), send)
             }
             ControlAction::StartRoutine { rid } => {
-                self.take(ControlItem::Routine { rid }, None, send)
+                self.take(ControlItem::Routine { rid }, None, None, send)
             }
             ControlAction::ReturnControl { did, mask } => {
                 self.give(ControlItem::IoControl { did }, mask, request, send)
@@ -158,11 +164,13 @@ where
     }
 
     /// Journals that `item` is about to be taken or started, sends, and undoes the start if the
-    /// request was refused or not sent.
+    /// request was refused or not sent. `limit` is the time the item may be held, counted from
+    /// before the send, unless the item is held already.
     fn take(
         &mut self,
         item: ControlItem,
         mask: Option<Vec<u8>>,
+        limit: Option<Duration>,
         send: impl FnOnce(&mut H) -> Result<Vec<u8>, HostError>,
     ) -> Result<Vec<u8>, HostError> {
         let target = self.host.target();
@@ -175,9 +183,14 @@ where
             request: self.give_back_request(target, item),
             mask,
         };
+        // Read before the request is sent, so the time the ECU holds the control is inside it.
+        let deadline = limit.and_then(|limit| Instant::now().checked_add(limit));
         if let Err(error) = self.commit_start(start) {
             self.stop = Some(Stop::Journal(error));
             return Err(HostError::ControlNotJournaled);
+        }
+        if let (Some(controls), Some(deadline)) = (self.host.controls(), deadline) {
+            controls.limit_until(target, item, deadline);
         }
         let response = send(self.host);
         let not_taken = match &response {
@@ -494,8 +507,84 @@ where
     }
 }
 
+/// Sends the returnControlToECU of every control whose time limit has passed, last started
+/// first, as [`clean_up`] sends it, and records how each ended (ADR-605 item 9). Gives the data
+/// identifier of the first of them, `None` when no limit has passed.
+///
+/// When this send loses the path to the VCI, this control and those not yet sent are left to the
+/// cleanup, which checks the vehicle's VIN on a new link first. Every other end is the
+/// control's last: [`clean_up`] does not send it again, so a refusal is not repeated.
+pub(crate) fn return_expired<H, S>(
+    host: &mut H,
+    limits: &JobLimits,
+    mut journal: Option<&mut Journal<S>>,
+    variant: Option<&EcuVariant<'_>>,
+) -> Option<u16>
+where
+    H: DiagHost<Error = HostError> + ProcedurePosition,
+    S: Store,
+{
+    let now = Instant::now();
+    let expired: Vec<OpenControl> = host
+        .controls()
+        .into_iter()
+        .flat_map(|controls| controls.entries())
+        .rev()
+        .filter(|open| open.expired(now))
+        .cloned()
+        .collect();
+    let did = expired.iter().find_map(|open| match open.item {
+        ControlItem::IoControl { did } => Some(did),
+        ControlItem::Routine { .. } => None,
+    })?;
+    for open in &expired {
+        let request = open.cleanup_request();
+        let response = send_repeating(host, limits, open.target, &request, &mut 0);
+        if matches!(&response, Some(Err(error)) if error.resend_class() == ResendClass::PathLost) {
+            host.path_lost();
+            break;
+        }
+        if let Some(controls) = host.controls() {
+            controls.mark_returned_at_deadline(open.target, open.item);
+        }
+        record_given_back(
+            host,
+            journal.as_deref_mut(),
+            variant,
+            open,
+            &request,
+            response,
+        );
+    }
+    Some(did)
+}
+
+/// Records what `response`, the end of `request`, shows about `open`; `None` when the request
+/// could not be sent.
+fn record_given_back<H: ProcedurePosition, S: Store>(
+    host: &mut H,
+    journal: Option<&mut Journal<S>>,
+    variant: Option<&EcuVariant<'_>>,
+    open: &OpenControl,
+    request: &[u8],
+    response: Option<Result<Vec<u8>, HostError>>,
+) {
+    let outcome = match response {
+        Some(response) => judge(
+            request,
+            &response,
+            &settling_nrcs(variant, open.item),
+            open.mask.clone(),
+        ),
+        None => Some(ControlOutcome::NotReturned(NotReturned::NotSent)),
+    };
+    // An unusable answer shows nothing, so the item stays as it is.
+    let outcome = outcome.unwrap_or(ControlOutcome::NotReturned(NotReturned::NoAnswer));
+    record(host, journal, open.target, open.item, &outcome);
+}
+
 /// Gives back every control and routine the host still holds, from the last started to the
-/// first (ADR-605 item 5). Each request is sent in whatever session and security state the ECU
+/// first (ADR-605 item 5), but for those [`return_expired`] already sent. Each request is sent in whatever session and security state the ECU
 /// is in, and repeated up to `max_primitive_repeats` times after the errors the run repeats a
 /// request safe to repeat for ([`resend_of`]).
 ///
@@ -534,7 +623,11 @@ pub(crate) fn clean_up<H, S>(
     let mut reachable = !lost_path
         || verified(program, host, identity, &never)
         || restore(program, host, limits, identity, &mut reopens);
-    for open in held.iter().rev() {
+    for open in held
+        .iter()
+        .rev()
+        .filter(|open| !open.returned_at_deadline())
+    {
         let request = open.cleanup_request();
         let response = if reachable {
             send(
@@ -550,23 +643,13 @@ pub(crate) fn clean_up<H, S>(
         } else {
             None
         };
-        let outcome = match response {
-            Some(response) => judge(
-                &request,
-                &response,
-                &settling_nrcs(variant.as_ref(), open.item),
-                open.mask.clone(),
-            ),
-            None => Some(ControlOutcome::NotReturned(NotReturned::NotSent)),
-        };
-        // An unusable answer shows nothing, so the item stays as it is.
-        let outcome = outcome.unwrap_or(ControlOutcome::NotReturned(NotReturned::NoAnswer));
-        record(
+        record_given_back(
             host,
             journal.as_deref_mut().map(JobJournal::journal_mut),
-            open.target,
-            open.item,
-            &outcome,
+            variant.as_ref(),
+            open,
+            &request,
+            response,
         );
     }
 }
@@ -590,29 +673,49 @@ fn send<H>(
 where
     H: DiagHost<Error = HostError> + RuntimeInputs + ProcedurePosition,
 {
-    let (&sid, payload) = request.split_first()?;
     let mut repeats = 0;
+    loop {
+        let response = send_repeating(host, limits, target, request, &mut repeats)?;
+        if !matches!(&response, Err(error) if error.resend_class() == ResendClass::PathLost) {
+            return Some(response);
+        }
+        host.path_lost();
+        if !restore(program, host, limits, identity, reopens) {
+            *reachable = false;
+            return Some(response);
+        }
+    }
+}
+
+/// Sends `request` as a cleanup request on the link there is, repeating it after the errors the
+/// run repeats a request safe to repeat for, up to the repeat limit counted in `repeats`. A
+/// lost path is the caller's. `None` for an empty request.
+fn send_repeating<H>(
+    host: &mut H,
+    limits: &JobLimits,
+    target: u8,
+    request: &[u8],
+    repeats: &mut u8,
+) -> Option<Result<Vec<u8>, HostError>>
+where
+    H: DiagHost<Error = HostError> + ProcedurePosition,
+{
+    let (&sid, payload) = request.split_first()?;
     loop {
         host.select_target(target);
         host.own_reads(Some(OwnRead::Cleanup));
         let response = host.service_request(sid.into(), payload);
         host.own_reads(None);
-        let Err(error) = &response else {
-            return Some(response);
-        };
-        if error.resend_class() == ResendClass::PathLost {
-            host.path_lost();
-            if !restore(program, host, limits, identity, reopens) {
-                *reachable = false;
-                return Some(response);
+        match &response {
+            Err(error)
+                if error.resend_class() != ResendClass::PathLost
+                    && matches!(resend_of(error), Resend::Unsent | Resend::IfSafe)
+                    && *repeats < limits.max_primitive_repeats =>
+            {
+                *repeats += 1;
+                std::thread::sleep(limits.wait_poll);
             }
-        } else if matches!(resend_of(error), Resend::Unsent | Resend::IfSafe)
-            && repeats < limits.max_primitive_repeats
-        {
-            repeats += 1;
-            std::thread::sleep(limits.wait_poll);
-        } else {
-            return Some(response);
+            _ => return Some(response),
         }
     }
 }

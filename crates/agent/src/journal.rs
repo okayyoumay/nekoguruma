@@ -178,6 +178,8 @@ pub enum RunStop {
     /// services, or does not fit the parameters of the service it looks like, so it was not sent
     /// (ADR-605 item 2). Appended last: the variant index is part of the encoding.
     ControlRefused { did: u16 },
+    /// The run held control of `did` past its time limit (ADR-605 item 9). Appended last.
+    ControlTimeLimit { did: u16 },
 }
 
 /// A run's stop, as journaled (ADR-288).
@@ -611,6 +613,12 @@ pub struct OpenControl {
     pub not_returned: Option<NotReturned>,
     /// What [`SettledBy::NotTaken`] goes back to: set by a start, cleared by any outcome.
     undo: Option<Undo>,
+    /// When the run may hold the control no longer, by the agent's monotonic clock. Kept only
+    /// in the run's registry ([`OpenControls::limit_until`]): the journal holds no time.
+    deadline: Option<tokio::time::Instant>,
+    /// The return the run sent at the deadline got its end, so the cleanup does not send it
+    /// again.
+    returned_at_deadline: bool,
 }
 
 /// The item as it was before its newest start.
@@ -626,6 +634,17 @@ enum Undo {
 }
 
 impl OpenControl {
+    /// Whether the time limit of the control has passed at `now`.
+    pub(crate) fn expired(&self, now: tokio::time::Instant) -> bool {
+        self.deadline.is_some_and(|deadline| deadline <= now)
+    }
+
+    /// Whether the run already sent the return of this control at its time limit and recorded
+    /// how that ended.
+    pub(crate) fn returned_at_deadline(&self) -> bool {
+        self.returned_at_deadline
+    }
+
     /// The request that gives back everything still held: `request`, then the mask.
     pub fn cleanup_request(&self) -> Vec<u8> {
         let mask = self.mask.as_deref().unwrap_or_default();
@@ -1465,6 +1484,26 @@ impl OpenControls {
             .position(|open| open.target == target && open.item == item)
     }
 
+    /// Limits the time the item is held to `deadline`. An item that has a deadline keeps it,
+    /// so a later take does not extend the first one's.
+    pub(crate) fn limit_until(
+        &mut self,
+        target: u8,
+        item: ControlItem,
+        deadline: tokio::time::Instant,
+    ) {
+        if let Some(index) = self.position(target, item) {
+            self.0[index].deadline.get_or_insert(deadline);
+        }
+    }
+
+    /// Records that the run sent the item's return at its deadline.
+    pub(crate) fn mark_returned_at_deadline(&mut self, target: u8, item: ControlItem) {
+        if let Some(index) = self.position(target, item) {
+            self.0[index].returned_at_deadline = true;
+        }
+    }
+
     /// Whether `start` fits the items held.
     pub(crate) fn check_start(&self, start: &ControlStart) -> Result<(), &'static str> {
         if usize::from(start.target) >= diag_ir::MAX_TARGETS {
@@ -1547,6 +1586,8 @@ impl OpenControls {
                 mask: start.mask,
                 not_returned: None,
                 undo: Some(Undo::Remove),
+                deadline: None,
+                returned_at_deadline: false,
             }),
         }
     }
@@ -4505,6 +4546,14 @@ mod tests {
         };
         // The record's index, the position's two varints, then the reason.
         assert_eq!(encoded(RunStop::StepLimit), [14, 0, 0, 0]);
+        assert_eq!(
+            encoded(RunStop::ControlRefused { did: 1 }),
+            [14, 0, 0, 2, 1]
+        );
+        assert_eq!(
+            encoded(RunStop::ControlTimeLimit { did: 1 }),
+            [14, 0, 0, 3, 1]
+        );
         for (index, error) in errors.into_iter().enumerate() {
             let bytes = encoded(RunStop::Vm(error.clone()));
             assert_eq!(

@@ -308,6 +308,10 @@ pub enum JobError {
         "instruction {pc} is refused: control of DID 0x{did:04X} that no declared service takes"
     )]
     ControlRefused { pc: u32, did: u16 },
+    /// The run held control of `did` past its service's time limit: the control was returned,
+    /// or left to the cleanup, and the run stopped before the instruction (ADR-605 item 9).
+    #[error("instruction {pc} is not run: control of DID 0x{did:04X} reached its time limit")]
+    ControlTimeLimit { pc: u32, did: u16 },
     /// The job's start deadline passed before its first step (design 5.3): nothing was sent.
     #[error("the job's start deadline passed before it began")]
     StartDeadlinePassed,
@@ -523,6 +527,10 @@ pub(crate) fn stopped_error(stopped: &StoppedRun) -> JobError {
             source: source.clone(),
         },
         RunStop::ControlRefused { did } => JobError::ControlRefused {
+            pc: stopped.at.pc,
+            did: *did,
+        },
+        RunStop::ControlTimeLimit { did } => JobError::ControlTimeLimit {
             pc: stopped.at.pc,
             did: *did,
         },
@@ -2663,6 +2671,34 @@ where
             };
             let error = JobError::StepLimit(vm.state.steps);
             return Err(stop_run(journal, at, RunStop::StepLimit, error));
+        }
+        // A control held past its time limit ends the run, at an instruction boundary or at a
+        // poll of a wait, inside a section too (ADR-605 item 9).
+        if let Some(did) = controls::return_expired(
+            host,
+            &limits,
+            journal.as_deref_mut().map(JobJournal::journal_mut),
+            variant.as_ref(),
+        ) {
+            let at = StepRef {
+                pc: vm.state.pc,
+                steps: vm.state.steps,
+            };
+            let error = withdraw_unsent(
+                journal.as_deref_mut(),
+                unsent.take(),
+                JobError::ControlTimeLimit { pc: at.pc, did },
+            );
+            // A marker that could not be withdrawn is the run's error instead.
+            if !matches!(error, JobError::ControlTimeLimit { .. }) {
+                return Err(error);
+            }
+            return Err(stop_run(
+                journal,
+                at,
+                RunStop::ControlTimeLimit { did },
+                error,
+            ));
         }
         if std::mem::take(&mut arrived)
             && let Some(journal) = journal.as_deref_mut()

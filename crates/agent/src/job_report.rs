@@ -53,6 +53,10 @@ pub enum JournalStanding {
     /// The journal holds IO controls or routines that are not settled: a resume would give them
     /// back and run nothing else (ADR-605 item 8).
     CleanUp,
+    /// A cleanup pass gave everything back and the journal holds no verdict (ADR-606): the
+    /// program never runs again. An actuator test ends [`interrupted_outputs_returned`], which the
+    /// intake knows by the job's kind; any other job as [`Self::settled_state`] says.
+    GivenBack,
     /// A resume would end in on-site intervention for this reason, which includes a journal
     /// that is missing where one is due and one that cannot be read back.
     OnSite {
@@ -121,6 +125,7 @@ impl JournalStanding {
                 Self::Decided(JournalVerdict::Completed { vm_state })
             }
             RestartDecision::CleanUp => Self::CleanUp,
+            RestartDecision::GivenBack => Self::GivenBack,
         }
     }
 
@@ -135,6 +140,7 @@ impl JournalStanding {
             Ok(state) => match decided(state) {
                 // A terminal decision is never resumable, so no flash plan is asked about.
                 Some(decision) => Some(Self::of_decision(decision, false)),
+                None if state.cleanup_passes() > 0 => Some(Self::GivenBack),
                 None => (!state.holds_progress()).then_some(Self::Clean),
             },
             Err(JournalError::NotFound | JournalError::InvalidJobId(_)) => Some(Self::Clean),
@@ -151,6 +157,7 @@ impl JournalStanding {
         match self {
             Self::Decided(verdict) => Some(verdict_state(verdict)),
             Self::OnSite { reason, .. } => Some(on_site(reason)),
+            Self::GivenBack => Some(on_site(&OnSiteReason::InterruptedHoldingControls)),
             Self::Clean | Self::Resumable { .. } | Self::CleanUp => None,
         }
     }
@@ -302,7 +309,8 @@ pub fn outcome<T>(
         }
         // Only a journal fault reaches here: the decision may not be durable, so the resume
         // reports what the journal then holds.
-        JournalStanding::Decided(_) => return JobOutcome::Open,
+        // The next dequeue ends a job whose cleanup pass gave everything back.
+        JournalStanding::Decided(_) | JournalStanding::GivenBack => return JobOutcome::Open,
         JournalStanding::Clean => {}
     }
     // A refusal or failure that precedes everything the run sends is a precondition failure on a

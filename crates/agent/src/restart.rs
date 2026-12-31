@@ -89,6 +89,9 @@ pub enum RestartDecision {
     /// The journal shows IO controls or routines that are not settled: only the cleanup runs,
     /// whatever else the journal holds (ADR-605 item 8, ADR-606).
     CleanUp,
+    /// A cleanup pass gave back everything the job held and the journal holds no verdict: the job
+    /// is over (ADR-606).
+    GivenBack,
 }
 
 /// What a restart starts from.
@@ -447,13 +450,20 @@ pub(crate) fn decided(state: &JournalState) -> Option<RestartDecision> {
 /// Decides how the job of `program` goes on, from its journal as `Journal::read` (or
 /// `Journal::open`) gave it. A journal that reads and holds an IO control or routine not yet
 /// settled is [`RestartDecision::CleanUp`], whatever else it holds (ADR-605 item 8); any other
-/// journal is judged by [`classify_run`].
+/// journal on which a cleanup pass began, with nothing left open and no verdict, is
+/// [`RestartDecision::GivenBack`] (ADR-606); any other is judged by [`classify_run`].
 pub fn classify(
     program: &Program,
     journal: Result<&JournalState, &JournalError>,
 ) -> RestartDecision {
-    if journal.is_ok_and(|state| !state.open_controls().is_empty()) {
-        return RestartDecision::CleanUp;
+    if let Ok(state) = journal {
+        if !state.open_controls().is_empty() {
+            return RestartDecision::CleanUp;
+        }
+        // After a cleanup pass the program never runs again (ADR-606).
+        if state.cleanup_passes() > 0 && decided(state).is_none() {
+            return RestartDecision::GivenBack;
+        }
     }
     classify_run(program, journal)
 }

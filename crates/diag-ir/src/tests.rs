@@ -3115,23 +3115,20 @@ fn reachability_is_linear_in_the_code() {
     assert!(reached.iter().all(|reached| *reached));
 }
 
-/// The counts of the plain procedure's resumes and of the cleanup passes live under reserved
-/// stages (ADR-335 item 6, ADR-606).
+/// The plain procedure's resume count lives under a reserved stage (ADR-335 item 6).
 #[test]
-fn a_plan_cannot_use_a_reserved_stage() {
-    for stage in [PLAIN_PROCEDURE_STAGE, crate::CONTROL_CLEANUP_STAGE] {
-        let mut program = recovery_program();
-        assert_eq!(program.validate(), Ok(()));
-        let flash_session = program.flash[0].flash_session;
-        program.flash[0].stage = stage;
-        assert_eq!(
-            program.validate(),
-            Err(ProgramError::ReservedStage {
-                flash_session,
-                stage
-            })
-        );
-    }
+fn a_plan_cannot_use_the_reserved_stage() {
+    let mut program = recovery_program();
+    assert_eq!(program.validate(), Ok(()));
+    let flash_session = program.flash[0].flash_session;
+    program.flash[0].stage = PLAIN_PROCEDURE_STAGE;
+    assert_eq!(
+        program.validate(),
+        Err(ProgramError::ReservedStage {
+            flash_session,
+            stage: PLAIN_PROCEDURE_STAGE
+        })
+    );
 }
 
 #[test]

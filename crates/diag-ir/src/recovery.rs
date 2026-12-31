@@ -389,7 +389,7 @@ pub enum ProgramError {
     )]
     TooManyFlashRecoveries { count: usize },
     #[error(
-        "flash session {flash_session}: stage {stage} is reserved for a resume count the agent keeps"
+        "flash session {flash_session}: stage {stage} is reserved for the plain procedure's resume count"
     )]
     ReservedStage { flash_session: u32, stage: u32 },
     #[error("the program lists {count} targets, more than {MAX_TARGETS} (ADR-325 item 1)")]
@@ -504,10 +504,6 @@ impl ProgramError {
 /// ranges outside every plan (ADR-335 item 6). No recovery plan may use it
 /// ([`ProgramError::ReservedStage`]).
 pub const PLAIN_PROCEDURE_STAGE: u32 = u32::MAX;
-
-/// The stage id the agent's journal keeps the count of the cleanup-only passes after a restart
-/// under (ADR-606). No recovery plan may use it ([`ProgramError::ReservedStage`]).
-pub const CONTROL_CLEANUP_STAGE: u32 = u32::MAX - 1;
 
 /// The most recovery plans a program may declare. Each plan's checks pass over the whole code
 /// once, so the cap keeps loading linear in the code's length; a procedure has one plan per
@@ -668,7 +664,7 @@ impl Program {
         }
         let target_count = self.target_count();
         for (index, plan) in self.flash.iter().enumerate() {
-            if matches!(plan.stage, PLAIN_PROCEDURE_STAGE | CONTROL_CLEANUP_STAGE) {
+            if plan.stage == PLAIN_PROCEDURE_STAGE {
                 return Err(ProgramError::ReservedStage {
                     flash_session: plan.flash_session,
                     stage: plan.stage,

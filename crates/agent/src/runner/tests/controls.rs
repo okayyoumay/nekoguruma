@@ -8,7 +8,7 @@ use vci_service_interface::event_notification::EventData;
 use super::*;
 use crate::controls::CleanupDeadline;
 use crate::inputs::ServiceSources;
-use crate::journal::{NotReturned, OpenControl, StageId, Vin};
+use crate::journal::{NotReturned, OpenControl, Vin};
 
 /// A simulated ECU behind a fake worker, with what it saw.
 pub(super) struct Sim {
@@ -1187,13 +1187,15 @@ async fn a_restart_gives_back_what_a_killed_job_held_and_runs_nothing_else_of_it
         killed.wire.assert_nothing_held();
         assert!(ran.open.is_empty(), "{:?}", ran.open);
         killed.assert_sent_only(&[&STOP_PURGE, &[0x2F, 0x11, 0x00, 0x00, 0xC0]]);
-        assert_eq!(
-            killed
-                .state()
-                .facts
-                .resume_count(StageId(diag_ir::CONTROL_CLEANUP_STAGE)),
-            1
-        );
+        assert_eq!(killed.state().cleanup_passes(), 1);
+
+        // The agent dies before it records the end: the next restart reports the same end and
+        // runs nothing of the procedure.
+        let sent = killed.wire.requests().len();
+        let again = killed.restart(&body).await;
+        assert_eq!(format!("{:?}", again.result), format!("{:?}", ran.result));
+        assert_eq!(killed.wire.requests().len(), sent);
+        assert_eq!(killed.state().cleanup_passes(), 1);
     }
 }
 
@@ -1224,6 +1226,11 @@ async fn a_return_refused_or_unanswered_at_a_restart_is_sent_once_and_ends_on_si
             assert_eq!(killed.wire.sent(refused).len(), 1, "{why:?}");
             assert_eq!(ran.open.len(), 1, "{:?}", ran.open);
             assert_eq!(ran.open[0].not_returned, Some(why));
+
+            // A further restart is a further pass, which sends what is still open once more.
+            killed.restart(&body).await;
+            assert_eq!(killed.wire.sent(refused).len(), 2, "{why:?}");
+            assert_eq!(killed.state().cleanup_passes(), 2);
         }
     }
 }
@@ -1282,6 +1289,28 @@ async fn a_restart_past_the_resume_limit_sends_nothing_and_ends_on_site() {
     };
     let ran = killed.restart_with(&body, limits, &killed.vin).await;
     assert!(on_site(&ran.result), "{:?}", ran.result);
+    assert!(killed.wire.requests().is_empty());
+    assert_eq!(ran.open.len(), 2);
+}
+
+/// A resume that is refused for the job's own data cannot give back what is held, and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_refused_for_another_target_vin_ends_as_not_returned() {
+    let body = holding(ACTUATOR);
+    let killed = killed_at(&body, &READ_VIN).await;
+    let ran = killed
+        .restart_with(&body, after_loss_limits(), "NGRMKSA10VK999999")
+        .await;
+    assert!(
+        matches!(
+            ran.result,
+            Err(JobError::OnSiteInterventionRequired(
+                OnSiteReason::ControlsNotReturned
+            ))
+        ),
+        "{:?}",
+        ran.result
+    );
     assert!(killed.wire.requests().is_empty());
     assert_eq!(ran.open.len(), 2);
 }

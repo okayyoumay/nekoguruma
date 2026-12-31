@@ -564,13 +564,26 @@ fn verdict_result(decision: RestartDecision) -> Option<Result<VmState, JobError>
     }
 }
 
-/// The result of a journaled job that is over and holds nothing: its verdict. `None` while
-/// something is held, which a cleanup pass gives back first (ADR-605 item 8).
-fn settled_verdict(state: &JournalState) -> Option<Result<VmState, JobError>> {
+/// The result of a journaled job that is over and holds nothing: its verdict, or, after a
+/// cleanup pass and without one, [`given_back_error`]. `None` while something is held, which a
+/// cleanup pass gives back first (ADR-605 item 8), and for a job that may still run.
+fn settled_result(program: &Program, state: &JournalState) -> Option<Result<VmState, JobError>> {
     if !state.open_controls().is_empty() {
         return None;
     }
-    restart::decided(state).and_then(verdict_result)
+    restart::decided(state)
+        .and_then(verdict_result)
+        .or_else(|| (state.cleanup_passes() > 0).then(|| Err(given_back_error(program))))
+}
+
+/// What a job ends with whose cleanup pass gave everything back and whose journal holds no
+/// verdict (ADR-605 item 6, ADR-606).
+fn given_back_error(program: &Program) -> JobError {
+    if program.actuator_test {
+        JobError::ActuatorTestInterrupted
+    } else {
+        JobError::OnSiteInterventionRequired(OnSiteReason::InterruptedHoldingControls)
+    }
 }
 
 /// `error`, a run's stop at `at` for `reason`, as the run returns it: journaled first, as the
@@ -1042,8 +1055,8 @@ pub async fn run_program_journaled<W: WorkerSource>(
 ///   (`UnsafeContinuation`), and a journal with no usable end state in the same error
 ///   (`MissingPlanEndState`), both with nothing sent after the verification;
 /// - a journal that holds an open control entry, whatever else it holds: nothing of the program
-///   runs. The pass counts a resume under its own stage (at the limit nothing is sent and the
-///   job ends [`JobError::OnSiteInterventionRequired`], `ControlsNotReturned`), journals an
+///   runs, then or in any later resume. The journal counts the pass apart from every stage's
+///   resumes (at the limit nothing is sent and the job ends [`JobError::OnSiteInterventionRequired`], `ControlsNotReturned`), journals an
 ///   interrupted uninterruptible section, reads the VIN through
 ///   `restart::check_procedure_identity` (which takes the per-vehicle lock; a vehicle not shown
 ///   to be the job's ends `ControlsNotReturned`) and sends each open entry's cleanup request
@@ -1461,9 +1474,9 @@ fn run_job<C: WorkerApi>(
                 return Err(JobError::Journal(JournalError::InUse));
             }
             if let Ok(opened) = &opened
-                && let Some(verdict) = settled_verdict(opened.state())
+                && let Some(result) = settled_result(program, opened.state())
             {
-                return verdict;
+                return result;
             }
             Some(opened)
         }
@@ -2148,26 +2161,38 @@ where
     // reported before the comparisons below, which would otherwise ask for on-site
     // intervention.
     if let Ok(journal) = &opened
-        && let Some(verdict) = settled_verdict(journal.state())
+        && let Some(result) = settled_result(program, journal.state())
     {
-        return verdict.map(Restarted::Finished);
+        return result.map(Restarted::Finished);
     }
+    // What is still held cannot be given back where the resume is refused for the job's own
+    // data: that is the end it reports (ADR-605 item 6).
+    let holds = opened
+        .as_ref()
+        .is_ok_and(|journal| !journal.state().open_controls().is_empty());
+    let refused = |reason| {
+        JobError::OnSiteInterventionRequired(if holds {
+            tracing::warn!(
+                reason = crate::job_report::on_site_text(&reason),
+                "what the job holds is not given back"
+            );
+            OnSiteReason::ControlsNotReturned
+        } else {
+            reason
+        })
+    };
     // A resume names the VIN the job's first run recorded, or the job's own data changed
     // (ADR-261): nothing is sent and no resume is counted.
     if let Ok(journal) = &opened
         && journal.state().facts.target_vin.as_ref() != vin
     {
-        return Err(JobError::OnSiteInterventionRequired(
-            OnSiteReason::TargetVinDiffers,
-        ));
+        return Err(refused(OnSiteReason::TargetVinDiffers));
     }
     // The same for the software version the job intends to write (ADR-268).
     if let Ok(journal) = &opened
         && journal.state().facts.intended_software_version.as_deref() != intended_software_version
     {
-        return Err(JobError::OnSiteInterventionRequired(
-            OnSiteReason::IntendedVersionDiffers,
-        ));
+        return Err(refused(OnSiteReason::IntendedVersionDiffers));
     }
     // And for what the job is (ADR-485): the journal names the document or the program the first
     // run was created with, and a resume handed another one, or a journal that names none, is
@@ -2177,9 +2202,7 @@ where
     if let Ok(journal) = &opened
         && journal.state().job_content.as_ref() != Some(content)
     {
-        return Err(JobError::OnSiteInterventionRequired(
-            OnSiteReason::JobContentDiffers,
-        ));
+        return Err(refused(OnSiteReason::JobContentDiffers));
     }
     let decision = restart::classify(program, opened.as_ref().map(Journal::state));
     // And for the flash artifact (ADR-344), on a journal the classification would go on from:
@@ -2220,6 +2243,8 @@ where
             cleanup_after_restart(program, host, limits, cancelled, opened?, &sources, guards)
                 .map(Restarted::Finished)
         }
+        // Reached only without an opened journal: `settled_result` answers it above.
+        RestartDecision::GivenBack => Err(given_back_error(program)),
         RestartDecision::PlainStart => match opened {
             Ok(mut journal) => {
                 // A plain start on an existing journal counts as a resume of the plain
@@ -2422,16 +2447,13 @@ where
         tracing::warn!(error = %why.log_text(), "what the job holds is not given back");
         JobError::OnSiteInterventionRequired(OnSiteReason::ControlsNotReturned)
     };
-    count_resume(
-        &mut journal,
-        diag_ir::CONTROL_CLEANUP_STAGE,
-        limits,
-        cancelled,
-    )
-    .map_err(|error| match error {
-        JobError::OnSiteInterventionRequired(_) => not_returned(&error),
-        other => other,
+    within_resume_limit(journal.state().cleanup_passes(), limits, cancelled).map_err(|error| {
+        match error {
+            JobError::OnSiteInterventionRequired(_) => not_returned(&error),
+            other => other,
+        }
     })?;
+    journal.commit_cleanup_pass()?;
     if interrupted {
         tracing::warn!("the run was interrupted in a section that may not be interrupted");
         journal.commit_section_interrupted()?;
@@ -2458,13 +2480,9 @@ where
     if let Some(controls) = host.controls() {
         *controls = OpenControls::of(journal.state().open_controls());
     }
-    match verdict.and_then(verdict_result) {
-        Some(result) => result,
-        None if program.actuator_test => Err(JobError::ActuatorTestInterrupted),
-        None => Err(JobError::OnSiteInterventionRequired(
-            OnSiteReason::InterruptedHoldingControls,
-        )),
-    }
+    verdict
+        .and_then(verdict_result)
+        .unwrap_or_else(|| Err(given_back_error(program)))
 }
 
 /// The program after a read-back verification passed (ADR-271 items 3 to 5): it runs from the
@@ -2566,20 +2584,20 @@ fn count_procedure_resume<S: Store>(
     limits: JobLimits,
     cancelled: &AtomicBool,
 ) -> Result<(), JobError> {
-    count_resume(journal, diag_ir::PLAIN_PROCEDURE_STAGE, limits, cancelled)
+    let stage = crate::journal::StageId(diag_ir::PLAIN_PROCEDURE_STAGE);
+    within_resume_limit(journal.state().facts.resume_count(stage), limits, cancelled)?;
+    journal.commit_resume(stage, None)?;
+    Ok(())
 }
 
-/// Counts a resume of the reserved `stage`: a stage already resumed
-/// `limits.max_procedure_resumes` times ends in `ProcedureResumeLimitReached`, then a cancel
-/// ends the job, then the resume record is committed.
-fn count_resume<S: Store>(
-    journal: &mut Journal<S>,
-    stage: u32,
+/// Whether another resume may be counted after `resumes` of them: at
+/// `limits.max_procedure_resumes` it is `ProcedureResumeLimitReached`, then a cancel ends the
+/// job.
+fn within_resume_limit(
+    resumes: u16,
     limits: JobLimits,
     cancelled: &AtomicBool,
 ) -> Result<(), JobError> {
-    let stage = crate::journal::StageId(stage);
-    let resumes = journal.state().facts.resume_count(stage);
     if resumes >= limits.max_procedure_resumes {
         return Err(JobError::OnSiteInterventionRequired(
             OnSiteReason::ProcedureResumeLimitReached {
@@ -2591,7 +2609,6 @@ fn count_resume<S: Store>(
     if cancelled.load(Ordering::Relaxed) {
         return Err(JobError::Cancelled);
     }
-    journal.commit_resume(stage, None)?;
     Ok(())
 }
 

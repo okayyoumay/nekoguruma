@@ -440,6 +440,34 @@ async fn a_completed_journal_with_nothing_open_ends_completed_with_its_result() 
     rig.assert_nothing_started();
 }
 
+/// An actuator test whose cleanup gave everything back before the agent died ends as that
+/// cleanup would have, with nothing started.
+#[tokio::test(start_paused = true)]
+async fn an_actuator_test_cleaned_up_before_the_agent_died_says_its_outputs_were_returned() {
+    let rig = Rig::holding_jobs(|held| {
+        held.holding(1, |journal| {
+            journal.commit_cleanup_pass().unwrap();
+            journal
+                .commit_control_settled(
+                    0,
+                    ControlItem::IoControl { did: 0x1100 },
+                    ControlOutcome::Settled {
+                        by: SettledBy::Answer,
+                        mask: None,
+                    },
+                )
+                .unwrap();
+        });
+        vec![held.record(&actuator_test(1))]
+    });
+    assert_eq!(
+        rig.ended(1).await,
+        state("failed", Some("interruptedOutputsReturned"))
+    );
+    assert!(rig.last_detail(1).await.contains("were returned"));
+    rig.assert_nothing_started();
+}
+
 /// The cancel of a job whose run is only its cleanup reaches neither the run nor its first step.
 #[tokio::test(start_paused = true)]
 async fn a_cancel_does_not_stop_a_cleanup_after_a_restart() {
@@ -451,9 +479,10 @@ async fn a_cancel_does_not_stop_a_cleanup_after_a_restart() {
     let lock_cancel = Arc::clone(&watched.lock_cancel);
     let intake = intake_over(&rig, &worker);
     rig.ledger.record(&job_id(1), 1, b"envelope").unwrap();
+    // The cancel is in before the run is watched, when a run that it stops would have its flags
+    // set before it is spawned.
+    intake.cancel(&job_id(1));
     let run = async move {
-        intake.cancel(&job_id(1));
-        tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(first_step(), Begin::Go);
         assert!(!job_cancel.load(Ordering::SeqCst));
         assert!(!lock_cancel.load(Ordering::SeqCst));

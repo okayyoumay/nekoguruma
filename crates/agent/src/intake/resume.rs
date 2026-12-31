@@ -274,6 +274,9 @@ impl<S: WorkerSupply> Worker<S> {
         if named.kind == JobKind::ActuatorTest && probe.begun {
             match &probe.standing {
                 Some(JournalStanding::Decided(_) | JournalStanding::CleanUp) => {}
+                Some(JournalStanding::GivenBack) => {
+                    return Ending::state(job_report::interrupted_outputs_returned());
+                }
                 Some(JournalStanding::OnSite { reason, .. }) => {
                     tracing::warn!(
                         reason = job_report::on_site_text(reason),

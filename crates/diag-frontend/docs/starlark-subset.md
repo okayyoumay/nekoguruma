@@ -832,8 +832,7 @@ and `Program.flash`.
   the `def` with one. `session` must name a `FlashSession` of the target the call
   addresses (`STAR_UNKNOWN_FLASH_SESSION`). `maxResumes` is an integer from 1 to 65535
   (`STAR_ARGUMENT_OUT_OF_RANGE`) and defaults to 3. The plan's stage is the session id; the
-  two largest ids are refused because they are the reserved ids of a plain procedure's and a
-  cleanup pass's resume counts. `@flashPlan`,
+  maximum id is refused because it is the reserved id of a plain procedure. `@flashPlan`,
   `@erase` and `@recoveryRequired` follow the placement rules of 4.5 for a `def` and of 4.6 for a
   statement: alone at the start of a line, directly before what they annotate, with only comments
   and blank lines between; a misplaced one is `STAR_BAD_ANNOTATION`.

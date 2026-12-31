@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-31
 **Status:** Accepted
-**Affects:** design 5.5, 5.6, 8.2.5; `crates/agent` (`restart`, `runner`, `controls`, `journal`, `job_report`, `intake`), `crates/diag-ir` (a reserved stage), `crates/diag-frontend` (the reserved stage in `@flashPlan`); refines ADR-605 item 6, revises ADR-576 item 2
+**Affects:** design 5.5, 5.6, 8.2.5; `crates/agent` (`restart`, `runner`, `controls`, `journal`, `job_report`, `intake`); refines ADR-605 item 6, revises ADR-576 item 2
 
 ## Context
 
@@ -28,15 +28,25 @@ take is journaled before it is sent, so a journal with no open entry shows that 
 3. **How the pass is classified and counted.** A journal that reads and holds an open entry is
    classified as a cleanup, whatever else it holds: never a plain start, a resume or the
    verdict alone. A live run still judges a failed request by what its own program would allow.
-   The pass counts a resume under a reserved stage of its own, `u32::MAX - 1`, which no flash
-   plan may use, within `max_procedure_resumes`; at the limit nothing is sent and the job ends
-   on site. An interruption inside a section that may not be interrupted is journaled. The pass
-   then reads the VIN, which takes the per-vehicle lock; a vehicle that cannot be shown to be the
-   job's gets nothing else and the job ends on site, with no identity abort journaled, so the
-   journal's verdict stays as it was. Each open entry's cleanup request is sent once: no repeat
-   after a missing answer, and no resend on a new link after a lost path, although the link is
-   still reopened for the entries not yet sent.
-4. **An operator's cancel does not stop a cleanup pass.** It only gives back, and ending the job
+   A resume that is refused for the job's own data (another VIN, intended version or content)
+   cannot give anything back, so it ends on site with `ControlsNotReturned` and sends nothing.
+   The pass commits a record of its own, `CleanupPass`, which counts the passes apart from every
+   flash stage's resume count, so no value of the IR's stage space is taken; at
+   `max_procedure_resumes` passes nothing is sent and the job ends on site. An interruption
+   inside a section that may not be interrupted is journaled. The pass then reads the VIN, which
+   takes the per-vehicle lock; a vehicle that cannot be shown to be the job's gets nothing else
+   and the job ends on site, with no identity abort journaled, so the journal's verdict stays as
+   it was.
+4. **"Sent once" means once per pass** (ADR-605 item 8 describes one pass). Within a pass each
+   open entry's cleanup request is sent once: no repeat after a missing answer, and no resend on
+   a new link after a lost path, although the link is still reopened for the entries not yet
+   sent. A later pass, after a further restart, sends what is still open again, within the limit
+   of item 3.
+5. **Once a pass has begun the program never runs again.** With nothing open and no verdict, a
+   later restart ends the job as the pass would have: an actuator test `failed` with
+   `interruptedOutputsReturned`, any other job `needsOnSiteRecovery` with
+   `InterruptedHoldingControls`. With entries open it runs another pass.
+6. **An operator's cancel does not stop a cleanup pass.** It only gives back, and ending the job
    `cancelled` would say nothing of what the vehicle still holds.
 
 Rejected: reading completion from the last checkpoint's position, which does not say that the
@@ -51,6 +61,11 @@ item 8's single send.
 - A run that completed with nothing held journals no completion, so a restart before its end is
   recorded handles it as before.
 - A job interrupted by an operator's cancel has no journaled verdict, and ends as interrupted.
-- The journal gains two record kinds, appended after the existing ones; an agent that does not
+- The journal gains three record kinds, appended after the existing ones; an agent that does not
   know them cannot read a journal that holds them, and ends that job on site.
+- `CleanupPass` and `SectionInterrupted` may follow a procedure failure, an identity abort or a
+  run's stop, which amends the rule of ADR-280, ADR-286 and ADR-288 that no record follows one.
+- The design's identification guard (8.9.1), which ADR-605 item 8 names, is not implemented in
+  the agent for any restart, so the pass makes the VIN check and takes the lock only. The guard
+  applies to the pass once the agent has it.
 - A journal written before the agent recorded what a job takes shows nothing held.

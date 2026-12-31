@@ -141,14 +141,16 @@ pub struct RecoveryFacts {
     /// journal written before that decision.
     pub artifact_sha256: Option<[u8; 32]>,
     /// The procedure ended itself as failed (`Op::Fail`, ADR-280). Terminal: no record follows
-    /// it except the control records, and a restart does not resume the job.
+    /// it except the control records and a cleanup pass's records, and a restart does not resume
+    /// the job.
     pub procedure_failed: Option<ProcedureFailure>,
     /// The restart ended itself on an identity check that failed (ADR-286). Terminal like
-    /// `procedure_failed`: only control records follow it, and a restart does not resume the job.
+    /// `procedure_failed`: only control and cleanup-pass records follow it, and a restart does not
+    /// resume the job.
     pub identity_mismatch: Option<IdentityKind>,
     /// A run stopped on the step limit or on an instruction the VM refused (ADR-288). Terminal
-    /// like `procedure_failed`: only control records follow it, and a restart does not resume
-    /// the job.
+    /// like `procedure_failed`: only control and cleanup-pass records follow it, and a restart
+    /// does not resume the job.
     pub run_stopped: Option<StoppedRun>,
     /// The first request journaled before a primitive outside the plans that is not safe to
     /// repeat (ADR-335 item 2). `None` when the job sent none.
@@ -254,12 +256,10 @@ impl RecoveryFacts {
         }
         // The cleanup pass after a restart counts itself also after a verdict (ADR-606). It is
         // no resume of the program, so no transfer is marked interrupted by it.
-        if let Record::Resume { stage, count, .. } = record
-            && stage.0 == diag_ir::CONTROL_CLEANUP_STAGE
-        {
-            return self.count_resume(*stage, *count);
-        }
-        if matches!(record, Record::SectionInterrupted) {
+        if matches!(
+            record,
+            Record::CleanupPass { .. } | Record::SectionInterrupted
+        ) {
             return Ok(());
         }
         // A declared failure ends the job (ADR-280), and so does an identity abort (ADR-286).
@@ -305,7 +305,8 @@ impl RecoveryFacts {
             Record::ControlStarted(_)
             | Record::ControlSettled { .. }
             | Record::RunCompleted { .. }
-            | Record::SectionInterrupted => {}
+            | Record::SectionInterrupted
+            | Record::CleanupPass { .. } => {}
             Record::JobContent(_) => {
                 // It changes no fact. Where it may appear, which also refuses a second one, is
                 // `creation_prefix_allowed`'s rule; `JournalState` holds the value.
@@ -363,7 +364,20 @@ impl RecoveryFacts {
                 count,
                 attempt_key,
             } => {
-                self.count_resume(*stage, *count)?;
+                let next = self
+                    .resume_count(*stage)
+                    .checked_add(1)
+                    .ok_or("the resume count is at its maximum")?;
+                if *count != next {
+                    return Err("a resume must count one more");
+                }
+                match self
+                    .resume_counts
+                    .binary_search_by_key(stage, |(id, _)| *id)
+                {
+                    Ok(index) => self.resume_counts[index].1 = next,
+                    Err(index) => self.resume_counts.insert(index, (*stage, next)),
+                }
                 self.attempt_key = attempt_key.clone();
                 // The attempt in progress ended with the interruption: steps from here on
                 // belong to the recovery, not to its transfer or post-transfer steps.
@@ -494,25 +508,6 @@ impl RecoveryFacts {
         Ok(())
     }
 
-    /// Takes `count` as the resumes made in `stage`, which is one more than before.
-    fn count_resume(&mut self, stage: StageId, count: u16) -> Result<(), &'static str> {
-        let next = self
-            .resume_count(stage)
-            .checked_add(1)
-            .ok_or("the resume count is at its maximum")?;
-        if count != next {
-            return Err("a resume must count one more");
-        }
-        match self
-            .resume_counts
-            .binary_search_by_key(&stage, |(id, _)| *id)
-        {
-            Ok(index) => self.resume_counts[index].1 = next,
-            Err(index) => self.resume_counts.insert(index, (stage, next)),
-        }
-        Ok(())
-    }
-
     /// The transfer attempt, unless a resume interrupted it.
     fn open_transfer(&mut self) -> Option<&mut TransferAttempt> {
         self.transfer
@@ -590,6 +585,8 @@ pub struct JournalState {
     completed_state: Option<Vec<u8>>,
     /// A cleanup pass recorded that the run was interrupted inside a section (ADR-605 item 8).
     section_interrupted: bool,
+    /// The cleanup-only passes restarts have begun (ADR-606).
+    cleanup_passes: u16,
 }
 
 /// The IO controls and routines held, in the order they were first started, as the control
@@ -848,6 +845,13 @@ enum Record {
     /// interrupted (ADR-605 item 8). Changes no recovery fact. Appended last: the variant index
     /// is part of the encoding.
     SectionInterrupted,
+    /// A restart began a cleanup-only pass (ADR-606): `count` is one more than the passes
+    /// recorded before. From this record on the job's program never runs again. Changes no
+    /// recovery fact and takes no stage's resume count. Appended last: the variant index is part
+    /// of the encoding.
+    CleanupPass {
+        count: u16,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1060,6 +1064,7 @@ impl Journal<FileStore> {
                 open_controls: OpenControls::default(),
                 completed_state: None,
                 section_interrupted: false,
+                cleanup_passes: 0,
             },
             poisoned: false,
         })
@@ -1149,6 +1154,7 @@ impl<S: Store> Journal<S> {
                 open_controls: OpenControls::default(),
                 completed_state: None,
                 section_interrupted: false,
+                cleanup_passes: 0,
             },
             poisoned: false,
         }
@@ -1317,6 +1323,20 @@ impl<S: Store> Journal<S> {
         })
     }
 
+    /// Counts a cleanup-only pass of a restart (ADR-606) and returns the new count. Committed
+    /// before the pass's first request to the ECU.
+    pub fn commit_cleanup_pass(&mut self) -> Result<u16, JournalError> {
+        let count = self
+            .state
+            .cleanup_passes
+            .checked_add(1)
+            .ok_or(JournalError::Invariant(
+                "the cleanup pass count is at its maximum",
+            ))?;
+        self.commit(Record::CleanupPass { count })?;
+        Ok(count)
+    }
+
     /// Records that a cleanup pass found the run interrupted inside a section that may not be
     /// interrupted (ADR-605 item 8).
     pub fn commit_section_interrupted(&mut self) -> Result<(), JournalError> {
@@ -1410,7 +1430,8 @@ impl JournalState {
             .resume_counts
             .iter()
             .map(|(_, count)| u64::from(*count))
-            .sum()
+            .sum::<u64>()
+            + u64::from(self.cleanup_passes)
     }
 
     /// The VM state the newest completed step left, with that step: `latest_checkpoint`, or,
@@ -1439,6 +1460,7 @@ impl JournalState {
     pub fn holds_progress(&self) -> bool {
         let facts = &self.facts;
         !self.open_controls().is_empty()
+            || self.cleanup_passes > 0
             || self.completed_state.is_some()
             || facts.last_step.is_some()
             || facts.last_intent.is_some()
@@ -1461,6 +1483,10 @@ impl JournalState {
 
     /// Whether a cleanup pass recorded that the run was interrupted inside a section that may not
     /// be interrupted (ADR-605 item 8).
+    pub fn cleanup_passes(&self) -> u16 {
+        self.cleanup_passes
+    }
+
     pub fn section_interrupted(&self) -> bool {
         self.section_interrupted
     }
@@ -1468,16 +1494,20 @@ impl JournalState {
     /// Whether a control record fits the open items, and whether a completed run allows
     /// `record`. Other records always do.
     fn check_control(&self, record: &Record) -> Result<(), &'static str> {
-        let after_completion = match record {
-            Record::ControlStarted(_) | Record::ControlSettled { .. } => true,
-            Record::Resume { stage, .. } => stage.0 == diag_ir::CONTROL_CLEANUP_STAGE,
-            Record::SectionInterrupted => true,
-            _ => false,
-        };
+        let after_completion = matches!(
+            record,
+            Record::ControlStarted(_)
+                | Record::ControlSettled { .. }
+                | Record::CleanupPass { .. }
+                | Record::SectionInterrupted
+        );
         if self.completed_state.is_some() && !after_completion {
             return Err("no record follows a completed run");
         }
         match record {
+            Record::CleanupPass { count } if self.cleanup_passes.checked_add(1) != Some(*count) => {
+                Err("a cleanup pass must count one more")
+            }
             Record::ControlStarted(start) => self.open_controls.check_start(start),
             Record::ControlSettled {
                 target,
@@ -1534,6 +1564,7 @@ impl JournalState {
             } => self.open_controls.settle(target, item, &outcome),
             Record::RunCompleted { vm_state } => self.completed_state = Some(vm_state),
             Record::SectionInterrupted => self.section_interrupted = true,
+            Record::CleanupPass { count } => self.cleanup_passes = count,
             _ => {}
         }
     }
@@ -2143,6 +2174,7 @@ fn load(bytes: &[u8], key: &JobKey) -> Result<Loaded, JournalError> {
         open_controls: OpenControls::default(),
         completed_state: None,
         section_interrupted: false,
+        cleanup_passes: 0,
     };
     let entry_seq = |payload: &[u8]| postcard::from_bytes::<Entry>(payload).ok().map(|e| e.seq);
     let mut offset = next;
@@ -2699,6 +2731,7 @@ mod tests {
                 open_controls: OpenControls::default(),
                 completed_state: None,
                 section_interrupted: false,
+                cleanup_passes: 0,
             };
             if let Some(vin) = target_vin {
                 let FrameRead::Ok { next: vin_end, .. } = read_frame(&bytes, header_end) else {
@@ -3460,6 +3493,7 @@ mod tests {
                 open_controls: OpenControls::default(),
                 completed_state: None,
                 section_interrupted: false,
+                cleanup_passes: 0,
             },
             poisoned: false,
         };
@@ -4400,6 +4434,7 @@ mod tests {
                 open_controls: OpenControls::default(),
                 completed_state: None,
                 section_interrupted: false,
+                cleanup_passes: 0,
             },
             poisoned: false,
         }

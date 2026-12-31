@@ -91,6 +91,7 @@ use crate::outbox::Kind as EventKind;
 use crate::outcome_record::{OutcomeRecord, RecordError};
 use crate::policy;
 use crate::received_jobs::{HeldJob, ReceivedJobs};
+use crate::restart::OnSiteReason;
 use crate::result_json::{ResultJsonError, vm_state_json};
 use crate::runner::{
     Begin, FirstStep, Job, JobError, JobLimits, JobRun, check_job, resume_program_journaled,
@@ -1610,6 +1611,18 @@ impl<S: WorkerSupply> Worker<S> {
                     }
                     // The verdicts that stand are the ones a restart lets stand (the journal's
                     // decision), and an operator's cancel at an interruptible point.
+                    // A run that could not give back what it held ends on site, and the job's
+                    // end already says so.
+                    JobOutcome::Terminal(state)
+                        if matches!(
+                            result,
+                            Err(JobError::OnSiteInterventionRequired(
+                                OnSiteReason::ControlsNotReturned
+                            ))
+                        ) =>
+                    {
+                        Ending::state(state)
+                    }
                     JobOutcome::Terminal(state)
                         if interrupts
                             && !(cancelled && state == JobState::Cancelled)
@@ -1625,7 +1638,16 @@ impl<S: WorkerSupply> Worker<S> {
                             external = result.as_ref().err().map(external),
                             "an actuator test was interrupted"
                         );
-                        Ending::state(job_report::actuator_test_interrupted())
+                        Ending::state(job_report::interrupted_outputs_returned())
+                    }
+                    // A run that left the job to be resumed is not resumed: an actuator test
+                    // is never run again (ADR-576). A journal fault stays open, since the
+                    // journal's decision may not be durable.
+                    JobOutcome::Open
+                        if interrupts && !matches!(result, Err(JobError::Journal(_))) =>
+                    {
+                        tracing::warn!("an actuator test was interrupted");
+                        Ending::state(job_report::interrupted_outputs_returned())
                     }
                     JobOutcome::Terminal(state) => Ending::state(state),
                     JobOutcome::Open | JobOutcome::None => Ending::Open,

@@ -265,6 +265,34 @@ fn declared<'a>(variant: &EcuVariant<'a>, sid: u8, wanted: Head) -> Option<Servi
     })
 }
 
+/// The returnControlToECU service `variant` declares for `did`.
+pub fn return_control_service<'a>(variant: &EcuVariant<'a>, did: u16) -> Option<Service<'a>> {
+    let head = Head::Io {
+        did,
+        control: RETURN_CONTROL,
+    };
+    declared(variant, IO_CONTROL, head)
+}
+
+/// The stopRoutine service `variant` declares for `rid`.
+pub fn stop_routine_service<'a>(variant: &EcuVariant<'a>, rid: u16) -> Option<Service<'a>> {
+    let head = Head::Routine {
+        sub: STOP_ROUTINE,
+        rid,
+    };
+    declared(variant, ROUTINE_CONTROL, head)
+}
+
+/// The data identifier of a request, from its SID on, that takes IO control: the question a
+/// caller without a variant can answer, for whom no such service is declared.
+pub fn undeclared_take(request: &[u8]) -> Option<u16> {
+    let (&sid, body) = request.split_first()?;
+    match head(sid, body)? {
+        Head::Io { did, control } if control != RETURN_CONTROL => Some(did),
+        _ => None,
+    }
+}
+
 /// The enable mask of `request`, a request of the IO control service `service`: its last bytes,
 /// as many as the parameters of `return_control` take. `Err` when `request` does not end where
 /// the parameters `service` declares do.

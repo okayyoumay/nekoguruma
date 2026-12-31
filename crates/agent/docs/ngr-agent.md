@@ -1328,8 +1328,8 @@ summary carries none of them. A commit is refused, and a file that holds such a 
 when a settle names no open item or a mask of another width, when a `NotTaken` settle has a mask or
 no start to undo, when a start changes the width of an open item's mask, or when a start has a
 target beyond `MAX_TARGETS`, a request that is not the returnControlToECU or stopRoutine of its
-item, a mask with no bit, or a mask on a routine. A refused commit changes nothing. The runner does
-not commit these records.
+item, a mask with no bit, or a mask on a routine. A refused commit changes nothing. The runner commits them
+("Controls and routines a run holds" below).
 
 Further properties of the format:
 
@@ -1344,6 +1344,37 @@ An agent that predates these records reads a journal that holds one as corrupt
 ADR-272). A crash after a `ControlStarted` is durable and before its request is sent leaves the item
 open, so a cleanup after the restart returns a control that was never taken: the ECU either accepts
 that, or answers with an NRC the item does not list, which ends the job on site.
+
+## Controls and routines a run holds
+
+The runner follows every request the procedure sends (design 8.2.5, ADR-605, `controls` module).
+`diag_ir::control::classify` names what each request does from the job document's variant; without
+a document, a 0x2F request that takes control is refused, since no service is declared. One
+registry per run, kept by the worker host (`OpenControls`, the fold the journal uses), holds what
+is taken or started:
+
+- A take, or a start of a routine whose variant declares its stop, is committed
+  (`ControlStarted`, when the job has a journal) before it is sent. A negative answer, or a failure
+  that proves nothing was sent, undoes it (`SettledBy::NotTaken`). A commit that fails ends the run
+  in the journal error with the request unsent. A take whose mask selects no bit is not followed.
+- A request that would take control and is no declared service, or does not fit its service's
+  parameters, is not sent: the run stops in `JobError::ControlRefused`, journaled as a run stop
+  and reported as `failed` with `procedureError`.
+- The procedure's own return or stop settles on a positive answer (a mask's bits only) or a listed
+  NRC, and records `NotReturned` for another NRC, no answer or an unsent request. The silence of a
+  suppressed positive response settles nothing.
+- A positive DiagnosticSessionControl to the default session, or a positive ECUReset with
+  sub-function 1 to 3, settles every entry of the target.
+
+When the run is over, whatever its end, and before the link closes, the cleanup sends
+`OpenControl::cleanup_request` for each entry, last started first, with the origin `cleanup` in the
+communication log, past a latched session loss or keep-alive failure. Only a request with no answer
+is repeated (`JobLimits::max_primitive_repeats`, after `wait_poll`). When the run lost the path to
+the VCI, or the cleanup does, the job's VIN is read again first, and the link is opened again if
+need be (at most `max_link_reopens` times, counted anew, waiting `vci_return_wait`); no VIN is read
+for a job without a journal or a target VIN. A journal that cannot be opened for the cleanup leaves
+it unrecorded. If any entry is left, the run's result is replaced by
+`OnSiteInterventionRequired(ControlsNotReturned)`.
 
 ## Outbox
 

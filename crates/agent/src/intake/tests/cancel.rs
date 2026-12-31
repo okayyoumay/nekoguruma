@@ -9,7 +9,6 @@ use super::on_site::{Token, actuator_test, assert_not_waiting, ran};
 use super::*;
 use crate::intake::resume::read_probe;
 use crate::outbox::Step;
-use crate::restart::OnSiteReason;
 
 /// The intake's front over a worker the test drives itself.
 pub(super) fn intake_over(

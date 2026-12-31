@@ -1,0 +1,588 @@
+//! The IO controls and routines a run holds (design 8.2.5, ADR-605): following each request
+//! the procedure sends, and giving back what the run still holds when it ends.
+//!
+//! [`Tracked`] stands between the VM and the host for one step. It classifies every request
+//! (`diag_ir::control::classify`), journals a take or a routine start before it is sent, and
+//! settles an entry when its return or stop is answered. The registry it keeps lives in the host
+//! ([`ProcedurePosition::controls`]), so it outlives a run that panics.
+//!
+//! [`clean_up`] sends the returnControlToECU or stopRoutine of every entry left when the run is
+//! over, before the job's link closes.
+
+use std::sync::atomic::AtomicBool;
+
+use diag_ir::control::{
+    ControlAction, classify, return_control_service, stop_routine_service, undeclared_take,
+};
+use diag_ir::declaration::EcuVariant;
+use diag_ir::{DiagHost, Program, RuntimeInput};
+
+use crate::document::Declarations;
+use crate::host::{
+    HostError, OwnRead, ProcedurePosition, ResendClass, SendState, routine_control_bytes,
+    service_request_bytes,
+};
+use crate::inputs::RuntimeInputs;
+use crate::journal::{
+    ControlItem, ControlOutcome, ControlStart, Journal, JournalError, NotReturned, OpenControl,
+    SettledBy, Store,
+};
+use crate::journaling::JobJournal;
+use crate::runner::{JobLimits, recheck_identity, reopen_within};
+
+/// Why the host call that [`Tracked`] refused ends the run.
+pub(crate) enum Stop {
+    /// A take of control of this data identifier that no declared service is was not sent.
+    Refused(u16),
+    /// The record of a take or a start could not be written, so it was not sent.
+    Journal(JournalError),
+}
+
+/// The host of one step of a run, with the requests of the step followed.
+pub(crate) struct Tracked<'a, 'v, H, S> {
+    host: &'a mut H,
+    journal: Option<&'a mut Journal<S>>,
+    variant: Option<&'a EcuVariant<'v>>,
+    /// Why the run must end, set by a request that was refused.
+    pub(crate) stop: Option<Stop>,
+}
+
+impl<'a, 'v, H, S> Tracked<'a, 'v, H, S>
+where
+    H: DiagHost<Error = HostError> + ProcedurePosition,
+    S: Store,
+{
+    pub(crate) fn new(
+        host: &'a mut H,
+        journal: Option<&'a mut Journal<S>>,
+        variant: Option<&'a EcuVariant<'v>>,
+    ) -> Self {
+        Self {
+            host,
+            journal,
+            variant,
+            stop: None,
+        }
+    }
+
+    /// Sends `request` through `send`, following what it does to the run's controls.
+    fn follow(
+        &mut self,
+        request: &[u8],
+        send: impl FnOnce(&mut H) -> Result<Vec<u8>, HostError>,
+    ) -> Result<Vec<u8>, HostError> {
+        let action = match self.variant {
+            Some(variant) => classify(variant, request),
+            None => undeclared_take(request).map_or(ControlAction::Other, |did| {
+                ControlAction::UndeclaredControl { did }
+            }),
+        };
+        match action {
+            ControlAction::TakeControl { did, mask } => {
+                // A mask that takes no bit takes nothing.
+                if mask.is_some_and(|mask| mask.iter().all(|&byte| byte == 0)) {
+                    return send(self.host);
+                }
+                let item = ControlItem::IoControl { did };
+                self.take(item, mask.map(<[u8]>::to_vec), send)
+            }
+            ControlAction::StartRoutine { rid } => {
+                self.take(ControlItem::Routine { rid }, None, send)
+            }
+            ControlAction::ReturnControl { did, mask } => {
+                self.give(ControlItem::IoControl { did }, mask, request, send)
+            }
+            ControlAction::StopRoutine { rid } => {
+                self.give(ControlItem::Routine { rid }, None, request, send)
+            }
+            ControlAction::UndeclaredControl { did }
+            | ControlAction::MisshapenControl { did, .. } => {
+                let error = HostError::ControlRefused { did };
+                self.host.refused_request(request, &error);
+                self.stop = Some(Stop::Refused(did));
+                Err(error)
+            }
+            ControlAction::Other => {
+                let response = send(self.host);
+                if ends_session(request, &response) {
+                    self.end_session();
+                }
+                response
+            }
+        }
+    }
+
+    /// Journals that `item` is about to be taken or started, sends, and undoes the start if the
+    /// request was refused or not sent.
+    fn take(
+        &mut self,
+        item: ControlItem,
+        mask: Option<Vec<u8>>,
+        send: impl FnOnce(&mut H) -> Result<Vec<u8>, HostError>,
+    ) -> Result<Vec<u8>, HostError> {
+        let target = self.host.target();
+        if self.host.controls().is_none() {
+            return send(self.host);
+        }
+        let start = ControlStart {
+            target,
+            item,
+            request: self.give_back_request(item),
+            mask,
+        };
+        if let Err(error) = self.commit_start(start) {
+            self.stop = Some(Stop::Journal(error));
+            return Err(HostError::ControlNotJournaled);
+        }
+        let response = send(self.host);
+        let not_taken = match &response {
+            Ok(response) => response.first() == Some(&0x7F),
+            Err(error) => error.send_state() == SendState::NotSent,
+        };
+        if not_taken {
+            let outcome = ControlOutcome::Settled {
+                by: SettledBy::NotTaken,
+                mask: None,
+            };
+            record(
+                self.host,
+                self.journal.as_deref_mut(),
+                target,
+                item,
+                &outcome,
+            );
+        }
+        response
+    }
+
+    fn commit_start(&mut self, start: ControlStart) -> Result<(), JournalError> {
+        if let Some(controls) = self.host.controls() {
+            controls
+                .check_start(&start)
+                .map_err(JournalError::Invariant)?;
+        }
+        if let Some(journal) = self.journal.as_deref_mut() {
+            journal.commit_control_started(start.clone())?;
+        }
+        if let Some(controls) = self.host.controls() {
+            controls.start(start);
+        }
+        Ok(())
+    }
+
+    /// The returnControlToECU or stopRoutine request of `item`, without a mask. Only an item
+    /// `classify` named gets here, so the variant declares the service.
+    fn give_back_request(&self, item: ControlItem) -> Vec<u8> {
+        let service = self
+            .variant
+            .and_then(|variant| give_back_service(variant, item))
+            .expect("a variant that classifies a take or a start declares what gives it back");
+        let declared = service
+            .request()
+            .expect("a declared give-back service has a request");
+        let mut request = vec![declared.sid()];
+        request.extend(declared.prefix().map_or(&[][..], |prefix| prefix.bytes()));
+        // A positive answer is what shows the item given back.
+        if let (ControlItem::Routine { .. }, Some(sub)) = (item, request.get_mut(1)) {
+            *sub &= 0x7F;
+        }
+        request
+    }
+
+    /// Sends the procedure's own return or stop of `item`, and settles what its answer shows.
+    fn give(
+        &mut self,
+        item: ControlItem,
+        mask: Option<&[u8]>,
+        request: &[u8],
+        send: impl FnOnce(&mut H) -> Result<Vec<u8>, HostError>,
+    ) -> Result<Vec<u8>, HostError> {
+        let target = self.host.target();
+        let response = send(self.host);
+        let held = self
+            .host
+            .controls()
+            .is_some_and(|controls| controls.get(target, item).is_some());
+        if held
+            && let Some(&sid) = request.first()
+            && let Some(outcome) = judge(
+                sid,
+                &response,
+                &settling_nrcs(self.variant, item),
+                mask.map(<[u8]>::to_vec),
+            )
+        {
+            record(
+                self.host,
+                self.journal.as_deref_mut(),
+                target,
+                item,
+                &outcome,
+            );
+        }
+        response
+    }
+
+    /// The ECU left the session its controls and routines belong to.
+    fn end_session(&mut self) {
+        let target = self.host.target();
+        let items: Vec<ControlItem> = self
+            .host
+            .controls()
+            .into_iter()
+            .flat_map(|controls| controls.entries())
+            .filter(|open| open.target == target)
+            .map(|open| open.item)
+            .collect();
+        for item in items {
+            let outcome = ControlOutcome::Settled {
+                by: SettledBy::SessionEnded,
+                mask: None,
+            };
+            record(
+                self.host,
+                self.journal.as_deref_mut(),
+                target,
+                item,
+                &outcome,
+            );
+        }
+    }
+}
+
+/// The declared service of `variant` that gives `item` back.
+fn give_back_service<'a>(
+    variant: &EcuVariant<'a>,
+    item: ControlItem,
+) -> Option<diag_ir::declaration::Service<'a>> {
+    match item {
+        ControlItem::IoControl { did } => return_control_service(variant, did),
+        ControlItem::Routine { rid } => stop_routine_service(variant, rid),
+    }
+}
+
+/// The negative response codes that also show `item` given back (ADR-605 item 7).
+fn settling_nrcs(variant: Option<&EcuVariant<'_>>, item: ControlItem) -> Vec<u8> {
+    variant
+        .and_then(|variant| give_back_service(variant, item))
+        .and_then(|service| service.settling_nrcs())
+        .map(|nrcs| nrcs.iter().collect())
+        .unwrap_or_default()
+}
+
+/// What the answer to a return or stop with service `sid` shows about the item: `settling` are
+/// the negative response codes that also settle it, `mask` the bits the request named. `None`
+/// when it shows nothing, such as the silence of a suppressed positive response.
+fn judge(
+    sid: u8,
+    response: &Result<Vec<u8>, HostError>,
+    settling: &[u8],
+    mask: Option<Vec<u8>>,
+) -> Option<ControlOutcome> {
+    let settled = |by, mask| Some(ControlOutcome::Settled { by, mask });
+    let not_returned = |why| Some(ControlOutcome::NotReturned(why));
+    match response {
+        Ok(response) => match response.as_slice() {
+            [first, ..] if *first == sid.wrapping_add(0x40) => settled(SettledBy::Answer, mask),
+            [0x7F, echoed, nrc, ..] if *echoed == sid => {
+                if settling.contains(nrc) {
+                    settled(SettledBy::ListedNrc(*nrc), mask)
+                } else {
+                    not_returned(NotReturned::Nrc(*nrc))
+                }
+            }
+            _ => None,
+        },
+        Err(error) if error.send_state() == SendState::NotSent => {
+            not_returned(NotReturned::NotSent)
+        }
+        Err(_) => not_returned(NotReturned::NoAnswer),
+    }
+}
+
+/// Whether `request`, answered with `response`, put the ECU back in its default session: a
+/// positive change to it (DiagnosticSessionControl, sub-function 0x01) or a positive ECUReset of
+/// a kind that resets (hardReset, keyOffOnReset or softReset).
+fn ends_session(request: &[u8], response: &Result<Vec<u8>, HostError>) -> bool {
+    let resets = match request {
+        [0x10, sub, ..] => sub & 0x7F == 0x01,
+        [0x11, sub, ..] => matches!(sub & 0x7F, 0x01..=0x03),
+        _ => return false,
+    };
+    resets
+        && matches!(
+            (request.first(), response),
+            (Some(&sid), Ok(response)) if response.first() == Some(&sid.wrapping_add(0x40))
+        )
+}
+
+/// Records `outcome` for `item`, in the journal first. A commit that fails is logged: the run's
+/// next commit fails too, and the registry, which the run's end is judged by, still changes.
+fn record<H: ProcedurePosition, S: Store>(
+    host: &mut H,
+    journal: Option<&mut Journal<S>>,
+    target: u8,
+    item: ControlItem,
+    outcome: &ControlOutcome,
+) {
+    let Some(controls) = host.controls() else {
+        return;
+    };
+    if controls.check_settle(target, item, outcome).is_err() {
+        return;
+    }
+    if let Some(journal) = journal
+        && let Err(error) = journal.commit_control_settled(target, item, outcome.clone())
+    {
+        tracing::warn!(%error, "could not journal the end of a control");
+    }
+    controls.settle(target, item, outcome);
+}
+
+impl<H, S> DiagHost for Tracked<'_, '_, H, S>
+where
+    H: DiagHost<Error = HostError> + ProcedurePosition,
+    S: Store,
+{
+    type Error = HostError;
+
+    fn select_target(&mut self, target: u8) {
+        self.host.select_target(target);
+    }
+
+    fn service_request(&mut self, service: u16, payload: &[u8]) -> Result<Vec<u8>, HostError> {
+        // A service no request can carry is refused by the host, which logs it.
+        match service_request_bytes(service, payload) {
+            Ok(request) => self.follow(&request, |host| host.service_request(service, payload)),
+            Err(_) => self.host.service_request(service, payload),
+        }
+    }
+
+    fn send_receive(&mut self, service: u32, request: &[u8]) -> Result<Vec<u8>, HostError> {
+        self.follow(request, |host| host.send_receive(service, request))
+    }
+
+    fn read_dtc(&mut self, mask: u8) -> Result<Vec<u8>, HostError> {
+        self.host.read_dtc(mask)
+    }
+
+    fn routine_control(
+        &mut self,
+        routine: u16,
+        sub: u8,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, HostError> {
+        let request = routine_control_bytes(routine, sub, payload);
+        self.follow(&request, |host| host.routine_control(routine, sub, payload))
+    }
+
+    fn security_access(
+        &mut self,
+        inquiry: u64,
+        level: u8,
+        seed: &[u8],
+    ) -> Result<Option<Vec<u8>>, HostError> {
+        self.host.security_access(inquiry, level, seed)
+    }
+
+    fn flash_transfer(&mut self, block: u32, data: &[u8]) -> Result<(), HostError> {
+        self.host.flash_transfer(block, data)
+    }
+
+    fn wait(&mut self, inquiry: u64, millis: u32) -> Result<bool, HostError> {
+        self.host.wait(inquiry, millis)
+    }
+
+    fn hmi_request(&mut self, inquiry: u64, form: &[u8]) -> Result<Option<Vec<u8>>, HostError> {
+        self.host.hmi_request(inquiry, form)
+    }
+
+    fn record_input(
+        &mut self,
+        inquiry: u64,
+        template: &[u8],
+    ) -> Result<Option<Vec<u8>>, HostError> {
+        self.host.record_input(inquiry, template)
+    }
+
+    fn monitor_capture(&mut self, back_millis: u32) -> Result<(), HostError> {
+        self.host.monitor_capture(back_millis)
+    }
+
+    fn artifact_bytes(&mut self, offset: u64, len: u32) -> Result<Vec<u8>, HostError> {
+        self.host.artifact_bytes(offset, len)
+    }
+
+    fn runtime_input(&mut self, input: RuntimeInput) -> Result<i64, HostError> {
+        self.host.runtime_input(input)
+    }
+
+    fn log(&mut self, level: u8, message: &str) {
+        self.host.log(level, message);
+    }
+
+    fn note_identity(&mut self, kind: diag_ir::IdentityKind, read: diag_ir::IdentityRead<'_>) {
+        self.host.note_identity(kind, read);
+    }
+}
+
+/// Gives back every control and routine the host still holds, from the last started to the
+/// first (ADR-605 item 5). Each request is sent in whatever session and security state the ECU
+/// is in; one with no answer is repeated `max_primitive_repeats` times.
+///
+/// `lost_path` says the run lost the path to the VCI at some point. The VIN the journal names
+/// is then read again before anything is sent, on a link opened again if it cannot be read on
+/// the one there is; a path lost during the cleanup opens a new link the same way. The reopens
+/// are bounded as the run's are, counted anew. Without a link to the job's vehicle, what is left
+/// stays held, recorded as not sent. Entries that stay in the registry were not given back.
+pub(crate) fn clean_up<H, S>(
+    program: &Program,
+    host: &mut H,
+    limits: &JobLimits,
+    mut journal: Option<&mut JobJournal<S>>,
+    lost_path: bool,
+) where
+    H: DiagHost<Error = HostError> + RuntimeInputs + ProcedurePosition + Declarations,
+    S: Store,
+{
+    // What a run that ended inside a step left set.
+    host.step_ends();
+    let held: Vec<OpenControl> = host
+        .controls()
+        .map(|controls| controls.entries().to_vec())
+        .unwrap_or_default();
+    if held.is_empty() {
+        return;
+    }
+    let document = host.declarations();
+    let variant = document.as_ref().map(|document| document.variant());
+    // Only a cancel stops the runner's waits and reads, and the cleanup outlives it.
+    let never = AtomicBool::new(false);
+    let mut reopens = 0;
+    let mut reachable = !lost_path
+        || verified(program, host, journal.as_deref_mut(), &never)
+        || restore(program, host, limits, journal.as_deref_mut(), &mut reopens);
+    for open in held.iter().rev() {
+        let request = open.cleanup_request();
+        let response = if reachable {
+            send(
+                program,
+                host,
+                limits,
+                journal.as_deref_mut(),
+                open.target,
+                &request,
+                &mut reopens,
+                &mut reachable,
+            )
+        } else {
+            None
+        };
+        let outcome = match response {
+            Some(response) => judge(
+                request.first().copied().unwrap_or_default(),
+                &response,
+                &settling_nrcs(variant.as_ref(), open.item),
+                open.mask.clone(),
+            ),
+            None => Some(ControlOutcome::NotReturned(NotReturned::NotSent)),
+        };
+        // An unusable answer shows nothing, so the item stays as it is.
+        let outcome = outcome.unwrap_or(ControlOutcome::NotReturned(NotReturned::NoAnswer));
+        record(
+            host,
+            journal.as_deref_mut().map(JobJournal::journal_mut),
+            open.target,
+            open.item,
+            &outcome,
+        );
+    }
+}
+
+/// Sends one cleanup request, repeating it while it gets no answer and going on a new link when
+/// the path is lost. `None` when no link could be had, so nothing more can be sent.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the cleanup's whole context, split only by what the caller owns"
+)]
+fn send<H, S>(
+    program: &Program,
+    host: &mut H,
+    limits: &JobLimits,
+    mut journal: Option<&mut JobJournal<S>>,
+    target: u8,
+    request: &[u8],
+    reopens: &mut u8,
+    reachable: &mut bool,
+) -> Option<Result<Vec<u8>, HostError>>
+where
+    H: DiagHost<Error = HostError> + RuntimeInputs + ProcedurePosition,
+    S: Store,
+{
+    let (&sid, payload) = request.split_first()?;
+    let mut repeats = 0;
+    loop {
+        host.select_target(target);
+        host.own_reads(Some(OwnRead::Cleanup));
+        let response = host.service_request(sid.into(), payload);
+        host.own_reads(None);
+        match &response {
+            Err(error) if error.resend_class() == ResendClass::PathLost => {
+                host.path_lost();
+                if !restore(program, host, limits, journal.as_deref_mut(), reopens) {
+                    *reachable = false;
+                    return Some(response);
+                }
+            }
+            Err(error) if error.is_no_response() && repeats < limits.max_primitive_repeats => {
+                repeats += 1;
+                std::thread::sleep(limits.wait_poll);
+            }
+            _ => return Some(response),
+        }
+    }
+}
+
+/// Opens the link again and reads the vehicle's identity on it.
+fn restore<H, S>(
+    program: &Program,
+    host: &mut H,
+    limits: &JobLimits,
+    journal: Option<&mut JobJournal<S>>,
+    reopens: &mut u8,
+) -> bool
+where
+    H: DiagHost<Error = HostError> + RuntimeInputs + ProcedurePosition,
+    S: Store,
+{
+    let never = AtomicBool::new(false);
+    matches!(reopen_within(host, limits, &never, reopens), Ok(true))
+        && verified(program, host, journal, &never)
+}
+
+/// Whether the vehicle on the link is the job's, as far as its journal can tell.
+fn verified<H, S>(
+    program: &Program,
+    host: &mut H,
+    journal: Option<&mut JobJournal<S>>,
+    cancelled: &AtomicBool,
+) -> bool
+where
+    H: DiagHost<Error = HostError> + RuntimeInputs + ProcedurePosition,
+    S: Store,
+{
+    let Some(journal) = journal else {
+        return true;
+    };
+    match recheck_identity(program, host, journal, cancelled) {
+        Ok(()) => true,
+        Err(error) => {
+            use crate::oplog::LogSafe as _;
+            tracing::warn!(
+                error = %error.log_text(),
+                "the vehicle could not be identified, so nothing is given back on this link"
+            );
+            false
+        }
+    }
+}

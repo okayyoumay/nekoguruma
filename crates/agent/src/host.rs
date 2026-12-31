@@ -24,6 +24,7 @@ use crate::comm_log::exchange::{
     SectionAttrs, SourcePos, Target, Timing, TransmitEvidence, UnknownCause, VciTime, VciTimes,
 };
 use crate::comm_log::{AgentNow, EndError, EndItem, EndRead, UnattachedData, UnattachedItem};
+use crate::journal::OpenControls;
 use crate::keep_alive::{KeepAlive, LinkState, Switch};
 use crate::link::{CAN_SINGLE_FRAME_BYTES, CloseEvidence, Link, LinkConfig};
 use crate::oplog::LogSafe as _;
@@ -192,6 +193,14 @@ pub enum HostError {
     /// after a start is the inner error alone.
     #[error("the link's event stream failed before the request was sent: {0}")]
     StreamFailedBeforeSend(Box<HostError>),
+    /// A request that would take control of `did` and that no declared service of the variant
+    /// is, or that does not fit its service's parameters; it was not sent (ADR-605 item 2).
+    #[error("control of DID 0x{did:04X} that no declared service takes is not sent")]
+    ControlRefused { did: u16 },
+    /// The record of a control or a routine start could not be written, so the request that
+    /// takes it was not sent (ADR-605 item 3).
+    #[error("the control's journal record could not be written, so the request is not sent")]
+    ControlNotJournaled,
 }
 
 /// Whether a failed send-receive's request may have reached the ECU.
@@ -239,7 +248,9 @@ impl HostError {
             | HostError::InputNotEstablished(_)
             | HostError::KeepAliveFailed
             | HostError::SessionLost
-            | HostError::StreamFailedBeforeSend(_) => SendState::NotSent,
+            | HostError::StreamFailedBeforeSend(_)
+            | HostError::ControlRefused { .. }
+            | HostError::ControlNotJournaled => SendState::NotSent,
             // The worker refused the start after a lost VCI (ADR-294).
             HostError::VciLost {
                 refused_after_loss: true,
@@ -668,6 +679,8 @@ pub struct WorkerHost<C: WorkerApi> {
     /// The failure of the event stream that the drain read: the next request is refused with it
     /// before anything is sent.
     stream_failed: Option<HostError>,
+    /// The IO controls and routines the run holds (ADR-605 item 2). Kept by `reopen`.
+    controls: OpenControls,
 }
 
 impl<C: WorkerApi> std::fmt::Debug for WorkerHost<C> {
@@ -793,6 +806,7 @@ impl<C: WorkerApi> WorkerHost<C> {
             vci_lost_read: None,
             loss_entry: None,
             stream_failed: None,
+            controls: OpenControls::default(),
         }
     }
 
@@ -1462,7 +1476,11 @@ impl<C: WorkerApi> WorkerHost<C> {
         self.drain_link_items();
         // A lost session, and a failed switch of the keep-alive, are reported at the next call
         // (ADR-420 items 6 and 8).
-        if let Err(error) = self.check_session() {
+        // A cleanup request goes out whatever the session record says: what it gives back may
+        // still be held (ADR-605 item 5).
+        if self.own != Some(OwnRead::Cleanup)
+            && let Err(error) = self.check_session()
+        {
             let caused_by = match error {
                 HostError::SessionLost => self.loss_entry,
                 _ => None,
@@ -3911,7 +3929,8 @@ fn refusal_cause(request: &[u8], error: &HostError) -> RefusalCause {
         | HostError::UseFlashTransfer
         | HostError::WrongService { .. }
         | HostError::DownloadBySendReceive(_)
-        | HostError::TransferInterrupted(_) => RefusalCause::Policy,
+        | HostError::TransferInterrupted(_)
+        | HostError::ControlRefused { .. } => RefusalCause::Policy,
         HostError::NoTransferActive => RefusalCause::NoTransferActive,
         HostError::BlockTooLong { .. } => RefusalCause::BlockTooLong,
         HostError::NoBlockLength { .. } => RefusalCause::EarlierResponse,
@@ -3958,6 +3977,8 @@ fn host_error_name(error: &HostError) -> &'static str {
         HostError::KeepAliveFailed => "KeepAliveFailed",
         HostError::SessionLost => "SessionLost",
         HostError::StreamFailedBeforeSend(_) => "StreamFailedBeforeSend",
+        HostError::ControlRefused { .. } => "ControlRefused",
+        HostError::ControlNotJournaled => "ControlNotJournaled",
     }
 }
 
@@ -4055,6 +4076,18 @@ pub trait ProcedurePosition {
     /// ([`HostError::resend_class`]), whatever follows: the run's final close then follows the
     /// lost path's rule (ADR-393).
     fn path_lost(&mut self) {}
+    /// The IO controls and routines the host's run holds (ADR-605 item 2), kept by the host so
+    /// that they outlive the run; `None` for a host that keeps none, whose requests are then
+    /// not followed.
+    fn controls(&mut self) -> Option<&mut OpenControls> {
+        None
+    }
+    /// The target the VM addresses now.
+    fn target(&self) -> u8 {
+        0
+    }
+    /// Records that `request` was refused for `error` before it was sent.
+    fn refused_request(&mut self, _request: &[u8], _error: &HostError) {}
 }
 
 /// How [`ProcedurePosition::reopen_link`] ended.
@@ -4085,6 +4118,10 @@ pub enum OwnRead {
     RestartCheck,
     /// A restart's ECUReset (8.2.5).
     Teardown,
+    /// The requests that give back the controls and routines a run still holds (ADR-605 item 5).
+    /// They are sent in the session the ECU is in, past a latched loss of the session or a
+    /// failed keep-alive.
+    Cleanup,
 }
 
 impl OwnRead {
@@ -4095,6 +4132,7 @@ impl OwnRead {
             Self::Precondition => Origin::Precondition,
             Self::RestartCheck => Origin::RestartCheck,
             Self::Teardown => Origin::Teardown,
+            Self::Cleanup => Origin::Cleanup,
         }
     }
 }
@@ -4125,6 +4163,19 @@ impl<C: WorkerApi> ProcedurePosition for WorkerHost<C> {
                 .path_lost
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    fn controls(&mut self) -> Option<&mut OpenControls> {
+        Some(&mut self.controls)
+    }
+
+    fn target(&self) -> u8 {
+        self.target
+    }
+
+    fn refused_request(&mut self, request: &[u8], error: &HostError) {
+        let before = self.log_clock();
+        self.log_refused(request, before, error, None);
     }
 
     fn reopen_link(&mut self) -> ReopenAttempt {

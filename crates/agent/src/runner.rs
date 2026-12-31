@@ -34,6 +34,7 @@ use diag_ir::{
 };
 use tokio::runtime::{Handle, RuntimeFlavor};
 
+use crate::controls::{self, Stop, Tracked};
 use crate::document::{Declarations, JobDocument};
 use crate::guards::{GuardError, JobGuards};
 use crate::host::{
@@ -290,6 +291,12 @@ pub enum JobError {
     },
     #[error("the job was cancelled")]
     Cancelled,
+    /// A request that would take control of `did` and is none of the variant's services, or does
+    /// not fit its service's parameters, was not sent, and the run stopped (ADR-605 item 2).
+    #[error(
+        "instruction {pc} is refused: control of DID 0x{did:04X} that no declared service takes"
+    )]
+    ControlRefused { pc: u32, did: u16 },
     /// The job's start deadline passed before its first step (design 5.3): nothing was sent.
     #[error("the job's start deadline passed before it began")]
     StartDeadlinePassed,
@@ -503,6 +510,10 @@ pub(crate) fn stopped_error(stopped: &StoppedRun) -> JobError {
         RunStop::Vm(source) => JobError::Vm {
             pc: stopped.at.pc,
             source: source.clone(),
+        },
+        RunStop::ControlRefused { did } => JobError::ControlRefused {
+            pc: stopped.at.pc,
+            did: *did,
         },
     }
 }
@@ -1451,6 +1462,14 @@ fn run_job<C: WorkerApi>(
     // first run, a link that fails to open, or a program the link refuses, leaves no journal
     // behind; a resumed job opened its journal before the link (above), and opening it only cuts
     // a torn last frame, which any later open would cut as well.
+    // Where the cleanup records what it gives back: the run takes the setup, and closes its
+    // journal when it ends.
+    let journal_at = match &journal {
+        Some(JournalMode::Create(setup) | JournalMode::Resume(setup)) => {
+            Some((setup.dir.clone(), setup.key.clone(), setup.sources.clone()))
+        }
+        None => None,
+    };
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| match journal {
         Some(JournalMode::Create(setup)) => {
             let content = content.expect("computed above for a journaled job");
@@ -1503,8 +1522,52 @@ fn run_job<C: WorkerApi>(
     if ended_on_lost_path(&result) {
         path_lost.store(true, Ordering::Relaxed);
     }
+    let lost = path_lost.load(Ordering::Relaxed);
+    let result = give_back_held(program, &mut host, &limits, journal_at, lost, result);
     close_job_link(host, open_link, &path_lost);
     result
+}
+
+/// Runs the cleanup for what the run still holds, before the job's link closes (ADR-605 item
+/// 5), and gives the run's result: what it gave, or, when something could not be given back,
+/// [`OnSiteReason::ControlsNotReturned`] in its place (item 6).
+fn give_back_held<C: WorkerApi>(
+    program: &Program,
+    host: &mut WorkerHost<C>,
+    limits: &JobLimits,
+    journal_at: Option<(PathBuf, JobKey, crate::inputs::ServiceSources)>,
+    lost_path: bool,
+    result: Result<VmState, JobError>,
+) -> Result<VmState, JobError> {
+    if host.controls().is_none_or(|controls| controls.is_empty()) {
+        return result;
+    }
+    let mut journal = journal_at.and_then(|(dir, key, sources)| match Journal::open(&dir, &key) {
+        Ok(journal) => Some(JobJournal::new(journal, sources)),
+        Err(error) => {
+            tracing::warn!(%error, "the cleanup cannot record what it gives back");
+            None
+        }
+    });
+    let cleanup = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        controls::clean_up(program, host, limits, journal.as_mut(), lost_path);
+    }));
+    if cleanup.is_err() {
+        tracing::warn!("the cleanup panicked");
+    }
+    if host.controls().is_none_or(|controls| controls.is_empty()) {
+        return result;
+    }
+    if let Err(error) = &result {
+        use crate::oplog::LogSafe as _;
+        tracing::warn!(
+            error = %error.log_text(),
+            "the run ended with controls or routines it could not give back"
+        );
+    }
+    Err(JobError::OnSiteInterventionRequired(
+        OnSiteReason::ControlsNotReturned,
+    ))
 }
 
 /// What the journal binds a job to (ADR-485): the document's hash when the job has one, else the
@@ -2594,8 +2657,32 @@ where
         if failed.1 > 0 {
             host.step_resends();
         }
-        let outcome = vm.step_with_declarations(program, variant.as_ref(), host);
+        let mut tracked = Tracked::new(
+            host,
+            journal.as_deref_mut().map(JobJournal::journal_mut),
+            variant.as_ref(),
+        );
+        let outcome = vm.step_with_declarations(program, variant.as_ref(), &mut tracked);
+        let stop = tracked.stop.take();
         host.step_ends();
+        match stop {
+            Some(Stop::Journal(error)) => return Err(JobError::Journal(error)),
+            // Terminal like a VM error (ADR-605 item 2): the request was not sent.
+            Some(Stop::Refused(did)) => {
+                let at = StepRef {
+                    pc,
+                    steps: vm.state.steps,
+                };
+                let error = JobError::ControlRefused { pc, did };
+                return Err(stop_run(
+                    journal,
+                    at,
+                    RunStop::ControlRefused { did },
+                    error,
+                ));
+            }
+            None => {}
+        }
         if vm.state.steps > at.steps {
             // The instruction completed.
             unsent = None;
@@ -2782,38 +2869,53 @@ where
         return Ok(true);
     };
     count_procedure_resume(journal.journal_mut(), *limits, cancelled)?;
-    let target_vin = journal.state().facts.target_vin.clone();
-    if target_vin.is_some() {
-        let sources = journal.sources().clone();
-        own_reads(host, OwnRead::Identification, |host| {
-            restart::check_procedure_identity(
-                program,
-                target_vin.as_ref(),
-                &sources,
-                host,
-                cancelled,
-                |_| Ok(()),
-            )
-        })
-        .map_err(|error| {
-            // The abort is the journal's last record, so the unsent request's marker is
-            // withdrawn before it: the request is provably unsent here (ADR-392).
-            let error = if matches!(error, JobError::IdentityMismatch { .. }) {
-                withdraw_unsent(Some(&mut *journal), marker.take(), error)
-            } else {
-                error
-            };
-            journal_identity_abort(journal.journal_mut(), error)
-        })?;
-    }
+    recheck_identity(program, host, journal, cancelled).map_err(|error| {
+        // The abort is the journal's last record, so the unsent request's marker is
+        // withdrawn before it: the request is provably unsent here (ADR-392).
+        let error = if matches!(error, JobError::IdentityMismatch { .. }) {
+            withdraw_unsent(Some(&mut *journal), marker.take(), error)
+        } else {
+            error
+        };
+        journal_identity_abort(journal.journal_mut(), error)
+    })?;
     Ok(true)
+}
+
+/// Reads the vehicle's VIN again through the program's source, on a link opened again, and
+/// compares it with the one `journal` names; a journal that names none reads nothing.
+pub(crate) fn recheck_identity<H, S>(
+    program: &Program,
+    host: &mut H,
+    journal: &mut JobJournal<S>,
+    cancelled: &AtomicBool,
+) -> Result<(), JobError>
+where
+    H: DiagHost<Error = HostError> + RuntimeInputs + ProcedurePosition,
+    S: Store,
+{
+    let target_vin = journal.state().facts.target_vin.clone();
+    if target_vin.is_none() {
+        return Ok(());
+    }
+    let sources = journal.sources().clone();
+    own_reads(host, OwnRead::Identification, |host| {
+        restart::check_procedure_identity(
+            program,
+            target_vin.as_ref(),
+            &sources,
+            host,
+            cancelled,
+            |_| Ok(()),
+        )
+    })
 }
 
 /// Opens the link again after the path to the VCI was lost, within the run's bounds (design
 /// 8.2.5, ADR-393): `Ok(false)` when the run already opened its link `max_link_reopens` times,
 /// the host cannot open it, or the VCI did not come back within `vci_return_wait`; a cancel taken
 /// at a poll is [`JobError::Cancelled`]. The host opens the link every `reopen_poll`.
-fn reopen_within<H: ProcedurePosition>(
+pub(crate) fn reopen_within<H: ProcedurePosition>(
     host: &mut H,
     limits: &JobLimits,
     cancelled: &AtomicBool,
@@ -2885,6 +2987,32 @@ fn withdraw_unsent<S: Store>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(debug_assertions)]
+    mod controls;
+    /// A release build gives no VCI the simulator permission, so it has no simulated ECU.
+    #[cfg(not(debug_assertions))]
+    mod controls {
+        use super::{EventSender, Mutex};
+
+        #[derive(Clone)]
+        pub(super) enum Wire {}
+
+        impl Wire {
+            pub(super) fn answer(
+                &self,
+                _: &[u8],
+                _: vci_service_interface::ComPrimitiveHandle,
+                _: &Mutex<Option<EventSender>>,
+            ) {
+                match *self {}
+            }
+        }
+
+        pub(super) fn simulator_version() -> vci_service_interface::VersionResponse {
+            vci_service_interface::VersionResponse::default()
+        }
+    }
+
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -15832,6 +15960,9 @@ def main():
         start_failures: Mutex<std::collections::VecDeque<tonic::Status>>,
         /// The tags of the starts and how late the starts are answered.
         tagging: Tagging,
+        /// A simulated ECU that answers each request, so the VCI identifies as the simulator;
+        /// none: the fake answers as `on_start` and the scripts say.
+        ecu: Option<controls::Wire>,
     }
 
     /// How a [`FakeWorker`] answers a start (ADR-416): the primitive is always started and its
@@ -16088,8 +16219,11 @@ def main():
             _: tonic::Request<vci_service_interface::GetVersionRequest>,
         ) -> Result<tonic::Response<vci_service_interface::VersionResponse>, tonic::Status>
         {
-            // The link stays read-only.
-            unimplemented()
+            // The link stays read-only, unless the fake is a simulator.
+            if self.ecu.is_none() {
+                return unimplemented();
+            }
+            Ok(tonic::Response::new(controls::simulator_version()))
         }
         async fn get_timestamp(
             &self,
@@ -16295,6 +16429,19 @@ def main():
                     .lock()
                     .unwrap()
                     .insert(cop_handle, tag);
+            }
+            if let Some(ecu) = &self.ecu {
+                let handle = vci_service_interface::ComPrimitiveHandle {
+                    module_handle: 1,
+                    cll_handle: 1,
+                    cop_handle,
+                };
+                ecu.answer(&request.cop_data, handle, &self.events);
+                return Ok(tonic::Response::new(
+                    vci_service_interface::ComPrimitiveResponse {
+                        cop_handle: Some(handle),
+                    },
+                ));
             }
             let answer = self.tagging.answers.lock().unwrap().pop_front();
             let scripted = self.start_script.lock().unwrap().pop_front();
@@ -16724,6 +16871,40 @@ def main():
         }
     }
 
+    /// [`fake_worker_recording`] whose requests `ecu` answers, as a simulated VCI.
+    #[cfg(debug_assertions)]
+    async fn fake_worker_with_ecu(
+        ecu: controls::Wire,
+    ) -> (WorkerClient, Arc<Mutex<Vec<&'static str>>>, SetComParams) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let set = Arc::new(Mutex::new(Vec::new()));
+        let service = FakeWorker {
+            fail_disconnect: false,
+            fail_open: false,
+            calls: Arc::clone(&calls),
+            comparams: Mutex::new(Vec::new()),
+            set: Arc::clone(&set),
+            refuse_set: None,
+            ecu: Some(ecu),
+            starts: true,
+            started: Arc::default(),
+            cancelled: Arc::default(),
+            cancel: CancelAnswer::Done,
+            on_start: None,
+            start_script: Mutex::default(),
+            released: Arc::new(tokio::sync::Semaphore::new(0)),
+            sent: Arc::new(tokio::sync::Semaphore::new(0)),
+            events: Arc::default(),
+            device_clock: false,
+            disconnect_script: Mutex::default(),
+            module_script: Mutex::default(),
+            destroy_script: Mutex::default(),
+            start_failures: Mutex::default(),
+            tagging: Tagging::default(),
+        };
+        serve(service, calls, set).await
+    }
+
     /// Serves a [`FakeWorker`] on a loopback port; returns a client for it and the log of the
     /// RPCs it recorded.
     async fn fake_worker(fail_disconnect: bool) -> (WorkerClient, Arc<Mutex<Vec<&'static str>>>) {
@@ -16759,6 +16940,7 @@ def main():
             comparams: Mutex::new(Vec::new()),
             set: Arc::clone(&set),
             refuse_set: None,
+            ecu: None,
             starts: false,
             started: Arc::default(),
             cancelled: Arc::default(),
@@ -16794,6 +16976,7 @@ def main():
             comparams: Mutex::new(Vec::new()),
             set: Arc::clone(&set),
             refuse_set: None,
+            ecu: None,
             starts: false,
             started: Arc::default(),
             cancelled: Arc::default(),
@@ -16831,6 +17014,7 @@ def main():
             comparams: Mutex::new(Vec::new()),
             set: Arc::clone(&set),
             refuse_set: None,
+            ecu: None,
             starts: true,
             started: Arc::default(),
             cancelled: Arc::default(),
@@ -16877,6 +17061,7 @@ def main():
             comparams: Mutex::new(Vec::new()),
             set: Arc::clone(&set),
             refuse_set,
+            ecu: None,
             starts: false,
             started: Arc::default(),
             cancelled: Arc::default(),
@@ -17072,6 +17257,7 @@ def main():
             comparams: Mutex::new(Vec::new()),
             set: Arc::clone(&set),
             refuse_set: None,
+            ecu: None,
             starts: true,
             started: Arc::clone(&started),
             cancelled: Arc::clone(&cancelled),

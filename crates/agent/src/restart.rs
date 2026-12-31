@@ -217,6 +217,9 @@ pub enum OnSiteReason {
     /// Nothing is sent and no resume is counted, whatever the journal holds; the hash is not
     /// reported (ADR-485).
     JobContentDiffers,
+    /// An IO control or a routine the run held could not be given back (ADR-605 item 6). It
+    /// replaces the procedure's verdict or a cancel as the job's end.
+    ControlsNotReturned,
     /// Test builds only: the restart order of a redone transfer passed steps 1 to 4b-3 and the
     /// tests' `resume_to_erase` stopped it there, before the erase (step 4c), so the tests can see
     /// the teardown's outcome (`teardown`), the default-session confirmation (`confirmed`) and the

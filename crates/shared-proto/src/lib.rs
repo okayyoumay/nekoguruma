@@ -344,6 +344,9 @@ pub enum FailureCode {
     /// `needsOnSiteRecovery` end it gives every other kind under the same rule, which marks that
     /// end as final.
     NotHeldByAgent,
+    /// An actuator test was interrupted, by a lost path, a host error or a panic, and every IO
+    /// control and routine it held was given back (5.6, ADR-605). Declared last, as above.
+    InterruptedOutputsReturned,
 }
 
 impl FailureCode {
@@ -373,6 +376,7 @@ impl FailureCode {
             FailureCode::OperatorNotAllowed => "operatorNotAllowed",
             FailureCode::InstructionNoLongerVerifies => "instructionNoLongerVerifies",
             FailureCode::NotHeldByAgent => "notHeldByAgent",
+            FailureCode::InterruptedOutputsReturned => "interruptedOutputsReturned",
             FailureCode::Other => "other",
         }
     }
@@ -404,6 +408,7 @@ impl FailureCode {
             "operatorNotAllowed" => FailureCode::OperatorNotAllowed,
             "instructionNoLongerVerifies" => FailureCode::InstructionNoLongerVerifies,
             "notHeldByAgent" => FailureCode::NotHeldByAgent,
+            "interruptedOutputsReturned" => FailureCode::InterruptedOutputsReturned,
             "other" => FailureCode::Other,
             _ => return None,
         })
@@ -514,6 +519,7 @@ mod wire_name_tests {
             Other,
             InstructionNoLongerVerifies,
             NotHeldByAgent,
+            InterruptedOutputsReturned,
         ];
         // A new variant fails to compile here until it is in the list above.
         for code in &codes {
@@ -541,7 +547,8 @@ mod wire_name_tests {
                 | OperatorNotAllowed
                 | Other
                 | InstructionNoLongerVerifies
-                | NotHeldByAgent => {}
+                | NotHeldByAgent
+                | InterruptedOutputsReturned => {}
             }
             assert_eq!(
                 FailureCode::from_wire_name(code.wire_name()).as_ref(),
@@ -558,6 +565,10 @@ mod wire_name_tests {
             "instructionNoLongerVerifies"
         );
         assert_eq!(FailureCode::NotHeldByAgent.wire_name(), "notHeldByAgent");
+        assert_eq!(
+            FailureCode::InterruptedOutputsReturned.wire_name(),
+            "interruptedOutputsReturned"
+        );
         assert!(FailureCode::from_wire_name("Procedure").is_none());
         assert!(FailureCode::from_wire_name("").is_none());
     }
@@ -593,6 +604,7 @@ mod wire_name_tests {
             Other,
             InstructionNoLongerVerifies,
             NotHeldByAgent,
+            InterruptedOutputsReturned,
         ];
         for (index, code) in codes.iter().enumerate() {
             let bytes = postcard::to_allocvec(code).expect("encode");

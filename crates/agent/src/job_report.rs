@@ -50,6 +50,13 @@ pub enum JournalStanding {
     /// The job ends as the journal says, whatever the run's own error (a pre-run check can refuse
     /// before the journal is read).
     Decided(JournalVerdict),
+    /// The journal holds IO controls or routines that are not settled: a resume would give them
+    /// back and run nothing else (ADR-605 item 8).
+    CleanUp,
+    /// A cleanup pass gave everything back and the journal holds no verdict (ADR-606): the
+    /// program never runs again. An actuator test ends [`interrupted_outputs_returned`], which the
+    /// intake knows by the job's kind; any other job as [`Self::settled_state`] says.
+    GivenBack,
     /// A resume would end in on-site intervention for this reason, which includes a journal
     /// that is missing where one is due and one that cannot be read back.
     OnSite {
@@ -69,6 +76,8 @@ pub enum JournalVerdict {
     Aborted { identity: IdentityKind },
     /// A run stopped on the step limit or on an instruction the VM refused (ADR-288).
     Stopped(StoppedRun),
+    /// The program ran to its end (ADR-606); `vm_state` is its encoded final state.
+    Completed { vm_state: Vec<u8> },
 }
 
 impl JournalStanding {
@@ -112,6 +121,11 @@ impl JournalStanding {
                 Self::Decided(JournalVerdict::Aborted { identity })
             }
             RestartDecision::Stopped(stopped) => Self::Decided(JournalVerdict::Stopped(stopped)),
+            RestartDecision::Completed(vm_state) => {
+                Self::Decided(JournalVerdict::Completed { vm_state })
+            }
+            RestartDecision::CleanUp => Self::CleanUp,
+            RestartDecision::GivenBack => Self::GivenBack,
         }
     }
 
@@ -122,9 +136,11 @@ impl JournalStanding {
     /// leaves a job open on an I/O error looks at the error before it asks.
     pub fn without_program(journal: Result<&JournalState, &JournalError>) -> Option<Self> {
         match journal {
-            Ok(state) => match decided(&state.facts) {
+            Ok(state) if !state.open_controls().is_empty() => Some(Self::CleanUp),
+            Ok(state) => match decided(state) {
                 // A terminal decision is never resumable, so no flash plan is asked about.
                 Some(decision) => Some(Self::of_decision(decision, false)),
+                None if state.cleanup_passes() > 0 => Some(Self::GivenBack),
                 None => (!state.holds_progress()).then_some(Self::Clean),
             },
             Err(JournalError::NotFound | JournalError::InvalidJobId(_)) => Some(Self::Clean),
@@ -141,7 +157,8 @@ impl JournalStanding {
         match self {
             Self::Decided(verdict) => Some(verdict_state(verdict)),
             Self::OnSite { reason, .. } => Some(on_site(reason)),
-            Self::Clean | Self::Resumable { .. } => None,
+            Self::GivenBack => Some(on_site(&OnSiteReason::InterruptedHoldingControls)),
+            Self::Clean | Self::Resumable { .. } | Self::CleanUp => None,
         }
     }
 
@@ -223,6 +240,10 @@ pub fn outcome<T>(
     {
         return JobOutcome::Terminal(on_site(reason));
     }
+    // A restart's cleanup pass of an actuator test gave everything back (ADR-605 item 6).
+    if matches!(error, JobError::ActuatorTestInterrupted) {
+        return JobOutcome::Terminal(interrupted_outputs_returned());
+    }
     // Another run owns the journal: that run reports the job.
     if matches!(
         error,
@@ -269,6 +290,14 @@ pub fn outcome<T>(
         JournalStanding::OnSite { reason, .. } => {
             return JobOutcome::Terminal(on_site(reason));
         }
+        // What is held is given back by a later resume, unless every resume would be refused.
+        JournalStanding::CleanUp => {
+            return if repeats_on_every_resume(error) {
+                JobOutcome::Terminal(on_site(&OnSiteReason::ControlsNotReturned))
+            } else {
+                JobOutcome::Open
+            };
+        }
         JournalStanding::Resumable { .. } => {
             return if repeats_on_every_resume(error) {
                 JobOutcome::Terminal(JobState::NeedsOnSiteRecovery {
@@ -280,7 +309,8 @@ pub fn outcome<T>(
         }
         // Only a journal fault reaches here: the decision may not be durable, so the resume
         // reports what the journal then holds.
-        JournalStanding::Decided(_) => return JobOutcome::Open,
+        // The next dequeue ends a job whose cleanup pass gave everything back.
+        JournalStanding::Decided(_) | JournalStanding::GivenBack => return JobOutcome::Open,
         JournalStanding::Clean => {}
     }
     // A refusal or failure that precedes everything the run sends is a precondition failure on a
@@ -333,6 +363,7 @@ pub fn outcome<T>(
         | JobError::ControlRefused { .. }
         | JobError::ControlTimeLimit { .. }
         | JobError::Vm { .. }
+        | JobError::ActuatorTestInterrupted
         | JobError::OnSiteInterventionRequired(_) => unreachable!("decided before the standing"),
     })
 }
@@ -404,9 +435,20 @@ pub fn interrupted_outputs_returned() -> JobState {
     }
 }
 
+/// How an actuator test ends that was interrupted after it began and whose journal shows nothing
+/// held: a take is journaled before it is sent, so there is nothing to give back (ADR-606).
+pub fn actuator_test_held_nothing() -> JobState {
+    JobState::Failed {
+        code: FailureCode::InterruptedOutputsReturned,
+        detail: "an actuator test was interrupted; it held no outputs".to_owned(),
+        procedure_code: None,
+    }
+}
+
 /// How a job ends when a check refuses it before its run, as the journal stands (ADR-513 item 7):
 /// a job that has not begun is `preconditionFailed` with `code`; a begun one whose journal is
-/// clean, `failed` with it; a decided or unreadable journal gives its own ending; a resumable
+/// clean, `failed` with it; a decided or unreadable journal gives its own ending; a journal with
+/// something held ends on site as not returned (ADR-605 item 6); a resumable
 /// journal, or a standing not known without the program (`None`), needs on-site recovery. The
 /// details are fixed words: the cause goes to the log.
 pub fn ended_by_standing(
@@ -426,6 +468,7 @@ pub fn ended_by_standing(
             detail: String::new(),
             procedure_code: None,
         },
+        Some(JournalStanding::CleanUp) => on_site(&OnSiteReason::ControlsNotReturned),
         Some(standing) => standing
             .settled_state()
             .unwrap_or_else(not_resumable_by_the_agent),
@@ -442,6 +485,7 @@ fn not_resumable_by_the_agent() -> JobState {
 /// The state the journal's own verdict gives: what the run that wrote it reported.
 fn verdict_state(verdict: &JournalVerdict) -> JobState {
     match verdict {
+        JournalVerdict::Completed { .. } => JobState::Completed,
         JournalVerdict::Failed { code, detail } => procedure_failed(code, detail),
         JournalVerdict::Aborted { identity } => identity_mismatch(*identity),
         JournalVerdict::Stopped(stopped) => JobState::Failed {
@@ -504,6 +548,7 @@ pub(crate) fn repeats_on_every_resume(error: &JobError) -> bool {
         JobError::ProcedureFailed { .. }
         | JobError::IdentityMismatch { .. }
         | JobError::StepLimit(_)
+        | JobError::ActuatorTestInterrupted
         | JobError::OnSiteInterventionRequired(_) => false,
     }
 }
@@ -586,6 +631,7 @@ pub(crate) fn on_site_text(reason: &OnSiteReason) -> String {
         OnSiteReason::ArtifactDiffers => "ArtifactDiffers".to_owned(),
         OnSiteReason::JobContentDiffers => "JobContentDiffers".to_owned(),
         OnSiteReason::ControlsNotReturned => "ControlsNotReturned".to_owned(),
+        OnSiteReason::InterruptedHoldingControls => "InterruptedHoldingControls".to_owned(),
         #[cfg(test)]
         OnSiteReason::StoppedBeforeErase { flash_session, .. } => {
             format!("StoppedBeforeErase: flash session {flash_session}")
@@ -632,6 +678,7 @@ mod tests {
     use crate::guards::GuardError;
     use crate::inputs::TableError;
     use crate::journal::StepRef;
+    use crate::journal::{ControlItem, ControlOutcome, ControlStart, SettledBy};
     use diag_ir::VmState;
     use diag_ir::{Idempotency, Interruptible, Op, Section, Vm, VmError, WaitingOn};
     use std::path::PathBuf;
@@ -1689,5 +1736,67 @@ mod tests {
         ] {
             assert_eq!(run(error, true, &decided()), JobOutcome::Open);
         }
+    }
+
+    /// A journal with something held: whatever refuses a run for good ends the job as not given
+    /// back, and anything that may pass leaves it for the next cleanup.
+    #[test]
+    fn a_journal_with_something_held_ends_on_site_only_for_what_every_resume_would_refuse() {
+        let not_returned = on_site(&OnSiteReason::ControlsNotReturned);
+        let held = JournalStanding::CleanUp;
+        assert_eq!(state(JobError::NoArtifact, false, &held), not_returned);
+        assert_eq!(run(JobError::Panicked, false, &held), JobOutcome::Open);
+        assert_eq!(
+            ended_by_standing(true, Some(&held), FailureCode::Internal),
+            not_returned
+        );
+        assert_eq!(held.ended_by_run_cancel(true), None);
+        assert_eq!(
+            state(JobError::ActuatorTestInterrupted, false, &held),
+            interrupted_outputs_returned()
+        );
+    }
+
+    /// A journal that shows something held is that whatever the program, and a resume of a
+    /// completed one with nothing left reports completion.
+    #[test]
+    fn a_journals_held_controls_and_completion_give_its_standing() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = program();
+        let mut journal =
+            Journal::create(dir.path(), &key(), None, None, None, &content()).unwrap();
+        journal.commit_run_start(at(0), b"state").unwrap();
+        journal
+            .commit_control_started(ControlStart {
+                target: 0,
+                item: ControlItem::IoControl { did: 0x1100 },
+                request: vec![0x2F, 0x11, 0x00, 0x00],
+                mask: None,
+            })
+            .unwrap();
+        journal.commit_run_completed(b"state").unwrap();
+        assert_eq!(
+            JournalStanding::without_program(Ok(journal.state())),
+            Some(JournalStanding::CleanUp)
+        );
+        assert_eq!(
+            JournalStanding::of(&program, Ok(journal.state()), false),
+            JournalStanding::CleanUp
+        );
+        journal
+            .commit_control_settled(
+                0,
+                ControlItem::IoControl { did: 0x1100 },
+                ControlOutcome::Settled {
+                    by: SettledBy::Answer,
+                    mask: None,
+                },
+            )
+            .unwrap();
+        let standing = JournalStanding::without_program(Ok(journal.state()));
+        assert_eq!(
+            standing.and_then(|standing| standing.settled_state()),
+            Some(JobState::Completed)
+        );
     }
 }

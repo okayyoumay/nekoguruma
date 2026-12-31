@@ -8,7 +8,7 @@ use vci_service_interface::event_notification::EventData;
 use super::*;
 use crate::controls::CleanupDeadline;
 use crate::inputs::ServiceSources;
-use crate::journal::{OpenControl, Vin};
+use crate::journal::{NotReturned, OpenControl, Vin};
 
 /// A simulated ECU behind a fake worker, with what it saw.
 pub(super) struct Sim {
@@ -28,6 +28,18 @@ pub(super) struct Sim {
     /// Whether a cleanup deadline was published when the first request starting with these
     /// bytes arrived.
     probe: Option<(Vec<u8>, CleanupDeadline, Option<bool>)>,
+    /// What a kill would leave when a request starting with these bytes arrives.
+    snapshot: Option<Snapshot>,
+}
+
+/// The journal as it stands when a request arrives, and the requests that reached the ECU
+/// before it: what is left of a job whose agent died right there.
+struct Snapshot {
+    prefix: Vec<u8>,
+    journal: PathBuf,
+    to: PathBuf,
+    /// The requests the ECU had taken then.
+    sent: Option<usize>,
 }
 
 /// A clock that moves only when a `Wait` is polled, by [`TICK`], or when a test advances it,
@@ -90,6 +102,14 @@ impl Wire {
         events: &Mutex<Option<EventSender>>,
     ) {
         let mut sim = self.0.lock().unwrap();
+        let before = sim.requests.len();
+        if let Some(snapshot) = &mut sim.snapshot
+            && snapshot.sent.is_none()
+            && request.starts_with(&snapshot.prefix)
+        {
+            std::fs::copy(&snapshot.journal, &snapshot.to).unwrap();
+            snapshot.sent = Some(before);
+        }
         sim.requests.push(request.to_vec());
         if sim
             .cancel_on
@@ -226,6 +246,7 @@ fn wire_to(config: EcuConfig) -> Wire {
         refuse_on: None,
         advance_on: None,
         probe: None,
+        snapshot: None,
     })))
 }
 
@@ -1033,4 +1054,292 @@ async fn the_cleanup_deadline_is_published_before_the_return_at_a_limit() {
     assert!(timed_out(&ran.result), "{:?}", ran.result);
     let seen = wire.0.lock().unwrap().probe.as_ref().and_then(|p| p.2);
     assert_eq!(seen, Some(true));
+}
+
+/// What a restart finds of a job whose agent died: the journal in `dir` and an ECU that holds
+/// what the job had taken.
+struct Killed {
+    dir: PathBuf,
+    wire: Wire,
+    vin: String,
+}
+
+const MARKER: &str = "    diag.request(0x22, {\"did\": 0xF190})\n";
+const READ_VIN: [u8; 3] = [0x22, 0xF1, 0x90];
+
+/// Runs `body`'s job and takes what a kill at the first request starting with `at` would leave.
+async fn killed_at(body: &str, at: &[u8]) -> Killed {
+    let config = ecu_config();
+    let vin = config.vin.clone();
+    let wire = wire_to(config);
+    let (first, dir) = (
+        journal_dir("controls-first"),
+        journal_dir("controls-killed"),
+    );
+    let name = format!(
+        "{}.journal",
+        crate::journal::job_file_stem(&job_key()).unwrap()
+    );
+    wire.0.lock().unwrap().snapshot = Some(Snapshot {
+        prefix: at.to_vec(),
+        journal: first.join(&name),
+        to: dir.join(&name),
+        sent: None,
+    });
+    run_in(&first, worker(&wire).await, job(body), None, Some(&vin)).await;
+    let (before, sent) = {
+        let sim = wire.0.lock().unwrap();
+        let sent = sim.snapshot.as_ref().and_then(|snapshot| snapshot.sent);
+        let sent = sent.expect("the run reached the request");
+        (sim.requests[..sent].to_vec(), sent)
+    };
+    assert_eq!(before.len(), sent);
+    let survived = wire_to(ecu_config());
+    for request in &before {
+        survived.0.lock().unwrap().ecu.request(request);
+    }
+    Killed {
+        dir,
+        wire: survived,
+        vin,
+    }
+}
+
+impl Killed {
+    /// Resumes the job of `body` under `limits` for a job that targets `vin`.
+    async fn restart_with(&self, body: &str, limits: JobLimits, vin: &str) -> Ran {
+        let setup = JournalSetup {
+            dir: self.dir.clone(),
+            key: job_key(),
+            sources: ServiceSources::default(),
+            vin: Some(Vin::new(vin.to_owned())),
+            intended_software_version: None,
+        };
+        let job = job(body);
+        let config = job.declared_link().unwrap();
+        let run = resume_program_journaled(
+            worker(&self.wire).await,
+            &config,
+            job,
+            limits,
+            setup,
+            full_guards("controls"),
+            None,
+        )
+        .await;
+        let journal = Journal::open(&self.dir, &job_key()).expect("the journal");
+        Ran {
+            result: run.result,
+            open: journal.state().open_controls().to_vec(),
+            stopped: journal.state().facts.run_stopped.clone(),
+        }
+    }
+
+    async fn restart(&self, body: &str) -> Ran {
+        self.restart_with(body, after_loss_limits(), &self.vin)
+            .await
+    }
+
+    fn state(&self) -> JournalState {
+        Journal::read(&self.dir, &job_key()).expect("the journal")
+    }
+
+    /// Nothing but the reads of the VIN and these reached the ECU after the kill.
+    fn assert_sent_only(&self, expected: &[&[u8]]) {
+        let mut sent = self.wire.requests();
+        sent.retain(|request| !request.starts_with(&READ_VIN));
+        assert_eq!(sent, expected);
+    }
+}
+
+fn holding(mark: &str) -> String {
+    format!("{mark}def main():\n    open()\n    take_fan()\n    start_purge()\n{MARKER}")
+}
+
+const ACTUATOR: &str = "# @actuatorTest\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_gives_back_what_a_killed_job_held_and_runs_nothing_else_of_it() {
+    for (mark, actuator) in [(ACTUATOR, true), ("", false)] {
+        let body = holding(mark);
+        let killed = killed_at(&body, &READ_VIN).await;
+        assert!(!killed.wire.controlled().is_empty());
+        assert!(!killed.wire.routines().is_empty());
+        let ran = killed.restart(&body).await;
+        if actuator {
+            assert!(
+                matches!(ran.result, Err(JobError::ActuatorTestInterrupted)),
+                "{:?}",
+                ran.result
+            );
+        } else {
+            assert!(
+                matches!(
+                    ran.result,
+                    Err(JobError::OnSiteInterventionRequired(
+                        OnSiteReason::InterruptedHoldingControls
+                    ))
+                ),
+                "{:?}",
+                ran.result
+            );
+        }
+        killed.wire.assert_nothing_held();
+        assert!(ran.open.is_empty(), "{:?}", ran.open);
+        killed.assert_sent_only(&[&STOP_PURGE, &[0x2F, 0x11, 0x00, 0x00, 0xC0]]);
+        assert_eq!(killed.state().cleanup_passes(), 1);
+
+        // The agent dies before it records the end: the next restart reports the same end and
+        // runs nothing of the procedure.
+        let sent = killed.wire.requests().len();
+        let again = killed.restart(&body).await;
+        assert_eq!(format!("{:?}", again.result), format!("{:?}", ran.result));
+        assert_eq!(killed.wire.requests().len(), sent);
+        assert_eq!(killed.state().cleanup_passes(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_return_refused_or_unanswered_at_a_restart_is_sent_once_and_ends_on_site() {
+    for (fault, why) in [
+        (
+            Fault::NegativeResponse {
+                nrc: sim_ecu::Nrc::ConditionsNotCorrect,
+            },
+            NotReturned::Nrc(0x22),
+        ),
+        (Fault::DropResponse, NotReturned::NoAnswer),
+    ] {
+        for refused in [&RETURN_FAN[..], &STOP_PURGE[..]] {
+            let body = holding(ACTUATOR);
+            let killed = killed_at(&body, &READ_VIN).await;
+            // Every attempt is refused, so a repeat would be seen.
+            for n in 1..=3 {
+                killed.wire.0.lock().unwrap().ecu.inject_for_nth_request(
+                    refused,
+                    std::num::NonZeroU32::new(n).unwrap(),
+                    fault,
+                );
+            }
+            let ran = killed.restart(&body).await;
+            assert!(on_site(&ran.result), "{:?}", ran.result);
+            assert_eq!(killed.wire.sent(refused).len(), 1, "{why:?}");
+            assert_eq!(ran.open.len(), 1, "{:?}", ran.open);
+            assert_eq!(ran.open[0].not_returned, Some(why));
+
+            // A further restart is a further pass, which sends what is still open once more.
+            killed.restart(&body).await;
+            assert_eq!(killed.wire.sent(refused).len(), 2, "{why:?}");
+            assert_eq!(killed.state().cleanup_passes(), 2);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_does_not_stop_a_routine_the_procedure_had_stopped() {
+    let body = format!(
+        "def main():\n    open()\n    take_fan()\n    start_purge()\n    stop_purge()\n{MARKER}"
+    );
+    let killed = killed_at(&body, &READ_VIN).await;
+    let ran = killed.restart(&body).await;
+    assert!(ran.open.is_empty(), "{:?}", ran.open);
+    killed.wire.assert_nothing_held();
+    assert!(killed.wire.sent(&STOP_PURGE).is_empty());
+}
+
+/// The return the procedure had in flight, safe to repeat and inside an uninterruptible
+/// section, is not sent again as the procedure's step: only the cleanup returns the control.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_return_in_flight_in_an_uninterruptible_section_is_not_resent_by_the_procedure() {
+    let body = "# @section uninterruptible expected=1000\ndef held():\n    take_fan()\n    \
+                # @idempotency safe\n    diag.request(0x2F, {\"did\": 0x1100, \"control\": 0x00, \"mask\": 0x80})\n    \
+                take_pump()\n\n\
+                def main():\n    open()\n    held()\n";
+    let killed = killed_at(body, &RETURN_FAN).await;
+    let ran = killed.restart(body).await;
+    assert!(killed.state().section_interrupted());
+    killed.wire.assert_nothing_held();
+    assert!(ran.open.is_empty(), "{:?}", ran.open);
+    // The cleanup's own return, with the mask of the take and not the procedure's, and nothing
+    // of the steps after it.
+    killed.assert_sent_only(&[&[0x2F, 0x11, 0x00, 0x00, 0xC0]]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_at_another_vehicle_sends_nothing_and_ends_on_site() {
+    let body = holding(ACTUATOR);
+    let mut killed = killed_at(&body, &READ_VIN).await;
+    let mut other = ecu_config();
+    other.vin = "NGRMKSA10VK999999".to_owned();
+    killed.wire = wire_to(other);
+    let ran = killed.restart(&body).await;
+    assert!(on_site(&ran.result), "{:?}", ran.result);
+    killed.assert_sent_only(&[]);
+    assert_eq!(ran.open.len(), 2, "{:?}", ran.open);
+    assert_eq!(killed.state().facts.identity_mismatch, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_past_the_resume_limit_sends_nothing_and_ends_on_site() {
+    let body = holding(ACTUATOR);
+    let killed = killed_at(&body, &READ_VIN).await;
+    let limits = JobLimits {
+        max_procedure_resumes: 0,
+        ..after_loss_limits()
+    };
+    let ran = killed.restart_with(&body, limits, &killed.vin).await;
+    assert!(on_site(&ran.result), "{:?}", ran.result);
+    assert!(killed.wire.requests().is_empty());
+    assert_eq!(ran.open.len(), 2);
+}
+
+/// A resume that is refused for the job's own data cannot give back what is held, and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_refused_for_another_target_vin_ends_as_not_returned() {
+    let body = holding(ACTUATOR);
+    let killed = killed_at(&body, &READ_VIN).await;
+    let ran = killed
+        .restart_with(&body, after_loss_limits(), "NGRMKSA10VK999999")
+        .await;
+    assert!(
+        matches!(
+            ran.result,
+            Err(JobError::OnSiteInterventionRequired(
+                OnSiteReason::ControlsNotReturned
+            ))
+        ),
+        "{:?}",
+        ran.result
+    );
+    assert!(killed.wire.requests().is_empty());
+    assert_eq!(ran.open.len(), 2);
+}
+
+/// A job that completed, or failed, before the agent died in its cleanup ends as it did once the
+/// restart's cleanup has given everything back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_in_the_cleanup_ends_the_job_by_the_journals_verdict() {
+    let completed = "def main():\n    open()\n    take_fan()\n";
+    let failed = "def main():\n    open()\n    take_fan()\n    diag.fail(\"STOP\", \"here\")\n";
+    for (body, ok) in [(completed, true), (failed, false)] {
+        // The first return of the fan is the cleanup's.
+        let killed = killed_at(body, &RETURN_FAN).await;
+        let ran = killed.restart(body).await;
+        if ok {
+            ran.result.expect("completed");
+        } else {
+            assert!(
+                matches!(&ran.result, Err(JobError::ProcedureFailed { code, .. }) if code == "STOP"),
+                "{:?}",
+                ran.result
+            );
+        }
+        killed.wire.assert_nothing_held();
+        killed.assert_sent_only(&[&[0x2F, 0x11, 0x00, 0x00, 0xC0]]);
+        // With nothing held any more, a later resume reports the same without sending.
+        let sent = killed.wire.requests().len();
+        let again = killed.restart(body).await;
+        assert_eq!(again.result.is_ok(), ok, "{:?}", again.result);
+        assert_eq!(killed.wire.requests().len(), sent);
+    }
 }

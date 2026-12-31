@@ -520,11 +520,100 @@ fn converted_spec() -> JobSpec {
     }
 }
 
+/// The variant whose job takes an IO control and starts a routine and then waits, so it is
+/// killed holding both (ADR-605).
+const HELD_CONTROLS: &str = "held-controls";
+
+/// How long the held procedure waits for the kill, far longer than a test takes to see it.
+const HELD_WAIT_MS: u32 = 60_000;
+
+/// The fictional vehicle's engine controller, which has IO controls and a routine.
+fn vehicle() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../diag-frontend/examples/fictional-vehicle")
+}
+
+/// The engine controller's definition with a procedure that unlocks, takes the cooling fan,
+/// starts the purge valve test and waits, converted as the server would.
+fn held_controls_document() -> Vec<u8> {
+    let procedure = format!(
+        r#"
+# @actuatorTest
+def main():
+    diag.request(0x10, {{"sub": 0x03}})
+    seed = diag.request(0x27, {{"sub": 0x01}})
+    diag.request(0x27, {{"sub": 0x02, "key": seed["fields"]["seed"] ^ 0x5A5A5A5A}})
+    diag.request(0x2F, {{"did": 0x1100, "control": 0x03, "dutyCycle": 80, "relay": 1, "mask": 0xC0}})
+    diag.routine(0x0210, 0x01, {{"durationSeconds": 60}})
+    diag.wait({HELD_WAIT_MS})
+"#
+    );
+    let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(vehicle().join("ecm"))
+        .expect("the engine controller's directory")
+        .map(|entry| {
+            let entry = entry.expect("entry");
+            let name = entry.file_name().into_string().expect("UTF-8 name");
+            // A Windows checkout may have CRLF line ends.
+            let text = std::fs::read_to_string(entry.path())
+                .expect("a table")
+                .replace("\r\n", "\n");
+            (name, text.into_bytes())
+        })
+        .collect();
+    files.push(("held.star".to_owned(), procedure.into_bytes()));
+    files.sort();
+    let tables =
+        diag_frontend::tables::read_files(files).unwrap_or_else(|e| panic!("does not read: {e:?}"));
+    let definition = diag_frontend::tables::resolve(tables)
+        .unwrap_or_else(|e| panic!("does not resolve: {e:?}"));
+    let procedures = diag_frontend::convert::lower_procedures(&definition)
+        .unwrap_or_else(|e| panic!("does not lower: {e:?}"));
+    diag_frontend::convert::to_ir(&definition, &procedures)
+        .documents
+        .into_iter()
+        .find(|document| document.name == "ecmV1")
+        .expect("the variant ecmV1")
+        .bytes
+}
+
+/// The engine controller's simulator configuration, without the gateway's authentication, and
+/// with a session timer that outlasts the restart, so only the agent gives anything back.
+fn held_controls_ecu_config() -> String {
+    let text = std::fs::read_to_string(vehicle().join("sim/ecm.json")).expect("the ECU's file");
+    let mut config: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    config["require_gateway_auth"] = false.into();
+    config["s3_server_ms"] = 600_000.into();
+    config.to_string()
+}
+
+fn held_controls_spec() -> JobSpec {
+    let document = held_controls_document();
+    let program = agent::Job::from_document(
+        agent::JobDocument::new(document.clone()).expect("the document loads"),
+    )
+    .expect("the document carries its procedure")
+    .program()
+    .clone();
+    let sources = ServiceSources::from_document(
+        &agent::JobDocument::new(document.clone()).expect("the document loads"),
+        &program,
+    )
+    .expect("the document's identity table");
+    JobSpec {
+        program,
+        document: Some(document),
+        sources,
+        vin: "NGRMKSA10VK000123".to_owned(),
+        ..spec()
+    }
+}
+
 /// The job the harness's agent child runs, by the scenario's variant ([`Env::with_variant`]).
 fn spec_for(variant: &str) -> JobSpec {
     match variant {
         "" => spec(),
         CONVERTED => converted_spec(),
+        HELD_CONTROLS => held_controls_spec(),
         COMPLETED_PATH => JobSpec {
             program: completed_path_program(),
             ..spec()
@@ -2085,4 +2174,50 @@ fn assert_restart_origins(env: &Env, spec: &JobSpec) {
         seen[own..].iter().all(|(origin, _)| origin == "procedure"),
         "{text}"
     );
+}
+
+/// An agent killed while it holds an IO control and a running routine gives both back after its
+/// restart, each once, and runs nothing else of the job (ADR-605 item 8).
+#[test]
+#[serial]
+fn an_agent_killed_holding_controls_gives_them_back_after_its_restart() {
+    let spec = spec_for(HELD_CONTROLS);
+    let env = Env::with_variant(
+        "held-controls",
+        ENTRY,
+        HELD_CONTROLS,
+        &held_controls_ecu_config(),
+    );
+    let mut agent = env.spawn_agent();
+    // Both takes are journaled before they are sent; the trace shows the routine's start
+    // reached the ECU as well.
+    env.wait_for(
+        &spec,
+        Some(&mut agent),
+        "a held control and a started routine",
+        WAIT_FOR_BLOCK,
+        |state| {
+            state.open_controls().len() == 2
+                && env.trace().iter().any(|line| line == "uds 31 01 0210")
+        },
+    );
+    let status = agent.kill();
+    assert!(restart::died_of_kill(status), "{status}");
+
+    let result = env.restart(&spec);
+    assert!(
+        matches!(result, Err(agent::JobError::ActuatorTestInterrupted)),
+        "{result:?}"
+    );
+    let journal =
+        agent::journal::Journal::read(&env.journal_dir(), &spec.key).expect("the journal");
+    // An entry leaves only on the ECU's positive answer to its return or stop.
+    assert_eq!(journal.open_controls(), []);
+    let trace = env.trace();
+    let sent = |prefix: &str| trace.iter().filter(|line| line.starts_with(prefix)).count();
+    assert_eq!(sent("uds 2F"), 1, "{trace:?}");
+    assert_eq!(sent("uds 31 02 0210"), 1, "{trace:?}");
+    // Nothing of the procedure ran again.
+    assert_eq!(sent("uds 31 01"), 0, "{trace:?}");
+    assert_eq!(sent("uds 27"), 0, "{trace:?}");
 }

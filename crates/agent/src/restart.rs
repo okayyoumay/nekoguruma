@@ -23,6 +23,9 @@
 //! decides the read-back verification, `unsafe_continuation` and `plan_end_state` decide
 //! whether the program can go on after the plan (ADR-271 items 4 and 5).
 //!
+//! A journal that holds an open control entry comes before all of this: nothing of the program
+//! runs, only the cleanup (ADR-606).
+//!
 //! A journal that ends in a declared failure (ADR-280) or in an identity abort (ADR-286, the
 //! gates' or step 3a's mismatch, journaled by the runner) is final: `classify` decides it first
 //! and the job is not resumed.
@@ -79,6 +82,16 @@ pub enum RestartDecision {
     /// (ADR-288): the job is over and is not resumed, whatever its transfer state. Nothing is
     /// sent and no resume is counted.
     Stopped(StoppedRun),
+    /// The program ran to its end while the job still held something, and everything has been
+    /// given back since (ADR-606): the job is completed, with this encoded final VM state.
+    /// Nothing is sent and no resume is counted.
+    Completed(Vec<u8>),
+    /// The journal shows IO controls or routines that are not settled: only the cleanup runs,
+    /// whatever else the journal holds (ADR-605 item 8, ADR-606).
+    CleanUp,
+    /// A cleanup pass gave back everything the job held and the journal holds no verdict: the job
+    /// is over (ADR-606).
+    GivenBack,
 }
 
 /// What a restart starts from.
@@ -220,6 +233,9 @@ pub enum OnSiteReason {
     /// An IO control or a routine the run held could not be given back (ADR-605 item 6). It
     /// replaces the procedure's verdict or a cancel as the job's end.
     ControlsNotReturned,
+    /// A restart found a job that is not an actuator test holding IO controls or routines and
+    /// no verdict: everything was given back, and nothing else of the job ran (ADR-605 item 6).
+    InterruptedHoldingControls,
     /// Test builds only: the restart order of a redone transfer passed steps 1 to 4b-3 and the
     /// tests' `resume_to_erase` stopped it there, before the erase (step 4c), so the tests can see
     /// the teardown's outcome (`teardown`), the default-session confirmation (`confirmed`) and the
@@ -408,9 +424,11 @@ pub struct Confirmation {
 
 /// The decision a journal holds whatever the program is, `None` when it holds none. A declared
 /// failure is final: it is checked before anything that could restart the job (ADR-280). So is an
-/// identity abort (ADR-286), even with a transfer open at a recovery-required point, and so is a
-/// run's stop on the step limit or on a refused instruction (ADR-288).
-pub(crate) fn decided(facts: &RecoveryFacts) -> Option<RestartDecision> {
+/// identity abort (ADR-286), even with a transfer open at a recovery-required point, so is a
+/// run's stop on the step limit or on a refused instruction (ADR-288), and so is a completed
+/// run (ADR-606).
+pub(crate) fn decided(state: &JournalState) -> Option<RestartDecision> {
+    let facts = &state.facts;
     if let Some(failure) = &facts.procedure_failed {
         return Some(RestartDecision::Failed {
             at: failure.at,
@@ -421,11 +439,38 @@ pub(crate) fn decided(facts: &RecoveryFacts) -> Option<RestartDecision> {
     if let Some(identity) = facts.identity_mismatch {
         return Some(RestartDecision::Aborted { identity });
     }
-    facts.run_stopped.clone().map(RestartDecision::Stopped)
+    if let Some(stopped) = &facts.run_stopped {
+        return Some(RestartDecision::Stopped(stopped.clone()));
+    }
+    state
+        .completed_state()
+        .map(|bytes| RestartDecision::Completed(bytes.to_vec()))
 }
 
 /// Decides how the job of `program` goes on, from its journal as `Journal::read` (or
-/// `Journal::open`) gave it. No journal at all (`JournalError::NotFound`) is a plain start only
+/// `Journal::open`) gave it. A journal that reads and holds an IO control or routine not yet
+/// settled is [`RestartDecision::CleanUp`], whatever else it holds (ADR-605 item 8); any other
+/// journal on which a cleanup pass began, with nothing left open and no verdict, is
+/// [`RestartDecision::GivenBack`] (ADR-606); any other is judged by [`classify_run`].
+pub fn classify(
+    program: &Program,
+    journal: Result<&JournalState, &JournalError>,
+) -> RestartDecision {
+    if let Ok(state) = journal {
+        if !state.open_controls().is_empty() {
+            return RestartDecision::CleanUp;
+        }
+        // After a cleanup pass the program never runs again (ADR-606).
+        if state.cleanup_passes() > 0 && decided(state).is_none() {
+            return RestartDecision::GivenBack;
+        }
+    }
+    classify_run(program, journal)
+}
+
+/// How the program of a job would go on, leaving aside what the job holds: what a run that is
+/// still going asks of its own journal ([`repeat_decision`]), and what [`classify`] answers for
+/// a journal with nothing open. No journal at all (`JournalError::NotFound`) is a plain start only
 /// for a program with no flash recovery plan, no `RecoveryRequired` section and no primitive that
 /// is not safe to repeat ([`missing_journal_is_plain_start`]). For any other it is on-site
 /// intervention: the runner creates the journal before it sends anything, so a missing one cannot
@@ -436,7 +481,7 @@ pub(crate) fn decided(facts: &RecoveryFacts) -> Option<RestartDecision> {
 /// run's stop after that, as [`RestartDecision::Stopped`] (ADR-288). A journal with a started
 /// transfer takes the flash restart order; one without is a plain procedure's and goes through
 /// [`classify_plain_procedure`] (ADR-335 item 3).
-pub fn classify(
+fn classify_run(
     program: &Program,
     journal: Result<&JournalState, &JournalError>,
 ) -> RestartDecision {
@@ -455,7 +500,7 @@ pub fn classify(
         }
     };
     let facts = &state.facts;
-    if let Some(decided) = decided(facts) {
+    if let Some(decided) = decided(state) {
         return decided;
     }
     let interrupted_at = interruption_point(facts);
@@ -1854,7 +1899,7 @@ pub(crate) fn repeat_decision(
             // The verdict of the restart's classification on the journal as it stands; where
             // it would not refuse a resume (a completed flash transfer takes ADR-229's
             // restart), the run ends as before.
-            Some(state) => match classify(program, Ok(state)) {
+            Some(state) => match classify_run(program, Ok(state)) {
                 RestartDecision::OnSiteInterventionRequired(reason) => {
                     RepeatDecision::OnSite(reason)
                 }

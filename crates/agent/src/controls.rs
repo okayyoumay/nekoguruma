@@ -347,10 +347,13 @@ fn judge(
     }
 }
 
-/// Whether `request`, ended as `response`, left the ECU in its default session, by the
-/// keep-alive's rule ([`KeepAlive::session_after`]).
+/// Whether `request`, ended as `response`, left the ECU in its default session: a positive
+/// answer the ECU sent, judged by the keep-alive's rule ([`KeepAlive::session_after`]). The
+/// silence of a suppressed positive response settles nothing (ADR-605 item 4 asks for a positive
+/// answer): a request lost on the way is silent too, and the cleanup then gives the entries back.
 fn ends_session(request: &[u8], response: &Result<Vec<u8>, HostError>) -> bool {
-    KeepAlive::session_after(request, response) == Some(DEFAULT_SESSION)
+    let answered = matches!(response, Ok(bytes) if !bytes.is_empty());
+    answered && KeepAlive::session_after(request, response) == Some(DEFAULT_SESSION)
 }
 
 /// Records `outcome` for `item`, in the journal first. A commit that fails is logged: the run's
@@ -637,11 +640,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_accepted_change_to_the_default_session_ends_it_also_when_suppressed() {
+    fn only_a_positive_answer_to_a_change_to_the_default_session_ends_it() {
         let silence = Ok(Vec::new());
-        assert!(ends_session(&[0x10, 0x81], &silence));
-        assert!(ends_session(&[0x11, 0x81], &silence));
+        assert!(!ends_session(&[0x10, 0x81], &silence));
+        assert!(!ends_session(&[0x11, 0x81], &silence));
         assert!(ends_session(&[0x11, 0x01], &Ok(vec![0x51, 0x01])));
+        assert!(ends_session(
+            &[0x10, 0x01],
+            &Ok(vec![0x50, 0x01, 0x00, 0x32, 0x01, 0xF4])
+        ));
         assert!(!ends_session(&[0x10, 0x81], &Ok(vec![0x7F, 0x10, 0x22])));
         assert!(!ends_session(&[0x10, 0x83], &silence));
         assert!(!ends_session(&[0x11, 0x84], &silence));

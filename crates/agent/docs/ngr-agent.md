@@ -1364,8 +1364,9 @@ is taken or started:
   NRC, and records `NotReturned` for another NRC, no answer or an unsent request. The silence of a
   suppressed positive response settles nothing.
 - An accepted DiagnosticSessionControl to the default session, or an accepted ECUReset with
-  sub-function 1 to 3, settles every entry of the target (`KeepAlive::session_after`, so the
-  silence of a suppressed positive response counts).
+  sub-function 1 to 3, answered positively, settles every entry of the target
+  (`KeepAlive::session_after` on the answer). The silence of a suppressed positive response
+  settles nothing, since a request lost on the way is silent too.
 
 When the run is over, whatever its end, and before the link closes, the cleanup sends
 `OpenControl::cleanup_request` for each entry, last started first, with the origin `cleanup` in the

@@ -4049,14 +4049,96 @@ fn only_a_routine_that_needs_a_stopped_engine_refuses_to_start_while_it_runs() {
 }
 
 #[test]
+fn a_start_and_a_stop_change_the_active_routines() {
+    let mut ecu = routines_ecu();
+    assert!(ecu.active_routines().is_empty());
+    ecu.request(&START);
+    assert_eq!(ecu.active_routines(), [0x0210]);
+    ecu.request(&STOP);
+    assert!(ecu.active_routines().is_empty());
+    // A session start forgets the routine.
+    ecu.request(&START);
+    enter(&mut ecu, Session::Default);
+    assert!(ecu.active_routines().is_empty());
+}
+
+/// [`routines_ecu`] on a manual clock, its routine running for one second, with a session that
+/// does not time out meanwhile.
+fn timed_routine_ecu() -> (SimEcu, ManualClock) {
+    let mut config = routines_config();
+    config.routines[0].run_time_ms = Some(1_000);
+    config.s3_server_ms = Some(60_000);
+    let (mut ecu, clock) = ecu_with_clock(config);
+    enter(&mut ecu, Session::Extended);
+    unlock(&mut ecu);
+    (ecu, clock)
+}
+
+#[test]
+fn a_routine_ends_by_itself_after_its_run_time() {
+    let (mut ecu, clock) = timed_routine_ecu();
+    ecu.request(&START);
+    clock.advance(ms(999));
+    assert_eq!(ecu.active_routines(), [0x0210]);
+    clock.advance(ms(1));
+    assert!(ecu.active_routines().is_empty());
+    // It has ended as a stopped one has: results, but nothing to stop.
+    assert_eq!(ecu.request(&RESULTS), pos(&[0x71, 0x03, 0x02, 0x10, 0x02]));
+    assert_eq!(ecu.request(&STOP), neg(0x31, Nrc::RequestSequenceError));
+}
+
+#[test]
+fn a_new_start_runs_a_routine_for_its_whole_run_time_again() {
+    let (mut ecu, clock) = timed_routine_ecu();
+    ecu.request(&START);
+    clock.advance(ms(600));
+    ecu.request(&START);
+    clock.advance(ms(600));
+    assert_eq!(ecu.request(&STOP), pos(&[0x71, 0x02, 0x02, 0x10]));
+}
+
+#[test]
+fn a_snapshot_keeps_the_time_left_of_a_routine() {
+    let (mut ecu, clock) = timed_routine_ecu();
+    ecu.request(&START);
+    clock.advance(ms(400));
+    let snapshot = ecu.snapshot();
+    let later = ManualClock::default();
+    let mut restored =
+        SimEcu::restore(snapshot.clone(), later.clone(), ms(100)).expect("valid snapshot");
+    later.advance(ms(499));
+    assert_eq!(restored.active_routines(), [0x0210]);
+    later.advance(ms(1));
+    assert!(restored.active_routines().is_empty());
+    let mut expired =
+        SimEcu::restore(snapshot, ManualClock::default(), ms(600)).expect("valid snapshot");
+    assert!(expired.active_routines().is_empty());
+}
+
+#[test]
+fn a_take_and_a_return_change_the_controlled_dids() {
+    let (mut ecu, _clock) = io_ecu();
+    assert!(ecu.controlled_dids().is_empty());
+    control_an_unsecured_and_a_secured_item(&mut ecu);
+    let dids = |ecu: &mut SimEcu| -> Vec<u16> {
+        ecu.controlled_dids().iter().map(|held| held.did).collect()
+    };
+    assert_eq!(dids(&mut ecu), [0x2000, 0x2001]);
+    assert_eq!(ecu.controlled_dids()[1].state, [0x77]);
+    ecu.request(&io(0x2000, 0x00, &[]));
+    assert_eq!(dids(&mut ecu), [0x2001]);
+}
+
+#[test]
 fn validate_refuses_bad_routines() {
     assert_eq!(routines_config().validate(), Ok(()));
-    let changes: [fn(&mut RoutineConfig); 5] = [
+    let changes: [fn(&mut RoutineConfig); 6] = [
         |r| r.rid = 0xFF00,
         |r| r.rid = 0xFF01,
         |r| r.results.clear(),
         |r| r.security_level = Some(2),
         |r| r.session = Session::Default,
+        |r| r.run_time_ms = Some(0),
     ];
     for change in changes {
         let mut config = routines_config();

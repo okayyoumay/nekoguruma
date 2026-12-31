@@ -3,7 +3,8 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::{
-    DidConfig, DidWrite, Fault, IoControlConfig, ManualClock, RoutineConfig, Session, SimResponse,
+    ControlledDid, DidConfig, DidWrite, Fault, IoControlConfig, ManualClock, RoutineConfig,
+    Session, SimResponse,
 };
 
 /// A state file path in a fresh temporary directory, removed when dropped.
@@ -210,6 +211,7 @@ fn the_state_file_keeps_configured_routines_and_a_started_one() {
             start_option_length: 1,
             results: vec![0x02],
             requires_engine_stopped: true,
+            run_time_ms: Some(300_000),
         }],
         ..default_ecu_config()
     };
@@ -224,6 +226,15 @@ fn the_state_file_keeps_configured_routines_and_a_started_one() {
         .expect("the state should load")
         .expect("the file exists");
     assert_eq!(loaded.config.routines, ecu.config.routines);
+    assert_eq!(loaded.active_routines(), [0x0210]);
+    // The time left of the run is kept: 300 s were left at the write.
+    let left = loaded.snapshot().routines[0]
+        .1
+        .expect("the routine has a run time");
+    assert!(
+        left <= Duration::from_secs(300) && left > Duration::from_secs(240),
+        "{left:?}"
+    );
     assert_eq!(
         loaded.request(&[0x31, 0x02, 0x02, 0x10]),
         SimResponse::Positive(vec![0x71, 0x02, 0x02, 0x10])
@@ -258,6 +269,14 @@ fn the_state_file_keeps_io_control_and_the_time_left_of_its_limit() {
         .expect("the state should load")
         .expect("the file exists");
     assert_eq!(loaded.config.io_controls, ecu.config.io_controls);
+    assert_eq!(
+        loaded.controlled_dids(),
+        [ControlledDid {
+            did: 0x2000,
+            controlled: vec![0xFF, 0xFF],
+            state: vec![0xAA, 0xBB],
+        }]
+    );
     assert_eq!(
         loaded.request(&[0x22, 0x20, 0x00]),
         SimResponse::Positive(vec![0x62, 0x20, 0x00, 0xAA, 0xBB])

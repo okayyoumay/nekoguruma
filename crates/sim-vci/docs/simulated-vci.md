@@ -76,9 +76,10 @@ a vehicle outlives a crashed worker (ADR-241):
   `NGR_SIM_ECU_CONFIG` is then not read, since the file holds the configuration as it stands.
   Otherwise the ECU starts from the configuration, and the file is written.
 - The whole ECU is kept (`sim_ecu::EcuSnapshot`): session, security, flash phase, download and
-  image, software versions, DTCs, armed faults, the IO controls in force and the power-cycle count. Its timers keep
+  image, software versions, DTCs, armed faults, the IO controls in force, the started routines and the power-cycle count. Its timers keep
   running while no process has the library loaded: the file records the wall-clock time of the
-  write, and the time since then counts against tS3_Server and the security delay.
+  write, and the time since then counts against tS3_Server, the security delay, the time limits of
+  IO controls and the run times of routines.
 - The file is rewritten after every change to the ECU (each request it handles, each control
   command that touches it), through a temporary file renamed over it. If it cannot be written,
   the call returns `ERR_FAILED`, and a request's response is not delivered; the change itself
@@ -87,7 +88,7 @@ a vehicle outlives a crashed worker (ADR-241):
   not created, and every call that needs it fails until it can be. Only a file that does not
   exist starts a fresh ECU: a path that cannot be read for any other reason, a file of another
   format version (the version is checked before the rest is decoded; any change to the encoded
-  ECU state, such as `startup_ms`, the faults waiting for a request and the matches each still waits for, the reported P2 and P2*, a held session, the configured DIDs and key mask or the IO control items, gets a new version, so a file written by an older build is
+  ECU state, such as `startup_ms`, the faults waiting for a request and the matches each still waits for, the reported P2 and P2*, a held session, the configured DIDs and key mask, the IO control items or the routines and their run times, gets a new version, so a file written by an older build is
   refused rather than misread), or one whose state contradicts itself (`SimEcu::restore` refuses it) makes the
   call that first needs the ECU (`PassThruOpen` or a control command) fail with `ERR_FAILED`.
 - Replacing the file is retried briefly when Windows reports it in use.

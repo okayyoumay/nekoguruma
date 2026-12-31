@@ -17,8 +17,9 @@ use crate::{EcuConfig, EcuSnapshot, SimEcu, SystemClock};
 /// `EcuConfig::security_key_mask` and `EcuConfig::dids`; version 7: the matches a fault for a
 /// request still waits for, `SimEcu::inject_for_nth_request`; version 8:
 /// `EcuConfig::io_controls` and the IO controls in force; version 9: `EcuConfig::routines`,
-/// `engine_running` and the routines started) needs a new version.
-pub(crate) const STATE_FILE_VERSION: u32 = 9;
+/// `engine_running` and the routines started; version 10: `RoutineConfig::run_time_ms` and the
+/// time left of each routine's run) needs a new version.
+pub(crate) const STATE_FILE_VERSION: u32 = 10;
 
 /// The contents of a state file (postcard).
 #[derive(Serialize, Deserialize)]

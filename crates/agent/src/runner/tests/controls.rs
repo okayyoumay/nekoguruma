@@ -6,6 +6,7 @@ use sim_ecu::{ControlledDid, EcuConfig, Fault, SimEcu};
 use vci_service_interface::event_notification::EventData;
 
 use super::*;
+use crate::controls::CleanupDeadline;
 use crate::inputs::ServiceSources;
 use crate::journal::{OpenControl, Vin};
 
@@ -22,6 +23,48 @@ pub(super) struct Sim {
     tester_present_error_on: Option<Vec<u8>>,
     /// The worker refuses, once, to start a request with these bytes, as its queue is full.
     refuse_on: Option<Vec<u8>>,
+    /// The clock advances by this when a request starting with these bytes arrives.
+    advance_on: Option<(Vec<u8>, Arc<TestClock>, Duration)>,
+    /// Whether a cleanup deadline was published when the first request starting with these
+    /// bytes arrived.
+    probe: Option<(Vec<u8>, CleanupDeadline, Option<bool>)>,
+}
+
+/// A clock that moves only when a `Wait` is polled, by [`TICK`], or when a test advances it,
+/// so how long a run's requests take has no part in what expires.
+#[derive(Debug)]
+struct TestClock {
+    base: tokio::time::Instant,
+    elapsed: Mutex<Duration>,
+}
+
+const TICK: Duration = Duration::from_millis(100);
+
+impl TestClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            base: tokio::time::Instant::now(),
+            elapsed: Mutex::new(Duration::ZERO),
+        })
+    }
+
+    fn advance(&self, by: Duration) {
+        *self.elapsed.lock().unwrap() += by;
+    }
+
+    fn elapsed(&self) -> Duration {
+        *self.elapsed.lock().unwrap()
+    }
+}
+
+impl RunClock for TestClock {
+    fn now(&self) -> tokio::time::Instant {
+        self.base + self.elapsed()
+    }
+
+    fn waited(&self) {
+        self.advance(TICK);
+    }
 }
 
 /// The ECU of one or more fake workers: a worker started again reaches the same one.
@@ -56,7 +99,19 @@ impl Wire {
             let (_, cancel) = sim.cancel_on.take().unwrap();
             cancel.store(true, Ordering::SeqCst);
         }
+        if let Some((prefix, deadline, seen)) = &mut sim.probe
+            && request.starts_with(prefix)
+        {
+            seen.get_or_insert(deadline.wait_until(Duration::ZERO).is_some());
+        }
         let response = sim.ecu.request(request).to_bytes();
+        if let Some((_, clock, by)) = sim
+            .advance_on
+            .as_ref()
+            .filter(|(prefix, ..)| request.starts_with(prefix))
+        {
+            clock.advance(*by);
+        }
         if sim
             .die_on
             .as_ref()
@@ -169,6 +224,8 @@ fn wire_to(config: EcuConfig) -> Wire {
         die_on: None,
         tester_present_error_on: None,
         refuse_on: None,
+        advance_on: None,
+        probe: None,
     })))
 }
 
@@ -208,6 +265,11 @@ const STOP_PURGE: [u8; 4] = [0x31, 0x02, 0x02, 0x10];
 /// The job whose procedure's `main` is `body`, converted with the engine controller's
 /// definition.
 fn job(body: &str) -> Job {
+    job_holding_the_fan_for(body, 30_000)
+}
+
+/// [`job`] with a definition that lets the cooling fan be held for `limit_millis`.
+fn job_holding_the_fan_for(body: &str, limit_millis: u32) -> Job {
     use diag_frontend::convert::{lower_procedures, to_ir};
     use diag_frontend::tables::{read_files, resolve};
 
@@ -219,7 +281,16 @@ fn job(body: &str) -> Job {
             let text = std::fs::read_to_string(entry.path())
                 .unwrap()
                 .replace("\r\n", "\n");
-            (entry.file_name().into_string().unwrap(), text.into_bytes())
+            let name = entry.file_name().into_string().unwrap();
+            let text = if name == "io_controls.csv" {
+                let fan = "coolingFan,reset;freeze;adjust,0x03,0x01,30000,";
+                assert!(text.contains(fan), "the fan's row changed: {text}");
+                let limited = format!("coolingFan,reset;freeze;adjust,0x03,0x01,{limit_millis},");
+                text.replace(fan, &limited)
+            } else {
+                text
+            };
+            (name, text.into_bytes())
         })
         .collect();
     files.push(("test.star".to_owned(), procedure.into_bytes()));
@@ -725,4 +796,241 @@ def main():
     ran.result.expect("completed");
     assert_eq!(wire.sent(&RETURN_FAN), [vec![0x2F, 0x11, 0x00, 0x00, 0x80]]);
     wire.assert_nothing_held();
+}
+
+fn timed_out(result: &Result<VmState, JobError>) -> bool {
+    matches!(result, Err(JobError::ControlTimeLimit { did: 0x1100, .. }))
+}
+
+/// [`job_holding_the_fan_for`] `limit_millis`, timed by a test clock.
+fn timed_job(body: &str, limit_millis: u32) -> (Job, Arc<TestClock>) {
+    let clock = TestClock::new();
+    let job =
+        job_holding_the_fan_for(body, limit_millis).with_clock(Arc::<TestClock>::clone(&clock));
+    (job, clock)
+}
+
+/// A wait far longer than the limit: the run can only end this early because of the limit.
+const LONG_WAIT: &str = "    diag.wait(600000)\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_held_past_its_limit_in_a_wait_is_returned_and_the_run_fails() {
+    let wire = wire_to(ecu_config());
+    let body = format!(
+        "def main():\n    open()\n    take_fan()\n    start_purge()\n{LONG_WAIT}    take_pump()\n"
+    );
+    let (job, clock) = timed_job(&body, 200);
+    let ran = run(worker(&wire).await, job, None).await;
+    assert!(timed_out(&ran.result), "{:?}", ran.result);
+    assert_eq!(clock.elapsed(), Duration::from_millis(200));
+    wire.assert_nothing_held();
+    assert!(ran.open.is_empty(), "{:?}", ran.open);
+    assert_eq!(wire.sent(&RETURN_FAN).len(), 1);
+    assert!(wire.sent(&[0x2F, 0x11, 0x02]).is_empty());
+    let returned = wire
+        .requests()
+        .iter()
+        .position(|r| r.starts_with(&RETURN_FAN));
+    let stopped_purge = wire
+        .requests()
+        .iter()
+        .position(|r| r.starts_with(&STOP_PURGE));
+    assert!(returned.is_some() && stopped_purge.is_some());
+    // The cleanup alone would stop the routine, started last, first.
+    assert!(
+        returned < stopped_purge,
+        "the expired control is returned at its limit, before the cleanup"
+    );
+    // A resume reports the same stop from the journal.
+    let stopped = ran.stopped.expect("the run's stop is journaled");
+    assert!(timed_out(&Err(stopped_error(&stopped))), "{stopped:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_passes_inside_an_uninterruptible_section_too() {
+    let wire = wire_to(ecu_config());
+    let body = format!(
+        "# @section uninterruptible\ndef main():\n    open()\n    take_fan()\n{LONG_WAIT}    take_pump()\n"
+    );
+    let (job, clock) = timed_job(&body, 200);
+    assert!(!job.program.sections.is_empty());
+    let ran = run(worker(&wire).await, job, None).await;
+    assert!(timed_out(&ran.result), "{:?}", ran.result);
+    assert_eq!(clock.elapsed(), Duration::from_millis(200));
+    wire.assert_nothing_held();
+    assert!(wire.sent(&[0x2F, 0x11, 0x02]).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_take_does_not_extend_the_limit() {
+    let wire = wire_to(ecu_config());
+    // The second take is within the first one's limit, and the end of the second wait is past
+    // it but well within a limit counted from the second take.
+    let body = "def main():\n    open()\n    take_fan()\n    diag.wait(2500)\n    take_fan()\n    diag.wait(2500)\n    take_pump()\n";
+    let (job, clock) = timed_job(body, 4000);
+    let ran = run(worker(&wire).await, job, None).await;
+    assert!(timed_out(&ran.result), "{:?}", ran.result);
+    // Counted from the first take, not from the second at 2600.
+    assert_eq!(clock.elapsed(), Duration::from_millis(4000));
+    assert_eq!(wire.sent(&TAKE_FAN).len(), 2);
+    assert!(wire.sent(&[0x2F, 0x11, 0x02]).is_empty());
+    wire.assert_nothing_held();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_after_the_control_was_returned_starts_a_new_limit() {
+    let wire = wire_to(ecu_config());
+    // Both waits together pass the limit; each alone does not.
+    let body = "def main():\n    open()\n    take_fan()\n    diag.wait(2500)\n    give_fan(0xC0)\n    take_fan()\n    diag.wait(2500)\n";
+    let (job, clock) = timed_job(body, 4000);
+    let ran = run(worker(&wire).await, job, None).await;
+    ran.result.expect("completed");
+    assert!(clock.elapsed() > Duration::from_millis(4000));
+    wire.assert_nothing_held();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_returned_before_its_limit_stops_nothing() {
+    let wire = wire_to(ecu_config());
+    let body = "def main():\n    open()\n    take_fan()\n    give_fan(0xC0)\n    diag.wait(2500)\n";
+    let (job, clock) = timed_job(body, 2000);
+    let ran = run(worker(&wire).await, job, None).await;
+    ran.result.expect("completed");
+    assert!(clock.elapsed() > Duration::from_millis(2000));
+    assert_eq!(wire.sent(&RETURN_FAN).len(), 1);
+    assert!(ran.stopped.is_none(), "{:?}", ran.stopped);
+}
+
+/// The ECU refuses the return at the limit once: the cleanup does not ask again, so the job
+/// ends on site.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_return_refused_at_the_limit_is_not_repeated_and_ends_on_site() {
+    let wire = wire_to(ecu_config());
+    wire.0.lock().unwrap().ecu.inject_for_nth_request(
+        &RETURN_FAN,
+        std::num::NonZeroU32::MIN,
+        Fault::NegativeResponse {
+            nrc: sim_ecu::Nrc::ConditionsNotCorrect,
+        },
+    );
+    let body = format!("def main():\n    open()\n    take_fan()\n{LONG_WAIT}");
+    let (job, _) = timed_job(&body, 200);
+    let ran = run(worker(&wire).await, job, None).await;
+    assert!(on_site(&ran.result), "{:?}", ran.result);
+    assert_eq!(wire.sent(&RETURN_FAN).len(), 1);
+    assert_eq!(
+        ran.open[0].not_returned,
+        Some(crate::journal::NotReturned::Nrc(0x22))
+    );
+    assert!(ran.stopped.is_some(), "the run stopped for the limit");
+}
+
+/// A path lost by the return at the limit leaves the control to the cleanup, which checks the
+/// vehicle on a new link before it sends it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_lost_by_the_return_at_the_limit_leaves_it_to_the_cleanup() {
+    let config = ecu_config();
+    let vin = config.vin.clone();
+    let wire = wire_to(config);
+    wire.0.lock().unwrap().die_on = Some(RETURN_FAN.to_vec());
+    let (source, _asked) = scripted(
+        worker(&wire).await,
+        vec![Ok(worker(&wire).await)],
+        vec![exited(ExitHow::Signal(9))],
+        Vec::new(),
+    );
+    let body = format!("def main():\n    open()\n    take_fan()\n{LONG_WAIT}");
+    let dir = journal_dir("controls-limit-lost");
+    let (job, _) = timed_job(&body, 200);
+    let ran = run_in(&dir, source, job, None, Some(&vin)).await;
+    assert!(timed_out(&ran.result), "{:?}", ran.result);
+    let requests = wire.requests();
+    let returns: Vec<usize> = (0..requests.len())
+        .filter(|&i| requests[i].starts_with(&RETURN_FAN))
+        .collect();
+    assert_eq!(returns.len(), 2, "{requests:02X?}");
+    assert!(
+        requests[returns[0]..returns[1]]
+            .iter()
+            .any(|request| request.starts_with(&[0x22, 0xF1, 0x90])),
+        "the VIN is read on the new link: {requests:02X?}"
+    );
+    assert!(ran.open.is_empty(), "{:?}", ran.open);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_return_keeps_the_limit_of_what_is_left() {
+    let wire = wire_to(ecu_config());
+    let body = format!("def main():\n    open()\n    take_fan()\n    give_fan(0x40)\n{LONG_WAIT}");
+    let (job, _) = timed_job(&body, 1500);
+    let ran = run(worker(&wire).await, job, None).await;
+    assert!(timed_out(&ran.result), "{:?}", ran.result);
+    assert_eq!(
+        wire.sent(&RETURN_FAN),
+        [
+            vec![0x2F, 0x11, 0x00, 0x00, 0x40],
+            vec![0x2F, 0x11, 0x00, 0x00, 0x80],
+        ]
+    );
+    wire.assert_nothing_held();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_second_take_keeps_the_limit_of_the_first() {
+    let wire = wire_to(ecu_config());
+    wire.0.lock().unwrap().ecu.inject_for_nth_request(
+        &TAKE_FAN,
+        std::num::NonZeroU32::new(2).unwrap(),
+        Fault::NegativeResponse {
+            nrc: sim_ecu::Nrc::ConditionsNotCorrect,
+        },
+    );
+    let body = format!("def main():\n    open()\n    take_fan()\n    take_fan()\n{LONG_WAIT}");
+    let (job, _) = timed_job(&body, 1500);
+    let ran = run(worker(&wire).await, job, None).await;
+    assert!(timed_out(&ran.result), "{:?}", ran.result);
+    assert_eq!(wire.sent(&TAKE_FAN).len(), 2);
+    wire.assert_nothing_held();
+}
+
+/// The last instruction of the program is the take, and the limit passes before its answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_that_passes_during_the_last_instruction_fails_the_run() {
+    let wire = wire_to(ecu_config());
+    let (mut job, clock) = timed_job("def main():\n    open()\n    take_fan()\n", 1000);
+    // The limit passes while the take's answer is on its way.
+    wire.0.lock().unwrap().advance_on =
+        Some((TAKE_FAN.to_vec(), clock, Duration::from_millis(1000)));
+    // Cut after the request of `take_fan`, the last function of the program.
+    let request = job
+        .program
+        .code
+        .iter()
+        .rposition(|op| matches!(op, Op::ServiceRequest { service: 0x2F }))
+        .expect("the take");
+    job.program.code.truncate(request + 1);
+    job.program.source_map = Vec::new();
+    let ran = run(worker(&wire).await, job, None).await;
+    assert!(timed_out(&ran.result), "{:?}", ran.result);
+    wire.assert_nothing_held();
+    assert!(ran.stopped.is_some(), "the run's stop is journaled");
+}
+
+/// A stop of the agent during the returns at a limit waits for them, as for the cleanup.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cleanup_deadline_is_published_before_the_return_at_a_limit() {
+    let wire = wire_to(ecu_config());
+    let deadline = CleanupDeadline::default();
+    wire.0.lock().unwrap().probe = Some((RETURN_FAN.to_vec(), deadline.clone(), None));
+    let body = format!("def main():\n    open()\n    take_fan()\n{LONG_WAIT}");
+    let (job, _) = timed_job(&body, 200);
+    let ran = run(
+        worker(&wire).await,
+        job.with_cleanup_deadline(deadline),
+        None,
+    )
+    .await;
+    assert!(timed_out(&ran.result), "{:?}", ran.result);
+    let seen = wire.0.lock().unwrap().probe.as_ref().and_then(|p| p.2);
+    assert_eq!(seen, Some(true));
 }

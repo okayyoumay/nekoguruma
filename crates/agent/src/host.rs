@@ -616,7 +616,12 @@ pub struct WorkerHost<C: WorkerApi> {
     link: Link,
     timings: Timings,
     /// When each `Wait` inquiry started.
-    waits: HashMap<u64, Instant>,
+    waits: HashMap<u64, tokio::time::Instant>,
+    /// What times the waits and the control time limits.
+    clock: std::sync::Arc<dyn RunClock>,
+    /// Where the run publishes how long giving back its controls may take, and the link's
+    /// longest exchange, which sizes it.
+    cleanup: Option<(crate::controls::CleanupDeadline, Duration)>,
     /// The worker's `PDU_IOCTL_READ_VBATT` id, or that it has none, once looked up.
     vbatt_id: crate::inputs::VbattId,
     /// The blocks of the transfer in progress (ADR-250).
@@ -777,6 +782,21 @@ pub(crate) fn settle_worker<S: crate::client::WorkerSource + ?Sized>(
 }
 
 impl<C: WorkerApi> WorkerHost<C> {
+    /// Publishes the time giving back controls may take in `deadline`, sized for a link whose
+    /// longest exchange is `exchange`.
+    pub(crate) fn set_cleanup_deadline(
+        &mut self,
+        deadline: crate::controls::CleanupDeadline,
+        exchange: Duration,
+    ) {
+        self.cleanup = Some((deadline, exchange));
+    }
+
+    /// Times the run's waits and control time limits by `clock`.
+    pub(crate) fn set_clock(&mut self, clock: std::sync::Arc<dyn RunClock>) {
+        self.clock = clock;
+    }
+
     pub fn new(handle: Handle, client: C, link: Link, timings: Timings) -> Self {
         let keep_alive = KeepAlive::new(link.indications.tester_present);
         Self {
@@ -785,6 +805,8 @@ impl<C: WorkerApi> WorkerHost<C> {
             link,
             timings,
             waits: HashMap::new(),
+            clock: std::sync::Arc::new(MonotonicRunClock),
+            cleanup: None,
             vbatt_id: crate::inputs::VbattId::Unknown,
             transfer: TransferCounter::default(),
             document: None,
@@ -4053,6 +4075,21 @@ fn grpc_code_name(code: tonic::Code) -> &'static str {
     }
 }
 
+/// The agent's monotonic clock, as a run's waits and control time limits read it.
+pub(crate) trait RunClock: std::fmt::Debug + Send + Sync {
+    fn now(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now()
+    }
+    /// A `Wait` of the run was polled and goes on being timed by this clock.
+    fn waited(&self) {}
+}
+
+/// The [`RunClock`] every run of the agent uses.
+#[derive(Debug)]
+pub(crate) struct MonotonicRunClock;
+
+impl RunClock for MonotonicRunClock {}
+
 /// The VM position of the request a step sends, which a host's exchange entries carry (design
 /// 8.11, `at`). The runner tells the host where each step begins and that it ended.
 pub trait ProcedurePosition {
@@ -4081,6 +4118,13 @@ pub trait ProcedurePosition {
     /// not followed.
     fn controls(&mut self) -> Option<&mut OpenControls> {
         None
+    }
+    /// The run is about to give back controls, `items` being all it holds: a stop of the agent
+    /// waits as long as that may take.
+    fn allow_cleanup(&mut self, _limits: &crate::runner::JobLimits, _items: usize) {}
+    /// The time on the run's clock, which control time limits are counted on.
+    fn now(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now()
     }
     /// The target the VM addresses now.
     fn target(&self) -> u8 {
@@ -4167,6 +4211,16 @@ impl<C: WorkerApi> ProcedurePosition for WorkerHost<C> {
 
     fn controls(&mut self) -> Option<&mut OpenControls> {
         Some(&mut self.controls)
+    }
+
+    fn allow_cleanup(&mut self, limits: &crate::runner::JobLimits, items: usize) {
+        if let Some((deadline, exchange)) = &self.cleanup {
+            deadline.begin(crate::controls::allowance(limits, items, *exchange));
+        }
+    }
+
+    fn now(&self) -> tokio::time::Instant {
+        self.clock.now()
     }
 
     fn target(&self) -> u8 {
@@ -4953,7 +5007,9 @@ impl<C: WorkerApi> DiagHost for WorkerHost<C> {
     fn wait(&mut self, inquiry: u64, millis: u32) -> Result<bool, HostError> {
         self.drain_link_items();
         self.check_session()?;
-        wait_elapsed(&mut self.waits, inquiry, millis, Instant::now())
+        let done = wait_elapsed(&mut self.waits, inquiry, millis, self.clock.now());
+        self.clock.waited();
+        done
     }
 
     fn hmi_request(&mut self, _inquiry: u64, _form: &[u8]) -> Result<Option<Vec<u8>>, HostError> {
@@ -5024,10 +5080,10 @@ fn integer_reading(
 /// Whether `millis` have passed since the first poll of `inquiry` at or before `now`. A finished
 /// inquiry is forgotten, so the same instruction reached again starts a new wait.
 fn wait_elapsed(
-    waits: &mut HashMap<u64, Instant>,
+    waits: &mut HashMap<u64, tokio::time::Instant>,
     inquiry: u64,
     millis: u32,
-    now: Instant,
+    now: tokio::time::Instant,
 ) -> Result<bool, HostError> {
     let started = *waits.entry(inquiry).or_insert(now);
     let done = now.saturating_duration_since(started) >= Duration::from_millis(millis.into());
@@ -5832,7 +5888,7 @@ mod tests {
     #[test]
     fn waits_end_after_their_time_and_restart_for_a_new_inquiry() {
         let mut waits = HashMap::new();
-        let t0 = Instant::now();
+        let t0 = tokio::time::Instant::now();
         assert!(!wait_elapsed(&mut waits, 7, 100, t0).unwrap());
         assert!(!wait_elapsed(&mut waits, 7, 100, t0 + Duration::from_millis(99)).unwrap());
         assert!(wait_elapsed(&mut waits, 7, 100, t0 + Duration::from_millis(100)).unwrap());

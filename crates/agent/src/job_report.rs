@@ -250,7 +250,9 @@ pub fn outcome<T>(
         JobError::IdentityMismatch { identity } => {
             return JobOutcome::Terminal(identity_mismatch(*identity));
         }
-        JobError::StepLimit(_) | JobError::ControlRefused { .. } => {
+        JobError::StepLimit(_)
+        | JobError::ControlRefused { .. }
+        | JobError::ControlTimeLimit { .. } => {
             return JobOutcome::Terminal(failed(FailureCode::ProcedureError));
         }
         // The runner journals a stop its run made, so the standing is then `Decided`; a VM error
@@ -329,6 +331,7 @@ pub fn outcome<T>(
         | JobError::IdentityMismatch { .. }
         | JobError::StepLimit(_)
         | JobError::ControlRefused { .. }
+        | JobError::ControlTimeLimit { .. }
         | JobError::Vm { .. }
         | JobError::OnSiteInterventionRequired(_) => unreachable!("decided before the standing"),
     })
@@ -476,6 +479,7 @@ pub(crate) fn repeats_on_every_resume(error: &JobError) -> bool {
         | JobError::NoCommLogDir
         | JobError::CurrentThreadRuntime
         | JobError::ControlRefused { .. }
+        | JobError::ControlTimeLimit { .. }
         | JobError::GuardsMissing => true,
         // The link's configuration is not the document's, or names an unknown or clashing
         // parameter: the same on every resume. `Setup` is not here: it also carries what the

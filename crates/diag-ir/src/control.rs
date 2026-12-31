@@ -237,8 +237,13 @@ pub(crate) fn check_services(variant: &EcuVariant<'_>) -> Result<(), ControlRule
 /// request then acts on the whole data record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlAction<'r> {
-    /// A declared service takes control of `did`.
-    TakeControl { did: u16, mask: Option<&'r [u8]> },
+    /// A declared service takes control of `did`, which the tool may hold for that service's
+    /// `control_time_limit_millis`.
+    TakeControl {
+        did: u16,
+        mask: Option<&'r [u8]>,
+        time_limit_millis: u32,
+    },
     /// The declared returnControlToECU service of `did`.
     ReturnControl { did: u16, mask: Option<&'r [u8]> },
     /// An IO control request with the data identifier and control parameter of a declared
@@ -356,7 +361,11 @@ pub fn classify<'r>(variant: &EcuVariant<'_>, request: &'r [u8]) -> ControlActio
             );
             match enable_mask(&service, &return_control, request) {
                 Ok(mask) if control == RETURN_CONTROL => ControlAction::ReturnControl { did, mask },
-                Ok(mask) => ControlAction::TakeControl { did, mask },
+                Ok(mask) => ControlAction::TakeControl {
+                    did,
+                    mask,
+                    time_limit_millis: service.control_time_limit_millis(),
+                },
                 Err(Misshapen) => ControlAction::MisshapenControl { did, control },
             }
         }
@@ -636,6 +645,7 @@ mod tests {
                 ControlAction::TakeControl {
                     did: 0x1100,
                     mask: Some(&[0xC0]),
+                    time_limit_millis: 1000,
                 },
             ),
             (
@@ -651,6 +661,7 @@ mod tests {
                 ControlAction::TakeControl {
                     did: 0x2200,
                     mask: None,
+                    time_limit_millis: 1000,
                 },
             ),
             (
@@ -658,6 +669,7 @@ mod tests {
                 ControlAction::TakeControl {
                     did: 0x2200,
                     mask: None,
+                    time_limit_millis: 1000,
                 },
             ),
             // The mask missing: the last bytes are the record's, not a mask.
@@ -705,6 +717,7 @@ mod tests {
             ControlAction::TakeControl {
                 did: 0x1100,
                 mask: Some(&[0x40]),
+                time_limit_millis: 1000,
             }
         );
         assert_eq!(

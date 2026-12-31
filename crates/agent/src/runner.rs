@@ -38,8 +38,8 @@ use crate::controls::{self, Stop, Tracked};
 use crate::document::{Declarations, JobDocument};
 use crate::guards::{GuardError, JobGuards};
 use crate::host::{
-    HostError, OpenHandles, OpenOn, OwnRead, ProcedurePosition, Relink, ReopenAttempt, ResendClass,
-    SendState, Timings, TransferProgress, WorkerHost,
+    HostError, MonotonicRunClock, OpenHandles, OpenOn, OwnRead, ProcedurePosition, Relink,
+    ReopenAttempt, ResendClass, RunClock, SendState, Timings, TransferProgress, WorkerHost,
 };
 use crate::inputs::RuntimeInputs;
 use crate::journal::{
@@ -129,6 +129,8 @@ pub struct Job {
     cancel: Option<Arc<AtomicBool>>,
     /// Told when the run's cleanup begins ([`Job::with_cleanup_deadline`]).
     cleanup: controls::CleanupDeadline,
+    /// What times the run's waits and control time limits.
+    clock: Arc<dyn RunClock>,
 }
 
 impl Job {
@@ -144,6 +146,7 @@ impl Job {
             vci_margins: VciMargins::default(),
             cancel: None,
             cleanup: Default::default(),
+            clock: Arc::new(MonotonicRunClock),
         })
     }
 
@@ -187,6 +190,13 @@ impl Job {
     #[must_use]
     pub(crate) fn with_cleanup_deadline(mut self, cleanup: controls::CleanupDeadline) -> Self {
         self.cleanup = cleanup;
+        self
+    }
+
+    /// Times the run by `clock` in place of the agent's monotonic clock.
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn with_clock(mut self, clock: Arc<dyn RunClock>) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -255,6 +265,7 @@ impl From<Program> for Job {
             vci_margins: VciMargins::default(),
             cancel: None,
             cleanup: Default::default(),
+            clock: Arc::new(MonotonicRunClock),
         }
     }
 }
@@ -308,6 +319,10 @@ pub enum JobError {
         "instruction {pc} is refused: control of DID 0x{did:04X} that no declared service takes"
     )]
     ControlRefused { pc: u32, did: u16 },
+    /// The run held control of `did` past its service's time limit: the control was returned,
+    /// or left to the cleanup, and the run stopped there (ADR-605 item 9).
+    #[error("at instruction {pc}: control of DID 0x{did:04X} reached its time limit")]
+    ControlTimeLimit { pc: u32, did: u16 },
     /// The job's start deadline passed before its first step (design 5.3): nothing was sent.
     #[error("the job's start deadline passed before it began")]
     StartDeadlinePassed,
@@ -523,6 +538,10 @@ pub(crate) fn stopped_error(stopped: &StoppedRun) -> JobError {
             source: source.clone(),
         },
         RunStop::ControlRefused { did } => JobError::ControlRefused {
+            pc: stopped.at.pc,
+            did: *did,
+        },
+        RunStop::ControlTimeLimit { did } => JobError::ControlTimeLimit {
             pc: stopped.at.pc,
             did: *did,
         },
@@ -1295,6 +1314,7 @@ async fn run_checked<C: WorkerApi>(
         vci_margins: _,
         cancel,
         cleanup,
+        clock,
     } = job;
     let artifact = artifact.map(|(_, artifact)| artifact);
     let config = config.clone();
@@ -1319,6 +1339,7 @@ async fn run_checked<C: WorkerApi>(
                 comm_log,
                 first_step,
                 &cleanup,
+                clock,
             )
         },
         |log, result| log.finish(result),
@@ -1385,6 +1406,7 @@ fn run_job<C: WorkerApi>(
     comm_log: &mut JobLog,
     first_step: Option<FirstStep>,
     cleanup: &controls::CleanupDeadline,
+    clock: Arc<dyn RunClock>,
 ) -> Result<VmState, JobError> {
     // The job's guards stay held until the end of this function, after the link is closed
     // (`OpenLink`, declared below, closes it on every way out, a panic included): declared
@@ -1460,6 +1482,8 @@ fn run_job<C: WorkerApi>(
         timings,
     )
     .map_err(|refused| refused.error)?;
+    host.set_clock(clock);
+    host.set_cleanup_deadline(cleanup.clone(), config.send_recv_ceiling());
     // The VCI is known now. Nothing has been sent to the ECU yet, so a program that needs more
     // than this link allows is refused with no effect on it.
     let refused = refuse_beyond(
@@ -1540,16 +1564,7 @@ fn run_job<C: WorkerApi>(
         path_lost.store(true, Ordering::Relaxed);
     }
     let lost = path_lost.load(Ordering::Relaxed);
-    let exchange = config.send_recv_ceiling();
-    let result = give_back_held(
-        program,
-        &mut host,
-        &limits,
-        journal_at,
-        (cleanup, exchange),
-        lost,
-        result,
-    );
+    let result = give_back_held(program, &mut host, &limits, journal_at, lost, result);
     close_job_link(host, open_link, &path_lost);
     result
 }
@@ -1570,7 +1585,6 @@ fn give_back_held<C: WorkerApi>(
     host: &mut WorkerHost<C>,
     limits: &JobLimits,
     journal_at: Option<CleanupSetup>,
-    (cleanup_deadline, exchange): (&controls::CleanupDeadline, Duration),
     lost_path: bool,
     result: Result<VmState, JobError>,
 ) -> Result<VmState, JobError> {
@@ -1598,7 +1612,7 @@ fn give_back_held<C: WorkerApi>(
     let held = host
         .controls()
         .map_or(0, |controls| controls.entries().len());
-    cleanup_deadline.begin(controls::allowance(limits, held, exchange));
+    host.allow_cleanup(limits, held);
     let cleanup = std::panic::catch_unwind(AssertUnwindSafe(|| {
         controls::clean_up(
             program,
@@ -2637,6 +2651,19 @@ where
     // How often the run opened its link again, counted in memory (ADR-393).
     let mut reopens: u8 = 0;
     loop {
+        // A control held past its time limit ends the run, at an instruction boundary or at a
+        // poll of a wait, inside a section too, and before a cancel or the step limit is taken
+        // there (ADR-605 item 9).
+        if let Some(error) = stop_on_expiry(
+            host,
+            &limits,
+            journal.as_deref_mut(),
+            variant.as_ref(),
+            &vm.state,
+            &mut unsent,
+        ) {
+            return Err(error);
+        }
         let cancelled = if !std::mem::take(&mut entry) && holds_cancel(program, &holds, vm.state.pc)
         {
             &held
@@ -2681,9 +2708,24 @@ where
                 };
                 return Err(stop_run(Some(journal), at, RunStop::Vm(source), error));
             }
-            own_reads(host, OwnRead::Identification, |host| {
+            let read = own_reads(host, OwnRead::Identification, |host| {
                 journal.arrive(program, &vm.state, host, cancelled)
-            })?;
+            });
+            if let Err(error) = read {
+                if matches!(error, JobError::Cancelled)
+                    && let Some(expired) = stop_on_expiry(
+                        host,
+                        &limits,
+                        Some(journal),
+                        variant.as_ref(),
+                        &vm.state,
+                        &mut unsent,
+                    )
+                {
+                    return Err(expired);
+                }
+                return Err(error);
+            }
             // The identity reads at a boundary take time; a cancel during them stops the job
             // before the boundary's instruction runs.
             let marker = StepRef {
@@ -2691,6 +2733,17 @@ where
                 steps: vm.state.steps,
             };
             unsent = journal.holds_request(marker).then_some(marker);
+            // They count against a control's limit too.
+            if let Some(error) = stop_on_expiry(
+                host,
+                &limits,
+                Some(&mut *journal),
+                variant.as_ref(),
+                &vm.state,
+                &mut unsent,
+            ) {
+                return Err(error);
+            }
             if cancelled.load(Ordering::Relaxed) {
                 // The marker was committed and nothing sent (ADR-392).
                 return Err(withdraw_unsent(
@@ -2764,7 +2817,21 @@ where
         }
         match outcome {
             Ok(StepOutcome::Continue) => {}
-            Ok(StepOutcome::Finished) => return Ok(RunEnd::Finished(vm.state)),
+            // The program's end is a boundary too: its last instruction may have outlasted a
+            // control's limit.
+            Ok(StepOutcome::Finished) => {
+                return match stop_on_expiry(
+                    host,
+                    &limits,
+                    journal,
+                    variant.as_ref(),
+                    &vm.state,
+                    &mut unsent,
+                ) {
+                    Some(error) => Err(error),
+                    None => Ok(RunEnd::Finished(vm.state)),
+                };
+            }
             Ok(StepOutcome::Waiting(WaitingOn::Timer)) => std::thread::sleep(wait_poll),
             Ok(StepOutcome::Waiting(on)) => return Err(JobError::Unanswerable(on)),
             Ok(StepOutcome::Failed(failure)) => {
@@ -2859,6 +2926,18 @@ where
                                 ));
                             }
                             Err(error) => {
+                                if matches!(error, JobError::Cancelled)
+                                    && let Some(expired) = stop_on_expiry(
+                                        host,
+                                        &limits,
+                                        journal.as_deref_mut(),
+                                        variant.as_ref(),
+                                        &vm.state,
+                                        &mut unsent,
+                                    )
+                                {
+                                    return Err(expired);
+                                }
                                 return Err(withdraw_unsent(
                                     journal.as_deref_mut(),
                                     unsent.take(),
@@ -2882,6 +2961,52 @@ where
             }
         }
     }
+}
+
+/// Ends the run, when a control has been held past its time limit, at `state`'s position
+/// (ADR-605 item 9), and gives the run's error. The request marker at `unsent` is withdrawn and
+/// the run's stop journaled before anything is sent, so a crash on the way does not let the
+/// procedure go on; then the expired controls are returned.
+fn stop_on_expiry<H, S>(
+    host: &mut H,
+    limits: &JobLimits,
+    mut journal: Option<&mut JobJournal<S>>,
+    variant: Option<&EcuVariant<'_>>,
+    state: &VmState,
+    unsent: &mut Option<StepRef>,
+) -> Option<JobError>
+where
+    H: DiagHost<Error = HostError> + ProcedurePosition,
+    S: Store,
+{
+    let did = controls::expired(host)?;
+    // Published before the first return, for a stop of the agent that comes during them. The
+    // cleanup sends none of these again, so this covers both.
+    let held = host
+        .controls()
+        .map_or(0, |controls| controls.entries().len());
+    host.allow_cleanup(limits, held);
+    let at = StepRef {
+        pc: state.pc,
+        steps: state.steps,
+    };
+    let mut error = withdraw_unsent(
+        journal.as_deref_mut(),
+        unsent.take(),
+        JobError::ControlTimeLimit { pc: at.pc, did },
+    );
+    // A marker that could not be withdrawn is the run's error instead.
+    if matches!(error, JobError::ControlTimeLimit { .. }) {
+        error = stop_run(
+            journal.as_deref_mut(),
+            at,
+            RunStop::ControlTimeLimit { did },
+            error,
+        );
+    }
+    // The controls are returned whatever the journal did.
+    controls::return_expired(host, limits, journal.map(JobJournal::journal_mut), variant);
+    Some(error)
 }
 
 /// Goes on in the run after the path to the VCI was lost, on a link opened again (design 8.2.5,
@@ -4205,6 +4330,12 @@ def main():
         )>,
         /// The job's document (`Declarations`).
         document: Option<JobDocument>,
+        /// The controls the run holds (`ProcedurePosition::controls`); `None` follows none.
+        controls: Option<crate::journal::OpenControls>,
+        /// The time on the run's clock, which moves only when `advance_on_read` says.
+        now: tokio::time::Instant,
+        /// The clock moves past any limit when a read of this identifier arrives.
+        advance_on_read: Option<[u8; 2]>,
     }
 
     /// One scripted answer to a runtime input read.
@@ -4265,6 +4396,9 @@ def main():
                 wait_polls: 0,
                 input_scripts: Vec::new(),
                 document: None,
+                controls: None,
+                now: tokio::time::Instant::now(),
+                advance_on_read: None,
             }
         }
 
@@ -4350,6 +4484,14 @@ def main():
     }
 
     impl ProcedurePosition for FlashHost {
+        fn controls(&mut self) -> Option<&mut crate::journal::OpenControls> {
+            self.controls.as_mut()
+        }
+
+        fn now(&self) -> tokio::time::Instant {
+            self.now
+        }
+
         fn step_resends(&mut self) {
             self.resent += 1;
         }
@@ -4398,6 +4540,12 @@ def main():
             }
             if service == 0x22 && self.fail_reads.iter().any(|did| payload == did) {
                 return Err(HostError::NoResponse);
+            }
+            if let Some(did) = self.advance_on_read
+                && service == 0x22
+                && payload == did
+            {
+                self.now += Duration::from_secs(3600);
             }
             if self.lose_service == Some(service) {
                 return Err(self.loss());
@@ -4682,6 +4830,40 @@ def main():
             &AtomicBool::new(false),
             Some(journal),
         )
+    }
+
+    /// The identity reads at a boundary count against a control's limit: a limit that passes
+    /// during them stops the run before the boundary's instruction.
+    #[test]
+    fn a_limit_that_passes_during_a_boundary_s_reads_stops_before_the_instruction() {
+        use crate::journal::{ControlItem, ControlStart, OpenControls};
+        let commits = Rc::new(Cell::new(0));
+        let mut host = FlashHost::new(Rc::clone(&commits));
+        let item = ControlItem::IoControl { did: 0x1100 };
+        let mut held = OpenControls::default();
+        held.start(ControlStart {
+            target: 0,
+            item,
+            request: vec![0x2F, 0x11, 0x00, 0x00],
+            mask: None,
+        });
+        held.limit_until(0, item, host.now + Duration::from_secs(60));
+        host.controls = Some(held);
+        // The hardware part number is read on arrival at the plan's entry.
+        host.advance_on_read = Some([0xF1, 0x91]);
+
+        let result = run_flash(&mut host, &mut counting_journal(&commits, None));
+
+        assert!(
+            matches!(
+                result,
+                Err(JobError::ControlTimeLimit {
+                    pc: ENTRY,
+                    did: 0x1100
+                })
+            ),
+            "{result:?}"
+        );
     }
 
     /// A program with `ReadInput` passes the read-only policy, and the job reads the input
@@ -5920,6 +6102,7 @@ def main():
                         &mut JobLog::none(),
                         None,
                         &Default::default(),
+                        Arc::new(MonotonicRunClock),
                     )
                 })
                 .await
@@ -6056,6 +6239,7 @@ def main():
                         &mut JobLog::none(),
                         None,
                         &Default::default(),
+                        Arc::new(MonotonicRunClock),
                     )
                 })
                 .await
@@ -6724,6 +6908,7 @@ def main():
                         &mut JobLog::none(),
                         None,
                         &Default::default(),
+                        Arc::new(MonotonicRunClock),
                     )
                 })
                 .await
@@ -11829,6 +12014,7 @@ def main():
             vci_margins: VciMargins::default(),
             cancel: None,
             cleanup: Default::default(),
+            clock: Arc::new(MonotonicRunClock),
         };
         check_job(&job(READ_DTC, document()), Permission::ReadOnly).unwrap();
         assert!(!job(READ_DTC, document()).writes());
@@ -11922,6 +12108,7 @@ def main():
                 vci_margins: VciMargins::default(),
                 cancel: None,
                 cleanup: Default::default(),
+                clock: Arc::new(MonotonicRunClock),
             }
         };
         for (service, sid) in [(SESSION, 0x10), (RESET, 0x11)] {
@@ -11975,6 +12162,7 @@ def main():
             vci_margins: VciMargins::default(),
             cancel: None,
             cleanup: Default::default(),
+            clock: Arc::new(MonotonicRunClock),
         };
         check_job(&job, Permission::ReadOnly).unwrap();
         // A field the document does not declare is refused before anything is sent, also
@@ -11994,6 +12182,7 @@ def main():
             vci_margins: VciMargins::default(),
             cancel: None,
             cleanup: Default::default(),
+            clock: Arc::new(MonotonicRunClock),
         };
         assert!(
             matches!(
@@ -12056,6 +12245,7 @@ def main():
             vci_margins: VciMargins::default(),
             cancel: None,
             cleanup: Default::default(),
+            clock: Arc::new(MonotonicRunClock),
         };
         let refused = check_job(&job, Permission::ReadOnly);
         assert!(
@@ -12089,6 +12279,7 @@ def main():
             vci_margins: VciMargins::default(),
             cancel: None,
             cleanup: Default::default(),
+            clock: Arc::new(MonotonicRunClock),
         };
         let refused = check_job(&job, Permission::ReadOnly);
         assert!(
@@ -15969,6 +16160,7 @@ def main():
                 &mut JobLog::none(),
                 None,
                 &Default::default(),
+                Arc::new(MonotonicRunClock),
             )
         })
         .await

@@ -178,6 +178,8 @@ pub enum RunStop {
     /// services, or does not fit the parameters of the service it looks like, so it was not sent
     /// (ADR-605 item 2). Appended last: the variant index is part of the encoding.
     ControlRefused { did: u16 },
+    /// The run held control of `did` past its time limit (ADR-605 item 9). Appended last.
+    ControlTimeLimit { did: u16 },
 }
 
 /// A run's stop, as journaled (ADR-288).
@@ -611,6 +613,12 @@ pub struct OpenControl {
     pub not_returned: Option<NotReturned>,
     /// What [`SettledBy::NotTaken`] goes back to: set by a start, cleared by any outcome.
     undo: Option<Undo>,
+    /// When the run may hold the control no longer, by the agent's monotonic clock. Kept only
+    /// in the run's registry ([`OpenControls::limit_until`]): the journal holds no time.
+    deadline: Option<tokio::time::Instant>,
+    /// The return the run sent at the deadline got its end, so the cleanup does not send it
+    /// again.
+    returned_at_deadline: bool,
 }
 
 /// The item as it was before its newest start.
@@ -622,10 +630,22 @@ enum Undo {
         request: Vec<u8>,
         mask: Option<Vec<u8>>,
         not_returned: Option<NotReturned>,
+        deadline: Option<tokio::time::Instant>,
     },
 }
 
 impl OpenControl {
+    /// Whether the time limit of the control has passed at `now`.
+    pub(crate) fn expired(&self, now: tokio::time::Instant) -> bool {
+        self.deadline.is_some_and(|deadline| deadline <= now)
+    }
+
+    /// Whether the run already sent the return of this control at its time limit and recorded
+    /// how that ended.
+    pub(crate) fn returned_at_deadline(&self) -> bool {
+        self.returned_at_deadline
+    }
+
     /// The request that gives back everything still held: `request`, then the mask.
     pub fn cleanup_request(&self) -> Vec<u8> {
         let mask = self.mask.as_deref().unwrap_or_default();
@@ -1465,6 +1485,28 @@ impl OpenControls {
             .position(|open| open.target == target && open.item == item)
     }
 
+    /// Limits the time the item is held to `deadline`. An item that has a deadline keeps the
+    /// earlier of the two, so a later take never extends it and may shorten it. A take undone
+    /// as not taken gives the deadline it had back.
+    pub(crate) fn limit_until(
+        &mut self,
+        target: u8,
+        item: ControlItem,
+        deadline: tokio::time::Instant,
+    ) {
+        if let Some(index) = self.position(target, item) {
+            let held = &mut self.0[index].deadline;
+            *held = Some(held.map_or(deadline, |held| held.min(deadline)));
+        }
+    }
+
+    /// Records that the run sent the item's return at its deadline.
+    pub(crate) fn mark_returned_at_deadline(&mut self, target: u8, item: ControlItem) {
+        if let Some(index) = self.position(target, item) {
+            self.0[index].returned_at_deadline = true;
+        }
+    }
+
     /// Whether `start` fits the items held.
     pub(crate) fn check_start(&self, start: &ControlStart) -> Result<(), &'static str> {
         if usize::from(start.target) >= diag_ir::MAX_TARGETS {
@@ -1533,6 +1575,7 @@ impl OpenControls {
                     // A snapshot: the union below changes the mask in place.
                     mask: open.mask.clone(),
                     not_returned: open.not_returned.take(),
+                    deadline: open.deadline,
                 });
                 if let (Some(held), Some(taken)) = (&mut open.mask, &start.mask) {
                     for (held, taken) in held.iter_mut().zip(taken) {
@@ -1547,6 +1590,8 @@ impl OpenControls {
                 mask: start.mask,
                 not_returned: None,
                 undo: Some(Undo::Remove),
+                deadline: None,
+                returned_at_deadline: false,
             }),
         }
     }
@@ -1567,7 +1612,9 @@ impl OpenControls {
                     request,
                     mask,
                     not_returned,
+                    deadline,
                 }) => {
+                    open.deadline = deadline;
                     open.request = request;
                     open.mask = mask;
                     open.not_returned = not_returned;
@@ -4374,6 +4421,56 @@ mod tests {
         }
     }
 
+    /// Takes of one item with these deadlines, and what the registry holds them to.
+    #[test]
+    fn a_control_is_held_to_the_earliest_deadline_of_its_takes() {
+        let item = ControlItem::IoControl { did: 0x1100 };
+        let start = || ControlStart {
+            target: 0,
+            item,
+            request: vec![0x2F, 0x11, 0x00, 0x00],
+            mask: None,
+        };
+        let now = tokio::time::Instant::now();
+        let at = |secs| now + std::time::Duration::from_secs(secs);
+        let mut held = OpenControls::default();
+        let take = |held: &mut OpenControls, secs| {
+            held.start(start());
+            held.limit_until(0, item, at(secs));
+        };
+        let expired =
+            |held: &OpenControls, secs| held.entries().iter().any(|o| o.expired(at(secs)));
+        take(&mut held, 10);
+        take(&mut held, 20);
+        assert!(!expired(&held, 9));
+        assert!(expired(&held, 10), "a later take does not extend");
+        take(&mut held, 5);
+        assert!(expired(&held, 5), "a shorter limit shortens");
+        held.settle(
+            0,
+            item,
+            &ControlOutcome::Settled {
+                by: SettledBy::NotTaken,
+                mask: None,
+            },
+        );
+        assert!(
+            !expired(&held, 9),
+            "a take not taken gives the deadline back"
+        );
+        assert!(expired(&held, 10));
+        held.settle(
+            0,
+            item,
+            &ControlOutcome::Settled {
+                by: SettledBy::Answer,
+                mask: None,
+            },
+        );
+        take(&mut held, 30);
+        assert!(!expired(&held, 29), "a take after the return counts anew");
+    }
+
     /// The run-stop record holds `RunStop` and `diag_ir::VmError`, which postcard encodes by
     /// variant index, so both orders are part of the journal format (ADR-288): reordering either
     /// would make an existing journal read back another reason.
@@ -4505,6 +4602,14 @@ mod tests {
         };
         // The record's index, the position's two varints, then the reason.
         assert_eq!(encoded(RunStop::StepLimit), [14, 0, 0, 0]);
+        assert_eq!(
+            encoded(RunStop::ControlRefused { did: 1 }),
+            [14, 0, 0, 2, 1]
+        );
+        assert_eq!(
+            encoded(RunStop::ControlTimeLimit { did: 1 }),
+            [14, 0, 0, 3, 1]
+        );
         for (index, error) in errors.into_iter().enumerate() {
             let bytes = encoded(RunStop::Vm(error.clone()));
             assert_eq!(

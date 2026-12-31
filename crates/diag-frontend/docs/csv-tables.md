@@ -415,11 +415,14 @@ after the identifier.
 | `start`, `stop`, `results` | boolean | no | Defaults `yes`, `no`, `no`; at least one `yes` |
 | `session`, `security` | integer, 0x00 to 0xFF | no | All of the routine's services, default 0 |
 | `p2_ms`, `p2_star_ms` | as in 4.6 | no | |
-| `stopped_nrcs` | list of integer, 0x01 to 0xFF | no | `Service.settling_nrcs` of `<name>.stop` (ADR-605): the negative responses to stopRoutine that also show the routine is not running. Default none: only a positive response does. Not 0x21 (busyRepeatRequest) or 0x78 (responsePending), and only with `stop` (`CSV_BAD_VALUE`) |
+| `stopped_nrcs` | list of integer, 0x01 to 0xFF | no | `Service.settling_nrcs` of `<name>.stop` (ADR-605): the negative responses to stopRoutine that also show the routine is not running. Default none: only a positive response does. Each code once; not 0x21 (busyRepeatRequest) or 0x78 (responsePending), and only with `stop` (`CSV_BAD_VALUE`) |
 
-A `services.csv` row with SID 0x31 may not have the same constants as a service generated here or
-as an earlier such row (`CSV_DUPLICATE`), since the IR tells RoutineControl services apart by
-them (ADR-605).
+A `services.csv` row with SID 0x31 may not have the same sub-function and routine identifier
+constants as a service generated here or as an earlier such row (`CSV_DUPLICATE`), since the IR
+tells RoutineControl services apart by them (ADR-605): the suppressPosRspMsgIndicationBit
+(0x80) of the sub-function and any constant after the identifier make no difference. A stop
+service whose routine identifier is not constant can be declared, but a routine it would stop is
+not tracked, so the agent does not stop it after a job.
 
 ### 4.9 `nrcs.csv` (scoped)
 
@@ -598,7 +601,7 @@ DID's identifier and its data record, container `did:<did>`.
 | `security` | integer, 0x00 to 0xFF | no | `required_security_level` of every service of the item, default 0 (none) |
 | `time_limit_ms` | integer, 1 to 2^32 - 1 | yes | `Service.control_time_limit_millis`: the longest the tool may hold control of the item. Set it no longer than the ECU's own timer for the control, if it has one |
 | `p2_ms`, `p2_star_ms` | as in 4.6 | no | All of the item's services |
-| `released_nrcs` | list of integer, 0x01 to 0xFF | no | `Service.settling_nrcs` of `<did>.returnControl` (ADR-605): the negative responses to returnControlToECU that also show the item is no longer controlled. Default none: only a positive response does. Not 0x21 (busyRepeatRequest) or 0x78 (responsePending) (`CSV_BAD_VALUE`) |
+| `released_nrcs` | list of integer, 0x01 to 0xFF | no | `Service.settling_nrcs` of `<did>.returnControl` (ADR-605): the negative responses to returnControlToECU that also show the item is no longer controlled. Default none: only a positive response does. Each code once; not 0x21 (busyRepeatRequest) or 0x78 (responsePending) (`CSV_BAD_VALUE`) |
 
 Each row generates these services (SID 0x2F, positive response SID 0x6F). Their constants are
 `did` (2 bytes) and `control` (1 byte, the inputOutputControlParameter):

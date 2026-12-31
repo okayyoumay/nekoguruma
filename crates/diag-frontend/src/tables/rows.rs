@@ -2,6 +2,8 @@
 //! need no other table: required cells, value types and ranges, and the cells a row's own kind
 //! does not use. Rules that compare rows or tables are not checked here.
 
+use std::collections::HashSet;
+
 use diag_ir::{IdentityKind, PreconditionKind, RuntimeInput};
 
 use super::error::{ErrorCode, Errors};
@@ -755,7 +757,7 @@ pub(crate) const ROUTINES: Spec = Spec {
 /// A list of the negative response codes that also settle a returnControl or a stop (4.8,
 /// 4.16). A transient code says nothing has ended, so none is one.
 fn settling_nrcs(cell: &str) -> values::Parsed<Vec<u8>> {
-    values::list(cell, true, |item| {
+    let nrcs = values::list(cell, true, |item| {
         let nrc = as_u8(0x01, 0xFF)(item)?;
         if diag_ir::control::is_transient_nrc(nrc) {
             return Err(format!(
@@ -764,7 +766,13 @@ fn settling_nrcs(cell: &str) -> values::Parsed<Vec<u8>> {
             ));
         }
         Ok(nrc)
-    })
+    })?;
+    // By value too, not only by spelling, as the IR loader judges it.
+    let mut listed = HashSet::new();
+    match nrcs.iter().find(|&&nrc| !listed.insert(nrc)) {
+        Some(nrc) => Err(format!("NRC 0x{nrc:02X} is given twice")),
+        None => Ok(nrcs),
+    }
 }
 
 pub(crate) fn routines(sheet: &Sheet, errors: &mut Errors) -> Vec<RoutineRow> {

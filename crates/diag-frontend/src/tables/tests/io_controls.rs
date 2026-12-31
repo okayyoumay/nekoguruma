@@ -137,6 +137,7 @@ fn the_nrcs_that_settle_a_control_or_a_stop_are_not_transient() {
         ("120", false),
         ("0", false),
         ("0x31;0x31", false),
+        ("0x31;49", false),
     ] {
         let row = format!(",coolingFan,freeze,0x03,,1000,{list}");
         let expected = if accepted {
@@ -223,4 +224,44 @@ fn an_item_s_record_has_no_more_fields_than_a_mask_has_bits() {
         record_errors("freeze", &fields),
         field_error(Unsupported, "name")
     );
+}
+
+#[test]
+fn a_routine_service_row_that_only_differs_in_what_is_ignored_is_refused() {
+    // The example's routines and one more, `lamp`.
+    let example = example_text("routines.csv");
+    let columns = example.lines().next().expect("header").split(',').count();
+    let lamp = format!("lamp,0x0210,yes,yes{}", ",".repeat(columns - 4));
+    let routines = format!("{}\n{lamp}\n", example.trim_end());
+    // Constants beside the stop service of `lamp`: the suppressPosRspMsgIndicationBit set, and
+    // a further constant after the routine identifier.
+    for (constants, refused) in [
+        (&["0x82", "0x0210"][..], true),
+        (&["0x02", "0x0210", "0x00"], true),
+        (&["0x02", "0x0211"], false),
+    ] {
+        let rows: Vec<String> = constants
+            .iter()
+            .enumerate()
+            .map(|(i, constant)| {
+                let (byte, bits) = if i == 0 { (0, 8) } else { (2 * i - 1, 16) };
+                let bits = if i == 2 { 8 } else { bits };
+                format!("request:twin,c{i},{byte},,uint,{bits},,,,,,{constant},,,,,")
+            })
+            .collect();
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let (mut files, _) = with_fields(&rows, &[",twin,0x31"]);
+        files.retain(|(name, _)| name != "routines.csv");
+        files.push(("routines.csv".into(), routines.clone().into_bytes()));
+        let found: Vec<(ErrorCode, String)> = resolved(files)
+            .into_iter()
+            .map(|(code, file, ..)| (code, file))
+            .collect();
+        let expected = if refused {
+            vec![(Duplicate, "services.csv".to_owned())]
+        } else {
+            vec![]
+        };
+        assert_eq!(found, expected, "{constants:?}");
+    }
 }

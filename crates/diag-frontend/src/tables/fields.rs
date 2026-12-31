@@ -6,6 +6,8 @@ mod layouts;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use diag_ir::control::routine_key;
+
 use super::error::{ErrorCode, Errors};
 use super::resolve::{Definition, VariantRows};
 use super::rows::*;
@@ -806,9 +808,10 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Two RoutineControl services of one variant with the same constant request prefix, which
-    /// the IR loader refuses (ADR-605): a `services.csv` row with SID 0x31 against a
-    /// `routines.csv` service or an earlier row. The later `services.csv` row is reported.
+    /// Two RoutineControl services of one variant with the same [`routine_key`] of their constant
+    /// request prefixes, which the IR loader refuses (ADR-605): a `services.csv` row with SID
+    /// 0x31 against a `routines.csv` service or an earlier row. The later `services.csv` row is
+    /// reported.
     fn routine_prefixes(
         &mut self,
         variant: &VariantRows,
@@ -839,7 +842,7 @@ impl<'a> Checker<'a> {
                 .filter_map(|f| f.constant.as_deref().map(|c| constant_bytes(f, c)))
                 .collect();
             if let Some(prefix) = prefix
-                && !prefixes.insert(prefix.concat())
+                && !prefixes.insert(routine_key(&prefix.concat()))
                 && reported.insert(s.line)
             {
                 self.error(
@@ -847,7 +850,9 @@ impl<'a> Checker<'a> {
                     "services.csv",
                     s.line,
                     "name",
-                    "another RoutineControl service of the variant sends the same constants".into(),
+                    "another RoutineControl service of the variant has the same sub-function and \
+                     routine identifier constants"
+                        .into(),
                 );
             }
         }

@@ -300,7 +300,7 @@ table Service {
   control_time_limit_millis: uint32 = 0;
   // For a returnControlToECU service and a stopRoutine service (ADR-605): the negative response
   // codes that also show that the control has been returned or the routine is not running.
-  // Absent or empty: only a positive response does. Never 0x21 or 0x78.
+  // Absent or empty: only a positive response does. Never 0x00, 0x21 or 0x78, and no code twice.
   settling_nrcs: [uint8];
 }
 

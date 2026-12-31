@@ -42,9 +42,10 @@ use crate::runner::{JobLimits, recheck_vin, reopen_within};
 pub(crate) struct CleanupDeadline(Arc<Mutex<Option<Instant>>>);
 
 impl CleanupDeadline {
+    /// Allows `allowance` from now. A deadline already later stays.
     pub(crate) fn begin(&self, allowance: Duration) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) =
-            Instant::now().checked_add(allowance);
+        let mut deadline = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *deadline = (*deadline).max(Instant::now().checked_add(allowance));
     }
 
     /// The end of a wait that allows `after` past the cleanup's deadline, for the steps that
@@ -823,6 +824,9 @@ mod tests {
         assert_eq!(deadline.wait_until(margin), None);
         deadline.begin(Duration::from_secs(10));
         let until = Instant::now() + Duration::from_secs(15);
+        assert_eq!(deadline.wait_until(margin), Some(until));
+        // A shorter allowance does not bring the end forward.
+        deadline.begin(Duration::from_secs(1));
         assert_eq!(deadline.wait_until(margin), Some(until));
         tokio::time::advance(Duration::from_secs(16)).await;
         assert_eq!(deadline.wait_until(margin), None);

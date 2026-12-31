@@ -1483,6 +1483,7 @@ fn run_job<C: WorkerApi>(
     )
     .map_err(|refused| refused.error)?;
     host.set_clock(clock);
+    host.set_cleanup_deadline(cleanup.clone(), config.send_recv_ceiling());
     // The VCI is known now. Nothing has been sent to the ECU yet, so a program that needs more
     // than this link allows is refused with no effect on it.
     let refused = refuse_beyond(
@@ -1563,16 +1564,7 @@ fn run_job<C: WorkerApi>(
         path_lost.store(true, Ordering::Relaxed);
     }
     let lost = path_lost.load(Ordering::Relaxed);
-    let exchange = config.send_recv_ceiling();
-    let result = give_back_held(
-        program,
-        &mut host,
-        &limits,
-        journal_at,
-        (cleanup, exchange),
-        lost,
-        result,
-    );
+    let result = give_back_held(program, &mut host, &limits, journal_at, lost, result);
     close_job_link(host, open_link, &path_lost);
     result
 }
@@ -1593,7 +1585,6 @@ fn give_back_held<C: WorkerApi>(
     host: &mut WorkerHost<C>,
     limits: &JobLimits,
     journal_at: Option<CleanupSetup>,
-    (cleanup_deadline, exchange): (&controls::CleanupDeadline, Duration),
     lost_path: bool,
     result: Result<VmState, JobError>,
 ) -> Result<VmState, JobError> {
@@ -1621,7 +1612,7 @@ fn give_back_held<C: WorkerApi>(
     let held = host
         .controls()
         .map_or(0, |controls| controls.entries().len());
-    cleanup_deadline.begin(controls::allowance(limits, held, exchange));
+    host.allow_cleanup(limits, held);
     let cleanup = std::panic::catch_unwind(AssertUnwindSafe(|| {
         controls::clean_up(
             program,
@@ -2989,6 +2980,12 @@ where
     S: Store,
 {
     let did = controls::expired(host)?;
+    // Published before the first return, for a stop of the agent that comes during them. The
+    // cleanup sends none of these again, so this covers both.
+    let held = host
+        .controls()
+        .map_or(0, |controls| controls.entries().len());
+    host.allow_cleanup(limits, held);
     let at = StepRef {
         pc: state.pc,
         steps: state.steps,

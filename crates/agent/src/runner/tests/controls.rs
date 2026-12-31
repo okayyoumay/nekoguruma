@@ -6,6 +6,7 @@ use sim_ecu::{ControlledDid, EcuConfig, Fault, SimEcu};
 use vci_service_interface::event_notification::EventData;
 
 use super::*;
+use crate::controls::CleanupDeadline;
 use crate::inputs::ServiceSources;
 use crate::journal::{OpenControl, Vin};
 
@@ -24,6 +25,9 @@ pub(super) struct Sim {
     refuse_on: Option<Vec<u8>>,
     /// The clock advances by this when a request starting with these bytes arrives.
     advance_on: Option<(Vec<u8>, Arc<TestClock>, Duration)>,
+    /// Whether a cleanup deadline was published when the first request starting with these
+    /// bytes arrived.
+    probe: Option<(Vec<u8>, CleanupDeadline, Option<bool>)>,
 }
 
 /// A clock that moves only when a `Wait` is polled, by [`TICK`], or when a test advances it,
@@ -94,6 +98,11 @@ impl Wire {
         {
             let (_, cancel) = sim.cancel_on.take().unwrap();
             cancel.store(true, Ordering::SeqCst);
+        }
+        if let Some((prefix, deadline, seen)) = &mut sim.probe
+            && request.starts_with(prefix)
+        {
+            seen.get_or_insert(deadline.wait_until(Duration::ZERO).is_some());
         }
         let response = sim.ecu.request(request).to_bytes();
         if let Some((_, clock, by)) = sim
@@ -216,6 +225,7 @@ fn wire_to(config: EcuConfig) -> Wire {
         tester_present_error_on: None,
         refuse_on: None,
         advance_on: None,
+        probe: None,
     })))
 }
 
@@ -1004,4 +1014,23 @@ async fn a_limit_that_passes_during_the_last_instruction_fails_the_run() {
     assert!(timed_out(&ran.result), "{:?}", ran.result);
     wire.assert_nothing_held();
     assert!(ran.stopped.is_some(), "the run's stop is journaled");
+}
+
+/// A stop of the agent during the returns at a limit waits for them, as for the cleanup.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cleanup_deadline_is_published_before_the_return_at_a_limit() {
+    let wire = wire_to(ecu_config());
+    let deadline = CleanupDeadline::default();
+    wire.0.lock().unwrap().probe = Some((RETURN_FAN.to_vec(), deadline.clone(), None));
+    let body = format!("def main():\n    open()\n    take_fan()\n{LONG_WAIT}");
+    let (job, _) = timed_job(&body, 200);
+    let ran = run(
+        worker(&wire).await,
+        job.with_cleanup_deadline(deadline),
+        None,
+    )
+    .await;
+    assert!(timed_out(&ran.result), "{:?}", ran.result);
+    let seen = wire.0.lock().unwrap().probe.as_ref().and_then(|p| p.2);
+    assert_eq!(seen, Some(true));
 }

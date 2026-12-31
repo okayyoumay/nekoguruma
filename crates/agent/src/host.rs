@@ -619,6 +619,9 @@ pub struct WorkerHost<C: WorkerApi> {
     waits: HashMap<u64, tokio::time::Instant>,
     /// What times the waits and the control time limits.
     clock: std::sync::Arc<dyn RunClock>,
+    /// Where the run publishes how long giving back its controls may take, and the link's
+    /// longest exchange, which sizes it.
+    cleanup: Option<(crate::controls::CleanupDeadline, Duration)>,
     /// The worker's `PDU_IOCTL_READ_VBATT` id, or that it has none, once looked up.
     vbatt_id: crate::inputs::VbattId,
     /// The blocks of the transfer in progress (ADR-250).
@@ -779,6 +782,16 @@ pub(crate) fn settle_worker<S: crate::client::WorkerSource + ?Sized>(
 }
 
 impl<C: WorkerApi> WorkerHost<C> {
+    /// Publishes the time giving back controls may take in `deadline`, sized for a link whose
+    /// longest exchange is `exchange`.
+    pub(crate) fn set_cleanup_deadline(
+        &mut self,
+        deadline: crate::controls::CleanupDeadline,
+        exchange: Duration,
+    ) {
+        self.cleanup = Some((deadline, exchange));
+    }
+
     /// Times the run's waits and control time limits by `clock`.
     pub(crate) fn set_clock(&mut self, clock: std::sync::Arc<dyn RunClock>) {
         self.clock = clock;
@@ -793,6 +806,7 @@ impl<C: WorkerApi> WorkerHost<C> {
             timings,
             waits: HashMap::new(),
             clock: std::sync::Arc::new(MonotonicRunClock),
+            cleanup: None,
             vbatt_id: crate::inputs::VbattId::Unknown,
             transfer: TransferCounter::default(),
             document: None,
@@ -4105,6 +4119,9 @@ pub trait ProcedurePosition {
     fn controls(&mut self) -> Option<&mut OpenControls> {
         None
     }
+    /// The run is about to give back controls, `items` being all it holds: a stop of the agent
+    /// waits as long as that may take.
+    fn allow_cleanup(&mut self, _limits: &crate::runner::JobLimits, _items: usize) {}
     /// The time on the run's clock, which control time limits are counted on.
     fn now(&self) -> tokio::time::Instant {
         tokio::time::Instant::now()
@@ -4194,6 +4211,12 @@ impl<C: WorkerApi> ProcedurePosition for WorkerHost<C> {
 
     fn controls(&mut self) -> Option<&mut OpenControls> {
         Some(&mut self.controls)
+    }
+
+    fn allow_cleanup(&mut self, limits: &crate::runner::JobLimits, items: usize) {
+        if let Some((deadline, exchange)) = &self.cleanup {
+            deadline.begin(crate::controls::allowance(limits, items, *exchange));
+        }
     }
 
     fn now(&self) -> tokio::time::Instant {

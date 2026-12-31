@@ -630,6 +630,7 @@ enum Undo {
         request: Vec<u8>,
         mask: Option<Vec<u8>>,
         not_returned: Option<NotReturned>,
+        deadline: Option<tokio::time::Instant>,
     },
 }
 
@@ -1484,8 +1485,9 @@ impl OpenControls {
             .position(|open| open.target == target && open.item == item)
     }
 
-    /// Limits the time the item is held to `deadline`. An item that has a deadline keeps it,
-    /// so a later take does not extend the first one's.
+    /// Limits the time the item is held to `deadline`. An item that has a deadline keeps the
+    /// earlier of the two, so a later take never extends it and may shorten it. A take undone
+    /// as not taken gives the deadline it had back.
     pub(crate) fn limit_until(
         &mut self,
         target: u8,
@@ -1493,7 +1495,8 @@ impl OpenControls {
         deadline: tokio::time::Instant,
     ) {
         if let Some(index) = self.position(target, item) {
-            self.0[index].deadline.get_or_insert(deadline);
+            let held = &mut self.0[index].deadline;
+            *held = Some(held.map_or(deadline, |held| held.min(deadline)));
         }
     }
 
@@ -1572,6 +1575,7 @@ impl OpenControls {
                     // A snapshot: the union below changes the mask in place.
                     mask: open.mask.clone(),
                     not_returned: open.not_returned.take(),
+                    deadline: open.deadline,
                 });
                 if let (Some(held), Some(taken)) = (&mut open.mask, &start.mask) {
                     for (held, taken) in held.iter_mut().zip(taken) {
@@ -1608,7 +1612,9 @@ impl OpenControls {
                     request,
                     mask,
                     not_returned,
+                    deadline,
                 }) => {
+                    open.deadline = deadline;
                     open.request = request;
                     open.mask = mask;
                     open.not_returned = not_returned;
@@ -4413,6 +4419,56 @@ mod tests {
                 "{record:?}"
             );
         }
+    }
+
+    /// Takes of one item with these deadlines, and what the registry holds them to.
+    #[test]
+    fn a_control_is_held_to_the_earliest_deadline_of_its_takes() {
+        let item = ControlItem::IoControl { did: 0x1100 };
+        let start = || ControlStart {
+            target: 0,
+            item,
+            request: vec![0x2F, 0x11, 0x00, 0x00],
+            mask: None,
+        };
+        let now = tokio::time::Instant::now();
+        let at = |secs| now + std::time::Duration::from_secs(secs);
+        let mut held = OpenControls::default();
+        let take = |held: &mut OpenControls, secs| {
+            held.start(start());
+            held.limit_until(0, item, at(secs));
+        };
+        let expired =
+            |held: &OpenControls, secs| held.entries().iter().any(|o| o.expired(at(secs)));
+        take(&mut held, 10);
+        take(&mut held, 20);
+        assert!(!expired(&held, 9));
+        assert!(expired(&held, 10), "a later take does not extend");
+        take(&mut held, 5);
+        assert!(expired(&held, 5), "a shorter limit shortens");
+        held.settle(
+            0,
+            item,
+            &ControlOutcome::Settled {
+                by: SettledBy::NotTaken,
+                mask: None,
+            },
+        );
+        assert!(
+            !expired(&held, 9),
+            "a take not taken gives the deadline back"
+        );
+        assert!(expired(&held, 10));
+        held.settle(
+            0,
+            item,
+            &ControlOutcome::Settled {
+                by: SettledBy::Answer,
+                mask: None,
+            },
+        );
+        take(&mut held, 30);
+        assert!(!expired(&held, 29), "a take after the return counts anew");
     }
 
     /// The run-stop record holds `RunStop` and `diag_ir::VmError`, which postcard encodes by

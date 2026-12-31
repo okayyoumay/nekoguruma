@@ -309,8 +309,8 @@ pub enum JobError {
     )]
     ControlRefused { pc: u32, did: u16 },
     /// The run held control of `did` past its service's time limit: the control was returned,
-    /// or left to the cleanup, and the run stopped before the instruction (ADR-605 item 9).
-    #[error("instruction {pc} is not run: control of DID 0x{did:04X} reached its time limit")]
+    /// or left to the cleanup, and the run stopped there (ADR-605 item 9).
+    #[error("at instruction {pc}: control of DID 0x{did:04X} reached its time limit")]
     ControlTimeLimit { pc: u32, did: u16 },
     /// The job's start deadline passed before its first step (design 5.3): nothing was sent.
     #[error("the job's start deadline passed before it began")]
@@ -2645,6 +2645,19 @@ where
     // How often the run opened its link again, counted in memory (ADR-393).
     let mut reopens: u8 = 0;
     loop {
+        // A control held past its time limit ends the run, at an instruction boundary or at a
+        // poll of a wait, inside a section too, and before a cancel or the step limit is taken
+        // there (ADR-605 item 9).
+        if let Some(error) = stop_on_expiry(
+            host,
+            &limits,
+            journal.as_deref_mut(),
+            variant.as_ref(),
+            &vm.state,
+            &mut unsent,
+        ) {
+            return Err(error);
+        }
         let cancelled = if !std::mem::take(&mut entry) && holds_cancel(program, &holds, vm.state.pc)
         {
             &held
@@ -2672,34 +2685,6 @@ where
             let error = JobError::StepLimit(vm.state.steps);
             return Err(stop_run(journal, at, RunStop::StepLimit, error));
         }
-        // A control held past its time limit ends the run, at an instruction boundary or at a
-        // poll of a wait, inside a section too (ADR-605 item 9).
-        if let Some(did) = controls::return_expired(
-            host,
-            &limits,
-            journal.as_deref_mut().map(JobJournal::journal_mut),
-            variant.as_ref(),
-        ) {
-            let at = StepRef {
-                pc: vm.state.pc,
-                steps: vm.state.steps,
-            };
-            let error = withdraw_unsent(
-                journal.as_deref_mut(),
-                unsent.take(),
-                JobError::ControlTimeLimit { pc: at.pc, did },
-            );
-            // A marker that could not be withdrawn is the run's error instead.
-            if !matches!(error, JobError::ControlTimeLimit { .. }) {
-                return Err(error);
-            }
-            return Err(stop_run(
-                journal,
-                at,
-                RunStop::ControlTimeLimit { did },
-                error,
-            ));
-        }
         if std::mem::take(&mut arrived)
             && let Some(journal) = journal.as_deref_mut()
         {
@@ -2717,9 +2702,24 @@ where
                 };
                 return Err(stop_run(Some(journal), at, RunStop::Vm(source), error));
             }
-            own_reads(host, OwnRead::Identification, |host| {
+            let read = own_reads(host, OwnRead::Identification, |host| {
                 journal.arrive(program, &vm.state, host, cancelled)
-            })?;
+            });
+            if let Err(error) = read {
+                if matches!(error, JobError::Cancelled)
+                    && let Some(expired) = stop_on_expiry(
+                        host,
+                        &limits,
+                        Some(journal),
+                        variant.as_ref(),
+                        &vm.state,
+                        &mut unsent,
+                    )
+                {
+                    return Err(expired);
+                }
+                return Err(error);
+            }
             // The identity reads at a boundary take time; a cancel during them stops the job
             // before the boundary's instruction runs.
             let marker = StepRef {
@@ -2728,6 +2728,16 @@ where
             };
             unsent = journal.holds_request(marker).then_some(marker);
             if cancelled.load(Ordering::Relaxed) {
+                if let Some(error) = stop_on_expiry(
+                    host,
+                    &limits,
+                    Some(&mut *journal),
+                    variant.as_ref(),
+                    &vm.state,
+                    &mut unsent,
+                ) {
+                    return Err(error);
+                }
                 // The marker was committed and nothing sent (ADR-392).
                 return Err(withdraw_unsent(
                     Some(journal),
@@ -2800,7 +2810,21 @@ where
         }
         match outcome {
             Ok(StepOutcome::Continue) => {}
-            Ok(StepOutcome::Finished) => return Ok(RunEnd::Finished(vm.state)),
+            // The program's end is a boundary too: its last instruction may have outlasted a
+            // control's limit.
+            Ok(StepOutcome::Finished) => {
+                return match stop_on_expiry(
+                    host,
+                    &limits,
+                    journal,
+                    variant.as_ref(),
+                    &vm.state,
+                    &mut unsent,
+                ) {
+                    Some(error) => Err(error),
+                    None => Ok(RunEnd::Finished(vm.state)),
+                };
+            }
             Ok(StepOutcome::Waiting(WaitingOn::Timer)) => std::thread::sleep(wait_poll),
             Ok(StepOutcome::Waiting(on)) => return Err(JobError::Unanswerable(on)),
             Ok(StepOutcome::Failed(failure)) => {
@@ -2895,6 +2919,18 @@ where
                                 ));
                             }
                             Err(error) => {
+                                if matches!(error, JobError::Cancelled)
+                                    && let Some(expired) = stop_on_expiry(
+                                        host,
+                                        &limits,
+                                        journal.as_deref_mut(),
+                                        variant.as_ref(),
+                                        &vm.state,
+                                        &mut unsent,
+                                    )
+                                {
+                                    return Err(expired);
+                                }
                                 return Err(withdraw_unsent(
                                     journal.as_deref_mut(),
                                     unsent.take(),
@@ -2918,6 +2954,46 @@ where
             }
         }
     }
+}
+
+/// Ends the run, when a control has been held past its time limit, at `state`'s position
+/// (ADR-605 item 9), and gives the run's error. The request marker at `unsent` is withdrawn and
+/// the run's stop journaled before anything is sent, so a crash on the way does not let the
+/// procedure go on; then the expired controls are returned.
+fn stop_on_expiry<H, S>(
+    host: &mut H,
+    limits: &JobLimits,
+    mut journal: Option<&mut JobJournal<S>>,
+    variant: Option<&EcuVariant<'_>>,
+    state: &VmState,
+    unsent: &mut Option<StepRef>,
+) -> Option<JobError>
+where
+    H: DiagHost<Error = HostError> + ProcedurePosition,
+    S: Store,
+{
+    let did = controls::expired(host)?;
+    let at = StepRef {
+        pc: state.pc,
+        steps: state.steps,
+    };
+    let mut error = withdraw_unsent(
+        journal.as_deref_mut(),
+        unsent.take(),
+        JobError::ControlTimeLimit { pc: at.pc, did },
+    );
+    // A marker that could not be withdrawn is the run's error instead.
+    if matches!(error, JobError::ControlTimeLimit { .. }) {
+        error = stop_run(
+            journal.as_deref_mut(),
+            at,
+            RunStop::ControlTimeLimit { did },
+            error,
+        );
+    }
+    // The controls are returned whatever the journal did.
+    controls::return_expired(host, limits, journal.map(JobJournal::journal_mut), variant);
+    Some(error)
 }
 
 /// Goes on in the run after the path to the VCI was lost, on a link opened again (design 8.2.5,

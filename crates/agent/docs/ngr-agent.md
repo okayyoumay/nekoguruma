@@ -1371,16 +1371,18 @@ is taken or started:
   (`KeepAlive::session_after` on the answer). The silence of a suppressed positive response
   settles nothing, since a request lost on the way is silent too.
 - A take also sets the entry's deadline, the service's `control_time_limit_millis` from a reading
-  of the monotonic clock taken before the request is journaled and sent. An entry keeps its first
-  deadline until it is settled. The deadline is in the run's registry only, not in the journal.
+  of the monotonic clock taken before the request is journaled and sent. An entry keeps the
+  earliest deadline of its takes until it is settled; a take undone as not taken gives the
+  deadline back. The deadline is in the run's registry only, not in the journal.
 
-Before each step of the VM, which includes each poll of a wait, `controls::return_expired` looks
-for passed deadlines, whatever section the run is in. It sends the `cleanup_request` of each
-expired entry, last started first, with the origin `cleanup`, the repeats the cleanup makes and
-the settling rule of the procedure's own return, and records the outcome. The run then stops in
-`JobError::ControlTimeLimit`, journaled as a run stop, and reported as `failed` with
-`procedureError`; an unsent request's marker is withdrawn first. The cleanup does not send those
-entries again, so one the ECU refused or did not answer ends the job on site. If a send loses the
+Before each step of the VM, which includes each poll of a wait, and when the program ends, the
+runner looks for passed deadlines (`controls::expired`), whatever section the run is in, and
+before it takes a cancel or the step limit there. The run stops in `JobError::ControlTimeLimit`,
+reported as `failed` with `procedureError`: an unsent request's marker is withdrawn and the run
+stop journaled, and then `controls::return_expired` sends the `cleanup_request` of each expired
+entry, last started first, with the origin `cleanup`, the repeats the cleanup makes and the
+settling rule of the procedure's own return, and records the outcome. The cleanup does not send
+those entries again, so one the ECU refused or did not answer ends the job on site. If a send loses the
 path to the VCI, it and the entries not yet sent are left to the cleanup, which reads the VIN
 first. Nothing checks a deadline while a request waits for its answer, while a resend pause or a
 wait for the VCI to come back lasts.

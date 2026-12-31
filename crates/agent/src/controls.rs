@@ -165,7 +165,7 @@ where
 
     /// Journals that `item` is about to be taken or started, sends, and undoes the start if the
     /// request was refused or not sent. `limit` is the time the item may be held, counted from
-    /// before the send, unless the item is held already.
+    /// before the send; an item held already keeps the earlier of its deadline and this one.
     fn take(
         &mut self,
         item: ControlItem,
@@ -507,9 +507,23 @@ where
     }
 }
 
+/// The data identifier of a control whose time limit has passed, of the last started when
+/// several have; `None` when no limit has passed.
+pub(crate) fn expired<H: ProcedurePosition>(host: &mut H) -> Option<u16> {
+    let now = Instant::now();
+    host.controls()?
+        .entries()
+        .iter()
+        .rev()
+        .filter(|open| open.expired(now))
+        .find_map(|open| match open.item {
+            ControlItem::IoControl { did } => Some(did),
+            ControlItem::Routine { .. } => None,
+        })
+}
+
 /// Sends the returnControlToECU of every control whose time limit has passed, last started
-/// first, as [`clean_up`] sends it, and records how each ended (ADR-605 item 9). Gives the data
-/// identifier of the first of them, `None` when no limit has passed.
+/// first, as [`clean_up`] sends it, and records how each ended (ADR-605 item 9).
 ///
 /// When this send loses the path to the VCI, this control and those not yet sent are left to the
 /// cleanup, which checks the vehicle's VIN on a new link first. Every other end is the
@@ -519,8 +533,7 @@ pub(crate) fn return_expired<H, S>(
     limits: &JobLimits,
     mut journal: Option<&mut Journal<S>>,
     variant: Option<&EcuVariant<'_>>,
-) -> Option<u16>
-where
+) where
     H: DiagHost<Error = HostError> + ProcedurePosition,
     S: Store,
 {
@@ -533,10 +546,6 @@ where
         .filter(|open| open.expired(now))
         .cloned()
         .collect();
-    let did = expired.iter().find_map(|open| match open.item {
-        ControlItem::IoControl { did } => Some(did),
-        ControlItem::Routine { .. } => None,
-    })?;
     for open in &expired {
         let request = open.cleanup_request();
         let response = send_repeating(host, limits, open.target, &request, &mut 0);
@@ -556,7 +565,6 @@ where
             response,
         );
     }
-    Some(did)
 }
 
 /// Records what `response`, the end of `request`, shows about `open`; `None` when the request

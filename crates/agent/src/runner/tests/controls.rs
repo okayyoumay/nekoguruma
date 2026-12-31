@@ -22,6 +22,8 @@ pub(super) struct Sim {
     tester_present_error_on: Option<Vec<u8>>,
     /// The worker refuses, once, to start a request with these bytes, as its queue is full.
     refuse_on: Option<Vec<u8>>,
+    /// The answer to a request starting with these bytes is this late.
+    slow_on: Option<(Vec<u8>, Duration)>,
 }
 
 /// The ECU of one or more fake workers: a worker started again reaches the same one.
@@ -57,6 +59,13 @@ impl Wire {
             cancel.store(true, Ordering::SeqCst);
         }
         let response = sim.ecu.request(request).to_bytes();
+        if let Some((_, late)) = sim
+            .slow_on
+            .as_ref()
+            .filter(|(prefix, _)| request.starts_with(prefix))
+        {
+            std::thread::sleep(*late);
+        }
         if sim
             .die_on
             .as_ref()
@@ -169,6 +178,7 @@ fn wire_to(config: EcuConfig) -> Wire {
         die_on: None,
         tester_present_error_on: None,
         refuse_on: None,
+        slow_on: None,
     })))
 }
 
@@ -752,7 +762,7 @@ const LONG_WAIT: &str = "    diag.wait(600000)\n";
 async fn a_control_held_past_its_limit_in_a_wait_is_returned_and_the_run_fails() {
     let wire = wire_to(ecu_config());
     let body = format!(
-        "def main():\n    open()\n    start_purge()\n    take_fan()\n{LONG_WAIT}    take_pump()\n"
+        "def main():\n    open()\n    take_fan()\n    start_purge()\n{LONG_WAIT}    take_pump()\n"
     );
     let ran = run(
         worker(&wire).await,
@@ -773,9 +783,11 @@ async fn a_control_held_past_its_limit_in_a_wait_is_returned_and_the_run_fails()
         .requests()
         .iter()
         .position(|r| r.starts_with(&STOP_PURGE));
+    assert!(returned.is_some() && stopped_purge.is_some());
+    // The cleanup alone would stop the routine, started last, first.
     assert!(
         returned < stopped_purge,
-        "the expired control goes first, though the routine was started before it"
+        "the expired control is returned at its limit, before the cleanup"
     );
     // A resume reports the same stop from the journal.
     let stopped = ran.stopped.expect("the run's stop is journaled");
@@ -903,4 +915,68 @@ async fn a_path_lost_by_the_return_at_the_limit_leaves_it_to_the_cleanup() {
         "the VIN is read on the new link: {requests:02X?}"
     );
     assert!(ran.open.is_empty(), "{:?}", ran.open);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_return_keeps_the_limit_of_what_is_left() {
+    let wire = wire_to(ecu_config());
+    let body = format!("def main():\n    open()\n    take_fan()\n    give_fan(0x40)\n{LONG_WAIT}");
+    let ran = run(
+        worker(&wire).await,
+        job_holding_the_fan_for(&body, 1500),
+        None,
+    )
+    .await;
+    assert!(timed_out(&ran.result), "{:?}", ran.result);
+    assert_eq!(
+        wire.sent(&RETURN_FAN),
+        [
+            vec![0x2F, 0x11, 0x00, 0x00, 0x40],
+            vec![0x2F, 0x11, 0x00, 0x00, 0x80],
+        ]
+    );
+    wire.assert_nothing_held();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_second_take_keeps_the_limit_of_the_first() {
+    let wire = wire_to(ecu_config());
+    wire.0.lock().unwrap().ecu.inject_for_nth_request(
+        &TAKE_FAN,
+        std::num::NonZeroU32::new(2).unwrap(),
+        Fault::NegativeResponse {
+            nrc: sim_ecu::Nrc::ConditionsNotCorrect,
+        },
+    );
+    let body = format!("def main():\n    open()\n    take_fan()\n    take_fan()\n{LONG_WAIT}");
+    let ran = run(
+        worker(&wire).await,
+        job_holding_the_fan_for(&body, 1500),
+        None,
+    )
+    .await;
+    assert!(timed_out(&ran.result), "{:?}", ran.result);
+    assert_eq!(wire.sent(&TAKE_FAN).len(), 2);
+    wire.assert_nothing_held();
+}
+
+/// The last instruction of the program is the take, and its answer comes after the limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_that_passes_during_the_last_instruction_fails_the_run() {
+    let wire = wire_to(ecu_config());
+    wire.0.lock().unwrap().slow_on = Some((TAKE_FAN.to_vec(), Duration::from_millis(20)));
+    let mut job = job_holding_the_fan_for("def main():\n    open()\n    take_fan()\n", 1);
+    // Cut after the request of `take_fan`, the last function of the program.
+    let request = job
+        .program
+        .code
+        .iter()
+        .rposition(|op| matches!(op, Op::ServiceRequest { service: 0x2F }))
+        .expect("the take");
+    job.program.code.truncate(request + 1);
+    job.program.source_map = Vec::new();
+    let ran = run(worker(&wire).await, job, None).await;
+    assert!(timed_out(&ran.result), "{:?}", ran.result);
+    wire.assert_nothing_held();
+    assert!(ran.stopped.is_some(), "the run's stop is journaled");
 }

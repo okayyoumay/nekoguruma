@@ -235,8 +235,9 @@ Control returns to the engine controller:
 - when security is relocked, which every session change does, a restart of the extended session
   included, and an ECU reset (section 7);
 - when the item's time limit has passed since the last request that took control of it. The
-  simulator enforces the limit; the definition gives it to the tool as the longest it may hold
-  control, and the agent does not enforce it.
+  simulator enforces the limit, counted so. The definition also gives it to the tool as the
+  longest it may hold control, which the agent enforces counted from the first request that took
+  control (design 8.2.5).
 
 | Routine | Name | Sub-functions | Session | Security | Result |
 |---|---|---|---|---|---|
@@ -565,8 +566,9 @@ Step 3 and step 4 are each one `# @section uninterruptible` function, so a cance
 control is returned and until the routine is over. However the run ends, the agent gives back the
 control and stops the routine that are still held before it closes the link (design 8.2.5). A crash
 of the agent or the worker inside either section ends the job without returning control or stopping
-the routine: the engine controller's own conditions (section 6.3) then end the control. The agent
-does not enforce the time limit. Outside the sections a job can be resumed (design 5.1, ADR-513).
+the routine: the engine controller's own conditions (section 6.3) then end the control. While a
+run goes on, the agent returns a control held past its time limit, counted from the first take,
+and fails the job; the simulator counts the limit from the last take. Outside the sections a job can be resumed (design 5.1, ADR-513).
 
 `crates/diag-frontend/tests/fictional_vehicle.rs` converts it for both variants, dry-runs the
 successful path and each failure, and runs its requests against `sim-ecu`.

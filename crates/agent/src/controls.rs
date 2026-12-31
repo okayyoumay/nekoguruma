@@ -251,9 +251,8 @@ where
             .controls()
             .is_some_and(|controls| controls.get(target, item).is_some());
         if held
-            && let Some(&sid) = request.first()
             && let Some(outcome) = judge(
-                sid,
+                request,
                 &response,
                 &settling_nrcs(self.variant, item),
                 mask.map(<[u8]>::to_vec),
@@ -317,20 +316,49 @@ fn settling_nrcs(variant: Option<&EcuVariant<'_>>, item: ControlItem) -> Vec<u8>
         .unwrap_or_default()
 }
 
-/// What the answer to a return or stop with service `sid` shows about the item: `settling` are
-/// the negative response codes that also settle it, `mask` the bits the request named. `None`
-/// when it shows nothing, such as the silence of a suppressed positive response.
+/// Whether `response` is the positive answer to `request` itself: its SID plus 0x40 followed by
+/// what that answer echoes of the request (the data identifier and control parameter of an IO
+/// control, the sub-function and routine identifier of a routine control, the sub-function of a
+/// session control or ECUReset), so an answer cut short or meant for another item settles nothing.
+fn answers(request: &[u8], response: &[u8]) -> bool {
+    let echoed = match request.first() {
+        Some(0x2F | 0x31) => 3,
+        Some(0x10 | 0x11) => 1,
+        _ => 0,
+    };
+    let (Some(&sid), Some(echo)) = (request.first(), request.get(1..=echoed)) else {
+        return false;
+    };
+    let Some(answer) = response.get(..=echoed) else {
+        return false;
+    };
+    let mut expected = Vec::with_capacity(echoed + 1);
+    expected.push(sid.wrapping_add(0x40));
+    expected.extend_from_slice(echo);
+    if matches!(sid, 0x31 | 0x10 | 0x11)
+        && let Some(sub) = expected.get_mut(1)
+    {
+        *sub &= !0x80;
+    }
+    answer == expected.as_slice()
+}
+
+/// What the answer to `request`, a return or stop, shows about the item: `settling` are the
+/// negative response codes that also settle it, `mask` the bits the request named. `None` when it
+/// shows nothing, such as the silence of a suppressed positive response or a positive answer that
+/// does not echo the request's item.
 fn judge(
-    sid: u8,
+    request: &[u8],
     response: &Result<Vec<u8>, HostError>,
     settling: &[u8],
     mask: Option<Vec<u8>>,
 ) -> Option<ControlOutcome> {
+    let sid = request.first().copied().unwrap_or_default();
     let settled = |by, mask| Some(ControlOutcome::Settled { by, mask });
     let not_returned = |why| Some(ControlOutcome::NotReturned(why));
     match response {
+        Ok(bytes) if answers(request, bytes) => settled(SettledBy::Answer, mask),
         Ok(response) => match response.as_slice() {
-            [first, ..] if *first == sid.wrapping_add(0x40) => settled(SettledBy::Answer, mask),
             [0x7F, echoed, nrc, ..] if *echoed == sid => {
                 if settling.contains(nrc) {
                     settled(SettledBy::ListedNrc(*nrc), mask)
@@ -352,7 +380,7 @@ fn judge(
 /// silence of a suppressed positive response settles nothing (ADR-605 item 4 asks for a positive
 /// answer): a request lost on the way is silent too, and the cleanup then gives the entries back.
 fn ends_session(request: &[u8], response: &Result<Vec<u8>, HostError>) -> bool {
-    let answered = matches!(response, Ok(bytes) if !bytes.is_empty());
+    let answered = matches!(response, Ok(bytes) if answers(request, bytes));
     answered && KeepAlive::session_after(request, response) == Some(DEFAULT_SESSION)
 }
 
@@ -524,7 +552,7 @@ pub(crate) fn clean_up<H, S>(
         };
         let outcome = match response {
             Some(response) => judge(
-                request.first().copied().unwrap_or_default(),
+                &request,
                 &response,
                 &settling_nrcs(variant.as_ref(), open.item),
                 open.mask.clone(),
@@ -650,8 +678,31 @@ mod tests {
             &Ok(vec![0x50, 0x01, 0x00, 0x32, 0x01, 0xF4])
         ));
         assert!(!ends_session(&[0x10, 0x81], &Ok(vec![0x7F, 0x10, 0x22])));
+        assert!(!ends_session(&[0x10, 0x01], &Ok(vec![0x50, 0x03])));
+        assert!(!ends_session(&[0x11, 0x01], &Ok(vec![0x51])));
         assert!(!ends_session(&[0x10, 0x83], &silence));
         assert!(!ends_session(&[0x11, 0x84], &silence));
+    }
+
+    #[test]
+    fn only_a_positive_answer_that_echoes_the_item_settles_it() {
+        let ret = [0x2F, 0x01, 0x23, 0x00];
+        let stop = [0x31, 0x02, 0x02, 0x10];
+        let settles = |request: &[u8], response: Vec<u8>| {
+            matches!(
+                judge(request, &Ok(response), &[], None),
+                Some(ControlOutcome::Settled {
+                    by: SettledBy::Answer,
+                    ..
+                })
+            )
+        };
+        assert!(settles(&ret, vec![0x6F, 0x01, 0x23, 0x00, 0x00]));
+        assert!(!settles(&ret, vec![0x6F, 0x04, 0x56, 0x00, 0x00]));
+        assert!(!settles(&ret, vec![0x6F, 0x01]));
+        assert!(settles(&stop, vec![0x71, 0x02, 0x02, 0x10]));
+        assert!(!settles(&stop, vec![0x71, 0x02, 0x02, 0x11]));
+        assert!(!settles(&stop, vec![0x71]));
     }
 
     #[tokio::test(start_paused = true)]

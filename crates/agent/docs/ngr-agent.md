@@ -1360,8 +1360,9 @@ is taken or started:
 - A request that would take control and is no declared service, or does not fit its service's
   parameters, is not sent: the run stops in `JobError::ControlRefused`, journaled as a run stop
   and reported as `failed` with `procedureError`.
-- The procedure's own return or stop settles on a positive answer (a mask's bits only) or a listed
-  NRC, and records `NotReturned` for another NRC, no answer or an unsent request. The silence of a
+- The procedure's own return or stop settles on a positive answer that echoes the request's item
+  (data identifier and control parameter, or sub-function and routine identifier; a mask's bits
+  only) or a listed NRC, and records `NotReturned` for another NRC, no answer or an unsent request. The silence of a
   suppressed positive response settles nothing.
 - An accepted DiagnosticSessionControl to the default session, or an accepted ECUReset with
   sub-function 1 to 3, answered positively, settles every entry of the target

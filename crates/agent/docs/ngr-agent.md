@@ -1375,7 +1375,8 @@ is taken or started:
   earliest deadline of its takes until it is settled; a take undone as not taken gives the
   deadline back. The deadline is in the run's registry only, not in the journal.
 
-Before each step of the VM, which includes each poll of a wait, and when the program ends, the
+Before each step of the VM, which includes each poll of a wait, again after the identity reads and
+marker commit of an arrival at an instruction, and when the program ends, the
 runner looks for passed deadlines (`controls::expired`), whatever section the run is in, and
 before it takes a cancel or the step limit there. The run stops in `JobError::ControlTimeLimit`,
 reported as `failed` with `procedureError`: an unsent request's marker is withdrawn and the run

@@ -38,8 +38,8 @@ use crate::controls::{self, Stop, Tracked};
 use crate::document::{Declarations, JobDocument};
 use crate::guards::{GuardError, JobGuards};
 use crate::host::{
-    HostError, OpenHandles, OpenOn, OwnRead, ProcedurePosition, Relink, ReopenAttempt, ResendClass,
-    SendState, Timings, TransferProgress, WorkerHost,
+    HostError, MonotonicRunClock, OpenHandles, OpenOn, OwnRead, ProcedurePosition, Relink,
+    ReopenAttempt, ResendClass, RunClock, SendState, Timings, TransferProgress, WorkerHost,
 };
 use crate::inputs::RuntimeInputs;
 use crate::journal::{
@@ -129,6 +129,8 @@ pub struct Job {
     cancel: Option<Arc<AtomicBool>>,
     /// Told when the run's cleanup begins ([`Job::with_cleanup_deadline`]).
     cleanup: controls::CleanupDeadline,
+    /// What times the run's waits and control time limits.
+    clock: Arc<dyn RunClock>,
 }
 
 impl Job {
@@ -144,6 +146,7 @@ impl Job {
             vci_margins: VciMargins::default(),
             cancel: None,
             cleanup: Default::default(),
+            clock: Arc::new(MonotonicRunClock),
         })
     }
 
@@ -187,6 +190,13 @@ impl Job {
     #[must_use]
     pub(crate) fn with_cleanup_deadline(mut self, cleanup: controls::CleanupDeadline) -> Self {
         self.cleanup = cleanup;
+        self
+    }
+
+    /// Times the run by `clock` in place of the agent's monotonic clock.
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn with_clock(mut self, clock: Arc<dyn RunClock>) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -255,6 +265,7 @@ impl From<Program> for Job {
             vci_margins: VciMargins::default(),
             cancel: None,
             cleanup: Default::default(),
+            clock: Arc::new(MonotonicRunClock),
         }
     }
 }
@@ -1303,6 +1314,7 @@ async fn run_checked<C: WorkerApi>(
         vci_margins: _,
         cancel,
         cleanup,
+        clock,
     } = job;
     let artifact = artifact.map(|(_, artifact)| artifact);
     let config = config.clone();
@@ -1327,6 +1339,7 @@ async fn run_checked<C: WorkerApi>(
                 comm_log,
                 first_step,
                 &cleanup,
+                clock,
             )
         },
         |log, result| log.finish(result),
@@ -1393,6 +1406,7 @@ fn run_job<C: WorkerApi>(
     comm_log: &mut JobLog,
     first_step: Option<FirstStep>,
     cleanup: &controls::CleanupDeadline,
+    clock: Arc<dyn RunClock>,
 ) -> Result<VmState, JobError> {
     // The job's guards stay held until the end of this function, after the link is closed
     // (`OpenLink`, declared below, closes it on every way out, a panic included): declared
@@ -1468,6 +1482,7 @@ fn run_job<C: WorkerApi>(
         timings,
     )
     .map_err(|refused| refused.error)?;
+    host.set_clock(clock);
     // The VCI is known now. Nothing has been sent to the ECU yet, so a program that needs more
     // than this link allows is refused with no effect on it.
     let refused = refuse_beyond(
@@ -2727,17 +2742,18 @@ where
                 steps: vm.state.steps,
             };
             unsent = journal.holds_request(marker).then_some(marker);
+            // They count against a control's limit too.
+            if let Some(error) = stop_on_expiry(
+                host,
+                &limits,
+                Some(&mut *journal),
+                variant.as_ref(),
+                &vm.state,
+                &mut unsent,
+            ) {
+                return Err(error);
+            }
             if cancelled.load(Ordering::Relaxed) {
-                if let Some(error) = stop_on_expiry(
-                    host,
-                    &limits,
-                    Some(&mut *journal),
-                    variant.as_ref(),
-                    &vm.state,
-                    &mut unsent,
-                ) {
-                    return Err(error);
-                }
                 // The marker was committed and nothing sent (ADR-392).
                 return Err(withdraw_unsent(
                     Some(journal),
@@ -4317,6 +4333,12 @@ def main():
         )>,
         /// The job's document (`Declarations`).
         document: Option<JobDocument>,
+        /// The controls the run holds (`ProcedurePosition::controls`); `None` follows none.
+        controls: Option<crate::journal::OpenControls>,
+        /// The time on the run's clock, which moves only when `advance_on_read` says.
+        now: tokio::time::Instant,
+        /// The clock moves past any limit when a read of this identifier arrives.
+        advance_on_read: Option<[u8; 2]>,
     }
 
     /// One scripted answer to a runtime input read.
@@ -4377,6 +4399,9 @@ def main():
                 wait_polls: 0,
                 input_scripts: Vec::new(),
                 document: None,
+                controls: None,
+                now: tokio::time::Instant::now(),
+                advance_on_read: None,
             }
         }
 
@@ -4462,6 +4487,14 @@ def main():
     }
 
     impl ProcedurePosition for FlashHost {
+        fn controls(&mut self) -> Option<&mut crate::journal::OpenControls> {
+            self.controls.as_mut()
+        }
+
+        fn now(&self) -> tokio::time::Instant {
+            self.now
+        }
+
         fn step_resends(&mut self) {
             self.resent += 1;
         }
@@ -4510,6 +4543,12 @@ def main():
             }
             if service == 0x22 && self.fail_reads.iter().any(|did| payload == did) {
                 return Err(HostError::NoResponse);
+            }
+            if let Some(did) = self.advance_on_read
+                && service == 0x22
+                && payload == did
+            {
+                self.now += Duration::from_secs(3600);
             }
             if self.lose_service == Some(service) {
                 return Err(self.loss());
@@ -4794,6 +4833,40 @@ def main():
             &AtomicBool::new(false),
             Some(journal),
         )
+    }
+
+    /// The identity reads at a boundary count against a control's limit: a limit that passes
+    /// during them stops the run before the boundary's instruction.
+    #[test]
+    fn a_limit_that_passes_during_a_boundary_s_reads_stops_before_the_instruction() {
+        use crate::journal::{ControlItem, ControlStart, OpenControls};
+        let commits = Rc::new(Cell::new(0));
+        let mut host = FlashHost::new(Rc::clone(&commits));
+        let item = ControlItem::IoControl { did: 0x1100 };
+        let mut held = OpenControls::default();
+        held.start(ControlStart {
+            target: 0,
+            item,
+            request: vec![0x2F, 0x11, 0x00, 0x00],
+            mask: None,
+        });
+        held.limit_until(0, item, host.now + Duration::from_secs(60));
+        host.controls = Some(held);
+        // The hardware part number is read on arrival at the plan's entry.
+        host.advance_on_read = Some([0xF1, 0x91]);
+
+        let result = run_flash(&mut host, &mut counting_journal(&commits, None));
+
+        assert!(
+            matches!(
+                result,
+                Err(JobError::ControlTimeLimit {
+                    pc: ENTRY,
+                    did: 0x1100
+                })
+            ),
+            "{result:?}"
+        );
     }
 
     /// A program with `ReadInput` passes the read-only policy, and the job reads the input
@@ -6032,6 +6105,7 @@ def main():
                         &mut JobLog::none(),
                         None,
                         &Default::default(),
+                        Arc::new(MonotonicRunClock),
                     )
                 })
                 .await
@@ -6168,6 +6242,7 @@ def main():
                         &mut JobLog::none(),
                         None,
                         &Default::default(),
+                        Arc::new(MonotonicRunClock),
                     )
                 })
                 .await
@@ -6836,6 +6911,7 @@ def main():
                         &mut JobLog::none(),
                         None,
                         &Default::default(),
+                        Arc::new(MonotonicRunClock),
                     )
                 })
                 .await
@@ -11941,6 +12017,7 @@ def main():
             vci_margins: VciMargins::default(),
             cancel: None,
             cleanup: Default::default(),
+            clock: Arc::new(MonotonicRunClock),
         };
         check_job(&job(READ_DTC, document()), Permission::ReadOnly).unwrap();
         assert!(!job(READ_DTC, document()).writes());
@@ -12034,6 +12111,7 @@ def main():
                 vci_margins: VciMargins::default(),
                 cancel: None,
                 cleanup: Default::default(),
+                clock: Arc::new(MonotonicRunClock),
             }
         };
         for (service, sid) in [(SESSION, 0x10), (RESET, 0x11)] {
@@ -12087,6 +12165,7 @@ def main():
             vci_margins: VciMargins::default(),
             cancel: None,
             cleanup: Default::default(),
+            clock: Arc::new(MonotonicRunClock),
         };
         check_job(&job, Permission::ReadOnly).unwrap();
         // A field the document does not declare is refused before anything is sent, also
@@ -12106,6 +12185,7 @@ def main():
             vci_margins: VciMargins::default(),
             cancel: None,
             cleanup: Default::default(),
+            clock: Arc::new(MonotonicRunClock),
         };
         assert!(
             matches!(
@@ -12168,6 +12248,7 @@ def main():
             vci_margins: VciMargins::default(),
             cancel: None,
             cleanup: Default::default(),
+            clock: Arc::new(MonotonicRunClock),
         };
         let refused = check_job(&job, Permission::ReadOnly);
         assert!(
@@ -12201,6 +12282,7 @@ def main():
             vci_margins: VciMargins::default(),
             cancel: None,
             cleanup: Default::default(),
+            clock: Arc::new(MonotonicRunClock),
         };
         let refused = check_job(&job, Permission::ReadOnly);
         assert!(
@@ -16081,6 +16163,7 @@ def main():
                 &mut JobLog::none(),
                 None,
                 &Default::default(),
+                Arc::new(MonotonicRunClock),
             )
         })
         .await

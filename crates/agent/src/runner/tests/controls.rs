@@ -22,8 +22,45 @@ pub(super) struct Sim {
     tester_present_error_on: Option<Vec<u8>>,
     /// The worker refuses, once, to start a request with these bytes, as its queue is full.
     refuse_on: Option<Vec<u8>>,
-    /// The answer to a request starting with these bytes is this late.
-    slow_on: Option<(Vec<u8>, Duration)>,
+    /// The clock advances by this when a request starting with these bytes arrives.
+    advance_on: Option<(Vec<u8>, Arc<TestClock>, Duration)>,
+}
+
+/// A clock that moves only when a `Wait` is polled, by [`TICK`], or when a test advances it,
+/// so how long a run's requests take has no part in what expires.
+#[derive(Debug)]
+struct TestClock {
+    base: tokio::time::Instant,
+    elapsed: Mutex<Duration>,
+}
+
+const TICK: Duration = Duration::from_millis(100);
+
+impl TestClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            base: tokio::time::Instant::now(),
+            elapsed: Mutex::new(Duration::ZERO),
+        })
+    }
+
+    fn advance(&self, by: Duration) {
+        *self.elapsed.lock().unwrap() += by;
+    }
+
+    fn elapsed(&self) -> Duration {
+        *self.elapsed.lock().unwrap()
+    }
+}
+
+impl RunClock for TestClock {
+    fn now(&self) -> tokio::time::Instant {
+        self.base + self.elapsed()
+    }
+
+    fn waited(&self) {
+        self.advance(TICK);
+    }
 }
 
 /// The ECU of one or more fake workers: a worker started again reaches the same one.
@@ -59,12 +96,12 @@ impl Wire {
             cancel.store(true, Ordering::SeqCst);
         }
         let response = sim.ecu.request(request).to_bytes();
-        if let Some((_, late)) = sim
-            .slow_on
+        if let Some((_, clock, by)) = sim
+            .advance_on
             .as_ref()
-            .filter(|(prefix, _)| request.starts_with(prefix))
+            .filter(|(prefix, ..)| request.starts_with(prefix))
         {
-            std::thread::sleep(*late);
+            clock.advance(*by);
         }
         if sim
             .die_on
@@ -178,7 +215,7 @@ fn wire_to(config: EcuConfig) -> Wire {
         die_on: None,
         tester_present_error_on: None,
         refuse_on: None,
-        slow_on: None,
+        advance_on: None,
     })))
 }
 
@@ -755,6 +792,14 @@ fn timed_out(result: &Result<VmState, JobError>) -> bool {
     matches!(result, Err(JobError::ControlTimeLimit { did: 0x1100, .. }))
 }
 
+/// [`job_holding_the_fan_for`] `limit_millis`, timed by a test clock.
+fn timed_job(body: &str, limit_millis: u32) -> (Job, Arc<TestClock>) {
+    let clock = TestClock::new();
+    let job =
+        job_holding_the_fan_for(body, limit_millis).with_clock(Arc::<TestClock>::clone(&clock));
+    (job, clock)
+}
+
 /// A wait far longer than the limit: the run can only end this early because of the limit.
 const LONG_WAIT: &str = "    diag.wait(600000)\n";
 
@@ -764,13 +809,10 @@ async fn a_control_held_past_its_limit_in_a_wait_is_returned_and_the_run_fails()
     let body = format!(
         "def main():\n    open()\n    take_fan()\n    start_purge()\n{LONG_WAIT}    take_pump()\n"
     );
-    let ran = run(
-        worker(&wire).await,
-        job_holding_the_fan_for(&body, 200),
-        None,
-    )
-    .await;
+    let (job, clock) = timed_job(&body, 200);
+    let ran = run(worker(&wire).await, job, None).await;
     assert!(timed_out(&ran.result), "{:?}", ran.result);
+    assert_eq!(clock.elapsed(), Duration::from_millis(200));
     wire.assert_nothing_held();
     assert!(ran.open.is_empty(), "{:?}", ran.open);
     assert_eq!(wire.sent(&RETURN_FAN).len(), 1);
@@ -800,10 +842,11 @@ async fn a_limit_passes_inside_an_uninterruptible_section_too() {
     let body = format!(
         "# @section uninterruptible\ndef main():\n    open()\n    take_fan()\n{LONG_WAIT}    take_pump()\n"
     );
-    let job = job_holding_the_fan_for(&body, 200);
+    let (job, clock) = timed_job(&body, 200);
     assert!(!job.program.sections.is_empty());
     let ran = run(worker(&wire).await, job, None).await;
     assert!(timed_out(&ran.result), "{:?}", ran.result);
+    assert_eq!(clock.elapsed(), Duration::from_millis(200));
     wire.assert_nothing_held();
     assert!(wire.sent(&[0x2F, 0x11, 0x02]).is_empty());
 }
@@ -814,13 +857,11 @@ async fn a_second_take_does_not_extend_the_limit() {
     // The second take is within the first one's limit, and the end of the second wait is past
     // it but well within a limit counted from the second take.
     let body = "def main():\n    open()\n    take_fan()\n    diag.wait(2500)\n    take_fan()\n    diag.wait(2500)\n    take_pump()\n";
-    let ran = run(
-        worker(&wire).await,
-        job_holding_the_fan_for(body, 4000),
-        None,
-    )
-    .await;
+    let (job, clock) = timed_job(body, 4000);
+    let ran = run(worker(&wire).await, job, None).await;
     assert!(timed_out(&ran.result), "{:?}", ran.result);
+    // Counted from the first take, not from the second at 2600.
+    assert_eq!(clock.elapsed(), Duration::from_millis(4000));
     assert_eq!(wire.sent(&TAKE_FAN).len(), 2);
     assert!(wire.sent(&[0x2F, 0x11, 0x02]).is_empty());
     wire.assert_nothing_held();
@@ -831,13 +872,10 @@ async fn a_take_after_the_control_was_returned_starts_a_new_limit() {
     let wire = wire_to(ecu_config());
     // Both waits together pass the limit; each alone does not.
     let body = "def main():\n    open()\n    take_fan()\n    diag.wait(2500)\n    give_fan(0xC0)\n    take_fan()\n    diag.wait(2500)\n";
-    let ran = run(
-        worker(&wire).await,
-        job_holding_the_fan_for(body, 4000),
-        None,
-    )
-    .await;
+    let (job, clock) = timed_job(body, 4000);
+    let ran = run(worker(&wire).await, job, None).await;
     ran.result.expect("completed");
+    assert!(clock.elapsed() > Duration::from_millis(4000));
     wire.assert_nothing_held();
 }
 
@@ -845,13 +883,10 @@ async fn a_take_after_the_control_was_returned_starts_a_new_limit() {
 async fn a_control_returned_before_its_limit_stops_nothing() {
     let wire = wire_to(ecu_config());
     let body = "def main():\n    open()\n    take_fan()\n    give_fan(0xC0)\n    diag.wait(2500)\n";
-    let ran = run(
-        worker(&wire).await,
-        job_holding_the_fan_for(body, 2000),
-        None,
-    )
-    .await;
+    let (job, clock) = timed_job(body, 2000);
+    let ran = run(worker(&wire).await, job, None).await;
     ran.result.expect("completed");
+    assert!(clock.elapsed() > Duration::from_millis(2000));
     assert_eq!(wire.sent(&RETURN_FAN).len(), 1);
     assert!(ran.stopped.is_none(), "{:?}", ran.stopped);
 }
@@ -869,12 +904,8 @@ async fn a_return_refused_at_the_limit_is_not_repeated_and_ends_on_site() {
         },
     );
     let body = format!("def main():\n    open()\n    take_fan()\n{LONG_WAIT}");
-    let ran = run(
-        worker(&wire).await,
-        job_holding_the_fan_for(&body, 200),
-        None,
-    )
-    .await;
+    let (job, _) = timed_job(&body, 200);
+    let ran = run(worker(&wire).await, job, None).await;
     assert!(on_site(&ran.result), "{:?}", ran.result);
     assert_eq!(wire.sent(&RETURN_FAN).len(), 1);
     assert_eq!(
@@ -900,7 +931,7 @@ async fn a_path_lost_by_the_return_at_the_limit_leaves_it_to_the_cleanup() {
     );
     let body = format!("def main():\n    open()\n    take_fan()\n{LONG_WAIT}");
     let dir = journal_dir("controls-limit-lost");
-    let job = job_holding_the_fan_for(&body, 200);
+    let (job, _) = timed_job(&body, 200);
     let ran = run_in(&dir, source, job, None, Some(&vin)).await;
     assert!(timed_out(&ran.result), "{:?}", ran.result);
     let requests = wire.requests();
@@ -921,12 +952,8 @@ async fn a_path_lost_by_the_return_at_the_limit_leaves_it_to_the_cleanup() {
 async fn a_partial_return_keeps_the_limit_of_what_is_left() {
     let wire = wire_to(ecu_config());
     let body = format!("def main():\n    open()\n    take_fan()\n    give_fan(0x40)\n{LONG_WAIT}");
-    let ran = run(
-        worker(&wire).await,
-        job_holding_the_fan_for(&body, 1500),
-        None,
-    )
-    .await;
+    let (job, _) = timed_job(&body, 1500);
+    let ran = run(worker(&wire).await, job, None).await;
     assert!(timed_out(&ran.result), "{:?}", ran.result);
     assert_eq!(
         wire.sent(&RETURN_FAN),
@@ -949,23 +976,21 @@ async fn a_refused_second_take_keeps_the_limit_of_the_first() {
         },
     );
     let body = format!("def main():\n    open()\n    take_fan()\n    take_fan()\n{LONG_WAIT}");
-    let ran = run(
-        worker(&wire).await,
-        job_holding_the_fan_for(&body, 1500),
-        None,
-    )
-    .await;
+    let (job, _) = timed_job(&body, 1500);
+    let ran = run(worker(&wire).await, job, None).await;
     assert!(timed_out(&ran.result), "{:?}", ran.result);
     assert_eq!(wire.sent(&TAKE_FAN).len(), 2);
     wire.assert_nothing_held();
 }
 
-/// The last instruction of the program is the take, and its answer comes after the limit.
+/// The last instruction of the program is the take, and the limit passes before its answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_limit_that_passes_during_the_last_instruction_fails_the_run() {
     let wire = wire_to(ecu_config());
-    wire.0.lock().unwrap().slow_on = Some((TAKE_FAN.to_vec(), Duration::from_millis(20)));
-    let mut job = job_holding_the_fan_for("def main():\n    open()\n    take_fan()\n", 1);
+    let (mut job, clock) = timed_job("def main():\n    open()\n    take_fan()\n", 1000);
+    // The limit passes while the take's answer is on its way.
+    wire.0.lock().unwrap().advance_on =
+        Some((TAKE_FAN.to_vec(), clock, Duration::from_millis(1000)));
     // Cut after the request of `take_fan`, the last function of the program.
     let request = job
         .program

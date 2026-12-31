@@ -184,7 +184,7 @@ where
             mask,
         };
         // Read before the request is sent, so the time the ECU holds the control is inside it.
-        let deadline = limit.and_then(|limit| Instant::now().checked_add(limit));
+        let deadline = limit.and_then(|limit| self.host.now().checked_add(limit));
         if let Err(error) = self.commit_start(start) {
             self.stop = Some(Stop::Journal(error));
             return Err(HostError::ControlNotJournaled);
@@ -510,7 +510,7 @@ where
 /// The data identifier of a control whose time limit has passed, of the last started when
 /// several have; `None` when no limit has passed.
 pub(crate) fn expired<H: ProcedurePosition>(host: &mut H) -> Option<u16> {
-    let now = Instant::now();
+    let now = host.now();
     host.controls()?
         .entries()
         .iter()
@@ -537,7 +537,7 @@ pub(crate) fn return_expired<H, S>(
     H: DiagHost<Error = HostError> + ProcedurePosition,
     S: Store,
 {
-    let now = Instant::now();
+    let now = host.now();
     let expired: Vec<OpenControl> = host
         .controls()
         .into_iter()

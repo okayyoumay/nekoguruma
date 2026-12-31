@@ -326,5 +326,15 @@ async fn an_actuator_test_left_open_ends_at_once() {
             )
             .await;
         assert_eq!(!matches!(ending, Ending::Open), ended, "{ending:?}");
+        if ended {
+            worker.finish(&key, ending).await;
+            assert_eq!(
+                rig.events(1).await.pop().expect("the job ended"),
+                (
+                    "failed".to_owned(),
+                    Some("interruptedOutputsReturned".to_owned())
+                )
+            );
+        }
     }
 }

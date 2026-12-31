@@ -74,6 +74,7 @@ use crate::artifact::Artifact;
 use crate::comm_log::CommLogSetup;
 use crate::comm_log::CommLogStatus;
 use crate::control::{Intake, IntakeError, SharedOutbox, Taken};
+use crate::controls::CleanupDeadline;
 use crate::deadline::{Clock, IssueMark, Verdict};
 use crate::document::JobDocument;
 use crate::fetch::{FetchError, Fetched, Fetcher, Kind as ObjectKind, PlanObjects};
@@ -113,7 +114,10 @@ pub const UNAVAILABLE_WAIT: Duration = Duration::from_secs(60);
 const DEADLINE_POLL: Duration = Duration::from_secs(1);
 /// How long a stop waits for a cancelled run to end, as its worker stops and its locks are
 /// released, before the run is dropped: the wait for a job's end on the link, the worker's stop
-/// and 5 seconds of margin.
+/// and 5 seconds of margin. A run that is giving back what it holds (ADR-605) is waited for
+/// until its cleanup's own deadline and then this long: that deadline covers each reopen waiting
+/// `vci_return_wait` and each request sent `1 + max_primitive_repeats` times for the link's
+/// send-receive ceiling ([`crate::controls::allowance`]).
 pub(crate) const RUN_STOP_BOUND: Duration = Duration::from_secs(
     crate::link::JOB_END_WAIT_MAX.as_secs() + crate::vci_shell::STOP_GRACE.as_secs() + 5,
 );
@@ -337,6 +341,7 @@ impl JobIntake {
 pub struct Handle {
     stop: watch::Sender<bool>,
     done: watch::Receiver<bool>,
+    cleanup: CleanupDeadline,
 }
 
 impl Handle {
@@ -344,6 +349,12 @@ impl Handle {
     /// written is awaited. A second call does nothing more.
     pub fn stop(&self) {
         self.stop.send_replace(true);
+    }
+
+    /// The end of a wait of `after` past a cleanup the run is in (ADR-605), when that is still
+    /// to come: a stop that has waited its own bound waits until then.
+    pub(crate) fn cleanup_until(&self, after: Duration) -> Option<tokio::time::Instant> {
+        self.cleanup.wait_until(after)
     }
 
     /// Resolves once the task has ended.
@@ -372,6 +383,7 @@ impl Handle {
         Handle {
             stop: watch::channel(false).0,
             done: watch::channel(true).1,
+            cleanup: CleanupDeadline::default(),
         }
     }
 }
@@ -416,6 +428,7 @@ pub fn start<S: WorkerSupply>(mut parts: Parts<S>) -> (Arc<JobIntake>, Handle) {
     let (stop_tx, stop_rx) = watch::channel(false);
     let (done_tx, done_rx) = watch::channel(false);
     let stop = Stop(stop_rx);
+    let cleanup = CleanupDeadline::default();
     let approvals = Approvals::new(&parts, Arc::clone(&queue), stop.clone());
     let (ledger, outcomes) = (parts.resume.ledger.clone(), parts.outcomes.clone());
     let worker = Worker {
@@ -423,6 +436,7 @@ pub fn start<S: WorkerSupply>(mut parts: Parts<S>) -> (Arc<JobIntake>, Handle) {
         queue: Arc::clone(&queue),
         approvals: Arc::clone(&approvals),
         stop,
+        cleanup: cleanup.clone(),
         appended: Mutex::default(),
         warned: Mutex::default(),
         in_memory: Mutex::default(),
@@ -448,6 +462,7 @@ pub fn start<S: WorkerSupply>(mut parts: Parts<S>) -> (Arc<JobIntake>, Handle) {
         Handle {
             stop: stop_tx,
             done: done_rx,
+            cleanup,
         },
     )
 }
@@ -678,6 +693,8 @@ struct Worker<S> {
     parts: Parts<S>,
     queue: Arc<Queue>,
     stop: Stop,
+    /// Set by a run's cleanup; a stop waits for it.
+    cleanup: CleanupDeadline,
     /// The jobs that wait for on-site approval.
     approvals: Arc<Approvals>,
     /// Ends the record holds unreported that were appended in this start: appended once per start,
@@ -1262,6 +1279,7 @@ impl<S: WorkerSupply> Worker<S> {
                     intended_software_version: named.intended_software_version.clone(),
                 };
                 let job = job.with_cancel(job_cancel);
+                let cleanup = self.cleanup.clone();
                 let resume = mode.resume;
                 let supply = Arc::clone(&self.parts.workers);
                 let run = async move {
@@ -1272,7 +1290,10 @@ impl<S: WorkerSupply> Worker<S> {
                         lock_cancel,
                         move |source, vci, margins, guards| async move {
                             locked.store(true, Ordering::Relaxed);
-                            let job = job.with_vci(vci).with_vci_margins(margins);
+                            let job = job
+                                .with_vci(vci)
+                                .with_vci_margins(margins)
+                                .with_cleanup_deadline(cleanup);
                             let JobRun {
                                 result,
                                 guards,
@@ -1480,6 +1501,10 @@ impl<S: WorkerSupply> Worker<S> {
                     stop_bound.as_mut().reset(tokio::time::Instant::now() + RUN_STOP_BOUND);
                 }
                 () = &mut stop_bound, if stopping && !dropped => {
+                    if let Some(until) = self.cleanup.wait_until(RUN_STOP_BOUND) {
+                        stop_bound.as_mut().reset(until);
+                        continue;
+                    }
                     dropped = true;
                     tracing::warn!("the run did not end within the bound of a stop; it is dropped and the job stays open");
                     run.abort();

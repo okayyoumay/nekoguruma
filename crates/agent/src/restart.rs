@@ -1781,6 +1781,33 @@ pub(crate) enum RepeatDecision {
     OnSite(OnSiteReason),
 }
 
+/// What an error says about sending its request again (ADR-392). The run's repeats and the
+/// cleanup's (ADR-605) both read this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Resend {
+    /// Nothing was sent, for a reason that passes: any request is sent again.
+    Unsent,
+    /// The exchange failed on the ECU or the bus and the request may have reached the ECU:
+    /// only a request safe to repeat is sent again.
+    IfSafe,
+    /// Nothing was sent and the path to the VCI is gone: sent again on a new link.
+    UnsentOnNewLink,
+    /// The path to the VCI is gone and the request may have reached the ECU: a request safe
+    /// to repeat is sent again on a new link.
+    IfSafeOnNewLink,
+    Never,
+}
+
+pub(crate) fn resend_of(error: &HostError) -> Resend {
+    match (error.send_state(), error.resend_class()) {
+        (SendState::NotSent, ResendClass::Transient) => Resend::Unsent,
+        (SendState::NotSent, ResendClass::PathLost) => Resend::UnsentOnNewLink,
+        (SendState::MayHaveReached, ResendClass::EcuLevel) => Resend::IfSafe,
+        (SendState::MayHaveReached, ResendClass::PathLost) => Resend::IfSafeOnNewLink,
+        _ => Resend::Never,
+    }
+}
+
 /// The one place that decides whether a host error of the primitive at `at` is sent again in
 /// the run (ADR-392). `attempts` is how many times this arrival's request failed before this
 /// error (0 for the first), `journal` the job's journal as it now stands, or `None` without one.
@@ -1813,22 +1840,17 @@ pub(crate) fn repeat_decision(
         return RepeatDecision::End;
     }
     let within_bound = attempts < limits.max_primitive_repeats;
-    match (error.send_state(), error.resend_class()) {
-        (SendState::NotSent, ResendClass::Transient) if within_bound => RepeatDecision::Repeat,
-        (SendState::NotSent, ResendClass::PathLost) if within_bound => {
-            RepeatDecision::ReopenThenRepeat
-        }
-        (SendState::MayHaveReached, class @ (ResendClass::EcuLevel | ResendClass::PathLost))
-            if safe_to_repeat(program, at.pc) =>
-        {
-            match (within_bound, class) {
+    match resend_of(error) {
+        Resend::Unsent if within_bound => RepeatDecision::Repeat,
+        Resend::UnsentOnNewLink if within_bound => RepeatDecision::ReopenThenRepeat,
+        resend @ (Resend::IfSafe | Resend::IfSafeOnNewLink) if safe_to_repeat(program, at.pc) => {
+            match (within_bound, resend) {
                 (false, _) => RepeatDecision::End,
-                (true, ResendClass::PathLost) => RepeatDecision::ReopenThenRepeat,
+                (true, Resend::IfSafeOnNewLink) => RepeatDecision::ReopenThenRepeat,
                 (true, _) => RepeatDecision::Repeat,
             }
         }
-        (SendState::MayHaveReached, ResendClass::EcuLevel | ResendClass::PathLost) => match journal
-        {
+        Resend::IfSafe | Resend::IfSafeOnNewLink => match journal {
             // The verdict of the restart's classification on the journal as it stands; where
             // it would not refuse a resume (a completed flash transfer takes ADR-229's
             // restart), the run ends as before.
@@ -1841,7 +1863,7 @@ pub(crate) fn repeat_decision(
             // No journal, which no resume reads: the request is unconfirmed.
             None => RepeatDecision::OnSite(OnSiteReason::UnconfirmedRequest { at }),
         },
-        _ => RepeatDecision::End,
+        Resend::Unsent | Resend::UnsentOnNewLink | Resend::Never => RepeatDecision::End,
     }
 }
 

@@ -20,6 +20,8 @@ pub(super) struct Sim {
     die_on: Option<Vec<u8>>,
     /// A tester-present error follows the answer to a request starting with these bytes.
     tester_present_error_on: Option<Vec<u8>>,
+    /// The worker refuses, once, to start a request with these bytes, as its queue is full.
+    refuse_on: Option<Vec<u8>>,
 }
 
 /// The ECU of one or more fake workers: a worker started again reaches the same one.
@@ -27,6 +29,17 @@ pub(super) struct Sim {
 pub(super) struct Wire(Arc<Mutex<Sim>>);
 
 impl Wire {
+    /// The worker's refusal to start `request`, which then does not reach the ECU.
+    pub(super) fn refusal(&self, request: &[u8]) -> Option<tonic::Status> {
+        let mut sim = self.0.lock().unwrap();
+        sim.refuse_on
+            .take_if(|prefix| request.starts_with(prefix))?;
+        let HostError::Rpc { status, .. } = queue_full() else {
+            unreachable!("a full queue is a status of the worker");
+        };
+        Some(*status)
+    }
+
     pub(super) fn answer(
         &self,
         request: &[u8],
@@ -155,6 +168,7 @@ fn wire_to(config: EcuConfig) -> Wire {
         cancel_on: None,
         die_on: None,
         tester_present_error_on: None,
+        refuse_on: None,
     })))
 }
 
@@ -539,12 +553,12 @@ async fn the_cleanup_sends_past_a_lost_session() {
 }
 
 /// A run that ends on a lost path gives back on a link opened again, once the vehicle's VIN
-/// matches, and not to another vehicle.
+/// matches, not to another vehicle, and not at all for a job that names no VIN.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_path_is_opened_again_and_the_vehicle_checked_before_anything_is_returned() {
     let config = ecu_config();
     let vin = config.vin.clone();
-    for same_vehicle in [true, false] {
+    for (same_vehicle, named) in [(true, true), (false, true), (true, false)] {
         let first = wire_to(ecu_config());
         first.0.lock().unwrap().die_on = Some(TAKE_FAN.to_vec());
         let second = if same_vehicle {
@@ -562,8 +576,9 @@ async fn a_lost_path_is_opened_again_and_the_vehicle_checked_before_anything_is_
         );
         let body = "def main():\n    open()\n    take_fan()\n";
         let dir = journal_dir("controls-lost");
-        let ran = run_in(&dir, source, job(body), None, Some(&vin)).await;
-        if same_vehicle {
+        let vin = named.then_some(vin.as_str());
+        let ran = run_in(&dir, source, job(body), None, vin).await;
+        if same_vehicle && named {
             assert!(
                 ran.result.is_err() && !on_site(&ran.result),
                 "{:?}",
@@ -594,5 +609,120 @@ async fn a_job_without_a_journal_gives_back_what_it_holds() {
     )
     .await;
     run.result.expect("completed");
+    wire.assert_nothing_held();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_return_the_worker_cannot_queue_is_sent_again() {
+    let wire = wire_to(ecu_config());
+    wire.0.lock().unwrap().refuse_on = Some(RETURN_FAN.to_vec());
+    let body = "def main():\n    open()\n    take_fan()\n";
+    let ran = run(worker(&wire).await, job(body), None).await;
+    ran.result.expect("completed");
+    assert_eq!(wire.sent(&RETURN_FAN).len(), 1);
+    wire.assert_nothing_held();
+    assert!(ran.open.is_empty(), "{:?}", ran.open);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_lost_during_the_cleanup_is_opened_again_and_the_return_sent_again() {
+    let config = ecu_config();
+    let vin = config.vin.clone();
+    let wire = wire_to(config);
+    wire.0.lock().unwrap().die_on = Some(RETURN_FAN.to_vec());
+    let (source, _asked) = scripted(
+        worker(&wire).await,
+        vec![Ok(worker(&wire).await)],
+        vec![exited(ExitHow::Signal(9))],
+        Vec::new(),
+    );
+    let body = "def main():\n    open()\n    take_fan()\n";
+    let dir = journal_dir("controls-lost-cleanup");
+    let ran = run_in(&dir, source, job(body), None, Some(&vin)).await;
+    ran.result.expect("completed");
+    let requests = wire.requests();
+    let returns: Vec<usize> = (0..requests.len())
+        .filter(|&i| requests[i].starts_with(&RETURN_FAN))
+        .collect();
+    assert_eq!(returns.len(), 2, "{requests:02X?}");
+    assert!(
+        requests[returns[0]..returns[1]]
+            .iter()
+            .any(|request| request.starts_with(&[0x22, 0xF1, 0x90])),
+        "the VIN is read on the new link: {requests:02X?}"
+    );
+    assert!(ran.open.is_empty(), "{:?}", ran.open);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_of_the_ecu_settles_what_is_held() {
+    let wire = wire_to(ecu_config());
+    let mut job = job("def main():\n    open()\n    take_fan()\n    start_purge()\n");
+    // A hardReset after the procedure's last request, as a raw request.
+    job.program.constants.push(vec![0x01]);
+    let constant = u32::try_from(job.program.constants.len() - 1).unwrap();
+    let end = job.program.code.len() - 1;
+    job.program.code.splice(
+        end..end,
+        [
+            Op::PushBytes(constant),
+            Op::ServiceRequest { service: 0x11 },
+            Op::Pop,
+        ],
+    );
+    job.program.source_map = Vec::new();
+    job.program.sections = Vec::new();
+    let ran = run(worker(&wire).await, job, None).await;
+    ran.result.expect("completed");
+    assert_eq!(wire.sent(&[0x11]).len(), 1);
+    assert!(wire.sent(&RETURN_FAN).is_empty());
+    assert!(wire.sent(&STOP_PURGE).is_empty());
+    assert!(ran.open.is_empty(), "{:?}", ran.open);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_that_does_not_fit_its_service_is_not_sent() {
+    let wire = wire_to(ecu_config());
+    let mut job = job("def main():\n    open()\n");
+    // shortTermAdjustment of 1100 with no value for the fields it sets.
+    job.program.constants.push(vec![0x11, 0x00, 0x03]);
+    let constant = u32::try_from(job.program.constants.len() - 1).unwrap();
+    job.program.code = vec![
+        Op::PushBytes(constant),
+        Op::ServiceRequest { service: 0x2F },
+    ];
+    job.program.source_map = Vec::new();
+    job.program.sections = Vec::new();
+    let ran = run(worker(&wire).await, job, None).await;
+    assert!(
+        matches!(
+            ran.result,
+            Err(JobError::ControlRefused { did: 0x1100, .. })
+        ),
+        "{:?}",
+        ran.result
+    );
+    assert!(wire.requests().is_empty(), "{:02X?}", wire.requests());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_second_take_leaves_the_mask_of_the_first_to_return() {
+    let wire = wire_to(ecu_config());
+    wire.0.lock().unwrap().ecu.inject_for_nth_request(
+        &TAKE_FAN,
+        std::num::NonZeroU32::new(2).unwrap(),
+        Fault::NegativeResponse {
+            nrc: sim_ecu::Nrc::ConditionsNotCorrect,
+        },
+    );
+    let body = r#"
+def main():
+    open()
+    diag.request(0x2F, {"did": 0x1100, "control": 0x03, "dutyCycle": 80, "relay": 1, "mask": 0x80})
+    diag.request(0x2F, {"did": 0x1100, "control": 0x03, "dutyCycle": 80, "relay": 1, "mask": 0x40})
+"#;
+    let ran = run(worker(&wire).await, job(body), None).await;
+    ran.result.expect("completed");
+    assert_eq!(wire.sent(&RETURN_FAN), [vec![0x2F, 0x11, 0x00, 0x00, 0x80]]);
     wire.assert_nothing_held();
 }

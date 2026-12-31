@@ -127,6 +127,8 @@ pub struct Job {
     vci_margins: VciMargins,
     /// Set from outside to cancel the run, as dropping its future does ([`Job::with_cancel`]).
     cancel: Option<Arc<AtomicBool>>,
+    /// Told when the run's cleanup begins ([`Job::with_cleanup_deadline`]).
+    cleanup: controls::CleanupDeadline,
 }
 
 impl Job {
@@ -141,6 +143,7 @@ impl Job {
             vci: None,
             vci_margins: VciMargins::default(),
             cancel: None,
+            cleanup: Default::default(),
         })
     }
 
@@ -177,6 +180,13 @@ impl Job {
     /// records which.
     pub fn with_vci_margins(mut self, margins: VciMargins) -> Self {
         self.vci_margins = margins;
+        self
+    }
+
+    /// Sets what learns how long the run's cleanup may take, once it begins (ADR-605).
+    #[must_use]
+    pub(crate) fn with_cleanup_deadline(mut self, cleanup: controls::CleanupDeadline) -> Self {
+        self.cleanup = cleanup;
         self
     }
 
@@ -244,6 +254,7 @@ impl From<Program> for Job {
             vci: None,
             vci_margins: VciMargins::default(),
             cancel: None,
+            cleanup: Default::default(),
         }
     }
 }
@@ -1283,6 +1294,7 @@ async fn run_checked<C: WorkerApi>(
         vci: _,
         vci_margins: _,
         cancel,
+        cleanup,
     } = job;
     let artifact = artifact.map(|(_, artifact)| artifact);
     let config = config.clone();
@@ -1306,6 +1318,7 @@ async fn run_checked<C: WorkerApi>(
                 &guards,
                 comm_log,
                 first_step,
+                &cleanup,
             )
         },
         |log, result| log.finish(result),
@@ -1371,6 +1384,7 @@ fn run_job<C: WorkerApi>(
     guards: &GuardSlot,
     comm_log: &mut JobLog,
     first_step: Option<FirstStep>,
+    cleanup: &controls::CleanupDeadline,
 ) -> Result<VmState, JobError> {
     // The job's guards stay held until the end of this function, after the link is closed
     // (`OpenLink`, declared below, closes it on every way out, a panic included): declared
@@ -1465,9 +1479,12 @@ fn run_job<C: WorkerApi>(
     // Where the cleanup records what it gives back: the run takes the setup, and closes its
     // journal when it ends.
     let journal_at = match &journal {
-        Some(JournalMode::Create(setup) | JournalMode::Resume(setup)) => {
-            Some((setup.dir.clone(), setup.key.clone(), setup.sources.clone()))
-        }
+        Some(JournalMode::Create(setup) | JournalMode::Resume(setup)) => Some(CleanupSetup {
+            dir: setup.dir.clone(),
+            key: setup.key.clone(),
+            sources: setup.sources.clone(),
+            vin: setup.vin.as_ref().cloned(),
+        }),
         None => None,
     };
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| match journal {
@@ -1523,9 +1540,26 @@ fn run_job<C: WorkerApi>(
         path_lost.store(true, Ordering::Relaxed);
     }
     let lost = path_lost.load(Ordering::Relaxed);
-    let result = give_back_held(program, &mut host, &limits, journal_at, lost, result);
+    let exchange = config.send_recv_ceiling();
+    let result = give_back_held(
+        program,
+        &mut host,
+        &limits,
+        journal_at,
+        (cleanup, exchange),
+        lost,
+        result,
+    );
     close_job_link(host, open_link, &path_lost);
     result
+}
+
+/// What the cleanup needs of a journaled job: where the journal is, and the job's vehicle.
+struct CleanupSetup {
+    dir: PathBuf,
+    key: JobKey,
+    sources: crate::inputs::ServiceSources,
+    vin: Option<crate::journal::Vin>,
 }
 
 /// Runs the cleanup for what the run still holds, before the job's link closes (ADR-605 item
@@ -1535,22 +1569,45 @@ fn give_back_held<C: WorkerApi>(
     program: &Program,
     host: &mut WorkerHost<C>,
     limits: &JobLimits,
-    journal_at: Option<(PathBuf, JobKey, crate::inputs::ServiceSources)>,
+    journal_at: Option<CleanupSetup>,
+    (cleanup_deadline, exchange): (&controls::CleanupDeadline, Duration),
     lost_path: bool,
     result: Result<VmState, JobError>,
 ) -> Result<VmState, JobError> {
     if host.controls().is_none_or(|controls| controls.is_empty()) {
         return result;
     }
-    let mut journal = journal_at.and_then(|(dir, key, sources)| match Journal::open(&dir, &key) {
-        Ok(journal) => Some(JobJournal::new(journal, sources)),
-        Err(error) => {
-            tracing::warn!(%error, "the cleanup cannot record what it gives back");
-            None
+    let (mut journal, identity) = match journal_at {
+        None => (None, None),
+        Some(setup) => {
+            let journal = Journal::open(&setup.dir, &setup.key)
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "the cleanup cannot record what it gives back");
+                })
+                .ok();
+            // The VIN the journal names, else the one the job was given.
+            let vin = journal
+                .as_ref()
+                .and_then(|journal| journal.state().facts.target_vin.clone())
+                .or(setup.vin);
+            let identity = vin.map(|vin| (vin, setup.sources.clone()));
+            let journal = journal.map(|journal| JobJournal::new(journal, setup.sources));
+            (journal, identity)
         }
-    });
+    };
+    let held = host
+        .controls()
+        .map_or(0, |controls| controls.entries().len());
+    cleanup_deadline.begin(controls::allowance(limits, held, exchange));
     let cleanup = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        controls::clean_up(program, host, limits, journal.as_mut(), lost_path);
+        controls::clean_up(
+            program,
+            host,
+            limits,
+            journal.as_mut(),
+            identity.as_ref(),
+            lost_path,
+        );
     }));
     if cleanup.is_err() {
         tracing::warn!("the cleanup panicked");
@@ -2666,14 +2723,28 @@ where
         let stop = tracked.stop.take();
         host.step_ends();
         match stop {
-            Some(Stop::Journal(error)) => return Err(JobError::Journal(error)),
+            Some(Stop::Journal(error)) => {
+                return Err(withdraw_unsent(
+                    journal.as_deref_mut(),
+                    unsent.take(),
+                    JobError::Journal(error),
+                ));
+            }
             // Terminal like a VM error (ADR-605 item 2): the request was not sent.
             Some(Stop::Refused(did)) => {
                 let at = StepRef {
                     pc,
                     steps: vm.state.steps,
                 };
-                let error = JobError::ControlRefused { pc, did };
+                let error = withdraw_unsent(
+                    journal.as_deref_mut(),
+                    unsent.take(),
+                    JobError::ControlRefused { pc, did },
+                );
+                // A marker that could not be withdrawn is the run's error instead.
+                if !matches!(error, JobError::ControlRefused { .. }) {
+                    return Err(error);
+                }
                 return Err(stop_run(
                     journal,
                     at,
@@ -2894,16 +2965,28 @@ where
     H: DiagHost<Error = HostError> + RuntimeInputs + ProcedurePosition,
     S: Store,
 {
-    let target_vin = journal.state().facts.target_vin.clone();
-    if target_vin.is_none() {
+    let Some(target_vin) = journal.state().facts.target_vin.clone() else {
         return Ok(());
-    }
-    let sources = journal.sources().clone();
+    };
+    recheck_vin(program, host, &target_vin, journal.sources(), cancelled)
+}
+
+/// Reads the vehicle's VIN as `sources` says and compares it with `target_vin`.
+pub(crate) fn recheck_vin<H>(
+    program: &Program,
+    host: &mut H,
+    target_vin: &crate::journal::Vin,
+    sources: &crate::inputs::ServiceSources,
+    cancelled: &AtomicBool,
+) -> Result<(), JobError>
+where
+    H: DiagHost<Error = HostError> + RuntimeInputs + ProcedurePosition,
+{
     own_reads(host, OwnRead::Identification, |host| {
         restart::check_procedure_identity(
             program,
-            target_vin.as_ref(),
-            &sources,
+            Some(target_vin),
+            sources,
             host,
             cancelled,
             |_| Ok(()),
@@ -2998,6 +3081,10 @@ mod tests {
         pub(super) enum Wire {}
 
         impl Wire {
+            pub(super) fn refusal(&self, _: &[u8]) -> Option<tonic::Status> {
+                match *self {}
+            }
+
             pub(super) fn answer(
                 &self,
                 _: &[u8],
@@ -5832,6 +5919,7 @@ def main():
                         &slot,
                         &mut JobLog::none(),
                         None,
+                        &Default::default(),
                     )
                 })
                 .await
@@ -5967,6 +6055,7 @@ def main():
                         &job_slot,
                         &mut JobLog::none(),
                         None,
+                        &Default::default(),
                     )
                 })
                 .await
@@ -6634,6 +6723,7 @@ def main():
                         &slot,
                         &mut JobLog::none(),
                         None,
+                        &Default::default(),
                     )
                 })
                 .await
@@ -11738,6 +11828,7 @@ def main():
             vci: None,
             vci_margins: VciMargins::default(),
             cancel: None,
+            cleanup: Default::default(),
         };
         check_job(&job(READ_DTC, document()), Permission::ReadOnly).unwrap();
         assert!(!job(READ_DTC, document()).writes());
@@ -11830,6 +11921,7 @@ def main():
                 vci: None,
                 vci_margins: VciMargins::default(),
                 cancel: None,
+                cleanup: Default::default(),
             }
         };
         for (service, sid) in [(SESSION, 0x10), (RESET, 0x11)] {
@@ -11882,6 +11974,7 @@ def main():
             vci: None,
             vci_margins: VciMargins::default(),
             cancel: None,
+            cleanup: Default::default(),
         };
         check_job(&job, Permission::ReadOnly).unwrap();
         // A field the document does not declare is refused before anything is sent, also
@@ -11900,6 +11993,7 @@ def main():
             vci: None,
             vci_margins: VciMargins::default(),
             cancel: None,
+            cleanup: Default::default(),
         };
         assert!(
             matches!(
@@ -11961,6 +12055,7 @@ def main():
             vci: None,
             vci_margins: VciMargins::default(),
             cancel: None,
+            cleanup: Default::default(),
         };
         let refused = check_job(&job, Permission::ReadOnly);
         assert!(
@@ -11993,6 +12088,7 @@ def main():
             vci: None,
             vci_margins: VciMargins::default(),
             cancel: None,
+            cleanup: Default::default(),
         };
         let refused = check_job(&job, Permission::ReadOnly);
         assert!(
@@ -15872,6 +15968,7 @@ def main():
                 &slot,
                 &mut JobLog::none(),
                 None,
+                &Default::default(),
             )
         })
         .await
@@ -16414,6 +16511,11 @@ def main():
                 ));
             }
             if let Some(status) = self.start_failures.lock().unwrap().pop_front() {
+                return Err(status);
+            }
+            if let Some(ecu) = &self.ecu
+                && let Some(status) = ecu.refusal(&request.cop_data)
+            {
                 return Err(status);
             }
             let cop_handle = {

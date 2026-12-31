@@ -10,25 +10,70 @@
 //! over, before the job's link closes.
 
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use diag_ir::control::{
     ControlAction, classify, return_control_service, stop_routine_service, undeclared_take,
 };
 use diag_ir::declaration::EcuVariant;
 use diag_ir::{DiagHost, Program, RuntimeInput};
+use tokio::time::Instant;
 
 use crate::document::Declarations;
 use crate::host::{
     HostError, OwnRead, ProcedurePosition, ResendClass, SendState, routine_control_bytes,
     service_request_bytes,
 };
-use crate::inputs::RuntimeInputs;
+use crate::inputs::{RuntimeInputs, ServiceSources};
 use crate::journal::{
     ControlItem, ControlOutcome, ControlStart, Journal, JournalError, NotReturned, OpenControl,
-    SettledBy, Store,
+    SettledBy, Store, Vin,
 };
 use crate::journaling::JobJournal;
-use crate::runner::{JobLimits, recheck_identity, reopen_within};
+use crate::keep_alive::{DEFAULT_SESSION, KeepAlive};
+use crate::restart::{Resend, resend_of};
+use crate::runner::{JobLimits, recheck_vin, reopen_within};
+
+/// Until when a running cleanup may take, for what waits on a stopped run to wait that long
+/// too. Empty until a cleanup begins.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CleanupDeadline(Arc<Mutex<Option<Instant>>>);
+
+impl CleanupDeadline {
+    pub(crate) fn begin(&self, allowance: Duration) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) =
+            Instant::now().checked_add(allowance);
+    }
+
+    /// The end of a wait that allows `after` past the cleanup's deadline, for the steps that
+    /// follow it, when that is still to come.
+    pub(crate) fn wait_until(&self, after: Duration) -> Option<Instant> {
+        let deadline = (*self.0.lock().unwrap_or_else(PoisonError::into_inner))?;
+        let until = deadline.checked_add(after)?;
+        (until > Instant::now()).then_some(until)
+    }
+}
+
+/// The longest the cleanup of `items` entries takes on a link whose longest exchange is
+/// `exchange`: every reopen waiting the whole `vci_return_wait`, and every request (one for
+/// each item, and the VIN read before the first and after each reopen) sent as often as it may
+/// be.
+pub(crate) fn allowance(limits: &JobLimits, items: usize, exchange: Duration) -> Duration {
+    let reopens = u32::from(limits.max_link_reopens);
+    let requests = u32::try_from(items)
+        .unwrap_or(u32::MAX)
+        .saturating_add(reopens + 1);
+    let sends = requests.saturating_mul(u32::from(limits.max_primitive_repeats) + 1);
+    limits
+        .vci_return_wait
+        .saturating_mul(reopens)
+        .saturating_add(
+            exchange
+                .saturating_add(limits.wait_poll)
+                .saturating_mul(sends),
+        )
+}
 
 /// Why the host call that [`Tracked`] refused ends the run.
 pub(crate) enum Stop {
@@ -127,7 +172,7 @@ where
         let start = ControlStart {
             target,
             item,
-            request: self.give_back_request(item),
+            request: self.give_back_request(target, item),
             mask,
         };
         if let Err(error) = self.commit_start(start) {
@@ -172,14 +217,16 @@ where
 
     /// The returnControlToECU or stopRoutine request of `item`, without a mask. Only an item
     /// `classify` named gets here, so the variant declares the service.
-    fn give_back_request(&self, item: ControlItem) -> Vec<u8> {
+    fn give_back_request(&self, target: u8, item: ControlItem) -> Vec<u8> {
         let service = self
             .variant
-            .and_then(|variant| give_back_service(variant, item))
-            .expect("a variant that classifies a take or a start declares what gives it back");
-        let declared = service
-            .request()
-            .expect("a declared give-back service has a request");
+            .and_then(|variant| give_back_service(variant, item));
+        let Some(declared) = service.as_ref().and_then(|service| service.request()) else {
+            panic!(
+                "target {target}, {item:?}: a take or start was classified, so the variant must \
+                 declare the request that gives it back"
+            );
+        };
         let mut request = vec![declared.sid()];
         request.extend(declared.prefix().map_or(&[][..], |prefix| prefix.bytes()));
         // A positive answer is what shows the item given back.
@@ -300,20 +347,10 @@ fn judge(
     }
 }
 
-/// Whether `request`, answered with `response`, put the ECU back in its default session: a
-/// positive change to it (DiagnosticSessionControl, sub-function 0x01) or a positive ECUReset of
-/// a kind that resets (hardReset, keyOffOnReset or softReset).
+/// Whether `request`, ended as `response`, left the ECU in its default session, by the
+/// keep-alive's rule ([`KeepAlive::session_after`]).
 fn ends_session(request: &[u8], response: &Result<Vec<u8>, HostError>) -> bool {
-    let resets = match request {
-        [0x10, sub, ..] => sub & 0x7F == 0x01,
-        [0x11, sub, ..] => matches!(sub & 0x7F, 0x01..=0x03),
-        _ => return false,
-    };
-    resets
-        && matches!(
-            (request.first(), response),
-            (Some(&sid), Ok(response)) if response.first() == Some(&sid.wrapping_add(0x40))
-        )
+    KeepAlive::session_after(request, response) == Some(DEFAULT_SESSION)
 }
 
 /// Records `outcome` for `item`, in the journal first. A commit that fails is logged: the run's
@@ -428,18 +465,22 @@ where
 
 /// Gives back every control and routine the host still holds, from the last started to the
 /// first (ADR-605 item 5). Each request is sent in whatever session and security state the ECU
-/// is in; one with no answer is repeated `max_primitive_repeats` times.
+/// is in, and repeated up to `max_primitive_repeats` times after the errors the run repeats a
+/// request safe to repeat for ([`resend_of`]).
 ///
-/// `lost_path` says the run lost the path to the VCI at some point. The VIN the journal names
+/// `lost_path` says the run lost the path to the VCI at some point. The job's VIN, `identity`,
 /// is then read again before anything is sent, on a link opened again if it cannot be read on
-/// the one there is; a path lost during the cleanup opens a new link the same way. The reopens
-/// are bounded as the run's are, counted anew. Without a link to the job's vehicle, what is left
-/// stays held, recorded as not sent. Entries that stay in the registry were not given back.
+/// the one there is; a path lost during the cleanup opens a new link the same way. Without a
+/// VIN to compare, nothing is sent after a lost path. The cleanup reopens up to the run's
+/// reopen limit (`max_link_reopens`), counted for the cleanup on its own. Without a link to
+/// the job's vehicle, what is left stays held, recorded as not sent. Entries that stay in the
+/// registry were not given back.
 pub(crate) fn clean_up<H, S>(
     program: &Program,
     host: &mut H,
     limits: &JobLimits,
     mut journal: Option<&mut JobJournal<S>>,
+    identity: Option<&Identity>,
     lost_path: bool,
 ) where
     H: DiagHost<Error = HostError> + RuntimeInputs + ProcedurePosition + Declarations,
@@ -460,8 +501,8 @@ pub(crate) fn clean_up<H, S>(
     let never = AtomicBool::new(false);
     let mut reopens = 0;
     let mut reachable = !lost_path
-        || verified(program, host, journal.as_deref_mut(), &never)
-        || restore(program, host, limits, journal.as_deref_mut(), &mut reopens);
+        || verified(program, host, identity, &never)
+        || restore(program, host, limits, identity, &mut reopens);
     for open in held.iter().rev() {
         let request = open.cleanup_request();
         let response = if reachable {
@@ -469,7 +510,7 @@ pub(crate) fn clean_up<H, S>(
                 program,
                 host,
                 limits,
-                journal.as_deref_mut(),
+                identity,
                 open.target,
                 &request,
                 &mut reopens,
@@ -505,11 +546,11 @@ pub(crate) fn clean_up<H, S>(
     clippy::too_many_arguments,
     reason = "the cleanup's whole context, split only by what the caller owns"
 )]
-fn send<H, S>(
+fn send<H>(
     program: &Program,
     host: &mut H,
     limits: &JobLimits,
-    mut journal: Option<&mut JobJournal<S>>,
+    identity: Option<&Identity>,
     target: u8,
     request: &[u8],
     reopens: &mut u8,
@@ -517,7 +558,6 @@ fn send<H, S>(
 ) -> Option<Result<Vec<u8>, HostError>>
 where
     H: DiagHost<Error = HostError> + RuntimeInputs + ProcedurePosition,
-    S: Store,
 {
     let (&sid, payload) = request.split_first()?;
     let mut repeats = 0;
@@ -526,55 +566,60 @@ where
         host.own_reads(Some(OwnRead::Cleanup));
         let response = host.service_request(sid.into(), payload);
         host.own_reads(None);
-        match &response {
-            Err(error) if error.resend_class() == ResendClass::PathLost => {
-                host.path_lost();
-                if !restore(program, host, limits, journal.as_deref_mut(), reopens) {
-                    *reachable = false;
-                    return Some(response);
-                }
+        let Err(error) = &response else {
+            return Some(response);
+        };
+        if error.resend_class() == ResendClass::PathLost {
+            host.path_lost();
+            if !restore(program, host, limits, identity, reopens) {
+                *reachable = false;
+                return Some(response);
             }
-            Err(error) if error.is_no_response() && repeats < limits.max_primitive_repeats => {
-                repeats += 1;
-                std::thread::sleep(limits.wait_poll);
-            }
-            _ => return Some(response),
+        } else if matches!(resend_of(error), Resend::Unsent | Resend::IfSafe)
+            && repeats < limits.max_primitive_repeats
+        {
+            repeats += 1;
+            std::thread::sleep(limits.wait_poll);
+        } else {
+            return Some(response);
         }
     }
 }
 
+/// The vehicle the job is for and how its VIN is read.
+pub(crate) type Identity = (Vin, ServiceSources);
+
 /// Opens the link again and reads the vehicle's identity on it.
-fn restore<H, S>(
+fn restore<H>(
     program: &Program,
     host: &mut H,
     limits: &JobLimits,
-    journal: Option<&mut JobJournal<S>>,
+    identity: Option<&Identity>,
     reopens: &mut u8,
 ) -> bool
 where
     H: DiagHost<Error = HostError> + RuntimeInputs + ProcedurePosition,
-    S: Store,
 {
     let never = AtomicBool::new(false);
-    matches!(reopen_within(host, limits, &never, reopens), Ok(true))
-        && verified(program, host, journal, &never)
+    identity.is_some()
+        && matches!(reopen_within(host, limits, &never, reopens), Ok(true))
+        && verified(program, host, identity, &never)
 }
 
-/// Whether the vehicle on the link is the job's, as far as its journal can tell.
-fn verified<H, S>(
+/// Whether the vehicle on the link is the job's: never, without a VIN to compare.
+fn verified<H>(
     program: &Program,
     host: &mut H,
-    journal: Option<&mut JobJournal<S>>,
+    identity: Option<&Identity>,
     cancelled: &AtomicBool,
 ) -> bool
 where
     H: DiagHost<Error = HostError> + RuntimeInputs + ProcedurePosition,
-    S: Store,
 {
-    let Some(journal) = journal else {
-        return true;
+    let Some((vin, sources)) = identity else {
+        return false;
     };
-    match recheck_identity(program, host, journal, cancelled) {
+    match recheck_vin(program, host, vin, sources, cancelled) {
         Ok(()) => true,
         Err(error) => {
             use crate::oplog::LogSafe as _;
@@ -584,5 +629,33 @@ where
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_accepted_change_to_the_default_session_ends_it_also_when_suppressed() {
+        let silence = Ok(Vec::new());
+        assert!(ends_session(&[0x10, 0x81], &silence));
+        assert!(ends_session(&[0x11, 0x81], &silence));
+        assert!(ends_session(&[0x11, 0x01], &Ok(vec![0x51, 0x01])));
+        assert!(!ends_session(&[0x10, 0x81], &Ok(vec![0x7F, 0x10, 0x22])));
+        assert!(!ends_session(&[0x10, 0x83], &silence));
+        assert!(!ends_session(&[0x11, 0x84], &silence));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cleanup_deadline_is_waited_for_until_it_and_the_margin_pass() {
+        let deadline = CleanupDeadline::default();
+        let margin = Duration::from_secs(5);
+        assert_eq!(deadline.wait_until(margin), None);
+        deadline.begin(Duration::from_secs(10));
+        let until = Instant::now() + Duration::from_secs(15);
+        assert_eq!(deadline.wait_until(margin), Some(until));
+        tokio::time::advance(Duration::from_secs(16)).await;
+        assert_eq!(deadline.wait_until(margin), None);
     }
 }

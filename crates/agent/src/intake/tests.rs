@@ -1318,7 +1318,7 @@ fn watch_of(
     in_secs: u64,
 ) -> (Watched, Arc<AtomicBool>, Arc<AtomicBool>, FirstStep) {
     let deadline = worker.parts.clock.now_unix() + in_secs;
-    let (watched, hook) = worker.watch(key, Some(deadline));
+    let (watched, hook) = worker.watch(key, Some(deadline), false);
     let lock_cancel = Arc::clone(&watched.lock_cancel);
     let job_cancel = Arc::clone(&watched.job_cancel);
     (watched, lock_cancel, job_cancel, hook)
@@ -2120,13 +2120,15 @@ fn the_probe_reads_a_journal_without_the_program() {
             .unwrap();
     });
     let probe = |job| resume::read_probe(dir.path(), &key_of(job, 1)).unwrap();
-    assert_eq!(probe(6).open_controls, Some(1));
-    assert_eq!(probe(5).open_controls, Some(0));
-    assert_eq!(probe(1).open_controls, Some(0));
+    assert_eq!(probe(6).standing, Some(JournalStanding::CleanUp));
+    assert!(probe(6).begun);
     // A journal that cannot be read may hold controls.
     let stem = crate::journal::job_file_stem(&key_of(7, 1)).unwrap();
     std::fs::write(dir.path().join(format!("{stem}.journal")), b"damaged").unwrap();
-    assert_eq!(probe(7).open_controls, None);
+    assert!(matches!(
+        probe(7).standing,
+        Some(JournalStanding::OnSite { .. })
+    ));
     // No journal: nothing to resume from, and nothing an attempt was counted against.
     let missing = probe(1);
     assert!(!missing.exists && !missing.begun);

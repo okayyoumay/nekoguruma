@@ -3,7 +3,7 @@
 //! One append-only file per job and ownership generation records what a write job has done:
 //! the completed steps, the last confirmed block, the ECU identity, the per-stage resume counts
 //! the write-ahead intent markers, and the IO controls and routines the job has to give back
-//! (ADR-605). Each commit appends one checksummed frame and syncs the
+//! (ADR-605), with the completion of a run that ended holding some (ADR-606). Each commit appends one checksummed frame and syncs the
 //! file before it returns, so a crash or a power loss leaves every commit that returned `Ok`
 //! readable. Reading the file back folds the records into [`RecoveryFacts`], which a handover's
 //! checkpoint summary carries unchanged.
@@ -252,6 +252,16 @@ impl RecoveryFacts {
         ) {
             return Ok(());
         }
+        // The cleanup pass after a restart counts itself also after a verdict (ADR-606). It is
+        // no resume of the program, so no transfer is marked interrupted by it.
+        if let Record::Resume { stage, count, .. } = record
+            && stage.0 == diag_ir::CONTROL_CLEANUP_STAGE
+        {
+            return self.count_resume(*stage, *count);
+        }
+        if matches!(record, Record::SectionInterrupted) {
+            return Ok(());
+        }
         // A declared failure ends the job (ADR-280), and so does an identity abort (ADR-286).
         if self.procedure_failed.is_some() {
             return Err("no record follows a procedure failure");
@@ -291,7 +301,11 @@ impl RecoveryFacts {
                 }
                 self.artifact_sha256 = Some(*hash);
             }
-            Record::ControlStarted(_) | Record::ControlSettled { .. } => {}
+            // The control records and these are judged above or by `JournalState`.
+            Record::ControlStarted(_)
+            | Record::ControlSettled { .. }
+            | Record::RunCompleted { .. }
+            | Record::SectionInterrupted => {}
             Record::JobContent(_) => {
                 // It changes no fact. Where it may appear, which also refuses a second one, is
                 // `creation_prefix_allowed`'s rule; `JournalState` holds the value.
@@ -349,20 +363,7 @@ impl RecoveryFacts {
                 count,
                 attempt_key,
             } => {
-                let next = self
-                    .resume_count(*stage)
-                    .checked_add(1)
-                    .ok_or("the resume count is at its maximum")?;
-                if *count != next {
-                    return Err("a resume must count one more");
-                }
-                match self
-                    .resume_counts
-                    .binary_search_by_key(stage, |(id, _)| *id)
-                {
-                    Ok(index) => self.resume_counts[index].1 = next,
-                    Err(index) => self.resume_counts.insert(index, (*stage, next)),
-                }
+                self.count_resume(*stage, *count)?;
                 self.attempt_key = attempt_key.clone();
                 // The attempt in progress ended with the interruption: steps from here on
                 // belong to the recovery, not to its transfer or post-transfer steps.
@@ -493,6 +494,25 @@ impl RecoveryFacts {
         Ok(())
     }
 
+    /// Takes `count` as the resumes made in `stage`, which is one more than before.
+    fn count_resume(&mut self, stage: StageId, count: u16) -> Result<(), &'static str> {
+        let next = self
+            .resume_count(stage)
+            .checked_add(1)
+            .ok_or("the resume count is at its maximum")?;
+        if count != next {
+            return Err("a resume must count one more");
+        }
+        match self
+            .resume_counts
+            .binary_search_by_key(&stage, |(id, _)| *id)
+        {
+            Ok(index) => self.resume_counts[index].1 = next,
+            Err(index) => self.resume_counts.insert(index, (stage, next)),
+        }
+        Ok(())
+    }
+
     /// The transfer attempt, unless a resume interrupted it.
     fn open_transfer(&mut self) -> Option<&mut TransferAttempt> {
         self.transfer
@@ -566,6 +586,10 @@ pub struct JournalState {
     /// Read through [`JournalState::open_controls`]. Kept apart from `facts`, so the summary sent
     /// for handover carries none.
     open_controls: OpenControls,
+    /// The final VM state of a run that completed while it held something (ADR-606).
+    completed_state: Option<Vec<u8>>,
+    /// A cleanup pass recorded that the run was interrupted inside a section (ADR-605 item 8).
+    section_interrupted: bool,
 }
 
 /// The IO controls and routines held, in the order they were first started, as the control
@@ -813,6 +837,17 @@ enum Record {
         item: ControlItem,
         outcome: ControlOutcome,
     },
+    /// The program ran to its end while the job still held something to give back, with the
+    /// final VM state (ADR-606). The job's last record except the control records and the
+    /// cleanup pass's records; folds into `JournalState::completed_state`. Appended last: the
+    /// variant index is part of the encoding.
+    RunCompleted {
+        vm_state: Vec<u8>,
+    },
+    /// A cleanup-only pass found the run interrupted inside a section that may not be
+    /// interrupted (ADR-605 item 8). Changes no recovery fact. Appended last: the variant index
+    /// is part of the encoding.
+    SectionInterrupted,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1023,6 +1058,8 @@ impl Journal<FileStore> {
                 job_content: Some(*content),
                 run_started: false,
                 open_controls: OpenControls::default(),
+                completed_state: None,
+                section_interrupted: false,
             },
             poisoned: false,
         })
@@ -1110,6 +1147,8 @@ impl<S: Store> Journal<S> {
                 job_content: None,
                 run_started: false,
                 open_controls: OpenControls::default(),
+                completed_state: None,
+                section_interrupted: false,
             },
             poisoned: false,
         }
@@ -1267,6 +1306,23 @@ impl<S: Store> Journal<S> {
         self.commit(Record::RunStopped { at, reason })
     }
 
+    /// Records that the program ran to its end with something still held, and its final VM state
+    /// (ADR-606). Only the control records and the cleanup pass's records can follow it.
+    pub fn commit_run_completed(&mut self, vm_state: &[u8]) -> Result<(), JournalError> {
+        if vm_state.len() > MAX_FRAME as usize {
+            return Err(JournalError::TooLarge);
+        }
+        self.commit(Record::RunCompleted {
+            vm_state: vm_state.to_vec(),
+        })
+    }
+
+    /// Records that a cleanup pass found the run interrupted inside a section that may not be
+    /// interrupted (ADR-605 item 8).
+    pub fn commit_section_interrupted(&mut self) -> Result<(), JournalError> {
+        self.commit(Record::SectionInterrupted)
+    }
+
     /// Records the VM state after the diagnostic primitive at `at`, outside every plan's range
     /// (ADR-335 item 2), unless the step carries a boundary state already.
     pub fn commit_checkpoint(&mut self, at: StepRef, vm_state: &[u8]) -> Result<(), JournalError> {
@@ -1378,11 +1434,13 @@ impl JournalState {
     }
 
     /// Whether the journal records progress that only a run makes: a completed step, an intent, a
-    /// transfer or a first request. A journal that holds none restarts the program from its first
-    /// instruction and loses nothing.
+    /// transfer, a first request, something held, or the program's end. A journal that holds none
+    /// restarts the program from its first instruction and loses nothing.
     pub fn holds_progress(&self) -> bool {
         let facts = &self.facts;
-        facts.last_step.is_some()
+        !self.open_controls().is_empty()
+            || self.completed_state.is_some()
+            || facts.last_step.is_some()
             || facts.last_intent.is_some()
             || facts.transfer.is_some()
             || facts.first_request.is_some()
@@ -1395,8 +1453,30 @@ impl JournalState {
         self.open_controls.entries()
     }
 
-    /// Whether a control record fits the open items. Other records always do.
+    /// The final VM state, encoded, of a run that completed while it still held something to
+    /// give back (ADR-606).
+    pub fn completed_state(&self) -> Option<&[u8]> {
+        self.completed_state.as_deref()
+    }
+
+    /// Whether a cleanup pass recorded that the run was interrupted inside a section that may not
+    /// be interrupted (ADR-605 item 8).
+    pub fn section_interrupted(&self) -> bool {
+        self.section_interrupted
+    }
+
+    /// Whether a control record fits the open items, and whether a completed run allows
+    /// `record`. Other records always do.
     fn check_control(&self, record: &Record) -> Result<(), &'static str> {
+        let after_completion = match record {
+            Record::ControlStarted(_) | Record::ControlSettled { .. } => true,
+            Record::Resume { stage, .. } => stage.0 == diag_ir::CONTROL_CLEANUP_STAGE,
+            Record::SectionInterrupted => true,
+            _ => false,
+        };
+        if self.completed_state.is_some() && !after_completion {
+            return Err("no record follows a completed run");
+        }
         match record {
             Record::ControlStarted(start) => self.open_controls.check_start(start),
             Record::ControlSettled {
@@ -1452,6 +1532,8 @@ impl JournalState {
                 item,
                 outcome,
             } => self.open_controls.settle(target, item, &outcome),
+            Record::RunCompleted { vm_state } => self.completed_state = Some(vm_state),
+            Record::SectionInterrupted => self.section_interrupted = true,
             _ => {}
         }
     }
@@ -1465,6 +1547,11 @@ impl JournalState {
 }
 
 impl OpenControls {
+    /// The registry holding `entries`, as a journal's fold gave them.
+    pub(crate) fn of(entries: &[OpenControl]) -> Self {
+        Self(entries.to_vec())
+    }
+
     /// The items held, in the order they were first started.
     pub(crate) fn entries(&self) -> &[OpenControl] {
         &self.0
@@ -2054,6 +2141,8 @@ fn load(bytes: &[u8], key: &JobKey) -> Result<Loaded, JournalError> {
         job_content: None,
         run_started: false,
         open_controls: OpenControls::default(),
+        completed_state: None,
+        section_interrupted: false,
     };
     let entry_seq = |payload: &[u8]| postcard::from_bytes::<Entry>(payload).ok().map(|e| e.seq);
     let mut offset = next;
@@ -2608,6 +2697,8 @@ mod tests {
                 job_content: None,
                 run_started: false,
                 open_controls: OpenControls::default(),
+                completed_state: None,
+                section_interrupted: false,
             };
             if let Some(vin) = target_vin {
                 let FrameRead::Ok { next: vin_end, .. } = read_frame(&bytes, header_end) else {
@@ -3367,6 +3458,8 @@ mod tests {
                 job_content: None,
                 run_started: false,
                 open_controls: OpenControls::default(),
+                completed_state: None,
+                section_interrupted: false,
             },
             poisoned: false,
         };
@@ -4305,6 +4398,8 @@ mod tests {
                 job_content: None,
                 run_started: false,
                 open_controls: OpenControls::default(),
+                completed_state: None,
+                section_interrupted: false,
             },
             poisoned: false,
         }

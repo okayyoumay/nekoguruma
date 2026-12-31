@@ -11,7 +11,8 @@
 //! A job a restarted agent holds (its record in the received-jobs ledger has no end in the outcome
 //! record) is queued at the start, ahead of every job the channel takes, and is checked again
 //! before the checks below ([`resume`], ADR-513). An actuator test that had begun is not run
-//! again (ADR-576).
+//! again (ADR-576), and a job whose journal holds an open control entry runs only its cleanup,
+//! which an operator's cancel does not stop (ADR-606).
 //!
 //! A job that needs on-site approval waits, with nothing sent to the vehicle, until a person at the
 //! vehicle decides ([`JobIntake::decide`]) or its start deadline passes (ADR-564). The decision
@@ -1257,7 +1258,7 @@ impl<S: WorkerSupply> Worker<S> {
             mode: self.parts.mode,
             route,
         };
-        let (mut watched, first) = self.watch(key, deadline);
+        let (mut watched, first) = self.watch(key, deadline, mode.cleans_up());
         watched.actuator_test = named.kind == JobKind::ActuatorTest;
         let lock_cancel = Arc::clone(&watched.lock_cancel);
         let job_cancel = Arc::clone(&watched.job_cancel);
@@ -1386,7 +1387,12 @@ impl<S: WorkerSupply> Worker<S> {
 
     /// What [`Worker::supervise`] watches a run of `key` by, and the hook the run calls at its
     /// first step.
-    fn watch(&self, key: &JobKey, deadline: Option<u64>) -> (Watched, FirstStep) {
+    fn watch(
+        &self,
+        key: &JobKey,
+        deadline: Option<u64>,
+        outlives_cancel: bool,
+    ) -> (Watched, FirstStep) {
         let (first_step, started) = mpsc::unbounded_channel::<()>();
         let gate = Arc::new(StartGate::new());
         let (queue, hook_key) = (Arc::clone(&self.queue), key.clone());
@@ -1396,7 +1402,7 @@ impl<S: WorkerSupply> Worker<S> {
             self.parts.marks.clone(),
             Arc::clone(&self.parts.clock),
             deadline,
-            move || queue.is_cancelled(&hook_key),
+            move || !outlives_cancel && queue.is_cancelled(&hook_key),
         );
         let watched = Watched {
             gate,
@@ -1442,8 +1448,10 @@ impl<S: WorkerSupply> Worker<S> {
             lock_cancel.store(true, Ordering::Relaxed);
             job_cancel.store(true, Ordering::Relaxed);
         };
-        // A cancel that is already in is set before the run can take a step.
-        let mut cancel_seen = self.queue.is_cancelled(key);
+        // A cancel that is already in is set before the run can take a step; a cleanup after a
+        // restart is not cancelled.
+        let outlives_cancel = mode.cleans_up();
+        let mut cancel_seen = !outlives_cancel && self.queue.is_cancelled(key);
         if cancel_seen {
             cancel_run();
         }
@@ -1474,7 +1482,7 @@ impl<S: WorkerSupply> Worker<S> {
                         self.report_running(key).await;
                     }
                 }
-                () = self.queue.until_cancelled(key), if !cancel_seen => {
+                () = self.queue.until_cancelled(key), if !cancel_seen && !outlives_cancel => {
                     cancel_seen = true;
                     cancel_run();
                 }
@@ -1523,9 +1531,14 @@ impl<S: WorkerSupply> Worker<S> {
         let cancelled = self.queue.is_cancelled(key);
         // Once an actuator test has begun, an end that is not its own says nothing of the
         // outputs: it ends as a restart would end it (design 5.5, ADR-576).
-        let interrupts = actuator_test && began_now;
+        // A cleanup after a restart gives its own end; a failure before it says nothing of what
+        // is held.
+        let interrupts = actuator_test && began_now && !outlives_cancel;
         let panicked = || {
-            if interrupts {
+            if outlives_cancel {
+                tracing::warn!("a cleanup after a restart panicked; the job stays open");
+                Ending::Open
+            } else if interrupts {
                 tracing::warn!("an actuator test was interrupted; its run task panicked");
                 Ending::state(job_report::actuator_test_interrupted())
             } else {

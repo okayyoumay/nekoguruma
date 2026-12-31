@@ -531,7 +531,7 @@ The signature with which the server shows an agent that an answer came from the 
 The bearer token that `POST /api/v1/agent/session` gives an agent in exchange for a valid **Connection proof**: 32 random bytes, kept by the server only as a SHA-256 and in its memory, valid 300 seconds and reported as a relative time because the device clock is untrusted. The agent sends it as `Authorization: Bearer` on the upgrade of the **Control channel**. It is not the worker's **Bearer Token** (a different mechanism on a different link).
 
 **Control cleanup** (ADR-605)  
-The pass the agent's runner makes when a run is over, before the job's link closes: it sends returnControlToECU or stopRoutine for every IO control and routine the run still holds, and a job whose pass leaves any held ends in on-site intervention (design 8.2.5). Its requests have the communication log's origin `cleanup`.
+The pass the agent's runner makes when a run is over, before the job's link closes: it sends returnControlToECU or stopRoutine for every IO control and routine the run still holds, and a job whose pass leaves any held ends in on-site intervention (design 8.2.5). Its requests have the communication log's origin `cleanup`. After a restart, a job whose journal holds open entries runs this pass and nothing else (ADR-606).
 
 **Settling NRC** (ADR-605)  
 A negative response code that the definition lists for one IO control item (`released_nrcs` of `io_controls.csv`) or routine (`stopped_nrcs` of `routines.csv`) as showing, like a positive response to returnControlToECU or stopRoutine, that the output is returned or the routine is not running. The declaration part carries the list on that service (`Service.settling_nrcs`).

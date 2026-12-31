@@ -43,7 +43,8 @@ use crate::host::{
 };
 use crate::inputs::RuntimeInputs;
 use crate::journal::{
-    JobContent, Journal, JournalError, RunStop, StepRef, StoppedRun, Store, encode,
+    JobContent, Journal, JournalError, JournalState, OpenControls, RunStop, StepRef, StoppedRun,
+    Store, encode,
 };
 use crate::journaling::{JobJournal, JournalSetup};
 use crate::link::{self, LinkConfig};
@@ -323,6 +324,10 @@ pub enum JobError {
     /// or left to the cleanup, and the run stopped there (ADR-605 item 9).
     #[error("at instruction {pc}: control of DID 0x{did:04X} reached its time limit")]
     ControlTimeLimit { pc: u32, did: u16 },
+    /// A restart gave back everything an interrupted actuator test held, and ran nothing else of
+    /// it (ADR-605 item 6).
+    #[error("the actuator test was interrupted; what it held was given back")]
+    ActuatorTestInterrupted,
     /// The job's start deadline passed before its first step (design 5.3): nothing was sent.
     #[error("the job's start deadline passed before it began")]
     StartDeadlinePassed,
@@ -519,15 +524,6 @@ impl crate::oplog::LogSafe for JobError {
     }
 }
 
-/// The job's error for the declared failure its journal records.
-fn failure_error(failure: &crate::journal::ProcedureFailure) -> JobError {
-    JobError::ProcedureFailed {
-        pc: failure.at.pc,
-        code: failure.code.clone(),
-        detail: failure.detail.clone(),
-    }
-}
-
 /// The job's error for the run's stop its journal records (ADR-288): the one the stopped run
 /// returned.
 pub(crate) fn stopped_error(stopped: &StoppedRun) -> JobError {
@@ -546,6 +542,35 @@ pub(crate) fn stopped_error(stopped: &StoppedRun) -> JobError {
             did: *did,
         },
     }
+}
+
+/// What a run gives for the verdict `decision` of a journal; `None` for a decision that is no
+/// verdict.
+fn verdict_result(decision: RestartDecision) -> Option<Result<VmState, JobError>> {
+    match decision {
+        RestartDecision::Failed { at, code, detail } => Some(Err(JobError::ProcedureFailed {
+            pc: at.pc,
+            code,
+            detail,
+        })),
+        RestartDecision::Aborted { identity } => Some(Err(JobError::IdentityMismatch { identity })),
+        RestartDecision::Stopped(stopped) => Some(Err(stopped_error(&stopped))),
+        RestartDecision::Completed(state) => Some(postcard::from_bytes(&state).map_err(|error| {
+            JobError::OnSiteInterventionRequired(OnSiteReason::InvalidEntryState(format!(
+                "the completed run's VM state does not decode: {error}"
+            )))
+        })),
+        _ => None,
+    }
+}
+
+/// The result of a journaled job that is over and holds nothing: its verdict. `None` while
+/// something is held, which a cleanup pass gives back first (ADR-605 item 8).
+fn settled_verdict(state: &JournalState) -> Option<Result<VmState, JobError>> {
+    if !state.open_controls().is_empty() {
+        return None;
+    }
+    restart::decided(state).and_then(verdict_result)
 }
 
 /// `error`, a run's stop at `at` for `reason`, as the run returns it: journaled first, as the
@@ -1016,6 +1041,15 @@ pub async fn run_program_journaled<W: WorkerSource>(
 ///   unsafely (`restart::unsafe_continuation`) ends in [`JobError::OnSiteInterventionRequired`]
 ///   (`UnsafeContinuation`), and a journal with no usable end state in the same error
 ///   (`MissingPlanEndState`), both with nothing sent after the verification;
+/// - a journal that holds an open control entry, whatever else it holds: nothing of the program
+///   runs. The pass counts a resume under its own stage (at the limit nothing is sent and the
+///   job ends [`JobError::OnSiteInterventionRequired`], `ControlsNotReturned`), journals an
+///   interrupted uninterruptible section, reads the VIN through
+///   `restart::check_procedure_identity` (which takes the per-vehicle lock; a vehicle not shown
+///   to be the job's ends `ControlsNotReturned`) and sends each open entry's cleanup request
+///   once before the link closes. An entry left ends `ControlsNotReturned`; with none left the
+///   result is the journal's verdict, else [`JobError::ActuatorTestInterrupted`] for an actuator
+///   test and `InterruptedHoldingControls` for any other job (ADR-605, ADR-606);
 /// - a journal that rules a restart out, or an unreadable one, or a missing one for any program
 ///   that is not a plain start without it, ends the job in on-site intervention with nothing
 ///   sent.
@@ -1427,26 +1461,19 @@ fn run_job<C: WorkerApi>(
                 return Err(JobError::Journal(JournalError::InUse));
             }
             if let Ok(opened) = &opened
-                && let Some(failure) = &opened.state().facts.procedure_failed
+                && let Some(verdict) = settled_verdict(opened.state())
             {
-                return Err(failure_error(failure));
-            }
-            // An identity abort the journal records is final too (ADR-286).
-            if let Ok(opened) = &opened
-                && let Some(identity) = opened.state().facts.identity_mismatch
-            {
-                return Err(JobError::IdentityMismatch { identity });
-            }
-            // And so is a run's stop it records (ADR-288).
-            if let Ok(opened) = &opened
-                && let Some(stopped) = &opened.state().facts.run_stopped
-            {
-                return Err(stopped_error(stopped));
+                return verdict;
             }
             Some(opened)
         }
         _ => None,
     };
+    // A journal with something held is given back and nothing else of the job runs.
+    let cleanup_pass = matches!(
+        &resume_journal,
+        Some(Ok(opened)) if !opened.state().open_controls().is_empty()
+    );
     // The job's own content (ADR-485) is computed once, written by a first run and compared by a
     // resume. A job without a journal has no use for it. A program that does not encode ends the
     // job before the communication log opens, so it leaves none (ADR-347).
@@ -1564,7 +1591,15 @@ fn run_job<C: WorkerApi>(
         path_lost.store(true, Ordering::Relaxed);
     }
     let lost = path_lost.load(Ordering::Relaxed);
-    let result = give_back_held(program, &mut host, &limits, journal_at, lost, result);
+    let result = give_back_held(
+        program,
+        &mut host,
+        &limits,
+        journal_at,
+        lost,
+        cleanup_pass,
+        result,
+    );
     close_job_link(host, open_link, &path_lost);
     result
 }
@@ -1579,26 +1614,40 @@ struct CleanupSetup {
 
 /// Runs the cleanup for what the run still holds, before the job's link closes (ADR-605 item
 /// 5), and gives the run's result: what it gave, or, when something could not be given back,
-/// [`OnSiteReason::ControlsNotReturned`] in its place (item 6).
+/// [`OnSiteReason::ControlsNotReturned`] in its place (item 6). The journal of a run that
+/// completed is told so first, so a restart during the cleanup ends the job completed
+/// (ADR-606). In the cleanup pass after a restart (`cleanup_pass`), each request is sent once.
 fn give_back_held<C: WorkerApi>(
     program: &Program,
     host: &mut WorkerHost<C>,
     limits: &JobLimits,
     journal_at: Option<CleanupSetup>,
     lost_path: bool,
+    cleanup_pass: bool,
     result: Result<VmState, JobError>,
 ) -> Result<VmState, JobError> {
+    let limits = &JobLimits {
+        max_primitive_repeats: if cleanup_pass {
+            0
+        } else {
+            limits.max_primitive_repeats
+        },
+        ..*limits
+    };
     if host.controls().is_none_or(|controls| controls.is_empty()) {
         return result;
     }
     let (mut journal, identity) = match journal_at {
         None => (None, None),
         Some(setup) => {
-            let journal = Journal::open(&setup.dir, &setup.key)
+            let mut journal = Journal::open(&setup.dir, &setup.key)
                 .inspect_err(|error| {
                     tracing::warn!(%error, "the cleanup cannot record what it gives back");
                 })
                 .ok();
+            if let (Ok(state), Some(journal)) = (&result, journal.as_mut()) {
+                record_completion(journal, state);
+            }
             // The VIN the journal names, else the one the job was given.
             let vin = journal
                 .as_ref()
@@ -1621,6 +1670,7 @@ fn give_back_held<C: WorkerApi>(
             journal.as_mut(),
             identity.as_ref(),
             lost_path,
+            !cleanup_pass,
         );
     }));
     if cleanup.is_err() {
@@ -1639,6 +1689,25 @@ fn give_back_held<C: WorkerApi>(
     Err(JobError::OnSiteInterventionRequired(
         OnSiteReason::ControlsNotReturned,
     ))
+}
+
+/// Journals that the program ran to its end with `state`, before anything held is given back
+/// (ADR-606). A commit that fails is logged: a restart then reads no verdict, which ends the job
+/// as an interrupted one.
+fn record_completion<S: Store>(journal: &mut Journal<S>, state: &VmState) {
+    if journal.state().completed_state().is_some() {
+        return;
+    }
+    let committed = postcard::to_allocvec(state)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| {
+            journal
+                .commit_run_completed(&bytes)
+                .map_err(|error| error.to_string())
+        });
+    if let Err(error) = committed {
+        tracing::warn!(%error, "could not journal the run's completion");
+    }
 }
 
 /// What the journal binds a job to (ADR-485): the document's hash when the job has one, else the
@@ -2075,24 +2144,13 @@ where
     if let Err(JournalError::InUse) = opened {
         return Err(JobError::Journal(JournalError::InUse));
     }
-    // A declared failure is final, whatever the job's data say now (ADR-280): it is reported
-    // before the comparisons below, which would otherwise ask for on-site intervention.
+    // A verdict is final, whatever the job's data say now (ADR-280, ADR-286, ADR-288): it is
+    // reported before the comparisons below, which would otherwise ask for on-site
+    // intervention.
     if let Ok(journal) = &opened
-        && let Some(failure) = &journal.state().facts.procedure_failed
+        && let Some(verdict) = settled_verdict(journal.state())
     {
-        return Err(failure_error(failure));
-    }
-    // So is an identity abort (ADR-286), before the comparisons below for the same reason.
-    if let Ok(journal) = &opened
-        && let Some(identity) = journal.state().facts.identity_mismatch
-    {
-        return Err(JobError::IdentityMismatch { identity });
-    }
-    // And a run's stop (ADR-288).
-    if let Ok(journal) = &opened
-        && let Some(stopped) = &journal.state().facts.run_stopped
-    {
-        return Err(stopped_error(stopped));
+        return verdict.map(Restarted::Finished);
     }
     // A resume names the VIN the job's first run recorded, or the job's own data changed
     // (ADR-261): nothing is sent and no resume is counted.
@@ -2149,18 +2207,19 @@ where
         RestartDecision::OnSiteInterventionRequired(reason) => {
             Err(JobError::OnSiteInterventionRequired(reason))
         }
-        // The procedure ended itself as failed: final, nothing is sent and no resume counted.
-        RestartDecision::Failed { at, code, detail } => Err(JobError::ProcedureFailed {
-            pc: at.pc,
-            code,
-            detail,
-        }),
-        // The restart's identity check failed on an earlier resume: final, nothing is sent and
-        // no resume counted (ADR-286).
-        RestartDecision::Aborted { identity } => Err(JobError::IdentityMismatch { identity }),
-        // A run stopped on the step limit or on an instruction the VM refused, and journaled it:
-        // final, nothing is sent and no resume counted (ADR-288).
-        RestartDecision::Stopped(stopped) => Err(stopped_error(&stopped)),
+        // A verdict is final: nothing is sent and no resume is counted (ADR-280, ADR-286,
+        // ADR-288, ADR-606).
+        verdict @ (RestartDecision::Failed { .. }
+        | RestartDecision::Aborted { .. }
+        | RestartDecision::Stopped(_)
+        | RestartDecision::Completed(_)) => verdict_result(verdict)
+            .expect("each of these decisions is a verdict")
+            .map(Restarted::Finished),
+        // `classify` decides a cleanup only from a journal it read.
+        RestartDecision::CleanUp => {
+            cleanup_after_restart(program, host, limits, cancelled, opened?, &sources, guards)
+                .map(Restarted::Finished)
+        }
         RestartDecision::PlainStart => match opened {
             Ok(mut journal) => {
                 // A plain start on an existing journal counts as a resume of the plain
@@ -2334,6 +2393,80 @@ where
     }
 }
 
+/// The restart of a job whose journal holds IO controls or routines that are not settled
+/// (ADR-605 item 8, ADR-606), up to the cleanup: it counts the pass, records an interrupted
+/// section, reads the VIN (which takes the per-vehicle lock), and puts what the journal holds in
+/// the host's registry, so the cleanup before the link closes gives it back. Nothing else of the
+/// job runs. The result is what the job ends with if everything is given back: the journal's
+/// verdict, or, without one, [`JobError::ActuatorTestInterrupted`] for an actuator test and
+/// [`OnSiteReason::InterruptedHoldingControls`] for any other job. A vehicle that cannot be shown
+/// to be the job's, and a pass past the resume limit, leave the registry empty and end in
+/// [`OnSiteReason::ControlsNotReturned`], with nothing but the VIN read sent.
+fn cleanup_after_restart<H, S>(
+    program: &Program,
+    host: &mut H,
+    limits: JobLimits,
+    cancelled: &AtomicBool,
+    mut journal: Journal<S>,
+    sources: &crate::inputs::ServiceSources,
+    guards: &GuardSlot,
+) -> Result<VmState, JobError>
+where
+    H: DiagHost<Error = HostError> + RuntimeInputs + ProcedurePosition,
+    S: Store,
+{
+    let verdict = restart::decided(journal.state());
+    let interrupted = verdict.is_none()
+        && restart::interrupted_in_uninterruptible_section(program, journal.state());
+    let not_returned = |why: &JobError| {
+        tracing::warn!(error = %why.log_text(), "what the job holds is not given back");
+        JobError::OnSiteInterventionRequired(OnSiteReason::ControlsNotReturned)
+    };
+    count_resume(
+        &mut journal,
+        diag_ir::CONTROL_CLEANUP_STAGE,
+        limits,
+        cancelled,
+    )
+    .map_err(|error| match error {
+        JobError::OnSiteInterventionRequired(_) => not_returned(&error),
+        other => other,
+    })?;
+    if interrupted {
+        tracing::warn!("the run was interrupted in a section that may not be interrupted");
+        journal.commit_section_interrupted()?;
+    }
+    let poll = limits.wait_poll.max(Duration::from_millis(1));
+    let target_vin = journal.state().facts.target_vin.clone();
+    own_reads(host, OwnRead::Identification, |host| {
+        restart::check_procedure_identity(
+            program,
+            target_vin.as_ref(),
+            sources,
+            host,
+            cancelled,
+            |vin| promote_to_vehicle(guards, vin, poll, cancelled),
+        )
+    })
+    // No identity abort is journaled: the journal's verdict, or its lack of one, stays.
+    .map_err(|error| match error {
+        JobError::IdentityMismatch { .. } | JobError::OnSiteInterventionRequired(_) => {
+            not_returned(&error)
+        }
+        other => other,
+    })?;
+    if let Some(controls) = host.controls() {
+        *controls = OpenControls::of(journal.state().open_controls());
+    }
+    match verdict.and_then(verdict_result) {
+        Some(result) => result,
+        None if program.actuator_test => Err(JobError::ActuatorTestInterrupted),
+        None => Err(JobError::OnSiteInterventionRequired(
+            OnSiteReason::InterruptedHoldingControls,
+        )),
+    }
+}
+
 /// The program after a read-back verification passed (ADR-271 items 3 to 5): it runs from the
 /// VM state journaled at `plan`'s end (`restart::plan_end_state`) to the program's end, as a
 /// first run would and with its journaling, so a later plan or a final reset runs as on a first
@@ -2433,7 +2566,19 @@ fn count_procedure_resume<S: Store>(
     limits: JobLimits,
     cancelled: &AtomicBool,
 ) -> Result<(), JobError> {
-    let stage = crate::journal::StageId(diag_ir::PLAIN_PROCEDURE_STAGE);
+    count_resume(journal, diag_ir::PLAIN_PROCEDURE_STAGE, limits, cancelled)
+}
+
+/// Counts a resume of the reserved `stage`: a stage already resumed
+/// `limits.max_procedure_resumes` times ends in `ProcedureResumeLimitReached`, then a cancel
+/// ends the job, then the resume record is committed.
+fn count_resume<S: Store>(
+    journal: &mut Journal<S>,
+    stage: u32,
+    limits: JobLimits,
+    cancelled: &AtomicBool,
+) -> Result<(), JobError> {
+    let stage = crate::journal::StageId(stage);
     let resumes = journal.state().facts.resume_count(stage);
     if resumes >= limits.max_procedure_resumes {
         return Err(JobError::OnSiteInterventionRequired(

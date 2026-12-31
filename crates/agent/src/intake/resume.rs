@@ -4,8 +4,10 @@
 //! A held job is queued at the start with its recorded envelope. At its dequeue the intake
 //! checks, in this order (ADR-513 item 3): the job is still held; the envelope verifies again
 //! under the registration record's key and names the recorded job and generation; the issue-time
-//! mark is raised and synced; an actuator test has not begun, else it ends
-//! `needsOnSiteRecovery` unless its journal holds a verdict (ADR-576); the operator is accepted ([`crate::operator_policy`]); the
+//! mark is raised and synced; an actuator test that had begun ends here unless its journal holds
+//! an open control entry, which its run then gives back and does nothing else: by the journal's
+//! verdict, else `failed` with `interruptedOutputsReturned`, or `needsOnSiteRecovery` when the
+//! journal cannot be read (ADR-576, ADR-606); the operator is accepted ([`crate::operator_policy`]); the
 //! journal's standing without the program ([`JournalStanding::without_program`]); the start
 //! deadline, where the program starts from its first instruction; the bound on attempts without
 //! progress ([`crate::resume_attempts`]); the `received` event, for a job that has not begun; the
@@ -20,7 +22,7 @@ use std::path::PathBuf;
 use shared_crypto::PublicKey;
 
 use super::*;
-use crate::job_report::ended_by_standing;
+use crate::job_report::{JournalVerdict, ended_by_standing};
 use crate::journal::{Journal, JournalError};
 use crate::on_site_decisions::OnSiteDecisions;
 use crate::operator_policy::OperatorPolicy;
@@ -106,16 +108,6 @@ pub(super) struct Probe {
     /// Whether the run was interrupted in a section that may not be interrupted, `None` when
     /// only the program can tell.
     pub(super) in_section: Option<bool>,
-    /// The IO controls and routines the journal shows as not settled (ADR-605 item 8), 0 when
-    /// there is no journal and `None`, unknown, when it cannot be read.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the cleanup after a restart (ADR-605 item 8) reads it"
-        )
-    )]
-    pub(super) open_controls: Option<usize>,
 }
 
 /// How a run starts: from a new journal or from the one that exists, which of the job's checks the
@@ -153,6 +145,12 @@ impl RunMode {
         }
     }
 
+    /// The journal holds something to give back: the run is only its cleanup, which an operator's
+    /// cancel does not stop (ADR-605 item 8).
+    pub(super) fn cleans_up(&self) -> bool {
+        self.standing == Some(JournalStanding::CleanUp)
+    }
+
     /// How an operator's cancel ends the job with nothing more sent (ADR-568), `None` where that
     /// takes what only the program can tell of the journal and it is not known yet.
     pub(super) fn ended_by_cancel(&self) -> Option<JobState> {
@@ -164,6 +162,8 @@ impl RunMode {
             JournalStanding::Resumable { reached_flash_plan } => {
                 job_report::cancelled_over_resumable(*reached_flash_plan)
             }
+            // Only the run's cleanup pass ends it: a cancel does not stop it (ADR-605 item 8).
+            JournalStanding::CleanUp => return None,
             settled => return settled.settled_state(),
         };
         Some(if self.in_section? && state == JobState::Cancelled {
@@ -266,32 +266,35 @@ impl<S: WorkerSupply> Worker<S> {
         if let Err(ending) = self.sync_marks().await {
             return ending;
         }
-        // An actuator test that had begun is never run again (design 5.1, 5.5, ADR-576): an
-        // output may still be under the tester's control. Only the journal's own verdict, which
-        // says the run had ended, stands in its place.
-        if named.kind == JobKind::ActuatorTest
-            && probe.begun
-            && !matches!(probe.standing, Some(JournalStanding::Decided(_)))
-        {
-            let reason = match &probe.standing {
+        // An actuator test that had begun is never run again (design 5.1, 5.5, ADR-576). One
+        // whose journal holds something runs only the cleanup (ADR-605 item 8), and one that
+        // holds nothing ends without touching the vehicle (ADR-606). The journal's own verdict,
+        // which says the run had ended, stands in its place, and a journal that cannot be read
+        // may hide what is held.
+        if named.kind == JobKind::ActuatorTest && probe.begun {
+            match &probe.standing {
+                Some(JournalStanding::Decided(_) | JournalStanding::CleanUp) => {}
                 Some(JournalStanding::OnSite { reason, .. }) => {
-                    Some(job_report::on_site_text(reason))
+                    tracing::warn!(
+                        reason = job_report::on_site_text(reason),
+                        "an interrupted actuator test is not run again"
+                    );
+                    return Ending::state(job_report::actuator_test_interrupted());
                 }
-                _ => None,
-            };
-            tracing::warn!(reason, "an interrupted actuator test is not run again");
-            return Ending::state(job_report::actuator_test_interrupted());
+                _ => {
+                    tracing::warn!(
+                        "an interrupted actuator test that held nothing is not run again"
+                    );
+                    return Ending::state(job_report::actuator_test_held_nothing());
+                }
+            }
         }
         if !OperatorPolicy::of_preset(&trust.preset).allows(&named.operator_id, &trust.owner_id) {
             tracing::warn!("a held job's operator is not allowed any more");
             return refusal(&probe, FailureCode::OperatorNotAllowed);
         }
-        if let Some(state) = probe
-            .standing
-            .as_ref()
-            .and_then(JournalStanding::settled_state)
-        {
-            return Ending::state(state);
+        if let Some(ending) = probe.standing.as_ref().and_then(settled_ending) {
+            return ending;
         }
         // Where the program is still to say something of a begun journal, the deadline is judged
         // once it has (`refine`).
@@ -568,6 +571,26 @@ impl<S: WorkerSupply> Worker<S> {
     }
 }
 
+/// The end of a job whose standing is its end on its own, with the result of a completed run
+/// (ADR-606).
+fn settled_ending(standing: &JournalStanding) -> Option<Ending> {
+    let state = standing.settled_state()?;
+    let result = match standing {
+        JournalStanding::Decided(JournalVerdict::Completed { vm_state }) => {
+            postcard::from_bytes(vm_state)
+                .map_err(|error| error.to_string())
+                .and_then(|state| vm_state_json(&state).map_err(|error| error.to_string()))
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "the job's result cannot be written; none is enqueued");
+                })
+                .ok()
+                .map(String::into_bytes)
+        }
+        _ => None,
+    };
+    Some(Ending::Ended { state, result })
+}
+
 /// A refusal at the dequeue, ended by the journal's standing (ADR-513 item 7).
 fn refusal(probe: &Probe, code: FailureCode) -> Ending {
     Ending::state(ended_by_standing(
@@ -602,10 +625,5 @@ pub(super) fn read_probe(dir: &std::path::Path, key: &JobKey) -> Result<Probe, s
         baseline: state.map(|state| state.resume_total()),
         standing: JournalStanding::without_program(journal.as_ref()),
         in_section: (!state.is_some_and(restart::holds_completed_state)).then_some(false),
-        open_controls: match &journal {
-            Ok(state) => Some(state.open_controls().len()),
-            Err(JournalError::NotFound) => Some(0),
-            Err(_) => None,
-        },
     })
 }

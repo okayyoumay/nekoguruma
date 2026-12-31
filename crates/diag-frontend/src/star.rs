@@ -23,7 +23,8 @@ use serde::Serialize;
 
 use crate::profile::Profile;
 use diag_ir::{
-    IdentitySources, PLAIN_PROCEDURE_STAGE, PreconditionKind, Preconditions, RecoveryTiming,
+    CONTROL_CLEANUP_STAGE, IdentitySources, PLAIN_PROCEDURE_STAGE, PreconditionKind, Preconditions,
+    RecoveryTiming,
 };
 use starlark_syntax::codemap::Span;
 use starlark_syntax::lexer::TokenInt;
@@ -2372,12 +2373,12 @@ impl Checker<'_> {
                             else {
                                 continue 'comments;
                             };
-                            if id == PLAIN_PROCEDURE_STAGE {
+                            if matches!(id, PLAIN_PROCEDURE_STAGE | CONTROL_CLEANUP_STAGE) {
                                 self.error(
                                     StarCode::ArgumentOutOfRange,
                                     span,
                                     format!(
-                                        "session {id} is the reserved id of a plain procedure \
+                                        "session {id} is an id the agent reserves \
                                          (4.9)"
                                     ),
                                 );

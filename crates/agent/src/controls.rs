@@ -8,7 +8,8 @@
 //!
 //! [`return_expired`] sends the returnControlToECU of a control held past its time limit, and
 //! [`clean_up`] the returnControlToECU or stopRoutine of every entry left when the run is over,
-//! before the job's link closes.
+//! before the job's link closes. A restart of a job that holds entries runs [`clean_up`] alone,
+//! sending each request once (ADR-606).
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -603,7 +604,8 @@ fn record_given_back<H: ProcedurePosition, S: Store>(
 /// VIN to compare, nothing is sent after a lost path. The cleanup reopens up to the run's
 /// reopen limit (`max_link_reopens`), counted for the cleanup on its own. Without a link to
 /// the job's vehicle, what is left stays held, recorded as not sent. Entries that stay in the
-/// registry were not given back.
+/// registry were not given back. With `resend_after_loss` false, a request whose path was lost
+/// is not sent again on the new link; the entries after it still are.
 pub(crate) fn clean_up<H, S>(
     program: &Program,
     host: &mut H,
@@ -611,6 +613,7 @@ pub(crate) fn clean_up<H, S>(
     mut journal: Option<&mut JobJournal<S>>,
     identity: Option<&Identity>,
     lost_path: bool,
+    resend_after_loss: bool,
 ) where
     H: DiagHost<Error = HostError> + RuntimeInputs + ProcedurePosition + Declarations,
     S: Store,
@@ -648,6 +651,7 @@ pub(crate) fn clean_up<H, S>(
                 &request,
                 &mut reopens,
                 &mut reachable,
+                resend_after_loss,
             )
         } else {
             None
@@ -664,7 +668,8 @@ pub(crate) fn clean_up<H, S>(
 }
 
 /// Sends one cleanup request, repeating it while it gets no answer and going on a new link when
-/// the path is lost. `None` when no link could be had, so nothing more can be sent.
+/// the path is lost (again only where `resend_after_loss`). `None` when no link could be had, so
+/// nothing more can be sent.
 #[expect(
     clippy::too_many_arguments,
     reason = "the cleanup's whole context, split only by what the caller owns"
@@ -678,6 +683,7 @@ fn send<H>(
     request: &[u8],
     reopens: &mut u8,
     reachable: &mut bool,
+    resend_after_loss: bool,
 ) -> Option<Result<Vec<u8>, HostError>>
 where
     H: DiagHost<Error = HostError> + RuntimeInputs + ProcedurePosition,
@@ -691,6 +697,9 @@ where
         host.path_lost();
         if !restore(program, host, limits, identity, reopens) {
             *reachable = false;
+            return Some(response);
+        }
+        if !resend_after_loss {
             return Some(response);
         }
     }

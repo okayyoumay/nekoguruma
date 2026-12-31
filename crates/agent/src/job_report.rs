@@ -217,6 +217,12 @@ pub fn outcome<T>(
         detail: detail(error),
         procedure_code: None,
     };
+    // Outputs or routines that could not be given back end the job on site, whatever else the run
+    // ended in, a verdict the journal holds included (ADR-605 item 6).
+    if let JobError::OnSiteInterventionRequired(reason @ OnSiteReason::ControlsNotReturned) = error
+    {
+        return JobOutcome::Terminal(on_site(reason));
+    }
     // Another run owns the journal: that run reports the job.
     if matches!(
         error,
@@ -244,7 +250,7 @@ pub fn outcome<T>(
         JobError::IdentityMismatch { identity } => {
             return JobOutcome::Terminal(identity_mismatch(*identity));
         }
-        JobError::StepLimit(_) => {
+        JobError::StepLimit(_) | JobError::ControlRefused { .. } => {
             return JobOutcome::Terminal(failed(FailureCode::ProcedureError));
         }
         // The runner journals a stop its run made, so the standing is then `Decided`; a VM error
@@ -322,6 +328,7 @@ pub fn outcome<T>(
         JobError::ProcedureFailed { .. }
         | JobError::IdentityMismatch { .. }
         | JobError::StepLimit(_)
+        | JobError::ControlRefused { .. }
         | JobError::Vm { .. }
         | JobError::OnSiteInterventionRequired(_) => unreachable!("decided before the standing"),
     })
@@ -381,6 +388,16 @@ pub fn actuator_test_interrupted() -> JobState {
     JobState::NeedsOnSiteRecovery {
         detail: "an actuator test was interrupted; outputs may still be under tester control"
             .to_owned(),
+    }
+}
+
+/// How an actuator test ends that was interrupted in a way of its own (a lost path, a host error
+/// or a panic) after it gave everything it held back (ADR-605 item 6).
+pub fn interrupted_outputs_returned() -> JobState {
+    JobState::Failed {
+        code: FailureCode::InterruptedOutputsReturned,
+        detail: "an actuator test was interrupted; the outputs it held were returned".to_owned(),
+        procedure_code: None,
     }
 }
 
@@ -458,6 +475,7 @@ pub(crate) fn repeats_on_every_resume(error: &JobError) -> bool {
         | JobError::CommLogMismatch
         | JobError::NoCommLogDir
         | JobError::CurrentThreadRuntime
+        | JobError::ControlRefused { .. }
         | JobError::GuardsMissing => true,
         // The link's configuration is not the document's, or names an unknown or clashing
         // parameter: the same on every resume. `Setup` is not here: it also carries what the
@@ -563,6 +581,7 @@ pub(crate) fn on_site_text(reason: &OnSiteReason) -> String {
         OnSiteReason::IntendedVersionDiffers => "IntendedVersionDiffers".to_owned(),
         OnSiteReason::ArtifactDiffers => "ArtifactDiffers".to_owned(),
         OnSiteReason::JobContentDiffers => "JobContentDiffers".to_owned(),
+        OnSiteReason::ControlsNotReturned => "ControlsNotReturned".to_owned(),
         #[cfg(test)]
         OnSiteReason::StoppedBeforeErase { flash_session, .. } => {
             format!("StoppedBeforeErase: flash session {flash_session}")

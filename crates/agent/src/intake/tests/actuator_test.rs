@@ -1,5 +1,5 @@
 //! The job's kind against its program's actuator-test mark, and an actuator test interrupted
-//! after it began (ADR-576).
+//! after it began (ADR-576, ADR-605).
 
 use super::cancel::intake_over;
 use super::on_site::{actuator_test, recorded};
@@ -215,24 +215,57 @@ fn host_error() -> JobError {
     }
 }
 
-/// A begun actuator test whose run fails for another reason than its own verdict ends as a
-/// restart would end it; a job of another kind keeps the failure.
+/// A begun actuator test whose run fails for another reason than its own verdict, and whose
+/// cleanup gave everything back (the run's result would say so otherwise), ends as failed with a
+/// code of its own; a job of another kind keeps the failure.
 #[tokio::test(start_paused = true)]
-async fn a_live_actuator_test_that_is_interrupted_ends_on_site() {
+async fn a_live_actuator_test_that_is_interrupted_ends_failed_with_its_outputs_returned() {
     let link_error = JobError::Link(HostError::EventStreamEnded);
-    for error in [Some(host_error()), Some(link_error), None] {
-        let (state, code, detail) = live_end(true, error, JournalStanding::Clean, false).await;
-        assert_eq!((state.as_str(), code), ("needsOnSiteRecovery", None));
-        assert!(
-            detail.contains("outputs may still be under tester control"),
-            "{detail}"
+    for error in [host_error(), link_error, JobError::Panicked] {
+        let (state, code, detail) =
+            live_end(true, Some(error), JournalStanding::Clean, false).await;
+        assert_eq!(
+            (state.as_str(), code.as_deref()),
+            ("failed", Some("interruptedOutputsReturned"))
         );
+        assert!(detail.contains("were returned"), "{detail}");
     }
+    // A run task that panicked leaves no word of the cleanup.
+    let (state, code, detail) = live_end(true, None, JournalStanding::Clean, false).await;
+    assert_eq!((state.as_str(), code), ("needsOnSiteRecovery", None));
+    assert!(
+        detail.contains("outputs may still be under tester control"),
+        "{detail}"
+    );
     let (state, code, _) = live_end(false, Some(host_error()), JournalStanding::Clean, false).await;
     assert_eq!(
         (state.as_str(), code.as_deref()),
         ("failed", Some("exchangeFailed"))
     );
+}
+
+/// What could not be given back ends the job on site, whatever the run would have ended in: an
+/// operator's cancel, and a procedure's verdict that the journal holds, included.
+#[tokio::test(start_paused = true)]
+async fn a_control_that_was_not_returned_ends_the_job_on_site() {
+    let verdict = || {
+        JournalStanding::Decided(JournalVerdict::Failed {
+            code: "E01".to_owned(),
+            detail: "the procedure said so".to_owned(),
+        })
+    };
+    for actuator in [true, false] {
+        for (standing, cancel) in [
+            (JournalStanding::Clean, false),
+            (JournalStanding::Clean, true),
+            (verdict(), false),
+        ] {
+            let error = JobError::OnSiteInterventionRequired(OnSiteReason::ControlsNotReturned);
+            let (state, code, detail) = live_end(actuator, Some(error), standing, cancel).await;
+            assert_eq!((state.as_str(), code), ("needsOnSiteRecovery", None));
+            assert!(detail.contains("ControlsNotReturned"), "{detail}");
+        }
+    }
 }
 
 /// The procedure's own failure, and an operator's cancel taken at an interruptible point, keep
@@ -263,67 +296,45 @@ async fn a_live_actuator_test_keeps_its_own_verdict_and_a_cancel() {
     assert_eq!(state, "cancelled");
 }
 
-/// A run the channel started that ends open is queued again, and that dequeue ends it on site
-/// with nothing sent. (The rig has no worker, so the run is a fake one under `supervise`.)
+/// A run that would leave the job open to be resumed ends an actuator test at once instead: it
+/// is never run again, and what it held was given back.
 #[tokio::test(start_paused = true)]
-async fn an_actuator_test_left_open_ends_on_site_when_it_is_queued_again() {
-    let rig = Rig::new();
-    rig.objects.has(&actuator_document());
-    let spec = actuator_test(1);
-    let verified =
-        instruction::open(&spec.seal(&rig.signer), &rig.signer.public_key(), AGENT_ID).unwrap();
-    rig.ledger
-        .record(&job_id(1), 1, verified.envelope())
-        .unwrap();
-    let (worker, _stop) = rig.worker();
-    let key = key_of(1, 1);
-    let (mut watched, _lock, _job, first_step) = watch_of(&worker, &key, 600);
-    watched.actuator_test = true;
-    // What the run had journaled when its failure left the job open.
-    let state = diag_ir::Vm::new(&program(vec![Op::PushI64(1)])).state;
-    let state = postcard::to_allocvec(&state).unwrap();
-    let mut journal = Journal::create(
-        &rig.journal,
-        &key,
-        None,
-        None,
-        None,
-        &JobContent::Document([7; 32]),
-    )
-    .unwrap();
-    journal.commit_run_start(at(0, 0), &state).unwrap();
-    drop(journal);
-    let ending = worker
-        .supervise(
-            &key,
-            async move {
-                assert_eq!(first_step(), Begin::Go);
-                Ok(ShellRun::<()> {
-                    result: Err(host_error()),
-                    comm_log: CommLogStatus::None,
-                    worker_end: WorkerEnd::Exited,
-                })
-            },
-            watched,
-            &RunMode::first(0),
-            || JournalStanding::Resumable {
-                reached_flash_plan: false,
-            },
-            |(): &()| Ok(String::new()),
-        )
-        .await;
-    assert!(matches!(ending, Ending::Open), "{ending:?}");
-    worker.settle(&key, ending, || held_of(&verified)).await;
-    tokio::time::sleep(Duration::from_secs(61)).await;
-    let entry = worker.queue.lock().ready.pop_front().expect("queued again");
-    worker.serve(entry, &key).await;
-    assert_eq!(
-        rig.events(1).await,
-        vec![
-            super::state("running", None),
-            super::state("needsOnSiteRecovery", None)
-        ]
-    );
-    assert!(rig.last_detail(1).await.contains("tester control"));
-    rig.assert_nothing_started();
+async fn an_actuator_test_left_open_ends_at_once() {
+    for (actuator, ended) in [(true, true), (false, false)] {
+        let rig = Rig::new();
+        let (worker, _stop) = rig.worker();
+        let key = key_of(1, 1);
+        let (mut watched, _lock, _job, first_step) = watch_of(&worker, &key, 600);
+        watched.actuator_test = actuator;
+        let ending = worker
+            .supervise(
+                &key,
+                async move {
+                    assert_eq!(first_step(), Begin::Go);
+                    Ok(ShellRun::<()> {
+                        result: Err(host_error()),
+                        comm_log: CommLogStatus::None,
+                        worker_end: WorkerEnd::Exited,
+                    })
+                },
+                watched,
+                &RunMode::first(0),
+                || JournalStanding::Resumable {
+                    reached_flash_plan: false,
+                },
+                |(): &()| Ok(String::new()),
+            )
+            .await;
+        assert_eq!(!matches!(ending, Ending::Open), ended, "{ending:?}");
+        if ended {
+            worker.finish(&key, ending).await;
+            assert_eq!(
+                rig.events(1).await.pop().expect("the job ended"),
+                (
+                    "failed".to_owned(),
+                    Some("interruptedOutputsReturned".to_owned())
+                )
+            );
+        }
+    }
 }

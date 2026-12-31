@@ -51,6 +51,8 @@ pub(crate) enum Origin {
     RestartCheck,
     /// A restart's ECUReset (8.2.5).
     Teardown,
+    /// A returnControlToECU or stopRoutine the run's cleanup sends (8.2.5, ADR-605).
+    Cleanup,
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "no producer gives this origin yet")

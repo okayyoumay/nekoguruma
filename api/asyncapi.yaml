@@ -499,7 +499,7 @@ components:
                   libraryLoadFailed, unsupportedAbi, runtime32BitMissing, cpuOrKernelNo32Bit,
                   gatewayAuthExpired, ticketExpired, procedure, procedureError, jobRefused, linkNotOpened,
                   exchangeFailed, internal, instructionRejected, instructionKeyRetired, operatorNotAllowed,
-                  instructionNoLongerVerifies, notHeldByAgent and other.
+                  instructionNoLongerVerifies, notHeldByAgent, interruptedOutputsReturned and other.
                   instructionRejected and instructionKeyRetired are the server's, for a job it ends before
                   the agent runs it: the first when the agent refused the delivered command (the detail is the
                   agent's coarse reason), the second when the job's instruction was signed by a key that is
@@ -512,6 +512,8 @@ components:
                   allowed any more (ADR-513). instructionNoLongerVerifies is an agent's code, for a job the agent
                   holds whose recorded instruction no longer verifies, with no detail (ADR-513); the agent sends
                   it from a restart, and the server keeps it as it keeps the agent's other codes.
+                  interruptedOutputsReturned is the agent's: an actuator test was interrupted by a lost path,
+                  a host error or a panic, and every IO control and routine it held was given back (5.6).
                   notHeldByAgent is the server's, for a read-only job whose delivery the agent had
                   acknowledged and that its reconcile no longer named (ADR-520 item 4); an agent does
                   not send it, and one that does gets other. Only internal asserts a fault of the diagnostic system

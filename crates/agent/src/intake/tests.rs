@@ -574,6 +574,7 @@ impl Rig {
         let stop = Stop(stop_rx);
         let approvals = Approvals::new(&parts, Arc::clone(&queue), stop.clone());
         let worker = Worker {
+            cleanup: Default::default(),
             parts,
             queue,
             approvals,
@@ -2486,3 +2487,36 @@ mod actuator_test;
 mod cancel;
 mod listener;
 mod on_site;
+
+/// A run that is giving back what it holds is not dropped at the stop's bound, only once its
+/// cleanup's own deadline and the bound after it have passed.
+#[tokio::test(start_paused = true)]
+async fn a_stop_waits_for_a_cleanup_to_its_deadline() {
+    let rig = Rig::new();
+    let (worker, stop) = rig.worker();
+    let key = JobKey {
+        job_id: JobId(job_id(1)),
+        generation: 1,
+    };
+    stop.send_replace(true);
+    worker.cleanup.begin(RUN_STOP_BOUND * 3);
+    let (watched, ..) = watch_of(&worker, &key, 600);
+    let run = async {
+        tokio::time::sleep(RUN_STOP_BOUND * 2).await;
+        Ok(ShellRun {
+            result: Ok(()),
+            comm_log: CommLogStatus::None,
+            worker_end: WorkerEnd::Exited,
+        })
+    };
+    let ending = supervise_unit(&worker, &key, watched, run).await;
+    assert!(matches!(ending, Ending::Ended { .. }), "{ending:?}");
+
+    let begun = Instant::now();
+    let (watched, ..) = watch_of(&worker, &key, 600);
+    let ending = supervise_unit(&worker, &key, watched, std::future::pending()).await;
+    assert!(matches!(ending, Ending::Open));
+    // The first cleanup's deadline is one bound past the first run's end.
+    assert!(begun.elapsed() <= RUN_STOP_BOUND * 3 + Duration::from_secs(1));
+    assert!(begun.elapsed() >= RUN_STOP_BOUND * 2);
+}

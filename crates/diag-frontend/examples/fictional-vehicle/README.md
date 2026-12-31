@@ -248,6 +248,14 @@ Control returns to the engine controller:
 
 A running `0210` also ends when the engine controller returns to the default session.
 
+The definition lists the negative responses that show an item or a routine is no longer held, which
+the agent's cleanup reads (design 8.2.5): for each IO control item, `0x7F`
+(serviceNotSupportedInActiveSession) to returnControlToECU, since outside the extended session the
+engine controller has no IO control and holds none; for `purgeValveTest`, `0x24`
+(requestSequenceError) to stopRoutine, which the engine controller answers when the routine is not
+running, such as after its 5 s run time. A stopRoutine outside the extended session is answered
+`0x31` (requestOutOfRange), which is not listed, since it does not show that the routine ended.
+
 | DTC | Meaning |
 |---|---|
 | `P0117-00` | Coolant temperature sensor signal below its range |
@@ -554,10 +562,11 @@ variants); the gateway's authentication (section 5) is a prerequisite it does no
    (section 6.3).
 
 Step 3 and step 4 are each one `# @section uninterruptible` function, so a cancel is held until
-control is returned and until the routine is over. A crash of the agent or the worker, or a lost
-answer, inside either section ends the job without returning control or stopping the routine: the
-engine controller's own conditions (section 6.3) then end the control, and the agent neither
-returns it nor enforces the time limit. Outside them a job can be resumed (design 5.1, ADR-513).
+control is returned and until the routine is over. However the run ends, the agent gives back the
+control and stops the routine that are still held before it closes the link (design 8.2.5). A crash
+of the agent or the worker inside either section ends the job without returning control or stopping
+the routine: the engine controller's own conditions (section 6.3) then end the control. The agent
+does not enforce the time limit. Outside the sections a job can be resumed (design 5.1, ADR-513).
 
 `crates/diag-frontend/tests/fictional_vehicle.rs` converts it for both variants, dry-runs the
 successful path and each failure, and runs its requests against `sim-ecu`.

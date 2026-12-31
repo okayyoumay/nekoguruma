@@ -174,6 +174,10 @@ pub enum RunStop {
     StepLimit,
     /// The VM refused the instruction at the stop.
     Vm(VmError),
+    /// The request at the stop would take control of `did` and is none of the variant's
+    /// services, or does not fit the parameters of the service it looks like, so it was not sent
+    /// (ADR-605 item 2). Appended last: the variant index is part of the encoding.
+    ControlRefused { did: u16 },
 }
 
 /// A run's stop, as journaled (ADR-288).
@@ -559,8 +563,14 @@ pub struct JournalState {
     run_started: bool,
     /// Read through [`JournalState::open_controls`]. Kept apart from `facts`, so the summary sent
     /// for handover carries none.
-    open_controls: Vec<OpenControl>,
+    open_controls: OpenControls,
 }
+
+/// The IO controls and routines held, in the order they were first started, as the control
+/// records fold into them (ADR-605 items 2 and 3). The journal's state keeps one, and the runner
+/// keeps one for the run it is making, which a job without a journal has too.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenControls(Vec<OpenControl>);
 
 /// What a job holds until it gives it back (ADR-605 item 2). Its variant order is part of the
 /// journal format.
@@ -992,7 +1002,7 @@ impl Journal<FileStore> {
                 records,
                 job_content: Some(*content),
                 run_started: false,
-                open_controls: Vec::new(),
+                open_controls: OpenControls::default(),
             },
             poisoned: false,
         })
@@ -1079,7 +1089,7 @@ impl<S: Store> Journal<S> {
                 records: 0,
                 job_content: None,
                 run_started: false,
-                open_controls: Vec::new(),
+                open_controls: OpenControls::default(),
             },
             poisoned: false,
         }
@@ -1362,148 +1372,21 @@ impl JournalState {
     /// items 2 and 3), in the order they were first started; the cleanup goes through them from
     /// the last to the first. A later start of an open item does not move it.
     pub fn open_controls(&self) -> &[OpenControl] {
-        &self.open_controls
-    }
-
-    fn open_control(&self, target: u8, item: ControlItem) -> Option<usize> {
-        self.open_controls
-            .iter()
-            .position(|open| open.target == target && open.item == item)
+        self.open_controls.entries()
     }
 
     /// Whether a control record fits the open items. Other records always do.
     fn check_control(&self, record: &Record) -> Result<(), &'static str> {
         match record {
-            Record::ControlStarted(start) => {
-                if usize::from(start.target) >= diag_ir::MAX_TARGETS {
-                    return Err("a control's target is beyond the targets a program may list");
-                }
-                if !gives_back(start.item, &start.request) {
-                    return Err("a control's request does not give its item back");
-                }
-                if start
-                    .mask
-                    .as_ref()
-                    .is_some_and(|mask| mask.iter().all(|&byte| byte == 0))
-                {
-                    return Err("a control's mask takes no bit");
-                }
-                if start.mask.is_some() && matches!(start.item, ControlItem::Routine { .. }) {
-                    return Err("a routine has no mask");
-                }
-                if let Some(index) = self.open_control(start.target, start.item)
-                    && self.open_controls[index].mask.as_ref().map(Vec::len)
-                        != start.mask.as_ref().map(Vec::len)
-                {
-                    return Err("a control's mask does not have the width it had");
-                }
-            }
+            Record::ControlStarted(start) => self.open_controls.check_start(start),
             Record::ControlSettled {
                 target,
                 item,
                 outcome,
-            } => {
-                let index = self
-                    .open_control(*target, *item)
-                    .ok_or("a control that is not open cannot be settled")?;
-                if let ControlOutcome::Settled {
-                    mask: Some(bits), ..
-                } = outcome
-                    && self.open_controls[index].mask.as_ref().map(Vec::len) != Some(bits.len())
-                {
-                    return Err("the settled mask does not have the control's width");
-                }
-                if let ControlOutcome::Settled {
-                    by: SettledBy::NotTaken,
-                    mask,
-                } = outcome
-                {
-                    if mask.is_some() {
-                        return Err("a start that was not taken is undone without a mask");
-                    }
-                    if self.open_controls[index].undo.is_none() {
-                        return Err("the control has no start that could be not taken");
-                    }
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// Folds a start that [`Self::check_control`] accepted.
-    fn control_started(&mut self, start: ControlStart) {
-        match self.open_control(start.target, start.item) {
-            Some(index) => {
-                let open = &mut self.open_controls[index];
-                open.undo = Some(Undo::Restore {
-                    request: std::mem::replace(&mut open.request, start.request),
-                    // A snapshot: the union below changes the mask in place.
-                    mask: open.mask.clone(),
-                    not_returned: open.not_returned.take(),
-                });
-                if let (Some(held), Some(taken)) = (&mut open.mask, &start.mask) {
-                    for (held, taken) in held.iter_mut().zip(taken) {
-                        *held |= taken;
-                    }
-                }
-            }
-            None => self.open_controls.push(OpenControl {
-                target: start.target,
-                item: start.item,
-                request: start.request,
-                mask: start.mask,
-                not_returned: None,
-                undo: Some(Undo::Remove),
-            }),
+            } => self.open_controls.check_settle(*target, *item, outcome),
+            _ => Ok(()),
         }
     }
-
-    /// Folds an outcome that [`Self::check_control`] accepted.
-    fn control_settled(&mut self, target: u8, item: ControlItem, outcome: &ControlOutcome) {
-        let Some(index) = self.open_control(target, item) else {
-            return;
-        };
-        let open = &mut self.open_controls[index];
-        let undo = open.undo.take();
-        match outcome {
-            ControlOutcome::Settled {
-                by: SettledBy::NotTaken,
-                ..
-            } => match undo {
-                Some(Undo::Restore {
-                    request,
-                    mask,
-                    not_returned,
-                }) => {
-                    open.request = request;
-                    open.mask = mask;
-                    open.not_returned = not_returned;
-                }
-                // `check_control` refuses the outcome without a start to undo.
-                Some(Undo::Remove) | None => {
-                    self.open_controls.remove(index);
-                }
-            },
-            ControlOutcome::NotReturned(why) => open.not_returned = Some(*why),
-            ControlOutcome::Settled { mask: None, .. } => {
-                self.open_controls.remove(index);
-            }
-            ControlOutcome::Settled {
-                mask: Some(bits), ..
-            } => {
-                if let Some(held) = &mut open.mask {
-                    for (held, bit) in held.iter_mut().zip(bits) {
-                        *held &= !bit;
-                    }
-                    if held.iter().all(|&byte| byte == 0) {
-                        self.open_controls.remove(index);
-                    }
-                }
-            }
-        }
-    }
-
     /// Whether `record` keeps the checkpoints in order: a checkpoint is not behind the latest
     /// state record (a run start, a step with a state, or a checkpoint). A checkpoint and the
     /// run start or checkpoint before it can share a step count, so the relation is not strict.
@@ -1543,12 +1426,12 @@ impl JournalState {
             }
             Record::Checkpoint { at, vm_state } => self.completed(at, vm_state),
             Record::JobContent(content) => self.job_content = Some(content),
-            Record::ControlStarted(start) => self.control_started(start),
+            Record::ControlStarted(start) => self.open_controls.start(start),
             Record::ControlSettled {
                 target,
                 item,
                 outcome,
-            } => self.control_settled(target, item, &outcome),
+            } => self.open_controls.settle(target, item, &outcome),
             _ => {}
         }
     }
@@ -1558,6 +1441,159 @@ impl JournalState {
         self.latest_checkpoint = Some((at, vm_state));
         self.latest_is_run_start = false;
         self.completed_before_run_start = None;
+    }
+}
+
+impl OpenControls {
+    /// The items held, in the order they were first started.
+    pub(crate) fn entries(&self) -> &[OpenControl] {
+        &self.0
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The item `item` of `target`, when it is held.
+    pub(crate) fn get(&self, target: u8, item: ControlItem) -> Option<&OpenControl> {
+        self.0.get(self.position(target, item)?)
+    }
+
+    fn position(&self, target: u8, item: ControlItem) -> Option<usize> {
+        self.0
+            .iter()
+            .position(|open| open.target == target && open.item == item)
+    }
+
+    /// Whether `start` fits the items held.
+    pub(crate) fn check_start(&self, start: &ControlStart) -> Result<(), &'static str> {
+        if usize::from(start.target) >= diag_ir::MAX_TARGETS {
+            return Err("a control's target is beyond the targets a program may list");
+        }
+        if !gives_back(start.item, &start.request) {
+            return Err("a control's request does not give its item back");
+        }
+        if start
+            .mask
+            .as_ref()
+            .is_some_and(|mask| mask.iter().all(|&byte| byte == 0))
+        {
+            return Err("a control's mask takes no bit");
+        }
+        if start.mask.is_some() && matches!(start.item, ControlItem::Routine { .. }) {
+            return Err("a routine has no mask");
+        }
+        if let Some(open) = self.get(start.target, start.item)
+            && open.mask.as_ref().map(Vec::len) != start.mask.as_ref().map(Vec::len)
+        {
+            return Err("a control's mask does not have the width it had");
+        }
+        Ok(())
+    }
+
+    /// Whether `outcome` fits the item it is of.
+    pub(crate) fn check_settle(
+        &self,
+        target: u8,
+        item: ControlItem,
+        outcome: &ControlOutcome,
+    ) -> Result<(), &'static str> {
+        let open = self
+            .get(target, item)
+            .ok_or("a control that is not open cannot be settled")?;
+        if let ControlOutcome::Settled {
+            mask: Some(bits), ..
+        } = outcome
+            && open.mask.as_ref().map(Vec::len) != Some(bits.len())
+        {
+            return Err("the settled mask does not have the control's width");
+        }
+        if let ControlOutcome::Settled {
+            by: SettledBy::NotTaken,
+            mask,
+        } = outcome
+        {
+            if mask.is_some() {
+                return Err("a start that was not taken is undone without a mask");
+            }
+            if open.undo.is_none() {
+                return Err("the control has no start that could be not taken");
+            }
+        }
+        Ok(())
+    }
+
+    /// Folds a start that [`Self::check_start`] accepted.
+    pub(crate) fn start(&mut self, start: ControlStart) {
+        match self.position(start.target, start.item) {
+            Some(index) => {
+                let open = &mut self.0[index];
+                open.undo = Some(Undo::Restore {
+                    request: std::mem::replace(&mut open.request, start.request),
+                    // A snapshot: the union below changes the mask in place.
+                    mask: open.mask.clone(),
+                    not_returned: open.not_returned.take(),
+                });
+                if let (Some(held), Some(taken)) = (&mut open.mask, &start.mask) {
+                    for (held, taken) in held.iter_mut().zip(taken) {
+                        *held |= taken;
+                    }
+                }
+            }
+            None => self.0.push(OpenControl {
+                target: start.target,
+                item: start.item,
+                request: start.request,
+                mask: start.mask,
+                not_returned: None,
+                undo: Some(Undo::Remove),
+            }),
+        }
+    }
+
+    /// Folds an outcome that [`Self::check_settle`] accepted.
+    pub(crate) fn settle(&mut self, target: u8, item: ControlItem, outcome: &ControlOutcome) {
+        let Some(index) = self.position(target, item) else {
+            return;
+        };
+        let open = &mut self.0[index];
+        let undo = open.undo.take();
+        match outcome {
+            ControlOutcome::Settled {
+                by: SettledBy::NotTaken,
+                ..
+            } => match undo {
+                Some(Undo::Restore {
+                    request,
+                    mask,
+                    not_returned,
+                }) => {
+                    open.request = request;
+                    open.mask = mask;
+                    open.not_returned = not_returned;
+                }
+                // `check_settle` refuses the outcome without a start to undo.
+                Some(Undo::Remove) | None => {
+                    self.0.remove(index);
+                }
+            },
+            ControlOutcome::NotReturned(why) => open.not_returned = Some(*why),
+            ControlOutcome::Settled { mask: None, .. } => {
+                self.0.remove(index);
+            }
+            ControlOutcome::Settled {
+                mask: Some(bits), ..
+            } => {
+                if let Some(held) = &mut open.mask {
+                    for (held, bit) in held.iter_mut().zip(bits) {
+                        *held &= !bit;
+                    }
+                    if held.iter().all(|&byte| byte == 0) {
+                        self.0.remove(index);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1970,7 +2006,7 @@ fn load(bytes: &[u8], key: &JobKey) -> Result<Loaded, JournalError> {
         records: 0,
         job_content: None,
         run_started: false,
-        open_controls: Vec::new(),
+        open_controls: OpenControls::default(),
     };
     let entry_seq = |payload: &[u8]| postcard::from_bytes::<Entry>(payload).ok().map(|e| e.seq);
     let mut offset = next;
@@ -2524,7 +2560,7 @@ mod tests {
                 records: 0,
                 job_content: None,
                 run_started: false,
-                open_controls: Vec::new(),
+                open_controls: OpenControls::default(),
             };
             if let Some(vin) = target_vin {
                 let FrameRead::Ok { next: vin_end, .. } = read_frame(&bytes, header_end) else {
@@ -3283,7 +3319,7 @@ mod tests {
                 records: 0,
                 job_content: None,
                 run_started: false,
-                open_controls: Vec::new(),
+                open_controls: OpenControls::default(),
             },
             poisoned: false,
         };
@@ -4221,7 +4257,7 @@ mod tests {
                 records: 0,
                 job_content: None,
                 run_started: false,
-                open_controls: Vec::new(),
+                open_controls: OpenControls::default(),
             },
             poisoned: false,
         }

@@ -745,10 +745,16 @@ async fn run_opened(
         && !intake_ended
     {
         intake.stop();
-        if tokio::time::timeout(stop_bound, intake.stopped())
+        let mut ended = tokio::time::timeout(stop_bound, intake.stopped())
             .await
-            .is_err()
-        {
+            .is_ok();
+        // A run that is giving back what it holds is waited for (ADR-605).
+        if !ended && let Some(until) = intake.cleanup_until(stop_bound) {
+            ended = tokio::time::timeout_at(until, intake.stopped())
+                .await
+                .is_ok();
+        }
+        if !ended {
             tracing::warn!("the job intake did not stop in time; the agent exits without it");
         } else {
             tracing::info!("job intake stopped");

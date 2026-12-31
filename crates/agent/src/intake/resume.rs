@@ -106,6 +106,16 @@ pub(super) struct Probe {
     /// Whether the run was interrupted in a section that may not be interrupted, `None` when
     /// only the program can tell.
     pub(super) in_section: Option<bool>,
+    /// The IO controls and routines the journal shows as not settled (ADR-605 item 8), 0 when
+    /// there is no journal and `None`, unknown, when it cannot be read.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the cleanup after a restart (ADR-605 item 8) reads it"
+        )
+    )]
+    pub(super) open_controls: Option<usize>,
 }
 
 /// How a run starts: from a new journal or from the one that exists, which of the job's checks the
@@ -592,5 +602,10 @@ pub(super) fn read_probe(dir: &std::path::Path, key: &JobKey) -> Result<Probe, s
         baseline: state.map(|state| state.resume_total()),
         standing: JournalStanding::without_program(journal.as_ref()),
         in_section: (!state.is_some_and(restart::holds_completed_state)).then_some(false),
+        open_controls: match &journal {
+            Ok(state) => Some(state.open_controls().len()),
+            Err(JournalError::NotFound) => Some(0),
+            Err(_) => None,
+        },
     })
 }

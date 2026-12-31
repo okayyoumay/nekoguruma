@@ -2,7 +2,8 @@
 //!
 //! One append-only file per job and ownership generation records what a write job has done:
 //! the completed steps, the last confirmed block, the ECU identity, the per-stage resume counts
-//! and the write-ahead intent markers. Each commit appends one checksummed frame and syncs the
+//! the write-ahead intent markers, and the IO controls and routines the job has to give back
+//! (ADR-605). Each commit appends one checksummed frame and syncs the
 //! file before it returns, so a crash or a power loss leaves every commit that returned `Ok`
 //! readable. Reading the file back folds the records into [`RecoveryFacts`], which a handover's
 //! checkpoint summary carries unchanged.
@@ -140,13 +141,14 @@ pub struct RecoveryFacts {
     /// journal written before that decision.
     pub artifact_sha256: Option<[u8; 32]>,
     /// The procedure ended itself as failed (`Op::Fail`, ADR-280). Terminal: no record follows
-    /// it, and a restart does not resume the job.
+    /// it except the control records, and a restart does not resume the job.
     pub procedure_failed: Option<ProcedureFailure>,
     /// The restart ended itself on an identity check that failed (ADR-286). Terminal like
-    /// `procedure_failed`: no record follows it, and a restart does not resume the job.
+    /// `procedure_failed`: only control records follow it, and a restart does not resume the job.
     pub identity_mismatch: Option<IdentityKind>,
     /// A run stopped on the step limit or on an instruction the VM refused (ADR-288). Terminal
-    /// like `procedure_failed`: no record follows it, and a restart does not resume the job.
+    /// like `procedure_failed`: only control records follow it, and a restart does not resume
+    /// the job.
     pub run_stopped: Option<StoppedRun>,
     /// The first request journaled before a primitive outside the plans that is not safe to
     /// repeat (ADR-335 item 2). `None` when the job sent none.
@@ -236,6 +238,14 @@ impl RecoveryFacts {
     fn apply(&mut self, record: &Record) -> Result<(), &'static str> {
         let after_last_step =
             |at: &StepRef, facts: &Self| facts.last_step.is_none_or(|last| at.steps > last.steps);
+        // What the job holds changes no fact, and is given back also after the job's verdict
+        // (ADR-605 item 3). `JournalState::check_control` judges these records.
+        if matches!(
+            record,
+            Record::ControlStarted(_) | Record::ControlSettled { .. }
+        ) {
+            return Ok(());
+        }
         // A declared failure ends the job (ADR-280), and so does an identity abort (ADR-286).
         if self.procedure_failed.is_some() {
             return Err("no record follows a procedure failure");
@@ -275,6 +285,7 @@ impl RecoveryFacts {
                 }
                 self.artifact_sha256 = Some(*hash);
             }
+            Record::ControlStarted(_) | Record::ControlSettled { .. } => {}
             Record::JobContent(_) => {
                 // It changes no fact. Where it may appear, which also refuses a second one, is
                 // `creation_prefix_allowed`'s rule; `JournalState` holds the value.
@@ -529,7 +540,7 @@ pub struct JournalState {
     /// checkpoint and a step are at the step they completed, a run start at the step count it
     /// starts at.
     ///
-    /// Only `fold_vm_state` writes it in a way that keeps
+    /// Only `fold_record` writes it in a way that keeps
     /// [`JournalState::last_completed_state`] consistent.
     pub latest_checkpoint: Option<(StepRef, Vec<u8>)>,
     /// The state of the newest completed step (a checkpoint or a step with a state) while run
@@ -546,6 +557,111 @@ pub struct JournalState {
     pub job_content: Option<JobContent>,
     /// The journal holds a run start, which the hook that said Go precedes (ADR-513).
     run_started: bool,
+    /// Read through [`JournalState::open_controls`]. Kept apart from `facts`, so the summary sent
+    /// for handover carries none.
+    open_controls: Vec<OpenControl>,
+}
+
+/// What a job holds until it gives it back (ADR-605 item 2). Its variant order is part of the
+/// journal format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlItem {
+    /// Control of the outputs of a data identifier (InputOutputControlByIdentifier).
+    IoControl { did: u16 },
+    /// A started routine (RoutineControl).
+    Routine { rid: u16 },
+}
+
+/// A request that takes control or starts a routine, as it is journaled before it is sent
+/// (ADR-605 item 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlStart {
+    /// The target's index in `Program::targets`, 0 for a program that lists none.
+    pub target: u8,
+    pub item: ControlItem,
+    /// The request that gives the item back, from its SID on, without the control enable mask:
+    /// the returnControlToECU or stopRoutine request.
+    pub request: Vec<u8>,
+    /// The control enable mask bits this request takes, `None` for a routine and for an IO
+    /// control whose returnControlToECU takes no mask.
+    pub mask: Option<Vec<u8>>,
+}
+
+/// An IO control or routine that was started and is not settled, as
+/// [`JournalState::open_controls`] folds it from the records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenControl {
+    pub target: u8,
+    pub item: ControlItem,
+    /// [`ControlStart::request`] of the newest start.
+    pub request: Vec<u8>,
+    /// The bits taken and not settled: the union of the starts' masks less the settled bits.
+    pub mask: Option<Vec<u8>>,
+    /// Why the newest attempt to give it back failed; a later start clears it.
+    pub not_returned: Option<NotReturned>,
+    /// What [`SettledBy::NotTaken`] goes back to: set by a start, cleared by any outcome.
+    undo: Option<Undo>,
+}
+
+/// The item as it was before its newest start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Undo {
+    /// The start opened it.
+    Remove,
+    Restore {
+        request: Vec<u8>,
+        mask: Option<Vec<u8>>,
+        not_returned: Option<NotReturned>,
+    },
+}
+
+impl OpenControl {
+    /// The request that gives back everything still held: `request`, then the mask.
+    pub fn cleanup_request(&self) -> Vec<u8> {
+        let mask = self.mask.as_deref().unwrap_or_default();
+        [self.request.as_slice(), mask].concat()
+    }
+}
+
+/// What showed that an item, or some of its mask bits, is no longer held (ADR-605 items 4 and
+/// 7). The variant order is part of the journal format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SettledBy {
+    /// A positive answer to a returnControlToECU or stopRoutine, the procedure's or the
+    /// cleanup's.
+    Answer,
+    /// A negative answer with an NRC the item's definition lists.
+    ListedNrc(u8),
+    /// A positive answer to a change to the default session or to an ECUReset on the target.
+    SessionEnded,
+    /// The item's newest start was answered negatively or is known not to have been sent. It
+    /// undoes that start alone: what the item held before stays held. It takes no mask, and
+    /// is refused once another outcome of the item followed the start.
+    NotTaken,
+}
+
+/// Why an item could not be given back. The variant order is part of the journal format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotReturned {
+    /// A negative answer with an NRC that does not settle the item.
+    Nrc(u8),
+    /// The request was sent and no answer came.
+    NoAnswer,
+    /// The request was not sent: no link, or the vehicle did not pass its checks.
+    NotSent,
+}
+
+/// How an attempt on an open item ended. The variant order is part of the journal format.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlOutcome {
+    /// The item is given back. With a `mask`, only the bits it names are: the item stays open
+    /// while any other bit is held. Without one, the whole item is.
+    Settled {
+        by: SettledBy,
+        mask: Option<Vec<u8>>,
+    },
+    /// The item stays open.
+    NotReturned(NotReturned),
 }
 
 /// What a job was created with, as the journal binds it (ADR-485): the SHA-256 of the job
@@ -611,20 +727,20 @@ enum Record {
         at: StepRef,
         vm_state: Vec<u8>,
     },
-    /// The procedure ended itself as failed (ADR-280); the job's last record. Changes no fact
-    /// but `procedure_failed`.
+    /// The procedure ended itself as failed (ADR-280); the job's last record except the
+    /// control records. Changes no fact but `procedure_failed`.
     ProcedureFailed {
         at: StepRef,
         code: String,
         detail: String,
     },
-    /// The restart ended on a failed identity check (ADR-286); the job's last record. Changes no
-    /// fact but `identity_mismatch`.
+    /// The restart ended on a failed identity check (ADR-286); the job's last record except the
+    /// control records. Changes no fact but `identity_mismatch`.
     IdentityMismatch {
         identity: IdentityKind,
     },
     /// A run stopped on the step limit or on an instruction the VM refused (ADR-288); the job's
-    /// last record. Changes no fact but `run_stopped`.
+    /// last record except the control records. Changes no fact but `run_stopped`.
     RunStopped {
         at: StepRef,
         reason: RunStop,
@@ -655,6 +771,18 @@ enum Record {
     /// Changes no recovery fact: it folds into `JournalState::job_content`. Appended last: the
     /// variant index is part of the encoding.
     JobContent(JobContent),
+    /// Committed before a request that takes control or starts a routine is sent (ADR-605
+    /// item 3). Changes no recovery fact and may follow a terminal record: it folds into
+    /// `JournalState::open_controls`. Appended last: the variant index is part of the encoding.
+    ControlStarted(ControlStart),
+    /// The end of an attempt on an open item (ADR-605 item 3). Like `ControlStarted`, it changes
+    /// no recovery fact and may follow a terminal record. Appended last: the variant index is
+    /// part of the encoding.
+    ControlSettled {
+        target: u8,
+        item: ControlItem,
+        outcome: ControlOutcome,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -864,6 +992,7 @@ impl Journal<FileStore> {
                 records,
                 job_content: Some(*content),
                 run_started: false,
+                open_controls: Vec::new(),
             },
             poisoned: false,
         })
@@ -950,6 +1079,7 @@ impl<S: Store> Journal<S> {
                 records: 0,
                 job_content: None,
                 run_started: false,
+                open_controls: Vec::new(),
             },
             poisoned: false,
         }
@@ -1095,14 +1225,14 @@ impl<S: Store> Journal<S> {
         })
     }
 
-    /// Records that the restart ended on a failed `identity` check (ADR-286). Nothing can be
-    /// committed after it.
+    /// Records that the restart ended on a failed `identity` check (ADR-286). Only the control
+    /// records can be committed after it.
     pub fn commit_identity_mismatch(&mut self, identity: IdentityKind) -> Result<(), JournalError> {
         self.commit(Record::IdentityMismatch { identity })
     }
 
-    /// Records that a run stopped at `at` for `reason` (ADR-288). Nothing can be committed after
-    /// it.
+    /// Records that a run stopped at `at` for `reason` (ADR-288). Only the control records can be
+    /// committed after it.
     pub fn commit_run_stopped(&mut self, at: StepRef, reason: RunStop) -> Result<(), JournalError> {
         self.commit(Record::RunStopped { at, reason })
     }
@@ -1133,6 +1263,28 @@ impl<S: Store> Journal<S> {
         self.commit(Record::RequestNotSent { at })
     }
 
+    /// Records a request that takes control or starts a routine, before it is sent (ADR-605
+    /// item 3). Accepted also after a terminal record. A start of an item that is open adds its
+    /// mask bits to it.
+    pub fn commit_control_started(&mut self, start: ControlStart) -> Result<(), JournalError> {
+        self.commit(Record::ControlStarted(start))
+    }
+
+    /// Records how an attempt on an open item ended (ADR-605 item 3). Accepted also after a
+    /// terminal record.
+    pub fn commit_control_settled(
+        &mut self,
+        target: u8,
+        item: ControlItem,
+        outcome: ControlOutcome,
+    ) -> Result<(), JournalError> {
+        self.commit(Record::ControlSettled {
+            target,
+            item,
+            outcome,
+        })
+    }
+
     fn commit(&mut self, record: Record) -> Result<(), JournalError> {
         if self.poisoned {
             return Err(JournalError::Poisoned);
@@ -1141,6 +1293,9 @@ impl<S: Store> Journal<S> {
             .map_err(JournalError::Invariant)?;
         self.state
             .checkpoint_in_order(&record)
+            .map_err(JournalError::Invariant)?;
+        self.state
+            .check_control(&record)
             .map_err(JournalError::Invariant)?;
         let mut facts = self.state.facts.clone();
         facts.apply(&record).map_err(JournalError::Invariant)?;
@@ -1156,7 +1311,7 @@ impl<S: Store> Journal<S> {
             return Err(error.into());
         }
         self.state.facts = facts;
-        self.state.fold_vm_state(entry.record);
+        self.state.fold_record(entry.record);
         self.state.records += 1;
         Ok(())
     }
@@ -1203,6 +1358,152 @@ impl JournalState {
             || facts.first_request.is_some()
     }
 
+    /// The IO controls and routines that were started and are not fully settled (ADR-605
+    /// items 2 and 3), in the order they were first started; the cleanup goes through them from
+    /// the last to the first. A later start of an open item does not move it.
+    pub fn open_controls(&self) -> &[OpenControl] {
+        &self.open_controls
+    }
+
+    fn open_control(&self, target: u8, item: ControlItem) -> Option<usize> {
+        self.open_controls
+            .iter()
+            .position(|open| open.target == target && open.item == item)
+    }
+
+    /// Whether a control record fits the open items. Other records always do.
+    fn check_control(&self, record: &Record) -> Result<(), &'static str> {
+        match record {
+            Record::ControlStarted(start) => {
+                if usize::from(start.target) >= diag_ir::MAX_TARGETS {
+                    return Err("a control's target is beyond the targets a program may list");
+                }
+                if !gives_back(start.item, &start.request) {
+                    return Err("a control's request does not give its item back");
+                }
+                if start
+                    .mask
+                    .as_ref()
+                    .is_some_and(|mask| mask.iter().all(|&byte| byte == 0))
+                {
+                    return Err("a control's mask takes no bit");
+                }
+                if start.mask.is_some() && matches!(start.item, ControlItem::Routine { .. }) {
+                    return Err("a routine has no mask");
+                }
+                if let Some(index) = self.open_control(start.target, start.item)
+                    && self.open_controls[index].mask.as_ref().map(Vec::len)
+                        != start.mask.as_ref().map(Vec::len)
+                {
+                    return Err("a control's mask does not have the width it had");
+                }
+            }
+            Record::ControlSettled {
+                target,
+                item,
+                outcome,
+            } => {
+                let index = self
+                    .open_control(*target, *item)
+                    .ok_or("a control that is not open cannot be settled")?;
+                if let ControlOutcome::Settled {
+                    mask: Some(bits), ..
+                } = outcome
+                    && self.open_controls[index].mask.as_ref().map(Vec::len) != Some(bits.len())
+                {
+                    return Err("the settled mask does not have the control's width");
+                }
+                if let ControlOutcome::Settled {
+                    by: SettledBy::NotTaken,
+                    mask,
+                } = outcome
+                {
+                    if mask.is_some() {
+                        return Err("a start that was not taken is undone without a mask");
+                    }
+                    if self.open_controls[index].undo.is_none() {
+                        return Err("the control has no start that could be not taken");
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Folds a start that [`Self::check_control`] accepted.
+    fn control_started(&mut self, start: ControlStart) {
+        match self.open_control(start.target, start.item) {
+            Some(index) => {
+                let open = &mut self.open_controls[index];
+                open.undo = Some(Undo::Restore {
+                    request: std::mem::replace(&mut open.request, start.request),
+                    // A snapshot: the union below changes the mask in place.
+                    mask: open.mask.clone(),
+                    not_returned: open.not_returned.take(),
+                });
+                if let (Some(held), Some(taken)) = (&mut open.mask, &start.mask) {
+                    for (held, taken) in held.iter_mut().zip(taken) {
+                        *held |= taken;
+                    }
+                }
+            }
+            None => self.open_controls.push(OpenControl {
+                target: start.target,
+                item: start.item,
+                request: start.request,
+                mask: start.mask,
+                not_returned: None,
+                undo: Some(Undo::Remove),
+            }),
+        }
+    }
+
+    /// Folds an outcome that [`Self::check_control`] accepted.
+    fn control_settled(&mut self, target: u8, item: ControlItem, outcome: &ControlOutcome) {
+        let Some(index) = self.open_control(target, item) else {
+            return;
+        };
+        let open = &mut self.open_controls[index];
+        let undo = open.undo.take();
+        match outcome {
+            ControlOutcome::Settled {
+                by: SettledBy::NotTaken,
+                ..
+            } => match undo {
+                Some(Undo::Restore {
+                    request,
+                    mask,
+                    not_returned,
+                }) => {
+                    open.request = request;
+                    open.mask = mask;
+                    open.not_returned = not_returned;
+                }
+                // `check_control` refuses the outcome without a start to undo.
+                Some(Undo::Remove) | None => {
+                    self.open_controls.remove(index);
+                }
+            },
+            ControlOutcome::NotReturned(why) => open.not_returned = Some(*why),
+            ControlOutcome::Settled { mask: None, .. } => {
+                self.open_controls.remove(index);
+            }
+            ControlOutcome::Settled {
+                mask: Some(bits), ..
+            } => {
+                if let Some(held) = &mut open.mask {
+                    for (held, bit) in held.iter_mut().zip(bits) {
+                        *held &= !bit;
+                    }
+                    if held.iter().all(|&byte| byte == 0) {
+                        self.open_controls.remove(index);
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether `record` keeps the checkpoints in order: a checkpoint is not behind the latest
     /// state record (a run start, a step with a state, or a checkpoint). A checkpoint and the
     /// run start or checkpoint before it can share a step count, so the relation is not strict.
@@ -1215,11 +1516,12 @@ impl JournalState {
         }
     }
 
-    /// Takes the VM state `record` carries, a step's or a run start's, as the newest one; the
-    /// one it replaces becomes the previous one. A checkpoint's state is not one of these (the
+    /// Folds what `record` holds beyond the facts: the job's content, its open controls and its VM
+    /// state. A step's or a run start's state is taken as the newest one; the one it replaces
+    /// becomes the previous one. A checkpoint's state is not one of these (the
     /// flash-plan restart reads them, ADR-335 item 2); it and the others fold into
     /// `latest_checkpoint`.
-    fn fold_vm_state(&mut self, record: Record) {
+    fn fold_record(&mut self, record: Record) {
         if matches!(record, Record::RunStart { .. }) {
             self.run_started = true;
         }
@@ -1241,6 +1543,12 @@ impl JournalState {
             }
             Record::Checkpoint { at, vm_state } => self.completed(at, vm_state),
             Record::JobContent(content) => self.job_content = Some(content),
+            Record::ControlStarted(start) => self.control_started(start),
+            Record::ControlSettled {
+                target,
+                item,
+                outcome,
+            } => self.control_settled(target, item, &outcome),
             _ => {}
         }
     }
@@ -1250,6 +1558,23 @@ impl JournalState {
         self.latest_checkpoint = Some((at, vm_state));
         self.latest_is_run_start = false;
         self.completed_before_run_start = None;
+    }
+}
+
+/// Whether `request` is what gives `item` back: returnControlToECU of its data identifier, or
+/// stopRoutine (with or without suppressPosRspMsgIndicationBit) of its routine identifier,
+/// which may go on with further bytes.
+fn gives_back(item: ControlItem, request: &[u8]) -> bool {
+    match item {
+        ControlItem::IoControl { did } => {
+            let [high, low] = did.to_be_bytes();
+            request == [0x2F, high, low, 0x00]
+        }
+        ControlItem::Routine { rid } => matches!(
+            request,
+            [0x31, sub, high, low, ..]
+                if sub & 0x7F == 0x02 && u16::from_be_bytes([*high, *low]) == rid
+        ),
     }
 }
 
@@ -1645,6 +1970,7 @@ fn load(bytes: &[u8], key: &JobKey) -> Result<Loaded, JournalError> {
         records: 0,
         job_content: None,
         run_started: false,
+        open_controls: Vec::new(),
     };
     let entry_seq = |payload: &[u8]| postcard::from_bytes::<Entry>(payload).ok().map(|e| e.seq);
     let mut offset = next;
@@ -1676,10 +2002,13 @@ fn load(bytes: &[u8], key: &JobKey) -> Result<Loaded, JournalError> {
             .checkpoint_in_order(&entry.record)
             .map_err(|reason| corrupt(offset, reason))?;
         state
+            .check_control(&entry.record)
+            .map_err(|reason| corrupt(offset, reason))?;
+        state
             .facts
             .apply(&entry.record)
             .map_err(|reason| corrupt(offset, reason))?;
-        state.fold_vm_state(entry.record);
+        state.fold_record(entry.record);
         state.records += 1;
         offset = next;
     }
@@ -2195,6 +2524,7 @@ mod tests {
                 records: 0,
                 job_content: None,
                 run_started: false,
+                open_controls: Vec::new(),
             };
             if let Some(vin) = target_vin {
                 let FrameRead::Ok { next: vin_end, .. } = read_frame(&bytes, header_end) else {
@@ -2953,6 +3283,7 @@ mod tests {
                 records: 0,
                 job_content: None,
                 run_started: false,
+                open_controls: Vec::new(),
             },
             poisoned: false,
         };
@@ -3890,6 +4221,7 @@ mod tests {
                 records: 0,
                 job_content: None,
                 run_started: false,
+                open_controls: Vec::new(),
             },
             poisoned: false,
         }
@@ -3990,6 +4322,12 @@ mod tests {
             Record::ArtifactSha256([0; 32]),
             Record::RequestNotSent { at: at(0, 0) },
             Record::JobContent(JobContent::Document([0; 32])),
+            Record::ControlStarted(io_start(0, 0, &[])),
+            Record::ControlSettled {
+                target: 0,
+                item: io(0),
+                outcome: ControlOutcome::NotReturned(NotReturned::NoAnswer),
+            },
         ];
         for (index, record) in records.iter().enumerate() {
             assert_eq!(
@@ -4406,6 +4744,7 @@ mod tests {
         let state = Journal::read(&dir.0, &key()).expect("read");
         assert_eq!(state.job_content, None);
         assert_eq!(state.records, 3);
+        assert_eq!(state.open_controls(), []);
         assert_eq!(state.facts.target_vin, Some(vin));
         let mut journal = Journal::open(&dir.0, &key()).expect("open");
         assert_eq!(journal.state(), &state);
@@ -4690,5 +5029,465 @@ mod tests {
             drop(file);
             assert!(is_corrupt(&Journal::read(&dir.0, &key())), "{name}");
         }
+    }
+
+    /// The returnControlToECU request of `did`, without its mask.
+    fn return_control(did: u16) -> Vec<u8> {
+        let [high, low] = did.to_be_bytes();
+        vec![0x2F, high, low, 0x00]
+    }
+
+    fn io(did: u16) -> ControlItem {
+        ControlItem::IoControl { did }
+    }
+
+    const ROUTINE: ControlItem = ControlItem::Routine { rid: 0x0210 };
+
+    /// A take of `mask`'s bits of `did`; an empty `mask` for a returnControl with none.
+    fn io_start(target: u8, did: u16, mask: &[u8]) -> ControlStart {
+        ControlStart {
+            target,
+            item: io(did),
+            request: return_control(did),
+            mask: (!mask.is_empty()).then(|| mask.to_vec()),
+        }
+    }
+
+    fn routine_start(target: u8) -> ControlStart {
+        ControlStart {
+            target,
+            item: ROUTINE,
+            request: vec![0x31, 0x02, 0x02, 0x10],
+            mask: None,
+        }
+    }
+
+    fn settled(mask: Option<&[u8]>) -> ControlOutcome {
+        ControlOutcome::Settled {
+            by: SettledBy::Answer,
+            mask: mask.map(<[u8]>::to_vec),
+        }
+    }
+
+    fn not_taken(mask: Option<&[u8]>) -> ControlOutcome {
+        ControlOutcome::Settled {
+            by: SettledBy::NotTaken,
+            mask: mask.map(<[u8]>::to_vec),
+        }
+    }
+
+    /// Each open item as its target, item and the request that would give back what is held.
+    fn open_of(state: &JournalState) -> Vec<(u8, ControlItem, Vec<u8>)> {
+        state
+            .open_controls()
+            .iter()
+            .map(|open| (open.target, open.item, open.cleanup_request()))
+            .collect()
+    }
+
+    #[test]
+    fn open_controls_are_folded_in_the_order_they_were_first_started() {
+        let mut j = memory();
+        j.commit_control_started(io_start(0, 0x1100, &[0x80]))
+            .expect("take");
+        j.commit_control_started(routine_start(0)).expect("start");
+        // The same DID on another target is another item.
+        j.commit_control_started(io_start(1, 0x1100, &[0x01]))
+            .expect("take");
+        // A second take of an open item adds its bits and leaves it where it was.
+        j.commit_control_started(io_start(0, 0x1100, &[0x01]))
+            .expect("take");
+        assert_eq!(
+            open_of(j.state()),
+            [
+                (0, io(0x1100), vec![0x2F, 0x11, 0x00, 0x00, 0x81]),
+                (0, ROUTINE, vec![0x31, 0x02, 0x02, 0x10]),
+                (1, io(0x1100), vec![0x2F, 0x11, 0x00, 0x00, 0x01]),
+            ]
+        );
+        j.commit_control_settled(0, ROUTINE, settled(None))
+            .expect("stopped");
+        assert_eq!(
+            open_of(j.state())
+                .iter()
+                .map(|(target, item, _)| (*target, *item))
+                .collect::<Vec<_>>(),
+            [(0, io(0x1100)), (1, io(0x1100))]
+        );
+        // Settled and started again, an item is the newest.
+        j.commit_control_settled(0, io(0x1100), settled(None))
+            .expect("returned");
+        j.commit_control_started(io_start(0, 0x1100, &[0x40]))
+            .expect("take");
+        assert_eq!(
+            open_of(j.state()),
+            [
+                (1, io(0x1100), vec![0x2F, 0x11, 0x00, 0x00, 0x01]),
+                (0, io(0x1100), vec![0x2F, 0x11, 0x00, 0x00, 0x40]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_settle_with_a_mask_leaves_the_other_bits_held() {
+        let mut j = memory();
+        j.commit_control_started(io_start(0, 0x1100, &[0xC0, 0x01]))
+            .expect("take");
+        // Bits that are not held change nothing.
+        j.commit_control_settled(0, io(0x1100), settled(Some(&[0x40, 0x02])))
+            .expect("part");
+        assert_eq!(
+            open_of(j.state()),
+            [(0, io(0x1100), vec![0x2F, 0x11, 0x00, 0x00, 0x80, 0x01])]
+        );
+        j.commit_control_settled(0, io(0x1100), settled(Some(&[0x80, 0x01])))
+            .expect("rest");
+        assert_eq!(j.state().open_controls(), []);
+    }
+
+    #[test]
+    fn a_control_not_returned_stays_open_until_it_is_started_or_settled_again() {
+        let mut j = memory();
+        j.commit_control_started(io_start(0, 0x1100, &[]))
+            .expect("take");
+        j.commit_control_settled(
+            0,
+            io(0x1100),
+            ControlOutcome::NotReturned(NotReturned::Nrc(0x33)),
+        )
+        .expect("refused");
+        let open = &j.state().open_controls()[0];
+        assert_eq!(open.not_returned, Some(NotReturned::Nrc(0x33)));
+        assert_eq!(open.cleanup_request(), return_control(0x1100));
+        j.commit_control_started(io_start(0, 0x1100, &[]))
+            .expect("take again");
+        assert_eq!(j.state().open_controls()[0].not_returned, None);
+        j.commit_control_settled(0, io(0x1100), settled(None))
+            .expect("returned");
+        assert_eq!(j.state().open_controls(), []);
+    }
+
+    #[test]
+    fn a_control_record_that_does_not_fit_the_open_controls_is_refused() {
+        let mut j = memory();
+        j.commit_control_started(io_start(0, 0x1100, &[0x80]))
+            .expect("take");
+        j.commit_control_started(routine_start(0)).expect("start");
+        let before = j.state().clone();
+        let mut no_request = io_start(0, 0x1200, &[]);
+        no_request.request.clear();
+        let mut empty_mask = io_start(0, 0x1200, &[]);
+        empty_mask.mask = Some(Vec::new());
+        let zero_mask = io_start(0, 0x1200, &[0x00, 0x00]);
+        let beyond = io_start(8, 0x1200, &[]);
+        let mut masked_routine = routine_start(1);
+        masked_routine.mask = Some(vec![1]);
+        for start in [
+            no_request,
+            empty_mask,
+            zero_mask,
+            beyond,
+            masked_routine,
+            io_start(0, 0x1100, &[0x80, 0x00]),
+            io_start(0, 0x1100, &[]),
+        ] {
+            let shown = format!("{start:?}");
+            assert!(
+                matches!(
+                    j.commit_control_started(start),
+                    Err(JournalError::Invariant(_))
+                ),
+                "{shown}"
+            );
+        }
+        for (target, item, outcome) in [
+            (0, io(0x1200), settled(None)),
+            (1, io(0x1100), settled(None)),
+            (0, io(0x1100), settled(Some(&[0x80, 0x00]))),
+            (0, ROUTINE, settled(Some(&[0x80]))),
+            (0, io(0x1100), not_taken(Some(&[0x80]))),
+        ] {
+            assert!(
+                matches!(
+                    j.commit_control_settled(target, item, outcome),
+                    Err(JournalError::Invariant(_))
+                ),
+                "{target} {item:?}"
+            );
+        }
+        assert_eq!(j.state(), &before);
+        // A file that holds such a record is corrupt.
+        let dir = TempDir::new();
+        legacy_journal(
+            &dir,
+            vec![Record::ControlSettled {
+                target: 0,
+                item: io(1),
+                outcome: settled(None),
+            }],
+        );
+        assert!(is_corrupt(&Journal::read(&dir.0, &key())));
+        assert!(is_corrupt(&Journal::open(&dir.0, &key())));
+    }
+
+    #[test]
+    fn a_request_that_does_not_give_its_item_back_is_refused() {
+        let request = |item, request: &[u8]| ControlStart {
+            target: 0,
+            item,
+            request: request.to_vec(),
+            mask: None,
+        };
+        let did = io(0x1100);
+        let refused: [(ControlItem, &[u8]); 9] = [
+            (did, &[0x11, 0x01]),
+            (did, &[0x22, 0x11, 0x00, 0x00]),
+            // A take, another DID, and bytes after the control parameter.
+            (did, &[0x2F, 0x11, 0x00, 0x03]),
+            (did, &[0x2F, 0x11, 0x01, 0x00]),
+            (did, &[0x2F, 0x11, 0x00, 0x00, 0x80]),
+            (ROUTINE, &[0x2F, 0x02, 0x10, 0x00]),
+            // startRoutine, another routine, and a short request.
+            (ROUTINE, &[0x31, 0x01, 0x02, 0x10]),
+            (ROUTINE, &[0x31, 0x02, 0x02, 0x11]),
+            (ROUTINE, &[0x31, 0x02, 0x02]),
+        ];
+        for (item, bytes) in refused {
+            assert!(
+                matches!(
+                    memory().commit_control_started(request(item, bytes)),
+                    Err(JournalError::Invariant(_))
+                ),
+                "{item:?} {bytes:02X?}"
+            );
+        }
+        // The suppressPosRspMsgIndicationBit and constants after the routine identifier.
+        memory()
+            .commit_control_started(request(ROUTINE, &[0x31, 0x82, 0x02, 0x10, 0x05]))
+            .expect("a stop request");
+        // Read back from a file, the same request makes it corrupt, as does a target beyond
+        // the targets a program may list.
+        for start in [request(did, &[0x11, 0x01]), io_start(8, 0x1100, &[])] {
+            let dir = TempDir::new();
+            legacy_journal(&dir, vec![Record::ControlStarted(start)]);
+            assert!(is_corrupt(&Journal::read(&dir.0, &key())));
+        }
+    }
+
+    /// A start that was not taken undoes itself only: what an earlier start holds stays.
+    #[test]
+    fn a_later_start_that_was_not_taken_leaves_what_was_held() {
+        let cases = [
+            (ROUTINE, routine_start(0), routine_start(0)),
+            (
+                io(0x1100),
+                io_start(0, 0x1100, &[]),
+                io_start(0, 0x1100, &[]),
+            ),
+            (
+                io(0x1100),
+                io_start(0, 0x1100, &[0x80]),
+                io_start(0, 0x1100, &[0x80]),
+            ),
+            (
+                io(0x1100),
+                io_start(0, 0x1100, &[0xC0]),
+                io_start(0, 0x1100, &[0x41]),
+            ),
+        ];
+        for (item, first, again) in cases {
+            let mut j = memory();
+            j.commit_control_started(first).expect("start");
+            let held = open_of(j.state());
+            j.commit_control_started(again.clone())
+                .expect("start again");
+            j.commit_control_settled(0, item, not_taken(None))
+                .expect("refused");
+            assert_eq!(open_of(j.state()), held, "{again:?}");
+            // There is no other start to undo.
+            assert!(matches!(
+                j.commit_control_settled(0, item, not_taken(None)),
+                Err(JournalError::Invariant(_))
+            ));
+            assert_eq!(open_of(j.state()), held);
+        }
+    }
+
+    #[test]
+    fn a_start_that_was_not_taken_restores_why_the_item_was_not_returned() {
+        let mut j = memory();
+        j.commit_control_started(io_start(0, 0x1100, &[0x80]))
+            .expect("take");
+        let why = ControlOutcome::NotReturned(NotReturned::Nrc(0x22));
+        j.commit_control_settled(0, io(0x1100), why)
+            .expect("refused");
+        j.commit_control_started(io_start(0, 0x1100, &[0x01]))
+            .expect("take again");
+        j.commit_control_settled(0, io(0x1100), not_taken(None))
+            .expect("not taken");
+        assert_eq!(
+            j.state().open_controls()[0].not_returned,
+            Some(NotReturned::Nrc(0x22))
+        );
+        // A first start that was not taken leaves nothing.
+        j.commit_control_started(routine_start(0)).expect("start");
+        j.commit_control_settled(0, ROUTINE, not_taken(None))
+            .expect("not taken");
+        assert_eq!(
+            open_of(j.state()),
+            [(0, io(0x1100), vec![0x2F, 0x11, 0x00, 0x00, 0x80])]
+        );
+    }
+
+    /// The control records hold these types, which postcard encodes by variant index and field
+    /// order: both are part of the journal format.
+    #[test]
+    fn the_control_records_keep_their_encoding() {
+        fn bytes(value: &impl Serialize) -> Vec<u8> {
+            postcard::to_allocvec(value).expect("encode")
+        }
+        assert_eq!(bytes(&io(0x1100)), [0, 0x80, 0x22]);
+        assert_eq!(bytes(&ROUTINE), [1, 0x90, 0x04]);
+        for (by, expected) in [
+            (SettledBy::Answer, &[0][..]),
+            (SettledBy::ListedNrc(0x24), &[1, 0x24]),
+            (SettledBy::SessionEnded, &[2]),
+            (SettledBy::NotTaken, &[3]),
+        ] {
+            assert_eq!(bytes(&by), expected, "{by:?}");
+        }
+        for (why, expected) in [
+            (NotReturned::Nrc(0x33), &[0, 0x33][..]),
+            (NotReturned::NoAnswer, &[1]),
+            (NotReturned::NotSent, &[2]),
+        ] {
+            assert_eq!(bytes(&why), expected, "{why:?}");
+        }
+        assert_eq!(bytes(&settled(Some(&[0x80]))), [0, 0, 1, 1, 0x80]);
+        assert_eq!(bytes(&settled(None)), [0, 0, 0]);
+        let not_returned = ControlOutcome::NotReturned(NotReturned::NoAnswer);
+        assert_eq!(bytes(&not_returned), [1, 1]);
+        assert_eq!(
+            bytes(&Record::ControlStarted(io_start(1, 0x1100, &[0x80]))),
+            [20, 1, 0, 0x80, 0x22, 4, 0x2F, 0x11, 0x00, 0x00, 1, 1, 0x80]
+        );
+        let settle = Record::ControlSettled {
+            target: 1,
+            item: ROUTINE,
+            outcome: settled(None),
+        };
+        assert_eq!(bytes(&settle), [21, 1, 1, 0x90, 0x04, 0, 0, 0]);
+    }
+
+    /// The control records, and only they, follow each terminal record (ADR-605 item 3), and
+    /// read back with the verdict unchanged.
+    #[test]
+    fn controls_are_journaled_after_a_terminal_record() {
+        type End = fn(&mut Journal) -> Result<(), JournalError>;
+        let ends: [End; 3] = [
+            |j| j.commit_procedure_failed(at(2, 2), "CODE", "detail"),
+            |j| j.commit_identity_mismatch(IdentityKind::Vin),
+            |j| j.commit_run_stopped(at(2, 2), RunStop::StepLimit),
+        ];
+        for end in ends {
+            let dir = TempDir::new();
+            let mut j =
+                Journal::create(&dir.0, &key(), None, None, None, &content()).expect("create");
+            j.commit_control_started(io_start(0, 0x1100, &[0x80]))
+                .expect("take");
+            end(&mut j).expect("end");
+            let verdict = j.summary();
+            j.commit_control_started(routine_start(0)).expect("start");
+            j.commit_control_settled(0, io(0x1100), settled(None))
+                .expect("settle");
+            assert!(matches!(
+                j.commit_step(at(3, 3), None),
+                Err(JournalError::Invariant(_))
+            ));
+            assert!(matches!(
+                j.commit_request(at(3, 3)),
+                Err(JournalError::Invariant(_))
+            ));
+            assert_eq!(j.summary(), verdict);
+            let state = j.state().clone();
+            drop(j);
+            assert_eq!(Journal::read(&dir.0, &key()).expect("read"), state);
+            assert_eq!(
+                open_of(&state),
+                [(0, ROUTINE, vec![0x31, 0x02, 0x02, 0x10])]
+            );
+        }
+    }
+
+    /// A crash after a start and before its outcome is durable, at every cut of the outcome's
+    /// frame, leaves the item open, and the writer goes on to settle it.
+    #[test]
+    fn a_crash_before_the_outcome_is_durable_leaves_the_control_open() {
+        let dir = TempDir::new();
+        let mut j = Journal::create(&dir.0, &key(), None, None, None, &content()).expect("create");
+        j.commit_control_started(io_start(0, 0x1100, &[0x80]))
+            .expect("take");
+        let started = fs::read(path(&dir)).expect("read").len();
+        let held = j.state().clone();
+        j.commit_control_settled(0, io(0x1100), settled(None))
+            .expect("returned");
+        drop(j);
+        let bytes = fs::read(path(&dir)).expect("read");
+        for cut in started..bytes.len() {
+            fs::write(path(&dir), &bytes[..cut]).expect("cut");
+            let mut j = Journal::open(&dir.0, &key()).expect("open");
+            assert_eq!(j.state(), &held, "cut at {cut}");
+            j.commit_control_settled(0, io(0x1100), settled(None))
+                .expect("settle");
+            assert_eq!(j.state().open_controls(), []);
+        }
+    }
+
+    /// Every part of the control records survives the encoding.
+    #[test]
+    fn control_records_read_back_as_they_were_committed() {
+        let dir = TempDir::new();
+        let mut j = Journal::create(&dir.0, &key(), None, None, None, &content()).expect("create");
+        let mut records = vec![
+            Record::ControlStarted(io_start(7, 0xF00D, &[0xA5, 0x5A])),
+            Record::ControlStarted(routine_start(7)),
+        ];
+        for outcome in [
+            ControlOutcome::NotReturned(NotReturned::Nrc(0x22)),
+            ControlOutcome::NotReturned(NotReturned::NoAnswer),
+            ControlOutcome::NotReturned(NotReturned::NotSent),
+        ] {
+            records.push(Record::ControlSettled {
+                target: 7,
+                item: ROUTINE,
+                outcome,
+            });
+        }
+        for by in [
+            SettledBy::Answer,
+            SettledBy::ListedNrc(0x24),
+            SettledBy::SessionEnded,
+        ] {
+            records.push(Record::ControlSettled {
+                target: 7,
+                item: io(0xF00D),
+                outcome: ControlOutcome::Settled {
+                    by,
+                    mask: Some(vec![0x01, 0x00]),
+                },
+            });
+        }
+        records.push(Record::ControlStarted(io_start(7, 0xF00D, &[0x01, 0x00])));
+        records.push(Record::ControlSettled {
+            target: 7,
+            item: io(0xF00D),
+            outcome: not_taken(None),
+        });
+        for record in records.clone() {
+            j.commit(record).expect("commit");
+        }
+        drop(j);
+        // After the job content `create` wrote.
+        assert_eq!(records_in(&dir)[1..], records);
     }
 }

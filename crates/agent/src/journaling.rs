@@ -197,7 +197,7 @@ impl<S: Store> JobJournal<S> {
     }
 
     /// Commits the procedure's declared failure at `at`, the `Fail` instruction, as the job's
-    /// last record (ADR-280). The caller bounds the text. A failed commit is the job's error, so
+    /// last record except the control records (ADR-280). The caller bounds the text. A failed commit is the job's error, so
     /// the journal never claims a run end it does not hold.
     pub(crate) fn procedure_failed(
         &mut self,
@@ -209,7 +209,8 @@ impl<S: Store> JobJournal<S> {
         Ok(())
     }
 
-    /// Commits a run's stop at `at` for `reason` as the job's last record (ADR-288). A failed
+    /// Commits a run's stop at `at` for `reason` as the job's last record except the
+    /// control records (ADR-288). A failed
     /// commit is the job's error, as for [`Self::procedure_failed`].
     pub(crate) fn run_stopped(&mut self, at: StepRef, reason: RunStop) -> Result<(), JobError> {
         self.journal.commit_run_stopped(at, reason)?;

@@ -20,7 +20,9 @@ use super::*;
 use crate::document::tests::{empty_program, vin_document};
 use crate::identification::tests as plans;
 use crate::instruction;
-use crate::journal::{JobContent, Journal, StageId, StepRef};
+use crate::journal::{
+    ControlItem, ControlOutcome, ControlStart, JobContent, Journal, SettledBy, StageId, StepRef,
+};
 use crate::launch::Api;
 use crate::on_site_decisions::{OnSiteDecisions, RecordedDecision};
 use crate::outbox::Outbox;
@@ -2096,7 +2098,34 @@ fn the_probe_reads_a_journal_without_the_program() {
         journal.commit_run_start(at(0, 0), b"state").unwrap();
         journal.commit_step(at(1, 1), None).unwrap();
     });
+    // Two controls, one of them given back.
+    make(6, &|journal| {
+        for did in [0x1100, 0x1101] {
+            journal
+                .commit_control_started(ControlStart {
+                    target: 0,
+                    item: ControlItem::IoControl { did },
+                    request: [&[0x2F][..], &did.to_be_bytes(), &[0x00]].concat(),
+                    mask: None,
+                })
+                .unwrap();
+        }
+        let returned = ControlOutcome::Settled {
+            by: SettledBy::Answer,
+            mask: None,
+        };
+        journal
+            .commit_control_settled(0, ControlItem::IoControl { did: 0x1100 }, returned)
+            .unwrap();
+    });
     let probe = |job| resume::read_probe(dir.path(), &key_of(job, 1)).unwrap();
+    assert_eq!(probe(6).open_controls, Some(1));
+    assert_eq!(probe(5).open_controls, Some(0));
+    assert_eq!(probe(1).open_controls, Some(0));
+    // A journal that cannot be read may hold controls.
+    let stem = crate::journal::job_file_stem(&key_of(7, 1)).unwrap();
+    std::fs::write(dir.path().join(format!("{stem}.journal")), b"damaged").unwrap();
+    assert_eq!(probe(7).open_controls, None);
     // No journal: nothing to resume from, and nothing an attempt was counted against.
     let missing = probe(1);
     assert!(!missing.exists && !missing.begun);

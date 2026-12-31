@@ -22,7 +22,7 @@ use std::path::Path;
 
 use error::Errors;
 pub use error::{ErrorCode, Rejected, TableError};
-pub(crate) use fields::{Constant, constant_value};
+pub(crate) use fields::{Constant, constant_bytes, constant_value};
 pub use resolve::{Definition, VariantRows, resolve};
 use rows::*;
 use sheet::{Sheet, Spec};

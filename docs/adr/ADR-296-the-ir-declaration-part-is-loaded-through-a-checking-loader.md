@@ -1,7 +1,7 @@
 # ADR-296: The IR Declaration Part Is Loaded Through a Checking Loader
 
 **Date:** 2026-10-14
-**Status:** Accepted
+**Status:** Accepted (the loader's checks extended with the IO control and routine service rules by ADR-605)
 **Affects:** `diag-ir` (`src/declaration.rs`, `src/generated/`, `schema/README.md`), design 8.2.6
 
 ## Context

@@ -298,6 +298,10 @@ table Service {
   // ADR-574): the longest, in ms, the tool may hold that control. 0 on every other service,
   // the one that returns control to the ECU included.
   control_time_limit_millis: uint32 = 0;
+  // For a returnControlToECU service and a stopRoutine service (ADR-605): the negative response
+  // codes that also show that the control has been returned or the routine is not running.
+  // Absent or empty: only a positive response does. Never 0x00, 0x21 or 0x78, and no code twice.
+  settling_nrcs: [uint8];
 }
 
 // ---------------------------------------------------------------- DTC

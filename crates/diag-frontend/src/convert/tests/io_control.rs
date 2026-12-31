@@ -78,6 +78,38 @@ fn an_item_generates_return_control_and_the_controls_it_lists() {
 }
 
 #[test]
+fn settling_nrcs_go_to_return_control_and_stop_only() {
+    let files = with(
+        example(),
+        "io_controls.csv",
+        "did,controls,session,time_limit_ms,released_nrcs\ncoolingFan,freeze,0x03,1000,0x31;0x33\n",
+    );
+    let files = with(
+        files,
+        "routines.csv",
+        "name,rid,start,stop,results,stopped_nrcs\n\
+         eraseMemory,0xFF00,yes,yes,yes,0x24\n\
+         checkProgrammingDependencies,0xFF01,yes,yes,no,\n",
+    );
+    let converted = convert(files);
+    let document = load_ecu_document(&converted.documents[0].bytes).expect("the document loads");
+    let listed: Vec<(&str, Vec<u8>)> = document
+        .variant()
+        .and_then(|v| v.services())
+        .expect("services")
+        .iter()
+        .filter_map(|s| Some((s.short_name()?, s.settling_nrcs()?.iter().collect())))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("eraseMemory.stop", vec![0x24]),
+            ("coolingFan.returnControl", vec![0x31, 0x33]),
+        ]
+    );
+}
+
+#[test]
 fn every_control_is_generated_with_its_parameter() {
     let documents = documents(&convert(example()));
     for (name, parameter) in [("reset", 0x01), ("adjust", 0x03)] {

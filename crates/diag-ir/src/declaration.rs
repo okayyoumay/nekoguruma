@@ -8,6 +8,8 @@
 
 use thiserror::Error;
 
+use crate::control::{ControlRuleError, check_services};
+
 #[rustfmt::skip]
 #[allow(
     clippy::all,
@@ -102,6 +104,9 @@ pub enum LoadError {
     /// tag outside its type, a missing part every document has, or layouts out of id order.
     #[error("invalid IR document: {0}")]
     Invalid(String),
+    /// The IO control or routine services break a rule of [`crate::control`] (ADR-605).
+    #[error("invalid IR document: {0}")]
+    Control(#[from] ControlRuleError),
     /// The document was written for another IR schema version (8.2.6). Until the first release
     /// no other version is read (ADR-281 item 4).
     #[error("IR schema version {found} is not supported (expected {expected})")]
@@ -122,7 +127,8 @@ const HEADER_LEN: usize = 4 + flatbuffers::FILE_IDENTIFIER_LENGTH;
 /// [`verifier_options`], and declare [`IR_SCHEMA_VERSION`]. Then [`check_values`] rejects what
 /// the verifier lets through: enum values and union tags the schema does not define, a document
 /// without its variant, source format or source digest, and layouts whose ids do not strictly
-/// increase (ADR-242 keeps them sorted for lookup by id). The returned document borrows `buf`;
+/// increase (ADR-242 keeps them sorted for lookup by id). The IO control and routine services
+/// must meet the rules of [`crate::control`] (ADR-605). The returned document borrows `buf`;
 /// optional parts below the variant may still be absent, which their accessors report as `None`.
 pub fn load_ecu_document(buf: &[u8]) -> Result<EcuDocument<'_>, LoadError> {
     // `buffer_has_identifier` slices the identifier out without checking the length.
@@ -193,6 +199,7 @@ fn check_values(document: &EcuDocument<'_>) -> Result<(), LoadError> {
     for set in variant.monitor_sets().iter().flatten() {
         check_fields(set.fields(), "monitor set fields")?;
     }
+    check_services(&variant)?;
     Ok(())
 }
 

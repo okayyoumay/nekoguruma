@@ -1,7 +1,7 @@
 # ADR-574: IO Control Items Are Declared in Their Own Table and Carry a Time Limit
 
 **Date:** 2026-12-25
-**Status:** Accepted
+**Status:** Accepted (item 2's enforcement of the limit by the agent decided by ADR-605, which also has the loader refuse a limit of 0)
 **Affects:** `diag-ir` (`Service.control_time_limit_millis`, schema 24), `diag-frontend`
 (`io_controls.csv`, `docs/csv-tables.md` 4.16, Starlark subset 3.1, the example ECU), design 8.2.2
 

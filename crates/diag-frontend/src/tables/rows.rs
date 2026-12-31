@@ -2,6 +2,8 @@
 //! need no other table: required cells, value types and ranges, and the cells a row's own kind
 //! does not use. Rules that compare rows or tables are not checked here.
 
+use std::collections::HashSet;
+
 use diag_ir::{IdentityKind, PreconditionKind, RuntimeInput};
 
 use super::error::{ErrorCode, Errors};
@@ -731,6 +733,8 @@ pub struct RoutineRow {
     pub session: u8,
     pub security: u8,
     pub timing: Timing,
+    /// The negative response codes to stopRoutine that show the routine is not running.
+    pub stopped_nrcs: Vec<u8>,
 }
 
 pub(crate) const ROUTINES: Spec = Spec {
@@ -746,8 +750,30 @@ pub(crate) const ROUTINES: Spec = Spec {
         ("security", false),
         ("p2_ms", false),
         ("p2_star_ms", false),
+        ("stopped_nrcs", false),
     ],
 };
+
+/// A list of the negative response codes that also settle a returnControl or a stop (4.8,
+/// 4.16). A transient code says nothing has ended, so none is one.
+fn settling_nrcs(cell: &str) -> values::Parsed<Vec<u8>> {
+    let nrcs = values::list(cell, true, |item| {
+        let nrc = as_u8(0x01, 0xFF)(item)?;
+        if diag_ir::control::is_transient_nrc(nrc) {
+            return Err(format!(
+                "{item}: busyRepeatRequest (0x21) and responsePending (0x78) do not show that \
+                 anything has ended"
+            ));
+        }
+        Ok(nrc)
+    })?;
+    // By value too, not only by spelling, as the IR loader judges it.
+    let mut listed = HashSet::new();
+    match nrcs.iter().find(|&&nrc| !listed.insert(nrc)) {
+        Some(nrc) => Err(format!("NRC 0x{nrc:02X} is given twice")),
+        None => Ok(nrcs),
+    }
+}
 
 pub(crate) fn routines(sheet: &Sheet, errors: &mut Errors) -> Vec<RoutineRow> {
     sheet.rows(errors, |row, e| {
@@ -760,6 +786,15 @@ pub(crate) fn routines(sheet: &Sheet, errors: &mut Errors) -> Vec<RoutineRow> {
         let session = row.or(e, "session", 0, as_u8(0, 0xFF));
         let security = row.or(e, "security", 0, as_u8(0, 0xFF));
         let timing = timing(row, e);
+        let stopped_nrcs = row.or(e, "stopped_nrcs", Vec::new(), settling_nrcs);
+        if stop == Some(false) && stopped_nrcs.as_ref().is_some_and(|n| !n.is_empty()) {
+            row.error(
+                e,
+                ErrorCode::BadValue,
+                "stopped_nrcs",
+                "the routine has no stop",
+            );
+        }
         if (start, stop, results) == (Some(false), Some(false), Some(false)) {
             row.error(
                 e,
@@ -779,6 +814,7 @@ pub(crate) fn routines(sheet: &Sheet, errors: &mut Errors) -> Vec<RoutineRow> {
             session: session?,
             security: security?,
             timing: timing?,
+            stopped_nrcs: stopped_nrcs?,
         })
     })
 }
@@ -799,6 +835,8 @@ pub struct IoControlRow {
     /// The longest the tool may hold control of the item.
     pub time_limit_ms: u32,
     pub timing: Timing,
+    /// The negative response codes to returnControl that show the item is no longer controlled.
+    pub released_nrcs: Vec<u8>,
 }
 
 impl IoControlRow {
@@ -824,6 +862,7 @@ pub(crate) const IO_CONTROLS: Spec = Spec {
         ("time_limit_ms", true),
         ("p2_ms", false),
         ("p2_star_ms", false),
+        ("released_nrcs", false),
     ],
 };
 
@@ -848,6 +887,7 @@ pub(crate) fn io_controls(sheet: &Sheet, errors: &mut Errors) -> Vec<IoControlRo
         let security = row.or(e, "security", 0, as_u8(0, 0xFF));
         let time_limit_ms = row.required(e, "time_limit_ms", as_u32(1));
         let timing = timing(row, e);
+        let released_nrcs = row.or(e, "released_nrcs", Vec::new(), settling_nrcs);
         let controls = controls?;
         Some(IoControlRow {
             line: row.line,
@@ -860,6 +900,7 @@ pub(crate) fn io_controls(sheet: &Sheet, errors: &mut Errors) -> Vec<IoControlRo
             security: security?,
             time_limit_ms: time_limit_ms?,
             timing: timing?,
+            released_nrcs: released_nrcs?,
         })
     })
 }

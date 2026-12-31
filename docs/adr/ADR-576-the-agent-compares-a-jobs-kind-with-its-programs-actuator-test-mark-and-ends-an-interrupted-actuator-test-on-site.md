@@ -1,7 +1,7 @@
 # ADR-576: The Agent Compares a Job's Kind With Its Program's Actuator-Test Mark and Ends an Interrupted Actuator Test on Site
 
 **Date:** 2026-12-25
-**Status:** Accepted
+**Status:** Accepted (items 2, 4 and 5 revised by ADR-605: the agent records what a job takes, sends the cleanup, replaces the journal's verdict with `needsOnSiteRecovery` when an entry is unsettled, and ends an interrupted actuator test `failed` with `interruptedOutputsReturned` when everything settles)
 **Affects:** design 5.1, 5.3, 5.5, 5.6, 6.8, 8.2.5; `crates/agent` (`intake`, `job_report`, `docs/ngr-agent.md`);
 details ADR-558; amends ADR-513 item 3 and ADR-568 item 9, and replaces a consequence of ADR-560
 and of ADR-564

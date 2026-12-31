@@ -937,6 +937,26 @@ fn position(field: &Field<'_>, base: usize, edge: usize) -> Result<(usize, u32),
     }
 }
 
+/// The byte of `message` after the last of `params`, the parameters of a request whose first
+/// `AfterPrevious` parameter starts at byte `first`, placed as the encoder places them. No
+/// conversion is applied. `None` when `message` does not hold them all, or when one has a nested
+/// layout or takes its length from another field, which a sent parameter cannot.
+pub(crate) fn sent_fields_end(
+    params: Option<Fields<'_>>,
+    message: &[u8],
+    first: usize,
+) -> Option<usize> {
+    let decoder = Decoder::new(None, message);
+    params.into_iter().flatten().try_fold(first, |edge, field| {
+        if field.shape_type() != Shape::NONE {
+            return None;
+        }
+        let (byte, bit) = position(&field, 0, edge).ok()?;
+        let (_, after) = extract(&decoder, &field, message, byte, bit).ok()?;
+        Some(after)
+    })
+}
+
 /// Extracts a field's internal value; returns it with the byte edge after the field.
 fn extract(
     decoder: &Decoder<'_, '_>,

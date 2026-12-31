@@ -785,7 +785,7 @@ components:
                     sha256: { type: string, maxLength: 256, description: 64 upper-case hex digits }
           irSchemaVersions: { type: array, maxItems: 16, items: { type: integer } }
       examples:
-        - payload: {"type": "capabilities", "agentVersion": "0.1.0", "protocolVersion": 1, "platform": {"os": "linux", "nativeArch": "x86_64", "emulated": false, "mode": "user"}, "workers": [{"service": "j2534_0404", "abi": "linux-x86_64", "available": true}, {"service": "j2534_0404", "abi": "linux-x86", "available": false, "reason": "runtimeMissing"}], "vcis": [{"vciId": "sim-vci", "standard": "j2534_0404", "abi": "linux-x86_64", "abiInterpretation": "productDefined", "loadable": true}, {"vciId": "bench", "standard": "iso22900", "loadable": false, "reason": "unresolved"}], "irSchemaVersions": [25]}
+        - payload: {"type": "capabilities", "agentVersion": "0.1.0", "protocolVersion": 1, "platform": {"os": "linux", "nativeArch": "x86_64", "emulated": false, "mode": "user"}, "workers": [{"service": "j2534_0404", "abi": "linux-x86_64", "available": true}, {"service": "j2534_0404", "abi": "linux-x86", "available": false, "reason": "runtimeMissing"}], "vcis": [{"vciId": "sim-vci", "standard": "j2534_0404", "abi": "linux-x86_64", "abiInterpretation": "productDefined", "loadable": true}, {"vciId": "bench", "standard": "iso22900", "loadable": false, "reason": "unresolved"}], "irSchemaVersions": [26]}
 
     JobStateEvent:
       x-ngr-status: planned

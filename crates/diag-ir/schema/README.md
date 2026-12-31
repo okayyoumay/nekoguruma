@@ -75,7 +75,8 @@ identifier, runs the FlatBuffers verifier with limits that grow with the buffer 
 buffer whose offsets share data cannot unpack into a huge tree), accepts only
 `EcuDocument.schema_version == IR_SCHEMA_VERSION`, and then rejects what the verifier lets
 through: enum values and union tags the schema does not define, a document without its variant,
-source format or source digest, and layouts whose ids do not strictly increase. When the schema changes, bump
+source format or source digest, and layouts whose ids do not strictly increase. It also holds the IO
+control and routine services to the rules of `src/control.rs` (ADR-605). When the schema changes, bump
 `IR_SCHEMA_VERSION` and have the agent report its supported version via `capabilities` (9.5).
 
 ## Decoding

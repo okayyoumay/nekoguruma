@@ -2374,7 +2374,28 @@ where
                 restart::check_state(
                     program, &point, plan, &teardown, &sources, host, poll, cancelled,
                 )
-            })?;
+            });
+            // The journal says the rewrite is complete only until the ECU is asked: any verdict
+            // but the read-back verification opens the plan's pass again, durably, so that no
+            // later cancel ends the job `cancelled` (ADR-609). A cancel taken before a verdict
+            // records nothing.
+            let reopened = !matches!(
+                state,
+                Ok(restart::StateCheck::ReadBackVerification) | Err(JobError::Cancelled)
+            ) && restart::completed_pass_interrupted(&point.facts);
+            if reopened && let Err(error) = journal.commit_section_entered(plan.boundaries.entry_pc)
+            {
+                // An on-site verdict stands: it ends the job whether or not the pass is
+                // recorded. Anything else must not go on without the record.
+                if !matches!(state, Err(JobError::OnSiteInterventionRequired(_))) {
+                    return Err(error.into());
+                }
+                tracing::warn!(
+                    error = %error,
+                    "the unconfirmed rewrite's pass could not be recorded"
+                );
+            }
+            let state = state?;
             if state == restart::StateCheck::ReadBackVerification {
                 // The match is the verification (ADR-271 item 1): the program goes on after the
                 // plan, with no erase and no reset for the verified plan.
@@ -2390,6 +2411,9 @@ where
             // the erase. A run start carrying the entry state is committed first (ADR-274),
             // so the entry state stays the one the journal finds behind a later end state.
             let mut replay = JobJournal::new(journal, sources.clone());
+            if reopened {
+                replay.keep_open_until_rewritten(plan.boundaries.entry_pc);
+            }
             replay.run_start(&point.entry_state)?;
             let run_start = point.entry_state.steps;
             let vm = Vm::resume(point.entry_state.clone());
@@ -2501,7 +2525,8 @@ where
 /// VM state journaled at `plan`'s end (`restart::plan_end_state`) to the program's end, as a
 /// first run would and with its journaling, so a later plan or a final reset runs as on a first
 /// run. It commits no run start (ADR-274 item 4): a run start that is not at the entry would
-/// leave a later redo of this plan without its entry state. A cancel that arrived before ends
+/// leave a later redo of this plan without its entry state. It first settles the section pass
+/// the plan left open (`JobJournal::continue_after_plan`, ADR-609). A cancel that arrived before ends
 /// the job in [`JobError::Cancelled`]. Then, before anything is sent, a program whose
 /// continuation could send a request again unsafely (`restart::unsafe_continuation`) ends in
 /// [`OnSiteReason::UnsafeContinuation`], and a journal with no usable state at the plan's end in
@@ -2532,6 +2557,9 @@ where
         + ProcedurePosition,
     S: Store,
 {
+    let mut tail = JobJournal::new(journal, sources);
+    // Before the cancel below: a cancel is judged by the passes the journal holds open.
+    tail.continue_after_plan(program, plan)?;
     // As at the start of every restart step: a cancel ends the job before the next verdict.
     if cancelled.load(Ordering::Relaxed) {
         return Err(JobError::Cancelled);
@@ -2555,18 +2583,17 @@ where
             confirmed,
         })
     };
-    let mut end_state = match restart::plan_end_state(program, journal.state(), plan) {
+    let mut end_state = match restart::plan_end_state(program, tail.state(), plan) {
         Ok(end_state) => end_state,
         Err(error) => return Err(missing(format!("{error:?}"), teardown, confirmed)),
     };
     // The continuation's records come after the journal's last one, as a restart's do.
-    end_state.steps = restart::next_steps(journal.state());
+    end_state.steps = restart::next_steps(tail.state());
     let run_start = end_state.steps;
     let vm = Vm::resume(end_state);
     if let Err(error) = vm.check_state(program) {
         return Err(missing(error.to_string(), teardown, confirmed));
     }
-    let mut tail = JobJournal::new(journal, sources);
     match run_vm(
         program,
         host,
@@ -3420,6 +3447,8 @@ mod tests {
     use worker_host::client::WorkerClient;
 
     use super::*;
+    use crate::job_report::{self, JournalReading};
+    use shared_proto::JobState;
 
     /// [`resume_on`] that stops a redone transfer before its erase (step 4c), ending in
     /// `StoppedBeforeErase` with the restart's outcomes so far; any other job ends as in
@@ -12253,8 +12282,9 @@ def main():
         let result = resume(&program, &dir, &mut host, false);
         assert!(matches!(result, Err(JobError::Host { .. })), "{result:?}");
         let after = Journal::read(&dir, &job_key()).unwrap();
-        // The resume record and the run start, and no step.
-        assert_eq!(after.records, before.records + 1 + 1);
+        // The resume record, the plan's pass opened again since the ECU did not confirm the
+        // rewrite (ADR-609), and the run start; no step.
+        assert_eq!(after.records, before.records + 1 + 1 + 1);
         assert_eq!(after.facts.last_step, before.facts.last_step);
         let plan = &program.flash[0];
         let (run_start_at, _) = after.last_vm_state.as_ref().unwrap();
@@ -14562,6 +14592,479 @@ def main():
         );
         assert!(matches!(result, Err(JobError::Cancelled)), "{result:?}");
         assert!(full_log(&host).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The passes the journal of [`job_key`] in `dir` holds open.
+    fn open_passes(dir: &std::path::Path) -> Vec<u32> {
+        let state = Journal::read(dir, &job_key()).unwrap();
+        state.open_sections().unwrap().iter().copied().collect()
+    }
+
+    /// The state an operator's cancel of a live run gives the job of the journal in `dir`.
+    fn run_cancel_end(program: &Program, dir: &std::path::Path) -> JobState {
+        let reading = JournalReading::read(dir, &job_key(), program, false);
+        let state = reading
+            .standing
+            .ended_by_run_cancel(true)
+            .expect("a cancel decides the end");
+        job_report::cancel_end(state, reading.section_open == Some(true))
+    }
+
+    /// The continuation after the verified plan of the journal in `dir`.
+    fn go_on_after_plan(
+        program: &Program,
+        dir: &std::path::Path,
+        host: &mut FlashHost,
+        cancelled: &AtomicBool,
+    ) -> Result<VmState, JobError> {
+        continue_after_plan(
+            program,
+            host,
+            JobLimits::default(),
+            cancelled,
+            Journal::open(dir, &job_key()).unwrap(),
+            identity_sources(),
+            &program.flash[0],
+            restart::Teardown::CompletedPath,
+            restart::Confirmation {
+                after_passive_retry: false,
+            },
+        )
+    }
+
+    /// A plan with a replayed request, followed by two requests that are safe to repeat.
+    fn rewrite_then_requests() -> Program {
+        let mut program = flash_program_around(
+            Vec::new(),
+            vec![
+                Op::PushBytes(0),
+                Op::ServiceRequest { service: 0x11 },
+                Op::Pop,
+            ],
+        );
+        program.code.extend([
+            Op::PushBytes(0),
+            Op::ServiceRequest { service: 0x31 },
+            Op::Pop,
+            Op::PushBytes(0),
+            Op::ServiceRequest { service: 0x3E },
+            Op::Pop,
+        ]);
+        program.flash[0].max_resumes = 3;
+        safe_outside_the_plan(program)
+    }
+
+    /// The first run of `program` that loses the answer to the request `service`.
+    fn lose_request(service: u16) -> impl Fn(&mut FlashHost) {
+        move |host| {
+            host.lose_service = Some(service);
+            host.link_loss = true;
+        }
+    }
+
+    /// A restart of the job in `dir`, whose ECU reports `version` and whose cancel arrives with
+    /// the request `cancel_at`.
+    fn restart_cancelled_at(
+        program: &Program,
+        dir: &std::path::Path,
+        version: &[u8],
+        cancel_at: u16,
+    ) -> (Result<VmState, JobError>, FlashHost) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut host = FlashHost::new(Rc::new(Cell::new(0)));
+        host.software_version = Some(version.to_vec());
+        host.voltage = Some(12_600);
+        host.cancel_on_service = Some((cancel_at, Arc::clone(&cancelled)));
+        let result = resume_on(
+            program,
+            &mut host,
+            JobLimits::default(),
+            &cancelled,
+            Journal::open(dir, &job_key()),
+            identity_sources(),
+            Some(&target()),
+            Some(b"SW02"),
+            None,
+            &test_content(),
+            &dir_slot(dir),
+        );
+        (result, host)
+    }
+
+    /// The services among what `host` was sent.
+    fn services(host: &FlashHost) -> Vec<u16> {
+        full_log(host)
+            .into_iter()
+            .filter_map(|sent| match sent {
+                Sent::Service(service, _) => Some(service),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Once the ECU has not confirmed a rewrite the journal shows as complete, a cancel ends on
+    /// site: also one taken before the redone transfer records a pass of its own. A redo that
+    /// completes leaves that pass, and a cancel after it ends `cancelled` (ADR-609).
+    #[test]
+    fn a_cancel_of_a_redone_rewrite_ends_on_site_until_it_completes() {
+        let program = rewrite_then_requests();
+        let entry = program.flash[0].boundaries.entry_pc;
+        let dir = journal_dir("redo-then-cancel");
+        first_run_intending(&program, &dir, lose_request(0x31));
+        assert_eq!(run_cancel_end(&program, &dir), JobState::Cancelled);
+
+        let (result, host) = restart_cancelled_at(&program, &dir, b"SW01", 0x11);
+        assert!(matches!(result, Err(JobError::Cancelled)), "{result:?}");
+        assert!(!services(&host).contains(&0x34), "no transfer had started");
+        assert_eq!(open_passes(&dir), [entry]);
+        assert!(matches!(
+            run_cancel_end(&program, &dir),
+            JobState::NeedsOnSiteRecovery { .. }
+        ));
+
+        let (result, host) = restart_cancelled_at(&program, &dir, b"SW01", 0x31);
+        assert!(matches!(result, Err(JobError::Cancelled)), "{result:?}");
+        assert!(services(&host).contains(&0x34), "the transfer was redone");
+        assert_eq!(open_passes(&dir), Vec::<u32>::new());
+        assert_eq!(run_cancel_end(&program, &dir), JobState::Cancelled);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The pass a restart recorded when the ECU did not confirm the rewrite outlives that run, so
+    /// the next dequeue's cancel ends on site. A later restart that accepts the read-back
+    /// verification leaves it ahead of its cancel check, and a cancel then ends `cancelled`
+    /// (ADR-609).
+    #[test]
+    fn an_accepted_verification_settles_the_pass_an_unconfirmed_one_left() {
+        let program = rewrite_then_requests();
+        let entry = program.flash[0].boundaries.entry_pc;
+        let dir = journal_dir("redo-then-verify");
+        first_run_intending(&program, &dir, lose_request(0x31));
+
+        // The ECU reports the old version, and the redo loses its first replayed request.
+        let (result, _) = restart_intending(&program, &dir, |host| {
+            host.voltage = Some(12_600);
+            lose_request(0x11)(host);
+        });
+        assert!(matches!(result, Err(JobError::Host { .. })), "{result:?}");
+        assert_eq!(open_passes(&dir), [entry]);
+        assert!(matches!(
+            run_cancel_end(&program, &dir),
+            JobState::NeedsOnSiteRecovery { .. }
+        ));
+
+        // An unexpected version after that ends on site; the pass stays.
+        let (result, _) = restart_intending(&program, &dir, |host| {
+            host.software_version = Some(b"XX99".to_vec());
+        });
+        assert!(
+            matches!(
+                reason_of(&result),
+                OnSiteReason::UnexpectedSoftwareVersion { .. }
+            ),
+            "{result:?}"
+        );
+        assert_eq!(open_passes(&dir), [entry]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // The same journal up to the unconfirmed verdict, without the redo's run start, which
+        // would leave no state to go on from at the plan's end.
+        let dir = journal_dir("unconfirmed-then-verify");
+        first_run_intending(&program, &dir, lose_request(0x31));
+        let (result, _) = restart_intending(&program, &dir, |host| {
+            host.software_version = Some(b"XX99".to_vec());
+        });
+        assert!(
+            matches!(
+                reason_of(&result),
+                OnSiteReason::UnexpectedSoftwareVersion { .. }
+            ),
+            "{result:?}"
+        );
+        assert_eq!(open_passes(&dir), [entry]);
+        let (result, host) = restart_cancelled_at(&program, &dir, b"SW02", 0x31);
+        assert!(matches!(result, Err(JobError::Cancelled)), "{result:?}");
+        assert_eq!(services(&host).last(), Some(&0x31));
+        assert_eq!(open_passes(&dir), Vec::<u32>::new());
+        assert_eq!(run_cancel_end(&program, &dir), JobState::Cancelled);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A redo whose plan leaves its first section before the erase keeps the pass the restart
+    /// recorded until the rewrite is complete: a cancel or a crash there ends on site (ADR-609).
+    #[test]
+    fn a_redo_keeps_its_pass_open_across_an_interruptible_point_before_the_erase() {
+        let mut program = flash_program_around(
+            Vec::new(),
+            vec![
+                Op::PushBytes(0),
+                Op::ServiceRequest { service: 0x11 },
+                Op::Pop,
+                Op::PushBytes(0),
+                Op::ServiceRequest { service: 0x12 },
+                Op::Pop,
+            ],
+        );
+        program.code.extend([
+            Op::PushBytes(0),
+            Op::ServiceRequest { service: 0x31 },
+            Op::Pop,
+            Op::PushBytes(0),
+            Op::ServiceRequest { service: 0x3E },
+            Op::Pop,
+        ]);
+        program.flash[0].max_resumes = 3;
+        let mut program = safe_outside_the_plan(program);
+        let entry = program.flash[0].boundaries.entry_pc;
+        program.sections.push(diag_ir::Section {
+            start_pc: entry,
+            end_pc: entry + 3,
+            interruptible: Interruptible::No,
+            idempotency: diag_ir::Idempotency::Safe,
+            expected_millis: 0,
+        });
+        program.validate().expect("the fixture is a valid program");
+
+        // A cancel with the request after the section, and a crash there.
+        let dir = journal_dir("redo-cancel-before-erase");
+        first_run_intending(&program, &dir, lose_request(0x31));
+        let (result, host) = restart_cancelled_at(&program, &dir, b"SW01", 0x12);
+        assert!(matches!(result, Err(JobError::Cancelled)), "{result:?}");
+        assert!(!services(&host).contains(&0x34), "no transfer had started");
+        assert_eq!(open_passes(&dir), [entry]);
+        assert!(matches!(
+            run_cancel_end(&program, &dir),
+            JobState::NeedsOnSiteRecovery { .. }
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let dir = journal_dir("redo-crash-before-erase");
+        first_run_intending(&program, &dir, lose_request(0x31));
+        let (result, _) = restart_intending(&program, &dir, |host| {
+            host.voltage = Some(12_600);
+            lose_request(0x12)(host);
+        });
+        assert!(matches!(result, Err(JobError::Host { .. })), "{result:?}");
+        assert_eq!(open_passes(&dir), [entry]);
+        assert!(matches!(
+            run_cancel_end(&program, &dir),
+            JobState::NeedsOnSiteRecovery { .. }
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let dir = journal_dir("redo-completes-past-section");
+        first_run_intending(&program, &dir, lose_request(0x31));
+        let (result, _) = restart_cancelled_at(&program, &dir, b"SW01", 0x31);
+        assert!(matches!(result, Err(JobError::Cancelled)), "{result:?}");
+        assert_eq!(open_passes(&dir), Vec::<u32>::new());
+        assert_eq!(run_cancel_end(&program, &dir), JobState::Cancelled);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An ECU whose software version cannot be read has not confirmed the rewrite: a later cancel
+    /// ends on site (ADR-609).
+    #[test]
+    fn a_version_not_established_leaves_the_rewrite_unconfirmed() {
+        let program = rewrite_then_requests();
+        let dir = journal_dir("version-not-read");
+        first_run_intending(&program, &dir, lose_request(0x31));
+        let (result, _) = restart_intending(&program, &dir, |host| {
+            host.fail_reads = vec![[0xF1, 0x95]];
+        });
+        assert!(
+            matches!(
+                reason_of(&result),
+                OnSiteReason::SoftwareVersionNotEstablished { .. }
+            ),
+            "{result:?}"
+        );
+        assert!(matches!(
+            run_cancel_end(&program, &dir),
+            JobState::NeedsOnSiteRecovery { .. }
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A cancel taken while the software version is read has no verdict to act on: nothing is
+    /// recorded, and the journal's completed rewrite still ends the job `cancelled` (ADR-609).
+    #[test]
+    fn a_cancel_during_the_version_read_records_nothing() {
+        let program = rewrite_then_requests();
+        let dir = journal_dir("cancel-in-version-read");
+        first_run_intending(&program, &dir, lose_request(0x31));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut host = FlashHost::new(Rc::new(Cell::new(0)));
+        host.cancel_on_read = Some(([0xF1, 0x95], Arc::clone(&cancelled)));
+        let result = resume_on(
+            &program,
+            &mut host,
+            JobLimits::default(),
+            &cancelled,
+            Journal::open(&dir, &job_key()),
+            identity_sources(),
+            Some(&target()),
+            Some(b"SW02"),
+            None,
+            &test_content(),
+            &dir_slot(&dir),
+        );
+        assert!(matches!(result, Err(JobError::Cancelled)), "{result:?}");
+        assert_eq!(run_cancel_end(&program, &dir), JobState::Cancelled);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where the pass of an unconfirmed rewrite cannot be recorded, an on-site verdict stands and
+    /// a redo does not go on (ADR-609).
+    #[test]
+    fn a_pass_that_cannot_be_recorded_keeps_an_on_site_verdict() {
+        let program = rewrite_then_requests();
+        let dir = journal_dir("record-fails");
+        first_run_intending(&program, &dir, lose_request(0x31));
+        let restart = |version: &[u8]| {
+            let commits = Rc::new(Cell::new(0));
+            // The first commit is the resume, the second the pass.
+            let store = CountingStore {
+                commits: Rc::clone(&commits),
+                fail_at: Some(2),
+            };
+            let mut host = FlashHost::new(commits);
+            host.software_version = Some(version.to_vec());
+            host.voltage = Some(12_600);
+            let result = resume_on(
+                &program,
+                &mut host,
+                JobLimits::default(),
+                &AtomicBool::new(false),
+                Ok(Journal::holding(
+                    store,
+                    Journal::read(&dir, &job_key()).unwrap(),
+                )),
+                identity_sources(),
+                Some(&target()),
+                Some(b"SW02"),
+                None,
+                &test_content(),
+                &dir_slot(&dir),
+            );
+            (result, host)
+        };
+        let (result, _) = restart(b"XX99");
+        assert!(
+            matches!(
+                reason_of(&result),
+                OnSiteReason::UnexpectedSoftwareVersion { .. }
+            ),
+            "{result:?}"
+        );
+        let (result, host) = restart(b"SW01");
+        assert!(
+            matches!(result, Err(JobError::Journal(JournalError::Io(_)))),
+            "{result:?}"
+        );
+        assert!(!services(&host).contains(&0x11), "nothing is replayed");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A plan end inside a wider section: the continuation goes on in the plan's open pass,
+    /// whether it is keyed by the entry or, where the entry may be interrupted, by a later
+    /// instruction of the plan. It opens no other and records it as left on its way out. A cancel
+    /// before that ends on site, and one held to there ends `cancelled` (ADR-609).
+    #[test]
+    fn a_continuation_inside_a_wider_section_goes_on_in_the_plans_pass() {
+        for from_entry in [true, false] {
+            let mut program = safe_outside_the_plan(program_with_tail([
+                Op::PushBytes(0),
+                Op::ServiceRequest { service: 0x31 },
+                Op::Pop,
+                Op::PushBytes(0),
+                Op::ServiceRequest { service: 0x3E },
+                Op::Pop,
+            ]));
+            let b = program.flash[0].boundaries;
+            let key = if from_entry { b.entry_pc } else { b.erase_pc };
+            let end = b.post_transfer_end_pc;
+            program.sections.push(diag_ir::Section {
+                start_pc: key,
+                end_pc: end + 2,
+                interruptible: Interruptible::No,
+                idempotency: diag_ir::Idempotency::Safe,
+                expected_millis: 0,
+            });
+            program.validate().expect("the fixture is a valid program");
+            let dir = journal_dir("continue-inside-section");
+            first_run_intending(&program, &dir, lose_request(0x31));
+            assert_eq!(open_passes(&dir), [key]);
+
+            let mut host = FlashHost::new(Rc::new(Cell::new(0)));
+            let result = go_on_after_plan(&program, &dir, &mut host, &AtomicBool::new(true));
+            assert!(matches!(result, Err(JobError::Cancelled)), "{result:?}");
+            assert!(full_log(&host).is_empty());
+            assert!(matches!(
+                run_cancel_end(&program, &dir),
+                JobState::NeedsOnSiteRecovery { .. }
+            ));
+
+            let mut host = FlashHost::new(Rc::new(Cell::new(0)));
+            lose_request(0x31)(&mut host);
+            let result = go_on_after_plan(&program, &dir, &mut host, &AtomicBool::new(false));
+            assert!(matches!(result, Err(JobError::Host { .. })), "{result:?}");
+            assert_eq!(open_passes(&dir), [key]);
+
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let mut host = FlashHost::new(Rc::new(Cell::new(0)));
+            host.cancel_on_service = Some((0x31, Arc::clone(&cancelled)));
+            let result = go_on_after_plan(&program, &dir, &mut host, &cancelled);
+            assert!(matches!(result, Err(JobError::Cancelled)), "{result:?}");
+            assert_eq!(
+                services(&host),
+                [0x31],
+                "the next request follows the cancel"
+            );
+            assert_eq!(open_passes(&dir), Vec::<u32>::new());
+            assert_eq!(run_cancel_end(&program, &dir), JobState::Cancelled);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// With two flash plans and an interruptible gap between them, a cancel between the first
+    /// one's end and the second one's entry ends `cancelled` (ADR-609).
+    #[test]
+    fn a_cancel_between_two_flash_plans_ends_cancelled() {
+        let mut program = flash_program();
+        program.code.extend([
+            Op::PushBytes(0),
+            Op::ServiceRequest { service: 0x3E },
+            Op::Pop,
+        ]);
+        let second = append_plan_with_setup(&mut program, 2, 0xFF05, None);
+        for index in 0..2 {
+            let b = program.flash[index].boundaries;
+            program.sections.push(diag_ir::Section {
+                start_pc: b.entry_pc,
+                end_pc: b.post_transfer_end_pc,
+                interruptible: Interruptible::No,
+                idempotency: diag_ir::Idempotency::Safe,
+                expected_millis: 0,
+            });
+        }
+        assert!(program.flash[0].boundaries.post_transfer_end_pc < second);
+        program.validate().expect("the fixture is a valid program");
+        let dir = journal_dir("cancel-between-plans");
+        let mut journal = JobJournal::create(file_setup(&dir), None, &test_content()).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut host = FlashHost::new(Rc::new(Cell::new(0)));
+        host.cancel_on_service = Some((0x3E, Arc::clone(&cancelled)));
+        let result = run_on(
+            &program,
+            &mut host,
+            JobLimits::default(),
+            &cancelled,
+            Some(&mut journal),
+        );
+        assert!(matches!(result, Err(JobError::Cancelled)), "{result:?}");
+        drop(journal);
+        assert_eq!(run_cancel_end(&program, &dir), JobState::Cancelled);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

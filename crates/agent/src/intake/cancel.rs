@@ -5,7 +5,8 @@
 //! not cancelled (one whose `received` event was not appended as a held job, which appends it
 //! first); one that waits for on-site approval by taking it out of the waiting set into the
 //! queue; one being prepared by ending the wait it is in; a running one by setting the flag its
-//! run takes at the next interruptible point. Cancels are kept in memory until the job ends: the
+//! run takes at the next interruptible point. A cancel of a held job with a section pass left
+//! open ends nothing before its run, which holds it until the pass is left (ADR-610). Cancels are kept in memory until the job ends: the
 //! server sends one again until then.
 
 use shared_proto::is_canonical_uuid;

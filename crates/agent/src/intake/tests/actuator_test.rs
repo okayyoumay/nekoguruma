@@ -474,7 +474,12 @@ async fn a_cancel_does_not_stop_a_cleanup_after_a_restart() {
     let rig = Rig::new();
     let (worker, _stop) = rig.worker();
     let key = key_of(1, 1);
-    let (watched, first_step) = worker.watch(&key, None, true);
+    let mode = RunMode {
+        standing: Some(JournalStanding::CleanUp),
+        deadline: None,
+        ..RunMode::first(0)
+    };
+    let (watched, first_step) = worker.watch(&key, None, &mode);
     let job_cancel = Arc::clone(&watched.job_cancel);
     let lock_cancel = Arc::clone(&watched.lock_cancel);
     let intake = intake_over(&rig, &worker);
@@ -491,11 +496,6 @@ async fn a_cancel_does_not_stop_a_cleanup_after_a_restart() {
             comm_log: CommLogStatus::None,
             worker_end: WorkerEnd::Exited,
         })
-    };
-    let mode = RunMode {
-        standing: Some(JournalStanding::CleanUp),
-        deadline: None,
-        ..RunMode::first(0)
     };
     let ending = worker
         .supervise(

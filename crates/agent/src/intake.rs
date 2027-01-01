@@ -1617,11 +1617,14 @@ impl<S: WorkerSupply> Worker<S> {
                 }
                 // A begun job whose run failed before its first step (a link that did not open,
                 // a journal in use) is a transient failure before the run (ADR-513 item 11). A
-                // refusal every resume would meet again ends by the standing, below.
+                // refusal every resume would meet again ends by the standing, below, and so does
+                // a panic of the job's thread with a pass open, which is not tried again
+                // (ADR-608).
                 if let Err(error) = &result
                     && !began_now
                     && !mode.first_run()
                     && !matches!(error, JobError::StartDeadlinePassed)
+                    && !(mode.in_open_section() && matches!(error, JobError::Panicked))
                     && !(cancelled && matches!(error, JobError::Cancelled))
                     && !job_report::repeats_on_every_resume(error)
                 {

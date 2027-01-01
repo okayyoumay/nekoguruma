@@ -1520,21 +1520,25 @@ async fn a_live_actuator_test_with_a_pass_left_open_ends_with_its_outputs_return
     }
 }
 
-/// A panic of the job's thread is not tried again with a pass open, also on a resume.
+/// A panic of the job's thread is not tried again with a pass open, also on a resume, and
+/// also when it comes before the resume's first step.
 #[tokio::test(start_paused = true)]
 async fn a_job_thread_panic_with_a_pass_left_open_ends_on_site_on_a_resume() {
-    assert_eq!(
-        live_run_ends(
-            Passes::Open,
-            RunEnd::JobThreadPanic,
-            false,
-            true,
-            false,
-            false
-        )
-        .await,
-        vec![state("needsOnSiteRecovery", None)]
-    );
+    for began in [true, false] {
+        assert_eq!(
+            live_run_ends(
+                Passes::Open,
+                RunEnd::JobThreadPanic,
+                false,
+                began,
+                false,
+                false
+            )
+            .await,
+            vec![state("needsOnSiteRecovery", None)],
+            "began: {began}"
+        );
+    }
 }
 
 /// A run task that panics after its journal decided the job keeps that decision, and one that

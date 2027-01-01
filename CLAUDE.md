@@ -91,8 +91,10 @@ Documentation is written in English and file names are kebab-case.
 
 ADRs live in `docs/adr/` as `ADR-{NNN}-{short-slug}.md` and follow
 [docs/adr/TEMPLATE.md](docs/adr/TEMPLATE.md). Each new ADR gets a row in `docs/adr/INDEX.md`'s
-main table and an entry under the matching theme section at the bottom of that file: one
-`- ADR-{NNN}` line per ADR, in numeric order, with any status annotation after it in parentheses.
+main table (its Current Design cell left empty) and an entry under each part of the system it
+decides for in the "Classification by Part of the System" section at the bottom of that file, under
+that part's matching theme: one `- ADR-{NNN}` line per ADR, in numeric order, with any status
+annotation after it in parentheses (ADR-613).
 
 Write an ADR when a design choice is non-obvious (data structure, concurrency model, state
 machine, protocol interpretation, trust boundary), when a prior ADR is revised, or when a spec
@@ -106,13 +108,17 @@ the `adr-number-reservation` skill (`scripts/reserve-adr-number.sh` starts a wor
 `scripts/check-adr-index.sh` (CI) fails on duplicate numbers or `INDEX.md` drift.
 
 **Index conflicts:** two pull requests that each add an ADR both append to the end of
-`INDEX.md`'s table, and to the same theme list when they share a theme, so they conflict there.
+`INDEX.md`'s table, and to the same theme list when they share a part and theme, so they conflict there.
 This is accepted (the maintainer's decision; the index stays hand-maintained): resolve the
 conflict when it appears by merging `main`, keeping both sides' lines in numeric order, and
 running `scripts/check-adr-index.sh`.
 
 When superseding an ADR, set its `**Status:**` to `Superseded by ADR-{NNN}`; for a partial
-supersession, annotate instead, e.g. `Accepted (Decision item 2 superseded by ADR-{NNN})`.
+supersession, annotate instead, e.g. `Accepted (Decision item 2 superseded by ADR-{NNN})`. When
+that annotation makes an accepted ADR's Status name five or more other ADRs, also fill its
+Current Design cell in `INDEX.md` with where its design as it stands is described (design
+sections, a crate document's section), and update that cell when a later amendment moves it
+(ADR-613); `scripts/check-adr-index.sh` fails on an empty one.
 
 Older ADRs, notes and code comments in the worker crates record their provenance (PR numbers,
 review rounds, agent names). Those refer to earlier history that is not part of this repository;

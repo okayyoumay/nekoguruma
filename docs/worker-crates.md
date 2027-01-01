@@ -46,7 +46,7 @@ Related documents:
 | `j2534-0404-architecture.md` | How `j2534-0404-service` maps the D-PDU API onto J2534 v04.04 |
 | `j2534-2-support-plan.md` | J2534-2 feature areas covered, per phase and protocol family |
 | `glossary.md` | D-PDU API / J2534 terms |
-| `adr/` | Design decisions, cited from code and documents as `ADR-NNN` (`adr/INDEX.md` lists them by theme) |
+| `adr/` | Design decisions, cited from code and documents as `ADR-NNN` (`adr/INDEX.md` lists them by part of the system and theme) |
 | `crates/<crate>/docs/` | Per-crate implementation notes and detailed designs |
 
 Spec references: ISO 22900-2 (2009 and 2022) and SAE J2534-1 / J2534-2 are cited by clause

@@ -30,7 +30,9 @@ Procedure:
    structure, concurrency model, state machine, protocol interpretation,
    trust boundary), revise a prior ADR, or follow a spec requirement in a
    surprising way? If an ADR is added, check it has an `INDEX.md` row and a
-   theme-section entry, and run `scripts/check-adr-index.sh`. If you are
+   classification entry under its part and theme, and run `scripts/check-adr-index.sh`;
+   if the change amends an ADR so its Status names five or more other ADRs, check that
+   its Current Design cell is filled (ADR-613). If you are
    unsure whether an ADR is needed, say "uncertain" with the reason; do not
    guess either way.
 4. `work/` rule: run `scripts/check-work-refs.sh` on the changed files.

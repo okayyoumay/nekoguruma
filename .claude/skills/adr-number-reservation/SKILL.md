@@ -54,12 +54,16 @@ Rules:
 ## Step 2: write the ADR
 
 Create `docs/adr/ADR-{NNN}-{short-slug}.md` from `docs/adr/TEMPLATE.md`, add
-the `INDEX.md` row in numeric order and the theme-section entry (its own
-`- ADR-{NNN}` line, in numeric order), and run `scripts/check-adr-index.sh`.
+the `INDEX.md` row in numeric order (Current Design left empty) and an entry
+under each part of the system it decides for, in that part's theme, in
+"Classification by Part of the System" (its own `- ADR-{NNN}` line, in
+numeric order), and run `scripts/check-adr-index.sh`. An amended ADR whose
+Status comes to name five or more other ADRs gets its Current Design cell
+filled (ADR-613).
 
 Parallel ADR pull requests produce ordinary line conflicts in `INDEX.md`:
-all append at the bottom of the table, and two that add to the same theme
-both append at its end. These conflicts are accepted (CLAUDE.md, "Index
+all append at the bottom of the table, and two that add to the same part and
+theme both append at its end. These conflicts are accepted (CLAUDE.md, "Index
 conflicts"). Resolve them when they appear by merging `main`, keeping both
 sides' lines in numeric order, then run `scripts/check-adr-index.sh`.
 

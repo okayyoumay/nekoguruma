@@ -595,7 +595,7 @@ impl<S: WorkerSupply> Worker<S> {
 
 /// The end of a job whose standing is its end on its own, with the result of a completed run
 /// (ADR-606).
-fn settled_ending(standing: &JournalStanding) -> Option<Ending> {
+pub(super) fn settled_ending(standing: &JournalStanding) -> Option<Ending> {
     let state = standing.settled_state()?;
     let result = match standing {
         JournalStanding::Decided(JournalVerdict::Completed { vm_state }) => {

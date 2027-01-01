@@ -1944,6 +1944,32 @@ pub(crate) fn section_open_without_program(state: &JournalState) -> Option<bool>
 /// state before it still counts. A section entered after that record, with nothing recorded
 /// yet, is not seen.
 fn section_open_by_position(program: &Program, state: &JournalState) -> bool {
+    position(program, state).is_some_and(|pc| in_uninterruptible_section(program, pc))
+}
+
+/// For a journal with no section record whose positional reading puts the run inside a section
+/// ([`section_open_by_position`]), the key of the pass it was in: the first instruction of the
+/// uninterruptible instructions that lead up to that position, or a flash plan's entry among
+/// them (ADR-608). `None` otherwise.
+pub(crate) fn unrecorded_pass(program: &Program, state: &JournalState) -> Option<u32> {
+    if state.open_sections().is_some() {
+        return None;
+    }
+    let mut key = position(program, state).filter(|&pc| in_uninterruptible_section(program, pc))?;
+    while key > 0
+        && !program
+            .flash
+            .iter()
+            .any(|plan| plan.boundaries.entry_pc == key)
+        && in_uninterruptible_section(program, key - 1)
+    {
+        key -= 1;
+    }
+    Some(key)
+}
+
+/// The instruction the newest record that places the run puts it at.
+fn position(program: &Program, state: &JournalState) -> Option<u32> {
     let facts = &state.facts;
     // The pc of each, ordered by step count; a state after a step follows the step itself.
     let after_step = state.last_completed_state().map(|(at, bytes)| {
@@ -1959,7 +1985,7 @@ fn section_open_by_position(program: &Program, state: &JournalState) -> bool {
         .into_iter()
         .flatten()
         .max_by_key(|(order, _)| *order)
-        .is_some_and(|(_, pc)| in_uninterruptible_section(program, pc))
+        .map(|(_, pc)| pc)
 }
 
 /// Whether the instruction at `pc` is one request to the ECU and its answer (`ServiceRequest`,

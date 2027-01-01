@@ -1271,6 +1271,10 @@ enum Passes {
     Open,
     /// A later pass of the same section got through.
     Left,
+    /// A pass left open, and a procedure failure journaled after it.
+    Failed,
+    /// A pass left open, and a control still held.
+    Holding,
 }
 
 /// How the run of a live job ends.
@@ -1284,6 +1288,7 @@ enum RunEnd {
     DiagFail,
     StepLimit,
     Panic,
+    JobThreadPanic,
 }
 
 impl RunEnd {
@@ -1304,6 +1309,7 @@ impl RunEnd {
                 detail: "detail".to_owned(),
             },
             Self::StepLimit => JobError::StepLimit(7),
+            Self::JobThreadPanic => JobError::Panicked,
             Self::Panic => return None,
         })
     }
@@ -1337,6 +1343,21 @@ async fn live_run_ends(
     let state = postcard::to_allocvec(&Vm::new(&program).state).unwrap();
     journal.commit_run_start(at(0, 0), &state).unwrap();
     journal.commit_section_entered(1).unwrap();
+    if passes == Passes::Failed {
+        journal
+            .commit_procedure_failed(at(2, 2), "CODE", "detail")
+            .unwrap();
+    }
+    if passes == Passes::Holding {
+        journal
+            .commit_control_started(ControlStart {
+                target: 0,
+                item: ControlItem::IoControl { did: 0x1100 },
+                request: vec![0x2F, 0x11, 0x00, 0x00],
+                mask: None,
+            })
+            .unwrap();
+    }
     if passes == Passes::Left {
         journal.commit_run_start(at(0, 2), &state).unwrap();
         journal.commit_section_entered(1).unwrap();
@@ -1366,7 +1387,7 @@ async fn live_run_ends(
         RunMode::first(0)
     } else {
         RunMode {
-            in_section: Some(passes == Passes::Open),
+            in_section: Some(passes != Passes::Left),
             ..begun(JournalStanding::Clean)
         }
     };
@@ -1466,8 +1487,8 @@ async fn a_transient_failure_with_a_pass_left_open_is_tried_again_only_on_a_resu
     }
 }
 
-/// The attempts of a job that stays open with a pass left open are bounded: at the bound it ends
-/// on site.
+/// A job with a pass left open whose runs keep ending open (here its worker never launches) is
+/// queued again until the attempt bound, and then ends on site.
 #[tokio::test(start_paused = true)]
 async fn the_attempt_bound_ends_a_job_with_a_pass_left_open_on_site() {
     let document = vin_document(Some(&sectioned_program()));
@@ -1479,24 +1500,177 @@ async fn the_attempt_bound_ends_a_job_with_a_pass_left_open_on_site() {
             journal.commit_run_start(at(0, 0), &state).unwrap();
             journal.commit_section_entered(1).unwrap();
         });
-        held.attempts(1, Some(0), 5);
         vec![held.record(&spec)]
     });
     rig.objects.has(&document);
     assert_eq!(rig.ended(1).await, state("needsOnSiteRecovery", None));
-    assert_eq!(rig.vci_lookups(), 0);
+    assert_eq!(rig.vci_lookups(), 5);
 }
 
-/// An actuator test cancelled with a pass open ends on site, not as one whose outputs were
-/// returned; a failure of the agent's own still ends it that way (ADR-576).
+/// An actuator test that gave back what it held ends `interruptedOutputsReturned` with a pass
+/// open, cancelled or failed (ADR-576).
 #[tokio::test(start_paused = true)]
-async fn a_live_actuator_test_with_a_pass_left_open_is_on_site_when_cancelled() {
+async fn a_live_actuator_test_with_a_pass_left_open_ends_with_its_outputs_returned() {
+    for (end, cancel) in [(RunEnd::Cancelled, true), (RunEnd::Refused, false)] {
+        assert_eq!(
+            live_run_ends(Passes::Open, end, false, true, cancel, true).await,
+            vec![state("failed", Some("interruptedOutputsReturned"))],
+            "{end:?}"
+        );
+    }
+}
+
+/// A panic of the job's thread is not tried again with a pass open, also on a resume.
+#[tokio::test(start_paused = true)]
+async fn a_job_thread_panic_with_a_pass_left_open_ends_on_site_on_a_resume() {
     assert_eq!(
-        live_run_ends(Passes::Open, RunEnd::Cancelled, false, true, true, true).await,
+        live_run_ends(
+            Passes::Open,
+            RunEnd::JobThreadPanic,
+            false,
+            true,
+            false,
+            false
+        )
+        .await,
         vec![state("needsOnSiteRecovery", None)]
     );
+}
+
+/// A run task that panics after its journal decided the job keeps that decision, and one that
+/// panics with something held leaves the job open for its cleanup.
+#[tokio::test(start_paused = true)]
+async fn a_panic_of_the_run_task_keeps_what_the_journal_settles() {
     assert_eq!(
-        live_run_ends(Passes::Open, RunEnd::Refused, false, true, false, true).await,
-        vec![state("failed", Some("interruptedOutputsReturned"))]
+        live_run_ends(Passes::Failed, RunEnd::Panic, false, true, false, false).await,
+        vec![state("failed", Some("procedure"))]
     );
+    assert_eq!(
+        live_run_ends(Passes::Holding, RunEnd::Panic, false, true, false, false).await,
+        Vec::new()
+    );
+}
+
+/// Where the read at a run's end says nothing of the passes, what was known before the run
+/// stands.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_says_nothing_of_the_passes_keeps_what_was_known_before_the_run() {
+    for (in_section, expected) in [
+        (true, state("needsOnSiteRecovery", None)),
+        (false, state("failed", Some("jobRefused"))),
+    ] {
+        let rig = Rig::new();
+        let (worker, _stop) = rig.worker();
+        let key = held_job_one(&rig);
+        let (watched, _lock, _job, first_step) = watch_of(&worker, &key, 600);
+        let mode = RunMode {
+            in_section: Some(in_section),
+            ..begun(JournalStanding::Clean)
+        };
+        let ending = worker
+            .supervise(
+                &key,
+                async move {
+                    assert_eq!(first_step(), Begin::Go);
+                    Ok(ShellRun::<()> {
+                        result: Err(JobError::NoArtifact),
+                        comm_log: CommLogStatus::None,
+                        worker_end: WorkerEnd::Exited,
+                    })
+                },
+                watched,
+                &mode,
+                || JournalStanding::Clean,
+                |(): &()| Ok(String::new()),
+            )
+            .await;
+        worker.finish(&key, ending).await;
+        let events = rig.events(1).await;
+        assert_eq!(events.last(), Some(&expected), "{in_section}");
+    }
+}
+
+/// The journal of a flash job a resume goes on from, with a section pass left open in its plan
+/// or, past it, outside.
+fn flashing_journal_with_open_pass(dir: &std::path::Path, left: Left) {
+    flashing_journal(dir, left);
+    let mut journal = Journal::open(dir, &key_of(1, 1)).unwrap();
+    journal.commit_section_entered(2).unwrap();
+}
+
+/// How the live run of job 1 ends that loses its link with the journal
+/// [`flashing_journal_with_open_pass`] makes, as a first run or a resume.
+async fn live_flashing_link_loss(first: bool, cancel: bool) -> Vec<(String, Option<String>)> {
+    let rig = Rig::new();
+    let (worker, _stop) = rig.worker();
+    let key = held_job_one(&rig);
+    flashing_journal_with_open_pass(&rig.journal, Left::InThePlan);
+    let intake = intake_over(&rig, &worker);
+    let (watched, _lock, _job, first_step) = watch_of(&worker, &key, 600);
+    let run = async move {
+        assert_eq!(first_step(), Begin::Go);
+        if cancel {
+            intake.cancel(&job_id(1));
+        }
+        Ok(ShellRun::<()> {
+            result: Err(RunEnd::Link.error().expect("an error")),
+            comm_log: CommLogStatus::None,
+            worker_end: WorkerEnd::Exited,
+        })
+    };
+    let mode = if first {
+        RunMode::first(0)
+    } else {
+        begun(flashing_standing(&rig.journal))
+    };
+    let (dir, read_key) = (rig.journal.clone(), key.clone());
+    let ending = worker
+        .supervise(
+            &key,
+            run,
+            watched,
+            &mode,
+            move || JournalReading::read(&dir, &read_key, &flashing_program(), first),
+            |(): &()| Ok(String::new()),
+        )
+        .await;
+    assert!(matches!(ending, Ending::Open), "first run: {first}");
+    worker.finish(&key, ending).await;
+    rig.events(1)
+        .await
+        .into_iter()
+        .filter(|event| event.0 != "running")
+        .collect()
+}
+
+/// A run whose journal a resume goes on from stays open on a transient failure with a pass open,
+/// a first run too, and with a cancel in.
+#[tokio::test(start_paused = true)]
+async fn a_resumable_journal_with_a_pass_left_open_stays_open_on_a_transient_failure() {
+    for (first, cancel) in [(true, false), (false, false), (false, true)] {
+        assert_eq!(live_flashing_link_loss(first, cancel).await, Vec::new());
+    }
+}
+
+/// The next dequeue of such a job, cancelled, ends it on site for the section.
+#[cfg(debug_assertions)]
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_resumable_job_with_a_pass_left_open_ends_on_site_at_its_dequeue() {
+    use crate::document::tests::{document_with_session, read_service};
+    use diag_ir::declaration::DataKind;
+
+    let identity = read_service(1, "readVin", [0xF1, 0x90], DataKind::Ascii, 17);
+    let document = document_with_session(
+        vec![identity],
+        Some(postcard::to_allocvec(&flashing_program()).unwrap()),
+        true,
+    );
+    let rig = Rig::holding_jobs(|held| {
+        flashing_journal_with_open_pass(held.journal, Left::PastThePlan);
+        vec![held.record(&Spec::new(1, JobKind::Reprogram, &[&document]))]
+    });
+    rig.objects.has(&document);
+    rig.intake.cancel(&job_id(1));
+    assert_eq!(rig.ended(1).await, state("needsOnSiteRecovery", None));
+    assert_eq!(rig.vci_lookups(), 0);
 }

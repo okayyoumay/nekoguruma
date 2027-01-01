@@ -2137,7 +2137,7 @@ fn restart_order<H, S>(
     host: &mut H,
     limits: JobLimits,
     cancelled: &AtomicBool,
-    opened: Result<Journal<S>, JournalError>,
+    mut opened: Result<Journal<S>, JournalError>,
     sources: crate::inputs::ServiceSources,
     vin: Option<&crate::journal::Vin>,
     intended_software_version: Option<&[u8]>,
@@ -2225,6 +2225,15 @@ where
                 JobError::ArtifactDiffersFromJournal
             },
         );
+    }
+    // A journal with no section record places an interruption by its newest record, which this
+    // run moves: the pass it was in is recorded as entered first, so that only a complete pass
+    // of it clears it (ADR-608).
+    if let Ok(journal) = &mut opened
+        && restart::decided(journal.state()).is_none()
+        && let Some(key) = restart::unrecorded_pass(program, journal.state())
+    {
+        journal.commit_section_entered(key)?;
     }
     match decision {
         RestartDecision::OnSiteInterventionRequired(reason) => {
@@ -4547,6 +4556,64 @@ def main():
         )
         .expect("the redo completes");
         assert_eq!(open(&dir), Some(Vec::new()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A journal with no section record that places the run in a section has that pass recorded
+    /// before the resume runs, so the run's own records elsewhere do not clear it (ADR-608).
+    #[test]
+    fn a_resume_records_the_pass_a_journal_without_records_was_interrupted_in() {
+        use diag_ir::Idempotency::Safe;
+        // The first and the third request are each in a section; the second fails.
+        let mut program = plain_steps(&[(0x10, Safe), (0x22, Safe), (0x3E, Safe)]);
+        program.sections[0].interruptible = Interruptible::No;
+        program.sections[2].interruptible = Interruptible::No;
+        let failing = u32::try_from(
+            program
+                .code
+                .iter()
+                .enumerate()
+                .filter(|(_, op)| op.is_diagnostic_primitive())
+                .nth(1)
+                .expect("three primitives")
+                .0,
+        )
+        .unwrap();
+        program.code[failing as usize] = Op::ReadDtc { mask: 0xFF };
+        let (early, late) = (program.sections[0].start_pc, program.sections[2].start_pc);
+        let dir = journal_dir("unrecorded-pass");
+        let mut journal = Journal::create(
+            &dir,
+            &job_key(),
+            Some(&target()),
+            None,
+            None,
+            &test_content(),
+        )
+        .unwrap();
+        journal
+            .commit_step(StepRef { pc: late, steps: 1 }, None)
+            .unwrap();
+        drop(journal);
+
+        let result = resume_on(
+            &program,
+            &mut FlashHost::new(Rc::new(Cell::new(0))),
+            JobLimits::default(),
+            &AtomicBool::new(false),
+            Journal::open(&dir, &job_key()),
+            identity_sources(),
+            Some(&target()),
+            None,
+            None,
+            &test_content(),
+            &dir_slot(&dir),
+        );
+        assert!(matches!(result, Err(JobError::Host { .. })), "{result:?}");
+        let state = Journal::read(&dir, &job_key()).unwrap();
+        assert!(restart::section_open(&program, &state));
+        let open: Vec<_> = state.open_sections().unwrap().iter().copied().collect();
+        assert_eq!(open, [late], "the pass at {early} was left");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

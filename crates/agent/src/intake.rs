@@ -1536,10 +1536,20 @@ impl<S: WorkerSupply> Worker<S> {
         // A cleanup after a restart gives its own end; a failure before it says nothing of what
         // is held.
         let interrupts = actuator_test && began_now && !outlives_cancel;
-        let panicked = |open_pass: bool| {
+        let panicked = |standing: Option<&JournalStanding>, open_pass: bool| {
             if outlives_cancel {
                 tracing::warn!("a cleanup after a restart panicked; the job stays open");
                 Ending::Open
+            } else if let Some(standing) = standing.filter(|standing| standing.keeps_own_end()) {
+                // A decision journaled before the panic stands; what is held is given back by a
+                // later run.
+                tracing::error!("the job's run task panicked; its journal settles the end");
+                match standing {
+                    JournalStanding::Decided(_) => {
+                        resume::settled_ending(standing).unwrap_or(Ending::Open)
+                    }
+                    _ => Ending::Open,
+                }
             } else if interrupts {
                 tracing::warn!("an actuator test was interrupted; its run task panicked");
                 Ending::state(job_report::actuator_test_interrupted())
@@ -1559,8 +1569,11 @@ impl<S: WorkerSupply> Worker<S> {
             Err(error) if error.is_cancelled() => Ending::Open,
             Err(_) => {
                 let read: Option<JournalReading> = read_journal().await.ok();
-                let open_pass = read.and_then(|read| read.section_open);
-                panicked(open_pass.unwrap_or(mode.in_open_section()))
+                let open_pass = read.as_ref().and_then(|read| read.section_open);
+                panicked(
+                    read.as_ref().map(|read| &read.standing),
+                    open_pass.unwrap_or(mode.in_open_section()),
+                )
             }
             Ok(Err(VciShellError::Cancelled)) => {
                 if cancelled && let Some(state) = mode.ended_by_cancel() {
@@ -1629,7 +1642,7 @@ impl<S: WorkerSupply> Worker<S> {
                         );
                         JournalStanding::Clean.into()
                     }
-                    Err(_) => return panicked(mode.in_open_section()),
+                    Err(_) => return panicked(None, mode.in_open_section()),
                 };
                 // A journal that was not read says no more of its sections than it did before
                 // the run.
@@ -1641,7 +1654,15 @@ impl<S: WorkerSupply> Worker<S> {
                     && matches!(result, Err(JobError::Cancelled))
                     && let Some(state) = standing.ended_by_run_cancel(began_now)
                 {
-                    return Ending::state(job_report::cancel_end(state, open_pass));
+                    // An actuator test that gave back all it held is not a section left half
+                    // done (ADR-608).
+                    return Ending::state(
+                        if interrupts && open_pass && state == JobState::Cancelled {
+                            job_report::interrupted_outputs_returned()
+                        } else {
+                            job_report::cancel_end(state, open_pass)
+                        },
+                    );
                 }
                 let mut outcome = job_report::outcome(&result, mode.first_run(), &standing);
                 if open_pass {
@@ -1688,9 +1709,7 @@ impl<S: WorkerSupply> Worker<S> {
                     }
                     JobOutcome::Terminal(state)
                         if interrupts
-                            && !(cancelled
-                                && (state == JobState::Cancelled
-                                    || state == job_report::cancelled_in_section()))
+                            && !(cancelled && state == JobState::Cancelled)
                             && !matches!(standing, JournalStanding::Decided(_))
                             && !matches!(
                                 result,

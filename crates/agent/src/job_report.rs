@@ -183,6 +183,12 @@ impl JournalStanding {
         }
     }
 
+    /// Whether the journal settles the job's end without what a run reports: it holds a
+    /// decision, or something held that a later run gives back first.
+    pub fn keeps_own_end(&self) -> bool {
+        matches!(self, Self::Decided(_) | Self::CleanUp | Self::GivenBack)
+    }
+
     /// The standing of the journal of `key` in `dir`, read without changing it (`Journal::read`
     /// takes no lock, so it works while another run holds the journal).
     pub fn read(dir: &Path, key: &JobKey, program: &Program, first_run: bool) -> Self {
@@ -412,10 +418,12 @@ pub fn outcome<T>(
 /// `cancelled` that an operator asked for the job's cancel.
 ///
 /// A half-done section is not reported `cancelled`, `failed`, `preconditionFailed` or
-/// `expired`: the job needs on-site recovery. Three things keep their end: a procedure's failure,
-/// a stop its run made and an identity abort; a journal with something held, which a later run
-/// gives back first; and a transient failure of a resumed run that nobody cancelled, which stays
-/// open so that the attempt bound judges it. A first run is not left open for one.
+/// `expired`: the job needs on-site recovery. These keep their end: a procedure's failure, a stop
+/// its run made and an identity abort; a journal with something held, which a later run gives
+/// back first; a transient failure of a resumed run that nobody cancelled, which stays open so
+/// that the attempt bound judges it; and an open end of a journal a resume goes on from. A first
+/// run whose journal is clean is not left open, and a panic of the job's thread is the agent's
+/// own failure, never a transient one.
 pub fn ended_with_open_pass<T>(
     outcome: JobOutcome,
     result: &Result<T, JobError>,
@@ -427,10 +435,7 @@ pub fn ended_with_open_pass<T>(
     let Err(error) = result else {
         return outcome;
     };
-    if matches!(
-        standing,
-        JournalStanding::Decided(_) | JournalStanding::CleanUp | JournalStanding::GivenBack
-    ) {
+    if standing.keeps_own_end() {
         return outcome;
     }
     match error {
@@ -457,7 +462,8 @@ pub fn ended_with_open_pass<T>(
     };
     match outcome {
         JobOutcome::Terminal(JobState::Failed { .. } | JobState::PreconditionFailed { .. }) => {
-            if !first_run && !cancelled && !repeats_on_every_resume(error) {
+            let transient = !repeats_on_every_resume(error) && !matches!(error, JobError::Panicked);
+            if !first_run && !cancelled && transient {
                 JobOutcome::Open
             } else {
                 on_site(failed_in_section())
@@ -465,7 +471,7 @@ pub fn ended_with_open_pass<T>(
         }
         JobOutcome::Terminal(JobState::Expired) => on_site(expired_in_section()),
         JobOutcome::Terminal(JobState::Cancelled) if cancelled => on_site(cancelled_in_section()),
-        JobOutcome::Open if first_run => on_site(failed_in_section()),
+        JobOutcome::Open if matches!(error, JobError::Panicked) => on_site(failed_in_section()),
         other => other,
     }
 }

@@ -31,7 +31,7 @@ Workspace map (use it to narrow searches before grepping broadly):
   `vci-service-config`, `vci-service-launcher`.
 - Simulators: `sim-vci` (J2534 cdylib), `sim-ecu` (UDS responses).
 - Design: `docs/system-architecture.md` (cited by section number, e.g.
-  "7.3"); `docs/adr/` (ADRs, `INDEX.md` by theme); per-crate
+  "7.3"); `docs/adr/` (ADRs, `INDEX.md` by part of the system and theme); per-crate
   `crates/<crate>/docs/`. Interfaces: `api/` (OpenAPI/AsyncAPI), `schemas/`,
   `db/migrations/`.
 - `work/` is temporary working material (open items, backlog); search it

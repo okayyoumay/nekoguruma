@@ -1486,13 +1486,12 @@ impl JournalState {
     }
 
     /// Whether the journal records progress that only a run makes: a completed step, an intent, a
-    /// transfer, a first request, something held, a section pass, or the program's end. A journal that holds none
+    /// transfer, a first request, something held, or the program's end. A journal that holds none
     /// restarts the program from its first instruction and loses nothing.
     pub fn holds_progress(&self) -> bool {
         let facts = &self.facts;
         !self.open_controls().is_empty()
             || self.cleanup_passes > 0
-            || self.open_sections.is_some()
             || self.completed_state.is_some()
             || facts.last_step.is_some()
             || facts.last_intent.is_some()
@@ -5791,17 +5790,15 @@ mod tests {
         }
     }
 
-    /// Passes through non-interruptible instructions fold into the set of open keys, read back,
-    /// and count as progress (ADR-607).
+    /// Passes through non-interruptible instructions fold into the set of open keys and read
+    /// back; on their own they are no progress (ADR-607).
     #[test]
     fn section_passes_fold_into_the_open_keys_and_read_back() {
         let dir = TempDir::new();
         let mut j = Journal::create(&dir.0, &key(), None, None, None, &content()).expect("create");
         assert_eq!(j.state().open_sections(), None, "no section record yet");
-        assert!(!j.state().holds_progress());
         j.commit_section_entered(3).expect("entered");
-        assert!(j.state().holds_progress(), "a pass is progress");
-        assert!(j.state().begun());
+        assert!(!j.state().holds_progress(), "a pass alone is not progress");
         j.commit_section_entered(9).expect("entered");
         j.commit_section_entered(3).expect("entered again");
         j.commit_section_left(3).expect("left");

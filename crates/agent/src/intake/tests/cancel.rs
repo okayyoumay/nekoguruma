@@ -886,18 +886,20 @@ async fn cancel_after_interruption(
     last: Last,
     deadline_in: u64,
 ) -> ((String, Option<String>), Option<String>) {
-    end_after_interruption(last, deadline_in, true).await
+    end_after_interruption(last, deadline_in, true, "operator").await
 }
 
-/// [`cancel_after_interruption`], cancelled only when `cancel` says.
+/// [`cancel_after_interruption`], cancelled only when `cancel` says, for a job of `operator`.
 async fn end_after_interruption(
     last: Last,
     deadline_in: u64,
     cancel: bool,
+    operator: &'static str,
 ) -> ((String, Option<String>), Option<String>) {
     let document = vin_document(Some(&sectioned_program()));
     let mut spec = Spec::new(1, JobKind::Acquire, &[&document]);
     spec.deadline_in = deadline_in;
+    spec.operator = operator;
     let rig = Rig::holding_jobs(|held| {
         held.journal(1, |journal| {
             let program = sectioned_program();
@@ -1027,6 +1029,23 @@ async fn a_procedure_failure_inside_a_section_stays_failed() {
     assert_eq!(ended.0, "failed");
 }
 
+/// A refusal at the dequeue ends a job whose passes are all left as it ends one with no section
+/// record, and one with a pass open on site (ADR-607).
+#[tokio::test(start_paused = true)]
+async fn a_refusal_ends_on_site_only_while_a_pass_is_open() {
+    for (last, expected) in [
+        (Last::Left, state("failed", Some("operatorNotAllowed"))),
+        (
+            Last::PassedLater,
+            state("failed", Some("operatorNotAllowed")),
+        ),
+        (Last::Entered, state("needsOnSiteRecovery", None)),
+    ] {
+        let (ended, _) = end_after_interruption(last, 600, false, "someone else").await;
+        assert_eq!(ended, expected, "{last:?}");
+    }
+}
+
 /// A held job past its start deadline that no one cancelled, interrupted with a section's pass
 /// open, is not reported expired (ADR-607).
 #[tokio::test(start_paused = true)]
@@ -1035,7 +1054,7 @@ async fn an_expired_job_with_an_open_pass_asks_for_someone_at_the_vehicle() {
         (Last::Entered, state("needsOnSiteRecovery", None)),
         (Last::PassedLater, state("expired", None)),
     ] {
-        let (ended, detail) = end_after_interruption(last, 0, false).await;
+        let (ended, detail) = end_after_interruption(last, 0, false, "operator").await;
         assert_eq!(ended, expected, "{last:?}");
         assert_eq!(
             detail.is_some(),

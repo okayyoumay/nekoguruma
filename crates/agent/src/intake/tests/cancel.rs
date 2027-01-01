@@ -1261,3 +1261,242 @@ async fn a_cancel_after_a_run_start_at_a_plans_entry_keeps_the_section_stepped_i
     );
     assert_eq!(rig.vci_lookups(), 0);
 }
+
+// ---------------------------------------------------------------- a live run with an open pass
+
+/// What the journal of a live run of [`sectioned_program`] holds of its section at the end.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Passes {
+    /// An earlier run left a pass open and this one has not entered the section.
+    Open,
+    /// A later pass of the same section got through.
+    Left,
+}
+
+/// How the run of a live job ends.
+#[derive(Debug, Clone, Copy)]
+enum RunEnd {
+    Cancelled,
+    Link,
+    LinkUnconfirmed,
+    Refused,
+    DeadlinePassed,
+    DiagFail,
+    StepLimit,
+    Panic,
+}
+
+impl RunEnd {
+    /// The error the run reports, `None` for a run task that panics.
+    fn error(self) -> Option<JobError> {
+        Some(match self {
+            Self::Cancelled => JobError::Cancelled,
+            Self::Link => JobError::Link(crate::host::HostError::Rpc {
+                rpc: "StartComPrimitive",
+                status: Box::new(tonic::Status::unavailable("lost")),
+            }),
+            Self::LinkUnconfirmed => JobError::LinkUnconfirmed,
+            Self::Refused => JobError::NoArtifact,
+            Self::DeadlinePassed => JobError::StartDeadlinePassed,
+            Self::DiagFail => JobError::ProcedureFailed {
+                pc: 2,
+                code: "CODE".to_owned(),
+                detail: "detail".to_owned(),
+            },
+            Self::StepLimit => JobError::StepLimit(7),
+            Self::Panic => return None,
+        })
+    }
+}
+
+/// The events of job 1 after a live run that ends as `end`, with `passes` in the journal read at
+/// its end. `first` runs it as the job's first run rather than a resume, `began` lets it reach
+/// its first step, and `cancel` is an operator's cancel that comes after that step.
+/// `actuator` runs it as an actuator test.
+async fn live_run_ends(
+    passes: Passes,
+    end: RunEnd,
+    first: bool,
+    began: bool,
+    cancel: bool,
+    actuator: bool,
+) -> Vec<(String, Option<String>)> {
+    let rig = Rig::new();
+    let (worker, _stop) = rig.worker();
+    let key = held_job_one(&rig);
+    let program = sectioned_program();
+    let mut journal = Journal::create(
+        &rig.journal,
+        &key,
+        None,
+        None,
+        None,
+        &JobContent::Document([7; 32]),
+    )
+    .unwrap();
+    let state = postcard::to_allocvec(&Vm::new(&program).state).unwrap();
+    journal.commit_run_start(at(0, 0), &state).unwrap();
+    journal.commit_section_entered(1).unwrap();
+    if passes == Passes::Left {
+        journal.commit_run_start(at(0, 2), &state).unwrap();
+        journal.commit_section_entered(1).unwrap();
+        journal.commit_section_left(1).unwrap();
+    }
+    drop(journal);
+    let intake = intake_over(&rig, &worker);
+    let (mut watched, _lock, _job, first_step) = watch_of(&worker, &key, 600);
+    watched.actuator_test = actuator;
+    let run = async move {
+        if began {
+            assert_eq!(first_step(), Begin::Go);
+        }
+        if cancel {
+            intake.cancel(&job_id(1));
+        }
+        match end.error() {
+            Some(error) => Ok(ShellRun::<()> {
+                result: Err(error),
+                comm_log: CommLogStatus::None,
+                worker_end: WorkerEnd::Exited,
+            }),
+            None => panic!("scripted"),
+        }
+    };
+    let mode = if first {
+        RunMode::first(0)
+    } else {
+        RunMode {
+            in_section: Some(passes == Passes::Open),
+            ..begun(JournalStanding::Clean)
+        }
+    };
+    let dir = rig.journal.clone();
+    let read_key = key.clone();
+    let ending = worker
+        .supervise(
+            &key,
+            run,
+            watched,
+            &mode,
+            move || JournalReading::read(&dir, &read_key, &sectioned_program(), first),
+            |(): &()| Ok(String::new()),
+        )
+        .await;
+    worker.finish(&key, ending).await;
+    rig.events(1)
+        .await
+        .into_iter()
+        .filter(|event| event.0 != "running")
+        .collect()
+}
+
+/// A run that began and is cancelled before it gets through the section an earlier run left
+/// open needs someone at the vehicle; once a later pass got through, it ends `cancelled`.
+#[tokio::test(start_paused = true)]
+async fn a_live_run_cancelled_with_a_pass_left_open_ends_on_site() {
+    for first in [false, true] {
+        assert_eq!(
+            live_run_ends(Passes::Open, RunEnd::Cancelled, first, true, true, false).await,
+            vec![state("needsOnSiteRecovery", None)],
+            "first run: {first}"
+        );
+        assert_eq!(
+            live_run_ends(Passes::Left, RunEnd::Cancelled, first, true, true, false).await,
+            vec![state("cancelled", None)],
+            "first run: {first}"
+        );
+    }
+}
+
+/// A failure of the agent's own, a panic of the run task among them, does not end a job with a
+/// pass open `failed` or `preconditionFailed`, nor a passed start deadline `expired`.
+#[tokio::test(start_paused = true)]
+async fn the_agents_own_failure_with_a_pass_left_open_ends_on_site() {
+    for (end, began) in [
+        (RunEnd::Refused, true),
+        (RunEnd::Panic, true),
+        (RunEnd::Panic, false),
+        (RunEnd::DeadlinePassed, false),
+    ] {
+        assert_eq!(
+            live_run_ends(Passes::Open, end, false, began, false, false).await,
+            vec![state("needsOnSiteRecovery", None)],
+            "{end:?}, began: {began}"
+        );
+        let left = live_run_ends(Passes::Left, end, false, began, false, false).await;
+        assert!(
+            matches!(left[..], [(ref name, _)] if name == "failed" || name == "expired"),
+            "{end:?}: {left:?}"
+        );
+    }
+}
+
+/// The procedure's own failure and a stop the run made keep their end with a pass open.
+#[tokio::test(start_paused = true)]
+async fn a_verdict_of_the_run_stays_failed_with_a_pass_left_open() {
+    for (end, code) in [
+        (RunEnd::DiagFail, "procedure"),
+        (RunEnd::StepLimit, "procedureError"),
+    ] {
+        assert_eq!(
+            live_run_ends(Passes::Open, end, false, true, false, false).await,
+            vec![state("failed", Some(code))],
+            "{end:?}"
+        );
+    }
+}
+
+/// A transient failure with a pass open leaves a resumed job open for another attempt, and ends
+/// a first run on site at once. A cancel leaves nothing to try again.
+#[tokio::test(start_paused = true)]
+async fn a_transient_failure_with_a_pass_left_open_is_tried_again_only_on_a_resume() {
+    for end in [RunEnd::Link, RunEnd::LinkUnconfirmed] {
+        assert_eq!(
+            live_run_ends(Passes::Open, end, false, true, false, false).await,
+            Vec::new(),
+            "{end:?}"
+        );
+        for (first, cancel) in [(true, false), (false, true)] {
+            assert_eq!(
+                live_run_ends(Passes::Open, end, first, true, cancel, false).await,
+                vec![state("needsOnSiteRecovery", None)],
+                "{end:?}, first run: {first}, cancelled: {cancel}"
+            );
+        }
+    }
+}
+
+/// The attempts of a job that stays open with a pass left open are bounded: at the bound it ends
+/// on site.
+#[tokio::test(start_paused = true)]
+async fn the_attempt_bound_ends_a_job_with_a_pass_left_open_on_site() {
+    let document = vin_document(Some(&sectioned_program()));
+    let spec = Spec::new(1, JobKind::Acquire, &[&document]);
+    let rig = Rig::holding_jobs(|held| {
+        held.journal(1, |journal| {
+            let state = Vm::new(&sectioned_program()).state;
+            let state = postcard::to_allocvec(&state).unwrap();
+            journal.commit_run_start(at(0, 0), &state).unwrap();
+            journal.commit_section_entered(1).unwrap();
+        });
+        held.attempts(1, Some(0), 5);
+        vec![held.record(&spec)]
+    });
+    rig.objects.has(&document);
+    assert_eq!(rig.ended(1).await, state("needsOnSiteRecovery", None));
+    assert_eq!(rig.vci_lookups(), 0);
+}
+
+/// An actuator test cancelled with a pass open ends on site, not as one whose outputs were
+/// returned; a failure of the agent's own still ends it that way (ADR-576).
+#[tokio::test(start_paused = true)]
+async fn a_live_actuator_test_with_a_pass_left_open_is_on_site_when_cancelled() {
+    assert_eq!(
+        live_run_ends(Passes::Open, RunEnd::Cancelled, false, true, true, true).await,
+        vec![state("needsOnSiteRecovery", None)]
+    );
+    assert_eq!(
+        live_run_ends(Passes::Open, RunEnd::Refused, false, true, false, true).await,
+        vec![state("failed", Some("interruptedOutputsReturned"))]
+    );
+}

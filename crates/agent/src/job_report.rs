@@ -22,9 +22,10 @@ use crate::host::HostError;
 use crate::journal::{
     JobKey, Journal, JournalError, JournalState, MAX_FAILURE_DETAIL_LEN, StoppedRun,
 };
-use crate::oplog::LogSafe;
+use crate::oplog::{LogSafe, external};
 use crate::restart::{
     NotResumableCause, OnSiteReason, RestartDecision, classify, decided, reached_flash_plan,
+    section_open,
 };
 use crate::runner::{JobError, stopped_error, truncated};
 
@@ -186,6 +187,44 @@ impl JournalStanding {
     /// takes no lock, so it works while another run holds the journal).
     pub fn read(dir: &Path, key: &JobKey, program: &Program, first_run: bool) -> Self {
         Self::of(program, Journal::read(dir, key).as_ref(), first_run)
+    }
+}
+
+/// What a job's journal says at the end of its run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JournalReading {
+    pub standing: JournalStanding,
+    /// Whether the run was interrupted inside a section that may not be interrupted
+    /// ([`section_open`], ADR-607), `None` when the journal was not read or cannot be.
+    pub section_open: Option<bool>,
+}
+
+impl JournalReading {
+    /// What `journal` says, as [`JournalStanding::of`] and [`section_open`] read it.
+    pub fn of(
+        program: &Program,
+        journal: Result<&JournalState, &JournalError>,
+        first_run: bool,
+    ) -> Self {
+        Self {
+            section_open: journal.ok().map(|state| section_open(program, state)),
+            standing: JournalStanding::of(program, journal, first_run),
+        }
+    }
+
+    /// [`Self::of`] the journal of `key` in `dir`, read without changing it.
+    pub fn read(dir: &Path, key: &JobKey, program: &Program, first_run: bool) -> Self {
+        Self::of(program, Journal::read(dir, key).as_ref(), first_run)
+    }
+}
+
+/// A standing with nothing read of the section passes.
+impl From<JournalStanding> for JournalReading {
+    fn from(standing: JournalStanding) -> Self {
+        Self {
+            standing,
+            section_open: None,
+        }
     }
 }
 
@@ -366,6 +405,79 @@ pub fn outcome<T>(
         | JobError::ActuatorTestInterrupted
         | JobError::OnSiteInterventionRequired(_) => unreachable!("decided before the standing"),
     })
+}
+
+/// The end of a run whose journal holds a section pass left open, given the `outcome` that
+/// [`outcome`] gave for `result` (ADR-608). `began` says the run got to its first step and
+/// `cancelled` that an operator asked for the job's cancel.
+///
+/// A half-done section is not reported `cancelled`, `failed`, `preconditionFailed` or
+/// `expired`: the job needs on-site recovery. Three things keep their end: a procedure's failure,
+/// a stop its run made and an identity abort; a journal with something held, which a later run
+/// gives back first; and a transient failure of a resumed run that nobody cancelled, which stays
+/// open so that the attempt bound judges it. A first run is not left open for one.
+pub fn ended_with_open_pass<T>(
+    outcome: JobOutcome,
+    result: &Result<T, JobError>,
+    standing: &JournalStanding,
+    first_run: bool,
+    began: bool,
+    cancelled: bool,
+) -> JobOutcome {
+    let Err(error) = result else {
+        return outcome;
+    };
+    if matches!(
+        standing,
+        JournalStanding::Decided(_) | JournalStanding::CleanUp | JournalStanding::GivenBack
+    ) {
+        return outcome;
+    }
+    match error {
+        JobError::ProcedureFailed { .. }
+        | JobError::IdentityMismatch { .. }
+        | JobError::ActuatorTestInterrupted => return outcome,
+        // Before the first step these are refusals of the agent's own, not stops of a run.
+        JobError::StepLimit(_)
+        | JobError::ControlRefused { .. }
+        | JobError::ControlTimeLimit { .. }
+        | JobError::Vm { .. }
+            if began =>
+        {
+            return outcome;
+        }
+        _ => {}
+    }
+    let on_site = |state: JobState| {
+        tracing::warn!(
+            external = external(error),
+            "a run ended with a section pass left open"
+        );
+        JobOutcome::Terminal(state)
+    };
+    match outcome {
+        JobOutcome::Terminal(JobState::Failed { .. } | JobState::PreconditionFailed { .. }) => {
+            if !first_run && !cancelled && !repeats_on_every_resume(error) {
+                JobOutcome::Open
+            } else {
+                on_site(failed_in_section())
+            }
+        }
+        JobOutcome::Terminal(JobState::Expired) => on_site(expired_in_section()),
+        JobOutcome::Terminal(JobState::Cancelled) if cancelled => on_site(cancelled_in_section()),
+        JobOutcome::Open if first_run => on_site(failed_in_section()),
+        other => other,
+    }
+}
+
+/// `state`, the end an operator's cancel gives a job, or [`cancelled_in_section`] where it would
+/// report a job with a section pass left open as `cancelled`.
+pub fn cancel_end(state: JobState, open_pass: bool) -> JobState {
+    if open_pass && state == JobState::Cancelled {
+        cancelled_in_section()
+    } else {
+        state
+    }
 }
 
 /// The failed state of a procedure's own verdict: its code apart from the agent's, and its

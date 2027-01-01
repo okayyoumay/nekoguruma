@@ -84,7 +84,7 @@ use crate::identification::{
 };
 use crate::inputs::ServiceSources;
 use crate::instruction::VerifiedInstruction;
-use crate::job_report::{self, JobOutcome, JournalStanding};
+use crate::job_report::{self, JobOutcome, JournalReading, JournalStanding};
 use crate::journal::{DirSource, JobKey, Vin};
 use crate::journaling::JournalSetup;
 use crate::link::LinkConfig;
@@ -1334,7 +1334,7 @@ impl<S: WorkerSupply> Worker<S> {
                     run,
                     watched,
                     mode,
-                    move || JournalStanding::read(&dir, &standing_key, &program, first_run),
+                    move || JournalReading::read(&dir, &standing_key, &program, first_run),
                     |state: &VmState| vm_state_json(state),
                 )
                 .await
@@ -1425,14 +1425,16 @@ impl<S: WorkerSupply> Worker<S> {
     /// dropped, and its job stays open. An operator's cancel sets the same two flags and has no
     /// such bound: a run that holds it through a section runs on until the section ends
     /// (ADR-568). An actuator test that began ends on site unless its own verdict or an
-    /// operator's cancel ends it (ADR-576).
-    async fn supervise<T: Send + 'static>(
+    /// operator's cancel ends it (ADR-576). A run whose journal, read with `journal` at its end,
+    /// holds a section pass left open ends as [`job_report::ended_with_open_pass`] says
+    /// (ADR-608).
+    async fn supervise<T: Send + 'static, J: Into<JournalReading> + Send + 'static>(
         &self,
         key: &JobKey,
         run: impl Future<Output = Result<ShellRun<T>, VciShellError>> + Send + 'static,
         watched: Watched,
         mode: &RunMode,
-        standing: impl FnOnce() -> JournalStanding + Send + 'static,
+        journal: impl FnOnce() -> J + Send + 'static,
         to_json: impl FnOnce(&T) -> Result<String, ResultJsonError>,
     ) -> Ending {
         let Watched {
@@ -1534,20 +1536,32 @@ impl<S: WorkerSupply> Worker<S> {
         // A cleanup after a restart gives its own end; a failure before it says nothing of what
         // is held.
         let interrupts = actuator_test && began_now && !outlives_cancel;
-        let panicked = || {
+        let panicked = |open_pass: bool| {
             if outlives_cancel {
                 tracing::warn!("a cleanup after a restart panicked; the job stays open");
                 Ending::Open
             } else if interrupts {
                 tracing::warn!("an actuator test was interrupted; its run task panicked");
                 Ending::state(job_report::actuator_test_interrupted())
+            } else if open_pass {
+                tracing::error!("the job's run task panicked with a section pass left open");
+                Ending::state(job_report::failed_in_section())
             } else {
                 Ending::panicked()
             }
         };
+        // The journal is read on a blocking thread.
+        let read_journal = move || {
+            let span = tracing::Span::current();
+            tokio::task::spawn_blocking(move || span.in_scope(|| journal().into()))
+        };
         match joined {
             Err(error) if error.is_cancelled() => Ending::Open,
-            Err(_) => panicked(),
+            Err(_) => {
+                let read: Option<JournalReading> = read_journal().await.ok();
+                let open_pass = read.and_then(|read| read.section_open);
+                panicked(open_pass.unwrap_or(mode.in_open_section()))
+            }
             Ok(Err(VciShellError::Cancelled)) => {
                 if cancelled && let Some(state) = mode.ended_by_cancel() {
                     Ending::state(state)
@@ -1604,57 +1618,41 @@ impl<S: WorkerSupply> Worker<S> {
                     );
                     return Ending::Open;
                 }
-                // The journal is read on a blocking thread.
-                let span = tracing::Span::current();
                 // The standing does not decide an `Ok` run's outcome, so a read that fails
                 // leaves a finished run `completed`.
-                let standing = match tokio::task::spawn_blocking(move || span.in_scope(standing))
-                    .await
-                {
-                    Ok(standing) => standing,
+                let read: JournalReading = match read_journal().await {
+                    Ok(read) => read,
                     Err(error) if result.is_ok() => {
                         tracing::warn!(
                             error = &error as &dyn std::error::Error,
                             "the journal's standing could not be read; the finished run is reported all the same"
                         );
-                        JournalStanding::Clean
+                        JournalStanding::Clean.into()
                     }
-                    Err(_) => return panicked(),
+                    Err(_) => return panicked(mode.in_open_section()),
                 };
+                // A journal that was not read says no more of its sections than it did before
+                // the run.
+                let open_pass = read.section_open.unwrap_or(mode.in_open_section());
+                let standing = read.standing;
                 // An operator's cancel is not resumed, and one taken at a run's interruptible
                 // point does not end it on site only because a resume could not go on from there.
                 if cancelled
                     && matches!(result, Err(JobError::Cancelled))
                     && let Some(state) = standing.ended_by_run_cancel(began_now)
                 {
-                    return Ending::state(state);
+                    return Ending::state(job_report::cancel_end(state, open_pass));
                 }
                 let mut outcome = job_report::outcome(&result, mode.first_run(), &standing);
-                // A resumed run that failed before its first step left an interrupted section
-                // as it was, so the agent's own failure does not end the job `failed`
-                // (ADR-607). A procedure's own verdict stands.
-                if !began_now
-                    && mode.in_open_section()
-                    && matches!(standing, JournalStanding::Clean)
-                    && !matches!(
-                        result,
-                        Err(JobError::ProcedureFailed { .. } | JobError::IdentityMismatch { .. })
-                    )
-                {
-                    outcome = match outcome {
-                        JobOutcome::Terminal(JobState::Failed { code, .. }) => {
-                            tracing::warn!(
-                                code = code.wire_name(),
-                                external = result.as_ref().err().map(external),
-                                "a job interrupted in a section failed before its run"
-                            );
-                            JobOutcome::Terminal(job_report::failed_in_section())
-                        }
-                        JobOutcome::Terminal(JobState::Expired) => {
-                            JobOutcome::Terminal(job_report::expired_in_section())
-                        }
-                        other => other,
-                    };
+                if open_pass {
+                    outcome = job_report::ended_with_open_pass(
+                        outcome,
+                        &result,
+                        &standing,
+                        mode.first_run(),
+                        began_now,
+                        cancelled,
+                    );
                 }
                 match outcome {
                     JobOutcome::Terminal(JobState::Completed) => {
@@ -1690,7 +1688,9 @@ impl<S: WorkerSupply> Worker<S> {
                     }
                     JobOutcome::Terminal(state)
                         if interrupts
-                            && !(cancelled && state == JobState::Cancelled)
+                            && !(cancelled
+                                && (state == JobState::Cancelled
+                                    || state == job_report::cancelled_in_section()))
                             && !matches!(standing, JournalStanding::Decided(_))
                             && !matches!(
                                 result,

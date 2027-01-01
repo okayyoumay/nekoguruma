@@ -19,7 +19,9 @@
 //! comes over the loopback listener ([`listener`], ADR-579).
 //!
 //! An operator's cancel ([`crate::control::Intake::cancel`]) ends a job the agent holds as
-//! `cancelled`, at the run's next interruptible point once it runs ([`cancel`], ADR-568).
+//! `cancelled`, at the run's next interruptible point once it runs ([`cancel`], ADR-568). A job a
+//! restart interrupted with a section pass open is resumed first, and its run takes the cancel
+//! once the pass is left (ADR-610).
 //!
 //! A job is served in this order (ADR-511 item 2), and the first step that fails decides:
 //!
@@ -650,8 +652,10 @@ struct Watched {
     gate: Arc<StartGate>,
     /// Ends the shell's wait for the locks and its launch: the start deadline and the stop set it.
     lock_cancel: Arc<AtomicBool>,
-    /// Cancels the job itself: only a stop sets it.
+    /// Cancels the job itself: a stop and the operator's cancel set it.
     job_cancel: Arc<AtomicBool>,
+    /// Says the agent stops: the run takes it where it holds the operator's cancel (ADR-610).
+    job_stop: Arc<AtomicBool>,
     started: mpsc::UnboundedReceiver<()>,
     /// Set once the locks are held and the worker has launched.
     locked: Arc<AtomicBool>,
@@ -950,6 +954,11 @@ impl<S: WorkerSupply> Worker<S> {
         }
         if refined.is_some() && self.expired(mode.deadline) {
             return mode.ended_by_expiry();
+        }
+        if refined.is_some()
+            && let Some(ending) = self.held_past_bound(key, mode)
+        {
+            return ending;
         }
         if let Err(ending) = self.hold(instruction, key, mode).await {
             return ending;
@@ -1258,10 +1267,11 @@ impl<S: WorkerSupply> Worker<S> {
             mode: self.parts.mode,
             route,
         };
-        let (mut watched, first) = self.watch(key, deadline, mode.cleans_up());
+        let (mut watched, first) = self.watch(key, deadline, mode);
         watched.actuator_test = named.kind == JobKind::ActuatorTest;
         let lock_cancel = Arc::clone(&watched.lock_cancel);
         let job_cancel = Arc::clone(&watched.job_cancel);
+        let job_stop = Arc::clone(&watched.job_stop);
         let locked = Arc::clone(&watched.locked);
         match prepared {
             Prepared::Program {
@@ -1279,7 +1289,7 @@ impl<S: WorkerSupply> Worker<S> {
                     // run records it and a resume compares it with the journal's.
                     intended_software_version: named.intended_software_version.clone(),
                 };
-                let job = job.with_cancel(job_cancel);
+                let job = job.with_cancel(job_cancel).with_stop(job_stop);
                 let cleanup = self.cleanup.clone();
                 let resume = mode.resume;
                 let supply = Arc::clone(&self.parts.workers);
@@ -1387,12 +1397,10 @@ impl<S: WorkerSupply> Worker<S> {
 
     /// What [`Worker::supervise`] watches a run of `key` by, and the hook the run calls at its
     /// first step.
-    fn watch(
-        &self,
-        key: &JobKey,
-        deadline: Option<u64>,
-        outlives_cancel: bool,
-    ) -> (Watched, FirstStep) {
+    fn watch(&self, key: &JobKey, deadline: Option<u64>, mode: &RunMode) -> (Watched, FirstStep) {
+        // Neither a cleanup after a restart nor a run that holds the cancel is kept from its
+        // first step by it (ADR-605, ADR-610).
+        let outlives_cancel = mode.cleans_up() || mode.holds_cancel();
         let (first_step, started) = mpsc::unbounded_channel::<()>();
         let gate = Arc::new(StartGate::new());
         let (queue, hook_key) = (Arc::clone(&self.queue), key.clone());
@@ -1408,6 +1416,7 @@ impl<S: WorkerSupply> Worker<S> {
             gate,
             lock_cancel: Arc::new(AtomicBool::new(false)),
             job_cancel: Arc::new(AtomicBool::new(false)),
+            job_stop: Arc::new(AtomicBool::new(false)),
             started,
             locked: Arc::new(AtomicBool::new(false)),
             deadline,
@@ -1424,7 +1433,8 @@ impl<S: WorkerSupply> Worker<S> {
     /// released and a run that ended `Ok` is reported; only a run that does not end in time is
     /// dropped, and its job stays open. An operator's cancel sets the same two flags and has no
     /// such bound: a run that holds it through a section runs on until the section ends
-    /// (ADR-568). An actuator test that began ends on site unless its own verdict or an
+    /// (ADR-568). For a run that resumes with a section pass open, the cancel sets only the
+    /// job's flag, so that the wait for the locks is not cut (ADR-610). An actuator test that began ends on site unless its own verdict or an
     /// operator's cancel ends it (ADR-576). A run whose journal, read with `journal` at its end,
     /// holds a section pass left open ends as [`job_report::ended_with_open_pass`] says
     /// (ADR-608).
@@ -1441,12 +1451,21 @@ impl<S: WorkerSupply> Worker<S> {
             gate,
             lock_cancel,
             job_cancel,
+            job_stop,
             mut started,
             locked,
             deadline,
             actuator_test,
         } = watched;
+        let holds = mode.holds_cancel();
         let cancel_run = || {
+            if !holds {
+                lock_cancel.store(true, Ordering::Relaxed);
+            }
+            job_cancel.store(true, Ordering::Relaxed);
+        };
+        let end_run = || {
+            job_stop.store(true, Ordering::Relaxed);
             lock_cancel.store(true, Ordering::Relaxed);
             job_cancel.store(true, Ordering::Relaxed);
         };
@@ -1507,7 +1526,7 @@ impl<S: WorkerSupply> Worker<S> {
                 }
                 () = self.stop.requested(), if !stopping => {
                     stopping = true;
-                    cancel_run();
+                    end_run();
                     stop_bound.as_mut().reset(tokio::time::Instant::now() + RUN_STOP_BOUND);
                 }
                 () = &mut stop_bound, if stopping && !dropped => {
@@ -1604,16 +1623,6 @@ impl<S: WorkerSupply> Worker<S> {
                 if lock_timed_out && matches!(result, Err(JobError::StartDeadlinePassed)) {
                     tracing::warn!("the locks were not free within the bound; the job stays open");
                     return Ending::OpenBeforeLock;
-                }
-                // A resume the cancel ended before its first step left an interrupted section
-                // as it was (ADR-568).
-                if cancelled
-                    && !began_now
-                    && mode.in_section == Some(true)
-                    && matches!(result, Err(JobError::Cancelled))
-                    && let Some(state) = mode.ended_by_cancel()
-                {
-                    return Ending::state(state);
                 }
                 // A begun job whose run failed before its first step (a link that did not open,
                 // a journal in use) is a transient failure before the run (ADR-513 item 11). A

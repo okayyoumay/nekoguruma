@@ -1,7 +1,7 @@
 # ADR-608: A Live Run With an Open Section Pass Ends On Site When Cancelled or Failing
 
 **Date:** 2027-01-01
-**Status:** Accepted
+**Status:** Accepted (Decision items 2 and 3 and the rejected hold amended by ADR-610: the cancel is held while a pass is open)
 **Affects:** design 5.6, 8.2.5; `crates/agent` (`intake`, `job_report`, `restart`, `runner`), `crates/agent/docs/ngr-agent.md`; amends ADR-569 item 9, ADR-475 item 1, ADR-576 item 5, ADR-605 item 6 and ADR-607
 
 ## Context

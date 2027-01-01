@@ -1,7 +1,7 @@
 # ADR-607: The Journal Records Each Pass Through a Non-Interruptible Section
 
 **Date:** 2027-01-01
-**Status:** Accepted (the Consequence that a run that began is not judged by the records amended by ADR-608; Decision item 2 and the Consequence on a read-back verification amended by ADR-609)
+**Status:** Accepted (the Consequence that a run that began is not judged by the records amended by ADR-608; Decision item 2 and the Consequence on a read-back verification amended by ADR-609; Decision item 5 amended by ADR-610: a cancel is held while a pass is open)
 **Affects:** design 5.6, 8.2.5; `crates/agent` (`journal`, `journaling`, `restart`, `runner`, `intake`, `job_report`), `crates/agent/docs/ngr-agent.md`; amends ADR-568 item 9, ADR-592, the record sets of ADR-244 and ADR-335, ADR-337 Decision item 1, ADR-513 items 7 and 9, ADR-605 item 8
 
 ## Context

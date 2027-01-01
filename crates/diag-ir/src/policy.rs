@@ -415,7 +415,7 @@ pub enum KitProcedureRefusal {
         source: RequestRefusal,
     },
     #[error("the document declares no usable link: {0}")]
-    Link(LinkRefusal),
+    Link(#[source] LinkRefusal),
     /// It holds an HMI or record instruction, which only the server relays (ADR-340).
     #[error("the procedure needs the server")]
     NeedsServer,

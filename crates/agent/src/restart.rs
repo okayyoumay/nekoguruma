@@ -1135,8 +1135,10 @@ where
 ///
 /// A program that declares no software-version source is `SoftwareVersionNotEstablished` without
 /// a read. `teardown` is carried by both on-site reasons. A cancel stops it at the start, before
-/// and right after every read. Nothing here sends anything but ReadDataByIdentifier requests
-/// through the declared source.
+/// every read and after a read that decided nothing. An answer that decides (a decoded version or
+/// the no-application code) is judged even when a cancel arrived during the read, so it is never
+/// discarded (ADR-610). Nothing here sends anything but ReadDataByIdentifier requests through the
+/// declared source.
 #[expect(
     clippy::too_many_arguments,
     reason = "the restart's whole context, split only by what the caller owns"
@@ -1175,9 +1177,10 @@ where
             // Not before the first read, and not after the last: only between reads.
             wait_quietly(poll, poll, cancelled)?;
         }
-        match cancellable(cancelled, || {
-            read_identity_bytes(IdentityKind::SoftwareVersion, source, sources, host)
-        })? {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(JobError::Cancelled);
+        }
+        match read_identity_bytes(IdentityKind::SoftwareVersion, source, sources, host) {
             Ok(FieldBytes::Field(bytes)) => {
                 let version = Some(bytes.as_slice());
                 return if version == facts.intended_software_version.as_deref() {
@@ -1213,6 +1216,9 @@ where
                     "the ECU's software version could not be read"
                 );
             }
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(JobError::Cancelled);
         }
     }
     not_established()

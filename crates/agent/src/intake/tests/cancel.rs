@@ -1825,29 +1825,104 @@ async fn a_held_cancel_cuts_neither_the_first_step_nor_the_lock_wait_and_a_stop_
     }
 }
 
-/// A refusal every attempt would meet again ends a job with a held cancel on site.
+/// A refusal every attempt would meet again, here of an identification with no plan hash, ends
+/// a job with a held cancel on site for the refusal, not for the cancel.
 #[tokio::test(start_paused = true)]
 async fn a_permanent_refusal_with_a_held_cancel_ends_on_site() {
-    let (ended, ..) = end_after_interruption(Last::Entered, 600, true, "someone else").await;
-    assert_eq!(ended, state("needsOnSiteRecovery", None));
+    let document = vin_document(Some(&sectioned_program()));
+    let rig = Rig::holding_jobs(|held| {
+        held.journal(1, |journal| {
+            let state = Vm::new(&sectioned_program()).state;
+            let state = postcard::to_allocvec(&state).unwrap();
+            journal.commit_run_start(at(0, 0), &state).unwrap();
+            journal.commit_section_entered(1).unwrap();
+        });
+        vec![held.record(&Spec::new(1, JobKind::Identify, &[&document]))]
+    });
+    rig.objects.has(&document);
+    rig.intake.cancel(&job_id(1));
+    assert_eq!(rig.ended(1).await, state("needsOnSiteRecovery", None));
+    let texts = rig.outbox.texts_for_test().await;
+    let event: serde_json::Value = serde_json::from_str(texts.last().unwrap()).unwrap();
+    assert_eq!(
+        event["detail"].as_str(),
+        Some("failed while interrupted in a section that may not be interrupted")
+    );
+    assert_eq!(rig.vci_lookups(), 0);
 }
 
 /// A held job whose cancel is held keeps the place of a cancelled job, ahead of the ones that
-/// are not.
+/// are not, and its dequeue does not end it.
 #[tokio::test(start_paused = true)]
 async fn a_job_with_a_held_cancel_is_served_ahead_of_the_queued_ones() {
+    let queued = reading_document();
+    let interrupted = vin_document(Some(&sectioned_program()));
+    let rig = Rig::holding_jobs(|held| {
+        held.journal(2, |journal| {
+            let state = Vm::new(&sectioned_program()).state;
+            let state = postcard::to_allocvec(&state).unwrap();
+            journal.commit_run_start(at(0, 0), &state).unwrap();
+            journal.commit_section_entered(1).unwrap();
+        });
+        vec![
+            held.record(&Spec::new(1, JobKind::Acquire, &[&queued])),
+            held.record(&Spec::new(2, JobKind::Acquire, &[&interrupted])),
+        ]
+    });
+    rig.objects.has(&queued);
+    rig.objects.has(&interrupted);
+    rig.intake.cancel(&job_id(2));
+    rig.ended(1).await;
+    // Job 2 was resumed to the VCI before job 1, and is still open.
+    assert_eq!(rig.objects.fetches().first(), Some(&job_id(2)));
+    assert!(rig.events(2).await.is_empty());
+}
+
+/// A run that held the cancel through its pass and then took it ends `cancelled`.
+#[tokio::test(start_paused = true)]
+async fn a_held_cancel_taken_after_the_pass_closed_ends_cancelled() {
     let rig = Rig::new();
     let (worker, _stop) = rig.worker();
-    let held = |job: u32| {
-        rig.ledger.record(&job_id(job), 1, b"envelope").unwrap();
-        Entry::Held(HeldJob {
-            job_id: job_id(job),
-            generation: 1,
-            envelope: b"envelope".to_vec(),
-        })
+    let key = held_job_one(&rig);
+    let mut journal = Journal::create(
+        &rig.journal,
+        &key,
+        None,
+        None,
+        None,
+        &JobContent::Document([7; 32]),
+    )
+    .unwrap();
+    let start = postcard::to_allocvec(&Vm::new(&sectioned_program()).state).unwrap();
+    journal.commit_run_start(at(0, 0), &start).unwrap();
+    journal.commit_section_entered(1).unwrap();
+    journal.commit_section_left(1).unwrap();
+    drop(journal);
+    intake_over(&rig, &worker).cancel(&job_id(1));
+    let mode = RunMode {
+        in_section: Some(true),
+        ..begun(JournalStanding::Clean)
     };
-    worker.queue.lock().ready.extend([held(1), held(2)]);
-    intake_over(&rig, &worker).cancel(&job_id(2));
-    let next = worker.queue.next_ready().expect("a job is ready");
-    assert_eq!(next.key(), key_of(2, 1));
+    assert!(mode.holds_cancel());
+    let (watched, first_step) = worker.watch(&key, None, &mode);
+    let (dir, read_key) = (rig.journal.clone(), key.clone());
+    let ending = worker
+        .supervise(
+            &key,
+            async move {
+                assert_eq!(first_step(), Begin::Go);
+                Ok(ShellRun::<()> {
+                    result: Err(JobError::Cancelled),
+                    comm_log: CommLogStatus::None,
+                    worker_end: WorkerEnd::Exited,
+                })
+            },
+            watched,
+            &mode,
+            move || JournalReading::read(&dir, &read_key, &sectioned_program(), false),
+            |(): &()| Ok(String::new()),
+        )
+        .await;
+    worker.finish(&key, ending).await;
+    assert_eq!(rig.events(1).await.last(), Some(&state("cancelled", None)));
 }

@@ -1,7 +1,7 @@
 # ADR-609: A Cancel After a Completed Rewrite Ends the Job Cancelled
 
 **Date:** 2027-01-01
-**Status:** Accepted (the on-site end of a cancel with a pass open at a restart replaced by a hold, ADR-610)
+**Status:** Accepted (Decision items 2 and 3 amended by ADR-610: the on-site end of a cancel with a pass open at a restart replaced by a hold, and a version answer that decides judged before a cancel that arrived with it)
 **Affects:** design 5.6, 8.2.5; `crates/agent` (`job_report`, `journaling`, `restart`, `runner`), `crates/agent/docs/ngr-agent.md`; amends ADR-271 item 3, ADR-568 item 9, ADR-569 item 9 and ADR-607 (Decision item 2 and a Consequence); relies on ADR-330
 
 ## Context

@@ -1482,13 +1482,20 @@ fn run_job<C: WorkerApi>(
     // first, this handle is dropped last, so even a caller whose future is gone cannot hand the
     // VCI to another job while this one still tears its link down.
     let _guards = Arc::clone(guards);
-    // A resume holds a cancel that finds a section pass open (ADR-610); a stop is not held.
-    let holds_for_pass = || match &journal {
-        Some(JournalMode::Resume(setup)) => Journal::read(&setup.dir, &setup.key)
-            .is_ok_and(|state| restart::section_open(program, &state)),
-        _ => false,
+    // A resume holds a cancel that finds a section pass open (ADR-610); a stop is not held. A
+    // journal that cannot be read may hold one, so the run goes on to meet the fault itself.
+    // `section_open` is the predicate of `cancel_flag` once the pass a resume records first is in.
+    let taken = || match &journal {
+        Some(JournalMode::Resume(setup)) => match Journal::read(&setup.dir, &setup.key) {
+            Ok(state) => flag_for(restart::section_open(program, &state), cancelled, stop),
+            Err(JournalError::NotFound) => cancelled,
+            Err(_) => stop,
+        },
+        _ => cancelled,
     };
-    if stop.load(Ordering::Relaxed) || (cancelled.load(Ordering::Relaxed) && !holds_for_pass()) {
+    if stop.load(Ordering::Relaxed)
+        || (cancelled.load(Ordering::Relaxed) && taken().load(Ordering::Relaxed))
+    {
         return Err(JobError::Cancelled);
     }
     // A resumed job takes its journal's writer lock before the link is opened (ADR-255 item 7),
@@ -2829,11 +2836,17 @@ fn cancel_flag<'a>(
     cancelled: &'a AtomicBool,
     stop: &'a AtomicBool,
 ) -> &'a AtomicBool {
-    if state.open_sections().is_some_and(|open| !open.is_empty()) {
-        stop
-    } else {
-        cancelled
-    }
+    let pass_open = state.open_sections().is_some_and(|open| !open.is_empty());
+    flag_for(pass_open, cancelled, stop)
+}
+
+/// [`cancel_flag`] for a caller that already knows whether a pass is open.
+fn flag_for<'a>(
+    pass_open: bool,
+    cancelled: &'a AtomicBool,
+    stop: &'a AtomicBool,
+) -> &'a AtomicBool {
+    if pass_open { stop } else { cancelled }
 }
 
 /// Runs `reads`, the runner's or the restart's own, with `origin` for the communication log
@@ -14879,6 +14892,44 @@ def main():
         }
     }
 
+    /// A cancel that arrives with the answer that the old version is still installed does not
+    /// discard the answer: the plan's pass is recorded as open again, so the cancel is held, and
+    /// a redo that then loses a request leaves the job to end on site (ADR-609, ADR-610).
+    #[test]
+    fn a_cancel_that_arrives_with_the_old_version_still_opens_the_rewrite_again() {
+        let program = rewrite_then_requests();
+        let entry = program.flash[0].boundaries.entry_pc;
+        let dir = journal_dir("cancel-with-old-version");
+        first_run_intending(&program, &dir, lose_request(0x31));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut host = FlashHost::new(Rc::new(Cell::new(0)));
+        host.software_version = Some(b"SW01".to_vec());
+        host.voltage = Some(12_600);
+        host.cancel_on_read = Some(([0xF1, 0x95], Arc::clone(&cancelled)));
+        lose_request(0x11)(&mut host);
+        let result = resume_on(
+            &program,
+            &mut host,
+            JobLimits::default(),
+            &cancelled,
+            Journal::open(&dir, &job_key()),
+            identity_sources(),
+            Some(&target()),
+            Some(b"SW02"),
+            None,
+            &test_content(),
+            &dir_slot(&dir),
+        );
+        assert!(cancelled.load(Ordering::Relaxed));
+        assert!(matches!(result, Err(JobError::Host { .. })), "{result:?}");
+        assert_eq!(open_passes(&dir), [entry]);
+        assert!(matches!(
+            run_cancel_end(&program, &dir),
+            JobState::NeedsOnSiteRecovery { .. }
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A stop is not held with the cancel: it ends the restart's checks before the erase, and
     /// the section's pass stays open (ADR-610).
     #[test]
@@ -15600,8 +15651,9 @@ def main():
         assert_eq!(host.sent(), []);
     }
 
-    /// A cancel set before step 3b-2, or during a version read, ends it in `Cancelled`, whatever
-    /// the read gave, and no further read follows.
+    /// A cancel set before step 3b-2, or during a version read that decides nothing, ends it in
+    /// `Cancelled`; an answer that decides is judged all the same (ADR-610). No further read
+    /// follows.
     #[test]
     fn a_cancel_ends_step_3b_at_its_reads() {
         let mut program = flash_program();
@@ -15621,18 +15673,24 @@ def main():
                 host.software_version = None;
             }
             let result = state_check_with(&program, &mut host, &flag);
-            assert!(
-                matches!(result, Err(JobError::Cancelled)),
-                "{conclusive}: {result:?}"
-            );
+            assert!(flag.load(Ordering::Relaxed));
+            if conclusive {
+                assert!(
+                    matches!(result, Ok(restart::StateCheck::RedoTransfer)),
+                    "{result:?}"
+                );
+            } else {
+                assert!(matches!(result, Err(JobError::Cancelled)), "{result:?}");
+            }
             assert_eq!(host.sent(), [read_version()], "{conclusive}");
         }
 
-        // End to end: the restart ends in `Cancelled` at the version read.
+        // End to end: the restart ends in `Cancelled` at a version read that decides nothing.
         let dir = journal_dir("resume-state-cancel");
         interrupted(&program, &dir);
         let flag = Arc::new(AtomicBool::new(false));
         let mut host = FlashHost::new(Rc::new(Cell::new(0)));
+        host.software_version = None;
         host.cancel_on_read = Some(([0xF1, 0x95], Arc::clone(&flag)));
         let result = resume_to_erase(
             &program,
@@ -17555,18 +17613,30 @@ def main():
         assert!(matches!(result, Err(JobError::Cancelled)), "{result:?}");
     }
 
-    /// A resume whose journal holds a section pass open does not end on a cancel before it
-    /// opens its link, and does on a stop (ADR-610).
+    /// A resume whose journal holds a section pass open, or cannot be read, does not end on a
+    /// cancel before it opens its link, and one with a pass open does on a stop (ADR-610).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_resume_with_an_open_pass_holds_a_cancel_before_its_link_but_not_a_stop() {
         let handle = Handle::current();
-        for stopped in [false, true] {
+        for (stopped, unreadable) in [(false, false), (true, false), (false, true)] {
             let slot = vci_only_slot("held-before-link");
             let dir = journal_dir("held-before-link");
             let setup = file_setup(&dir);
             let mut journal = JobJournal::create(setup.clone(), None, &test_content()).unwrap();
             journal.journal_mut().commit_section_entered(0).unwrap();
             drop(journal);
+            if unreadable {
+                // A directory in the journal's place fails its read with an I/O error.
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    std::fs::remove_file(&path).unwrap();
+                    std::fs::create_dir(&path).unwrap();
+                }
+                assert!(matches!(
+                    Journal::read(&setup.dir, &setup.key),
+                    Err(JournalError::Io(_))
+                ));
+            }
             let handle = handle.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let config = LinkConfig::iso15765(0x7E0, 0x7E8);
@@ -17595,7 +17665,7 @@ def main():
             assert_eq!(
                 matches!(result, Err(JobError::Cancelled)),
                 stopped,
-                "stopped: {stopped}, {result:?}"
+                "stopped: {stopped}, unreadable: {unreadable}, {result:?}"
             );
             std::fs::remove_dir_all(&dir).unwrap();
         }

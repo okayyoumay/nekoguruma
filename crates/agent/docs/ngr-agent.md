@@ -1311,7 +1311,8 @@ agent's own stop flag (`Job::with_stop`, read through `ProcedurePosition::stop_f
 and a resume's first check before the link opens does the same (`restart::section_open`). That
 covers the restart's checks, the erase, the replay, the redo, a checkpoint resume, a rerun from the
 program's start, which is no interruptible point for the cancel then, and the reopening of a lost
-link. The flag is taken at the first interruptible instruction once no pass is open; a program that
+link. A software-version answer that decides is judged before that flag is looked at
+(`restart::check_state`). The flag is taken at the first interruptible instruction once no pass is open; a program that
 ends first ends `completed`. A stop is held only where the instruction holds it. Dropping the
 run's future sets both flags. The intake treats such a job as not cancelled until the run ends
 (`RunMode::by_cancel` gives `Held`): the cancel ends nothing at the dequeue or before the run, the

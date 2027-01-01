@@ -1155,6 +1155,16 @@ fn read_file(path: &Path, write: bool) -> Result<(File, Vec<u8>), JournalError> 
 }
 
 impl<S: Store> Journal<S> {
+    /// A journal that holds `state` on `store`, for tests of a commit that fails.
+    #[cfg(test)]
+    pub(crate) fn holding(store: S, state: JournalState) -> Self {
+        Self {
+            store,
+            state,
+            poisoned: false,
+        }
+    }
+
     /// A new, empty journal of `key` on `store`, for tests of the code that commits to it.
     #[cfg(test)]
     pub(crate) fn on_store(store: S, key: JobKey) -> Self {

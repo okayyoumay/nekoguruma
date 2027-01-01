@@ -129,6 +129,9 @@ pub(crate) struct JobJournal<S = FileStore> {
     in_recovery_section: bool,
     /// The pass through instructions that may not be interrupted that execution is in.
     pass: Option<Pass>,
+    /// The entry of a plan whose rewrite the ECU did not confirm: its pass is not recorded as
+    /// left before the redone plan's post-transfer steps are complete (ADR-609).
+    redone_entry: Option<u32>,
 }
 
 /// A pass through instructions that may not be interrupted (ADR-607).
@@ -178,7 +181,15 @@ impl<S: Store> JobJournal<S> {
             past_recovery_point: Vec::new(),
             in_recovery_section: false,
             pass: None,
+            redone_entry: None,
         }
+    }
+
+    /// Holds the pass keyed by `entry`, which the journal records as open, until the plan's
+    /// post-transfer steps are complete: a pass of that key that execution leaves before then
+    /// stays open in the journal (ADR-609).
+    pub(crate) fn keep_open_until_rewritten(&mut self, entry: u32) {
+        self.redone_entry = Some(entry);
     }
 
     /// The journal, for the commits of a run that goes on after its link was lost (ADR-393).
@@ -364,17 +375,62 @@ impl<S: Store> JobJournal<S> {
         let Some(pass) = self.pass else {
             return Ok(());
         };
-        let ends = (after as usize) < program.code.len()
-            && (!in_uninterruptible_section(program, after)
-                || program
-                    .flash
-                    .iter()
-                    .any(|plan| plan.boundaries.entry_pc == after));
-        if ends {
-            if pass.entered {
+        if (after as usize) < program.code.len() && ends_pass(program, after) {
+            if pass.entered && self.redone_entry != Some(pass.key) {
                 self.journal.commit_section_left(pass.key)?;
             }
             self.pass = None;
+        }
+        Ok(())
+    }
+
+    /// Settles the passes of `plan` that a continuation after a read-back verification finds
+    /// open, those keyed within the plan's range, before the continuation's first arrival
+    /// (ADR-609). The continuation starts at the plan's end without running the plan, so nothing
+    /// else leaves them: where the end is outside a pass, each is recorded as left; where the end
+    /// lies in a wider section, the continuation goes on in the latest of them and records it as
+    /// left on its way out.
+    pub(crate) fn continue_after_plan(
+        &mut self,
+        program: &Program,
+        plan: &FlashRecovery,
+    ) -> Result<(), JobError> {
+        let b = &plan.boundaries;
+        let mut open: Vec<u32> = self
+            .journal
+            .state()
+            .open_sections()
+            .into_iter()
+            .flat_map(|open| open.range(b.entry_pc..b.post_transfer_end_pc))
+            .copied()
+            .collect();
+        let carried = if ends_pass(program, b.post_transfer_end_pc) {
+            None
+        } else {
+            open.pop()
+        };
+        for key in open {
+            self.journal.commit_section_left(key)?;
+        }
+        self.pass = carried.map(|key| Pass { key, entered: true });
+        Ok(())
+    }
+
+    /// Leaves the pass keyed by `entry` where the journal holds it open and execution is not in
+    /// it, once the plan's post-transfer steps are complete. A restart that did not accept the
+    /// read-back verification records it (ADR-609), and the redone plan's own passes need not
+    /// have that key, or have left it while it was held.
+    fn leave_redone_entry(&mut self, entry: u32) -> Result<(), JobError> {
+        if self.redone_entry == Some(entry) {
+            self.redone_entry = None;
+        }
+        let open = self
+            .journal
+            .state()
+            .open_sections()
+            .is_some_and(|open| open.contains(&entry));
+        if open && self.pass.is_none_or(|pass| pass.key != entry) {
+            self.journal.commit_section_left(entry)?;
         }
         Ok(())
     }
@@ -479,6 +535,8 @@ impl<S: Store> JobJournal<S> {
             if after.pc == plan.boundaries.post_transfer_end_pc
                 && self.post_transfer_open(plan.stage)
             {
+                // Ahead of the completion, which a cancel is judged by.
+                self.leave_redone_entry(plan.boundaries.entry_pc)?;
                 self.journal.commit_post_transfer_complete()?;
             }
         }
@@ -553,6 +611,16 @@ impl<S: Store> JobJournal<S> {
         }
         Ok(())
     }
+}
+
+/// Whether a pass through instructions that may not be interrupted ends where execution goes to
+/// `pc`: `pc` may be interrupted, or is a flash plan's entry, which begins a pass of its own.
+fn ends_pass(program: &Program, pc: u32) -> bool {
+    !in_uninterruptible_section(program, pc)
+        || program
+            .flash
+            .iter()
+            .any(|plan| plan.boundaries.entry_pc == pc)
 }
 
 /// Whether the instruction at `pc` is a diagnostic primitive.

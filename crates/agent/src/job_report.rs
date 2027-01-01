@@ -24,7 +24,7 @@ use crate::journal::{
 };
 use crate::oplog::{LogSafe, external};
 use crate::restart::{
-    NotResumableCause, OnSiteReason, RestartDecision, classify, decided, reached_flash_plan,
+    NotResumableCause, OnSiteReason, RestartDecision, classify, decided, flash_unfinished,
     section_open,
 };
 use crate::runner::{JobError, stopped_error, truncated};
@@ -43,8 +43,9 @@ pub enum JournalStanding {
     Clean,
     /// A resume would go on from the journal: a restart or a checkpoint resume.
     Resumable {
-        /// The journal had reached a flash plan ([`reached_flash_plan`], ADR-344).
-        reached_flash_plan: bool,
+        /// The journal had reached a flash plan and does not show the rewrite as completed
+        /// ([`flash_unfinished`], ADR-609).
+        flash_unfinished: bool,
     },
     /// The journal holds a terminal decision (a procedure failure, an identity abort or a run's
     /// stop, ADR-280, ADR-286, ADR-288): a resume would end as it says without sending anything.
@@ -62,9 +63,9 @@ pub enum JournalStanding {
     /// that is missing where one is due and one that cannot be read back.
     OnSite {
         reason: OnSiteReason,
-        /// The journal had reached a flash plan ([`reached_flash_plan`]); false where it cannot
+        /// [`flash_unfinished`]; false where the journal cannot
         /// be read back.
-        reached_flash_plan: bool,
+        flash_unfinished: bool,
     },
 }
 
@@ -97,22 +98,21 @@ impl JournalStanding {
             Err(JournalError::InvalidJobId(_)) => return Self::Clean,
             _ => {}
         }
-        let reached = journal.is_ok_and(|state| reached_flash_plan(program, &state.facts));
-        Self::of_decision(classify(program, journal), reached)
+        let unfinished = journal.is_ok_and(|state| flash_unfinished(program, &state.facts));
+        Self::of_decision(classify(program, journal), unfinished)
     }
 
-    /// The standing `decision` gives, `reached` saying whether the journal had reached a flash
-    /// plan.
-    fn of_decision(decision: RestartDecision, reached: bool) -> Self {
+    /// The standing `decision` gives, `unfinished` being [`flash_unfinished`].
+    fn of_decision(decision: RestartDecision, unfinished: bool) -> Self {
         match decision {
             RestartDecision::PlainStart => Self::Clean,
             RestartDecision::OnSiteInterventionRequired(reason) => Self::OnSite {
                 reason,
-                reached_flash_plan: reached,
+                flash_unfinished: unfinished,
             },
             RestartDecision::Restart(_) | RestartDecision::ResumeFromCheckpoint(_) => {
                 Self::Resumable {
-                    reached_flash_plan: reached,
+                    flash_unfinished: unfinished,
                 }
             }
             RestartDecision::Failed { code, detail, .. } => {
@@ -147,7 +147,7 @@ impl JournalStanding {
             Err(JournalError::NotFound | JournalError::InvalidJobId(_)) => Some(Self::Clean),
             Err(error) => Some(Self::OnSite {
                 reason: OnSiteReason::UnreadableJournal(error.to_string()),
-                reached_flash_plan: false,
+                flash_unfinished: false,
             }),
         }
     }
@@ -167,18 +167,18 @@ impl JournalStanding {
     /// [`outcome`] would give (ADR-568, ADR-569): a journal a resume would go on from, and one a
     /// resume would refuse only because it cannot go on from there
     /// ([`OnSiteReason::NotResumable`], [`OnSiteReason::UnconfirmedRequest`]), end by whether the
-    /// run had reached a flash plan ([`cancelled_over_resumable`]). `None` for every other
+    /// run left a flash rewrite unfinished ([`cancelled_over_resumable`]). `None` for every other
     /// standing, whose own end stands. The second kind applies only to a run that began: the cancel
     /// was taken at one of its interruptible points.
     pub fn ended_by_run_cancel(&self, began: bool) -> Option<JobState> {
         match self {
-            Self::Resumable { reached_flash_plan } => {
-                Some(cancelled_over_resumable(*reached_flash_plan))
+            Self::Resumable { flash_unfinished } => {
+                Some(cancelled_over_resumable(*flash_unfinished))
             }
             Self::OnSite {
                 reason: OnSiteReason::NotResumable { .. } | OnSiteReason::UnconfirmedRequest { .. },
-                reached_flash_plan,
-            } if began => Some(cancelled_over_resumable(*reached_flash_plan)),
+                flash_unfinished,
+            } if began => Some(cancelled_over_resumable(*flash_unfinished)),
             _ => None,
         }
     }
@@ -513,10 +513,11 @@ fn identity_mismatch(identity: IdentityKind) -> JobState {
 }
 
 /// How a job ends that an operator cancelled while its journal is one a resume would go on from
-/// (ADR-568): the job is not resumed. Where the journal had reached a flash plan, what is left
-/// may be an interrupted transfer, so someone has to look at the vehicle.
-pub fn cancelled_over_resumable(reached_flash_plan: bool) -> JobState {
-    if reached_flash_plan {
+/// (ADR-568): the job is not resumed. Where the journal had reached a flash plan whose rewrite
+/// it does not show as completed ([`flash_unfinished`]), what is left may be an interrupted
+/// transfer, so someone has to look at the vehicle.
+pub fn cancelled_over_resumable(flash_unfinished: bool) -> JobState {
+    if flash_unfinished {
         JobState::NeedsOnSiteRecovery {
             detail: "cancelled after the run reached a flash plan".to_owned(),
         }
@@ -949,7 +950,7 @@ mod tests {
     fn on_site_with(reason: OnSiteReason) -> JournalStanding {
         JournalStanding::OnSite {
             reason,
-            reached_flash_plan: false,
+            flash_unfinished: false,
         }
     }
 
@@ -958,7 +959,7 @@ mod tests {
     /// A journal a resume would go on from. Which flash plans it reached does not change the
     /// outcome of a run.
     const RESUMABLE: JournalStanding = JournalStanding::Resumable {
-        reached_flash_plan: false,
+        flash_unfinished: false,
     };
 
     /// A decided standing, for a test that needs any decision.

@@ -117,16 +117,16 @@ async fn a_cancelled_live_run_does_not_end_on_site_only_for_what_a_resume_could_
         (not_resumable(), true, "needsOnSiteRecovery"),
         (OnSiteReason::MissingJournal, false, "needsOnSiteRecovery"),
     ];
-    for (reason, reached_flash_plan, expected) in cases {
+    for (reason, flash_unfinished, expected) in cases {
         let standing = JournalStanding::OnSite {
             reason: reason.clone(),
-            reached_flash_plan,
+            flash_unfinished,
         };
         let (events, _) = cancelled_run(standing, Duration::ZERO).await;
         assert_eq!(
             events,
             vec![state("running", None), state(expected, None)],
-            "{reason:?}, reached {reached_flash_plan}"
+            "{reason:?}, reached {flash_unfinished}"
         );
     }
 
@@ -139,7 +139,7 @@ async fn a_cancelled_live_run_does_not_end_on_site_only_for_what_a_resume_could_
     let (watched, ..) = watch_of(&worker, &key, 600);
     let standing = JournalStanding::OnSite {
         reason: unconfirmed(),
-        reached_flash_plan: false,
+        flash_unfinished: false,
     };
     let after = standing.clone();
     let ending = worker
@@ -172,6 +172,8 @@ enum Left {
     InThePlan,
     /// A checkpoint past the plan, which the run never entered.
     PastThePlan,
+    /// The transfer and its post-transfer steps journaled complete.
+    Rewritten,
 }
 
 /// A program with one flash plan over instructions 2 to 8, and two instructions after it.
@@ -242,6 +244,19 @@ fn flashing_journal(dir: &std::path::Path, left: Left) {
             journal.commit_step(at(2, 2), None).unwrap();
             journal.commit_transfer_start(StageId(7), at(3, 3)).unwrap();
         }
+        Left::Rewritten => {
+            journal
+                .commit_step(at(1, 1), Some(&state_at(2, 2)))
+                .unwrap();
+            journal.commit_step(at(2, 2), None).unwrap();
+            journal.commit_transfer_start(StageId(7), at(3, 3)).unwrap();
+            journal.commit_transfer_exit_intent(at(6, 6)).unwrap();
+            journal.commit_step(at(6, 6), None).unwrap();
+            journal
+                .commit_step(at(7, 7), Some(&state_at(8, 8)))
+                .unwrap();
+            journal.commit_post_transfer_complete().unwrap();
+        }
         Left::PastThePlan => {
             journal.commit_run_start(at(0, 0), &state_at(0, 0)).unwrap();
             journal.commit_request(at(0, 0)).unwrap();
@@ -266,7 +281,7 @@ async fn assert_ends_by(rig: &Rig, left: Left) {
             "needsOnSiteRecovery",
             Some("cancelled after the run reached a flash plan"),
         ),
-        Left::PastThePlan => ("cancelled", None),
+        Left::PastThePlan | Left::Rewritten => ("cancelled", None),
     };
     assert_eq!(rig.events(1).await, vec![state(name, None)], "{left:?}");
     let texts = rig.outbox.texts_for_test().await;
@@ -291,7 +306,7 @@ fn begun(standing: JournalStanding) -> RunMode {
 /// plan is not enough.
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_run_a_resume_could_go_on_from_ends_by_whether_it_reached_a_plan() {
-    for left in [Left::InThePlan, Left::PastThePlan] {
+    for left in [Left::InThePlan, Left::PastThePlan, Left::Rewritten] {
         let rig = Rig::new();
         let (worker, _stop) = rig.worker();
         let key = held_job_one(&rig);
@@ -325,7 +340,7 @@ async fn a_cancelled_run_a_resume_could_go_on_from_ends_by_whether_it_reached_a_
 /// The same when the wait for the locks is what the cancel ends.
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_wait_for_the_locks_of_a_resumable_job_ends_by_whether_it_reached_a_plan() {
-    for left in [Left::InThePlan, Left::PastThePlan] {
+    for left in [Left::InThePlan, Left::PastThePlan, Left::Rewritten] {
         let rig = Rig::new();
         let (worker, _stop) = rig.worker();
         let key = held_job_one(&rig);
@@ -362,7 +377,7 @@ async fn a_held_flashing_job_that_is_cancelled_ends_by_whether_it_reached_a_plan
         Some(postcard::to_allocvec(&flashing_program()).unwrap()),
         true,
     );
-    for left in [Left::InThePlan, Left::PastThePlan] {
+    for left in [Left::InThePlan, Left::PastThePlan, Left::Rewritten] {
         let rig = Rig::holding_jobs(|held| {
             flashing_journal(held.journal, left);
             vec![held.record(&Spec::new(1, JobKind::Reprogram, &[&document]))]
@@ -407,7 +422,7 @@ async fn a_cancel_leaves_a_journals_own_end() {
     let (watched, ..) = watch_of(&worker, &key, 600);
     let standing = JournalStanding::OnSite {
         reason: OnSiteReason::MissingJournal,
-        reached_flash_plan: false,
+        flash_unfinished: false,
     };
     let ending = worker
         .supervise(
@@ -466,7 +481,7 @@ async fn a_resumed_run_cancelled_before_its_first_step_ends() {
     intake_over(&rig, &worker).cancel(&job_id(1));
     let (watched, ..) = watch_of(&worker, &key, 600);
     let resumable = JournalStanding::Resumable {
-        reached_flash_plan: false,
+        flash_unfinished: false,
     };
     let after = resumable.clone();
     let ending = worker

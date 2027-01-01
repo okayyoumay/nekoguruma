@@ -89,9 +89,31 @@ fn unknown_keys_are_refused_at_every_level() {
         ),
         ("abi", format!("{}\n[abi]\nlongSize = 4\n", with(""))),
         (
-            "mapping",
+            "standard",
+            with("").replace("kind = \"dpdu\"", "kind = \"dpdu\"\nedition = 2022"),
+        ),
+        (
+            "capabilities",
+            format!("{}\n[capabilities]\nmaxChannels = 2\n", with("")),
+        ),
+        (
+            "ignore mapping",
             format!(
                 "{}\n[[comparam_mapping]]\ncomparam = \"X\"\ntarget = \"ignore\"\nflag_bit = 1\n",
+                with("")
+            ),
+        ),
+        (
+            "connect_flag mapping",
+            format!(
+                "{}\n[[comparam_mapping]]\ncomparam = \"X\"\ntarget = \"connect_flag\"\nflag_bit = 1\nscale = 2.0\n",
+                with("")
+            ),
+        ),
+        (
+            "ioctl mapping",
+            format!(
+                "{}\n[[comparam_mapping]]\ncomparam = \"X\"\ntarget = \"ioctl\"\nioctl_id = 2\nparameter_id = 65\nflag_bit = 1\n",
                 with("")
             ),
         ),
@@ -99,9 +121,37 @@ fn unknown_keys_are_refused_at_every_level() {
             "quirks",
             format!("{}\n[quirks]\ninitSequence = []\n", with("")),
         ),
+        (
+            "post-call delay",
+            format!(
+                "{}\n[[quirks.post_call_delays]]\napi = \"PassThruConnect\"\ndelay_millis = 50\ndelayMs = 50\n",
+                with("")
+            ),
+        ),
+        (
+            "unsupported API",
+            format!(
+                "{}\n[[quirks.unsupported_apis]]\napi = \"PassThruReadVersion\"\nreplacement = \"none\"\n",
+                with("")
+            ),
+        ),
+        (
+            "constraints",
+            format!("{}\n[constraints]\nthreadAffinity = \"free\"\n", with("")),
+        ),
+        (
+            "operations",
+            format!("{}\n[operations]\nmachineModeSupported = true\n", with("")),
+        ),
     ] {
         let err = VciProfile::from_toml_str(&text).expect_err(what);
-        assert!(matches!(err, ProfileError::Parse(_)), "{what}: {err:?}");
+        let ProfileError::Parse(cause) = &err else {
+            panic!("{what}: expected a parse error, got {err:?}");
+        };
+        assert!(
+            cause.message().starts_with("unknown field"),
+            "{what}: refused for another reason: {cause}"
+        );
     }
 }
 

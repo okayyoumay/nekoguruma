@@ -1317,9 +1317,10 @@ interrupted end keep their ends; an actuator test cancelled with a pass open end
 and one with something held leaves the job open (`JournalStanding::keeps_own_end`).
 
 A journal written before the records is read by position, which a later run's records move. So
-a resume on such a journal that places the run in a section first commits `SectionEntered` with
-the key of that pass (`restart::unrecorded_pass`: the first of the uninterruptible instructions
-leading up to the position, or a plan's entry among them), and from then on the records decide.
+a resume on such a journal that places the run in a section and is going to run the program
+first commits `SectionEntered` with the key of that pass (`restart::unrecorded_pass`: the first
+of the uninterruptible instructions leading up to the position, not past a plan's entry or a
+function's start), and from then on the records decide.
 A run that a journal does not let be read is judged by what was known before it
 (`RunMode::in_section`).
 

@@ -1652,6 +1652,49 @@ async fn a_resumable_journal_with_a_pass_left_open_stays_open_on_a_transient_fai
     }
 }
 
+/// A live actuator test cancelled with a pass open, whose journal a checkpoint resume would go
+/// on from, ends `interruptedOutputsReturned`: it gave back what it held.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_actuator_test_with_a_resumable_journal_ends_with_its_outputs_returned() {
+    let rig = Rig::new();
+    let (worker, _stop) = rig.worker();
+    let key = held_job_one(&rig);
+    flashing_journal_with_open_pass(&rig.journal, Left::PastThePlan);
+    let standing = flashing_standing(&rig.journal);
+    assert!(
+        matches!(standing, JournalStanding::Resumable { .. }),
+        "{standing:?}"
+    );
+    let intake = intake_over(&rig, &worker);
+    let (mut watched, _lock, _job, first_step) = watch_of(&worker, &key, 600);
+    watched.actuator_test = true;
+    let run = async move {
+        assert_eq!(first_step(), Begin::Go);
+        intake.cancel(&job_id(1));
+        Ok(ShellRun::<()> {
+            result: Err(JobError::Cancelled),
+            comm_log: CommLogStatus::None,
+            worker_end: WorkerEnd::Exited,
+        })
+    };
+    let (dir, read_key) = (rig.journal.clone(), key.clone());
+    let ending = worker
+        .supervise(
+            &key,
+            run,
+            watched,
+            &begun(standing),
+            move || JournalReading::read(&dir, &read_key, &flashing_program(), false),
+            |(): &()| Ok(String::new()),
+        )
+        .await;
+    worker.finish(&key, ending).await;
+    assert_eq!(
+        rig.events(1).await.last(),
+        Some(&state("failed", Some("interruptedOutputsReturned")))
+    );
+}
+
 /// The next dequeue of such a job, cancelled, ends it on site for the section.
 #[cfg(debug_assertions)]
 #[tokio::test(start_paused = true)]

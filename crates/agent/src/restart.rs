@@ -1949,8 +1949,8 @@ fn section_open_by_position(program: &Program, state: &JournalState) -> bool {
 
 /// For a journal with no section record whose positional reading puts the run inside a section
 /// ([`section_open_by_position`]), the key of the pass it was in: the first instruction of the
-/// uninterruptible instructions that lead up to that position, or a flash plan's entry among
-/// them (ADR-608). `None` otherwise.
+/// uninterruptible instructions that lead up to that position, not past a flash plan's entry or a
+/// function's start (a `Call` target) among them (ADR-608). `None` otherwise.
 pub(crate) fn unrecorded_pass(program: &Program, state: &JournalState) -> Option<u32> {
     if state.open_sections().is_some() {
         return None;
@@ -1961,6 +1961,10 @@ pub(crate) fn unrecorded_pass(program: &Program, state: &JournalState) -> Option
             .flash
             .iter()
             .any(|plan| plan.boundaries.entry_pc == key)
+        && !program
+            .code
+            .iter()
+            .any(|op| matches!(op, Op::Call(target) if *target == key))
         && in_uninterruptible_section(program, key - 1)
     {
         key -= 1;
@@ -4217,6 +4221,64 @@ def main():
             Some(reset),
             "{program:#?}"
         );
+    }
+
+    // ------------------------------------------------ the pass a position lies in (ADR-608)
+
+    /// The key `unrecorded_pass` gives for a journal with no section record whose one step was
+    /// at `pc`.
+    fn pass_at(program: &Program, pc: u32) -> Option<u32> {
+        let mut journal = Journal::on_store(Memory, job_key());
+        journal.commit_step(at(pc), None).unwrap();
+        unrecorded_pass(program, journal.state())
+    }
+
+    fn job_key() -> JobKey {
+        JobKey {
+            job_id: shared_proto::JobId("0190f5a8-7c2e-7d4b-9a6e-3f1c2b4d5e6f".to_owned()),
+            generation: 1,
+        }
+    }
+
+    fn uninterruptible(start_pc: u32, end_pc: u32) -> Section {
+        plain_section(start_pc, end_pc, Idempotency::Safe, Interruptible::No)
+    }
+
+    #[test]
+    fn a_position_within_a_section_is_keyed_by_the_sections_entry() {
+        let mut program = plain_program();
+        program.sections = vec![uninterruptible(3, 8)];
+        assert_eq!(pass_at(&program, 7), Some(3));
+        assert_eq!(pass_at(&program, 1), None);
+    }
+
+    /// The plan's entry begins a pass of its own, also where uninterruptible code runs into it.
+    #[test]
+    fn a_position_in_a_plan_is_not_keyed_past_the_plans_entry() {
+        let mut program = program(RecoveryRequired::Never);
+        program.sections = vec![uninterruptible(0, END)];
+        assert_eq!(pass_at(&program, EXIT), Some(ENTRY));
+    }
+
+    /// Two section functions' copies lie next to each other: a position in the second is not
+    /// keyed by the first.
+    #[test]
+    fn a_position_is_not_keyed_past_its_functions_start() {
+        let mut program = plain_program();
+        program.code = vec![
+            Op::Call(3),
+            Op::Call(6),
+            Op::Ret,
+            Op::Pop,
+            Op::Pop,
+            Op::Ret,
+            Op::Pop,
+            Op::Pop,
+            Op::Ret,
+        ];
+        program.sections = vec![uninterruptible(3, 9)];
+        assert_eq!(pass_at(&program, 7), Some(6));
+        assert_eq!(pass_at(&program, 4), Some(3));
     }
 
     // ------------------------------------------------ a plain procedure (ADR-335 item 3)

@@ -2226,11 +2226,15 @@ where
             },
         );
     }
-    // A journal with no section record places an interruption by its newest record, which this
-    // run moves: the pass it was in is recorded as entered first, so that only a complete pass
-    // of it clears it (ADR-608).
-    if let Ok(journal) = &mut opened
-        && restart::decided(journal.state()).is_none()
+    // A journal with no section record places an interruption by its newest record, which a run
+    // of the program moves: the pass it was in is recorded as entered first, so that only a
+    // complete pass of it clears it (ADR-608). The other decisions run nothing of the program.
+    if matches!(
+        decision,
+        RestartDecision::PlainStart
+            | RestartDecision::ResumeFromCheckpoint(_)
+            | RestartDecision::Restart(_)
+    ) && let Ok(journal) = &mut opened
         && let Some(key) = restart::unrecorded_pass(program, journal.state())
     {
         journal.commit_section_entered(key)?;
@@ -4615,6 +4619,88 @@ def main():
         let open: Vec<_> = state.open_sections().unwrap().iter().copied().collect();
         assert_eq!(open, [late], "the pass at {early} was left");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A resume that does not run the program, ending on site or only giving back what is held
+    /// (also after a verdict), records no pass (ADR-608).
+    #[test]
+    fn a_resume_that_runs_nothing_of_the_program_records_no_pass() {
+        use diag_ir::Idempotency::Unsafe;
+        let mut program = plain_steps(&[(0x10, Unsafe)]);
+        program.sections[0].interruptible = Interruptible::No;
+        let inside = StepRef {
+            pc: program.sections[0].start_pc,
+            steps: 1,
+        };
+        let resumed = |tag: &str, more: fn(&mut Journal, StepRef)| {
+            let dir = journal_dir(tag);
+            let mut journal = Journal::create(
+                &dir,
+                &job_key(),
+                Some(&target()),
+                None,
+                None,
+                &test_content(),
+            )
+            .unwrap();
+            more(&mut journal, inside);
+            drop(journal);
+            let result = resume_on(
+                &program,
+                &mut FlashHost::new(Rc::new(Cell::new(0))),
+                JobLimits::default(),
+                &AtomicBool::new(false),
+                Journal::open(&dir, &job_key()),
+                identity_sources(),
+                Some(&target()),
+                None,
+                None,
+                &test_content(),
+                &dir_slot(&dir),
+            );
+            let state = Journal::read(&dir, &job_key()).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(restart::section_open(&program, &state), "{tag}");
+            assert_eq!(state.open_sections(), None, "{tag}");
+            (result, state.cleanup_passes())
+        };
+        let held = |journal: &mut Journal, at: StepRef| {
+            journal.commit_step(at, None).unwrap();
+            journal
+                .commit_control_started(crate::journal::ControlStart {
+                    target: 0,
+                    item: crate::journal::ControlItem::IoControl { did: 0x1100 },
+                    request: vec![0x2F, 0x11, 0x00, 0x00],
+                    mask: None,
+                })
+                .unwrap();
+        };
+
+        let (result, _) = resumed("no-pass-on-site", |journal, at| {
+            journal.commit_run_start(at, b"state").unwrap();
+            journal.commit_request(at).unwrap();
+        });
+        assert!(
+            matches!(result, Err(JobError::OnSiteInterventionRequired(_))),
+            "{result:?}"
+        );
+        let (_, passes) = resumed("no-pass-cleanup", held);
+        assert_eq!(passes, 1);
+        let (_, passes) = resumed("no-pass-verdict", |journal, at| {
+            journal.commit_step(at, None).unwrap();
+            journal
+                .commit_control_started(crate::journal::ControlStart {
+                    target: 0,
+                    item: crate::journal::ControlItem::IoControl { did: 0x1100 },
+                    request: vec![0x2F, 0x11, 0x00, 0x00],
+                    mask: None,
+                })
+                .unwrap();
+            journal
+                .commit_procedure_failed(StepRef { steps: 2, ..at }, "CODE", "detail")
+                .unwrap();
+        });
+        assert_eq!(passes, 1);
     }
 
     /// Once the first request of a program that is one section is recorded as entered, a cancel

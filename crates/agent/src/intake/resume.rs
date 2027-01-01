@@ -166,8 +166,9 @@ impl RunMode {
             JournalStanding::CleanUp => return None,
             settled => return settled.settled_state(),
         };
-        Some(if self.in_section? && state == JobState::Cancelled {
-            job_report::cancelled_in_section()
+        // Only a `cancelled` end takes the section to be known.
+        Some(if state == JobState::Cancelled {
+            job_report::cancel_end(state, self.in_section?)
         } else {
             state
         })
@@ -447,11 +448,8 @@ impl<S: WorkerSupply> Worker<S> {
                 // its attempt is already recorded.
                 Err(JournalError::Io(error)) => Err(error),
                 journal => {
-                    let in_section = journal
-                        .as_ref()
-                        .is_ok_and(|state| restart::section_open(&program, state));
-                    let standing = JournalStanding::of(&program, journal.as_ref(), false);
-                    Ok((standing, in_section))
+                    let read = JournalReading::of(&program, journal.as_ref(), false);
+                    Ok((read.standing, read.section_open == Some(true)))
                 }
             })
         })
@@ -597,7 +595,7 @@ impl<S: WorkerSupply> Worker<S> {
 
 /// The end of a job whose standing is its end on its own, with the result of a completed run
 /// (ADR-606).
-fn settled_ending(standing: &JournalStanding) -> Option<Ending> {
+pub(super) fn settled_ending(standing: &JournalStanding) -> Option<Ending> {
     let state = standing.settled_state()?;
     let result = match standing {
         JournalStanding::Decided(JournalVerdict::Completed { vm_state }) => {

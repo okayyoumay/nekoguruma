@@ -14967,14 +14967,16 @@ def main():
             wait_poll: Duration::from_millis(2),
             ..JobLimits::default()
         };
-        let mirror = Arc::new(Mutex::new(Vec::new()));
-        host.mirror = Some(Arc::clone(&mirror));
-        let stopper = Canceller::once_sent(
-            &mirror,
-            &host.stop,
-            |sent| !sent.is_empty(),
-            Duration::from_millis(10),
-        );
+        // The stop is set from inside the passive wait, after its first check and before it
+        // sleeps, so the test does not race a timer.
+        let (stop, waits) = (Arc::clone(&host.stop), Rc::new(Cell::new(0_u32)));
+        let count = Rc::clone(&waits);
+        restart::ON_QUIET_WAIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                count.set(count.get() + 1);
+                stop.store(true, Ordering::Relaxed);
+            }));
+        });
         let started = std::time::Instant::now();
         let result = resume_to_erase(
             &program,
@@ -14987,8 +14989,10 @@ def main():
             None,
             &dir_slot(&dir),
         );
-        stopper.join();
+        restart::ON_QUIET_WAIT.with(|hook| hook.borrow_mut().take());
         assert!(matches!(result, Err(JobError::Cancelled)), "{result:?}");
+        // The wait was entered once and its next check ended it.
+        assert_eq!(waits.get(), 1);
         assert!(started.elapsed() < Duration::from_secs(40));
         assert_eq!(host.sent(), [read_of([0xF1, 0x90])]);
         std::fs::remove_dir_all(&dir).unwrap();

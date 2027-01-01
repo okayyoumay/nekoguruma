@@ -13,7 +13,7 @@ and the path-specific files in `.github/instructions/`, which Codex reaches thro
 
 Every round costs. A Codex review spends the owner's Codex usage allowance on their ChatGPT plan;
 a Copilot review runs on GitHub Actions and spends Copilot AI credits from the owner's budget
-(more at a higher review effort); and every fix push starts a CI run that uses Actions minutes.
+(more at a higher review effort); and every fix push starts a CI run that the PR waits for again.
 So a round ends in at most one push and one review request, never one per finding.
 
 The finding-by-finding decision guide is in
@@ -135,7 +135,7 @@ and switch the PR to Copilot for this head. Each new head gets its own retry.
 ### Copilot
 
 **Request.** `request_copilot_review(owner, repo, pullNumber)`. This works on draft PRs. Do not set
-up automatic Copilot reviews in a ruleset; they would run on every push and spend minutes and
+up automatic Copilot reviews in a ruleset; they would run on every push and spend
 credits on heads the loop does not need reviewed. Leave the review effort at the owner's default;
 do not raise it.
 
@@ -427,7 +427,7 @@ findings.
   cannot build the PR's merge ref. Merge `main` (Step 3.5) before suspecting infrastructure.
 - Every job failing within seconds with no runner assigned is an Actions capacity or budget
   problem, not a code failure. Re-run once to confirm, then stop and tell the maintainer; more retries
-  only spend minutes.
+  do not help.
 - PRs that change only documentation, `work/` or `.claude/` run only the `changes` job of
   `ci.yml`; the build jobs show as skipped, which counts as passed for the required checks. That
   is expected, not a CI failure. A PR that changes only `web/` (and documentation) also skips the

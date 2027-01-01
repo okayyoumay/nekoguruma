@@ -14,14 +14,14 @@ tracing = { workspace = true }
 vci-service-config = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 # windows-sys serves the 7.2 writability check (file security descriptors, the current process
 # token, the SID text form) and the signer check (WinVerifyTrust and the certificate context).
 [target.'cfg(windows)'.dependencies]
 j2534-0404-registry = { workspace = true }
 winreg = { workspace = true }
-windows-sys = { version = "0.101", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -32,7 +32,7 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

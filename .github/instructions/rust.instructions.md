@@ -67,6 +67,14 @@ Flag as Medium:
   belongs in an ADR.
 - **A second public path**: a `pub use` left at an item's old path after it moved, so the same
   public item is reachable two ways.
+- **A shared dependency declared per crate** (`CLAUDE.md` "Rust code"): a crate that two or
+  more workspace crates use, declared in a crate's `Cargo.toml` (with a version, a path or a git
+  source) instead of in the root `[workspace.dependencies]` and taken with `workspace = true`.
+- **A new error type that is not `thiserror`** (`CLAUDE.md` "Rust code"): a new or reworked error
+  type with a hand-written `Error` implementation, a new `Box<dyn Error>` error, or a new `String`
+  error other than a leaf check with no cause to keep (such as a command-line argument that does
+  not parse); and a `thiserror` error that holds the error causing it other than as its
+  `#[source]`. Existing ones that the change does not rework are not a finding.
 - **A dropped error cause**: a `map_err(|_| ...)` or other mapping that discards the original
   error where the target could hold it as a source or in its text (ADR-510). A trust-boundary
   refusal keeps its answer unchanged and logs the cause on the refusing side, never in the

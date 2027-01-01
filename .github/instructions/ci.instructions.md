@@ -29,7 +29,8 @@ Flag as P1:
   only (`msrv` outside manifest, lockfile and `.cargo/` changes, `agent-release`, `fuzz`, the
   release builds) are a finding on pull requests only when they would run longer than the
   longest job.
-- **Coverage kept**: dropping a check that is the only run of its kind is a finding: the
+- **Coverage kept**: dropping or narrowing a check that is the only run of its kind is a
+  finding: the
   `core-linux` step that loads `vcan` and `can-isotp` and runs the stand-in ECU's `vcan` test
   (ADR-275 item 5); the `core-linux` step that runs `iso22900`'s tests again with its
   `serialized-calls` feature (ADR-517), and the `worker-check` line that type-checks that
@@ -52,8 +53,7 @@ Flag as P1:
   on those whose non-Markdown changes touch none of the paths its trigger names; those skips are
   intended.
 - **Dependency audit**: `deps-audit` (ADR-509) runs `cargo deny --locked check` with a pinned
-  cargo-deny and compiles nothing. Widening its pull request trigger beyond a manifest, the
-  lockfile, `.cargo/` or `deny.toml`, building the workspace in it, adding a licence to
+  cargo-deny and compiles nothing. Building the workspace in it, adding a licence to
   `deny.toml` or an `ignore` entry without a reason (and, for an advisory, a backlog item), or
   allowing a git or other registry source is a finding.
 - **Out-of-scope targets**: Windows workers target `*-pc-windows-gnullvm` only (ADR-227). An MSVC

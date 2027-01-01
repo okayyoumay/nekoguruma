@@ -19,33 +19,33 @@ iso22900.workspace = true
 iso22900-registry = { workspace = true }
 iso22900-sys = { workspace = true }
 ngr-library-resolver = { workspace = true }
-tokio = { version = "1.52.3", features = ["rt-multi-thread", "io-util", "io-std", "process"] }
-tokio-stream = { version = "0.1.18", features = ["net"] }
-tonic = "0.14.6"
-url = "2.5.7"
+tokio = { workspace = true, features = ["rt-multi-thread", "io-util", "io-std", "process"] }
+tokio-stream = { workspace = true, features = ["net"] }
+tonic = { workspace = true }
+url = { workspace = true }
 vci-service-launcher = { workspace = true }
 vci-service-interface = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 # tests/hw_open.rs opens the check harness's device through this service.
-ngr-hw-checks = { path = "../ngr-hw-checks" }
+ngr-hw-checks = { workspace = true }
 # tests/web_api_acquisition_check.rs and tests/hw_web_api_acquisition.rs take the pinned RustFS
 # binary's path from it.
 ngr-server-harness = { workspace = true }
 # tests/agent_launch.rs launches this service through the agent's launch path.
-agent = { path = "../agent" }
+agent = { workspace = true }
 # tests/ngr_agent_dpdu_end_to_end.rs writes and reads diag-ir programs and states.
 diag-ir = { workspace = true }
 # tests/ngr_agent_definition_end_to_end.rs converts the example ECU and writes its documents.
-diag-frontend = { path = "../diag-frontend" }
+diag-frontend = { workspace = true }
 postcard = { workspace = true }
 iso22900-mock = { workspace = true }
 worker-host = { workspace = true }
 tracing-subscriber = { workspace = true }
-serial_test = "4"
-tempfile = "3"
-serde_json = "1"
+serial_test = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }
 # tests/agent_keep_alive.rs names the job ids of its communication logs.
 shared-proto = { workspace = true }
 

@@ -32,6 +32,9 @@ no longer exists while it blocked changes that would shorten the wait.
 4. What keeps a check that is the only run of its kind (the `vcan` step, the `serialized-calls`
    run, `agent-release`, `fuzz`, `miri`, `web-e2e`) is a coverage rule of its own, not a cost
    rule: dropping or narrowing such a check is still a finding.
+5. Widening the pull-request trigger of `deps-audit` (ADR-509) is no longer a finding: the job
+   compiles nothing and ends well before the longest job. Building the workspace in it still is,
+   since that would make it a long job.
 
 ## Consequences
 

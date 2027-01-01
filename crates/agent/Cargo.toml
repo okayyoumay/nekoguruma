@@ -31,8 +31,8 @@ ngr-pinned-tls.workspace = true
 shared-crypto.workspace = true
 tracing-subscriber.workspace = true
 vci-service-interface.workspace = true
-tokio.workspace = true
-tonic = "0.14.6"
+tokio = { workspace = true, features = ["full"] }
+tonic = { workspace = true }
 axum.workspace = true
 serde.workspace = true
 postcard.workspace = true
@@ -45,17 +45,17 @@ base64.workspace = true
 # The registration command's HTTP/1 client (ADR-470): hyper's client connection over a TCP stream
 # the agent opens itself, with no pool, no name resolution and no redirect handling. The server
 # half serves the on-site approval listener (ADR-579).
-hyper = { version = "1", features = ["client", "http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-http-body-util = "0.1"
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util = { workspace = true }
 # The control channel session library's WebSocket client (ADR-466, ADR-471): the handshake and the
 # framing over a stream the agent opens itself, with no TLS, no name resolution and no
 # redirects. `futures-util` is the stream and sink traits the WebSocket type is used through.
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
-futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+tokio-tungstenite = { workspace = true, features = ["handshake"] }
+futures-util = { workspace = true, features = ["sink"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 # The Linux user-mode key store talks to the freedesktop Secret Service (ADR-459 Decision item 4).
 # zbus 6 has no blocking API, so each call runs `zbus::block_on` over the async one. No `tokio`
@@ -72,7 +72,7 @@ zbus = { version = "6.3", default-features = false, features = ["default-rt"] }
 # a non-zero status.
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
-windows-sys = { version = "0.101", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security_Cryptography",
@@ -87,9 +87,9 @@ windows-sys = { version = "0.101", features = [
 [dev-dependencies]
 # The control channel's loop tests run on a paused clock (ADR-471).
 tokio = { workspace = true, features = ["test-util"] }
-diag-frontend = { path = "../diag-frontend" }
+diag-frontend = { workspace = true }
 sim-ecu.workspace = true
-tempfile = "3"
+tempfile = { workspace = true }
 # The uploader client's tests run its TLS dial against a TLS server on a pipe (ADR-505).
 ngr-pinned-tls = { workspace = true, features = ["test-server"] }
 tracing-core = "0.1"

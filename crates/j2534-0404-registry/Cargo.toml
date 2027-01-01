@@ -9,7 +9,7 @@ rust-version.workspace = true
 tracing = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-winreg = "0.56"
+winreg = { workspace = true }
 
 [lints]
 workspace = true

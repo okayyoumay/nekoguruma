@@ -18,13 +18,13 @@ postcard.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
-tempfile = "3"
-tokio.workspace = true
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
 worker-host.workspace = true
 
 # Unix only: the signals of `process` and the parent-death signal of `agent::in_own_group`.
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [lints]
 workspace = true

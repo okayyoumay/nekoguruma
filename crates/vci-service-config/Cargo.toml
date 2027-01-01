@@ -32,14 +32,14 @@ toml = { workspace = true }
 # windows-sys is always available on Windows (used for SHGetKnownFolderPath and
 # CoTaskMemFree in config-root resolution); it is never compiled on non-Windows targets.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = [
+windows-sys = { workspace = true, features = [
     "Win32_System_Com",
     "Win32_UI_Shell",
     "Win32_Foundation",
 ] }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

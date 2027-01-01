@@ -7,11 +7,11 @@ rust-version.workspace = true
 
 [dependencies]
 iso22900-sys = { workspace = true }
-roxmltree = "0.21.1"
-url = "2.5.7"
+roxmltree = { workspace = true }
+url = { workspace = true }
 tracing = { workspace = true }
 
-iso22900-registry = { path = "../iso22900-registry" }
+iso22900-registry = { workspace = true }
 
 [features]
 # Lets one thread at a time into the vendor library, for a library that does not accept
@@ -22,7 +22,7 @@ serialized-calls = []
 iso22900-mock = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-winreg = "0.56.0"
+winreg = { workspace = true }
 
 [lints]
 workspace = true

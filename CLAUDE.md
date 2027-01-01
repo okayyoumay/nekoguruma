@@ -183,6 +183,15 @@ CI; Clippy lints are checked by the local `cargo clippy` run before a pull reque
   designed, and the alternatives rejected, go in an ADR.
 - **Re-exports**: a public item is reachable by one path. When an item moves, update its users
   instead of leaving a `pub use` at the old path.
+- **Dependencies**: a crate that two or more workspace crates use is declared once, in the root
+  `Cargo.toml`'s `[workspace.dependencies]`, and each crate takes it with `workspace = true`,
+  adding its own `features` there. A crate only one workspace crate uses may be declared in that
+  crate.
+- **Error types**: a new error type, and one that a change reworks, derives `thiserror::Error`;
+  an error that another error causes is its `#[source]`. Existing hand-written `Error`
+  implementations, `Box<dyn Error>` and `String` errors stay until a change reworks them. A
+  `String` error is fine for a leaf check that has no cause to keep, such as a command-line
+  argument that does not parse.
 
 ### Server, database and browser code
 

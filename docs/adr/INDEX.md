@@ -600,6 +600,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-608](ADR-608-a-live-run-with-an-open-section-pass-ends-on-site-when-cancelled-or-failing.md) | A Live Run With an Open Section Pass Ends On Site When Cancelled or Failing | Accepted (Decision items 2 and 3 and the rejected hold amended by ADR-610: the cancel is held while a pass is open) | design 5.6, 8.2.5; `crates/agent`; amends ADR-475, ADR-569, ADR-576, ADR-605 and ADR-607 |
 | [ADR-609](ADR-609-a-cancel-after-a-completed-rewrite-ends-cancelled.md) | A Cancel After a Completed Rewrite Ends the Job Cancelled | Accepted (Decision items 2 and 3 amended by ADR-610: the on-site end of a cancel with a pass open at a restart replaced by a hold, and a version answer that decides judged before a cancel that arrived with it) | design 5.6, 8.2.5; `crates/agent`; amends ADR-271, ADR-568, ADR-569 and ADR-607 |
 | [ADR-610](ADR-610-a-cancel-is-held-while-a-section-pass-is-open.md) | A Cancel Is Held While a Section Pass Is Open | Accepted | design 5.6, 8.2.5; `crates/agent`; amends ADR-330, ADR-335, ADR-337, ADR-513, ADR-568, ADR-569, ADR-607, ADR-608 and ADR-609 |
+| [ADR-611](ADR-611-ci-changes-aim-at-a-shorter-pull-request-wait.md) | CI Changes Aim at a Shorter Pull-Request Wait | Accepted | `.github/instructions/ci.instructions.md` |
 
 ## Status Legend
 
@@ -1047,6 +1048,7 @@ the predecessor repository these ADRs came from.
 - ADR-572 (Decision items 3 and 4 extended by ADR-575; Decision items 1 and 4 extended by ADR-582; Decision items 1 and 4 extended by ADR-595)
 - ADR-575 (Decision item 3 extended by ADR-582; Decision item 3 extended by ADR-595)
 - ADR-577
+- ADR-611
 
 ### Timestamps / Clock
 - ADR-057 (amended by ADR-102)

@@ -275,7 +275,7 @@ there for the maintainer. Check each kind below and fix what you find in the sam
 finding already fixed as "Fix the kind, not the spot" says:
 
 - **Cross-document drift.** A rule stated in more than one place (an ADR item, a design
-  section, the ADR's `docs/adr/INDEX.md` row and theme entry, the glossary, a crate's docs, a
+  section, the ADR's `docs/adr/INDEX.md` row and classification entry, the glossary, a crate's docs, a
   backlog item the PR adds or edits, the PR description) says the same in each place.
 - **Dropped qualifiers.** A summary or paraphrase keeps every condition of the rule it
   restates: its scope, its exceptions, "only when", units and limits.

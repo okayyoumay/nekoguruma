@@ -420,8 +420,8 @@ pub fn outcome<T>(
 /// A half-done section is not reported `cancelled`, `failed`, `preconditionFailed` or
 /// `expired`: the job needs on-site recovery. These keep their end: a procedure's failure, a stop
 /// its run made and an identity abort; a journal with something held, which a later run gives
-/// back first; a transient failure of a resumed run that nobody cancelled, which stays open so
-/// that the attempt bound judges it; and an open end of a journal a resume goes on from. A first
+/// back first; a transient failure of a resumed run, which stays open so that the attempt
+/// bound judges it, also with an operator's cancel held (ADR-610); and an open end of a journal a resume goes on from. A first
 /// run whose journal is clean is not left open, and a panic of the job's thread is the agent's
 /// own failure, never a transient one.
 pub fn ended_with_open_pass<T>(
@@ -463,7 +463,7 @@ pub fn ended_with_open_pass<T>(
     match outcome {
         JobOutcome::Terminal(JobState::Failed { .. } | JobState::PreconditionFailed { .. }) => {
             let transient = !repeats_on_every_resume(error) && !matches!(error, JobError::Panicked);
-            if !first_run && !cancelled && transient {
+            if !first_run && transient {
                 JobOutcome::Open
             } else {
                 on_site(failed_in_section())

@@ -5,6 +5,8 @@
 //! [`Handle`] (item 1).
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crate::client::{WorkerApi, WorkerStatus};
@@ -622,6 +624,8 @@ pub struct WorkerHost<C: WorkerApi> {
     /// Where the run publishes how long giving back its controls may take, and the link's
     /// longest exchange, which sizes it.
     cleanup: Option<(crate::controls::CleanupDeadline, Duration)>,
+    /// Set by a stop of the agent ([`ProcedurePosition::stop_flag`]).
+    stop: Arc<AtomicBool>,
     /// The worker's `PDU_IOCTL_READ_VBATT` id, or that it has none, once looked up.
     vbatt_id: crate::inputs::VbattId,
     /// The blocks of the transfer in progress (ADR-250).
@@ -792,6 +796,11 @@ impl<C: WorkerApi> WorkerHost<C> {
         self.cleanup = Some((deadline, exchange));
     }
 
+    /// Takes the flag a stop of the agent sets.
+    pub(crate) fn set_stop_flag(&mut self, stop: Arc<AtomicBool>) {
+        self.stop = stop;
+    }
+
     /// Times the run's waits and control time limits by `clock`.
     pub(crate) fn set_clock(&mut self, clock: std::sync::Arc<dyn RunClock>) {
         self.clock = clock;
@@ -807,6 +816,7 @@ impl<C: WorkerApi> WorkerHost<C> {
             waits: HashMap::new(),
             clock: std::sync::Arc::new(MonotonicRunClock),
             cleanup: None,
+            stop: Arc::default(),
             vbatt_id: crate::inputs::VbattId::Unknown,
             transfer: TransferCounter::default(),
             document: None,
@@ -4103,6 +4113,12 @@ pub trait ProcedurePosition {
     /// The step that began is a resend of the request an earlier attempt of the same arrival
     /// sent (ADR-392): what the host sends until the step ends has the origin `repeat`.
     fn step_resends(&mut self) {}
+    /// The flag a stop of the agent sets, which the run takes where it holds an operator's
+    /// cancel for an open section pass (design 5.6, ADR-610). A host with none (the default)
+    /// gives one that is never set.
+    fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::default()
+    }
     /// Makes one attempt to open the link again after the path to the VCI was lost, closing the
     /// lost one first (design 8.2.5, ADR-393). A host that cannot (the default) ends the
     /// run in the error as before.
@@ -4195,6 +4211,10 @@ impl<C: WorkerApi> ProcedurePosition for WorkerHost<C> {
 
     fn own_reads(&mut self, reads: Option<OwnRead>) {
         self.own = reads;
+    }
+
+    fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
     }
 
     fn step_resends(&mut self) {

@@ -896,11 +896,11 @@ enum Last {
 }
 
 /// The events of job 1, held after a run of [`sectioned_program`] that stopped at `last`, and
-/// cancelled, with the ending's detail.
+/// cancelled, with the ending's detail and how often its run asked for the VCI.
 async fn cancel_after_interruption(
     last: Last,
     deadline_in: u64,
-) -> ((String, Option<String>), Option<String>) {
+) -> ((String, Option<String>), Option<String>, usize) {
     end_after_interruption(last, deadline_in, true, "operator").await
 }
 
@@ -910,7 +910,7 @@ async fn end_after_interruption(
     deadline_in: u64,
     cancel: bool,
     operator: &'static str,
-) -> ((String, Option<String>), Option<String>) {
+) -> ((String, Option<String>), Option<String>, usize) {
     let document = vin_document(Some(&sectioned_program()));
     let mut spec = Spec::new(1, JobKind::Acquire, &[&document]);
     spec.deadline_in = deadline_in;
@@ -986,16 +986,17 @@ async fn end_after_interruption(
         rig.intake.cancel(&job_id(1));
     }
     let ended = rig.ended(1).await;
-    assert_eq!(rig.vci_lookups(), 0, "{last:?}");
+    let lookups = rig.vci_lookups();
     let texts = rig.outbox.texts_for_test().await;
     let event: serde_json::Value = serde_json::from_str(texts.last().unwrap()).unwrap();
-    (ended, event["detail"].as_str().map(str::to_owned))
+    (ended, event["detail"].as_str().map(str::to_owned), lookups)
 }
 
-/// A held job interrupted inside an uninterruptible section, with no flash plan, is not reported
-/// cancelled, also past its start deadline.
+/// A held job interrupted inside an uninterruptible section, with no flash plan, holds its
+/// cancel: it is resumed to get through the section (ADR-610). Where the resume makes no
+/// progress (no VCI here) it ends on site at the attempt bound or the start deadline.
 #[tokio::test(start_paused = true)]
-async fn a_cancel_of_a_job_interrupted_in_a_section_asks_for_someone_at_the_vehicle() {
+async fn a_cancel_of_a_job_interrupted_in_a_section_is_held_while_it_is_resumed() {
     for last in [
         Last::Checkpoint(2),
         Last::Step(2),
@@ -1007,13 +1008,17 @@ async fn a_cancel_of_a_job_interrupted_in_a_section_asks_for_someone_at_the_vehi
         Last::EnteredThenRerun,
     ] {
         for deadline_in in [600, 0] {
-            let (ended, detail) = cancel_after_interruption(last, deadline_in).await;
+            let (ended, detail, lookups) = cancel_after_interruption(last, deadline_in).await;
             assert_eq!(ended, state("needsOnSiteRecovery", None), "{last:?}");
-            assert_eq!(
-                detail.as_deref(),
-                Some("cancelled while interrupted in a section that may not be interrupted"),
-                "{last:?}"
+            let detail = detail.expect("an on-site end says why");
+            // A journal a resume cannot go on from gives its own reason.
+            assert!(
+                !detail.starts_with("cancelled"),
+                "{last:?}: the cancel ended it: {detail}"
             );
+            if deadline_in > 0 {
+                assert_eq!(lookups, 5, "{last:?}: resumed up to the attempt bound");
+            }
         }
     }
 }
@@ -1032,7 +1037,7 @@ async fn a_cancel_of_a_job_interrupted_at_an_interruptible_point_ends_cancelled(
         Last::Left,
         Last::PassedLater,
     ] {
-        let (ended, _) = cancel_after_interruption(last, 600).await;
+        let (ended, ..) = cancel_after_interruption(last, 600).await;
         assert_eq!(ended, state("cancelled", None), "{last:?}");
     }
 }
@@ -1040,7 +1045,7 @@ async fn a_cancel_of_a_job_interrupted_at_an_interruptible_point_ends_cancelled(
 /// A procedure's own failure inside a section stays the job's end, cancelled or not.
 #[tokio::test(start_paused = true)]
 async fn a_procedure_failure_inside_a_section_stays_failed() {
-    let (ended, _) = cancel_after_interruption(Last::FailedInside, 600).await;
+    let (ended, ..) = cancel_after_interruption(Last::FailedInside, 600).await;
     assert_eq!(ended.0, "failed");
 }
 
@@ -1056,7 +1061,7 @@ async fn a_refusal_ends_on_site_only_while_a_pass_is_open() {
         ),
         (Last::Entered, state("needsOnSiteRecovery", None)),
     ] {
-        let (ended, _) = end_after_interruption(last, 600, false, "someone else").await;
+        let (ended, ..) = end_after_interruption(last, 600, false, "someone else").await;
         assert_eq!(ended, expected, "{last:?}");
     }
 }
@@ -1069,7 +1074,7 @@ async fn an_expired_job_with_an_open_pass_asks_for_someone_at_the_vehicle() {
         (Last::Entered, state("needsOnSiteRecovery", None)),
         (Last::PassedLater, state("expired", None)),
     ] {
-        let (ended, detail) = end_after_interruption(last, 0, false, "operator").await;
+        let (ended, detail, _) = end_after_interruption(last, 0, false, "operator").await;
         assert_eq!(ended, expected, "{last:?}");
         assert_eq!(
             detail.is_some(),
@@ -1232,7 +1237,9 @@ async fn a_resume_cancelled_before_its_first_step_reads_the_section_behind_a_run
 }
 
 /// A step into a flash plan's entry, where a section starts, then the run start of a later run at
-/// that entry, with no transfer and no intent: the section still counts. The program writes,
+/// that entry, with no transfer and no intent: the section still counts, so the cancel is held
+/// and the job, whose journal no resume can go on from, ends on site at the attempt bound. The
+/// program writes,
 /// which only a debug build takes.
 #[cfg(debug_assertions)]
 #[tokio::test(start_paused = true)]
@@ -1272,9 +1279,9 @@ async fn a_cancel_after_a_run_start_at_a_plans_entry_keeps_the_section_stepped_i
     let event: serde_json::Value = serde_json::from_str(texts.last().unwrap()).unwrap();
     assert_eq!(
         event["detail"].as_str(),
-        Some("cancelled while interrupted in a section that may not be interrupted")
+        Some("the job cannot be resumed by the agent")
     );
-    assert_eq!(rig.vci_lookups(), 0);
+    assert_eq!(rig.vci_lookups(), 5);
 }
 
 // ---------------------------------------------------------------- a live run with an open pass
@@ -1482,21 +1489,21 @@ async fn a_verdict_of_the_run_stays_failed_with_a_pass_left_open() {
     }
 }
 
-/// A transient failure with a pass open leaves a resumed job open for another attempt, and ends
-/// a first run on site at once. A cancel leaves nothing to try again.
+/// A transient failure with a pass open leaves a resumed job open for another attempt, also
+/// with a cancel held (ADR-610), and ends a first run on site at once.
 #[tokio::test(start_paused = true)]
 async fn a_transient_failure_with_a_pass_left_open_is_tried_again_only_on_a_resume() {
     for end in [RunEnd::Link, RunEnd::LinkUnconfirmed] {
-        assert_eq!(
-            live_run_ends(Passes::Open, end, false, true, false, false).await,
-            Vec::new(),
-            "{end:?}"
-        );
-        for (first, cancel) in [(true, false), (false, true)] {
+        for cancel in [false, true] {
             assert_eq!(
-                live_run_ends(Passes::Open, end, first, true, cancel, false).await,
+                live_run_ends(Passes::Open, end, false, true, cancel, false).await,
+                Vec::new(),
+                "{end:?}, cancelled: {cancel}"
+            );
+            assert_eq!(
+                live_run_ends(Passes::Open, end, true, true, cancel, false).await,
                 vec![state("needsOnSiteRecovery", None)],
-                "{end:?}, first run: {first}, cancelled: {cancel}"
+                "{end:?}, first run, cancelled: {cancel}"
             );
         }
     }
@@ -1714,10 +1721,11 @@ async fn a_cancelled_actuator_test_with_a_resumable_journal_ends_with_its_output
     );
 }
 
-/// The next dequeue of such a job, cancelled, ends it on site for the section.
+/// The next dequeue of such a job, cancelled, does not end it: the resume goes to the vehicle,
+/// and ends on site at the attempt bound where it makes no progress (ADR-610).
 #[cfg(debug_assertions)]
 #[tokio::test(start_paused = true)]
-async fn a_cancelled_resumable_job_with_a_pass_left_open_ends_on_site_at_its_dequeue() {
+async fn a_cancelled_resumable_job_with_a_pass_left_open_is_resumed_up_to_the_attempt_bound() {
     use crate::document::tests::{document_with_session, read_service};
     use diag_ir::declaration::DataKind;
 
@@ -1734,5 +1742,187 @@ async fn a_cancelled_resumable_job_with_a_pass_left_open_ends_on_site_at_its_deq
     rig.objects.has(&document);
     rig.intake.cancel(&job_id(1));
     assert_eq!(rig.ended(1).await, state("needsOnSiteRecovery", None));
+    assert_eq!(rig.vci_lookups(), 5);
+}
+
+/// A resume that holds the cancel takes its first step, and the cancel sets only the job's flag,
+/// so that the wait for the locks is not cut; a stop sets every flag and leaves the job open
+/// (ADR-610).
+#[tokio::test(start_paused = true)]
+async fn a_held_cancel_cuts_neither_the_first_step_nor_the_lock_wait_and_a_stop_ends_the_run() {
+    for held in [true, false] {
+        let rig = Rig::new();
+        let (worker, stop) = rig.worker();
+        let key = held_job_one(&rig);
+        intake_over(&rig, &worker).cancel(&job_id(1));
+        let mode = RunMode {
+            in_section: Some(held),
+            ..begun(JournalStanding::Clean)
+        };
+        let (watched, first_step) = worker.watch(&key, None, &mode);
+        let lock_cancel = Arc::clone(&watched.lock_cancel);
+        let job_cancel = Arc::clone(&watched.job_cancel);
+        let job_stop = Arc::clone(&watched.job_stop);
+        let seen = (
+            Arc::clone(&lock_cancel),
+            Arc::clone(&job_cancel),
+            Arc::clone(&job_stop),
+        );
+        let flags = move || {
+            let (lock, job, stopped) = &seen;
+            [lock, job, stopped].map(|flag| flag.load(Ordering::SeqCst))
+        };
+        // A sender of its own for the run: one that is gone is a stop.
+        let stopper = stop.clone();
+        let run = async move {
+            let begin = first_step();
+            if !held {
+                assert_eq!(begin, Begin::Cancelled);
+                assert_eq!(flags(), [true, true, false]);
+            } else {
+                assert_eq!(begin, Begin::Go);
+                assert_eq!(flags(), [false, true, false]);
+                stopper.send_replace(true);
+                while !job_stop.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(flags(), [true, true, true]);
+            }
+            if !held {
+                return Err(VciShellError::Cancelled);
+            }
+            Ok(ShellRun::<()> {
+                result: Err(JobError::Cancelled),
+                comm_log: CommLogStatus::None,
+                worker_end: WorkerEnd::Exited,
+            })
+        };
+        let ending = tokio::time::timeout(
+            Duration::from_secs(60),
+            worker.supervise(
+                &key,
+                run,
+                watched,
+                &mode,
+                || JournalStanding::Clean,
+                |(): &()| Ok(String::new()),
+            ),
+        )
+        .await
+        .expect("the run ends");
+        worker.finish(&key, ending).await;
+        let events: Vec<_> = rig
+            .events(1)
+            .await
+            .into_iter()
+            .filter(|event| event.0 != "running")
+            .collect();
+        if held {
+            assert!(events.is_empty(), "a stop leaves the job open: {events:?}");
+        } else {
+            assert_eq!(events, vec![state("cancelled", None)]);
+        }
+    }
+}
+
+/// A refusal every attempt would meet again, here of an identification with no plan hash, ends
+/// a job with a held cancel on site for the refusal, not for the cancel.
+#[tokio::test(start_paused = true)]
+async fn a_permanent_refusal_with_a_held_cancel_ends_on_site() {
+    let document = vin_document(Some(&sectioned_program()));
+    let rig = Rig::holding_jobs(|held| {
+        held.journal(1, |journal| {
+            let state = Vm::new(&sectioned_program()).state;
+            let state = postcard::to_allocvec(&state).unwrap();
+            journal.commit_run_start(at(0, 0), &state).unwrap();
+            journal.commit_section_entered(1).unwrap();
+        });
+        vec![held.record(&Spec::new(1, JobKind::Identify, &[&document]))]
+    });
+    rig.objects.has(&document);
+    rig.intake.cancel(&job_id(1));
+    assert_eq!(rig.ended(1).await, state("needsOnSiteRecovery", None));
+    let texts = rig.outbox.texts_for_test().await;
+    let event: serde_json::Value = serde_json::from_str(texts.last().unwrap()).unwrap();
+    assert_eq!(
+        event["detail"].as_str(),
+        Some("failed while interrupted in a section that may not be interrupted")
+    );
     assert_eq!(rig.vci_lookups(), 0);
+}
+
+/// A held job whose cancel is held keeps the place of a cancelled job, ahead of the ones that
+/// are not, and its dequeue does not end it.
+#[tokio::test(start_paused = true)]
+async fn a_job_with_a_held_cancel_is_served_ahead_of_the_queued_ones() {
+    let queued = reading_document();
+    let interrupted = vin_document(Some(&sectioned_program()));
+    let rig = Rig::holding_jobs(|held| {
+        held.journal(2, |journal| {
+            let state = Vm::new(&sectioned_program()).state;
+            let state = postcard::to_allocvec(&state).unwrap();
+            journal.commit_run_start(at(0, 0), &state).unwrap();
+            journal.commit_section_entered(1).unwrap();
+        });
+        vec![
+            held.record(&Spec::new(1, JobKind::Acquire, &[&queued])),
+            held.record(&Spec::new(2, JobKind::Acquire, &[&interrupted])),
+        ]
+    });
+    rig.objects.has(&queued);
+    rig.objects.has(&interrupted);
+    rig.intake.cancel(&job_id(2));
+    rig.ended(1).await;
+    // Job 2 was resumed to the VCI before job 1, and is still open.
+    assert_eq!(rig.objects.fetches().first(), Some(&job_id(2)));
+    assert!(rig.events(2).await.is_empty());
+}
+
+/// A run that held the cancel through its pass and then took it ends `cancelled`.
+#[tokio::test(start_paused = true)]
+async fn a_held_cancel_taken_after_the_pass_closed_ends_cancelled() {
+    let rig = Rig::new();
+    let (worker, _stop) = rig.worker();
+    let key = held_job_one(&rig);
+    let mut journal = Journal::create(
+        &rig.journal,
+        &key,
+        None,
+        None,
+        None,
+        &JobContent::Document([7; 32]),
+    )
+    .unwrap();
+    let start = postcard::to_allocvec(&Vm::new(&sectioned_program()).state).unwrap();
+    journal.commit_run_start(at(0, 0), &start).unwrap();
+    journal.commit_section_entered(1).unwrap();
+    journal.commit_section_left(1).unwrap();
+    drop(journal);
+    intake_over(&rig, &worker).cancel(&job_id(1));
+    let mode = RunMode {
+        in_section: Some(true),
+        ..begun(JournalStanding::Clean)
+    };
+    assert!(mode.holds_cancel());
+    let (watched, first_step) = worker.watch(&key, None, &mode);
+    let (dir, read_key) = (rig.journal.clone(), key.clone());
+    let ending = worker
+        .supervise(
+            &key,
+            async move {
+                assert_eq!(first_step(), Begin::Go);
+                Ok(ShellRun::<()> {
+                    result: Err(JobError::Cancelled),
+                    comm_log: CommLogStatus::None,
+                    worker_end: WorkerEnd::Exited,
+                })
+            },
+            watched,
+            &mode,
+            move || JournalReading::read(&dir, &read_key, &sectioned_program(), false),
+            |(): &()| Ok(String::new()),
+        )
+        .await;
+    worker.finish(&key, ending).await;
+    assert_eq!(rig.events(1).await.last(), Some(&state("cancelled", None)));
 }

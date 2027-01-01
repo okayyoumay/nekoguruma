@@ -110,6 +110,18 @@ pub(super) struct Probe {
     pub(super) in_section: Option<bool>,
 }
 
+/// What an operator's cancel does to a job that is not running.
+#[derive(Debug, PartialEq)]
+pub(super) enum ByCancel {
+    /// It ends the job in this state, with nothing more sent.
+    Ends(JobState),
+    /// The journal holds a section pass open: the job is resumed, and the run takes the cancel
+    /// once the pass is left.
+    Held,
+    /// Only the program, or the run's cleanup, can tell.
+    Unknown,
+}
+
 /// How a run starts: from a new journal or from the one that exists, which of the job's checks the
 /// start deadline judges, and how a failure before the run ends.
 pub(super) struct RunMode {
@@ -151,27 +163,46 @@ impl RunMode {
         self.standing == Some(JournalStanding::CleanUp)
     }
 
-    /// How an operator's cancel ends the job with nothing more sent (ADR-568), `None` where that
-    /// takes what only the program can tell of the journal and it is not known yet.
-    pub(super) fn ended_by_cancel(&self) -> Option<JobState> {
+    /// What an operator's cancel does to the job before its run (ADR-568, ADR-610).
+    pub(super) fn by_cancel(&self) -> ByCancel {
         if !self.begun {
-            return Some(JobState::Cancelled);
+            return ByCancel::Ends(JobState::Cancelled);
         }
-        let state = match self.standing.as_ref()? {
+        let Some(standing) = self.standing.as_ref() else {
+            return ByCancel::Unknown;
+        };
+        let state = match standing {
             JournalStanding::Clean => JobState::Cancelled,
             JournalStanding::Resumable { flash_unfinished } => {
                 job_report::cancelled_over_resumable(*flash_unfinished)
             }
             // Only the run's cleanup pass ends it: a cancel does not stop it (ADR-605 item 8).
-            JournalStanding::CleanUp => return None,
-            settled => return settled.settled_state(),
+            JournalStanding::CleanUp => return ByCancel::Unknown,
+            settled => {
+                return settled
+                    .settled_state()
+                    .map_or(ByCancel::Unknown, ByCancel::Ends);
+            }
         };
-        // Only a `cancelled` end takes the section to be known.
-        Some(if state == JobState::Cancelled {
-            job_report::cancel_end(state, self.in_section?)
-        } else {
-            state
-        })
+        match self.in_section {
+            Some(true) => ByCancel::Held,
+            Some(false) => ByCancel::Ends(state),
+            None => ByCancel::Unknown,
+        }
+    }
+
+    /// The end an operator's cancel gives the job with nothing more sent, if it gives one now.
+    pub(super) fn ended_by_cancel(&self) -> Option<JobState> {
+        match self.by_cancel() {
+            ByCancel::Ends(state) => Some(state),
+            ByCancel::Held | ByCancel::Unknown => None,
+        }
+    }
+
+    /// Whether the run holds an operator's cancel until the section pass it was interrupted in
+    /// is left (ADR-610).
+    pub(super) fn holds_cancel(&self) -> bool {
+        self.by_cancel() == ByCancel::Held
     }
 
     /// Whether the run is known to have been interrupted in a section that may not be
@@ -335,8 +366,9 @@ impl<S: WorkerSupply> Worker<S> {
                 baseline: probe.baseline,
             }),
         };
-        // A cancelled job ends `cancelled` rather than `expired`; `handle` ends it.
-        if self.expired(mode.deadline) && !self.queue.is_cancelled(key) {
+        // A cancelled job ends `cancelled` rather than `expired`; `handle` ends it. A held
+        // cancel ends nothing yet, so the deadline does.
+        if self.expired(mode.deadline) && (!self.queue.is_cancelled(key) || mode.holds_cancel()) {
             return mode.ended_by_expiry();
         }
         let attempts = &self.parts.resume.attempts;
@@ -349,9 +381,14 @@ impl<S: WorkerSupply> Worker<S> {
             .contains(&(key.job_id.0.clone(), key.generation));
         // A cancel that can end the job as it stands wins over the bound: `handle` ends it.
         // So does one of a clean journal whose position only the program can tell, which `handle`
-        // reads. With no standing at all, the bound's ending asks for someone at the vehicle.
+        // reads. A held cancel ends nothing, so the bound applies. With no standing at all, the
+        // bound's ending asks for someone at the vehicle.
         let cancel_ends_it = self.queue.is_cancelled(key)
-            && (mode.ended_by_cancel().is_some() || mode.standing == Some(JournalStanding::Clean));
+            && match mode.by_cancel() {
+                ByCancel::Ends(_) => true,
+                ByCancel::Held => false,
+                ByCancel::Unknown => mode.standing == Some(JournalStanding::Clean),
+            };
         if !continues
             && !cancel_ends_it
             && attempts.count(&key.job_id.0, key.generation, probe.baseline) >= MAX_ATTEMPTS
@@ -385,6 +422,20 @@ impl<S: WorkerSupply> Worker<S> {
             return Ending::Open;
         }
         self.handle(&instruction, key, &mode).await
+    }
+
+    /// The attempt bound of a held cancel that the dequeue could not tell was held, and so left
+    /// to the read with the program (ADR-610). The count holds this dequeue's attempt.
+    pub(super) fn held_past_bound(&self, key: &JobKey, mode: &RunMode) -> Option<Ending> {
+        let attempt = mode.attempt?;
+        let attempts = &self.parts.resume.attempts;
+        let past = self.queue.is_cancelled(key)
+            && mode.holds_cancel()
+            && attempts.count(&key.job_id.0, key.generation, attempt.baseline) > MAX_ATTEMPTS;
+        past.then(|| {
+            tracing::warn!("a held job made no progress in its attempts; it ends");
+            refusal_by(mode, FailureCode::Internal)
+        })
     }
 
     /// Whether the ledger still has `key` as the job's highest generation and the outcome record

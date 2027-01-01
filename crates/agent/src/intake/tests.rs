@@ -1318,7 +1318,7 @@ fn watch_of(
     in_secs: u64,
 ) -> (Watched, Arc<AtomicBool>, Arc<AtomicBool>, FirstStep) {
     let deadline = worker.parts.clock.now_unix() + in_secs;
-    let (watched, hook) = worker.watch(key, Some(deadline), false);
+    let (watched, hook) = worker.watch(key, Some(deadline), &RunMode::first(0));
     let lock_cancel = Arc::clone(&watched.lock_cancel);
     let job_cancel = Arc::clone(&watched.job_cancel);
     (watched, lock_cancel, job_cancel, hook)

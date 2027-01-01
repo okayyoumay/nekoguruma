@@ -18,7 +18,7 @@ use vci_service_interface::{
 
 use crate::host::{HostError, unary};
 use crate::oplog::LogSafe;
-use crate::policy::{ApplicationLayer, Permission};
+use diag_ir::policy::{ApplicationLayer, Permission};
 
 /// The longest a classic ISO-TP message carries (a 12-bit length), the response the job-end
 /// wait allows for ([`LinkConfig::job_end_wait`]).
@@ -136,16 +136,7 @@ impl LinkConfig {
     /// the CSV conversion applies too (ADR-406); the result is validated.
     pub fn declared(variant: &EcuVariant<'_>) -> Result<Self, HostError> {
         let refuse = |why: String| HostError::DeclaredLink(why);
-        let protocols: Vec<Protocol<'_>> = variant.protocols().into_iter().flatten().collect();
-        let protocol = link_rules::only_protocol(&protocols).map_err(|r| refuse(r.to_string()))?;
-        let declared = link_rules::check_protocol(&(*protocol).into()).map_err(|refusals| {
-            refuse(
-                refusals
-                    .first()
-                    .map(ToString::to_string)
-                    .unwrap_or_default(),
-            )
-        })?;
+        let declared = link_rules::of_variant(variant).map_err(|r| refuse(r.to_string()))?;
         let defaults = Self::iso15765(declared.tx_id, declared.rx_id);
         let ms = |us: Option<u32>, default: u32| us.map_or(default, |us| us.div_ceil(1_000));
         let config = Self {

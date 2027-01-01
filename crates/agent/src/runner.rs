@@ -28,6 +28,8 @@ use crate::comm_log::{
 };
 use crate::journal::JobKey;
 use diag_ir::declaration::EcuVariant;
+use diag_ir::policy::{RequestRefusal, RunRefusal, check_requests, check_runnable};
+use diag_ir::sources::{ServiceSources, TableError};
 use diag_ir::{
     DiagHost, IdentityKind, Interruptible, Op, Program, StepError, StepOutcome, Vm, VmError,
     VmState, WaitingOn,
@@ -49,8 +51,9 @@ use crate::journal::{
 use crate::journaling::{JobJournal, JournalSetup};
 use crate::link::{self, LinkConfig};
 use crate::oplog::LogSafe;
-use crate::policy::{self, Permission};
+use crate::policy;
 use crate::restart::{self, OnSiteReason, RepeatDecision, RestartDecision};
+use diag_ir::policy::Permission;
 
 /// Bounds of a job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -396,7 +399,7 @@ pub enum JobError {
     /// A source the program names (identity or precondition) is not one the job's document
     /// declares in the shape the agent reads (ADR-345): nothing is sent.
     #[error("the job's document does not declare a readable source: {0}")]
-    Sources(#[source] crate::inputs::TableError),
+    Sources(#[source] TableError),
     /// The program has an `Op::FlashBlock` and the job names no flash artifact (ADR-336).
     #[error("the program reads flash blocks, but the job has no artifact")]
     NoArtifact,
@@ -502,7 +505,7 @@ impl crate::oplog::LogSafe for JobError {
                 "journal: the job ID cannot name a journal file".to_owned()
             }
             // The reason is the document's text.
-            JobError::Sources(crate::inputs::TableError::Document {
+            JobError::Sources(TableError::Document {
                 service_id,
                 field_id,
                 ..
@@ -528,7 +531,7 @@ impl crate::oplog::LogSafe for JobError {
             JobError::VehicleLock(source) => source.log_external(),
             JobError::Journal(JournalError::Io(error)) => Some(crate::oplog::external(error)),
             JobError::Journal(JournalError::InvalidJobId(id)) => Some(crate::oplog::external(id)),
-            JobError::Sources(crate::inputs::TableError::Document { reason, .. }) => {
+            JobError::Sources(TableError::Document { reason, .. }) => {
                 Some(crate::oplog::external(reason))
             }
             JobError::OnSiteInterventionRequired(
@@ -715,23 +718,6 @@ pub fn check_program(program: &Program, permission: Permission) -> Result<(), Jo
     refuse_beyond(program, None, permission)
 }
 
-/// The checks of [`check_program`] that need neither the declarations nor the permission: the
-/// VM's state check, `Program::validate` and the several-targets refusal (ADR-409).
-fn check_runnable(program: &Program) -> Result<(), JobError> {
-    // A program this VM cannot run must not reach the bus.
-    Vm::new(program)
-        .check_state(program)
-        .map_err(|source| JobError::Vm { pc: 0, source })?;
-    program.validate()?;
-    // One link per job (ADR-324): a second target has no link to be served on (ADR-409).
-    if program.targets.len() > 1 {
-        return Err(JobError::SeveralTargets {
-            count: program.targets.len(),
-        });
-    }
-    Ok(())
-}
-
 /// [`check_program`] for a job, which also checks the declarations its program names
 /// (`diag_ir::check_declarations`): the response fields it decodes (`Op::DecodeField`,
 /// ADR-316, ADR-318), the services it send-receives (ADR-321) and the flash segments whose blocks
@@ -750,29 +736,18 @@ pub fn check_job(job: &Job, permission: Permission) -> Result<(), JobError> {
     job_sources(job)?;
     check_artifact(job)?;
     let variant = job.document.as_ref().map(JobDocument::variant);
-    if let (Some(variant), Some(pc)) = (
-        &variant,
-        crate::send_receive::first_send_receive(&job.program.code),
-    ) {
-        crate::send_receive::negative_shape(variant)
-            .map_err(|source| JobError::Refused { pc, source })?;
-    }
-    if let Some(variant) = &variant {
-        crate::send_receive::check_plans(&job.program, variant)
-            .map_err(|(pc, source)| JobError::Refused { pc, source })?;
-    }
-    refuse_beyond(&job.program, variant.as_ref(), permission)
+    check_requests(&job.program, variant.as_ref(), permission).map_err(refused)
 }
 
 /// The table of the `EcuService` sources a job reads, when the job has a document: built from
-/// the document ([`ServiceSources::from_document`], ADR-345), so the caller does not
+/// the document ([`ServiceSources::from_variant`], ADR-345), so the caller does not
 /// repeat what the document declares. A job without a document has none, and its caller's table
 /// stays (`JournalSetup::sources`). Part of [`check_job`], which refuses a source the document
 /// declares in a shape the agent cannot read before anything is sent.
-fn job_sources(job: &Job) -> Result<Option<crate::inputs::ServiceSources>, JobError> {
+fn job_sources(job: &Job) -> Result<Option<ServiceSources>, JobError> {
     job.document
         .as_ref()
-        .map(|document| crate::inputs::ServiceSources::from_document(document, &job.program))
+        .map(|document| ServiceSources::from_variant(&document.variant(), &job.program))
         .transpose()
         .map_err(JobError::Sources)
 }
@@ -879,14 +854,31 @@ fn check_artifact(job: &Job) -> Result<(), JobError> {
     Ok(())
 }
 
-/// The policy part of [`check_program`] and [`check_job`].
+/// The policy part of [`check_program`], which the run repeats once the link is open.
 fn refuse_beyond(
     program: &Program,
     variant: Option<&EcuVariant<'_>>,
     permission: Permission,
 ) -> Result<(), JobError> {
-    policy::check_program(program, variant, permission)
-        .map_err(|(pc, source)| JobError::Refused { pc, source })
+    diag_ir::policy::check_program(program, variant, permission).map_err(refused)
+}
+
+/// A refused instruction as the job reports it.
+pub(crate) fn refused((pc, source): (u32, RequestRefusal)) -> JobError {
+    JobError::Refused {
+        pc,
+        source: source.into(),
+    }
+}
+
+impl From<RunRefusal> for JobError {
+    fn from(refusal: RunRefusal) -> Self {
+        match refusal {
+            RunRefusal::Vm(source) => JobError::Vm { pc: 0, source },
+            RunRefusal::Program(source) => JobError::Program(source),
+            RunRefusal::SeveralTargets(count) => JobError::SeveralTargets { count },
+        }
+    }
 }
 
 /// Opens a link with `config`, runs `program` on it to the end and closes the link. Returns
@@ -1562,12 +1554,12 @@ fn run_job<C: WorkerApi>(
     host.set_cleanup_deadline(cleanup.clone(), config.send_recv_ceiling());
     // The VCI is known now. Nothing has been sent to the ECU yet, so a program that needs more
     // than this link allows is refused with no effect on it.
-    let refused = refuse_beyond(
+    let allowed = refuse_beyond(
         program,
         document.map(JobDocument::variant).as_ref(),
         permission,
     );
-    if let Err(error) = refused {
+    if let Err(error) = allowed {
         drop(host);
         open_link.close();
         return Err(error);
@@ -1657,7 +1649,7 @@ fn run_job<C: WorkerApi>(
 struct CleanupSetup {
     dir: PathBuf,
     key: JobKey,
-    sources: crate::inputs::ServiceSources,
+    sources: ServiceSources,
     vin: Option<crate::journal::Vin>,
 }
 
@@ -2072,7 +2064,7 @@ fn resume_on<H, S>(
     limits: JobLimits,
     cancelled: &AtomicBool,
     opened: Result<Journal<S>, JournalError>,
-    sources: crate::inputs::ServiceSources,
+    sources: ServiceSources,
     vin: Option<&crate::journal::Vin>,
     intended_software_version: Option<&[u8]>,
     artifact_sha256: Option<&[u8; SHA256_LEN]>,
@@ -2174,7 +2166,7 @@ fn restart_order<H, S>(
     limits: JobLimits,
     cancelled: &AtomicBool,
     mut opened: Result<Journal<S>, JournalError>,
-    sources: crate::inputs::ServiceSources,
+    sources: ServiceSources,
     vin: Option<&crate::journal::Vin>,
     intended_software_version: Option<&[u8]>,
     artifact_sha256: Option<&[u8; SHA256_LEN]>,
@@ -2507,7 +2499,7 @@ fn cleanup_after_restart<H, S>(
     limits: JobLimits,
     cancelled: &AtomicBool,
     mut journal: Journal<S>,
-    sources: &crate::inputs::ServiceSources,
+    sources: &ServiceSources,
     guards: &GuardSlot,
 ) -> Result<VmState, JobError>
 where
@@ -2582,7 +2574,7 @@ fn continue_after_plan<H, S>(
     limits: JobLimits,
     cancelled: &AtomicBool,
     journal: Journal<S>,
-    sources: crate::inputs::ServiceSources,
+    sources: ServiceSources,
     plan: &diag_ir::FlashRecovery,
     teardown: restart::Teardown,
     confirmed: restart::Confirmation,
@@ -3378,7 +3370,7 @@ pub(crate) fn recheck_vin<H>(
     program: &Program,
     host: &mut H,
     target_vin: &crate::journal::Vin,
-    sources: &crate::inputs::ServiceSources,
+    sources: &ServiceSources,
     cancelled: &AtomicBool,
 ) -> Result<(), JobError>
 where
@@ -3526,7 +3518,7 @@ mod tests {
         limits: JobLimits,
         cancelled: &AtomicBool,
         opened: Result<Journal<S>, JournalError>,
-        sources: crate::inputs::ServiceSources,
+        sources: ServiceSources,
         vin: Option<&crate::journal::Vin>,
         intended_software_version: Option<&[u8]>,
         guards: &GuardSlot,
@@ -3565,7 +3557,7 @@ mod tests {
         limits: JobLimits,
         cancelled: &AtomicBool,
         opened: Result<Journal<S>, JournalError>,
-        sources: crate::inputs::ServiceSources,
+        sources: ServiceSources,
         vin: Option<&crate::journal::Vin>,
         intended_software_version: Option<&[u8]>,
         artifact_sha256: Option<&[u8; SHA256_LEN]>,
@@ -5453,16 +5445,16 @@ def main():
     /// The VIN the jobs of the fixture target, and the one the fixture ECU answers by default.
     const TARGET_VIN: &str = "WDB12345678901234";
 
-    fn identity_sources() -> crate::inputs::ServiceSources {
-        let field = |field_id, did: u8, length| crate::inputs::ServiceField {
+    fn identity_sources() -> ServiceSources {
+        let field = |field_id, did: u8, length| diag_ir::sources::ServiceField {
             service_id: 1,
             field_id,
             request: vec![0x22, 0xF1, did],
             offset: 2,
             length,
-            encoding: crate::inputs::Encoding::Ascii,
+            encoding: diag_ir::sources::Encoding::Ascii,
         };
-        crate::inputs::ServiceSources::new(vec![
+        ServiceSources::new(vec![
             field(1, 0x91, 4),
             field(2, 0x95, 4),
             field(3, 0x90, 17),
@@ -5553,7 +5545,7 @@ def main():
         use diag_ir::RuntimeInput::{IgnitionOn, SupplyVoltageMillivolts, VehicleSpeedKmh};
         let read = |input| Op::ReadInput { input };
         let reads = program(vec![read(SupplyVoltageMillivolts), read(IgnitionOn)]);
-        crate::policy::check_program(&reads, None, crate::policy::Permission::ReadOnly).unwrap();
+        diag_ir::policy::check_program(&reads, None, Permission::ReadOnly).unwrap();
         assert!(!crate::policy::writes(&reads, None));
 
         let mut host = FlashHost::new(Rc::new(Cell::new(0)));
@@ -13095,7 +13087,7 @@ def main():
 
     fn journal_mode_with_empty_table(dir: &std::path::Path, resume: bool) -> JournalMode {
         let mut setup = file_setup(dir);
-        setup.sources = crate::inputs::ServiceSources::default();
+        setup.sources = ServiceSources::default();
         if resume {
             JournalMode::Resume(setup)
         } else {
@@ -13103,7 +13095,7 @@ def main():
         }
     }
 
-    fn sources_of(mode: Option<JournalMode>) -> crate::inputs::ServiceSources {
+    fn sources_of(mode: Option<JournalMode>) -> ServiceSources {
         match mode {
             Some(JournalMode::Create(setup) | JournalMode::Resume(setup)) => setup.sources,
             None => panic!("a journal was given"),
@@ -13138,7 +13130,7 @@ def main():
         let plain = Job::from(program);
         let mode =
             use_document_sources(&plain, Some(journal_mode_with_empty_table(&dir, false))).unwrap();
-        assert_eq!(sources_of(mode), crate::inputs::ServiceSources::default());
+        assert_eq!(sources_of(mode), ServiceSources::default());
         let mut setup = file_setup(&dir);
         setup.sources = identity_sources();
         let mode = use_document_sources(&plain, Some(JournalMode::Resume(setup))).unwrap();
@@ -13258,7 +13250,7 @@ def main():
                 restart::classify(&program, Ok(&state))
             );
             let mut setup = file_setup(&dir);
-            setup.sources = crate::inputs::ServiceSources::default();
+            setup.sources = ServiceSources::default();
             let (client, calls) = fake_worker(false).await;
             let JobRun {
                 result,
@@ -13303,7 +13295,7 @@ def main():
                 })
             };
             let mut setup = file_setup(&dir);
-            setup.sources = crate::inputs::ServiceSources::default();
+            setup.sources = ServiceSources::default();
             let (client, calls) = fake_worker(false).await;
             let JobRun {
                 result,
@@ -13428,9 +13420,7 @@ def main():
         assert!(
             matches!(
                 refused,
-                Err(JobError::Sources(
-                    crate::inputs::TableError::Unsupported { .. }
-                ))
+                Err(JobError::Sources(TableError::Unsupported { .. }))
             ),
             "{refused:?}"
         );
@@ -22210,13 +22200,19 @@ def main():
     #[tokio::test(flavor = "multi_thread")]
     async fn the_host_judges_requests_by_its_link_s_application_layer() {
         use diag_ir::DiagHost;
-        for (layer, sent) in [(None, false), (Some(policy::ApplicationLayer::Uds), true)] {
+        for (layer, sent) in [
+            (None, false),
+            (Some(diag_ir::policy::ApplicationLayer::Uds), true),
+        ] {
             let (mut client, calls) = fake_worker(false).await;
             let config = LinkConfig::iso15765(0x7E0, 0x7E8);
             let mut link = link::open(&mut client, &config, Duration::from_secs(5))
                 .await
                 .expect("the link opens");
-            assert_eq!(link.application_layer, Some(policy::ApplicationLayer::Uds));
+            assert_eq!(
+                link.application_layer,
+                Some(diag_ir::policy::ApplicationLayer::Uds)
+            );
             assert_eq!(link.permission(), Permission::ReadOnly);
             link.application_layer = layer;
             let handle = tokio::runtime::Handle::current();

@@ -1111,7 +1111,7 @@ Nothing reads the payload before step 4 has passed and nothing re-encodes the de
 | the preset is `personal` or `personalRemote` | `PresetTakesNoKit` |
 | the kit's operator is the owner ID, byte for byte | `OperatorNotAllowed` |
 | each document, and then the plan and each document the plan names, is served and hashes to its name | `DocumentUnavailable` |
-| each procedure document loads, passes `check_job` under `Permission::ReadOnly` and declares a usable link; the plan passes `load_plan` and `check_plan`, and a document the plan names that carries a procedure is one of the kit's document hashes | `NotReadOnly` |
+| each procedure document loads and passes `diag_ir::policy::check_kit_procedure` (the job check under `Permission::ReadOnly`, a usable declared link and the kit's own bars), the check the server applies before a document is marked for the kit (ADR-612); the plan passes `load_plan` and `check_plan`, and a document the plan names that carries a procedure is one of the kit's document hashes | `NotReadOnly` |
 | no procedure holds an `HmiRequest`, `HmiRequestFromStack` or `RecordInput` instruction | `NeedsServer` |
 | no procedure is marked an actuator test | `ActuatorTest` |
 
@@ -2929,7 +2929,7 @@ check as well.
   the primary target, and a source off it is refused before it is sent, ADR-410) to the request
   (SID first), the offset after the response SID, the length and the encoding (unsigned
   big-endian integer, or printable ASCII). A job with a document gets its table from the
-  document (`ServiceSources::from_document`, ADR-345): one entry per distinct
+  document (`ServiceSources::from_variant`, ADR-345): one entry per distinct
   `EcuService` source the program names (identity and precondition sources), each read from the
   declared service, with the request encoded as the runtime encodes it. The table reads the
   field's raw bytes: a conversion the field declares is not applied, since a precondition range
@@ -2978,7 +2978,7 @@ and reads the ECU definitions (`run_identification`, ADR-396, ADR-399, ADR-401).
   or layer judges nothing read-only), or a field the response lacks; a VIN rule's source that is
   not a 17-byte ASCII field ending a single-identifier read, as the ADR-345 table reads it
   (`PlanRefused::VinSource`, through `inputs::vin_source_field`, which
-  `ServiceSources::from_document` uses for the VIN role too); one resource at two baud
+  `ServiceSources::from_variant` uses for the VIN role too); one resource at two baud
   rates; a functional identifier wider than 11 bits or equal to a physical identifier of the bus;
   and declared links of one presence group (bus and functional identifier) that differ in a
   ComParam other than the listed timings (ADR-395 item 6), which are not compared; and a pattern

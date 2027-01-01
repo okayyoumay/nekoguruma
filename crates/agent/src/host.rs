@@ -31,6 +31,7 @@ use crate::keep_alive::{KeepAlive, LinkState, Switch};
 use crate::link::{CAN_SINGLE_FRAME_BYTES, CloseEvidence, Link, LinkConfig};
 use crate::oplog::LogSafe as _;
 use crate::send_receive::{Expectation, NegativeShape};
+use diag_ir::policy::RequestRefusal;
 
 /// The `link` of the host's exchange entries and of the log's `link_opened`: a job has one
 /// link (design 8.11).
@@ -216,6 +217,21 @@ pub enum SendState {
     /// The request may have been sent: the primitive started, or the start's outcome is unknown
     /// (a start that timed out or failed without a refusal). Not a promise that it was sent.
     MayHaveReached,
+}
+
+impl From<RequestRefusal> for HostError {
+    fn from(refusal: RequestRefusal) -> Self {
+        match refusal {
+            RequestRefusal::BadService(service, source) => HostError::BadService(service, source),
+            RequestRefusal::NotAllowed(service) => HostError::NotAllowed(service),
+            RequestRefusal::UseFlashTransfer => HostError::UseFlashTransfer,
+            RequestRefusal::Unsupported(what) => HostError::Unsupported(what),
+            RequestRefusal::UndeclaredService(service) => HostError::UndeclaredService(service),
+            RequestRefusal::DownloadBySendReceive(sid) => HostError::DownloadBySendReceive(sid),
+            RequestRefusal::TransferInterrupted(sid) => HostError::TransferInterrupted(sid),
+            RequestRefusal::BadNegativeShape(why) => HostError::BadNegativeShape(why),
+        }
+    }
 }
 
 impl HostError {

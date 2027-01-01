@@ -261,7 +261,7 @@ fn judge(kind: DocumentKind, bytes: &[u8]) -> Result<Judged, Invalid> {
 }
 
 /// `reason` cut after [`MAX_LOGGED_REASON`] characters, with a mark when it was cut.
-fn bounded_reason(mut reason: String) -> String {
+pub(crate) fn bounded_reason(mut reason: String) -> String {
     if let Some((end, _)) = reason.char_indices().nth(MAX_LOGGED_REASON) {
         reason.truncate(end);
         reason.push_str("... (truncated)");

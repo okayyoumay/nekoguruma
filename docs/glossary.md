@@ -390,8 +390,8 @@ The server's storage of large objects: a bucket of an S3-compatible server, whic
 **Object cache** (agent, design 4.1, 8.2.6, 14.3, ADR-497)  
 The agent's directory `<state>/objects/` of the IR documents, artifacts and identification plans it fetched through the data channel's download route: `documents/<hex>`, `artifacts/<hex>` and `plans/<hex>`, named by SHA-256, plus `tmp/` for a download in progress. A download is renamed into place only when it hashes to the hash the instruction, or its plan, names it by, and every load hashes the file again and deletes one that no longer matches. It is shared across jobs, owner-only and guarded by one directory lock per state root, and nothing evicts it yet. See **Data channel**.
 
-**Offline kit** (design 5.7.2, ADR-523)  
-A set of read-only procedures, with the vehicle and ECU definitions that select them, signed with the **Instruction key** under a domain tag of its own, that the server issues to the owner of a personal-preset agent while it is online. Offline, the agent runs them on any vehicle from the cached UI, for 24 hours or 100 runs at most, and the server records each run as an offline `acquire` job on reconnection.
+**Offline kit** (design 5.7.2, ADR-523, ADR-612)  
+A set of read-only procedures, with the vehicle and ECU definitions that select them, signed with the **Instruction key** under a domain tag of its own, that the server issues to the owner of a personal-preset agent while it is online. Offline, the agent runs them on any vehicle from the cached UI, for 24 hours or 100 runs at most, and the server records each run as an offline `acquire` job on reconnection. An administrator chooses what it carries by marking stored documents.
 
 **On-site approval** (design 6.3, 6.8, ADR-559)  
 The confirmation a person at the vehicle gives, or refuses, before the agent sends anything for a job that needs it. It goes from the browser on the agent's device to the agent over loopback, never through the server, with an **Approval token**; the agent holds the job until then.

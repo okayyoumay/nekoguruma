@@ -7,7 +7,6 @@ use vci_service_interface::event_notification::EventData;
 
 use super::*;
 use crate::controls::CleanupDeadline;
-use crate::inputs::ServiceSources;
 use crate::journal::{NotReturned, OpenControl, Vin};
 
 /// A simulated ECU behind a fake worker, with what it saw.

@@ -25,13 +25,13 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent::guards::{GuardSetup, JobGuards};
-use agent::inputs::ServiceSources;
 use agent::journal::Journal;
 use agent::launch::{LaunchRecipe, RelaunchingWorker, WorkerSlot};
 use agent::{
     CommLogSetup, CommLogStatus, HostError, Job, JobError, JobLimits, JobRun, JournalSetup,
     LinkConfig, VciFacts, WorkerSource, WorkerStatus, run_program, run_program_journaled,
 };
+use diag_ir::sources::ServiceSources;
 use diag_ir::{IR_SCHEMA_VERSION, Idempotency, Interruptible, Op, Program, Section, Value};
 use worker_host::client::ConnectOptions;
 use worker_host::service::{LaunchOptions, OperatingMode, ServiceKind, Stopped};

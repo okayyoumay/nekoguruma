@@ -23,9 +23,11 @@ pub mod hmi;
 pub mod identify;
 pub mod link;
 pub mod plan;
+pub mod policy;
 mod recovery;
 
 pub use recovery::*;
+pub mod sources;
 use serde::{Deserialize, Serialize};
 
 use crate::declaration::{EcuVariant, Shape};

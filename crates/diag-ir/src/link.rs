@@ -9,7 +9,7 @@
 
 use std::fmt;
 
-use crate::declaration::Protocol;
+use crate::declaration::{EcuVariant, Protocol};
 
 /// The one protocol the runner supports: UDS on CAN, by its ISO 22900-2 (2022) short name
 /// (Annex B.1). Both worker kinds resolve the link's resource from the standard names (ADR-319).
@@ -277,6 +277,18 @@ pub fn only_protocol<T>(protocols: &[T]) -> Result<&T, LinkRefusal> {
         [] => Err(LinkRefusal::NoProtocol),
         _ => Err(LinkRefusal::SeveralProtocols),
     }
+}
+
+/// The link `variant` declares: its one protocol, checked. The first refusal is the one given.
+pub fn of_variant(variant: &EcuVariant<'_>) -> Result<DeclaredLink, LinkRefusal> {
+    let protocols: Vec<Protocol<'_>> = variant.protocols().into_iter().flatten().collect();
+    let protocol = only_protocol(&protocols)?;
+    check_protocol(&(*protocol).into()).map_err(|refusals| {
+        refusals
+            .into_iter()
+            .next()
+            .expect("check_protocol fails only with at least one refusal")
+    })
 }
 
 /// Whether a ComParam other than a timing may be set on the link: it is not one the link sets

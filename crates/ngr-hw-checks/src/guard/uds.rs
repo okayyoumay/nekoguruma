@@ -17,7 +17,7 @@
 //! extended session, and tester present), and it is narrower in another way: it also looks at the
 //! sub-function and the length of the request. The two are kept apart (ADR-333 item 3).
 //!
-//! [`UDS_READ_ONLY_SERVICES`]: agent::policy::UDS_READ_ONLY_SERVICES
+//! [`UDS_READ_ONLY_SERVICES`]: diag_ir::UDS_READ_ONLY_SERVICES
 
 use vci_service_interface::{
     ComOperationType, ComPrimitiveCtrlData, StartComPrimitiveRequest, TxFlagBit,

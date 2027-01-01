@@ -20,8 +20,8 @@ use crate::host::HostError;
 use crate::identification::{PlanRefused, PlanSource, PlanSourceError, check_plan, load_plan};
 use crate::instruction::{Refusal, envelope_refusal, hex};
 use crate::oplog::{ExternalField, LogSafe, external};
-use crate::policy::{self, KitBar, Permission};
-use crate::runner::{Job, JobError, check_job};
+use crate::runner::{JobError, refused};
+use diag_ir::policy::{KitProcedureRefusal, check_kit_procedure};
 
 pub mod store;
 
@@ -295,21 +295,34 @@ fn read(documents: &dyn KitDocuments, digest: &[u8; 32]) -> Result<Vec<u8>, KitR
     Ok(bytes)
 }
 
-/// One procedure: it loads, passes [`check_job`] as read-only in every build, declares the link
-/// it runs on, and needs neither the server nor an actuator test.
+/// One procedure: it loads and passes [`check_kit_procedure`], the check the server applies
+/// before it marks a document for the kit.
 fn check_procedure(documents: &dyn KitDocuments, digest: &[u8; 32]) -> Result<(), KitRefusal> {
     let bytes = read(documents, digest)?;
-    let job = JobDocument::new(bytes)
-        .and_then(Job::from_document)
-        .map_err(|error| KitRefusal::NotReadOnly(Unrunnable::Document(error)))?;
-    check_job(&job, Permission::ReadOnly)
-        .map_err(|error| KitRefusal::NotReadOnly(Unrunnable::Job(error)))?;
-    job.declared_link()
-        .map_err(|error| KitRefusal::NotReadOnly(Unrunnable::Link(error)))?;
-    policy::check_kit_program(job.program()).map_err(|bar| match bar {
-        KitBar::NeedsServer => KitRefusal::NeedsServer,
-        KitBar::ActuatorTest => KitRefusal::ActuatorTest,
-    })
+    let unloaded = |error| KitRefusal::NotReadOnly(Unrunnable::Document(error));
+    let document = JobDocument::new(bytes).map_err(unloaded)?;
+    let program = document.program().map_err(unloaded)?;
+    check_kit_procedure(&program, &document.variant()).map_err(KitRefusal::from)
+}
+
+impl From<KitProcedureRefusal> for KitRefusal {
+    fn from(refusal: KitProcedureRefusal) -> Self {
+        let job = |error| KitRefusal::NotReadOnly(Unrunnable::Job(error));
+        match refusal {
+            KitProcedureRefusal::Run(source) => job(source.into()),
+            KitProcedureRefusal::Undeclared { pc, source } => {
+                job(JobError::Undeclared { pc, source })
+            }
+            KitProcedureRefusal::Sources(source) => job(JobError::Sources(source)),
+            KitProcedureRefusal::NoArtifact => job(JobError::NoArtifact),
+            KitProcedureRefusal::Request { pc, source } => job(refused((pc, source))),
+            KitProcedureRefusal::Link(refusal) => KitRefusal::NotReadOnly(Unrunnable::Link(
+                HostError::DeclaredLink(refusal.to_string()),
+            )),
+            KitProcedureRefusal::NeedsServer => KitRefusal::NeedsServer,
+            KitProcedureRefusal::ActuatorTest => KitRefusal::ActuatorTest,
+        }
+    }
 }
 
 /// The identification plan and the documents it names load and pass [`check_plan`], and a
@@ -356,6 +369,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::identification::NoPlans;
     use crate::identification::tests as plans;
+    #[cfg(debug_assertions)]
+    use crate::policy;
+    #[cfg(debug_assertions)]
+    use crate::runner::{Job, check_job};
 
     const AGENT: &str = "agent-under-test";
     const OWNER: &str = "owner-7c1d";

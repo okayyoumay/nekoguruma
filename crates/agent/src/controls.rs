@@ -27,7 +27,7 @@ use crate::host::{
     HostError, OwnRead, ProcedurePosition, ResendClass, SendState, routine_control_bytes,
     service_request_bytes,
 };
-use crate::inputs::{RuntimeInputs, ServiceSources};
+use crate::inputs::RuntimeInputs;
 use crate::journal::{
     ControlItem, ControlOutcome, ControlStart, Journal, JournalError, NotReturned, OpenControl,
     SettledBy, Store, Vin,
@@ -36,6 +36,7 @@ use crate::journaling::JobJournal;
 use crate::keep_alive::{DEFAULT_SESSION, KeepAlive};
 use crate::restart::{Resend, resend_of};
 use crate::runner::{JobLimits, recheck_vin, reopen_within};
+use diag_ir::sources::ServiceSources;
 
 /// Until when a running cleanup may take, for what waits on a stopped run to wait that long
 /// too. Empty until a cleanup begins.

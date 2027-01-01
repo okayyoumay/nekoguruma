@@ -63,7 +63,7 @@ use diag_ir::{
 use worker_host::service::OperatingMode;
 
 use crate::host::{HostError, TransferProgress};
-use crate::inputs::{FieldBytes, ServiceSources, read_identity_bytes};
+use crate::inputs::{FieldBytes, read_identity_bytes};
 use crate::journal::{
     FileStore, JobContent, JobKey, Journal, JournalError, JournalState, RunStop, StageId, StepRef,
     Store, Vin, encode, journal_dir,
@@ -71,6 +71,7 @@ use crate::journal::{
 use crate::restart::{in_section_outside_plans, in_uninterruptible_section, needs_request_marker};
 use crate::runner::JobError;
 use crate::state::StateDirError;
+use diag_ir::sources::ServiceSources;
 
 /// Where a job keeps its journal, under which key, and how it reads the ECU's identity.
 #[derive(Debug, Clone)]
@@ -81,7 +82,7 @@ pub struct JournalSetup {
     /// The table that maps the program's identity sources to requests (`inputs`). Used only for
     /// a job without a document: a job with one reads its sources through its document, and the
     /// runner replaces this table with the one built from it
-    /// (`ServiceSources::from_document`, ADR-345).
+    /// (`ServiceSources::from_variant`, ADR-345).
     pub sources: ServiceSources,
     /// The VIN the job targets. A first run records it as the journal's first record, and a
     /// resume must name the same one (ADR-261); the restart's gates compare the ECU's VIN

@@ -42,6 +42,7 @@ pub mod jobs;
 pub mod local_guard;
 pub mod local_user;
 pub mod object_server;
+pub mod offline_kit;
 pub mod operator_session;
 pub mod problem;
 pub(crate) mod reconcile;
@@ -435,6 +436,40 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
         .with_state(retention_settings::RetentionSettings::new(
             state.pool.clone(),
         ));
+    // The offline-kit mark routes take the same layer; their state reads the object store
+    // (ADR-612).
+    let offline_kit = mounts.mount(
+        Router::new(),
+        Method::GET,
+        offline_kit::PATH,
+        get(offline_kit::list).route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            operator_session::require_session,
+        )),
+    );
+    let offline_kit = mounts.mount(
+        offline_kit,
+        Method::PUT,
+        offline_kit::DOCUMENT_PATH,
+        put(offline_kit::mark).route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            operator_session::require_session,
+        )),
+    );
+    let offline_kit = mounts
+        .mount(
+            offline_kit,
+            Method::DELETE,
+            offline_kit::DOCUMENT_PATH,
+            delete(offline_kit::unmark).route_layer(middleware::from_fn_with_state(
+                auth.clone(),
+                operator_session::require_session,
+            )),
+        )
+        .with_state(offline_kit::OfflineKitMarks::new(
+            state.pool.clone(),
+            &state.uploads,
+        ));
     // The VIN-deletion routes take the same layer and have their own state (ADR-604).
     let vin_deletions = mounts.mount(
         Router::new(),
@@ -657,6 +692,7 @@ pub fn routes_unguarded(state: AppState) -> (Router, Vec<ServedRoute>) {
         .merge(documents)
         .merge(record_templates)
         .merge(retention_settings)
+        .merge(offline_kit)
         .merge(vin_deletions)
         .merge(work_records)
         .merge(annotations)

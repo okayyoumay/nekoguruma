@@ -47,21 +47,19 @@ use crate::host::{
     HostError, OwnRead, ProcedurePosition, ReopenAttempt, ResendClass, Timings, WorkerHost,
     names_lost_vci, settle_worker,
 };
-use crate::inputs::{
-    FieldBytes, ServiceField, ServiceSources, field_bytes_of, identity_read_of, negative_code,
-    vin_source_field,
-};
+use crate::inputs::{FieldBytes, field_bytes_of, identity_read_of, negative_code};
 use crate::instruction::VerifiedInstruction;
 use crate::journal::Vin;
 use crate::link::{BUS_TYPE_DWCAN, CloseEvidence, LinkConfig};
 use crate::oplog::LogSafe;
-use crate::policy::{ApplicationLayer, PRESENCE_REQUEST};
+use crate::policy::PRESENCE_REQUEST;
 use crate::runner::{
     Begin, CancelOnDrop, FirstStep, GuardSlot, JobError, JobLimits, JobLink, LinkRefused,
     WORKER_EXIT_GRACE, base_facts, close_job_link, on_job_thread, open_job_link,
     promote_to_vehicle, reopen_attempts,
 };
-use crate::send_receive::declared_sid;
+use diag_ir::policy::{ApplicationLayer, declared_sid};
+use diag_ir::sources::{ServiceField, ServiceSources, vin_source_field};
 
 /// Why a plan is refused before any link opens.
 #[derive(Debug, thiserror::Error)]

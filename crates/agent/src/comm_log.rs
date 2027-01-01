@@ -8428,7 +8428,7 @@ pub(crate) mod tests {
             JobError::LinkUnconfirmed => JobError::LinkUnconfirmed,
             JobError::Panicked => JobError::Panicked,
             JobError::NoDeclarations => JobError::NoDeclarations,
-            JobError::Sources(_) => JobError::Sources(crate::inputs::TableError::Document {
+            JobError::Sources(_) => JobError::Sources(diag_ir::sources::TableError::Document {
                 service_id: 1,
                 field_id: 2,
                 reason: text(),

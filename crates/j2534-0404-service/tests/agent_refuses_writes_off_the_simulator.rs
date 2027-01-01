@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent::guards::{GuardSetup, JobGuards};
-use agent::policy::UDS_READ_ONLY_SERVICES;
 use agent::{HostError, JobError, JobLimits, JobRun, LinkConfig, run_program};
+use diag_ir::UDS_READ_ONLY_SERVICES;
 use diag_ir::{IR_SCHEMA_VERSION, Op, Program};
 use j2534_0404_mock::mock_library_path;
 use worker_host::client::ConnectOptions;

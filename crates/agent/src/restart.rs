@@ -2027,6 +2027,13 @@ pub(crate) fn reached_flash_plan(program: &Program, facts: &RecoveryFacts) -> bo
             .any(|at| in_plan(program, at.pc))
 }
 
+/// Whether the journal had reached a flash plan and does not show the rewrite as completed, so
+/// what is left may be an interrupted transfer: [`reached_flash_plan`] and not
+/// [`completed_pass_interrupted`] (ADR-609).
+pub(crate) fn flash_unfinished(program: &Program, facts: &RecoveryFacts) -> bool {
+    reached_flash_plan(program, facts) && !completed_pass_interrupted(facts)
+}
+
 /// Whether `pc` is an interruptible point in ADR-330's sense: a cancel is taken there. It is not
 /// inside a section whose `interruptible` is not `Yes` (an uninterruptible or a
 /// recovery-required one), and not a `Ret`, so the returns after a procedure's last section do

@@ -159,8 +159,8 @@ impl RunMode {
         }
         let state = match self.standing.as_ref()? {
             JournalStanding::Clean => JobState::Cancelled,
-            JournalStanding::Resumable { reached_flash_plan } => {
-                job_report::cancelled_over_resumable(*reached_flash_plan)
+            JournalStanding::Resumable { flash_unfinished } => {
+                job_report::cancelled_over_resumable(*flash_unfinished)
             }
             // Only the run's cleanup pass ends it: a cancel does not stop it (ADR-605 item 8).
             JournalStanding::CleanUp => return None,

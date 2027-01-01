@@ -324,7 +324,7 @@ async fn an_actuator_test_left_open_ends_at_once() {
                 watched,
                 &RunMode::first(0),
                 || JournalStanding::Resumable {
-                    reached_flash_plan: false,
+                    flash_unfinished: false,
                 },
                 |(): &()| Ok(String::new()),
             )

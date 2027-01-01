@@ -364,17 +364,38 @@ impl<S: Store> JobJournal<S> {
         let Some(pass) = self.pass else {
             return Ok(());
         };
-        let ends = (after as usize) < program.code.len()
-            && (!in_uninterruptible_section(program, after)
-                || program
-                    .flash
-                    .iter()
-                    .any(|plan| plan.boundaries.entry_pc == after));
-        if ends {
+        if (after as usize) < program.code.len() && ends_pass(program, after) {
             if pass.entered {
                 self.journal.commit_section_left(pass.key)?;
             }
             self.pass = None;
+        }
+        Ok(())
+    }
+
+    /// Settles the pass of `plan` that a continuation after a read-back verification finds open,
+    /// before the continuation's first arrival (ADR-609). The continuation starts at the plan's
+    /// end without running the plan, so nothing else leaves the pass keyed by the plan's entry:
+    /// where the end is outside it, the pass is recorded as left; where the end lies in a wider
+    /// section, the continuation goes on in that pass and records it as left on its way out.
+    pub(crate) fn continue_after_plan(
+        &mut self,
+        program: &Program,
+        plan: &FlashRecovery,
+    ) -> Result<(), JobError> {
+        let key = plan.boundaries.entry_pc;
+        let open = self
+            .journal
+            .state()
+            .open_sections()
+            .is_some_and(|open| open.contains(&key));
+        if !open {
+            return Ok(());
+        }
+        if ends_pass(program, plan.boundaries.post_transfer_end_pc) {
+            self.journal.commit_section_left(key)?;
+        } else {
+            self.pass = Some(Pass { key, entered: true });
         }
         Ok(())
     }
@@ -553,6 +574,16 @@ impl<S: Store> JobJournal<S> {
         }
         Ok(())
     }
+}
+
+/// Whether a pass through instructions that may not be interrupted ends where execution goes to
+/// `pc`: `pc` may be interrupted, or is a flash plan's entry, which begins a pass of its own.
+fn ends_pass(program: &Program, pc: u32) -> bool {
+    !in_uninterruptible_section(program, pc)
+        || program
+            .flash
+            .iter()
+            .any(|plan| plan.boundaries.entry_pc == pc)
 }
 
 /// Whether the instruction at `pc` is a diagnostic primitive.

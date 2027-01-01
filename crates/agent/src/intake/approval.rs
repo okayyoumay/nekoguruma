@@ -507,6 +507,7 @@ impl<S: WorkerSupply> Worker<S> {
                 Err(Ending::state(job_report::ended_by_standing(
                     true,
                     mode.standing.as_ref(),
+                    mode.in_open_section(),
                     FailureCode::Internal,
                 )))
             }

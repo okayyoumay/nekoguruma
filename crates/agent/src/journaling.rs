@@ -9,6 +9,10 @@
 //!
 //! When execution arrives at an instruction, before it runs and once the VM's own checks of it
 //! passed (`Vm::current_op`, ADR-233 item 3) ([`JobJournal::arrive`]):
+//! - at the first diagnostic primitive of a pass through instructions that may not be
+//!   interrupted, ahead of the intent and the request marker below: a section-entered record
+//!   keyed by the instruction the pass began at (ADR-607). A pass is the consecutive arrivals at
+//!   such instructions; a flash plan's `entry_pc` always begins one;
 //! - at a plan's `entry_pc`, once per job and before its first transfer: the ECU hardware part
 //!   number and software version, read through the sources the program declares;
 //! - at `erase_pc`: the transfer-start marker;
@@ -21,6 +25,9 @@
 //!   `post_transfer_end_pc`) that is not safe to repeat: a request marker (ADR-335 item 2).
 //!
 //! When an instruction completes ([`JobJournal::completed`]):
+//! - a step that leaves a pass recorded as entered, to an instruction that may be interrupted or
+//!   to a plan's `entry_pc`, and not to the program's end: a section-left record, ahead of the
+//!   others;
 //! - a `FlashTransfer`: the block, by the host's running index;
 //! - a diagnostic primitive inside a plan's range: a step record, so the journal's last step
 //!   orders the interruption point (ADR-229 item 1, ADR-245 item 4);
@@ -61,7 +68,7 @@ use crate::journal::{
     FileStore, JobContent, JobKey, Journal, JournalError, JournalState, RunStop, StageId, StepRef,
     Store, Vin, encode, journal_dir,
 };
-use crate::restart::{in_section_outside_plans, needs_request_marker};
+use crate::restart::{in_section_outside_plans, in_uninterruptible_section, needs_request_marker};
 use crate::runner::JobError;
 use crate::state::StateDirError;
 
@@ -120,6 +127,17 @@ pub(crate) struct JobJournal<S = FileStore> {
     /// Execution is in a pass through a `RecoveryRequired` section outside every plan whose
     /// intent the journal holds (ADR-291).
     in_recovery_section: bool,
+    /// The pass through instructions that may not be interrupted that execution is in.
+    pass: Option<Pass>,
+}
+
+/// A pass through instructions that may not be interrupted (ADR-607).
+#[derive(Debug, Clone, Copy)]
+struct Pass {
+    /// The instruction the pass began at.
+    key: u32,
+    /// The journal holds the pass's section-entered record.
+    entered: bool,
 }
 
 impl JobJournal {
@@ -159,6 +177,7 @@ impl<S: Store> JobJournal<S> {
             identity_read: false,
             past_recovery_point: Vec::new(),
             in_recovery_section: false,
+            pass: None,
         }
     }
 
@@ -251,6 +270,17 @@ impl<S: Store> JobJournal<S> {
                 self.record_identity(program, plan, pc, host, cancelled)?;
                 self.identity_read = true;
             }
+        }
+        // Ahead of every marker below (ADR-607). Once the pass is recorded as entered, its
+        // records are not held back by a cancel taken at the program's start (ADR-337).
+        let never = AtomicBool::new(false);
+        let cancelled = if self.enter_section(program, at, cancelled)? {
+            &never
+        } else {
+            cancelled
+        };
+        for plan in &program.flash {
+            let b = &plan.boundaries;
             if pc == b.erase_pc {
                 self.journal
                     .commit_transfer_start(StageId(plan.stage), at)?;
@@ -291,6 +321,60 @@ impl<S: Store> JobJournal<S> {
         // a crash before its response shows that it may have been sent (ADR-335 item 2).
         if needs_request_marker(program, pc) {
             self.request(at, cancelled)?;
+        }
+        Ok(())
+    }
+
+    /// Follows the pass through instructions that may not be interrupted at the arrival `at`,
+    /// committing its section-entered record before its first diagnostic primitive (ADR-607).
+    /// Whether execution is in a pass recorded as entered.
+    fn enter_section(
+        &mut self,
+        program: &Program,
+        at: StepRef,
+        cancelled: &AtomicBool,
+    ) -> Result<bool, JobError> {
+        if !in_uninterruptible_section(program, at.pc) {
+            self.pass = None;
+            return Ok(false);
+        }
+        let pass = self.pass.get_or_insert(Pass {
+            key: at.pc,
+            entered: false,
+        });
+        if !pass.entered && is_primitive(program, at.pc) {
+            // As for an intent: a cancelled job sends nothing more, so it leaves no record.
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(JobError::Cancelled);
+            }
+            self.journal.commit_section_entered(pass.key)?;
+            pass.entered = true;
+        }
+        Ok(pass.entered)
+    }
+
+    /// Whether execution is in a pass recorded as entered.
+    pub(crate) fn section_entered(&self) -> bool {
+        self.pass.is_some_and(|pass| pass.entered)
+    }
+
+    /// Ends the pass a step to `after` leaves: to an instruction that may be interrupted or to a
+    /// flash plan's entry, which begins a pass of its own. The program's end leaves none.
+    fn leave_section(&mut self, program: &Program, after: u32) -> Result<(), JobError> {
+        let Some(pass) = self.pass else {
+            return Ok(());
+        };
+        let ends = (after as usize) < program.code.len()
+            && (!in_uninterruptible_section(program, after)
+                || program
+                    .flash
+                    .iter()
+                    .any(|plan| plan.boundaries.entry_pc == after));
+        if ends {
+            if pass.entered {
+                self.journal.commit_section_left(pass.key)?;
+            }
+            self.pass = None;
         }
         Ok(())
     }
@@ -342,6 +426,8 @@ impl<S: Store> JobJournal<S> {
         after: &VmState,
         host: &H,
     ) -> Result<(), JobError> {
+        // First, so that it is durable before a cancel is taken at the next arrival.
+        self.leave_section(program, after.pc)?;
         let op = program.code.get(at.pc as usize);
         if let Some(Op::FlashTransfer { .. }) = op {
             let block = block_number(host.transfer_block_index())?;

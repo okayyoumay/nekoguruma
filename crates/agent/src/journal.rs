@@ -15,6 +15,7 @@
 //! The journal only records. Committing a marker before the request it guards, and ending the
 //! job when a commit fails, are the runner's duties (ADR-244).
 
+use std::collections::BTreeSet;
 #[cfg(test)]
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -306,7 +307,9 @@ impl RecoveryFacts {
             | Record::ControlSettled { .. }
             | Record::RunCompleted { .. }
             | Record::SectionInterrupted
-            | Record::CleanupPass { .. } => {}
+            | Record::CleanupPass { .. }
+            | Record::SectionEntered { .. }
+            | Record::SectionLeft { .. } => {}
             Record::JobContent(_) => {
                 // It changes no fact. Where it may appear, which also refuses a second one, is
                 // `creation_prefix_allowed`'s rule; `JournalState` holds the value.
@@ -585,6 +588,8 @@ pub struct JournalState {
     completed_state: Option<Vec<u8>>,
     /// A cleanup pass recorded that the run was interrupted inside a section (ADR-605 item 8).
     section_interrupted: bool,
+    /// Read through [`JournalState::open_sections`].
+    open_sections: Option<BTreeSet<u32>>,
     /// The cleanup-only passes restarts have begun (ADR-606).
     cleanup_passes: u16,
 }
@@ -852,6 +857,19 @@ enum Record {
     CleanupPass {
         count: u16,
     },
+    /// A pass through instructions that may not be interrupted was entered: committed before the
+    /// pass's first diagnostic primitive, keyed by the instruction the pass began at (ADR-607).
+    /// Changes no recovery fact: it folds into `JournalState::open_sections`. No record of
+    /// this kind follows a verdict. Appended last: the variant index is part of the encoding.
+    SectionEntered {
+        entry_pc: u32,
+    },
+    /// The pass keyed `entry_pc` left the instructions that may not be interrupted (ADR-607).
+    /// Refused for a pass that is not open. Appended last: the variant index is part of the
+    /// encoding.
+    SectionLeft {
+        entry_pc: u32,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1064,6 +1082,7 @@ impl Journal<FileStore> {
                 open_controls: OpenControls::default(),
                 completed_state: None,
                 section_interrupted: false,
+                open_sections: None,
                 cleanup_passes: 0,
             },
             poisoned: false,
@@ -1154,6 +1173,7 @@ impl<S: Store> Journal<S> {
                 open_controls: OpenControls::default(),
                 completed_state: None,
                 section_interrupted: false,
+                open_sections: None,
                 cleanup_passes: 0,
             },
             poisoned: false,
@@ -1343,6 +1363,17 @@ impl<S: Store> Journal<S> {
         self.commit(Record::SectionInterrupted)
     }
 
+    /// Records that the pass keyed `entry_pc` through instructions that may not be interrupted
+    /// is about to send its first request (ADR-607).
+    pub fn commit_section_entered(&mut self, entry_pc: u32) -> Result<(), JournalError> {
+        self.commit(Record::SectionEntered { entry_pc })
+    }
+
+    /// Records that the pass keyed `entry_pc` got past those instructions (ADR-607).
+    pub fn commit_section_left(&mut self, entry_pc: u32) -> Result<(), JournalError> {
+        self.commit(Record::SectionLeft { entry_pc })
+    }
+
     /// Records the VM state after the diagnostic primitive at `at`, outside every plan's range
     /// (ADR-335 item 2), unless the step carries a boundary state already.
     pub fn commit_checkpoint(&mut self, at: StepRef, vm_state: &[u8]) -> Result<(), JournalError> {
@@ -1481,12 +1512,20 @@ impl JournalState {
         self.completed_state.as_deref()
     }
 
-    /// Whether a cleanup pass recorded that the run was interrupted inside a section that may not
-    /// be interrupted (ADR-605 item 8).
+    /// The cleanup-only passes restarts have begun (ADR-606).
     pub fn cleanup_passes(&self) -> u16 {
         self.cleanup_passes
     }
 
+    /// The passes through instructions that may not be interrupted which were entered and not
+    /// left, each by the instruction it began at (ADR-607). `None` when the journal holds no
+    /// section record, as one written before them does.
+    pub fn open_sections(&self) -> Option<&BTreeSet<u32>> {
+        self.open_sections.as_ref()
+    }
+
+    /// Whether a cleanup pass recorded that the run was interrupted inside a section that may not
+    /// be interrupted (ADR-605 item 8).
     pub fn section_interrupted(&self) -> bool {
         self.section_interrupted
     }
@@ -1505,6 +1544,14 @@ impl JournalState {
             return Err("no record follows a completed run");
         }
         match record {
+            Record::SectionLeft { entry_pc }
+                if !self
+                    .open_sections
+                    .as_ref()
+                    .is_some_and(|open| open.contains(entry_pc)) =>
+            {
+                Err("a section is left that was not entered")
+            }
             Record::CleanupPass { count } if self.cleanup_passes.checked_add(1) != Some(*count) => {
                 Err("a cleanup pass must count one more")
             }
@@ -1565,6 +1612,16 @@ impl JournalState {
             Record::RunCompleted { vm_state } => self.completed_state = Some(vm_state),
             Record::SectionInterrupted => self.section_interrupted = true,
             Record::CleanupPass { count } => self.cleanup_passes = count,
+            Record::SectionEntered { entry_pc } => {
+                self.open_sections
+                    .get_or_insert_with(BTreeSet::new)
+                    .insert(entry_pc);
+            }
+            Record::SectionLeft { entry_pc } => {
+                if let Some(open) = self.open_sections.as_mut() {
+                    open.remove(&entry_pc);
+                }
+            }
             _ => {}
         }
     }
@@ -2080,6 +2137,14 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, JournalError> {
     postcard::to_allocvec(value).map_err(JournalError::Unencodable)
 }
 
+/// The `Debug` text of the record a committed frame holds, for tests of what the runner commits
+/// and in what order.
+#[cfg(test)]
+pub(crate) fn committed_record(frame: &[u8]) -> String {
+    let entry: Entry = postcard::from_bytes(&frame[FRAME_HEADER..]).expect("a committed entry");
+    format!("{:?}", entry.record)
+}
+
 pub(crate) fn push_frame(out: &mut Vec<u8>, payload: &[u8]) -> Result<(), JournalError> {
     let len = u32::try_from(payload.len())
         .ok()
@@ -2174,6 +2239,7 @@ fn load(bytes: &[u8], key: &JobKey) -> Result<Loaded, JournalError> {
         open_controls: OpenControls::default(),
         completed_state: None,
         section_interrupted: false,
+        open_sections: None,
         cleanup_passes: 0,
     };
     let entry_seq = |payload: &[u8]| postcard::from_bytes::<Entry>(payload).ok().map(|e| e.seq);
@@ -2731,6 +2797,7 @@ mod tests {
                 open_controls: OpenControls::default(),
                 completed_state: None,
                 section_interrupted: false,
+                open_sections: None,
                 cleanup_passes: 0,
             };
             if let Some(vin) = target_vin {
@@ -3493,6 +3560,7 @@ mod tests {
                 open_controls: OpenControls::default(),
                 completed_state: None,
                 section_interrupted: false,
+                open_sections: None,
                 cleanup_passes: 0,
             },
             poisoned: false,
@@ -4434,6 +4502,7 @@ mod tests {
                 open_controls: OpenControls::default(),
                 completed_state: None,
                 section_interrupted: false,
+                open_sections: None,
                 cleanup_passes: 0,
             },
             poisoned: false,
@@ -4541,6 +4610,13 @@ mod tests {
                 item: io(0),
                 outcome: ControlOutcome::NotReturned(NotReturned::NoAnswer),
             },
+            Record::RunCompleted {
+                vm_state: Vec::new(),
+            },
+            Record::SectionInterrupted,
+            Record::CleanupPass { count: 1 },
+            Record::SectionEntered { entry_pc: 0 },
+            Record::SectionLeft { entry_pc: 0 },
         ];
         for (index, record) in records.iter().enumerate() {
             assert_eq!(
@@ -5711,6 +5787,62 @@ mod tests {
             j.commit_control_settled(0, io(0x1100), settled(None))
                 .expect("settle");
             assert_eq!(j.state().open_controls(), []);
+        }
+    }
+
+    /// Passes through non-interruptible instructions fold into the set of open keys and read
+    /// back; on their own they are no progress (ADR-607).
+    #[test]
+    fn section_passes_fold_into_the_open_keys_and_read_back() {
+        let dir = TempDir::new();
+        let mut j = Journal::create(&dir.0, &key(), None, None, None, &content()).expect("create");
+        assert_eq!(j.state().open_sections(), None, "no section record yet");
+        j.commit_section_entered(3).expect("entered");
+        assert!(!j.state().holds_progress(), "a pass alone is not progress");
+        j.commit_section_entered(9).expect("entered");
+        j.commit_section_entered(3).expect("entered again");
+        j.commit_section_left(3).expect("left");
+        let open = |state: &JournalState| {
+            state
+                .open_sections()
+                .map(|open| open.iter().copied().collect::<Vec<_>>())
+        };
+        assert_eq!(open(j.state()), Some(vec![9]));
+        for key in [3, 4] {
+            assert!(
+                matches!(j.commit_section_left(key), Err(JournalError::Invariant(_))),
+                "{key} is not open"
+            );
+        }
+        j.commit_section_left(9).expect("left");
+        assert_eq!(open(j.state()), Some(Vec::new()), "records, none open");
+        let state = j.state().clone();
+        drop(j);
+        assert_eq!(Journal::read(&dir.0, &key()).expect("read"), state);
+    }
+
+    /// No section record follows a verdict, a completed run's included (ADR-607).
+    #[test]
+    fn a_section_record_does_not_follow_a_verdict() {
+        type End = fn(&mut Journal) -> Result<(), JournalError>;
+        let ends: [End; 4] = [
+            |j| j.commit_procedure_failed(at(2, 2), "CODE", "detail"),
+            |j| j.commit_identity_mismatch(IdentityKind::Vin),
+            |j| j.commit_run_stopped(at(2, 2), RunStop::StepLimit),
+            |j| j.commit_run_completed(b"vm"),
+        ];
+        for end in ends {
+            let dir = TempDir::new();
+            let mut j =
+                Journal::create(&dir.0, &key(), None, None, None, &content()).expect("create");
+            j.commit_section_entered(1).expect("entered");
+            end(&mut j).expect("end");
+            for refused in [j.commit_section_entered(2), j.commit_section_left(1)] {
+                assert!(
+                    matches!(refused, Err(JournalError::Invariant(_))),
+                    "{refused:?}"
+                );
+            }
         }
     }
 

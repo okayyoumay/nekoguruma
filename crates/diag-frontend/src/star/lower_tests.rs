@@ -3902,6 +3902,77 @@ fn the_markers_and_the_section_move_the_recovery_point() {
     assert!(!plan.allows_restart());
 }
 
+/// The agent keys a pass through non-interruptible instructions by where it began and begins one
+/// at every plan's entry (ADR-607), so each lowered plan's entry must be such an instruction, also
+/// where the next plan follows with nothing between them.
+#[test]
+fn adjacent_flash_plans_each_begin_a_non_interruptible_run_of_their_own() {
+    let plan = |name: &str, session: u8, kind: &str| {
+        format!(
+            "# @section {kind} expected=1000\n# @flashPlan session={session}\n\
+             def {name}():\n    diag.wait(1)\n    res = diag.flash_transfer({session})\n\n"
+        )
+    };
+    let source = format!(
+        "{}{}# @preconditions voltage externalSupply ignition\ndef main():\n    \
+         first()\n    second()\n",
+        plan("first", 1, "uninterruptible"),
+        plan("second", 2, "recoveryRequired"),
+    );
+    let mut document = EcuDocumentT::default();
+    document.schema_version = IR_SCHEMA_VERSION;
+    document.source_format = Some("test".to_owned());
+    document.source_digest = Some(String::new());
+    let mut variant = EcuVariantT::default();
+    variant.flash_sessions = Some(
+        [1, 2]
+            .map(|id| {
+                let mut session = diag_ir::declaration::FlashSessionT::default();
+                session.id = id;
+                session.steps = Some(NO_ERASE.to_vec());
+                session.segments = Some(vec![plan_segment()]);
+                session
+            })
+            .to_vec(),
+    );
+    document.variant = Some(Box::new(variant));
+    let bytes = encode_ecu_document(&document);
+    let variant = load_ecu_document(&bytes)
+        .expect("the document loads")
+        .variant()
+        .expect("a variant");
+    let mut requests = flash_index(&[]);
+    requests.flash.push(FlashFacts {
+        session: 2,
+        timing: Some(TIMING),
+        version_read_retries: Some(2),
+        no_application_nrc: Some(0x22),
+    });
+    let checked = check("t.star", &source).unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let program = lower("t.star", &checked, variant, &requests)
+        .unwrap_or_else(|errors| panic!("{errors:#?}"))
+        .program;
+    program.validate().expect("valid");
+    let [first, second] = &program.flash[..] else {
+        panic!("two plans: {:?}", program.flash);
+    };
+    assert_eq!(
+        first.boundaries.post_transfer_end_pc, second.boundaries.entry_pc,
+        "adjacent"
+    );
+    assert_ne!(first.boundaries.entry_pc, second.boundaries.entry_pc);
+    for plan in [first, second] {
+        let entry = plan.boundaries.entry_pc;
+        assert!(
+            program.sections.iter().any(|section| {
+                (section.start_pc..section.end_pc).contains(&entry)
+                    && !matches!(section.interruptible, diag_ir::Interruptible::Yes)
+            }),
+            "the entry at {entry} is not in a non-interruptible section"
+        );
+    }
+}
+
 #[test]
 fn a_plan_after_other_statements_of_main_begins_after_them() {
     let source = PLAN_NO_ERASE.replace(

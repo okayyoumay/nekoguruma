@@ -949,7 +949,7 @@ impl<S: WorkerSupply> Worker<S> {
             return ending;
         }
         if refined.is_some() && self.expired(mode.deadline) {
-            return Ending::expired();
+            return mode.ended_by_expiry();
         }
         if let Err(ending) = self.hold(instruction, key, mode).await {
             return ending;
@@ -971,7 +971,7 @@ impl<S: WorkerSupply> Worker<S> {
             return Err(ending);
         }
         if self.expired(mode.deadline) {
-            return Err(Ending::expired());
+            return Err(mode.ended_by_expiry());
         }
         shape(instruction)?;
         let fetched = self.fetch(instruction, key, mode).await?;
@@ -1552,7 +1552,7 @@ impl<S: WorkerSupply> Worker<S> {
                 if cancelled && let Some(state) = mode.ended_by_cancel() {
                     Ending::state(state)
                 } else if cut && !stopping {
-                    Ending::expired()
+                    mode.ended_by_expiry()
                 } else {
                     // A wait for the locks that reached its bound never held them: it is before
                     // the locks, and its attempt record is reused (ADR-513 item 14).
@@ -1629,7 +1629,34 @@ impl<S: WorkerSupply> Worker<S> {
                 {
                     return Ending::state(state);
                 }
-                match job_report::outcome(&result, mode.first_run(), &standing) {
+                let mut outcome = job_report::outcome(&result, mode.first_run(), &standing);
+                // A resumed run that failed before its first step left an interrupted section
+                // as it was, so the agent's own failure does not end the job `failed`
+                // (ADR-607). A procedure's own verdict stands.
+                if !began_now
+                    && mode.in_open_section()
+                    && matches!(standing, JournalStanding::Clean)
+                    && !matches!(
+                        result,
+                        Err(JobError::ProcedureFailed { .. } | JobError::IdentityMismatch { .. })
+                    )
+                {
+                    outcome = match outcome {
+                        JobOutcome::Terminal(JobState::Failed { code, .. }) => {
+                            tracing::warn!(
+                                code = code.wire_name(),
+                                external = result.as_ref().err().map(external),
+                                "a job interrupted in a section failed before its run"
+                            );
+                            JobOutcome::Terminal(job_report::failed_in_section())
+                        }
+                        JobOutcome::Terminal(JobState::Expired) => {
+                            JobOutcome::Terminal(job_report::expired_in_section())
+                        }
+                        other => other,
+                    };
+                }
+                match outcome {
                     JobOutcome::Terminal(JobState::Completed) => {
                         let value = result.as_ref().ok();
                         let bytes = value.map(to_json).and_then(|json| match json {

@@ -1,7 +1,7 @@
 # ADR-337: A Run's Start Is an Interruptible Point
 
 **Date:** 2026-10-20
-**Status:** Accepted
+**Status:** Accepted (Decision item 1 amended by ADR-607: once the pass at the program's start is recorded as entered, the start is no interruptible point for it)
 **Affects:** `agent` job runner (`run_on_from`, `run_vm` in `crates/agent/src/runner.rs`),
 `crates/agent/docs/ngr-agent.md`, Starlark subset 4.5
 (`crates/diag-frontend/docs/starlark-subset.md`); design 5.6, 8.10.1; ADR-330, ADR-332, ADR-336

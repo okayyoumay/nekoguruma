@@ -2441,8 +2441,7 @@ where
     S: Store,
 {
     let verdict = restart::decided(journal.state());
-    let interrupted = verdict.is_none()
-        && restart::interrupted_in_uninterruptible_section(program, journal.state());
+    let interrupted = verdict.is_none() && restart::section_open(program, journal.state());
     let not_returned = |why: &JobError| {
         tracing::warn!(error = %why.log_text(), "what the job holds is not given back");
         JobError::OnSiteInterventionRequired(OnSiteReason::ControlsNotReturned)
@@ -2888,6 +2887,13 @@ where
                 }
                 return Err(error);
             }
+            // A start of the program is no interruptible point once the pass there is recorded
+            // as entered (ADR-607).
+            let cancelled = if journal.section_entered() {
+                &held
+            } else {
+                cancelled
+            };
             // The identity reads at a boundary take time; a cancel during them stops the job
             // before the boundary's instruction runs.
             let marker = StepRef {
@@ -2915,6 +2921,12 @@ where
                 ));
             }
         }
+        // As above, for what the step itself does with the cancel.
+        let cancelled = if journal.as_deref().is_some_and(JobJournal::section_entered) {
+            &held
+        } else {
+            cancelled
+        };
         let pc = vm.state.pc;
         let at = StepRef {
             pc,
@@ -4292,12 +4304,13 @@ def main():
             commits.get()
         };
         // The same sections made interruptible: their idempotency still decides which primitives
-        // get a request marker (ADR-335), so the difference is the two intents.
+        // get a request marker (ADR-335), so the difference is, per pass, the intent and the
+        // section's entry and exit (ADR-607).
         let mut plain = program.clone();
         for section in &mut plain.sections {
             section.interruptible = Interruptible::Yes;
         }
-        assert_eq!(run(&program), run(&plain) + 2);
+        assert_eq!(run(&program), run(&plain) + 6);
     }
 
     // ------------------------------------------------------------ journaling (ADR-252)
@@ -4317,6 +4330,257 @@ def main():
             self.commits.set(self.commits.get() + 1);
             Ok(())
         }
+    }
+
+    /// Keeps the text of each committed record, and sets a cancel flag when one of a kind is
+    /// committed.
+    #[derive(Default)]
+    struct RecordingStore {
+        records: Rc<std::cell::RefCell<Vec<String>>>,
+        cancel_on: Option<(&'static str, Arc<AtomicBool>)>,
+    }
+
+    impl Store for RecordingStore {
+        fn append_sync(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            let record = crate::journal::committed_record(bytes);
+            if let Some((kind, flag)) = &self.cancel_on
+                && record.starts_with(kind)
+            {
+                flag.store(true, Ordering::Relaxed);
+            }
+            self.records.borrow_mut().push(record);
+            Ok(())
+        }
+    }
+
+    impl RecordingStore {
+        fn journal(self) -> JobJournal<RecordingStore> {
+            JobJournal::new(
+                crate::journal::Journal::on_store(self, job_key()),
+                identity_sources(),
+            )
+        }
+    }
+
+    /// The section records among `records`, and each record's kind.
+    fn kinds(records: &[String]) -> (Vec<String>, Vec<String>) {
+        let sections = records
+            .iter()
+            .filter(|record| record.starts_with("Section"))
+            .cloned()
+            .collect();
+        let kinds = records
+            .iter()
+            .map(|record| {
+                record
+                    .split([' ', '('])
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        (sections, kinds)
+    }
+
+    /// A pass is recorded ahead of its first request's marker, and as left ahead of what the
+    /// leaving step records (ADR-607). Its key is the instruction it began at.
+    #[test]
+    fn a_section_pass_is_recorded_around_its_requests() {
+        use diag_ir::Idempotency::{Safe, Unsafe};
+        let mut program = plain_steps(&[(0x10, Unsafe), (0x22, Safe), (0x3E, Safe)]);
+        for section in &mut program.sections[..2] {
+            section.interruptible = Interruptible::No;
+        }
+        let store = RecordingStore::default();
+        let records = Rc::clone(&store.records);
+        let mut journal = store.journal();
+        run_on(
+            &program,
+            &mut FlashHost::new(Rc::new(Cell::new(0))),
+            JobLimits::default(),
+            &AtomicBool::new(false),
+            Some(&mut journal),
+        )
+        .unwrap();
+        let records = records.borrow();
+        let (sections, kinds) = kinds(&records);
+        assert_eq!(
+            sections,
+            [
+                "SectionEntered { entry_pc: 0 }",
+                "SectionLeft { entry_pc: 0 }"
+            ]
+        );
+        assert_eq!(
+            kinds,
+            [
+                "RunStart",
+                "SectionEntered",
+                "Request",
+                "Checkpoint",
+                "Checkpoint",
+                "SectionLeft",
+                "Checkpoint",
+            ]
+        );
+    }
+
+    /// A lowered helper called from a section stays in the caller's pass, and a loop over the
+    /// section records one pass per iteration under one key (ADR-607).
+    #[test]
+    fn a_lowered_section_in_a_loop_records_one_pass_per_iteration() {
+        let source = "\
+def helper():
+    diag.log(1, \"h\")
+
+# @section uninterruptible
+def write():
+    helper()
+    diag.log(1, \"w\")
+
+def main():
+    for i in range(2):
+        write()
+        diag.log(1, \"between\")
+";
+        let program = lowered(source);
+        let store = RecordingStore::default();
+        let records = Rc::clone(&store.records);
+        let mut journal = store.journal();
+        let mut host = FakeHost::default();
+        run_on(
+            &program,
+            &mut host,
+            JobLimits::default(),
+            &AtomicBool::new(false),
+            Some(&mut journal),
+        )
+        .unwrap();
+        assert_eq!(host.logs, ["h", "w", "between", "h", "w", "between"]);
+        let (sections, _) = kinds(&records.borrow());
+        assert_eq!(sections.len(), 4, "{sections:?}");
+        let key = sections[0].trim_start_matches("SectionEntered").to_owned();
+        let pair = [format!("SectionEntered{key}"), format!("SectionLeft{key}")];
+        assert_eq!(sections, [pair.clone(), pair].concat());
+    }
+
+    /// A flash plan's entry begins a pass of its own, also where a section before the plan runs
+    /// into it, and the plan's pass is left at the plan's end (ADR-607).
+    #[test]
+    fn a_flash_plan_s_entry_begins_a_pass_of_its_own() {
+        let mut program = flash_program();
+        let end = program.flash[0].boundaries.post_transfer_end_pc;
+        program.sections = vec![diag_ir::Section {
+            start_pc: 0,
+            end_pc: end - 1,
+            interruptible: Interruptible::No,
+            idempotency: diag_ir::Idempotency::Unsafe,
+            expected_millis: 0,
+        }];
+        let store = RecordingStore::default();
+        let records = Rc::clone(&store.records);
+        let mut journal = store.journal();
+        run_on(
+            &program,
+            &mut FlashHost::new(Rc::new(Cell::new(0))),
+            JobLimits::default(),
+            &AtomicBool::new(false),
+            Some(&mut journal),
+        )
+        .unwrap();
+        let (sections, kinds) = kinds(&records.borrow());
+        // The session change before the plan is in a pass from instruction 0.
+        let record = |kind, key| format!("{kind} {{ entry_pc: {key} }}");
+        assert_eq!(
+            sections,
+            [
+                record("SectionEntered", 0),
+                record("SectionLeft", 0),
+                record("SectionEntered", ENTRY),
+                record("SectionLeft", ENTRY),
+            ]
+        );
+        let entered = kinds.iter().rposition(|kind| kind == "SectionEntered");
+        let transfer = kinds.iter().position(|kind| kind == "TransferStart");
+        assert!(entered < transfer, "{kinds:?}");
+    }
+
+    /// A restart's replay and redo record the plan's pass under the key the interrupted run
+    /// left open, so the redo that gets past the plan's end closes it (ADR-607).
+    #[test]
+    fn a_redo_closes_the_pass_the_interrupted_run_left_open() {
+        let mut program = flash_program();
+        program.sections = vec![diag_ir::Section {
+            start_pc: ENTRY,
+            end_pc: u32::try_from(program.code.len()).unwrap() - 1,
+            interruptible: Interruptible::No,
+            idempotency: diag_ir::Idempotency::Unsafe,
+            expected_millis: 0,
+        }];
+        let dir = journal_dir("redo-closes-pass");
+        let result = first_run(&program, &dir, JobLimits::default(), |host| {
+            host.lose_block = Some(1);
+        });
+        assert!(matches!(result, Err(JobError::Host { .. })), "{result:?}");
+        let open = |dir: &std::path::Path| {
+            let state = Journal::read(dir, &job_key()).unwrap();
+            state
+                .open_sections()
+                .map(|open| open.iter().copied().collect::<Vec<_>>())
+        };
+        assert_eq!(open(&dir), Some(vec![ENTRY]));
+
+        let mut host = FlashHost::new(Rc::new(Cell::new(0)));
+        host.voltage = Some(12_600);
+        resume_on(
+            &program,
+            &mut host,
+            JobLimits::default(),
+            &AtomicBool::new(false),
+            Journal::open(&dir, &job_key()),
+            identity_sources(),
+            Some(&target()),
+            None,
+            None,
+            &test_content(),
+            &dir_slot(&dir),
+        )
+        .expect("the redo completes");
+        assert_eq!(open(&dir), Some(Vec::new()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Once the first request of a program that is one section is recorded as entered, a cancel
+    /// that came in meanwhile waits for the section's end, the program's start included
+    /// (ADR-337, ADR-607).
+    #[test]
+    fn a_cancel_during_the_entry_record_is_held_through_the_section() {
+        let mut program = program(vec![Op::ReadDtc { mask: 0xFF }, Op::Pop]);
+        program.sections = vec![diag_ir::Section {
+            start_pc: 0,
+            end_pc: 2,
+            interruptible: Interruptible::No,
+            idempotency: diag_ir::Idempotency::Safe,
+            expected_millis: 0,
+        }];
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let store = RecordingStore {
+            cancel_on: Some(("SectionEntered", Arc::clone(&cancelled))),
+            ..RecordingStore::default()
+        };
+        let mut journal = store.journal();
+        let result = run_on(
+            &program,
+            &mut FlashHost::new(Rc::new(Cell::new(0))),
+            JobLimits::default(),
+            &cancelled,
+            Some(&mut journal),
+        );
+        // The host answers no DTC read, so the error says the request was sent.
+        assert!(
+            matches!(result, Err(JobError::Host { pc: 0, .. })),
+            "{result:?}"
+        );
     }
 
     /// What a [`FlashHost`] was asked to do.
@@ -5685,7 +5949,8 @@ def main():
             .unwrap();
             ((), commits.get(), intent_at(&journal))
         };
-        assert_eq!(commits, baseline + 1);
+        // The intent, and the section's entry and exit (ADR-607).
+        assert_eq!(commits, baseline + 3);
 
         // The first or the second routine of the section loses its response.
         for (routine, pc) in [(0xFF02, 4), (0xFF03, 7)] {

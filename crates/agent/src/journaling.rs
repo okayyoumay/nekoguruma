@@ -373,29 +373,49 @@ impl<S: Store> JobJournal<S> {
         Ok(())
     }
 
-    /// Settles the pass of `plan` that a continuation after a read-back verification finds open,
-    /// before the continuation's first arrival (ADR-609). The continuation starts at the plan's
-    /// end without running the plan, so nothing else leaves the pass keyed by the plan's entry:
-    /// where the end is outside it, the pass is recorded as left; where the end lies in a wider
-    /// section, the continuation goes on in that pass and records it as left on its way out.
+    /// Settles the passes of `plan` that a continuation after a read-back verification finds
+    /// open, those keyed within the plan's range, before the continuation's first arrival
+    /// (ADR-609). The continuation starts at the plan's end without running the plan, so nothing
+    /// else leaves them: where the end is outside a pass, each is recorded as left; where the end
+    /// lies in a wider section, the continuation goes on in the latest of them and records it as
+    /// left on its way out.
     pub(crate) fn continue_after_plan(
         &mut self,
         program: &Program,
         plan: &FlashRecovery,
     ) -> Result<(), JobError> {
-        let key = plan.boundaries.entry_pc;
+        let b = &plan.boundaries;
+        let mut open: Vec<u32> = self
+            .journal
+            .state()
+            .open_sections()
+            .into_iter()
+            .flat_map(|open| open.range(b.entry_pc..b.post_transfer_end_pc))
+            .copied()
+            .collect();
+        let carried = if ends_pass(program, b.post_transfer_end_pc) {
+            None
+        } else {
+            open.pop()
+        };
+        for key in open {
+            self.journal.commit_section_left(key)?;
+        }
+        self.pass = carried.map(|key| Pass { key, entered: true });
+        Ok(())
+    }
+
+    /// Leaves the pass keyed by `entry` where the journal holds it open and execution is not in
+    /// it. A restart that did not accept the read-back verification records it (ADR-609), and the
+    /// redone plan's own passes need not have that key.
+    fn leave_redone_entry(&mut self, entry: u32) -> Result<(), JobError> {
         let open = self
             .journal
             .state()
             .open_sections()
-            .is_some_and(|open| open.contains(&key));
-        if !open {
-            return Ok(());
-        }
-        if ends_pass(program, plan.boundaries.post_transfer_end_pc) {
-            self.journal.commit_section_left(key)?;
-        } else {
-            self.pass = Some(Pass { key, entered: true });
+            .is_some_and(|open| open.contains(&entry));
+        if open && self.pass.is_none_or(|pass| pass.key != entry) {
+            self.journal.commit_section_left(entry)?;
         }
         Ok(())
     }
@@ -500,6 +520,8 @@ impl<S: Store> JobJournal<S> {
             if after.pc == plan.boundaries.post_transfer_end_pc
                 && self.post_transfer_open(plan.stage)
             {
+                // Ahead of the completion, which a cancel is judged by.
+                self.leave_redone_entry(plan.boundaries.entry_pc)?;
                 self.journal.commit_post_transfer_complete()?;
             }
         }

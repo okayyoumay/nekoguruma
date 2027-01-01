@@ -1287,12 +1287,16 @@ and `SectionLeft { entry_pc }` (`Journal::commit_section_left`) on the step that
 interruptible instruction or to a plan's entry, before a cancel is taken there. The program's
 end writes no exit, and a pass with no diagnostic primitive writes nothing. A replay and a redo
 begin at the plan's entry, so they record the key the interrupted run left open, and a later
-complete pass clears it; a continuation after a read-back verification does not run the plan, so
-before its cancel check `JobJournal::continue_after_plan` settles the pass keyed by the plan's
-`entry_pc` (ADR-609): where the plan's end may be interrupted, or is a plan's entry, it commits
-the exit; where the end lies in a wider section, it goes on in that pass, whose exit the step
-that leaves the section commits. Once the entry is committed, the program's start is no
-interruptible point for that pass (ADR-337). Both records are appended to the format, with no version change, so an
+complete pass clears it. A continuation after a read-back verification does not run the plan, so
+before its cancel check `JobJournal::continue_after_plan` settles the passes keyed within the
+plan's range (ADR-609): where the plan's end may be interrupted, or is a plan's entry, it commits
+their exits; where the end lies in a wider section, it goes on in the latest of them, whose exit
+the step that leaves the section commits. A restart whose `check_state` gives any verdict but
+`ReadBackVerification` on a journal with the rewrite complete (`completed_pass_interrupted`)
+commits the entry of the plan's `entry_pc` first (a cancel before a verdict commits nothing), and
+the redone plan's post-transfer completion commits its exit where execution is not in that pass.
+Once the entry is committed, the program's start is no interruptible point
+for that pass (ADR-337). Both records are appended to the format, with no version change, so an
 older build refuses a journal that holds one. `JournalState::open_sections` folds them into the
 keys not yet left, and is `None` for a journal with neither record. The records are no progress
 of their own (`JournalState::holds_progress`). A leave of a key that is not open, and

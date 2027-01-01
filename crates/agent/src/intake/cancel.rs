@@ -152,7 +152,7 @@ impl<S: WorkerSupply> Worker<S> {
             biased;
             () = self.stop.requested() => Ending::Open,
             state = cancelled => Ending::state(state),
-            () = self.deadline_passed(mode.deadline) => Ending::expired(),
+            () = self.deadline_passed(mode.deadline) => mode.ended_by_expiry(),
         }
     }
 }

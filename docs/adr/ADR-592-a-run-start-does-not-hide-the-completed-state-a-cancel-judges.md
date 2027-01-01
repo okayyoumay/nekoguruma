@@ -1,7 +1,7 @@
 # ADR-592: A Run Start Does Not Hide the Completed State a Cancel Judges
 
 **Date:** 2026-12-28
-**Status:** Accepted
+**Status:** Accepted (amended by ADR-607: the positional reading is kept only for a journal with no section record)
 **Affects:** design 5.6; `crates/agent` (`journal`, `restart`), `crates/agent/docs/ngr-agent.md`; amends ADR-568 item 9
 
 ## Context

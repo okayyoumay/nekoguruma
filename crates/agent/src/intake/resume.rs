@@ -118,7 +118,7 @@ pub(super) struct RunMode {
     pub(super) begun: bool,
     pub(super) standing: Option<JournalStanding>,
     /// Whether the run was interrupted in a section that may not be interrupted
-    /// ([`restart::interrupted_in_uninterruptible_section`]), `None` when not known yet.
+    /// ([`restart::section_open`]), `None` when not known yet.
     pub(super) in_section: Option<bool>,
     /// The start deadline, `None` where the run continues from the journal (ADR-513 item 9).
     pub(super) deadline: Option<u64>,
@@ -173,6 +173,22 @@ impl RunMode {
         })
     }
 
+    /// Whether the run is known to have been interrupted in a section that may not be
+    /// interrupted.
+    pub(super) fn in_open_section(&self) -> bool {
+        self.in_section == Some(true)
+    }
+
+    /// How the start deadline ends the job: `expired`, or on site where that would report a
+    /// half-done section as not begun (ADR-607).
+    pub(super) fn ended_by_expiry(&self) -> Ending {
+        if self.in_open_section() {
+            Ending::state(job_report::expired_in_section())
+        } else {
+            Ending::expired()
+        }
+    }
+
     /// Whether the run is the job's first in the sense of ADR-475 item 2: nothing of it began.
     pub(super) fn first_run(&self) -> bool {
         !self.begun
@@ -203,7 +219,12 @@ impl RunMode {
                     detail,
                     "a held job that had begun failed before its run; it ends by its journal's standing"
                 );
-                Ending::state(ended_by_standing(true, self.standing.as_ref(), code))
+                Ending::state(ended_by_standing(
+                    true,
+                    self.standing.as_ref(),
+                    self.in_open_section(),
+                    code,
+                ))
             }
             other => other,
         }
@@ -315,7 +336,7 @@ impl<S: WorkerSupply> Worker<S> {
         };
         // A cancelled job ends `cancelled` rather than `expired`; `handle` ends it.
         if self.expired(mode.deadline) && !self.queue.is_cancelled(key) {
-            return Ending::expired();
+            return mode.ended_by_expiry();
         }
         let attempts = &self.parts.resume.attempts;
         // A dequeue that goes on with an attempt already recorded (a queue-again after one of the
@@ -385,7 +406,7 @@ impl<S: WorkerSupply> Worker<S> {
         let baseline = attempts.last_baseline(&key.job_id.0, key.generation);
         if attempts.count(&key.job_id.0, key.generation, baseline) >= MAX_ATTEMPTS {
             tracing::warn!("a held job made no progress in its attempts; it ends");
-            return Ending::state(ended_by_standing(true, None, FailureCode::Internal));
+            return Ending::state(ended_by_standing(true, None, false, FailureCode::Internal));
         }
         self.record_attempt(key, baseline).await;
         Ending::Open
@@ -426,9 +447,9 @@ impl<S: WorkerSupply> Worker<S> {
                 // its attempt is already recorded.
                 Err(JournalError::Io(error)) => Err(error),
                 journal => {
-                    let in_section = journal.as_ref().is_ok_and(|state| {
-                        restart::interrupted_in_uninterruptible_section(&program, state)
-                    });
+                    let in_section = journal
+                        .as_ref()
+                        .is_ok_and(|state| restart::section_open(&program, state));
                     let standing = JournalStanding::of(&program, journal.as_ref(), false);
                     Ok((standing, in_section))
                 }
@@ -599,12 +620,18 @@ fn refusal(probe: &Probe, code: FailureCode) -> Ending {
     Ending::state(ended_by_standing(
         probe.begun,
         probe.standing.as_ref(),
+        probe.in_section == Some(true),
         code,
     ))
 }
 
 fn refusal_by(mode: &RunMode, code: FailureCode) -> Ending {
-    Ending::state(ended_by_standing(mode.begun, mode.standing.as_ref(), code))
+    Ending::state(ended_by_standing(
+        mode.begun,
+        mode.standing.as_ref(),
+        mode.in_open_section(),
+        code,
+    ))
 }
 
 /// Reads the journal of `key` in `dir` without the program (ADR-513 items 4 and 8).
@@ -627,6 +654,6 @@ pub(super) fn read_probe(dir: &std::path::Path, key: &JobKey) -> Result<Probe, s
         begun: exists && state.is_none_or(|state| state.begun()),
         baseline: state.map(|state| state.resume_total()),
         standing: JournalStanding::without_program(journal.as_ref()),
-        in_section: (!state.is_some_and(restart::holds_completed_state)).then_some(false),
+        in_section: state.map_or(Some(false), restart::section_open_without_program),
     })
 }

@@ -416,6 +416,24 @@ pub fn cancelled_in_section() -> JobState {
     }
 }
 
+/// How a job ends whose start deadline passed while its run was interrupted inside a section that
+/// may not be interrupted (ADR-607).
+pub fn expired_in_section() -> JobState {
+    JobState::NeedsOnSiteRecovery {
+        detail:
+            "the start deadline passed while interrupted in a section that may not be interrupted"
+                .to_owned(),
+    }
+}
+
+/// How a job ends that a failure of the agent's own ended while its run was interrupted inside a
+/// section that may not be interrupted (ADR-607).
+pub fn failed_in_section() -> JobState {
+    JobState::NeedsOnSiteRecovery {
+        detail: "failed while interrupted in a section that may not be interrupted".to_owned(),
+    }
+}
+
 /// How an actuator test ends that was interrupted after it began (ADR-576): it is not run
 /// again, and what it had taken control of may not have been returned to the ECU.
 pub fn actuator_test_interrupted() -> JobState {
@@ -454,6 +472,7 @@ pub fn actuator_test_held_nothing() -> JobState {
 pub fn ended_by_standing(
     begun: bool,
     standing: Option<&JournalStanding>,
+    in_section: bool,
     code: FailureCode,
 ) -> JobState {
     if !begun {
@@ -463,6 +482,13 @@ pub fn ended_by_standing(
         };
     }
     match standing {
+        Some(JournalStanding::Clean) if in_section => {
+            tracing::warn!(
+                code = code.wire_name(),
+                "a job interrupted in a section was refused"
+            );
+            failed_in_section()
+        }
         Some(JournalStanding::Clean) => JobState::Failed {
             code,
             detail: String::new(),
@@ -733,7 +759,7 @@ mod tests {
     fn a_refusal_before_the_run_ends_by_the_journals_standing() {
         let code = || FailureCode::OperatorNotAllowed;
         let refused = |begun, standing: Option<JournalStanding>| {
-            ended_by_standing(begun, standing.as_ref(), code())
+            ended_by_standing(begun, standing.as_ref(), false, code())
         };
         // Not begun: a precondition failure whatever the standing says.
         assert_eq!(
@@ -1747,7 +1773,7 @@ mod tests {
         assert_eq!(state(JobError::NoArtifact, false, &held), not_returned);
         assert_eq!(run(JobError::Panicked, false, &held), JobOutcome::Open);
         assert_eq!(
-            ended_by_standing(true, Some(&held), FailureCode::Internal),
+            ended_by_standing(true, Some(&held), false, FailureCode::Internal),
             not_returned
         );
         assert_eq!(held.ended_by_run_cancel(true), None);

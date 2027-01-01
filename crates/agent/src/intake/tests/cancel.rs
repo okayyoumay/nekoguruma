@@ -867,6 +867,17 @@ enum Last {
     Restarted(u32, u64),
     /// A checkpoint inside the section, then a later run that completed a step past it.
     ResumedPast,
+    /// The section entered and nothing recorded inside it: only safe-to-repeat requests were in
+    /// flight.
+    Entered,
+    /// The section entered and left, then a checkpoint past it.
+    Left,
+    /// The section entered, then a later run that recorded a checkpoint before it.
+    EnteredThenRerun,
+    /// The section entered, then entered again and left by a later run.
+    PassedLater,
+    /// The section entered, and the procedure failed inside it.
+    FailedInside,
 }
 
 /// The events of job 1, held after a run of [`sectioned_program`] that stopped at `last`, and
@@ -874,6 +885,15 @@ enum Last {
 async fn cancel_after_interruption(
     last: Last,
     deadline_in: u64,
+) -> ((String, Option<String>), Option<String>) {
+    end_after_interruption(last, deadline_in, true).await
+}
+
+/// [`cancel_after_interruption`], cancelled only when `cancel` says.
+async fn end_after_interruption(
+    last: Last,
+    deadline_in: u64,
+    cancel: bool,
 ) -> ((String, Option<String>), Option<String>) {
     let document = vin_document(Some(&sectioned_program()));
     let mut spec = Spec::new(1, JobKind::Acquire, &[&document]);
@@ -904,6 +924,33 @@ async fn cancel_after_interruption(
                             .unwrap();
                     }
                 }
+                Last::Entered => journal.commit_section_entered(1).unwrap(),
+                Last::Left => {
+                    journal.commit_section_entered(1).unwrap();
+                    journal.commit_section_left(1).unwrap();
+                    journal
+                        .commit_checkpoint(at(3, 3), &state_at(4, 4))
+                        .unwrap();
+                }
+                Last::EnteredThenRerun => {
+                    journal.commit_section_entered(1).unwrap();
+                    journal.commit_run_start(at(0, 2), &state_at(0, 2)).unwrap();
+                    journal
+                        .commit_checkpoint(at(0, 2), &state_at(0, 3))
+                        .unwrap();
+                }
+                Last::PassedLater => {
+                    journal.commit_section_entered(1).unwrap();
+                    journal.commit_run_start(at(0, 2), &state_at(0, 2)).unwrap();
+                    journal.commit_section_entered(1).unwrap();
+                    journal.commit_section_left(1).unwrap();
+                }
+                Last::FailedInside => {
+                    journal.commit_section_entered(1).unwrap();
+                    journal
+                        .commit_procedure_failed(at(2, 2), "CODE", "detail")
+                        .unwrap();
+                }
                 Last::ResumedPast => {
                     journal
                         .commit_checkpoint(at(1, 1), &state_at(2, 2))
@@ -918,7 +965,9 @@ async fn cancel_after_interruption(
         vec![held.record(&spec)]
     });
     rig.objects.has(&document);
-    rig.intake.cancel(&job_id(1));
+    if cancel {
+        rig.intake.cancel(&job_id(1));
+    }
     let ended = rig.ended(1).await;
     assert_eq!(rig.vci_lookups(), 0, "{last:?}");
     let texts = rig.outbox.texts_for_test().await;
@@ -936,6 +985,9 @@ async fn a_cancel_of_a_job_interrupted_in_a_section_asks_for_someone_at_the_vehi
         // Interrupted again before the later run completed anything.
         Last::Restarted(2, 1),
         Last::Restarted(2, 2),
+        // The section records place it whatever was recorded since (ADR-607).
+        Last::Entered,
+        Last::EnteredThenRerun,
     ] {
         for deadline_in in [600, 0] {
             let (ended, detail) = cancel_after_interruption(last, deadline_in).await;
@@ -960,9 +1012,73 @@ async fn a_cancel_of_a_job_interrupted_at_an_interruptible_point_ends_cancelled(
         Last::Start,
         Last::Restarted(4, 1),
         Last::ResumedPast,
+        Last::Left,
+        Last::PassedLater,
     ] {
         let (ended, _) = cancel_after_interruption(last, 600).await;
         assert_eq!(ended, state("cancelled", None), "{last:?}");
+    }
+}
+
+/// A procedure's own failure inside a section stays the job's end, cancelled or not.
+#[tokio::test(start_paused = true)]
+async fn a_procedure_failure_inside_a_section_stays_failed() {
+    let (ended, _) = cancel_after_interruption(Last::FailedInside, 600).await;
+    assert_eq!(ended.0, "failed");
+}
+
+/// A held job past its start deadline that no one cancelled, interrupted with a section's pass
+/// open, is not reported expired (ADR-607).
+#[tokio::test(start_paused = true)]
+async fn an_expired_job_with_an_open_pass_asks_for_someone_at_the_vehicle() {
+    for (last, expected) in [
+        (Last::Entered, state("needsOnSiteRecovery", None)),
+        (Last::PassedLater, state("expired", None)),
+    ] {
+        let (ended, detail) = end_after_interruption(last, 0, false).await;
+        assert_eq!(ended, expected, "{last:?}");
+        assert_eq!(
+            detail.is_some(),
+            expected.0 == "needsOnSiteRecovery",
+            "{last:?}: {detail:?}"
+        );
+    }
+}
+
+/// A resume that a refusal of the agent's own ends before its first step does not report a job
+/// with an open pass `failed`.
+#[tokio::test(start_paused = true)]
+async fn a_resume_refused_before_its_first_step_keeps_an_open_pass_on_site() {
+    for (in_section, expected) in [
+        (true, state("needsOnSiteRecovery", None)),
+        (false, state("failed", Some("jobRefused"))),
+    ] {
+        let rig = Rig::new();
+        let (worker, _stop) = rig.worker();
+        let key = held_job_one(&rig);
+        let (watched, ..) = watch_of(&worker, &key, 600);
+        let mode = RunMode {
+            in_section: Some(in_section),
+            ..begun(JournalStanding::Clean)
+        };
+        let ending = worker
+            .supervise(
+                &key,
+                async {
+                    Ok(ShellRun::<()> {
+                        result: Err(JobError::NoArtifact),
+                        comm_log: CommLogStatus::None,
+                        worker_end: WorkerEnd::Exited,
+                    })
+                },
+                watched,
+                &mode,
+                || JournalStanding::Clean,
+                |(): &()| Ok(String::new()),
+            )
+            .await;
+        worker.finish(&key, ending).await;
+        assert_eq!(rig.events(1).await, vec![expected], "{in_section}");
     }
 }
 

@@ -1918,16 +1918,32 @@ pub(crate) fn holds_completed_state(state: &JournalState) -> bool {
     state.last_completed_state().is_some()
 }
 
+/// Whether the run was interrupted inside a section that may not be interrupted. A journal that
+/// holds section records answers by them alone: a pass is open (ADR-607). One that holds none is
+/// read by position ([`section_open_by_position`]).
+pub(crate) fn section_open(program: &Program, state: &JournalState) -> bool {
+    match state.open_sections() {
+        Some(open) => !open.is_empty(),
+        None => section_open_by_position(program, state),
+    }
+}
+
+/// [`section_open`] as far as it can be told without the program, `None` where only the program
+/// can: a journal with no section record that holds a completed step's state.
+pub(crate) fn section_open_without_program(state: &JournalState) -> Option<bool> {
+    match state.open_sections() {
+        Some(open) => Some(!open.is_empty()),
+        None => (!holds_completed_state(state)).then_some(false),
+    }
+}
+
 /// Whether the newest record that places the run puts it inside a section that is not
 /// interruptible: the instruction after a completed step whose state is recorded, else the
 /// primitive of a step or of a request written ahead ([`interruption_point`], moved past a
 /// completed plan as `classify` moves it). A run start places nothing, so a completed step's
 /// state before it still counts. A section entered after that record, with nothing recorded
 /// yet, is not seen.
-pub(crate) fn interrupted_in_uninterruptible_section(
-    program: &Program,
-    state: &JournalState,
-) -> bool {
+fn section_open_by_position(program: &Program, state: &JournalState) -> bool {
     let facts = &state.facts;
     // The pc of each, ordered by step count; a state after a step follows the step itself.
     let after_step = state.last_completed_state().map(|(at, bytes)| {
@@ -1992,7 +2008,7 @@ pub(crate) fn interruptible_point(program: &Program, pc: u32) -> bool {
 }
 
 /// Whether `pc` lies inside a section whose `interruptible` is not `Yes`.
-fn in_uninterruptible_section(program: &Program, pc: u32) -> bool {
+pub(crate) fn in_uninterruptible_section(program: &Program, pc: u32) -> bool {
     program.sections.iter().any(|section| {
         !matches!(section.interruptible, Interruptible::Yes)
             && (section.start_pc..section.end_pc).contains(&pc)

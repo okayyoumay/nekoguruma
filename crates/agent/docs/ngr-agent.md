@@ -1294,7 +1294,10 @@ their exits; where the end lies in a wider section, it goes on in the latest of 
 the step that leaves the section commits. A restart whose `check_state` gives any verdict but
 `ReadBackVerification` on a journal with the rewrite complete (`completed_pass_interrupted`)
 commits the entry of the plan's `entry_pc` first (a cancel before a verdict commits nothing), and
-the redone plan's post-transfer completion commits its exit where execution is not in that pass.
+until the redone plan's post-transfer completion the redo commits no exit for that key
+(`JobJournal::keep_open_until_rewritten`), and the completion commits it where execution is not in
+that pass. A failed commit of the entry keeps an on-site verdict and otherwise ends the run in the
+journal error.
 Once the entry is committed, the program's start is no interruptible point
 for that pass (ADR-337). Both records are appended to the format, with no version change, so an
 older build refuses a journal that holds one. `JournalState::open_sections` folds them into the

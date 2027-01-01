@@ -129,6 +129,9 @@ pub(crate) struct JobJournal<S = FileStore> {
     in_recovery_section: bool,
     /// The pass through instructions that may not be interrupted that execution is in.
     pass: Option<Pass>,
+    /// The entry of a plan whose rewrite the ECU did not confirm: its pass is not recorded as
+    /// left before the redone plan's post-transfer steps are complete (ADR-609).
+    redone_entry: Option<u32>,
 }
 
 /// A pass through instructions that may not be interrupted (ADR-607).
@@ -178,7 +181,15 @@ impl<S: Store> JobJournal<S> {
             past_recovery_point: Vec::new(),
             in_recovery_section: false,
             pass: None,
+            redone_entry: None,
         }
+    }
+
+    /// Holds the pass keyed by `entry`, which the journal records as open, until the plan's
+    /// post-transfer steps are complete: a pass of that key that execution leaves before then
+    /// stays open in the journal (ADR-609).
+    pub(crate) fn keep_open_until_rewritten(&mut self, entry: u32) {
+        self.redone_entry = Some(entry);
     }
 
     /// The journal, for the commits of a run that goes on after its link was lost (ADR-393).
@@ -365,7 +376,7 @@ impl<S: Store> JobJournal<S> {
             return Ok(());
         };
         if (after as usize) < program.code.len() && ends_pass(program, after) {
-            if pass.entered {
+            if pass.entered && self.redone_entry != Some(pass.key) {
                 self.journal.commit_section_left(pass.key)?;
             }
             self.pass = None;
@@ -406,9 +417,13 @@ impl<S: Store> JobJournal<S> {
     }
 
     /// Leaves the pass keyed by `entry` where the journal holds it open and execution is not in
-    /// it. A restart that did not accept the read-back verification records it (ADR-609), and the
-    /// redone plan's own passes need not have that key.
+    /// it, once the plan's post-transfer steps are complete. A restart that did not accept the
+    /// read-back verification records it (ADR-609), and the redone plan's own passes need not
+    /// have that key, or have left it while it was held.
     fn leave_redone_entry(&mut self, entry: u32) -> Result<(), JobError> {
+        if self.redone_entry == Some(entry) {
+            self.redone_entry = None;
+        }
         let open = self
             .journal
             .state()

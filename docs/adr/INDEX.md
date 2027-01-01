@@ -9,7 +9,7 @@ The table lists every ADR by number. An ADR that later ADRs amended keeps its de
 | Part | ADRs | What it covers |
 |------|------|----------------|
 | [Worker Crates](#worker-crates) | 229 | The J2534 v04.04 and D-PDU API worker services, their FFI and wrapper crates and `vci-service-*` (`docs/worker-crates.md`). Most of ADR-001 to ADR-226 are here. |
-| [Platform and Worker Launch](#platform-and-worker-launch) | 17 | Target platforms and ABIs, library resolution and signer checks, and how the agent launches a worker. |
+| [Platform and Worker Launch](#platform-and-worker-launch) | 18 | Target platforms and ABIs, library resolution and signer checks, and how the agent launches a worker. |
 | [Agent](#agent) | 160 | `ngr-agent`: the job runner, the write journal and restart, the communication log, identity and installation. |
 | [Server](#server) | 68 | `ngr-server`: the control and data channels, jobs, object storage, datasets and the local profile. |
 | [Diagnostic IR and Frontend](#diagnostic-ir-and-frontend) | 54 | The IR and its VM, Starlark and the CSV tables, lowering, vehicle definitions and the dry run. |
@@ -619,6 +619,7 @@ The table lists every ADR by number. An ADR that later ADRs amended keeps its de
 | [ADR-610](ADR-610-a-cancel-is-held-while-a-section-pass-is-open.md) | A Cancel Is Held While a Section Pass Is Open | Accepted | design 5.6, 8.2.5; `crates/agent`; amends ADR-330, ADR-335, ADR-337, ADR-513, ADR-568, ADR-569, ADR-607, ADR-608 and ADR-609 | |
 | [ADR-611](ADR-611-ci-changes-aim-at-a-shorter-pull-request-wait.md) | CI Changes Aim at a Shorter Pull-Request Wait | Accepted | `.github/instructions/ci.instructions.md` | |
 | [ADR-613](ADR-613-the-adr-index-is-grouped-by-part-of-the-system-and-points-to-the-current-design.md) | The ADR Index Is Grouped by Part of the System and Points to the Current Design | Accepted | `docs/adr/INDEX.md`, `scripts/check-adr-index.sh` | |
+| [ADR-614](ADR-614-the-vci-profile-is-toml-defined-by-rust-types.md) | The VCI Profile Is TOML Defined by Rust Types | Accepted | design 9.3, `crates/ngr-vci-profile`, `schemas/` | |
 
 ## Status Legend
 
@@ -976,6 +977,7 @@ Each ADR is listed under the part of the system it decides for, and there under 
 - ADR-512
 - ADR-514 (item 4 refined by ADR-515; item 2's copy of the pinned origin replaced by `ngr-local-guard`)
 - ADR-515
+- ADR-614
 
 ### Agent
 

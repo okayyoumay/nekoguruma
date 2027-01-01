@@ -21,16 +21,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use diag_ir::declaration::{DataKind, EcuVariant, LengthKind};
+use diag_ir::declaration::EcuVariant;
 use diag_ir::decode::{
-    DecodedField, ExpectedKind, PhysicalValue, expected_matches, expected_value, variant_matches,
+    DecodedField, PhysicalValue, expected_matches, expected_value, variant_matches,
 };
-use diag_ir::identify::{
-    IdentifyError, decode_identification_answer, identification_request_of, identification_requests,
-};
+use diag_ir::identify::decode_identification_answer;
 use diag_ir::plan::{
     Component, Entry as PlanEntry, FieldRule, IdentificationPlan, PlanError, Selection, Sha256,
-    Source, VinRule, hex,
+    VinRule, hex,
 };
 use diag_ir::{DiagHost, IdentityKind};
 use serde::{Serialize, Serializer};
@@ -50,7 +48,7 @@ use crate::host::{
 use crate::inputs::{FieldBytes, field_bytes_of, identity_read_of, negative_code};
 use crate::instruction::VerifiedInstruction;
 use crate::journal::Vin;
-use crate::link::{BUS_TYPE_DWCAN, CloseEvidence, LinkConfig};
+use crate::link::{CloseEvidence, LinkConfig};
 use crate::oplog::LogSafe;
 use crate::policy::PRESENCE_REQUEST;
 use crate::runner::{
@@ -58,8 +56,11 @@ use crate::runner::{
     WORKER_EXIT_GRACE, base_facts, close_job_link, on_job_thread, open_job_link,
     promote_to_vehicle, reopen_attempts,
 };
-use diag_ir::policy::{ApplicationLayer, declared_sid};
-use diag_ir::sources::{ServiceField, ServiceSources, vin_source_field};
+use diag_ir::link::BUS_TYPE_DWCAN;
+use diag_ir::plan_check::{
+    self, BusKey, Declaration, DocumentLink, EcuReadPlan, EndpointKey, LinkGroup, PlanCheckRefusal,
+    PlanLayout, PlanLink, RequestPlan, RuleFieldPlan, VinReadPlan, is_timing, raise_timing_params,
+};
 
 /// Why a plan is refused before any link opens.
 #[derive(Debug, thiserror::Error)]
@@ -147,6 +148,102 @@ pub enum PlanRefused {
     },
 }
 
+impl From<PlanCheckRefusal> for PlanRefused {
+    fn from(refusal: PlanCheckRefusal) -> Self {
+        match refusal {
+            PlanCheckRefusal::NotReadOnly { document, service } => {
+                PlanRefused::NotReadOnly { document, service }
+            }
+            PlanCheckRefusal::UnknownField {
+                document,
+                service,
+                field,
+            } => PlanRefused::UnknownField {
+                document,
+                service,
+                field,
+            },
+            PlanCheckRefusal::ComParamsDiffer { first, second } => {
+                PlanRefused::ComParamsDiffer { first, second }
+            }
+            PlanCheckRefusal::BaudRatesDiffer { first, second } => {
+                PlanRefused::BaudRatesDiffer { first, second }
+            }
+            PlanCheckRefusal::VinSource {
+                document,
+                service,
+                field,
+                why,
+            } => PlanRefused::VinSource {
+                document,
+                service,
+                field,
+                why,
+            },
+            PlanCheckRefusal::IdentificationRequest {
+                document,
+                service,
+                why,
+            } => PlanRefused::IdentificationRequest {
+                document,
+                service,
+                why,
+            },
+            PlanCheckRefusal::FieldSource {
+                document,
+                service,
+                field,
+                why,
+            } => PlanRefused::FieldSource {
+                document,
+                service,
+                field,
+                why,
+            },
+            PlanCheckRefusal::BadFunctionalId {
+                document,
+                functional_id,
+                why,
+            } => PlanRefused::BadFunctionalId {
+                document,
+                functional_id,
+                why,
+            },
+        }
+    }
+}
+
+impl PlanLink for LinkConfig {
+    fn of_variant(variant: &EcuVariant<'_>) -> Result<Self, String> {
+        LinkConfig::declared(variant).map_err(|error| error.to_string())
+    }
+
+    fn endpoint(&self) -> EndpointKey {
+        EndpointKey {
+            bus: bus_of(self),
+            tx_id: self.tx_id,
+            rx_id: self.rx_id,
+        }
+    }
+
+    fn params(&self) -> &[(String, u32)] {
+        &self.params
+    }
+
+    fn raise_timings(&mut self, other: &Self) {
+        raise_timings(self, other);
+    }
+}
+
+/// The bus a link is on ([`BusKey`]).
+fn bus_of(link: &LinkConfig) -> BusKey {
+    BusKey {
+        protocol: link.protocol_short_name.clone(),
+        bus_type: BUS_TYPE_DWCAN.to_owned(),
+        baud_rate: link.baud_rate,
+    }
+}
+
 /// The variant's name with the services, fields and identifiers it names: no document hash, no
 /// text of the plan or of a document.
 impl LogSafe for PlanRefused {
@@ -179,34 +276,6 @@ impl LogSafe for PlanRefused {
             }
         }
     }
-}
-
-/// The bus a link is on: the resource the agent resolves for it (protocol short name and bus
-/// type, ADR-319) with its baud rate, so two spellings of one stack that ADR-324 item 2
-/// accepts name the same bus. The DLC pins follow from the bus type.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct BusKey {
-    pub protocol: String,
-    pub bus_type: String,
-    pub baud_rate: u32,
-}
-
-impl BusKey {
-    pub fn of(link: &LinkConfig) -> Self {
-        Self {
-            protocol: link.protocol_short_name.clone(),
-            bus_type: BUS_TYPE_DWCAN.to_owned(),
-            baud_rate: link.baud_rate,
-        }
-    }
-}
-
-/// An ECU's physical address: its bus and the request and response identifiers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct EndpointKey {
-    pub bus: BusKey,
-    pub tx_id: u32,
-    pub rx_id: u32,
 }
 
 /// An endpoint and the documents whose declared link is on it.
@@ -288,16 +357,7 @@ fn raise_timings(target: &mut LinkConfig, link: &LinkConfig) {
     target.p2_max_ms = target.p2_max_ms.max(link.p2_max_ms);
     target.p2_star_ms = target.p2_star_ms.max(link.p2_star_ms);
     target.rc78_completion_ms = target.rc78_completion_ms.max(link.rc78_completion_ms);
-    for (name, value) in link.params.iter().filter(|(name, _)| is_timing(name)) {
-        match target
-            .params
-            .iter_mut()
-            .find(|(known, _)| known.eq_ignore_ascii_case(name))
-        {
-            Some((_, largest)) => *largest = (*largest).max(*value),
-            None => target.params.push((name.clone(), *value)),
-        }
-    }
+    raise_timing_params(&mut target.params, &link.params);
 }
 
 /// A presence answer: the bus and the response identifier that answered (ADR-327 item 2), with
@@ -442,152 +502,28 @@ impl LoadedPlan {
     }
 }
 
-/// A declared link, with the functional identifier its protocol declares (0 when none).
-#[derive(Debug)]
-struct DocumentLink {
-    document: Sha256,
-    link: LinkConfig,
-    functional_id: u32,
-}
-
-/// One read of the VIN: the sources that one request on one link answers (ADR-399 item 1).
-#[derive(Debug)]
-struct VinReadPlan {
-    /// The endpoint the read goes to; `None` for sources whose document's link ADR-324 refuses.
-    endpoint: Option<EndpointKey>,
-    /// The first declared link of the read with the largest timings of its sources' links;
-    /// `None` when the link is refused, and the read is never made.
-    link: Option<LinkConfig>,
-    /// The ComParams of the link other than the timings, which the sources of one read share.
-    non_timing: Vec<(String, u32)>,
-    /// The document of the sources whose link is refused.
-    refused: Option<Sha256>,
-    /// The whole request, SID first.
-    request: Vec<u8>,
-    /// The sources decoded from the one response, with how each is read.
-    declarations: Vec<(Source, ServiceField)>,
-}
-
-/// A document's identification requests: each pattern service with its whole request.
-type DocumentRequests = (Sha256, Vec<(u32, Vec<u8>)>);
-
-/// A (document, service) declaration of a request: `pattern` when a variant pattern names it,
-/// which counts for conclusiveness (ADR-327 item 3); a rule-only declaration is read for a field
-/// rule's source (ADR-403).
-#[derive(Debug, Clone, Copy)]
-struct Declaration {
-    document: Sha256,
-    service: u32,
-    pattern: bool,
-}
-
-/// One identification request of a link group and the declarations that share its bytes.
-#[derive(Debug)]
-struct RequestPlan {
-    /// The whole request, SID first.
-    request: Vec<u8>,
-    /// The declarations whose identification request these bytes are.
-    declarations: Vec<Declaration>,
-}
-
-/// The variants of one definition at one endpoint that share a link: equal ComParams other than
-/// the timings (ADR-401).
-#[derive(Debug)]
-struct LinkGroup {
-    /// The first document's declared link with the largest timings of the group; `None` when the
-    /// documents' link is refused and nothing opens.
-    link: Option<LinkConfig>,
-    /// The ComParams of the link other than the timings.
-    non_timing: Vec<(String, u32)>,
-    documents: Vec<Sha256>,
-    requests: Vec<RequestPlan>,
-}
-
-impl LinkGroup {
-    /// Whether the run opens a link for the group: it has a link and a request to send.
-    fn opens(&self) -> bool {
-        self.link.is_some() && !self.requests.is_empty()
-    }
-}
-
-/// The read of one ECU definition at one endpoint: its variants grouped by declared link
-/// (ADR-401).
-#[derive(Debug)]
-struct EcuReadPlan {
-    definition: String,
-    /// `None` for the documents whose link ADR-324 refuses.
-    endpoint: Option<EndpointKey>,
-    groups: Vec<LinkGroup>,
-}
-
-/// What a field rule's source decodes to, as far as its declaration tells (ADR-403): text or not,
-/// and the data kind with the bit length of a fixed-length field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SourceType {
-    text: bool,
-    fixed: Option<(DataKind, u32)>,
-}
-
-impl SourceType {
-    /// Whether a response could decode to one value through both: a text and bytes never equal,
-    /// and fields of one data kind at different fixed lengths never agree.
-    fn can_agree(self, other: Self) -> bool {
-        self.text == other.text
-            && match (self.fixed, other.fixed) {
-                (Some((a, bits)), Some((b, other_bits))) if a == b => bits == other_bits,
-                _ => true,
-            }
-    }
-}
-
-/// The field rules' sources of one component on one request of one link group of one read: the
-/// sources decode the one response, and the component's value is established when they agree
-/// (ADR-327 item 4, ADR-403).
-#[derive(Debug)]
-struct RuleFieldPlan {
-    /// Index into `CheckedPlan::ecu_reads` (a definition at an endpoint).
-    read: usize,
-    /// Indexes of the link group and of its request.
-    group: usize,
-    request: usize,
-    component: Component,
-    /// How the sources' values read a rule's expected value; equal for every source.
-    kind: ExpectedKind,
-    /// What each source decodes to, which the plan check requires to be able to agree.
-    types: Vec<SourceType>,
-    /// Deduplicated, in plan order (candidate order, then rule order).
-    sources: Vec<Source>,
-}
-
 /// A plan that passed [`check_plan`].
 #[derive(Debug)]
 pub struct CheckedPlan {
     plan_sha256: Sha256,
     selection: Selection,
     candidates: Vec<String>,
-    links: Vec<DocumentLink>,
+    links: Vec<DocumentLink<LinkConfig>>,
     refused_links: Vec<RefusedLink>,
     /// The VIN reads, in the order the plan's VIN rules first name their sources.
-    vin_reads: Vec<VinReadPlan>,
+    vin_reads: Vec<VinReadPlan<LinkConfig>>,
     /// Every candidate's VIN rules, with the candidate's id, in plan order.
     vin_rules: Vec<(String, VinRule)>,
     /// The documents the plan names, which the ECU reads decode with.
     documents: Vec<(Sha256, JobDocument)>,
     /// The ECU reads, definition by definition in plan order (ADR-401).
-    ecu_reads: Vec<EcuReadPlan>,
+    ecu_reads: Vec<EcuReadPlan<LinkConfig>>,
     /// Every candidate's entries with the candidate's id, in plan order.
     entries: Vec<(String, PlanEntry)>,
     /// Every candidate's field rules, with the candidate's id, in plan order.
     field_rules: Vec<(String, FieldRule)>,
     /// The rule fields of the ECU reads, in plan order (ADR-403).
     rule_fields: Vec<RuleFieldPlan>,
-}
-
-impl EcuReadPlan {
-    /// Whether the run opens a link for some group of the read.
-    fn opens(&self) -> bool {
-        self.groups.iter().any(LinkGroup::opens)
-    }
 }
 
 impl CheckedPlan {
@@ -603,529 +539,43 @@ impl CheckedPlan {
 /// is reported, not refused), and the links of one bus agree in their ComParams other than the
 /// timings.
 pub fn check_plan(loaded: &LoadedPlan) -> Result<CheckedPlan, PlanRefused> {
-    let document = |hash: &Sha256| {
-        let found = loaded.documents.iter().find(|(h, _)| h == hash);
-        &found
-            .expect("validate: every source names a listed document")
-            .1
-    };
-    // Every document's identification requests, built before any link opens (ADR-401).
-    let mut requests: Vec<DocumentRequests> = Vec::new();
-    for (hash, document) in &loaded.documents {
-        let variant = document.variant();
-        for pattern in variant.patterns().into_iter().flatten() {
-            check_read_only(hash, &variant, pattern.service_id())?;
-        }
-        let built = identification_requests(&variant).map_err(|error| {
-            PlanRefused::IdentificationRequest {
-                document: hex(hash),
-                service: match &error {
-                    IdentifyError::Incomplete(service, _)
-                    | IdentifyError::Encode { service, .. } => *service,
-                    _ => 0,
-                },
-                why: error.to_string(),
-            }
-        })?;
-        requests.push((*hash, built));
-    }
-    // The VIN rules' sources, each once, in plan order.
-    let mut vin_sources: Vec<(Source, ServiceField)> = Vec::new();
-    // Every field rule's whole request and expected kind, in plan order (ADR-403).
-    let mut field_checks: Vec<(Vec<u8>, ExpectedKind, SourceType)> = Vec::new();
-    for candidate in &loaded.plan.candidates {
-        let sources = candidate
-            .vin_rules
-            .iter()
-            .map(|rule| &rule.source)
-            .chain(candidate.field_rules.iter().map(|rule| &rule.source));
-        for source in sources {
-            let variant = document(&source.document).variant();
-            check_read_only(&source.document, &variant, source.service)?;
-            let has_field = variant
-                .services()
-                .into_iter()
-                .flatten()
-                .find(|service| service.id() == source.service)
-                .and_then(|service| service.positive()?.fields())
-                .is_some_and(|fields| fields.iter().any(|field| field.id() == source.field));
-            if !has_field {
-                return Err(PlanRefused::UnknownField {
-                    document: hex(&source.document),
-                    service: source.service,
-                    field: source.field,
-                });
-            }
-        }
-        for rule in &candidate.field_rules {
-            let variant = document(&rule.source.document).variant();
-            field_checks.push(check_field_rule(&variant, rule)?);
-        }
-        for rule in &candidate.vin_rules {
-            if vin_sources.iter().any(|(known, _)| *known == rule.source) {
-                continue;
-            }
-            let variant = document(&rule.source.document).variant();
-            let vin_source = |why: String| PlanRefused::VinSource {
-                document: hex(&rule.source.document),
-                service: rule.source.service,
-                field: rule.source.field,
-                why,
-            };
-            let field = vin_source_field(&variant, rule.source.service, rule.source.field)
-                .map_err(vin_source)?;
-            // The shape the table accepts of one entry (a single-identifier read); the ids are
-            // local to a document, so entries of several documents are not tabled together.
-            ServiceSources::new(vec![field.clone()])
-                .map_err(|error| vin_source(error.to_string()))?;
-            vin_sources.push((rule.source, field));
-        }
-    }
-    let mut links: Vec<DocumentLink> = Vec::new();
-    let mut refused_links = Vec::new();
-    for (hash, document) in &loaded.documents {
-        let variant = document.variant();
-        // A functional identifier too wide refuses the whole plan before any link is judged,
-        // whatever else the document's link has wrong (ADR-395, ADR-406). A document with no
-        // protocol or several has none to judge; `declared` refuses it below.
-        let protocols: Vec<_> = variant.protocols().into_iter().flatten().collect();
-        let functional_id =
-            diag_ir::link::only_protocol(&protocols).map_or(0, |only| only.functional_id());
-        if diag_ir::link::wide_identifier(diag_ir::link::Identifier::Functional, functional_id)
-            .is_some()
-        {
-            return Err(PlanRefused::BadFunctionalId {
-                document: hex(hash),
-                functional_id,
-                why: "only 11-bit identifiers are supported, as for the physical ones",
-            });
-        }
-        match LinkConfig::declared(&variant) {
-            Ok(link) => {
-                let new_bus = BusKey::of(&link);
-                for other in &links {
-                    let bus = BusKey::of(&other.link);
-                    let same_resource =
-                        bus.protocol == new_bus.protocol && bus.bus_type == new_bus.bus_type;
-                    if same_resource && bus.baud_rate != new_bus.baud_rate {
-                        return Err(PlanRefused::BaudRatesDiffer {
-                            first: hex(&other.document),
-                            second: hex(hash),
-                        });
-                    }
-                    // Only links that send one functional request together must agree.
-                    let grouped = bus == new_bus
-                        && functional_id != 0
-                        && other.functional_id == functional_id;
-                    if grouped && comparams(&other.link) != comparams(&link) {
-                        return Err(PlanRefused::ComParamsDiffer {
-                            first: hex(&other.document),
-                            second: hex(hash),
-                        });
-                    }
-                }
-                links.push(DocumentLink {
-                    document: *hash,
-                    link,
-                    functional_id,
-                });
-            }
-            Err(error) => refused_links.push(RefusedLink {
-                document: *hash,
-                reason: error.to_string(),
-            }),
-        }
-    }
-    for link in links.iter().filter(|link| link.functional_id != 0) {
-        let clash = links.iter().any(|other| {
-            BusKey::of(&other.link) == BusKey::of(&link.link)
-                && [other.link.tx_id, other.link.rx_id].contains(&link.functional_id)
-        });
-        if clash {
-            return Err(PlanRefused::BadFunctionalId {
-                document: hex(&link.document),
-                functional_id: link.functional_id,
-                why: "it equals a physical request or response identifier on the same bus",
-            });
-        }
-    }
-    let candidates = loaded
-        .plan
-        .candidates
+    let variants: Vec<(Sha256, EcuVariant<'_>)> = loaded
+        .documents
         .iter()
-        .map(|c| c.id.clone())
+        .map(|(hash, document)| (*hash, document.variant()))
         .collect();
-    let vin_reads = group_vin_reads(vin_sources, &links);
-    let vin_rules = loaded
-        .plan
-        .candidates
-        .iter()
-        .flat_map(|c| c.vin_rules.iter().map(|rule| (c.id.clone(), rule.clone())))
-        .collect();
-    let mut ecu_reads = group_ecu_reads(&loaded.plan, &requests, &links, &refused_links);
-    let field_rules: Vec<(String, FieldRule)> = loaded
-        .plan
-        .candidates
-        .iter()
-        .flat_map(|c| {
-            c.field_rules
-                .iter()
-                .map(|rule| (c.id.clone(), rule.clone()))
-        })
-        .collect();
-    let rule_fields = group_rule_fields(&field_rules, &field_checks, &mut ecu_reads)?;
-    let entries = loaded
-        .plan
-        .candidates
-        .iter()
-        .flat_map(|c| c.entries.iter().map(|entry| (c.id.clone(), entry.clone())))
-        .collect();
-    Ok(CheckedPlan {
-        plan_sha256: loaded.plan_sha256,
-        selection: loaded.plan.selection,
-        candidates,
+    let PlanLayout {
         links,
         refused_links,
         vin_reads,
-        vin_rules,
+        ecu_reads,
+        field_rules,
+        rule_fields,
+    } = plan_check::check_plan::<LinkConfig>(&loaded.plan, &variants)?;
+    let candidates = &loaded.plan.candidates;
+    Ok(CheckedPlan {
+        plan_sha256: loaded.plan_sha256,
+        selection: loaded.plan.selection,
+        candidates: candidates.iter().map(|c| c.id.clone()).collect(),
+        links,
+        refused_links: refused_links
+            .into_iter()
+            .map(|(document, reason)| RefusedLink { document, reason })
+            .collect(),
+        vin_reads,
+        vin_rules: candidates
+            .iter()
+            .flat_map(|c| c.vin_rules.iter().map(|rule| (c.id.clone(), rule.clone())))
+            .collect(),
         documents: loaded.documents.clone(),
         ecu_reads,
-        entries,
+        entries: candidates
+            .iter()
+            .flat_map(|c| c.entries.iter().map(|entry| (c.id.clone(), entry.clone())))
+            .collect(),
         field_rules,
         rule_fields,
     })
-}
-
-/// What the plan check requires of one field rule's source: its request builds without values,
-/// its field is one a variant pattern could compare (ADR-306 item 5), and its expected value could
-/// match some value of the field (`ExpectedKind::never_matches`: not empty, within what the
-/// field's width holds, no longer than a fixed-length field, UTF-8 for text). The source's whole
-/// request, the kind its field's value reads `expected` by and what it decodes to.
-fn check_field_rule(
-    variant: &EcuVariant<'_>,
-    rule: &FieldRule,
-) -> Result<(Vec<u8>, ExpectedKind, SourceType), PlanRefused> {
-    let source = &rule.source;
-    let refused = |why: String| PlanRefused::FieldSource {
-        document: hex(&source.document),
-        service: source.service,
-        field: source.field,
-        why,
-    };
-    let request = identification_request_of(variant, source.service)
-        .map_err(|error| refused(error.to_string()))?;
-    let field = variant
-        .services()
-        .into_iter()
-        .flatten()
-        .find(|service| service.id() == source.service)
-        .and_then(|service| service.positive()?.fields())
-        .and_then(|fields| fields.iter().find(|field| field.id() == source.field))
-        .ok_or_else(|| PlanRefused::UnknownField {
-            document: hex(&source.document),
-            service: source.service,
-            field: source.field,
-        })?;
-    let kind = ExpectedKind::of_field(&field).map_err(|reason| {
-        refused(format!(
-            "a field a variant pattern could not compare: {reason}"
-        ))
-    })?;
-    if let Some(why) = kind.never_matches(&field, &rule.expected) {
-        return Err(refused(why.to_owned()));
-    }
-    let fixed = (field.length_kind() == LengthKind::Fixed && field.bit_length() >= 1)
-        .then(|| (field.kind(), field.bit_length()));
-    let text = matches!(
-        field.kind(),
-        DataKind::Ascii | DataKind::Utf8 | DataKind::Unicode2
-    );
-    Ok((request, kind, SourceType { text, fixed }))
-}
-
-/// Joins each field rule's source to the read of its document's definition (ADR-403): the source
-/// is a declaration of the request its service builds, in the link group that holds its document,
-/// flagged as no pattern's when none names it; one rule field per (read, group, request,
-/// component) holds the sources of its rules. `checks` gives each rule's request and kind, in the
-/// order of `rules`. Refused when the sources of one rule field read their value by different
-/// kinds.
-fn group_rule_fields(
-    rules: &[(String, FieldRule)],
-    checks: &[(Vec<u8>, ExpectedKind, SourceType)],
-    reads: &mut [EcuReadPlan],
-) -> Result<Vec<RuleFieldPlan>, PlanRefused> {
-    let mut fields: Vec<RuleFieldPlan> = Vec::new();
-    for ((_, rule), (request, kind, source_type)) in rules.iter().zip(checks) {
-        let source = rule.source;
-        // The document is in exactly one group of one read (`validate`, `group_ecu_reads`).
-        let Some((read, group)) = reads.iter().enumerate().find_map(|(read, planned)| {
-            let group = planned
-                .groups
-                .iter()
-                .position(|group| group.documents.contains(&source.document))?;
-            Some((read, group))
-        }) else {
-            continue;
-        };
-        let requests = &mut reads[read].groups[group].requests;
-        let at = requests
-            .iter()
-            .position(|known| known.request == *request)
-            .unwrap_or_else(|| {
-                requests.push(RequestPlan {
-                    request: request.clone(),
-                    declarations: Vec::new(),
-                });
-                requests.len() - 1
-            });
-        let declarations = &mut requests[at].declarations;
-        if !declarations
-            .iter()
-            .any(|d| d.document == source.document && d.service == source.service)
-        {
-            declarations.push(Declaration {
-                document: source.document,
-                service: source.service,
-                pattern: false,
-            });
-        }
-        let known = fields.iter().position(|f| {
-            f.read == read && f.group == group && f.request == at && f.component == rule.component
-        });
-        let field = match known {
-            Some(known) => &mut fields[known],
-            None => {
-                fields.push(RuleFieldPlan {
-                    read,
-                    group,
-                    request: at,
-                    component: rule.component,
-                    kind: *kind,
-                    types: Vec::new(),
-                    sources: Vec::new(),
-                });
-                fields.last_mut().expect("just pushed")
-            }
-        };
-        if field.kind != *kind {
-            return Err(PlanRefused::FieldSource {
-                document: hex(&source.document),
-                service: source.service,
-                field: source.field,
-                why: "sources of one component on one request decode to different kinds".to_owned(),
-            });
-        }
-        if !field
-            .types
-            .iter()
-            .all(|known| known.can_agree(*source_type))
-        {
-            return Err(PlanRefused::FieldSource {
-                document: hex(&source.document),
-                service: source.service,
-                field: source.field,
-                why: "sources of one component on one request cannot decode to one value (a text and bytes, or one data kind at two fixed lengths)"
-                    .to_owned(),
-            });
-        }
-        if !field.sources.contains(&source) {
-            field.sources.push(source);
-            field.types.push(*source_type);
-        }
-    }
-    Ok(fields)
-}
-
-/// The endpoint a declared link goes to.
-fn endpoint_of(link: &LinkConfig) -> EndpointKey {
-    EndpointKey {
-        bus: BusKey::of(link),
-        tx_id: link.tx_id,
-        rx_id: link.rx_id,
-    }
-}
-
-/// Groups the plan's definitions into ECU reads: per definition, in plan order, its documents in
-/// their listed order by endpoint, and within an endpoint by ComParams other than the timings;
-/// each group's link has the largest timings of its documents' links, and a request of equal
-/// bytes is one request of the group for every declaration that builds it (ADR-401). The
-/// documents whose link is refused form a read without an endpoint, a group each.
-fn group_ecu_reads(
-    plan: &IdentificationPlan,
-    requests: &[DocumentRequests],
-    links: &[DocumentLink],
-    refused_links: &[RefusedLink],
-) -> Vec<EcuReadPlan> {
-    let mut reads: Vec<EcuReadPlan> = Vec::new();
-    for definition in &plan.definitions {
-        for (at, hash) in definition.documents.iter().enumerate() {
-            // A document listed twice under one definition is read once.
-            if definition.documents[..at].contains(hash) {
-                continue;
-            }
-            let built = requests
-                .iter()
-                .find(|(known, _)| known == hash)
-                .map_or(&[][..], |(_, built)| built.as_slice());
-            let declared = links.iter().find(|l| l.document == *hash);
-            let refused = refused_links.iter().any(|r| r.document == *hash);
-            let endpoint = match (declared, refused) {
-                (Some(declared), _) => Some(endpoint_of(&declared.link)),
-                (None, true) => None,
-                // `check_plan` puts every document in one of the two.
-                (None, false) => continue,
-            };
-            let at = reads
-                .iter()
-                .position(|r| r.definition == definition.id && r.endpoint == endpoint)
-                .unwrap_or_else(|| {
-                    reads.push(EcuReadPlan {
-                        definition: definition.id.clone(),
-                        endpoint: endpoint.clone(),
-                        groups: Vec::new(),
-                    });
-                    reads.len() - 1
-                });
-            let groups = &mut reads[at].groups;
-            let non_timing = declared.map(|d| comparams(&d.link)).unwrap_or_default();
-            let known =
-                declared.and_then(|_| groups.iter().position(|g| g.non_timing == non_timing));
-            let group = match (known, declared) {
-                (Some(known), Some(declared)) => {
-                    let group = &mut groups[known];
-                    if let Some(link) = &mut group.link {
-                        raise_timings(link, &declared.link);
-                    }
-                    group
-                }
-                _ => {
-                    groups.push(LinkGroup {
-                        link: declared.map(|d| d.link.clone()),
-                        non_timing,
-                        documents: Vec::new(),
-                        requests: Vec::new(),
-                    });
-                    groups.last_mut().expect("just pushed")
-                }
-            };
-            if !group.documents.contains(hash) {
-                group.documents.push(*hash);
-            }
-            for (service, request) in built {
-                match group.requests.iter_mut().find(|r| r.request == *request) {
-                    Some(known) => known.declarations.push(Declaration {
-                        document: *hash,
-                        service: *service,
-                        pattern: true,
-                    }),
-                    None => group.requests.push(RequestPlan {
-                        request: request.clone(),
-                        declarations: vec![Declaration {
-                            document: *hash,
-                            service: *service,
-                            pattern: true,
-                        }],
-                    }),
-                }
-            }
-        }
-    }
-    reads
-}
-
-/// Groups the VIN sources into reads: sources on one endpoint with equal ComParams other than the
-/// timings and the same request share one read, whose link has the largest timings of theirs
-/// (ADR-399 item 1). The reads are in the order their first source comes in the plan. Sources of
-/// a document whose link is refused are grouped by document and request and never read.
-fn group_vin_reads(
-    sources: Vec<(Source, ServiceField)>,
-    links: &[DocumentLink],
-) -> Vec<VinReadPlan> {
-    let mut reads: Vec<VinReadPlan> = Vec::new();
-    for (source, field) in sources {
-        let declared = links.iter().find(|l| l.document == source.document);
-        let endpoint = declared.map(|d| EndpointKey {
-            bus: BusKey::of(&d.link),
-            tx_id: d.link.tx_id,
-            rx_id: d.link.rx_id,
-        });
-        let non_timing = declared.map(|d| comparams(&d.link)).unwrap_or_default();
-        let refused = declared.is_none().then_some(source.document);
-        let known = reads.iter_mut().find(|read| {
-            read.endpoint == endpoint
-                && read.non_timing == non_timing
-                && read.refused == refused
-                && read.request == field.request
-        });
-        match (known, declared) {
-            (Some(read), Some(declared)) => {
-                if let Some(link) = &mut read.link {
-                    raise_timings(link, &declared.link);
-                }
-                read.declarations.push((source, field));
-            }
-            (Some(read), None) => read.declarations.push((source, field)),
-            (None, _) => reads.push(VinReadPlan {
-                endpoint,
-                link: declared.map(|d| d.link.clone()),
-                non_timing,
-                refused,
-                request: field.request.clone(),
-                declarations: vec![(source, field)],
-            }),
-        }
-    }
-    reads
-}
-
-/// Whether the request of declared service `service` is in its layer's read-only set
-/// (ADR-327 item 1). A variant whose protocols name no layer the agent has a list for judges
-/// nothing read-only, as [`ApplicationLayer::of_job`] does.
-fn check_read_only(
-    hash: &Sha256,
-    variant: &EcuVariant<'_>,
-    service: u32,
-) -> Result<(), PlanRefused> {
-    let allowed = ApplicationLayer::of_job(Some(variant))
-        .zip(declared_sid(variant, service))
-        .is_some_and(|(layer, sid)| layer.read_only_services().contains(&sid));
-    allowed
-        .then_some(())
-        .ok_or_else(|| PlanRefused::NotReadOnly {
-            document: hex(hash),
-            service,
-        })
-}
-
-/// The timing ComParams that `LinkConfig` keeps in its params (the three it models as fields,
-/// `CP_P2Max`, `CP_P2Star` and `CP_RC78CompletionTimeout`, are timings too). This is the
-/// agent's own list of the timings the repository deals with (ADR-395 item 6); a name that is
-/// not on it counts as a non-timing ComParam, which the links of a group must agree on.
-const TIMING_PARAMS: [&str; 8] = [
-    "CP_P2Min",
-    "CP_P3Func",
-    "CP_As",
-    "CP_Ar",
-    "CP_Bs",
-    "CP_Br",
-    "CP_Cr",
-    "CP_Cs",
-];
-
-fn is_timing(name: &str) -> bool {
-    TIMING_PARAMS.iter().any(|t| t.eq_ignore_ascii_case(name))
-}
-
-/// A link's ComParams other than the timings, by lowercase name, in a fixed order.
-fn comparams(link: &LinkConfig) -> Vec<(String, u32)> {
-    let mut params: Vec<_> = link
-        .params
-        .iter()
-        .filter(|(name, _)| !is_timing(name))
-        .map(|(name, value)| (name.to_ascii_lowercase(), *value))
-        .collect();
-    params.sort();
-    params
 }
 
 /// What one VIN source gave (ADR-399 item 4).
@@ -1673,7 +1123,7 @@ impl CheckedPlan {
             functional_id,
         } in &self.links
         {
-            let bus = BusKey::of(link);
+            let bus = bus_of(link);
             let key = EndpointKey {
                 bus: bus.clone(),
                 tx_id: link.tx_id,
@@ -1886,7 +1336,7 @@ impl CheckedPlan {
         let first = self
             .links
             .iter()
-            .find(|l| BusKey::of(&l.link) == group.bus && l.functional_id == group.functional_id)
+            .find(|l| bus_of(&l.link) == group.bus && l.functional_id == group.functional_id)
             .expect("a presence group comes from a declared link");
         let mut link = first.link.clone();
         group.write_timings(&mut link);
@@ -1897,7 +1347,7 @@ impl CheckedPlan {
     /// order: the receive table of a presence link (ADR-395 item 6).
     fn bus_table(&self, bus: &BusKey) -> Vec<(u32, u32)> {
         let mut table: Vec<(u32, u32)> = Vec::new();
-        for link in self.links.iter().filter(|l| BusKey::of(&l.link) == *bus) {
+        for link in self.links.iter().filter(|l| bus_of(&l.link) == *bus) {
             let pair = (link.link.tx_id, link.link.rx_id);
             if !table.contains(&pair) {
                 table.push(pair);
@@ -2670,7 +2120,7 @@ enum VinReadEnd {
 fn vin_read<W: WorkerSource>(
     handle: &Handle,
     source: &Arc<Mutex<W>>,
-    read: &VinReadPlan,
+    read: &VinReadPlan<LinkConfig>,
     link: &LinkConfig,
     comm_log: &Option<crate::comm_log::CommLog>,
     limits: &JobLimits,
@@ -2874,7 +2324,7 @@ fn declaration_outcomes(
 fn ecu_read_group<W: WorkerSource>(
     handle: &Handle,
     source: &Arc<Mutex<W>>,
-    group: &LinkGroup,
+    group: &LinkGroup<LinkConfig>,
     link: &LinkConfig,
     documents: &[(Sha256, JobDocument)],
     comm_log: &Option<crate::comm_log::CommLog>,
@@ -2974,7 +2424,7 @@ fn facts_of(reads: &[EcuRead]) -> Vec<Fact> {
 
 /// Whether some group of the planned read has a request a variant pattern names: a read for a
 /// field rule's source alone is no identification request (ADR-327 item 3, ADR-403).
-fn has_request(read: &EcuReadPlan) -> bool {
+fn has_request(read: &EcuReadPlan<LinkConfig>) -> bool {
     read.groups.iter().any(|group| {
         group
             .requests
@@ -3846,12 +3296,13 @@ mod run_tests;
 pub(crate) mod tests {
     use diag_ir::IR_SCHEMA_VERSION;
     use diag_ir::declaration::{
-        ComParamT, CompuLinearT, CompuT, EcuDocumentT, EcuVariantT, FieldT, Placement, ProtocolT,
-        ServiceT, VariantPatternT, encode_ecu_document,
+        ComParamT, CompuLinearT, CompuT, DataKind, EcuDocumentT, EcuVariantT, FieldT, LengthKind,
+        Placement, ProtocolT, ServiceT, VariantPatternT, encode_ecu_document,
     };
     use diag_ir::plan::{
-        Candidate, Entry, PLAN_SCHEMA_VERSION, PlanDefinition, Selection as Chosen,
+        Candidate, Entry, PLAN_SCHEMA_VERSION, PlanDefinition, Selection as Chosen, Source,
     };
+    use diag_ir::plan_check::comparams;
 
     use super::*;
     use crate::document::tests::read_service;

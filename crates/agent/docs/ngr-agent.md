@@ -2977,7 +2977,7 @@ and reads the ECU definitions (`run_identification`, ADR-396, ADR-399, ADR-401).
   is not declared or not in the read-only set of the variant's layer (a variant with no protocol
   or layer judges nothing read-only), or a field the response lacks; a VIN rule's source that is
   not a 17-byte ASCII field ending a single-identifier read, as the ADR-345 table reads it
-  (`PlanRefused::VinSource`, through `inputs::vin_source_field`, which
+  (`PlanRefused::VinSource`, through `diag_ir::sources::vin_source_field`, which
   `ServiceSources::from_variant` uses for the VIN role too); one resource at two baud
   rates; a functional identifier wider than 11 bits or equal to a physical identifier of the bus;
   and declared links of one presence group (bus and functional identifier) that differ in a

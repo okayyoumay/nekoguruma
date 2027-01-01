@@ -18,6 +18,7 @@ use vci_service_interface::{
 
 use crate::host::{HostError, unary};
 use crate::oplog::LogSafe;
+use diag_ir::link::BUS_TYPE_DWCAN;
 use diag_ir::policy::{ApplicationLayer, Permission};
 
 /// The longest a classic ISO-TP message carries (a 12-bit length), the response the job-end
@@ -333,8 +334,6 @@ pub(crate) const INDICATION_COMPARAMS: [&str; 2] = ["CP_TransmitIndEnable", "CP_
 /// The ID GetObjectId gives a name the implementation does not know (`PDU_ID_UNDEF`, ISO
 /// 22900-2 (2022) 8.4.23).
 const PDU_ID_UNDEF: u32 = 0xFFFF_FFFE;
-/// The bus type of UDS on CAN: dual-wire high-speed CAN (ISO 22900-2 (2022) Annex B.1).
-pub const BUS_TYPE_DWCAN: &str = "ISO_11898_2_DWCAN";
 /// The DLC pins of dual-wire CAN and their pin types (ISO 22900-2 (2022) Annex B.2): CAN high
 /// on pin 6, CAN low on pin 14.
 pub const DWCAN_PINS: [(u32, &str); 2] = [(6, "HI"), (14, "LOW")];

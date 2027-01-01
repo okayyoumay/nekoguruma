@@ -2,6 +2,9 @@
 //! throwaway PostgreSQL and the real pinned RustFS (`NGR_TEST_RUSTFS_BIN`), which holds the
 //! documents the mark reads. Documents are stored through the server's own route.
 
+use std::collections::HashMap;
+use std::time::Duration;
+
 use diag_ir::declaration::{EcuDocumentT, EcuVariantT, ProtocolT, encode_ecu_document};
 use diag_ir::plan::{IdentificationPlan, PLAN_SCHEMA_VERSION, PlanDefinition, Selection};
 use diag_ir::{IR_SCHEMA_VERSION, Op, Program};
@@ -15,7 +18,7 @@ use crate::documents::{Operator, operator_at};
 use crate::job_read::{OTHER_TENANT, other_tenant};
 use crate::redeem::json as body_of;
 use crate::retention_settings::request;
-use crate::uploads::{Fx, With};
+use crate::uploads::{Fail, Fx, With};
 
 const PATH: &str = "/api/v1/offline-kit/documents";
 
@@ -42,10 +45,15 @@ fn reads() -> Program {
 /// A document of the variant `name` with `links` protocols, each UDS on CAN, whose procedure is
 /// `program`. A job has a link only when there is exactly one.
 fn document(name: &str, links: usize, program: Option<&Program>) -> Vec<u8> {
+    document_at(name, links, 500_000, program)
+}
+
+/// [`document`] at `baud_rate` bits per second.
+fn document_at(name: &str, links: usize, baud_rate: u32, program: Option<&Program>) -> Vec<u8> {
     let mut protocol = ProtocolT::default();
     protocol.short_name = Some("ISO15765".to_owned());
     protocol.application_layer = Some("UDS".to_owned());
-    protocol.baud_rate = 500_000;
+    protocol.baud_rate = baud_rate;
     protocol.tx_id = 0x7E0;
     protocol.rx_id = 0x7E8;
     let mut variant = EcuVariantT::default();
@@ -61,13 +69,21 @@ fn document(name: &str, links: usize, program: Option<&Program>) -> Vec<u8> {
 }
 
 fn plan(tag: &str, named: &[u8]) -> Vec<u8> {
+    plan_of(tag, &[named])
+}
+
+/// A plan with one definition that names the documents `named`.
+fn plan_of(tag: &str, named: &[&[u8]]) -> Vec<u8> {
     IdentificationPlan {
         schema_version: PLAN_SCHEMA_VERSION,
         selection: Selection::EveryEcu,
         candidates: Vec::new(),
         definitions: vec![PlanDefinition {
             id: format!("ecu-{tag}"),
-            documents: vec![Sha256::digest(named).into()],
+            documents: named
+                .iter()
+                .map(|bytes| Sha256::digest(bytes).into())
+                .collect(),
         }],
     }
     .encode()
@@ -356,15 +372,146 @@ async fn plans_marked_at_once_leave_one_marked() {
     for tag in ["a", "b", "c", "d"] {
         plans.push(lab.store_plan(tag, &named).await);
     }
+    // Only so many marks are checked at once, and a busy one is sent again.
+    let retried = async |plan: &str| {
+        loop {
+            let r = lab.mark(&lab.admin, plan).await;
+            if r.status != 503 {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
     let (a, b, c, d) = tokio::join!(
-        lab.mark(&lab.admin, &plans[0]),
-        lab.mark(&lab.admin, &plans[1]),
-        lab.mark(&lab.admin, &plans[2]),
-        lab.mark(&lab.admin, &plans[3]),
+        retried(&plans[0]),
+        retried(&plans[1]),
+        retried(&plans[2]),
+        retried(&plans[3]),
     );
     for r in [a, b, c, d] {
         assert_eq!(r.status, 200, "{} {}", r.head, r.body);
     }
-    assert_eq!(lab.listed(&lab.admin).await.as_array().unwrap().len(), 1);
+    let listed = lab.listed(&lab.admin).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    // The four changes form one chain: each names the plan it replaced, from none to the one
+    // still marked.
+    let audits = lab.audits().await;
+    let audits = audits.as_array().unwrap();
+    assert_eq!(audits.len(), 4, "{audits:?}");
+    let replaced_by: HashMap<Option<&str>, &str> = audits
+        .iter()
+        .map(|row| {
+            assert_eq!(row[0], "offlineKitDocumentMarked", "{row}");
+            let detail = &row[3];
+            (
+                detail["replaced"].as_str(),
+                detail["digest"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let mut chain = Vec::new();
+    let mut last = None;
+    while let Some(next) = replaced_by.get(&last) {
+        chain.push(*next);
+        last = Some(*next);
+    }
+    assert_eq!(chain.len(), 4, "{audits:?}");
+    assert_eq!(listed[0]["sha256"], chain[3]);
+    assert!(plans.iter().all(|plan| chain.contains(&plan.as_str())));
+    lab.fx.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_an_agent_would_refuse_is_not_marked() {
+    let lab = Lab::new().await;
+    let fast = document("Fast", 1, Some(&reads()));
+    let slow = document_at("Slow", 1, 250_000, Some(&reads()));
+    for bytes in [fast.as_slice(), slow.as_slice()] {
+        lab.store(bytes).await;
+    }
+    // One resource at two baud rates: refused whole.
+    let name = lab
+        .store_as(
+            &lab.worker,
+            &plan_of("two-rates", &[&fast, &slow]),
+            "?kind=identificationPlan",
+        )
+        .await;
+    let r = lab.mark(&lab.admin, &name).await;
+    assert_eq!(r.status, 422, "{} {}", r.head, r.body);
+    let problem = body_of(&r);
+    assert_eq!(problem["code"], "OFFLINE_KIT_DOCUMENT_REFUSED");
+    let detail = problem["detail"].as_str().unwrap();
+    assert!(detail.contains("two baud rates"), "{detail}");
+    assert!(detail.contains(&document_name(&slow)), "{detail}");
+    assert_eq!(lab.marked().await, "");
+    assert_eq!(lab.audits().await, json!([]));
+    lab.fx.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mark_that_cannot_read_the_document_says_why_and_marks_nothing() {
+    let lab = Lab::new().await;
+    let named = document("Reader", 1, Some(&reads()));
+    let name = lab.store(&named).await;
+    let plan = lab.store_plan("a", &named).await;
+    for target in [&name, &plan] {
+        lab.fx.wrap.fail_get(Some(Fail::Io));
+        assert_eq!(lab.mark(&lab.admin, target).await.status, 503);
+        lab.fx.wrap.fail_get(Some(Fail::NotFound));
+        assert_eq!(lab.mark(&lab.admin, target).await.status, 500);
+        lab.fx.wrap.fail_get(None);
+        lab.fx.wrap.serve_get(Some(b"other bytes".to_vec()));
+        assert_eq!(lab.mark(&lab.admin, target).await.status, 500);
+        lab.fx.wrap.serve_get(None);
+    }
+    assert_eq!(lab.marked().await, "");
+    assert_eq!(lab.audits().await, json!([]));
+    lab.fx.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn marking_a_marked_document_does_not_read_it_again() {
+    let lab = Lab::new().await;
+    let name = lab.store(&document("Reader", 1, Some(&reads()))).await;
+    assert_eq!(lab.mark(&lab.admin, &name).await.status, 200);
+    lab.fx.wrap.fail_get(Some(Fail::NotFound));
+    let r = lab.mark(&lab.admin, &name).await;
+    assert_eq!(r.status, 200, "{} {}", r.head, r.body);
+    lab.fx.wrap.fail_get(None);
+    lab.fx.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mark_past_the_checks_that_run_at_once_is_told_to_retry() {
+    let lab = Lab::new().await;
+    let mut names = Vec::new();
+    for variant in ["a", "b", "c"] {
+        names.push(lab.store(&document(variant, 1, Some(&reads()))).await);
+    }
+    let hold = lab.fx.wrap.hold_gets();
+    let (first, (second, third)) = tokio::join!(lab.mark(&lab.admin, &names[0]), async {
+        hold.entered().await;
+        tokio::join!(lab.mark(&lab.admin, &names[1]), async {
+            hold.entered().await;
+            let third = lab.mark(&lab.admin, &names[2]).await;
+            hold.release();
+            third
+        })
+    });
+    assert_eq!(third.status, 503, "{} {}", third.head, third.body);
+    assert!(
+        third.head.to_ascii_lowercase().contains("retry-after: 5"),
+        "{}",
+        third.head
+    );
+    for r in [first, second] {
+        assert_eq!(r.status, 200, "{} {}", r.head, r.body);
+    }
+    assert_eq!(
+        lab.mark(&lab.admin, &names[2]).await.status,
+        200,
+        "a finished check frees its slot"
+    );
     lab.fx.finish().await;
 }

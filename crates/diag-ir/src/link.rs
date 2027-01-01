@@ -18,6 +18,8 @@ pub const PROTOCOL_UDS_ON_CAN: &str = "ISO_14229_3_on_ISO_15765_2";
 /// name the CSV tables use, or the ISO 22900-2 (2022) short name the link names its resource by
 /// (Annex B.1, ADR-319).
 pub const UDS_ON_CAN_NAMES: [&str; 2] = ["ISO15765", PROTOCOL_UDS_ON_CAN];
+/// The bus type of UDS on CAN: dual-wire high-speed CAN (ISO 22900-2 (2022) Annex B.1).
+pub const BUS_TYPE_DWCAN: &str = "ISO_11898_2_DWCAN";
 /// The application layer a link carries.
 pub const UDS_LAYER: &str = "UDS";
 /// 11-bit IDs only: a 29-bit ID needs `CP_CanPhysReqFormat` / `CP_CanRespUSDTFormat`, which

@@ -1,7 +1,7 @@
 //! The fields that identity and precondition sources name (`docs/csv-tables.md` 4.13, 4.14,
 //! ADR-336 item 1): the part of the field stage (ADR-298) that follows the references
 //! `resolve.rs` checked. A source reads a field of a generated DID read the way the agent's
-//! source table does (`crates/agent/src/inputs.rs`): the DID's only response field, so that it is
+//! source table does (`crates/diag-ir/src/sources.rs`): the DID's only response field, so that it is
 //! the whole data record after the echoed identifier, as an unsigned big-endian integer or
 //! ASCII text.
 

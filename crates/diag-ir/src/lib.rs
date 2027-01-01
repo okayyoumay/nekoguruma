@@ -9,6 +9,11 @@
 //! - [`link`]: the rules a declared link must meet, applied by both the agent and the CSV
 //!   conversion (8.2.4, ADR-406).
 //! - [`plan`]: the identification plan an identification job carries (8.8.2, ADR-395).
+//! - [`plan_check`]: what a plan must satisfy before any link opens, and the reads it resolves
+//!   to (8.8.2, ADR-612).
+//! - [`policy`]: what a run may send, applied by the agent and by the server's offline-kit marks
+//!   (8.11, ADR-612).
+//! - [`sources`]: which services read the values a restart and a VIN check compare (ADR-345).
 //! - Procedure part: custom bytecode VM. The entire execution state must be serializable (8.2.3).
 
 // The FlatBuffers bindings of the declaration part name `alloc::` paths (`declaration`).
@@ -23,11 +28,12 @@ pub mod hmi;
 pub mod identify;
 pub mod link;
 pub mod plan;
+pub mod plan_check;
 pub mod policy;
 mod recovery;
+pub mod sources;
 
 pub use recovery::*;
-pub mod sources;
 use serde::{Deserialize, Serialize};
 
 use crate::declaration::{EcuVariant, Shape};

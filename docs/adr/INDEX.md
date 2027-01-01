@@ -598,6 +598,7 @@ Architecture decision records for Nekoguruma. ADR-001 to ADR-226 cover the worke
 | [ADR-606](ADR-606-a-restart-of-a-job-holding-controls-runs-only-their-cleanup-and-ends-by-the-journals-verdict.md) | A Restart of a Job Holding Controls Runs Only Their Cleanup and Ends by the Journal's Verdict | Accepted | design 5.5, 5.6, 8.2.5; `crates/agent`; refines ADR-605, revises ADR-576 |
 | [ADR-607](ADR-607-the-journal-records-each-pass-through-a-non-interruptible-section.md) | The Journal Records Each Pass Through a Non-Interruptible Section | Accepted (the Consequence that a run that began is not judged by the records amended by ADR-608) | design 5.6, 8.2.5; `crates/agent`; amends ADR-568, ADR-592, ADR-244, ADR-335, ADR-337, ADR-513 and ADR-605 |
 | [ADR-608](ADR-608-a-live-run-with-an-open-section-pass-ends-on-site-when-cancelled-or-failing.md) | A Live Run With an Open Section Pass Ends On Site When Cancelled or Failing | Accepted | design 5.6, 8.2.5; `crates/agent`; amends ADR-475, ADR-569, ADR-576, ADR-605 and ADR-607 |
+| [ADR-611](ADR-611-ci-changes-aim-at-a-shorter-pull-request-wait.md) | CI Changes Aim at a Shorter Pull-Request Wait | Accepted | `.github/instructions/ci.instructions.md` |
 
 ## Status Legend
 
@@ -1045,6 +1046,7 @@ the predecessor repository these ADRs came from.
 - ADR-572 (Decision items 3 and 4 extended by ADR-575; Decision items 1 and 4 extended by ADR-582; Decision items 1 and 4 extended by ADR-595)
 - ADR-575 (Decision item 3 extended by ADR-582; Decision item 3 extended by ADR-595)
 - ADR-577
+- ADR-611
 
 ### Timestamps / Clock
 - ADR-057 (amended by ADR-102)

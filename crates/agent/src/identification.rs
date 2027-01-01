@@ -214,8 +214,10 @@ impl From<PlanCheckRefusal> for PlanRefused {
 }
 
 impl PlanLink for LinkConfig {
-    fn of_variant(variant: &EcuVariant<'_>) -> Result<Self, String> {
-        LinkConfig::declared(variant).map_err(|error| error.to_string())
+    type Error = HostError;
+
+    fn of_variant(variant: &EcuVariant<'_>) -> Result<Self, HostError> {
+        LinkConfig::declared(variant)
     }
 
     fn endpoint(&self) -> EndpointKey {

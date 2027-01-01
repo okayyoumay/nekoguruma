@@ -8,15 +8,17 @@ use serde::Serialize;
 use crate::declaration::{DataKind, EcuVariant, LengthKind};
 use crate::decode::ExpectedKind;
 use crate::identify::{IdentifyError, identification_request_of, identification_requests};
-use crate::link::{self, BUS_TYPE_DWCAN, DeclaredLink, PROTOCOL_UDS_ON_CAN};
+use crate::link::{self, BUS_TYPE_DWCAN, DeclaredLink, LinkRefusal, PROTOCOL_UDS_ON_CAN};
 use crate::plan::{Component, FieldRule, IdentificationPlan, Sha256, Source, hex};
 use crate::policy::{ApplicationLayer, declared_sid};
 use crate::sources::{ServiceField, ServiceSources, vin_source_field};
 
 /// The link of a plan's document, as the checks and the grouping of its reads need it.
 pub trait PlanLink: Clone + Sized {
+    /// Why a variant declares no link that a job can open.
+    type Error: std::error::Error + Send + Sync + 'static;
     /// The link `variant` declares, or why it declares none that a job can open.
-    fn of_variant(variant: &EcuVariant<'_>) -> Result<Self, String>;
+    fn of_variant(variant: &EcuVariant<'_>) -> Result<Self, Self::Error>;
     /// The bus and the identifiers of the link.
     fn endpoint(&self) -> EndpointKey;
     /// The further ComParams the link sets, by name.
@@ -26,8 +28,10 @@ pub trait PlanLink: Clone + Sized {
 }
 
 impl PlanLink for DeclaredLink {
-    fn of_variant(variant: &EcuVariant<'_>) -> Result<Self, String> {
-        link::of_variant(variant).map_err(|refusal| refusal.to_string())
+    type Error = LinkRefusal;
+
+    fn of_variant(variant: &EcuVariant<'_>) -> Result<Self, LinkRefusal> {
+        link::of_variant(variant)
     }
 
     fn endpoint(&self) -> EndpointKey {
@@ -426,7 +430,7 @@ pub fn check_plan<L: PlanLink>(
                     functional_id,
                 });
             }
-            Err(reason) => refused_links.push((*hash, reason)),
+            Err(error) => refused_links.push((*hash, error.to_string())),
         }
     }
     for link in links.iter().filter(|link| link.functional_id != 0) {

@@ -28,12 +28,12 @@ use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::http::header::{self, HeaderValue};
 use axum::response::{IntoResponse, Response};
-use diag_ir::Program;
-use diag_ir::declaration::{EcuVariant, load_ecu_document};
+use diag_ir::declaration::{EcuVariant, LoadError, load_ecu_document};
 use diag_ir::link::DeclaredLink;
-use diag_ir::plan::{IdentificationPlan, Sha256, hex};
-use diag_ir::plan_check::check_plan;
-use diag_ir::policy::check_kit_procedure;
+use diag_ir::plan::{IdentificationPlan, PlanError, Sha256, hex};
+use diag_ir::plan_check::{PlanCheckRefusal, check_plan};
+use diag_ir::policy::{KitProcedureRefusal, check_kit_procedure};
+use diag_ir::{ProcedureDecodeError, Program};
 use serde::Serialize;
 use serde_json::json;
 use sqlx::PgPool;
@@ -228,7 +228,7 @@ impl Inner {
         match done {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(Unfit::Damaged(why))) => Err(self.damaged(why)),
-            Ok(Err(Unfit::Refused(why))) => Err(self.refused_document(operator, why)),
+            Ok(Err(Unfit::Refused(why))) => Err(self.refused_document(operator, why.to_string())),
             Err(error) => Err(self.damaged(&error.to_string())),
         }
     }
@@ -262,7 +262,7 @@ impl Inner {
         let bytes = self.stored_bytes(key).await?;
         self.blocking(operator, slot, move || {
             recorded(&bytes, &digest)?;
-            judge_document(&bytes).map_err(Unfit::Refused)
+            judge_document(&bytes).map_err(|error| Unfit::Refused(Refusal::Document(error)))
         })
         .await
     }
@@ -280,7 +280,7 @@ impl Inner {
             .blocking(operator, slot, move || {
                 recorded(&bytes, &digest)?;
                 IdentificationPlan::decode(&bytes)
-                    .map_err(|error| Unfit::Refused(format!("not an identification plan: {error}")))
+                    .map_err(|error| Unfit::Refused(Refusal::Plan(PlanRefusal::Decode(error))))
             })
             .await?;
         let named = plan.document_hashes();
@@ -305,11 +305,40 @@ impl Inner {
 type Slot = Arc<OwnedSemaphorePermit>;
 
 /// Why a check does not pass.
+#[derive(Debug, thiserror::Error)]
 enum Unfit {
     /// A stored object is not the one its row names.
+    #[error("{0}")]
     Damaged(&'static str),
-    /// A kit cannot carry it: why, as the answer names it.
-    Refused(String),
+    /// A kit cannot carry it; the cause's text is what the answer names.
+    #[error("{0}")]
+    Refused(#[source] Refusal),
+}
+
+/// Why a kit cannot carry a document or a plan.
+#[derive(Debug, thiserror::Error)]
+enum Refusal {
+    #[error("{0}")]
+    Document(#[source] DocumentRefusal),
+    #[error("{0}")]
+    Plan(#[source] PlanRefusal),
+}
+
+/// Why an identification plan cannot be marked.
+#[derive(Debug, thiserror::Error)]
+enum PlanRefusal {
+    #[error("not an identification plan: {0}")]
+    Decode(#[source] PlanError),
+    #[error("document {document} does not load: {source}")]
+    Load {
+        document: String,
+        #[source]
+        source: LoadError,
+    },
+    #[error("document {document} does not load: it has no variant")]
+    NoVariant { document: String },
+    #[error("{0}")]
+    Check(#[source] PlanCheckRefusal),
 }
 
 fn recorded(bytes: &[u8], digest: &Sha256) -> Result<(), Unfit> {
@@ -318,26 +347,46 @@ fn recorded(bytes: &[u8], digest: &Sha256) -> Result<(), Unfit> {
         .ok_or(Unfit::Damaged("the SHA-256 differs"))
 }
 
-/// Why an ECU document cannot be marked, as the answer names it: the variant, when the document
-/// loads, and the reason.
-fn judge_document(bytes: &[u8]) -> Result<(), String> {
-    let document =
-        load_ecu_document(bytes).map_err(|error| format!("the document does not load: {error}"))?;
-    let variant = document
-        .variant()
-        .ok_or("the document does not load: it has no variant")?;
-    let refused = |why: String| {
-        format!(
-            "variant {}: {why}",
-            variant.short_name().unwrap_or_default()
-        )
-    };
+/// Why an ECU document cannot be marked; its text is what the answer names.
+#[derive(Debug, thiserror::Error)]
+enum DocumentRefusal {
+    #[error("the document does not load: {0}")]
+    Load(#[source] LoadError),
+    #[error("the document does not load: it has no variant")]
+    NoVariant,
+    #[error("variant {variant}: the document carries no procedure")]
+    NoProcedure { variant: String },
+    #[error("variant {variant}: the procedure is not an IR program: {source}")]
+    Program {
+        variant: String,
+        #[source]
+        source: ProcedureDecodeError,
+    },
+    #[error("variant {variant}: {source}")]
+    Kit {
+        variant: String,
+        #[source]
+        source: KitProcedureRefusal,
+    },
+}
+
+/// Judges the bytes of an ECU document as the agent judges a procedure of a kit.
+fn judge_document(bytes: &[u8]) -> Result<(), DocumentRefusal> {
+    let document = load_ecu_document(bytes).map_err(DocumentRefusal::Load)?;
+    let variant = document.variant().ok_or(DocumentRefusal::NoVariant)?;
+    let name = || variant.short_name().unwrap_or_default().to_owned();
     let procedure = document
         .procedure()
-        .ok_or_else(|| refused("the document carries no procedure".to_owned()))?;
-    let program = Program::from_procedure(procedure.bytes())
-        .map_err(|error| refused(format!("the procedure is not an IR program: {error}")))?;
-    check_kit_procedure(&program, &variant).map_err(|error| refused(error.to_string()))
+        .ok_or_else(|| DocumentRefusal::NoProcedure { variant: name() })?;
+    let program =
+        Program::from_procedure(procedure.bytes()).map_err(|source| DocumentRefusal::Program {
+            variant: name(),
+            source,
+        })?;
+    check_kit_procedure(&program, &variant).map_err(|source| DocumentRefusal::Kit {
+        variant: name(),
+        source,
+    })
 }
 
 /// Judges `plan` with the bytes of every document it names, each under its hash, as a job's
@@ -346,17 +395,25 @@ fn judge_plan(plan: &IdentificationPlan, documents: &[(Sha256, Vec<u8>)]) -> Res
     let mut variants: Vec<(Sha256, EcuVariant<'_>)> = Vec::with_capacity(documents.len());
     for (hash, bytes) in documents {
         recorded(bytes, hash)?;
-        let unloadable =
-            |why: &str| Unfit::Refused(format!("document {} does not load: {why}", hex(hash)));
+        let refused = |refusal| Unfit::Refused(Refusal::Plan(refusal));
         let variant = load_ecu_document(bytes)
-            .map_err(|error| unloadable(&error.to_string()))?
+            .map_err(|source| {
+                refused(PlanRefusal::Load {
+                    document: hex(hash),
+                    source,
+                })
+            })?
             .variant()
-            .ok_or_else(|| unloadable("it has no variant"))?;
+            .ok_or_else(|| {
+                refused(PlanRefusal::NoVariant {
+                    document: hex(hash),
+                })
+            })?;
         variants.push((*hash, variant));
     }
     check_plan::<DeclaredLink>(plan, &variants)
         .map(drop)
-        .map_err(|error| Unfit::Refused(error.to_string()))
+        .map_err(|error| Unfit::Refused(Refusal::Plan(PlanRefusal::Check(error))))
 }
 
 /// The storage keys of the tenant's documents among `digests`, by digest.

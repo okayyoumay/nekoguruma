@@ -185,7 +185,7 @@ pub fn wide_identifier(which: Identifier, id: u32) -> Option<LinkRefusal> {
 }
 
 /// Why a protocol cannot be the link of a job.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LinkRefusal {
     NoProtocol,
     SeveralProtocols,

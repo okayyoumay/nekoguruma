@@ -214,6 +214,9 @@ impl KitRefusal {
                     Unavailable::Plan(PlanSourceError::NotFound(_)) => {
                         format!("{cause}: not found")
                     }
+                    Unavailable::Plan(PlanSourceError::Unreadable { source, .. }) => {
+                        format!("{cause}: {:?}", source.kind())
+                    }
                     Unavailable::HashMismatch => cause.to_string(),
                 };
                 (Some(text), None)
@@ -437,17 +440,17 @@ pub(crate) mod tests {
     }
 
     /// The bytes of a document on UDS whose procedure is `procedure`.
-    pub(super) fn document(procedure: Option<&Program>) -> Vec<u8> {
+    pub(crate) fn document(procedure: Option<&Program>) -> Vec<u8> {
         let mut protocol = crate::document::tests::uds_on_can();
         protocol.negative_shape = Some(Box::new(crate::send_receive::tests::uds_shape()));
         crate::send_receive::tests::document_bytes(vec![protocol], procedure)
     }
 
-    pub(super) fn read_program() -> Program {
+    pub(crate) fn read_program() -> Program {
         program(vec![Op::PushBytes(0), Op::ServiceRequest { service: 0x22 }])
     }
 
-    pub(super) fn kit(document_hashes: Vec<[u8; 32]>) -> OfflineKit {
+    pub(crate) fn kit(document_hashes: Vec<[u8; 32]>) -> OfflineKit {
         let mut document_hashes = document_hashes;
         document_hashes.sort_unstable();
         OfflineKit {
@@ -463,7 +466,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(super) fn sealed(key: &SigningKey, kit: &OfflineKit) -> Vec<u8> {
+    pub(crate) fn sealed(key: &SigningKey, kit: &OfflineKit) -> Vec<u8> {
         envelope::seal(key, &kit.encode().unwrap()).unwrap()
     }
 
@@ -934,5 +937,24 @@ pub(crate) mod tests {
         {
             assert!(!text.contains(forbidden), "{forbidden} in {text}");
         }
+    }
+
+    #[test]
+    fn a_plan_the_cache_cannot_read_is_logged_apart_from_a_missing_one() {
+        let hash = "ab".repeat(32);
+        let missing = KitRefusal::DocumentUnavailable(Unavailable::Plan(
+            PlanSourceError::NotFound(hash.clone()),
+        ));
+        let unreadable =
+            KitRefusal::DocumentUnavailable(Unavailable::Plan(PlanSourceError::Unreadable {
+                hash,
+                source: io::Error::from(io::ErrorKind::PermissionDenied),
+            }));
+        assert_eq!(missing.code(), unreadable.code());
+        let (missing, _) = missing.log_cause();
+        let (unreadable, _) = unreadable.log_cause();
+        let unreadable = unreadable.expect("an unreadable plan logs its cause");
+        assert!(unreadable.contains("PermissionDenied"), "{unreadable}");
+        assert_ne!(missing.as_deref(), Some(unreadable.as_str()));
     }
 }

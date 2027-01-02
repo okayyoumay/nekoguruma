@@ -89,11 +89,12 @@ use crate::identity::{AgentKey, IdentityError, agent_key};
 use crate::intake;
 use crate::journal::{JobKey, dir_source};
 use crate::log_upload::LogUploader;
-use crate::offline_kit::receive::NoOfflineKits;
+use crate::offline_kit::receive::Receiver;
+use crate::offline_kit::store::{KitStore, StoreError as KitStoreError};
 use crate::on_site_decisions::{DecisionFileError, OnSiteDecisions};
 use crate::outbox::{Outbox, OutboxError};
 use crate::outcome_record::{OutcomeRecord, RecordError as OutcomeError};
-use crate::received_jobs::{LedgerError, ReceivedJobs};
+use crate::received_jobs::{HeldJob, LedgerError, ReceivedJobs};
 use crate::registration::origin::ServerOrigin;
 use crate::registration::record::{Record, RecordError};
 use crate::resume_attempts::{AttemptError, ResumeAttempts};
@@ -397,6 +398,33 @@ fn object_store_error(error: &StoreError) -> ConnectError {
     }
 }
 
+/// The server's instruction key, which the record holds.
+fn instruction_key(record: &Record) -> Result<PublicKey, ControlError> {
+    PublicKey::from_spki_pem(&record.instruction_key_pem).map_err(|source| {
+        ControlError::Record(RecordError::Unparsed {
+            field: "instruction_key_pem",
+            source: Box::new(source),
+        })
+    })
+}
+
+/// The exit and the text of an error that ends the open of the offline kit store.
+fn kit_store_error(error: &KitStoreError) -> ConnectError {
+    let chain = crate::oplog::error_chain(error);
+    store_error(
+        "offline kit store",
+        match error {
+            KitStoreError::Corrupt(..) => StoreFault::Corrupt,
+            KitStoreError::BadAgentId | KitStoreError::ForeignMark => StoreFault::BadAgentId,
+            KitStoreError::InUse => StoreFault::InUse,
+            KitStoreError::Io(_)
+            | KitStoreError::State(_)
+            | KitStoreError::Unopenable { .. }
+            | KitStoreError::Mark(_) => StoreFault::Other(&chain),
+        },
+    )
+}
+
 /// The exit and the text of a key error that ends the load, as `register` reports it. The retried
 /// errors ([`IdentityError::retry_class`]) never get here.
 fn identity_error(error: &IdentityError) -> ConnectError {
@@ -557,6 +585,15 @@ async fn run_session<S: WorkerSupply>(
         .map_err(|error| upload_ledger_error(&error))?;
     let uploads = SharedLedger::new(uploads);
     let objects = ObjectStore::open(mode).map_err(|error| object_store_error(&error))?;
+    let kits = KitStore::open(
+        mode,
+        &opened.record().agent_id,
+        instruction_key(opened.record()).map_err(|error| control_error(&error))?,
+        marks.clone(),
+        Arc::new(SystemClock),
+    )
+    .map_err(|error| kit_store_error(&error))?;
+    let kits = Arc::new(kits);
     let vcis = vcis()?;
     let capabilities = match fixed_report {
         Some(report) => Reporter::fixed(Some(report)),
@@ -566,77 +603,133 @@ async fn run_session<S: WorkerSupply>(
             capabilities::REBUILD_PERIOD,
         ),
     };
-    let log_uploads = LogUploader::new(mode, ledger.clone(), uploads.clone());
-    let intake_uploads = uploads.clone();
-    let (intake_outbox, intake_marks) = (outbox.clone(), marks.clone());
-    let intake_ledger = ledger.clone();
-    let session_outcomes = outcomes.clone();
+    let parts = SessionParts {
+        mode,
+        held,
+        ledger,
+        attempts,
+        decisions,
+        outbox,
+        marks,
+        uploads: uploads.clone(),
+        outcomes,
+        objects,
+        kits,
+        vcis,
+        workers,
+        capabilities,
+        listener_port,
+    };
     run_opened(
         opened,
         move || agent_key(mode),
         move |record, key| uploader::start(record, key, uploads),
-        |opened, key| {
-            let fetcher = Fetcher::new(opened.record(), key, objects)?;
-            let record = opened.record();
-            let trust = intake::Trust {
-                instruction_key: PublicKey::from_spki_pem(&record.instruction_key_pem).map_err(
-                    |source| {
-                        ControlError::Record(RecordError::Unparsed {
-                            field: "instruction_key_pem",
-                            source: Box::new(source),
-                        })
-                    },
-                )?,
-                agent_id: record.agent_id.clone(),
-                owner_id: record.owner_id.clone(),
-                preset: record.preset.clone(),
-            };
-            let (job_intake, intake_handle) = intake::start(intake::Parts {
-                resume: intake::Resume {
-                    held,
-                    ledger: intake_ledger,
-                    attempts,
-                    decisions,
-                    trust: Arc::new(trust),
-                },
-                objects: Arc::new(fetcher),
-                vcis,
-                workers,
-                mode,
-                journal_dir: dir_source(mode),
-                outbox: intake_outbox,
-                uploads: intake_uploads,
-                marks: intake_marks,
-                clock: Arc::new(SystemClock),
-                outcomes,
-            });
-            // Independent of the session: it opens while a job waits, connected or not (ADR-579).
-            if let Some(port) = listener_port {
-                job_intake.listen_for_decisions(port, opened.record().server_origin.clone());
-            }
-            let session = opened.start(
-                key,
-                Collaborators {
-                    intake: job_intake,
-                    outbox,
-                    marks,
-                    clock: Arc::new(SystemClock),
-                    ledger,
-                    outcomes: session_outcomes,
-                    log_uploads: Arc::new(log_uploads),
-                    offline_kits: Arc::new(NoOfflineKits),
-                    capabilities,
-                },
-            )?;
-            Ok(Started {
-                session,
-                intake: Some(intake_handle),
-            })
-        },
+        |opened, key| start_session_and_intake(opened, key, parts),
         STOP_BOUND,
         stop,
     )
     .await
+}
+
+/// What the job intake and the control session are built over.
+struct SessionParts<S> {
+    mode: OperatingMode,
+    held: Vec<HeldJob>,
+    ledger: ReceivedJobs,
+    attempts: ResumeAttempts,
+    decisions: OnSiteDecisions,
+    outbox: SharedOutbox,
+    marks: IssueMark,
+    uploads: SharedLedger,
+    outcomes: OutcomeRecord,
+    objects: ObjectStore,
+    kits: Arc<KitStore>,
+    vcis: Arc<dyn VciLookup + Send + Sync>,
+    workers: Arc<S>,
+    capabilities: Reporter,
+    listener_port: Option<u16>,
+}
+
+/// Starts the job intake and the control session of the opened registration with its key: one
+/// [`Fetcher`] serves the intake's jobs and the [`Receiver`] of offline kits.
+fn start_session_and_intake<S: WorkerSupply>(
+    opened: control::Opened,
+    key: &AgentKey,
+    parts: SessionParts<S>,
+) -> Result<Started, ControlError> {
+    let SessionParts {
+        mode,
+        held,
+        ledger,
+        attempts,
+        decisions,
+        outbox,
+        marks,
+        uploads,
+        outcomes,
+        objects,
+        kits,
+        vcis,
+        workers,
+        capabilities,
+        listener_port,
+    } = parts;
+    let log_uploads = LogUploader::new(mode, ledger.clone(), uploads.clone());
+    let fetcher = Arc::new(Fetcher::new(opened.record(), key, objects)?);
+    let record = opened.record();
+    let trust = intake::Trust {
+        instruction_key: instruction_key(record)?,
+        agent_id: record.agent_id.clone(),
+        owner_id: record.owner_id.clone(),
+        preset: record.preset.clone(),
+    };
+    let (job_intake, intake_handle) = intake::start(intake::Parts {
+        resume: intake::Resume {
+            held,
+            ledger: ledger.clone(),
+            attempts,
+            decisions,
+            trust: Arc::new(trust),
+        },
+        objects: Arc::<Fetcher>::clone(&fetcher),
+        vcis,
+        workers,
+        mode,
+        journal_dir: dir_source(mode),
+        outbox: outbox.clone(),
+        uploads,
+        marks: marks.clone(),
+        clock: Arc::new(SystemClock),
+        outcomes: outcomes.clone(),
+    });
+    // Independent of the session: it opens while a job waits, connected or not (ADR-579).
+    if let Some(port) = listener_port {
+        job_intake.listen_for_decisions(port, opened.record().server_origin.clone());
+    }
+    let receiver = Receiver {
+        owner_id: opened.record().owner_id.clone(),
+        preset: opened.record().preset.clone(),
+        store: kits,
+        fetcher,
+    };
+    let session = opened.start(
+        key,
+        Collaborators {
+            intake: job_intake,
+            outbox,
+            marks,
+            clock: Arc::new(SystemClock),
+            ledger,
+            outcomes,
+            log_uploads: Arc::new(log_uploads),
+            offline_kits: Arc::new(receiver),
+            capabilities,
+        },
+    )?;
+    Ok(Started {
+        session,
+        intake: Some(intake_handle),
+    })
 }
 
 /// What the session's start gives back: the session, and the job intake that serves what the

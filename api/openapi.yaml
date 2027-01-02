@@ -1645,14 +1645,19 @@ paths:
   /v1/agent/downloads:
     post:
       tags: [agents]
-      summary: Get a presigned GET URL for a job's IR document, artifact or plan (14.3, ADR-497, ADR-600)
+      summary: Get a presigned GET URL for a job's or offline kit's object (14.3, ADR-497, ADR-600, ADR-615)
       description: |
-        The body names `jobId` (a canonical UUID), `generation` (the job's ownership generation,
-        0 to 2^63-1), `kind` (`document`, `artifact` or `plan`) and `sha256` (64 lowercase hex digits);
-        an unknown, duplicate or null member is **400**, more than 4 KiB **413**, and a body
+        The body names either `jobId` (a canonical UUID) and `generation` (the job's ownership
+        generation, 0 to 2^63-1) or, in their place, `kitId` (a canonical UUID), then `kind`
+        (`document`, `artifact` or `plan`) and `sha256` (64 lowercase hex digits);
+        an unknown, duplicate or null member, both forms or neither, is **400**, more than 4 KiB **413**, and a body
         that does not arrive within 5 seconds **408**, all judged before the token. Token and
         agent row are judged as for the upload routes: a revoked or missing agent is **401** and
-        drops its tokens. The job must be the caller's, the generation must equal the one in the
+        drops its tokens. A kit must be one the server issued to the calling agent, in its tenant,
+        and not yet expired; it names as a `document` each document it lists and each one its
+        identification plan names, as a `plan` that plan, and no artifact. A kit that does not
+        answer so, or a digest it does not name, is the same **404** as below, and the answer is
+        proved as the job's is. For a job, the job must be the caller's, the generation must equal the one in the
         job's stored, signed instruction, and the digest must be named by that instruction: a
         `document` among its document hashes, an `artifact` as its artifact hash. An instruction of
         the kind identification with a plan hash also names that digest as a `plan`, and as a
@@ -3202,10 +3207,16 @@ components:
     DownloadRequest:
       type: object
       additionalProperties: false
-      required: [jobId, generation, kind, sha256]
+      required: [kind, sha256]
+      oneOf:
+        - required: [jobId, generation]
+          not: { required: [kitId] }
+        - required: [kitId]
+          not: { anyOf: [{ required: [jobId] }, { required: [generation] }] }
       properties:
         jobId: { type: string, format: uuid }
         generation: { type: integer, format: int64, minimum: 0 }
+        kitId: { type: string, format: uuid }
         kind: { type: string, enum: [document, artifact, plan] }
         sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
     DownloadUrl:

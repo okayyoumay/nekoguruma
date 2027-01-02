@@ -2,7 +2,8 @@
 //! item 1; the classes are ADR-495 item 1, shared with the upload routes). The server's side is
 //! `crates/server/src/downloads.rs`.
 //!
-//! `POST /api/v1/agent/downloads` carries the job, the ownership generation, the kind and the
+//! `POST /api/v1/agent/downloads` carries the job and the ownership generation, or an offline
+//! kit's ID in their place (ADR-615), then the kind and the
 //! SHA-256 as JSON and the session token as a bearer; the answer is a presigned GET URL, the pin of
 //! the certificate the object server presents, and the URL's life in seconds. The answer is
 //! strict, and judged as the part-URL answer is (`routes::object_target`): an unknown member, a
@@ -39,11 +40,17 @@ use crate::uploader::routes::{Failure, Requester, object_target};
 /// The route's path.
 pub const PATH: &str = "/api/v1/agent/downloads";
 
-/// What is asked for: one object of one job.
+/// What an object is fetched for.
+#[derive(Debug, Clone, Copy)]
+pub enum Of<'a> {
+    Job { job_id: &'a str, generation: u64 },
+    Kit { kit_id: &'a str },
+}
+
+/// What is asked for: one object of one job or kit.
 #[derive(Debug, Clone, Copy)]
 pub struct Want<'a> {
-    pub job_id: &'a str,
-    pub generation: u64,
+    pub of: Of<'a>,
     pub kind: Kind,
     /// 64 lowercase hexadecimal digits.
     pub sha256: &'a str,
@@ -75,14 +82,18 @@ impl Downloads {
 
     /// The GET URL for `want`, already judged by the host rule.
     pub async fn url(&self, token: &str, want: &Want<'_>) -> Result<PartTarget, Failure> {
-        let body = serde_json::json!({
-            "jobId": want.job_id,
-            "generation": want.generation,
+        let mut body = serde_json::json!({
             "kind": want.kind.as_str(),
             "sha256": want.sha256,
-        })
-        .to_string()
-        .into_bytes();
+        });
+        match want.of {
+            Of::Job { job_id, generation } => {
+                body["jobId"] = job_id.into();
+                body["generation"] = generation.into();
+            }
+            Of::Kit { kit_id } => body["kitId"] = kit_id.into(),
+        }
+        let body = body.to_string().into_bytes();
         let called = self
             .requester
             .call(token, Method::POST, PATH, Some(body), verified)

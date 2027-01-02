@@ -19,8 +19,11 @@ use base64::engine::general_purpose::STANDARD;
 use ngr_pinned_tls::CertPin;
 use ngr_pinned_tls::test_server::{Acceptor, Identity, Key};
 use sha2::{Digest, Sha256};
+use shared_crypto::offline_token as token_envelope;
 use shared_crypto::{PublicKey, SigningKey, instruction as envelope};
-use shared_proto::{AgentId, INSTRUCTION_VERSION, JobId, VciId, Vin};
+use shared_proto::{
+    AgentId, INSTRUCTION_VERSION, JobId, OfflineKitOutcome, OfflineToken, VciId, Vin,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::time::Instant;
@@ -29,7 +32,11 @@ use super::*;
 use crate::answer_proof::TestProver;
 use crate::control::dial::Dialled;
 use crate::control::exchange::{CHALLENGE_PATH, SESSION_PATH};
+use crate::deadline::{Clock, IssueMark};
 use crate::instruction;
+use crate::offline_kit::receive::{KitFetcher, KitOffer, OfflineKits, Receiver};
+use crate::offline_kit::store::KitStore;
+use crate::offline_kit::tests::{document as test_document, kit as test_kit, read_program, sealed};
 use crate::uploader::fake::{
     FakeDial, Proof, Seen, Served, ServerEnd, accept_with, answer, json, proved_json, read_request,
 };
@@ -167,6 +174,8 @@ struct Script {
     /// The `Ngr-Server-Proof` value of every answer served.
     proofs: Vec<String>,
     sessions: u32,
+    /// The body of every request to the download route.
+    asked: Vec<serde_json::Value>,
 }
 
 impl Script {
@@ -188,6 +197,7 @@ impl Script {
             nonces: Vec::new(),
             proofs: Vec::new(),
             sessions: 0,
+            asked: Vec::new(),
         }
     }
 
@@ -270,6 +280,7 @@ impl Script {
                 )
             }));
         }
+        self.asked.push(serde_json::from_slice(&seen.body).unwrap());
         let reply = self
             .downloads
             .pop_front()
@@ -1778,4 +1789,162 @@ async fn a_plan_names_nothing_outside_an_identification_instruction() {
         .fetch(&rig.verified, Kind::Document, &digest(&documents[0]))
         .await;
     assert!(matches!(outside, Err(FetchError::NotNamed)), "{outside:?}");
+}
+
+// ---------------------------------------------------------------- Offline kits (ADR-615)
+
+/// A kit's listed documents, its plan and the documents the plan names are fetched into the cache
+/// by asking with the kit's ID, and read back from it.
+#[tokio::test(start_paused = true)]
+async fn a_kits_documents_plan_and_planned_documents_are_fetched_by_the_kit_id() {
+    let (rig, plan, planned) = planned(JobKind::Identify);
+    let listed = b"a procedure".to_vec();
+    let kit = OfflineKit {
+        plan_hash: Some(digest(&plan)),
+        ..test_kit(vec![digest(&listed)])
+    };
+    answers(&rig, &[&listed, &plan, &planned[0], &planned[1]]);
+    let sources = KitFetcher::fetch(&rig.fetcher, &kit).await.unwrap();
+    let asked: Vec<serde_json::Value> = rig.script.lock().unwrap().asked.clone();
+    let want: Vec<serde_json::Value> = [
+        (Kind::Document, &listed),
+        (Kind::Plan, &plan),
+        (Kind::Document, &planned[0]),
+        (Kind::Document, &planned[1]),
+    ]
+    .into_iter()
+    .map(|(kind, bytes)| {
+        serde_json::json!({
+            "kitId": kit.kit_id,
+            "kind": kind.as_str(),
+            "sha256": hex(&digest(bytes)),
+        })
+    })
+    .collect();
+    assert_eq!(asked, want);
+    assert_eq!(sources.plan(&digest(&plan)).unwrap(), plan);
+    for bytes in [&listed, &planned[0], &planned[1]] {
+        assert_eq!(&sources.document(&digest(bytes)).unwrap(), bytes);
+    }
+    // A second delivery needs no request.
+    KitFetcher::fetch(&rig.fetcher, &kit).await.unwrap();
+    assert_eq!(rig.downloads(), 4);
+}
+
+/// Each object of a kit is tried three times, and the first that stays unfetched ends the fetch.
+#[tokio::test(start_paused = true)]
+async fn an_object_of_a_kit_is_tried_three_times() {
+    let rig = Rig::new(Vec::new(), None);
+    let kit = test_kit(vec![digest(b"one"), digest(b"two")]);
+    rig.script
+        .lock()
+        .unwrap()
+        .downloads
+        .extend((0..6).map(|_| Served::new(503, "{}")));
+    assert!(KitFetcher::fetch(&rig.fetcher, &kit).await.is_err());
+    assert_eq!(rig.downloads(), 3);
+}
+
+/// A job's fetch waits for the kit's object in hand and not for the rest of the kit.
+#[tokio::test(start_paused = true)]
+async fn a_jobs_fetch_gets_in_between_the_objects_of_a_kit() {
+    let rig = Rig::one(b"the job's document");
+    let mut listed = [b"first".to_vec(), b"second".to_vec()];
+    listed.sort_by_key(|bytes| digest(bytes));
+    let kit = test_kit(listed.iter().map(|bytes| digest(bytes)).collect());
+    answers(&rig, &[&listed[0], &rig.docs[0], &listed[1]]);
+    let (kit_fetched, job_fetched) =
+        tokio::join!(KitFetcher::fetch(&rig.fetcher, &kit), rig.doc(0));
+    let asked: Vec<String> = rig
+        .script
+        .lock()
+        .unwrap()
+        .asked
+        .iter()
+        .map(|body| body["sha256"].as_str().unwrap().to_owned())
+        .collect();
+    let want = [&listed[0], &rig.docs[0], &listed[1]].map(|bytes| hex(&digest(bytes)));
+    assert_eq!(asked, want);
+    kit_fetched.map(|_| ()).unwrap();
+    job_fetched.unwrap();
+}
+
+/// A delivered kit is taken end to end over the real fetcher: its document is fetched, cached
+/// and the kit kept; one whose document the server refuses is answered so and not kept.
+#[tokio::test]
+async fn a_received_kit_is_kept_once_its_document_is_fetched_and_cached() {
+    let procedure = test_document(Some(&read_program()));
+    let rig = Rig::new(Vec::new(), None);
+    rig.serve_body(&procedure);
+    let dir = tempfile::tempdir().unwrap();
+    let server = SigningKey::generate().unwrap();
+    let marks = IssueMark::open_in(dir.path(), AGENT_ID).unwrap();
+    let store = KitStore::open_in(
+        dir.path(),
+        AGENT_ID,
+        server.public_key(),
+        marks,
+        Arc::new(KitClock),
+    )
+    .unwrap();
+    let store = Arc::new(store);
+    let cached = rig.cached(Kind::Document, &procedure);
+    let Rig {
+        temp: _temp,
+        script,
+        fetcher,
+        ..
+    } = rig;
+    let receiver = Receiver {
+        owner_id: "owner-7c1d".to_owned(),
+        preset: "personal".to_owned(),
+        store: Arc::clone(&store),
+        fetcher: Arc::new(fetcher),
+    };
+    let offer = |kit: &OfflineKit| {
+        let token = OfflineToken::for_kit(kit).encode().unwrap();
+        KitOffer {
+            kit_id: kit.kit_id.clone(),
+            kit: Some(STANDARD.encode(sealed(&server, kit))),
+            offline_token: Some(STANDARD.encode(token_envelope::seal(&server, &token).unwrap())),
+        }
+    };
+    let good = OfflineKit {
+        agent_id: AgentId(AGENT_ID.to_owned()),
+        ..test_kit(vec![digest(&procedure)])
+    };
+    assert_eq!(
+        receiver.offer(offer(&good)).await,
+        OfflineKitOutcome::Accepted
+    );
+    assert_eq!(fs::read(&cached).unwrap(), procedure);
+    let held = store.held().unwrap().unwrap();
+    assert_eq!(held.kit().kit().kit_id, good.kit_id);
+
+    script
+        .lock()
+        .unwrap()
+        .downloads
+        .push_back(Served::new(404, r#"{"title":"No such object"}"#));
+    let refused = OfflineKit {
+        kit_id: "0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a91".to_owned(),
+        issued_at: good.issued_at + 1,
+        document_hashes: vec![digest(b"not on the server")],
+        ..good.clone()
+    };
+    assert_eq!(
+        receiver.offer(offer(&refused)).await,
+        OfflineKitOutcome::DocumentUnavailable
+    );
+    let held = store.held().unwrap().unwrap();
+    assert_eq!(held.kit().kit().kit_id, good.kit_id);
+}
+
+/// A time within the test kit's validity.
+struct KitClock;
+
+impl Clock for KitClock {
+    fn now_unix(&self) -> u64 {
+        1_500
+    }
 }

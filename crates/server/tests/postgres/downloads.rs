@@ -606,6 +606,197 @@ async fn a_failing_job_or_object_read_is_503_or_500() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// An offline kit in place of a job (ADR-615)
+
+/// Inserts a kit of `agent`'s tenant for that agent, expiring `ttl_secs` from now.
+async fn insert_kit(
+    fx: &Fx,
+    agent: &str,
+    ttl_secs: i32,
+    plan: Option<&str>,
+    documents: &[Option<&str>],
+) -> Result<String, sqlx::Error> {
+    let operator: String = sqlx::query_scalar(
+        "SELECT o.id::text FROM operators o JOIN agents a ON a.tenant_id = o.tenant_id \
+         WHERE a.id = $1::uuid LIMIT 1",
+    )
+    .bind(agent)
+    .fetch_one(&fx.u.w.pool)
+    .await
+    .unwrap();
+    let id = v4();
+    sqlx::query(
+        "INSERT INTO offline_kits (id, tenant_id, agent_id, operator_id, issued_at, expires_at, \
+             run_limit, plan_digest, document_digests) \
+         SELECT $1::uuid, tenant_id, id, $3::uuid, now() - interval '1 hour', \
+             now() + make_interval(secs => $4), 3, $5, $6 \
+         FROM agents WHERE id = $2::uuid",
+    )
+    .bind(&id)
+    .bind(agent)
+    .bind(operator)
+    .bind(f64::from(ttl_secs))
+    .bind(plan)
+    .bind(documents)
+    .execute(&fx.u.w.pool)
+    .await?;
+    Ok(id)
+}
+
+async fn kit_row(
+    fx: &Fx,
+    agent: &str,
+    ttl_secs: i32,
+    plan: Option<&str>,
+    documents: &[&str],
+) -> String {
+    let documents: Vec<_> = documents.iter().copied().map(Some).collect();
+    insert_kit(fx, agent, ttl_secs, plan, &documents)
+        .await
+        .unwrap()
+}
+
+/// The table holds only digests as `ir_documents` writes them, and a plan only as the plan.
+#[tokio::test]
+async fn the_kit_table_refuses_a_bad_digest_and_a_plan_that_is_not_one() {
+    let fx = Fx::new(With::Fake).await;
+    let [listed, plan, ..] = kit_objects(&fx).await;
+    let upper = "AB".repeat(32);
+    let joined = format!("{listed},{listed}");
+    for (what, documents) in [
+        ("a NULL element", vec![Some(listed.as_str()), None]),
+        ("uppercase", vec![Some(upper.as_str())]),
+        ("short", vec![Some(&listed[1..])]),
+        ("two digests in one element", vec![Some(joined.as_str())]),
+    ] {
+        let refused = insert_kit(&fx, &fx.u.id, 60, None, &documents).await;
+        assert_eq!(sqlstate(&refused.expect_err(what)), "23514", "{what}");
+    }
+    let refused = insert_kit(&fx, &fx.u.id, 60, Some(&listed), &[]).await;
+    assert_eq!(sqlstate(&refused.expect_err("an ECU document")), "23503");
+    insert_kit(&fx, &fx.u.id, 60, Some(&plan), &[])
+        .await
+        .expect("a plan alone is a kit");
+    fx.finish().await;
+}
+
+fn kit_body(kit: &str, kind: &str, sha: &str) -> String {
+    format!(r#"{{"kitId":"{kit}","kind":"{kind}","sha256":"{sha}"}}"#)
+}
+
+/// The documents and plan of a kit, each with its row: a listed document, a plan that names one
+/// more, and a document and an artifact the kit does not name.
+async fn kit_objects(fx: &Fx) -> [String; 5] {
+    let digests = [31, 32, 33, 34, 35].map(|byte| hex(&[byte; 32]));
+    let [listed, plan, planned, unnamed, artifact] = &digests;
+    for document in [listed, planned, unnamed] {
+        row_of(fx, "ir_documents", &fx.u.id, document, &v4()).await;
+    }
+    plan_row(fx, plan).await;
+    row_of(fx, "artifacts", &fx.u.id, artifact, &v4()).await;
+    sqlx::query(
+        "INSERT INTO identification_plan_documents (tenant_id, plan_digest, document_digest) \
+         SELECT tenant_id, $2, $3 FROM agents WHERE id = $1::uuid",
+    )
+    .bind(&fx.u.id)
+    .bind(plan)
+    .bind(planned)
+    .execute(&fx.u.w.pool)
+    .await
+    .unwrap();
+    digests
+}
+
+/// A kit serves its listed documents, its plan and the documents the plan names, with a proved
+/// answer, and nothing else.
+#[tokio::test]
+async fn a_kit_serves_its_documents_its_plan_and_the_plans_documents_only() {
+    let fx = Fx::new(With::Real).await;
+    let [listed, plan, planned, unnamed, artifact] = kit_objects(&fx).await;
+    let kit = kit_row(&fx, &fx.u.id, 3600, Some(&plan), &[&listed]).await;
+    for (kind, digest) in [
+        ("document", &listed),
+        ("plan", &plan),
+        ("document", &planned),
+    ] {
+        let r = fx
+            .proved(&download(&kit_body(&kit, kind, digest)), 200)
+            .await;
+        assert!(json(&r)["url"].is_string(), "{kind}");
+    }
+    let unknown = ask(&fx, &body(&v4(), 1, "document", &listed)).await;
+    problem(&unknown, 404, "the job form's 404");
+    for (what, kind, digest) in [
+        ("an unnamed document", "document", &unnamed),
+        ("the plan as a document", "document", &plan),
+        ("a listed document as a plan", "plan", &listed),
+        ("a plan's document as a plan", "plan", &planned),
+        ("an artifact", "artifact", &artifact),
+        ("a listed document as an artifact", "artifact", &listed),
+    ] {
+        let r = fx
+            .proved(&download(&kit_body(&kit, kind, digest)), 404)
+            .await;
+        // The proof differs per request, so the bodies are what is compared.
+        assert_eq!(r.body, unknown.body, "{what}");
+    }
+    // A kit with no plan names no plan and no document of one.
+    let bare = kit_row(&fx, &fx.u.id, 3600, None, &[&listed]).await;
+    assert_eq!(
+        ask(&fx, &kit_body(&bare, "document", &listed)).await.status,
+        200
+    );
+    for (kind, digest) in [("plan", &plan), ("document", &planned)] {
+        let r = ask(&fx, &kit_body(&bare, kind, digest)).await;
+        assert_eq!(bytes_of(&r), bytes_of(&unknown), "{kind} without a plan");
+    }
+    fx.finish().await;
+}
+
+/// A kit serves only the agent it was issued to, in that agent's tenant, until it expires.
+#[tokio::test]
+async fn a_kit_of_another_agent_or_tenant_and_an_expired_or_unknown_kit_are_one_404() {
+    let fx = Fx::new(With::Real).await;
+    let [listed, ..] = kit_objects(&fx).await;
+    let mine = kit_row(&fx, &fx.u.id, 3600, None, &[&listed]).await;
+    let expired = kit_row(&fx, &fx.u.id, -1, None, &[&listed]).await;
+    let (other_id, other_token) = fx.other_agent().await;
+    let others = kit_row(&fx, &other_id, 3600, None, &[&listed]).await;
+    fx.u.w.add_operator("bob").await;
+    let outsider = Agent::new();
+    let (_, r) = fx.u.w.redeem("bob", &outsider).await;
+    let outsider_id = json(&r)["agentId"].as_str().unwrap().to_owned();
+    let r = fx.u.exchange_as(&outsider.key, &outsider_id).await;
+    let outsider_token = json(&r)["token"].as_str().unwrap().to_owned();
+    // A row of the outsider's tenant that names this agent, which issue never writes: the
+    // tenant alone refuses it.
+    let foreign = kit_row(&fx, &outsider_id, 3600, None, &[&listed]).await;
+    sqlx::query("UPDATE offline_kits SET agent_id = $2::uuid WHERE id = $1::uuid")
+        .bind(&foreign)
+        .bind(&fx.u.id)
+        .execute(&fx.u.w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        ask(&fx, &kit_body(&mine, "document", &listed)).await.status,
+        200
+    );
+    let unknown = ask(&fx, &kit_body(&v4(), "document", &listed)).await;
+    problem(&unknown, 404, "unknown kit");
+    for (what, token, kit) in [
+        ("another agent's kit", &fx.token, &others),
+        ("this kit, asked by another agent", &other_token, &mine),
+        ("this kit, asked by another tenant", &outsider_token, &mine),
+        ("another tenant's row", &fx.token, &foreign),
+        ("expired", &fx.token, &expired),
+    ] {
+        let r = ask_as(&fx, Some(token), &kit_body(kit, "document", &listed)).await;
+        assert_eq!(bytes_of(&r), bytes_of(&unknown), "{what}");
+    }
+    fx.finish().await;
+}
+
+// ---------------------------------------------------------------------------------------------
 // The store (R13)
 
 /// R13: no store is a 503, a store that refuses to sign a 503, one with no randomness a 500.

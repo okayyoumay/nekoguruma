@@ -1059,7 +1059,8 @@ also refuses a route mounted any other way.
   (`api/openapi.yaml`; `uploads.rs`; ADR-493): the data channel's begin, part URL, status and
   completion. See "The data channel" below.
 - `POST /api/v1/agent/downloads` (`api/openapi.yaml`; `downloads.rs`; ADR-497): a presigned GET
-  URL for a job's IR document, artifact or identification plan. See "The download route" below.
+  URL for a job's IR document, artifact or identification plan, or an offline kit's documents and
+  plan. See "The download route" below.
 
 ## The data channel
 
@@ -1129,9 +1130,12 @@ was made), for a repeat, a request or the pass to finish (ADR-493 item 30). The 
 **The download route.** `downloads.rs` serves `POST /api/v1/agent/downloads` behind the same guard
 and from the same `uploads::Backend`; the token and the agent's row are judged by the code the
 upload routes use (`agent_caller.rs`). The order is the guard, the method (405), the body (4 KiB,
-within 5 seconds: 413, 408, 400), the shape (`jobId`, `generation`, `kind`, `sha256`; any other,
-duplicate or null member is 400), the token and the agent's row (401, 503 or 500 as for the
-uploads), then the job: unknown or another agent's or tenant's, an instruction generation other
+within 5 seconds: 413, 408, 400), the shape (`jobId` and `generation`, or `kitId` in their place,
+then `kind` and `sha256`; any other, duplicate or null member, or both forms, is 400), the token and the agent's row (401, 503 or 500 as for the
+uploads), then the job or the kit. A kit (ADR-615) is a row of `offline_kits` of the caller's
+tenant and agent whose `expires_at` is after the database's clock; it names its
+`document_digests` and the documents of its plan as `document`, its `plan_digest` as `plan` and no
+artifact. A job: unknown or another agent's or tenant's, an instruction generation other
 than the request's, a digest the stored instruction does not name (a `document` among its
 document hashes, an `artifact` as its artifact hash; for an identification instruction with a
 plan hash, that digest as a `plan` and as a `document` the digests

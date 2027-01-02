@@ -39,13 +39,14 @@ pub trait OfflineKits: Send + Sync {
     fn offer(&self, offer: KitOffer) -> Answering<'_>;
 }
 
-/// An agent with no way to fetch a kit's documents: every offer is refused, unread.
+/// For tests of the control channel that offer no kit: every offer is refused, unread.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct NoOfflineKits;
 
+#[cfg(test)]
 impl OfflineKits for NoOfflineKits {
     fn offer(&self, _offer: KitOffer) -> Answering<'_> {
-        tracing::warn!("offline kit refused: this agent has no source of its documents");
         Box::pin(std::future::ready(OfflineKitOutcome::DocumentUnavailable))
     }
 }

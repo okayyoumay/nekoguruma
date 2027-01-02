@@ -3,19 +3,36 @@
 //! command is driven as a process by `tests/connect.rs`.
 
 use crate::control::LogIntake;
+use crate::deadline::Clock;
 use std::io;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use shared_crypto::{Signer, SigningKey};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use futures_util::{SinkExt, StreamExt};
+use sha2::Digest;
+use shared_crypto::{Signer, SigningKey, offline_token as token_envelope};
+use shared_proto::{AgentId, CONTROL_SUBPROTOCOL, OfflineKit, OfflineToken};
+use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::Role;
 
 use super::*;
+use crate::answer_proof::TestProver;
+use crate::control::exchange::{CHALLENGE_PATH, SESSION_PATH};
+use crate::fetch::store::hex;
 use crate::identity::load_or_create;
 use crate::identity::store::{MemoryStore, SecretName};
 use crate::log_upload::NoLogUploads;
 use crate::offline_kit::receive::NoOfflineKits;
+use crate::offline_kit::tests::{document as test_document, kit as test_kit, read_program, sealed};
 use crate::registration::record;
+use crate::uploader::fake::{accept_with, json, proved_json};
+use crate::vci_shell::{VciRoute, VciShellError};
 
 const AGENT_ID: &str = "0194f0a2-7c3e-7d11-8a52-3f6f9b1c2d4e";
 
@@ -29,16 +46,24 @@ struct Dirs {
 
 impl Dirs {
     fn new(key: &AgentKey) -> Dirs {
+        Dirs::of_server(
+            key,
+            RECORD_ORIGIN,
+            &SigningKey::generate().unwrap().public_key(),
+        )
+    }
+
+    /// A record of the server at `origin`, whose instruction key is `instruction`.
+    fn of_server(key: &AgentKey, origin: &str, instruction: &PublicKey) -> Dirs {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("control")).unwrap();
         std::fs::create_dir(dir.path().join("registration")).unwrap();
-        let instruction = SigningKey::generate().unwrap().public_key();
         let record = Record {
             agent_id: AGENT_ID.to_owned(),
             owner_id: "owner-1".to_owned(),
             preset: "personal".to_owned(),
             allow_remote: false,
-            server_origin: RECORD_ORIGIN.to_owned(),
+            server_origin: origin.to_owned(),
             instruction_key_pem: instruction.to_spki_pem(),
             instruction_key_id: instruction.fingerprint_hex(),
             agent_key_fingerprint: key.public_key().fingerprint_hex(),
@@ -53,10 +78,14 @@ impl Dirs {
     }
 
     fn open(&self) -> Result<control::Opened, ControlError> {
+        self.open_for(RECORD_ORIGIN)
+    }
+
+    fn open_for(&self, origin: &str) -> Result<control::Opened, ControlError> {
         control::open_in(
             &self.dir.path().join("control"),
             &self.dir.path().join("registration"),
-            &ServerOrigin::parse(RECORD_ORIGIN).unwrap(),
+            &ServerOrigin::parse(origin).unwrap(),
         )
     }
 }
@@ -540,6 +569,197 @@ async fn an_uploader_that_does_not_stop_is_waited_for_at_most_the_bound() {
     assert!(!text.contains("uploader stopped"), "{text}");
     release_tx.send(()).unwrap();
     enqueue.await.unwrap().unwrap();
+}
+
+/// A lookup that names no VCI: no job is offered.
+struct NoVcis;
+
+impl VciLookup for NoVcis {
+    fn find(&self, vci: &str) -> Result<VciRoute, VciShellError> {
+        Err(VciShellError::UnknownVci {
+            vci: vci.to_owned(),
+        })
+    }
+}
+
+/// A server on a real listener: it proves the exchange and the upgrade, says hello, sends the
+/// control message `offer` and gives the answer to it through the returned channel.
+async fn kit_server(
+    instruction: Arc<SigningKey>,
+    offer: impl FnOnce(&str) -> String + Send + 'static,
+) -> (String, tokio::sync::oneshot::Receiver<serde_json::Value>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let prover = Arc::new(TestProver::new(instruction, &origin, AGENT_ID));
+    let offer = offer(&origin);
+    let (answered, answer) = tokio::sync::oneshot::channel();
+    let answered = Arc::new(Mutex::new(Some((offer, answered))));
+    tokio::spawn(accept_with(
+        listener,
+        || None,
+        move |seen, mut stream| {
+            let prover = Arc::clone(&prover);
+            let answered = Arc::clone(&answered);
+            async move {
+                let line = seen.request_line().to_owned();
+                if line.contains(CHALLENGE_PATH) {
+                    let body = format!(r#"{{"challenge":"{}"}}"#, STANDARD.encode([7u8; 32]));
+                    let _ = stream.write_all(&json(200, &body)).await;
+                } else if line.contains(SESSION_PATH) {
+                    let body = format!(
+                        r#"{{"token":"{}","expiresInSecs":300}}"#,
+                        STANDARD.encode([1u8; 32])
+                    );
+                    let _ = stream
+                        .write_all(&proved_json(&prover, &seen, 200, &body))
+                        .await;
+                } else {
+                    // The upgrade of the control channel.
+                    let target = line.split(' ').nth(1).unwrap();
+                    let proof = prover.proof_of_request(
+                        "GET",
+                        target,
+                        seen.header("ngr-nonce").as_deref(),
+                        &[],
+                        101,
+                        &[],
+                    );
+                    let accept =
+                        derive_accept_key(seen.header("sec-websocket-key").unwrap().as_bytes());
+                    let head = format!(
+                        "HTTP/1.1 101 X\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                         Sec-WebSocket-Accept: {accept}\r\n\
+                         Sec-WebSocket-Protocol: {CONTROL_SUBPROTOCOL}\r\n\
+                         Ngr-Server-Proof: {proof}\r\n\r\n"
+                    );
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    let mut ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+                    let Some((offer, answered)) = answered.lock().unwrap().take() else {
+                        return;
+                    };
+                    let hello = r#"{"type":"hello","heartbeatSecs":20}"#;
+                    ws.send(Message::text(hello)).await.unwrap();
+                    ws.send(Message::text(offer)).await.unwrap();
+                    while let Some(Ok(message)) = ws.next().await {
+                        let Message::Text(text) = message else {
+                            continue;
+                        };
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if value["type"] == "offlineKitAnswer" {
+                            let _ = answered.send(value);
+                            break;
+                        }
+                    }
+                    // Held open until the agent stops.
+                    while let Some(Ok(_)) = ws.next().await {}
+                }
+            }
+        },
+    ));
+    (origin, answer)
+}
+
+/// A kit offered over the control channel to the session and intake `connect` starts is fetched
+/// for, judged, kept and answered `accepted`.
+#[tokio::test]
+async fn a_kit_offered_to_the_connected_agent_is_accepted() {
+    let instruction = Arc::new(SigningKey::generate().unwrap());
+    let document = test_document(Some(&read_program()));
+    let digest: [u8; 32] = sha2::Sha256::digest(&document).into();
+    let now = SystemClock.now_unix();
+    let good = OfflineKit {
+        agent_id: AgentId(AGENT_ID.to_owned()),
+        operator_id: "owner-1".to_owned(),
+        issued_at: now,
+        expires_at: now + 3600,
+        ..test_kit(vec![digest])
+    };
+    let token = OfflineToken::for_kit(&good).encode().unwrap();
+    let offer = serde_json::json!({
+        "type": "offlineKit",
+        "kitId": good.kit_id,
+        "kit": STANDARD.encode(sealed(&instruction, &good)),
+        "offlineToken": STANDARD.encode(token_envelope::seal(&*instruction, &token).unwrap()),
+    })
+    .to_string();
+    let server_key = instruction.public_key();
+    let (origin, answer) = kit_server(instruction, move |_| offer).await;
+
+    let key = existing_key();
+    let dirs = Dirs::of_server(&key, &origin, &server_key);
+    let state = dirs.dir.path();
+    let objects_dir = state.join("objects");
+    std::fs::create_dir(&objects_dir).unwrap();
+    let objects = ObjectStore::open_in(&objects_dir).unwrap();
+    // The document is cached, so the fetch needs no object server.
+    std::fs::write(objects_dir.join("documents").join(hex(&digest)), &document).unwrap();
+    let registration = state.join("registration");
+    let marks = marks_in(state);
+    let kits = KitStore::open_in(
+        &registration,
+        AGENT_ID,
+        server_key,
+        marks.clone(),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    let kits = Arc::new(kits);
+    let uploads = uploads_in(state);
+    let (ledger, held) = ReceivedJobs::open_held_in(&registration, AGENT_ID, |_, _| false).unwrap();
+    let parts = SessionParts {
+        mode: OperatingMode::User,
+        held,
+        ledger,
+        attempts: ResumeAttempts::open_in(&registration, AGENT_ID).unwrap(),
+        decisions: OnSiteDecisions::open_in(&registration, AGENT_ID).unwrap(),
+        outbox: outbox_in(state),
+        marks,
+        uploads: uploads.clone(),
+        outcomes: outcomes_in(state),
+        objects,
+        kits: Arc::clone(&kits),
+        vcis: Arc::new(NoVcis),
+        workers: Arc::new(LaunchedWorkers),
+        capabilities: Reporter::fixed(None),
+        listener_port: None,
+    };
+    let (seen, outcome) = tokio::sync::oneshot::channel();
+    let slot = Arc::new(Mutex::new(Some(key)));
+    let result = run_opened(
+        dirs.open_for(&origin).unwrap(),
+        move || Ok(slot.lock().unwrap().take().unwrap()),
+        move |record, key| uploader::start(record, key, uploads),
+        |opened, key| start_session_and_intake(opened, key, parts),
+        STOP_BOUND,
+        async {
+            let answer = tokio::time::timeout(Duration::from_secs(30), answer).await;
+            let _ = seen.send(answer);
+        },
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+    let answer = outcome.await.unwrap().expect("an answer in time").unwrap();
+    assert_eq!(answer["outcome"], "accepted", "{answer}");
+    let kept = kits.held().unwrap().expect("the kit is kept");
+    assert_eq!(kept.kit().kit().kit_id, good.kit_id);
+}
+
+#[test]
+fn every_kit_store_error_has_the_documented_exit() {
+    for (error, exit, says) in [
+        (KitStoreError::InUse, 3, "another process"),
+        (KitStoreError::BadAgentId, 1, "register --replace"),
+        (KitStoreError::ForeignMark, 1, "register --replace"),
+        (
+            KitStoreError::Io(io::Error::other("the disk went away")),
+            3,
+            "the disk went away",
+        ),
+    ] {
+        let mapped = kit_store_error(&error);
+        assert_eq!(mapped.exit_code(), exit, "{mapped}");
+        assert!(mapped.to_string().contains(says), "{mapped}");
+    }
 }
 
 #[test]

@@ -329,7 +329,7 @@ async fn kit_names(
     wanted: &Wanted,
 ) -> Result<Result<(), Lookup>, sqlx::Error> {
     let kit: Option<(Option<String>, bool)> = sqlx::query_as(
-        "SELECT plan_digest, $4 = ANY (document_digests) FROM offline_kits \
+        "SELECT plan_digest, COALESCE($4 = ANY (document_digests), false) FROM offline_kits \
          WHERE tenant_id = $1::uuid AND agent_id = $2::uuid AND id = $3::uuid \
          AND expires_at > now()",
     )

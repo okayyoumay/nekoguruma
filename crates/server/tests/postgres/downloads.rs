@@ -609,13 +609,13 @@ async fn a_failing_job_or_object_read_is_503_or_500() {
 // An offline kit in place of a job (ADR-615)
 
 /// Inserts a kit of `agent`'s tenant for that agent, expiring `ttl_secs` from now.
-async fn kit_row(
+async fn insert_kit(
     fx: &Fx,
     agent: &str,
     ttl_secs: i32,
     plan: Option<&str>,
-    documents: &[&str],
-) -> String {
+    documents: &[Option<&str>],
+) -> Result<String, sqlx::Error> {
     let operator: String = sqlx::query_scalar(
         "SELECT o.id::text FROM operators o JOIN agents a ON a.tenant_id = o.tenant_id \
          WHERE a.id = $1::uuid LIMIT 1",
@@ -639,9 +639,45 @@ async fn kit_row(
     .bind(plan)
     .bind(documents)
     .execute(&fx.u.w.pool)
-    .await
-    .unwrap();
-    id
+    .await?;
+    Ok(id)
+}
+
+async fn kit_row(
+    fx: &Fx,
+    agent: &str,
+    ttl_secs: i32,
+    plan: Option<&str>,
+    documents: &[&str],
+) -> String {
+    let documents: Vec<_> = documents.iter().copied().map(Some).collect();
+    insert_kit(fx, agent, ttl_secs, plan, &documents)
+        .await
+        .unwrap()
+}
+
+/// The table holds only digests as `ir_documents` writes them, and a plan only as the plan.
+#[tokio::test]
+async fn the_kit_table_refuses_a_bad_digest_and_a_plan_that_is_not_one() {
+    let fx = Fx::new(With::Fake).await;
+    let [listed, plan, ..] = kit_objects(&fx).await;
+    let upper = "AB".repeat(32);
+    let joined = format!("{listed},{listed}");
+    for (what, documents) in [
+        ("a NULL element", vec![Some(listed.as_str()), None]),
+        ("uppercase", vec![Some(upper.as_str())]),
+        ("short", vec![Some(&listed[1..])]),
+        ("two digests in one element", vec![Some(joined.as_str())]),
+    ] {
+        let refused = insert_kit(&fx, &fx.u.id, 60, None, &documents).await;
+        assert_eq!(sqlstate(&refused.expect_err(what)), "23514", "{what}");
+    }
+    let refused = insert_kit(&fx, &fx.u.id, 60, Some(&listed), &[]).await;
+    assert_eq!(sqlstate(&refused.expect_err("an ECU document")), "23503");
+    insert_kit(&fx, &fx.u.id, 60, Some(&plan), &[])
+        .await
+        .expect("a plan alone is a kit");
+    fx.finish().await;
 }
 
 fn kit_body(kit: &str, kind: &str, sha: &str) -> String {

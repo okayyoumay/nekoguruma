@@ -302,8 +302,10 @@ was issued to, the times of issue and expiry, the run limit, the identification 
 (NULL for a kit with none) and the digests of the documents the kit lists. The download route
 reads it to tell what a kit names; the documents of the plan come from
 `identification_plan_documents`. The digests are an array, since a kit is written once and read as
-a whole; the plan's digest has a foreign key to `ir_documents`, the array's elements have none.
-No part of the server writes the table yet.
+a whole. The array takes no NULL and only digests of 64 lowercase hex digits, with no foreign key
+for its elements. The plan's foreign key is to (`tenant_id`, `digest`, `kind`) of `ir_documents`,
+for which the migration adds the unique constraint `ir_documents_digest_kind`, and `plan_kind` is
+fixed to `identificationPlan`, so a kit cannot name another kind of document as its plan.
 
 **IR documents: `ir_documents.extension_id` is nullable (migration 0015, ADR-500)**
 The document store route writes a row from the bytes of a document alone, and a document carries

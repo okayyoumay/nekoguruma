@@ -548,7 +548,8 @@ printed, as `register` prints no argument value.
      agent), or a directory that cannot be used, is exit 3;
   11. the offline kit store (`KitStore::open`, "Offline kit store" below), over the record's
      instruction key and the issue-time mark. A store open in another process, or a directory that
-     cannot be used, is exit 3; the kit file is not read here;
+     cannot be used, is exit 3; an agent ID that cannot name the file, or another agent's mark, is
+     exit 1 with the advice to register again; the kit file is not read here;
   12. the VCI lookup (`RegisteredVcis`, "Job guards" below): the lock directory, resolved by
      `vci_shell::resolve_lock_dir` (ADR-532), and the `workers` directory next to the executable.
      An installation file's `lock_dir` that is not an existing directory, or that fails the owner

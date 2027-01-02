@@ -1831,6 +1831,44 @@ async fn a_kits_documents_plan_and_planned_documents_are_fetched_by_the_kit_id()
     assert_eq!(rig.downloads(), 4);
 }
 
+/// Each object of a kit is tried three times, and the first that stays unfetched ends the fetch.
+#[tokio::test(start_paused = true)]
+async fn an_object_of_a_kit_is_tried_three_times() {
+    let rig = Rig::new(Vec::new(), None);
+    let kit = test_kit(vec![digest(b"one"), digest(b"two")]);
+    rig.script
+        .lock()
+        .unwrap()
+        .downloads
+        .extend((0..6).map(|_| Served::new(503, "{}")));
+    assert!(KitFetcher::fetch(&rig.fetcher, &kit).await.is_err());
+    assert_eq!(rig.downloads(), 3);
+}
+
+/// A job's fetch waits for the kit's object in hand and not for the rest of the kit.
+#[tokio::test(start_paused = true)]
+async fn a_jobs_fetch_gets_in_between_the_objects_of_a_kit() {
+    let rig = Rig::one(b"the job's document");
+    let mut listed = [b"first".to_vec(), b"second".to_vec()];
+    listed.sort_by_key(|bytes| digest(bytes));
+    let kit = test_kit(listed.iter().map(|bytes| digest(bytes)).collect());
+    answers(&rig, &[&listed[0], &rig.docs[0], &listed[1]]);
+    let (kit_fetched, job_fetched) =
+        tokio::join!(KitFetcher::fetch(&rig.fetcher, &kit), rig.doc(0));
+    let asked: Vec<String> = rig
+        .script
+        .lock()
+        .unwrap()
+        .asked
+        .iter()
+        .map(|body| body["sha256"].as_str().unwrap().to_owned())
+        .collect();
+    let want = [&listed[0], &rig.docs[0], &listed[1]].map(|bytes| hex(&digest(bytes)));
+    assert_eq!(asked, want);
+    kit_fetched.map(|_| ()).unwrap();
+    job_fetched.unwrap();
+}
+
 /// A delivered kit is taken end to end over the real fetcher: its document is fetched, cached
 /// and the kit kept; one whose document the server refuses is answered so and not kept.
 #[tokio::test]

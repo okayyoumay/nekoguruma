@@ -1135,7 +1135,7 @@ then `kind` and `sha256`; any other, duplicate or null member, or both forms, is
 uploads), then the job or the kit. A kit (ADR-615) is a row of `offline_kits` of the caller's
 tenant and agent whose `expires_at` is after the database's clock; it names its
 `document_digests` and the documents of its plan as `document`, its `plan_digest` as `plan` and no
-artifact. No part of the server writes `offline_kits` yet. A job: unknown or another agent's or tenant's, an instruction generation other
+artifact. A job: unknown or another agent's or tenant's, an instruction generation other
 than the request's, a digest the stored instruction does not name (a `document` among its
 document hashes, an `artifact` as its artifact hash; for an identification instruction with a
 plan hash, that digest as a `plan` and as a `document` the digests

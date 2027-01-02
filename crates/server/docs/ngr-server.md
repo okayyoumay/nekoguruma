@@ -1228,6 +1228,32 @@ counts the ended passes for tests.
 Never logged: the token, the body, the digest, the job, an object key, an upload ID, a URL and the
 text of a database error (the SQLSTATE only).
 
+- `GET /api/v1/offline-kit/documents`, and `PUT` and `DELETE
+  /api/v1/offline-kit/documents/{sha256}` (`api/openapi.yaml`; `offline_kit.rs`; design 5.7.2,
+  ADR-612): which stored documents the tenant's offline kits carry, behind the operator session.
+  See "Offline-kit marks" below.
+
+## Offline-kit marks
+
+`offline_kit.rs`; ADR-612. All three routes need the role `admin` with an empty scope (else 403),
+judged before the name and again in the writing transaction. A mark is the column
+`ir_documents.offline_kit`. `PUT` answers 200 with the digest and kind, `DELETE` 204, and the list
+200 with the marked documents.
+
+- **Check at marking.** A document that is not marked yet is read from the object store and
+  judged by the check the agent applies to it in a kit: `diag_ir::policy::check_kit_procedure`
+  for an ECU document, and `diag_ir::plan_check::check_plan` over the plan and every document it
+  names for an identification plan. A refusal is 422 `OFFLINE_KIT_DOCUMENT_REFUSED` with the
+  reason in `detail`. At most two checks run at once; another is answered 503 with
+  `Retry-After`. A store failure is 503, and a stored object that is not what its row says is
+  500. Marking a marked document reads nothing.
+- **One plan.** A tenant has at most one marked plan (a partial unique index). Marking another
+  unmarks the earlier one in the same transaction; changes of one tenant's marks take turns
+  through an advisory transaction lock.
+- **Audit.** Each change writes `offlineKitDocumentMarked` or `offlineKitDocumentUnmarked` with
+  the digest and kind, and for a replaced plan the digest it replaced, in the same transaction.
+  A request that changes nothing writes none.
+
 ## Storing a document
 
 `documents.rs`; the decisions and the table of the route's answers (R1 to R24) are in ADR-500.

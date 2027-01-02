@@ -2018,6 +2018,113 @@ paths:
         '500': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
 
+  /v1/offline-kit/documents:
+    get:
+      tags: [data]
+      summary: List the documents the tenant's offline kits carry (5.7.2, ADR-612)
+      description: |
+        The marked documents of the caller's tenant, ordered by digest. The request needs a live
+        session and the role `admin` with no scope (**403**).
+      security:
+        - operatorSession: []
+      responses:
+        '200':
+          description: The marked documents
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [documents]
+                properties:
+                  documents:
+                    type: array
+                    items: { $ref: '#/components/schemas/OfflineKitDocument' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '405':
+          description: A method other than GET or HEAD
+          headers:
+            Allow: { schema: { type: string }, description: '`GET,HEAD`' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+
+  /v1/offline-kit/documents/{sha256}:
+    parameters:
+      - name: sha256
+        in: path
+        required: true
+        description: The stored document's SHA-256, 64 lowercase hex digits, else **400**
+        schema: { type: string, pattern: '^[0-9a-f]{64}$' }
+    put:
+      tags: [data]
+      summary: Carry a stored document in the offline kit (5.7.2, ADR-612)
+      description: |
+        Marks the document. The request has no body. The answer is the same **200** whether the
+        document was marked now or already; in the last case nothing is written. An ECU document
+        is marked only when its procedure passes the check the agent applies to each procedure of
+        a kit, else **422** with the `code` `OFFLINE_KIT_DOCUMENT_REFUSED`, whose `detail` names
+        the variant and the reason. A tenant has at most one marked identification plan:
+        marking another replaces it in the same transaction. A change writes one audit record.
+
+        The request needs a live session, the pinned Origin (**403**) and the role `admin` with
+        no scope (**403**), judged before the name (**400**) and before the document (**404** for
+        one the tenant has not stored). **503** when the database or the object store fails,
+        **500** when the stored bytes are not the recorded ones.
+      security:
+        - operatorSession: []
+      responses:
+        '200':
+          description: The document is marked
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [sha256, kind]
+                properties:
+                  sha256: { type: string }
+                  kind: { type: string, enum: [ecuDocument, identificationPlan] }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '405':
+          description: A method other than PUT or DELETE
+          headers:
+            Allow: { schema: { type: string }, description: '`PUT,DELETE`' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      tags: [data]
+      summary: Take a stored document out of the offline kit (5.7.2, ADR-612)
+      description: |
+        Clears the mark; **204** also when the document was not marked, which writes nothing. A
+        change writes one audit record. The request is judged as the `PUT` is, up to the
+        document (**404**).
+      security:
+        - operatorSession: []
+      responses:
+        '204':
+          description: The document is not marked
+          headers:
+            Cache-Control: { schema: { type: string }, description: '`no-store`' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '405':
+          description: A method other than PUT or DELETE
+          headers:
+            Allow: { schema: { type: string }, description: '`PUT,DELETE`' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+
   /v1/retention-settings:
     get:
       tags: [data]
@@ -3022,6 +3129,14 @@ components:
             auditRowsRedacted: { type: integer, minimum: 0 }
             locksRemoved: { type: integer, minimum: 0 }
             jobsWaiting: { type: integer, minimum: 0, description: Targeted jobs that have not ended }
+    OfflineKitDocument:
+      type: object
+      additionalProperties: false
+      required: [sha256, kind]
+      properties:
+        sha256: { type: string }
+        kind: { type: string, enum: [ecuDocument, identificationPlan] }
+        variantName: { type: string, description: Present for an ECU document }
     RetentionSetting:
       type: object
       additionalProperties: false
@@ -3304,6 +3419,7 @@ components:
             - ANNOTATION_DELETED
             - NO_SUCH_ANNOTATION
             - RECORD_TEMPLATE_NOT_STORED
+            - OFFLINE_KIT_DOCUMENT_REFUSED
             - RETENTION_MONTHS_OUT_OF_BOUNDS
             - NO_SUCH_ITEM
             - ITEM_NOT_WRITABLE

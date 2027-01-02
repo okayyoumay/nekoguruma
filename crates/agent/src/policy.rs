@@ -1,4 +1,6 @@
-//! Which requests the minimal runner may send (ADR-235 item 8, ADR-247, ADR-342).
+//! Which requests the minimal runner may send (ADR-235 item 8, ADR-247, ADR-342). The rules a
+//! program is judged by are `diag_ir::policy`'s, which the server applies too (ADR-612); this
+//! module decides what a job on this build and VCI gets, and judges each request as it is sent.
 //!
 //! Until job authorization, approval and the execution preconditions exist (design 5.5, 5.6,
 //! 6, 8.9), a job may only read: a request that changes the ECU's state, session or memory is
@@ -12,73 +14,11 @@
 //! [`Permission::Simulator`] variant does not exist in a release build, so no release code can
 //! name it, let alone grant it.
 
+use diag_ir::Program;
 use diag_ir::declaration::EcuVariant;
-use diag_ir::{Op, Program};
+use diag_ir::policy::{ApplicationLayer, Permission, check_program, check_service};
 
-use crate::host::{HostError, service_id};
-
-/// What a job may send, decided per link.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Permission {
-    /// Only the read-only services of the link's application layer
-    /// ([`ApplicationLayer::read_only_services`], ADR-235 item 8, ADR-342).
-    ReadOnly,
-    /// Any request the host implements, on a simulated VCI of a debug build (ADR-247, ADR-331).
-    /// The `FlashTransfer` instruction is covered too (ADR-250). The `SecurityAccess`
-    /// instruction is still refused: a standalone agent has no key source (ADR-259).
-    #[cfg(debug_assertions)]
-    Simulator,
-}
-
-/// An application layer the agent has a read-only list for (ADR-309 item 4, ADR-342). Adding one
-/// is an agent change, since the match in [`ApplicationLayer::read_only_services`] must name its
-/// list; the program never says which of its services are read-only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApplicationLayer {
-    Uds,
-}
-
-impl ApplicationLayer {
-    /// The layer a protocol declaration names (`Protocol::application_layer`, ADR-321 item 4),
-    /// or `None` when the agent has no list for it.
-    pub fn named(name: &str) -> Option<Self> {
-        match name {
-            "UDS" => Some(Self::Uds),
-            _ => None,
-        }
-    }
-
-    /// The service identifiers a read-only job may send on this layer.
-    pub fn read_only_services(self) -> &'static [u8] {
-        match self {
-            Self::Uds => UDS_READ_ONLY_SERVICES,
-        }
-    }
-
-    /// The layer a job's requests are judged by before its link opens: the one every protocol
-    /// of its variant names (ADR-309 item 3). `None`, so that a read-only job may send nothing,
-    /// when the variant declares no protocol, protocols naming different layers, or a layer
-    /// without a list here. A job without a document runs on a link its caller built, which is
-    /// UDS on CAN (`LinkConfig::validate`).
-    pub fn of_job(variant: Option<&EcuVariant<'_>>) -> Option<Self> {
-        let Some(variant) = variant else {
-            return Some(Self::Uds);
-        };
-        let mut layers = variant
-            .protocols()
-            .into_iter()
-            .flatten()
-            .map(|protocol| protocol.application_layer().and_then(Self::named));
-        let first = layers.next()??;
-        layers.all(|layer| layer == Some(first)).then_some(first)
-    }
-}
-
-/// UDS's read-only services: ReadDTCInformation and ReadDataByIdentifier, which change nothing
-/// on the ECU. TesterPresent is left out: it keeps the ECU's current session alive, which a job
-/// may only do once it owns that session. The list is `diag_ir`'s, which the converters check
-/// identification reads against too (ADR-327 item 1).
-pub const UDS_READ_ONLY_SERVICES: &[u8] = diag_ir::UDS_READ_ONLY_SERVICES;
+use crate::host::HostError;
 
 /// The most a job may get in this build, before the VCI behind the worker is known: the
 /// simulator permission in a debug build, read-only in a release build (ADR-247). The
@@ -141,27 +81,6 @@ pub fn identify(version: &vci_service_interface::VersionData) -> Permission {
     }
 }
 
-/// Whether a request with this service ID may be sent on a link carrying `layer`. A value that
-/// is not a one-byte service ID fails as [`HostError::BadService`]. A read-only job may send
-/// nothing on a layer without a list (`None`).
-pub fn check_service(
-    service: u16,
-    layer: Option<ApplicationLayer>,
-    permission: Permission,
-) -> Result<(), HostError> {
-    let sid = service_id(service)?;
-    match permission {
-        Permission::ReadOnly
-            if layer.is_some_and(|layer| layer.read_only_services().contains(&sid)) =>
-        {
-            Ok(())
-        }
-        Permission::ReadOnly => Err(HostError::NotAllowed(service)),
-        #[cfg(debug_assertions)]
-        Permission::Simulator => Ok(()),
-    }
-}
-
 /// Whether an encoded request may be sent; its first byte is the service ID.
 pub fn check_request(
     request: &[u8],
@@ -169,7 +88,7 @@ pub fn check_request(
     permission: Permission,
 ) -> Result<(), HostError> {
     match request.first() {
-        Some(&sid) => check_service(sid.into(), layer, permission),
+        Some(&sid) => check_service(sid.into(), layer, permission).map_err(HostError::from),
         None => Err(HostError::NotAllowed(0)),
     }
 }
@@ -196,146 +115,6 @@ pub fn check_presence_request(
     }
 }
 
-/// The first instruction of `program` the runner would refuse: its pc and why. `variant` is the
-/// job's document's, which gives a `SendReceive`'s SID (ADR-322 item 1) and the application
-/// layer the SIDs are judged by ([`ApplicationLayer::of_job`]); without one, every
-/// `SendReceive` is refused.
-pub fn check_program(
-    program: &Program,
-    variant: Option<&EcuVariant<'_>>,
-    permission: Permission,
-) -> Result<(), (u32, HostError)> {
-    let layer = ApplicationLayer::of_job(variant);
-    for (pc, op) in program.code.iter().enumerate() {
-        // Exhaustive, so a new instruction that sends something cannot slip past.
-        let refused = match op {
-            // TransferData goes through `FlashTransfer` and the host's block count (ADR-250),
-            // whatever the permission; refused here so it fails before anything is erased.
-            Op::ServiceRequest { service: 0x36 } => Some(HostError::UseFlashTransfer),
-            Op::ServiceRequest { service } => check_service(*service, layer, permission).err(),
-            // The frontend lowers `diag.read_dtc` to a send-receive (ADR-309 item 4); the agent
-            // builds no request for this one (ADR-342), whatever the permission.
-            Op::ReadDtc { .. } => Some(HostError::Unsupported("ReadDtc")),
-            // The host sends only a request that starts with the declared service's SID
-            // (ADR-322 item 1), so that SID is checked as a `ServiceRequest`'s would be. A
-            // download belongs at a recovery plan's boundary, which only a `ServiceRequest`
-            // can be (item 2).
-            Op::SendReceive { service } => {
-                match variant.and_then(|v| crate::send_receive::declared_sid(v, *service)) {
-                    None => Some(HostError::UndeclaredService(*service)),
-                    Some(sid) => crate::send_receive::check_flash_rules(sid, false)
-                        .and_then(|()| check_service(sid.into(), layer, permission))
-                        .err(),
-                }
-            }
-            // A routine can erase or actuate; none is read-only by its number alone.
-            Op::RoutineControl { .. } => match permission {
-                Permission::ReadOnly => Some(HostError::NotAllowed(0x31)),
-                #[cfg(debug_assertions)]
-                Permission::Simulator => None,
-            },
-            // A standalone agent has no key source, whatever the permission (ADR-259).
-            Op::SecurityAccess { .. } => Some(HostError::NotAllowed(0x27)),
-            // TransferData rewrites the ECU's memory: simulator only (ADR-250).
-            Op::FlashTransfer { .. } => match permission {
-                Permission::ReadOnly => Some(HostError::NotAllowed(0x36)),
-                #[cfg(debug_assertions)]
-                Permission::Simulator => None,
-            },
-            // Answered by the agent or the server; nothing reaches the ECU.
-            Op::Wait { .. }
-            | Op::WaitFromStack
-            | Op::LogFromStack { .. }
-            | Op::HmiRequest { .. }
-            | Op::HmiRequestFromStack { .. }
-            | Op::RecordInput { .. }
-            | Op::MonitorCapture { .. }
-            | Op::SelectTarget { .. }
-            | Op::Log { .. } => None,
-            Op::PushI64(_)
-            | Op::PushF64(_)
-            | Op::PushBytes(_)
-            | Op::Pop
-            | Op::Dup
-            | Op::Swap
-            | Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::Div
-            | Op::BitAnd
-            | Op::BitOr
-            | Op::BitXor
-            | Op::Shl
-            | Op::Shr
-            | Op::CmpEq
-            | Op::CmpLt
-            | Op::CmpGt
-            | Op::Not
-            | Op::Jump(_)
-            | Op::JumpIfFalse(_)
-            | Op::Call(_)
-            | Op::Ret
-            | Op::LoadLocal(_)
-            | Op::StoreLocal(_)
-            | Op::LoadGlobal(_)
-            | Op::StoreGlobal(_)
-            | Op::IndexGet
-            | Op::IndexSet
-            | Op::Length
-            | Op::Rem
-            | Op::Neg
-            | Op::Concat
-            | Op::Slice
-            | Op::IntToFloat
-            | Op::FloatToInt
-            | Op::ShlChecked
-            // Decodes in the VM; sends nothing (ADR-316).
-            | Op::DecodeField { .. }
-            // Reads the artifact through the host; sends nothing (ADR-336 item 12).
-            | Op::FlashBlock { .. }
-            // Reads a runtime input through the host; sends nothing (ADR-338).
-            | Op::ReadInput { .. }
-            // Ends the procedure; sends nothing (ADR-280).
-            | Op::Fail { .. } => None,
-        };
-        if let Some(error) = refused {
-            // Only reported; a program of 2^32 instructions or more cannot exist, so saturating
-            // never hides a real position.
-            return Err((u32::try_from(pc).unwrap_or(u32::MAX), error));
-        }
-    }
-    Ok(())
-}
-
-/// Why an offline kit cannot carry a procedure that the read-only policy lets through
-/// (design 5.7.2, ADR-593).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KitBar {
-    /// It holds an HMI or record instruction, which only the server relays (ADR-340).
-    NeedsServer,
-    /// Its author declares it an actuator test, which never starts offline (ADR-558, ADR-576).
-    ActuatorTest,
-}
-
-/// The offline kit's own rules for a procedure, on top of [`check_program`] under
-/// [`Permission::ReadOnly`]. They are not part of that check, since a job the server delivers may
-/// do both.
-pub(crate) fn check_kit_program(program: &Program) -> Result<(), KitBar> {
-    let needs_server = program.code.iter().any(|op| {
-        matches!(
-            op,
-            Op::HmiRequest { .. } | Op::HmiRequestFromStack { .. } | Op::RecordInput { .. }
-        )
-    });
-    if needs_server {
-        Err(KitBar::NeedsServer)
-    } else if program.actuator_test {
-        Err(KitBar::ActuatorTest)
-    } else {
-        Ok(())
-    }
-}
-
 /// Whether the program sends anything a read-only job may not (ADR-257), so it needs the
 /// reprogramming slot. `variant` is as for [`check_program`].
 pub fn writes(program: &Program, variant: Option<&EcuVariant<'_>>) -> bool {
@@ -344,7 +123,7 @@ pub fn writes(program: &Program, variant: Option<&EcuVariant<'_>>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use diag_ir::IR_SCHEMA_VERSION;
+    use diag_ir::{IR_SCHEMA_VERSION, Op};
 
     use super::*;
     use crate::send_receive::tests::{
@@ -354,6 +133,25 @@ mod tests {
 
     const READ_ONLY: Permission = Permission::ReadOnly;
     const UDS: Option<ApplicationLayer> = Some(ApplicationLayer::Uds);
+
+    /// [`diag_ir::policy::check_service`] with the refusal as the host reports it.
+    fn check_service(
+        service: u16,
+        layer: Option<ApplicationLayer>,
+        permission: Permission,
+    ) -> Result<(), HostError> {
+        diag_ir::policy::check_service(service, layer, permission).map_err(HostError::from)
+    }
+
+    /// [`diag_ir::policy::check_program`] with the refusal as the host reports it.
+    fn check_program(
+        program: &Program,
+        variant: Option<&EcuVariant<'_>>,
+        permission: Permission,
+    ) -> Result<(), (u32, HostError)> {
+        diag_ir::policy::check_program(program, variant, permission)
+            .map_err(|(pc, source)| (pc, source.into()))
+    }
 
     #[test]
     fn only_read_only_services_pass() {

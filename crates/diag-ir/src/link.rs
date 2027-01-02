@@ -9,7 +9,7 @@
 
 use std::fmt;
 
-use crate::declaration::Protocol;
+use crate::declaration::{EcuVariant, Protocol};
 
 /// The one protocol the runner supports: UDS on CAN, by its ISO 22900-2 (2022) short name
 /// (Annex B.1). Both worker kinds resolve the link's resource from the standard names (ADR-319).
@@ -18,6 +18,8 @@ pub const PROTOCOL_UDS_ON_CAN: &str = "ISO_14229_3_on_ISO_15765_2";
 /// name the CSV tables use, or the ISO 22900-2 (2022) short name the link names its resource by
 /// (Annex B.1, ADR-319).
 pub const UDS_ON_CAN_NAMES: [&str; 2] = ["ISO15765", PROTOCOL_UDS_ON_CAN];
+/// The bus type of UDS on CAN: dual-wire high-speed CAN (ISO 22900-2 (2022) Annex B.1).
+pub const BUS_TYPE_DWCAN: &str = "ISO_11898_2_DWCAN";
 /// The application layer a link carries.
 pub const UDS_LAYER: &str = "UDS";
 /// 11-bit IDs only: a 29-bit ID needs `CP_CanPhysReqFormat` / `CP_CanRespUSDTFormat`, which
@@ -183,7 +185,7 @@ pub fn wide_identifier(which: Identifier, id: u32) -> Option<LinkRefusal> {
 }
 
 /// Why a protocol cannot be the link of a job.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LinkRefusal {
     NoProtocol,
     SeveralProtocols,
@@ -277,6 +279,18 @@ pub fn only_protocol<T>(protocols: &[T]) -> Result<&T, LinkRefusal> {
         [] => Err(LinkRefusal::NoProtocol),
         _ => Err(LinkRefusal::SeveralProtocols),
     }
+}
+
+/// The link `variant` declares: its one protocol, checked. The first refusal is the one given.
+pub fn of_variant(variant: &EcuVariant<'_>) -> Result<DeclaredLink, LinkRefusal> {
+    let protocols: Vec<Protocol<'_>> = variant.protocols().into_iter().flatten().collect();
+    let protocol = only_protocol(&protocols)?;
+    check_protocol(&(*protocol).into()).map_err(|refusals| {
+        refusals
+            .into_iter()
+            .next()
+            .expect("check_protocol fails only with at least one refusal")
+    })
 }
 
 /// Whether a ComParam other than a timing may be set on the link: it is not one the link sets

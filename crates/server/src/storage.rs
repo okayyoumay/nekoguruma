@@ -421,10 +421,20 @@ pub(crate) async fn read_whole(
     store: &dyn MultipartStore,
     key: &ObjectKey,
     size: u64,
-    mut into: Vec<u8>,
+    into: Vec<u8>,
     room: usize,
 ) -> Result<Vec<u8>, ReadWholeError> {
     let body = store.get(key).await.map_err(ReadWholeError::Get)?;
+    read_body(body, size, into, room).await
+}
+
+/// [`read_whole`] for an object already fetched.
+pub(crate) async fn read_body(
+    body: ObjectBody,
+    size: u64,
+    mut into: Vec<u8>,
+    room: usize,
+) -> Result<Vec<u8>, ReadWholeError> {
     let start = into.len();
     let expected = usize::try_from(size).map_err(ReadWholeError::Size)?;
     into.reserve_exact(expected + READ_SPARE + room);

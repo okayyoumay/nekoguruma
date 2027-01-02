@@ -9,18 +9,11 @@
 //! - the negative-response shape of the variant's protocols, checked against what the workers
 //!   support (ADR-309 item 5) before it is used.
 
-use diag_ir::Op;
 use diag_ir::declaration::EcuVariant;
+use diag_ir::policy::{check_flash_rules, check_negative_shape};
 
 use crate::document::JobDocument;
 use crate::host::HostError;
-
-/// The response-pending codes the link has the worker absorb: 0x78
-/// (requestCorrectlyReceived-ResponsePending) only, since the link turns on `CP_RC78Handling`
-/// alone (`link.rs`). The worker could also absorb 0x21 and 0x23 (ADR-309 item 5), but a code
-/// the link does not turn on would reach the host, which would skip it and end in `NoResponse`,
-/// and a list without 0x78 would let the worker's 0x78 through as the answer (ADR-322 item 3).
-const SUPPORTED_PENDING: &[u8] = &[0x78];
 
 /// How a negative response looks: the marker, then the request's SID when it is echoed, with
 /// the code at `code_at`.
@@ -77,66 +70,11 @@ pub(crate) struct Expectation {
     pub(crate) negative: NegativeShape,
 }
 
-/// The request SID of service `service`, when `variant` declares it with a request and a
-/// positive response, the two a send-receive needs (ADR-322 item 1).
-pub fn declared_sid(variant: &EcuVariant<'_>, service: u32) -> Option<u8> {
-    let declared = variant.services()?.iter().find(|s| s.id() == service)?;
-    declared.positive()?;
-    Some(declared.request()?.sid())
-}
-
-/// The negative-response shape of `variant`'s protocols (ADR-321 item 4), refused unless each
-/// protocol declares one, all the same, and it is one the workers support (ADR-309 item 5): a
-/// `7F` marker, the request's SID after it and the code at the next byte, with the pending
-/// codes the link turns on (`SUPPORTED_PENDING`). The document comes from the server, so it is
-/// not trusted to be consistent (ADR-322 item 3).
+/// The negative-response shape of `variant`'s protocols, once
+/// [`check_negative_shape`] accepts it: the one shape it accepts is UDS's.
 pub(crate) fn negative_shape(variant: &EcuVariant<'_>) -> Result<NegativeShape, HostError> {
-    let mut shape: Option<NegativeShape> = None;
-    for protocol in variant.protocols().into_iter().flatten() {
-        let declared = protocol
-            .negative_shape()
-            .ok_or(HostError::BadNegativeShape(
-                "a protocol declares no negative-response shape",
-            ))?;
-        let declared = NegativeShape {
-            marker: declared.marker(),
-            echoes_sid: declared.echoes_sid(),
-            code_at: declared.code_at(),
-            pending: declared
-                .pending()
-                .map(|p| p.iter().collect())
-                .unwrap_or_default(),
-        };
-        match &shape {
-            Some(first) if *first != declared => {
-                return Err(HostError::BadNegativeShape(
-                    "the protocols declare different negative-response shapes",
-                ));
-            }
-            Some(_) => {}
-            None => shape = Some(declared),
-        }
-    }
-    let shape = shape.ok_or(HostError::BadNegativeShape(
-        "the variant declares no protocol",
-    ))?;
-    // The code follows the marker and any echoed SID.
-    if usize::from(shape.code_at) < 1 + usize::from(shape.echoes_sid) {
-        return Err(HostError::BadNegativeShape(
-            "the code is placed on the marker or the echoed service identifier",
-        ));
-    }
-    if shape.marker != 0x7F || !shape.echoes_sid || shape.code_at != 2 {
-        return Err(HostError::BadNegativeShape(
-            "only a 7F marker, the echoed service identifier and the code after it are supported",
-        ));
-    }
-    if shape.pending != SUPPORTED_PENDING {
-        return Err(HostError::BadNegativeShape(
-            "the pending codes must be 0x78 alone, the one the link has the worker absorb",
-        ));
-    }
-    Ok(shape)
+    check_negative_shape(variant)?;
+    Ok(NegativeShape::uds())
 }
 
 /// What the answer to a send-receive of `service` must look like, from `variant`.
@@ -185,59 +123,6 @@ pub(crate) fn prepare(
     Ok(expected)
 }
 
-/// Refuses a send-receive of a session change, a reset, an upload or a file transfer inside a
-/// recovery plan's transfer, from after its RequestDownload to its transfer exit, where
-/// `Program::validate` refuses the same `ServiceRequest` (ADR-250, ADR-322 item 2). The SID is
-/// the declared one (item 1), so this holds before the program runs; refused only at run time,
-/// it would fail after the erase.
-pub(crate) fn check_plans(
-    program: &diag_ir::Program,
-    variant: &EcuVariant<'_>,
-) -> Result<(), (u32, HostError)> {
-    for plan in &program.flash {
-        let b = &plan.boundaries;
-        let mut downloaded = false;
-        for pc in b.erase_pc..=b.transfer_exit_pc {
-            match program.code.get(pc as usize) {
-                Some(Op::ServiceRequest { service: 0x34 }) => downloaded = true,
-                Some(Op::SendReceive { service }) if downloaded => {
-                    if let Some(sid) = declared_sid(variant, *service) {
-                        check_flash_rules(sid, true).map_err(|error| (pc, error))?;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The first `Op::SendReceive` of `code`, and its index.
-pub(crate) fn first_send_receive(code: &[Op]) -> Option<u32> {
-    code.iter()
-        .position(|op| matches!(op, Op::SendReceive { .. }))
-        .map(|pc| u32::try_from(pc).unwrap_or(u32::MAX))
-}
-
-/// Refuses a send-receive whose SID `Program::validate` would refuse as a `ServiceRequest` at
-/// the same place (ADR-245, ADR-250, ADR-322 item 2). `Program::validate` sees no SID in a
-/// send-receive, so the policy applies this to the declared SID and the host to the sent one.
-/// `transfer` is whether the host tracks a transfer.
-/// - RequestDownload (0x34) and RequestTransferExit (0x37) belong at a recovery plan's
-///   declared boundaries, which only a `ServiceRequest` can be, so they are refused anywhere.
-/// - TransferData (0x36) goes through `FlashTransfer`'s block count (ADR-250).
-/// - DiagnosticSessionControl (0x10), ECUReset (0x11), RequestUpload (0x35) and
-///   RequestFileTransfer (0x38) end the transfer the host tracks, so they are refused while
-///   one is.
-pub(crate) fn check_flash_rules(sid: u8, transfer: bool) -> Result<(), HostError> {
-    match sid {
-        0x34 | 0x37 => Err(HostError::DownloadBySendReceive(sid)),
-        0x36 => Err(HostError::UseFlashTransfer),
-        0x10 | 0x11 | 0x35 | 0x38 if transfer => Err(HostError::TransferInterrupted(sid)),
-        _ => Ok(()),
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use diag_ir::IR_SCHEMA_VERSION;
@@ -245,8 +130,14 @@ pub(crate) mod tests {
         EcuDocumentT, EcuVariantT, NegativeShapeT, PositiveResponseT, RequestT, ServiceT,
         encode_ecu_document,
     };
+    use diag_ir::policy::declared_sid;
 
     use super::*;
+
+    /// [`diag_ir::policy::check_flash_rules`] with the refusal as the host reports it.
+    fn check_flash_rules(sid: u8, transfer: bool) -> Result<(), HostError> {
+        diag_ir::policy::check_flash_rules(sid, transfer).map_err(HostError::from)
+    }
 
     /// UDS's negative-response shape as the frontend declares it.
     pub(crate) fn uds_shape() -> NegativeShapeT {

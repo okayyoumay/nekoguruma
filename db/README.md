@@ -287,6 +287,15 @@ into the signed instruction of a job that names the artifact, and refuses that j
 `ARTIFACT_VERSION_NOT_RECORDED`) while the column is NULL. The ingestion of design 11.2, which is
 not built yet, fills it from the vendor manifest or the administrator's declaration.
 
+**Offline-kit marks: `ir_documents.offline_kit` (migration 0038, ADR-612)**
+`offline_kit` is true for a document the tenant's offline kits carry (design 5.7.2), false by
+default, set and cleared by an administrator's requests. The partial unique index
+`ir_documents_one_offline_kit_plan` on (`tenant_id`), over marked identification plans, keeps a
+tenant to one marked plan; changes of one tenant's marks take the advisory lock
+`offlineKitMark/<tenant>` for their transaction. The mark is a column and not a table of its own,
+since it says one thing of one row, the index holds the one-plan rule without a second copy of the
+kind, and who set it and when is in `audit_log`.
+
 **IR documents: `ir_documents.extension_id` is nullable (migration 0015, ADR-500)**
 The document store route writes a row from the bytes of a document alone, and a document carries
 no ID of an extension package, so `extension_id` may be NULL; a placeholder would look like a real
@@ -457,6 +466,11 @@ written today:
   `confirmation_level` are NULL, and `detail` has `datasets`, `workRecords`, `annotations`,
   `oldestRetainUntil` and `newestRetainUntil`, and no ID. `recorded_at` is the
   `jobs.dataset_removed_at` of the jobs that transaction marked.
+- `offlineKitDocumentMarked` and `offlineKitDocumentUnmarked` (`PUT` or `DELETE
+  /api/v1/offline-kit/documents/{sha256}`, ADR-612; one row per request that changes a mark, in
+  the mark's transaction, none for a repeat or a refusal): `tenant_id` and `operator_id` name the
+  caller; `detail` has `digest`, `kind` and, for a plan that replaced another, `replaced`, the
+  earlier plan's digest. The other columns are NULL.
 - `retentionSettingChanged` (`PUT` or `DELETE /api/v1/retention-settings/{kind}`, ADR-587; one
   row per actual change, none for a request that leaves the setting as it is): `operator_id` is
   the administrator, `agent_id`, `job_id`, `vin` and `confirmation_level` are NULL, and `detail`

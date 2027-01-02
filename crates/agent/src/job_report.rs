@@ -821,10 +821,10 @@ pub(crate) fn on_site_text(reason: &OnSiteReason) -> String {
 mod tests {
     use super::*;
     use crate::guards::GuardError;
-    use crate::inputs::TableError;
     use crate::journal::StepRef;
     use crate::journal::{ControlItem, ControlOutcome, ControlStart, SettledBy};
     use diag_ir::VmState;
+    use diag_ir::sources::TableError;
     use diag_ir::{Idempotency, Interruptible, Op, Section, Vm, VmError, WaitingOn};
     use std::path::PathBuf;
 

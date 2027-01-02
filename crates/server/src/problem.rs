@@ -47,6 +47,7 @@ pub struct Problem {
     title: &'static str,
     code: Option<&'static str>,
     state: Option<String>,
+    detail: Option<String>,
     missing: Vec<String>,
     /// How many names are missing, `missing` holding the first of them.
     missing_count: usize,
@@ -62,6 +63,7 @@ impl Problem {
             title,
             code: None,
             state: None,
+            detail: None,
             missing: Vec::new(),
             missing_count: 0,
         }
@@ -73,6 +75,7 @@ impl Problem {
             title,
             code: Some(code),
             state: None,
+            detail: None,
             missing: Vec::new(),
             missing_count: 0,
         }
@@ -87,6 +90,7 @@ impl Problem {
             title,
             code: None,
             state: Some(state),
+            detail: None,
             missing: Vec::new(),
             missing_count: 0,
         }
@@ -113,6 +117,22 @@ impl Problem {
     }
 }
 
+impl Problem {
+    /// A problem that says why a stored item is refused (the offline kit mark's 422, ADR-612).
+    /// `detail` comes from what the server holds, not from the request.
+    pub fn with_detail(
+        status: StatusCode,
+        title: &'static str,
+        code: &'static str,
+        detail: String,
+    ) -> Problem {
+        Problem {
+            detail: Some(detail),
+            ..Problem::with_code(status, title, code)
+        }
+    }
+}
+
 impl IntoResponse for Problem {
     fn into_response(self) -> Response {
         let mut body = serde_json::json!({
@@ -125,6 +145,9 @@ impl IntoResponse for Problem {
         }
         if let Some(state) = self.state {
             body["state"] = state.into();
+        }
+        if let Some(detail) = self.detail {
+            body["detail"] = detail.into();
         }
         if !self.missing.is_empty() {
             body["missing"] = self.missing.into();

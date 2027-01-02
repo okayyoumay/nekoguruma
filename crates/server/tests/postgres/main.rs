@@ -40,6 +40,7 @@ mod migrations;
 mod object_server;
 mod object_server_rustfs;
 mod object_server_tls;
+mod offline_kit;
 mod record_templates;
 mod record_verdicts;
 mod redeem;

@@ -45,7 +45,7 @@ use diag_ir::{
 };
 
 use crate::host::{HostError, OwnRead, ProcedurePosition, ResendClass, SendState};
-use crate::inputs::{FieldBytes, Reading, RuntimeInputs, ServiceSources};
+use crate::inputs::{FieldBytes, Reading, RuntimeInputs};
 use crate::inputs::{read_identity_bytes, resolve_identity, resolve_source};
 use crate::journal::Vin;
 use crate::journal::{
@@ -53,6 +53,7 @@ use crate::journal::{
 };
 use crate::oplog::LogSafe;
 use crate::runner::{JobError, JobLimits};
+use diag_ir::sources::ServiceSources;
 
 /// How a job whose journal exists goes on.
 #[derive(Debug, Clone, PartialEq)]

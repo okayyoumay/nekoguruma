@@ -100,8 +100,8 @@ mod restart;
 use std::time::Duration;
 
 use agent::host::HostError;
-use agent::inputs::{Encoding, ServiceField, ServiceSources};
 use agent::journal::{JobKey, StageId, StepRef};
+use diag_ir::sources::{Encoding, ServiceField, ServiceSources};
 use diag_ir::{
     FlashRecovery, IR_SCHEMA_VERSION, Idempotency, IdentitySources, Interruptible, Op,
     Precondition, Program, RecoveryBoundaries, RecoveryRequired, RecoveryTiming, Satisfied,
@@ -502,11 +502,9 @@ fn converted_spec() -> JobSpec {
     .expect("the document carries its procedure")
     .program()
     .clone();
-    let sources = ServiceSources::from_document(
-        &agent::JobDocument::new(document.clone()).expect("the document loads"),
-        &program,
-    )
-    .expect("the document's identity table");
+    let loaded = agent::JobDocument::new(document.clone()).expect("the document loads");
+    let sources = ServiceSources::from_variant(&loaded.variant(), &program)
+        .expect("the document's identity table");
     JobSpec {
         program,
         document: Some(document),
@@ -594,11 +592,9 @@ fn held_controls_spec() -> JobSpec {
     .expect("the document carries its procedure")
     .program()
     .clone();
-    let sources = ServiceSources::from_document(
-        &agent::JobDocument::new(document.clone()).expect("the document loads"),
-        &program,
-    )
-    .expect("the document's identity table");
+    let loaded = agent::JobDocument::new(document.clone()).expect("the document loads");
+    let sources = ServiceSources::from_variant(&loaded.variant(), &program)
+        .expect("the document's identity table");
     JobSpec {
         program,
         document: Some(document),

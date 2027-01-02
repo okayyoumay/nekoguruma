@@ -188,6 +188,45 @@ pub(crate) async fn retention_setting_changed(
     Ok(())
 }
 
+/// A change of a document's offline-kit mark, and the plan a newly marked one unmarked.
+pub(crate) struct OfflineKitMark<'a> {
+    pub(crate) digest: &'a str,
+    pub(crate) kind: &'a str,
+    pub(crate) marked: bool,
+    pub(crate) replaced: Option<&'a str>,
+}
+
+/// Writes the `offlineKitDocumentMarked` or `offlineKitDocumentUnmarked` row of a mark that this
+/// transaction set or cleared (design 5.7.2, ADR-612). The detail holds the document's digest and
+/// kind, and for a plan that replaced another the replaced one's digest. The row has no job, agent
+/// or VIN. A request that changes nothing writes none.
+pub(crate) async fn offline_kit_mark_changed(
+    tx: &mut PgConnection,
+    tenant_id: &str,
+    operator_id: &str,
+    mark: &OfflineKitMark<'_>,
+) -> Result<(), sqlx::Error> {
+    let action = if mark.marked {
+        "offlineKitDocumentMarked"
+    } else {
+        "offlineKitDocumentUnmarked"
+    };
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, operator_id, action, detail) \
+         VALUES ($1::uuid, $2::uuid, $3, jsonb_strip_nulls(jsonb_build_object(\
+             'digest', $4::text, 'kind', $5::text, 'replaced', $6::text)))",
+    )
+    .bind(tenant_id)
+    .bind(operator_id)
+    .bind(action)
+    .bind(mark.digest)
+    .bind(mark.kind)
+    .bind(mark.replaced)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
 /// Writes the `vinDeletionRequested` row of a VIN deletion request made in this transaction
 /// (design 4.3, ADR-604). It is not of one job and holds no VIN-derived value.
 pub(crate) async fn vin_deletion_requested(

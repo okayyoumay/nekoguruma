@@ -145,6 +145,8 @@ channels:
       logUploadCommand: { $ref: '#/components/messages/LogUploadCommand' }
       logUploadAnswer: { $ref: '#/components/messages/LogUploadAnswer' }
       commandRejected: { $ref: '#/components/messages/CommandRejected' }
+      offlineKit: { $ref: '#/components/messages/OfflineKit' }
+      offlineKitAnswer: { $ref: '#/components/messages/OfflineKitAnswer' }
 
   browserStream:
     address: /ws/v1
@@ -255,6 +257,20 @@ operations:
     summary: Agent → server. What the agent did with a log request (8.11, ADR-508)
     messages:
       - { $ref: '#/channels/agentControl/messages/logUploadAnswer' }
+
+  deliverOfflineKit:
+    action: receive
+    channel: { $ref: '#/channels/agentControl' }
+    summary: Server → agent. An offline kit and its offline token (5.7.2, ADR-612)
+    messages:
+      - { $ref: '#/channels/agentControl/messages/offlineKit' }
+
+  answerOfflineKit:
+    action: send
+    channel: { $ref: '#/channels/agentControl' }
+    summary: Agent → server. Whether the agent holds an offline kit (5.7.2, ADR-612)
+    messages:
+      - { $ref: '#/channels/agentControl/messages/offlineKitAnswer' }
 
   keepAlive:
     action: send
@@ -654,6 +670,54 @@ components:
       examples:
         - payload: {"type": "logUploadAnswer", "jobId": "0194f0a2-7c3e-7d11-8a52-3f6f9b1c2d4f", "generation": 1, "outcome": "queued"}
         - payload: {"type": "logUploadAnswer", "jobId": "0194f0a2-7c3e-7d11-8a52-3f6f9b1c2d4f", "generation": 1, "outcome": "busy"}
+
+    OfflineKit:
+      name: offlineKit
+      summary: Server → agent. An offline kit to hold (5.7.2, ADR-593, ADR-612)
+      description: |
+        `kit` is the signed kit envelope and `offlineToken` the signed offline token that goes
+        with it, each in base64 (11.1); the server sends both, and a message that lacks one is
+        answered with a refusal (`malformed` or `tokenRefused`). The agent takes one kit at a time, in the order received,
+        and answers each with `offlineKitAnswer`; at most four wait, and a further one is dropped
+        with no answer. A connection that ends leaves a kit unanswered.
+      payload:
+        type: object
+        additionalProperties: false
+        required: [type, kitId]
+        properties:
+          type: { const: offlineKit }
+          kitId: { type: string, format: uuid, description: The kit's ID, which the answer repeats }
+          kit: { type: string, contentEncoding: base64 }
+          offlineToken: { type: string, contentEncoding: base64 }
+      examples:
+        - payload: {"type": "offlineKit", "kitId": "0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a90", "kit": "AQ==", "offlineToken": "AQ=="}
+
+    OfflineKitAnswer:
+      name: offlineKitAnswer
+      summary: Agent → server. Whether the agent holds the kit (5.7.2, ADR-612)
+      description: |
+        `accepted`: every document of the kit was fetched and the kit is held. Any other outcome
+        is a refusal, after which the agent holds what it held before. `malformed`,
+        `unsupportedVersion`, `unknownKey`, `badSignature` and `notForThisAgent`: the kit does
+        not open (also `malformed` when it is not the kit `kitId` names). `tokenRefused`: the
+        offline token does not verify or is not this kit's. `expired`, `stale` (not issued later
+        than the held kit). `documentUnavailable`, `notReadOnly`, `needsServer`,
+        `actuatorTest`, `presetTakesNoKit`, `operatorNotAllowed`: the agent's judgement of the
+        kit. `storeFailed`: the agent's kit store or issue-time mark cannot be used.
+      payload:
+        type: object
+        additionalProperties: false
+        required: [type, kitId, outcome]
+        properties:
+          type: { const: offlineKitAnswer }
+          kitId: { type: string, format: uuid }
+          outcome:
+            enum: [accepted, malformed, unsupportedVersion, unknownKey, badSignature, notForThisAgent,
+                   tokenRefused, expired, stale, presetTakesNoKit, operatorNotAllowed,
+                   documentUnavailable, notReadOnly, needsServer, actuatorTest, storeFailed]
+      examples:
+        - payload: {"type": "offlineKitAnswer", "kitId": "0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a90", "outcome": "accepted"}
+        - payload: {"type": "offlineKitAnswer", "kitId": "0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a90", "outcome": "stale"}
 
     Heartbeat:
       name: heartbeat

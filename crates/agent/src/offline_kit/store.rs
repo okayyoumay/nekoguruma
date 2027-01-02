@@ -282,6 +282,21 @@ impl KitStore {
         self.read().inspect_err(log_store_error)
     }
 
+    /// Whether `kit`, just arrived, has expired already, judged as a run is (ADR-486). Its
+    /// issue time raises the issue-time mark first, which is synced, so a kit refused on the
+    /// way to [`KitStore::keep`] raises it too.
+    ///
+    /// Blocking (file syncs).
+    pub fn expired_on_arrival(&self, kit: &VerifiedKit) -> Result<bool, StoreError> {
+        self.marks.raise(kit.kit().issued_at);
+        self.marks
+            .sync()
+            .map_err(StoreError::from)
+            .inspect_err(log_store_error)?;
+        let judged = self.marks.judge(&*self.clock, kit.kit().expires_at);
+        Ok(matches!(judged, Verdict::Expired { .. }))
+    }
+
     /// Keeps `kit`, which the caller has judged ([`super::judge`]). With no kit held, or the
     /// same envelope again, it is held with the count so far; a kit issued later than the held
     /// one replaces it and starts at no runs; any other is refused. The kit's issue time raises

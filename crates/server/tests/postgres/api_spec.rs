@@ -23,8 +23,9 @@ use serde_json::{Value, json};
 use server::{AppState, Hasher, Hub, InstructionKey, OperatorSessions, Sessions};
 use shared_proto::{
     AbiInterpretation, AgentEventKind, AgentEventMessage, AgentMessage, CapabilitiesReport,
-    HmiRequestBody, InstructionRejectReason, JobId, LogUploadOutcome, ReportedMode, ReportedOs,
-    ReportedPlatform, ReportedSigner, ReportedVci, ReportedWorker, ServerMessage, VciApi,
+    HmiRequestBody, InstructionRejectReason, JobId, LogUploadOutcome, OfflineKitOutcome,
+    ReportedMode, ReportedOs, ReportedPlatform, ReportedSigner, ReportedVci, ReportedWorker,
+    ServerMessage, VciApi,
 };
 use tower::ServiceExt;
 
@@ -456,6 +457,18 @@ samples! { server_samples, ServerMessage, Sample;
         let m = ServerMessage::LogUploadCommand { job_id: job(), generation: 1 };
         vec![server(m.clone(), m)]
     };
+    ServerMessage::OfflineKit { .. } => vec![server(
+        ServerMessage::OfflineKit {
+            kit_id: "0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a90".into(),
+            kit: None,
+            offline_token: None,
+        },
+        ServerMessage::OfflineKit {
+            kit_id: "0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a90".into(),
+            kit: Some("AA==".into()),
+            offline_token: Some("AA==".into()),
+        },
+    )];
     ServerMessage::Heartbeat => vec![server(ServerMessage::Heartbeat, ServerMessage::Heartbeat)];
 }
 
@@ -544,6 +557,13 @@ samples! { agent_samples, AgentMessage, Sample;
             job_id: job(),
             generation: 1,
             outcome: LogUploadOutcome::Queued,
+        };
+        vec![agent(m.clone(), m)]
+    };
+    AgentMessage::OfflineKitAnswer { .. } => {
+        let m = AgentMessage::OfflineKitAnswer {
+            kit_id: "0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a90".into(),
+            outcome: OfflineKitOutcome::Accepted,
         };
         vec![agent(m.clone(), m)]
     };

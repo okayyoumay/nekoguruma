@@ -19,6 +19,8 @@
 //!   same way (ADR-559, design 6.3);
 //! - the offline kit ([`offline_kit`]): the server signs the kit's payload bytes into that
 //!   envelope under another tag, and the agent opens it the same way (ADR-593, design 5.7.2);
+//! - the offline token ([`offline_token`]): the server signs it into the same envelope under a
+//!   tag of its own and delivers it with a kit (ADR-612, design 5.7.2);
 //! - the server's answer proof ([`answer`]): the server signs a transcript that binds an answer
 //!   to the request it answers, and the agent verifies it before it parses the answer
 //!   (ADR-504, design 14.4).
@@ -26,8 +28,8 @@
 //! Signing and verifying for a purpose go through [`sign_tagged`] and [`verify_tagged`], which
 //! put the purpose's own tag in front of the message, so a signature made for one purpose
 //! never verifies for another. The connection proof, the job instruction, the registration
-//! request, the registration response, the server's answer proof, the approval token and the
-//! offline kit each have a tag of their own. The untagged primitive is not exported.
+//! request, the registration response, the server's answer proof, the approval token, the
+//! offline kit and the offline token each have a tag of their own. The untagged primitive is not exported.
 //!
 //! # Encodings
 //!
@@ -44,6 +46,7 @@ pub mod approval;
 pub mod instruction;
 mod key;
 pub mod offline_kit;
+pub mod offline_token;
 pub mod proof;
 pub mod registration;
 

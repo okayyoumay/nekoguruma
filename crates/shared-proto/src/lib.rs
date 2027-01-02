@@ -27,8 +27,8 @@ pub use control::{
     HEARTBEAT_MISSED_LIMIT, HmiRequestBody, LogUploadOutcome, MAX_CAPABILITY_SCHEMA_VERSIONS,
     MAX_CAPABILITY_TEXT_LEN, MAX_CAPABILITY_VCIS, MAX_CAPABILITY_WORKERS, MAX_CONTROL_MESSAGE_LEN,
     MAX_HEARTBEAT_SECS, MAX_PROGRESS_PERMILLE, MAX_RECONCILE_HELD_JOBS, MIN_HEARTBEAT_SECS,
-    ReportedMode, ReportedOs, ReportedPlatform, ReportedSigner, ReportedVci, ReportedWorker,
-    ServerMessage, VciApi, VciReason, WorkerReason, close_reason,
+    OfflineKitOutcome, ReportedMode, ReportedOs, ReportedPlatform, ReportedSigner, ReportedVci,
+    ReportedWorker, ServerMessage, VciApi, VciReason, WorkerReason, close_reason,
 };
 mod instruction;
 pub use instruction::{
@@ -39,6 +39,10 @@ mod offline_kit;
 pub use offline_kit::{
     MAX_KIT_RUNS, MAX_KIT_VALIDITY_SECS, MAX_OFFLINE_KIT_LEN, OFFLINE_KIT_VERSION, OfflineKit,
     OfflineKitError,
+};
+mod offline_token;
+pub use offline_token::{
+    MAX_OFFLINE_TOKEN_LEN, OFFLINE_TOKEN_VERSION, OfflineToken, OfflineTokenError,
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;

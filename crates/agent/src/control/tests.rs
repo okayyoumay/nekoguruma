@@ -23,7 +23,8 @@ use shared_crypto::registration::RegistrationCode;
 use shared_crypto::{SignError, SignErrorKind, Signature, SigningKey};
 use shared_proto::{
     AgentId, AgentMessage, CLOSE_CODE_TOO_BIG, CONTROL_SUBPROTOCOL, INSTRUCTION_VERSION, JobId,
-    JobInstruction, JobKind, LogUploadOutcome, MAX_CONTROL_MESSAGE_LEN, ServerMessage, VciId, Vin,
+    JobInstruction, JobKind, LogUploadOutcome, MAX_CONTROL_MESSAGE_LEN, OfflineKitOutcome,
+    ServerMessage, VciId, Vin,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
@@ -43,6 +44,7 @@ use crate::identity::load_or_create;
 use crate::identity::store::{MemoryStore, SecretName};
 use crate::instruction::VerifiedInstruction;
 use crate::log_upload::{Handled as LogHandled, NoLogUploads};
+use crate::offline_kit::receive::{Answering, KitOffer, NoOfflineKits};
 use crate::outbox::{Kind, Outbox, Probe};
 use crate::registration::{Request as RegisterRequest, register_in};
 use crate::server_http::Timeouts;
@@ -357,6 +359,8 @@ struct Opts {
     ledger_probe: Option<Probe>,
     /// What log requests go to, in place of the scripted handler.
     log_uploads: Option<Arc<dyn LogUploads>>,
+    /// What offered offline kits go to; the refusing default unless a test brings one.
+    offline_kits: Option<Arc<dyn OfflineKits>>,
     /// Gives the session the agent's own job intake over the fixture's stores, in place of the
     /// recording one.
     job_intake: bool,
@@ -376,6 +380,7 @@ impl Default for Opts {
             mark_probe: None,
             ledger_probe: None,
             log_uploads: None,
+            offline_kits: None,
             job_intake: false,
             capabilities: None,
         }
@@ -759,6 +764,7 @@ impl Env {
             ledger: ledger.clone(),
             outcomes: outcomes.clone(),
             log_uploads: Arc::clone(&log_seam),
+            offline_kits: opts.offline_kits.unwrap_or_else(|| Arc::new(NoOfflineKits)),
             capabilities: capabilities.clone(),
         };
         let started = Instant::now();
@@ -835,6 +841,7 @@ impl Env {
             ledger: ledger.clone(),
             outcomes: outcomes.clone(),
             log_uploads: Arc::clone(&self.log_seam),
+            offline_kits: Arc::new(NoOfflineKits),
             capabilities: self.capabilities.clone(),
         };
         self.handle = self
@@ -1881,6 +1888,7 @@ async fn a7_a_key_with_another_fingerprint_is_a_key_mismatch() {
         ledger: open_ledger(&fx, None),
         outcomes: open_outcomes(&fx),
         log_uploads: Arc::new(NoLogUploads),
+        offline_kits: Arc::new(NoOfflineKits),
         capabilities: Reporter::fixed(None),
     };
     let error = fx.open().unwrap().start_with(&other, seams).unwrap_err();
@@ -1957,6 +1965,7 @@ async fn a11_a_second_open_in_the_same_process_is_already_running() {
         ledger: open_ledger(&fx, None),
         outcomes: open_outcomes(&fx),
         log_uploads: Arc::new(NoLogUploads),
+        offline_kits: Arc::new(NoOfflineKits),
         capabilities: Reporter::fixed(None),
     };
     let handle = first.start_with(&fx.key.public_key(), seams).unwrap();
@@ -2025,6 +2034,7 @@ fn a12_runtime_shutdown_and_an_unstarted_opened_release_both_locks() {
             ledger: open_ledger(&fx, None),
             outcomes: open_outcomes(&fx),
             log_uploads: Arc::new(NoLogUploads),
+            offline_kits: Arc::new(NoOfflineKits),
             capabilities: Reporter::fixed(None),
         };
         let handle = fx
@@ -5568,6 +5578,7 @@ async fn r1_over_real_loopback_an_exchange_an_upgrade_a_heartbeat_and_a_stop() {
                 ledger: open_ledger(&fx, None),
                 outcomes: open_outcomes(&fx),
                 log_uploads: Arc::new(NoLogUploads),
+                offline_kits: Arc::new(NoOfflineKits),
                 capabilities: Reporter::fixed(None),
             },
         )
@@ -5638,6 +5649,7 @@ async fn r1_over_real_loopback_a_refused_connection_and_then_the_server_appears(
                 ledger: open_ledger(&fx, None),
                 outcomes: open_outcomes(&fx),
                 log_uploads: Arc::new(NoLogUploads),
+                offline_kits: Arc::new(NoOfflineKits),
                 capabilities: Reporter::fixed(None),
             },
         )
@@ -7440,6 +7452,7 @@ async fn i1_an_impostor_on_a_real_port_gets_no_upgrade_and_no_frame_is_read() {
                 ledger: open_ledger(&fx, None),
                 outcomes: open_outcomes(&fx),
                 log_uploads: Arc::new(NoLogUploads),
+                offline_kits: Arc::new(NoOfflineKits),
                 capabilities: Reporter::fixed(None),
             },
         )
@@ -7489,6 +7502,7 @@ async fn i1_an_impostor_on_a_real_port_gets_no_upgrade_and_no_frame_is_read() {
                 ledger: open_ledger(&fx2, None),
                 outcomes: open_outcomes(&fx2),
                 log_uploads: Arc::new(NoLogUploads),
+                offline_kits: Arc::new(NoOfflineKits),
                 capabilities: Reporter::fixed(None),
             },
         )
@@ -7797,6 +7811,57 @@ async fn l7_a_log_read_cut_off_by_a_reconnect_frees_the_lock_for_the_next_comman
     );
     let entries = uploads.entries_for_test().await;
     assert_eq!((entries.len(), entries[0].length), (1, 4));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Offline kits (ADR-612).
+
+/// Accepts every kit once the test lets it, and notes what it was offered.
+struct HeldKits {
+    offered: Mutex<Vec<String>>,
+    go: tokio::sync::Semaphore,
+}
+
+impl OfflineKits for HeldKits {
+    fn offer(&self, offer: KitOffer) -> Answering<'_> {
+        Box::pin(async move {
+            self.offered.lock().unwrap().push(offer.kit_id);
+            self.go.acquire().await.unwrap().forget();
+            OfflineKitOutcome::Accepted
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_offered_kit_is_answered_in_turn_while_commands_go_on() {
+    const FIRST: &str = "0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a90";
+    const SECOND: &str = "0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a91";
+    let kits = Arc::new(HeldKits {
+        offered: Mutex::default(),
+        go: tokio::sync::Semaphore::new(0),
+    });
+    let mut env = Env::with(Opts {
+        offline_kits: Some(Arc::<HeldKits>::clone(&kits)),
+        ..Opts::default()
+    });
+    let (_, mut ws) = env.connected(60).await;
+    for id in [FIRST, SECOND] {
+        let text = format!(r#"{{"type":"offlineKit","kitId":"{id}"}}"#);
+        send(&mut ws, &text).await;
+    }
+    // A command is answered while the first kit is still in hand.
+    send(&mut ws, &job_command("meanwhile")).await;
+    let (_, message) = answer(&mut ws).await;
+    assert_eq!(message["commandId"], "meanwhile");
+    assert_eq!(*kits.offered.lock().unwrap(), [FIRST]);
+    for id in [FIRST, SECOND] {
+        kits.go.add_permits(1);
+        let (_, message) = answer(&mut ws).await;
+        assert_eq!(
+            message,
+            serde_json::json!({"type": "offlineKitAnswer", "kitId": id, "outcome": "accepted"})
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

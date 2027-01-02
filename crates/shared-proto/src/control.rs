@@ -182,6 +182,27 @@ pub enum ServerMessage {
         job_id: JobId,
         generation: u64,
     },
+    /// An offline kit to hold (5.7.2, ADR-593), with the offline token that comes with it
+    /// (ADR-612). The agent answers `offlineKitAnswer`.
+    OfflineKit {
+        /// The kit's ID, a canonical UUID, by which the answer names it.
+        kit_id: String,
+        /// base64 of the kit's signed envelope. `None` when the property is missing or is not a
+        /// string, which the agent answers as `malformed`.
+        #[serde(
+            default,
+            deserialize_with = "lenient_string",
+            skip_serializing_if = "Option::is_none"
+        )]
+        kit: Option<String>,
+        /// base64 of the token's signed envelope. `None` as for `kit`, answered `tokenRefused`.
+        #[serde(
+            default,
+            deserialize_with = "lenient_string",
+            skip_serializing_if = "Option::is_none"
+        )]
+        offline_token: Option<String>,
+    },
     /// The echo of the agent's heartbeat.
     Heartbeat,
 }
@@ -227,6 +248,41 @@ pub enum AgentMessage {
         generation: u64,
         outcome: LogUploadOutcome,
     },
+    /// Whether the agent holds an `offlineKit` (5.7.2, ADR-612).
+    OfflineKitAnswer {
+        kit_id: String,
+        outcome: OfflineKitOutcome,
+    },
+}
+
+/// What an agent answers to an `offlineKit`: it holds the kit, or why it refused it. A refused
+/// kit changes nothing the agent held before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OfflineKitOutcome {
+    /// Every document was fetched and the kit is held.
+    Accepted,
+    /// The kit's envelope or body cannot be read, or is not the kit the message names.
+    Malformed,
+    UnsupportedVersion,
+    UnknownKey,
+    BadSignature,
+    NotForThisAgent,
+    /// The offline token does not verify, or is not the one of this kit.
+    TokenRefused,
+    /// The kit had expired when it arrived.
+    Expired,
+    /// The kit is not issued later than the held one (ADR-594).
+    Stale,
+    PresetTakesNoKit,
+    OperatorNotAllowed,
+    /// A document or the plan of the kit could not be fetched, or does not hash to its name.
+    DocumentUnavailable,
+    NotReadOnly,
+    NeedsServer,
+    ActuatorTest,
+    /// The agent's kit store or issue-time mark cannot be read or written.
+    StoreFailed,
 }
 
 /// What an agent answers to a `logUploadCommand` (ADR-508 item 5).
@@ -509,6 +565,8 @@ fn allowed(direction: Direction, ty: &str) -> Option<&'static [&'static str]> {
         (ToServer, "commandRejected") => &["commandId", "reason"],
         (ToServer, "reconcile") => &["heldJobs"],
         (ToServer, "logUploadAnswer") => &["jobId", "generation", "outcome"],
+        (ToAgent, "offlineKit") => &["kitId", "kit", "offlineToken"],
+        (ToServer, "offlineKitAnswer") => &["kitId", "outcome"],
         (ToServer, "capabilities") => &[
             "agentVersion",
             "protocolVersion",
@@ -604,6 +662,14 @@ fn check_secs(secs: u32) -> Result<(), ControlError> {
     }
 }
 
+fn check_kit_id(kit_id: &str) -> Result<(), ControlError> {
+    if crate::is_canonical_uuid(kit_id) {
+        Ok(())
+    } else {
+        Err(ControlError::Refused("kitId is not a canonical UUID"))
+    }
+}
+
 fn check_permille(permille: u16) -> Result<(), ControlError> {
     if permille <= MAX_PROGRESS_PERMILLE {
         Ok(())
@@ -629,6 +695,7 @@ impl ServerMessage {
     fn check(&self) -> Result<(), ControlError> {
         match self {
             Self::Hello { heartbeat_secs } => check_secs(*heartbeat_secs),
+            Self::OfflineKit { kit_id, .. } => check_kit_id(kit_id),
             _ => Ok(()),
         }
     }
@@ -673,6 +740,7 @@ impl AgentMessage {
                 Err(ControlError::OutOfRange("heldJobs"))
             }
             Self::Capabilities(report) => report.check(),
+            Self::OfflineKitAnswer { kit_id, .. } => check_kit_id(kit_id),
             _ => Ok(()),
         }
     }
@@ -708,7 +776,7 @@ mod tests {
         v["type"].as_str().unwrap()
     }
 
-    const SERVER_TYPES: [&str; 8] = [
+    const SERVER_TYPES: [&str; 9] = [
         "hello",
         "jobCommand",
         "cancelCommand",
@@ -716,9 +784,10 @@ mod tests {
         "seedKeyResponse",
         "eventAck",
         "logUploadCommand",
+        "offlineKit",
         "heartbeat",
     ];
-    const AGENT_TYPES: [&str; 7] = [
+    const AGENT_TYPES: [&str; 8] = [
         "commandAck",
         "commandRejected",
         "agentEvent",
@@ -726,6 +795,7 @@ mod tests {
         "reconcile",
         "logUploadAnswer",
         "capabilities",
+        "offlineKitAnswer",
     ];
 
     #[test]
@@ -902,6 +972,43 @@ mod tests {
         // A command is not an agent message, nor an answer a server message.
         AgentMessage::decode(r#"{"type":"logUploadCommand","jobId":"j","generation":1}"#)
             .unwrap_err();
+    }
+
+    #[test]
+    fn an_offline_kit_and_its_answer_name_the_kit_by_a_canonical_uuid() {
+        const KIT: &str = "0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a90";
+        // A kit or a token that is missing or no string is still a message to answer.
+        let text = format!(r#"{{"type":"offlineKit","kitId":"{KIT}","kit":7}}"#);
+        assert!(matches!(
+            ServerMessage::decode(&text).unwrap(),
+            ServerMessage::OfflineKit {
+                kit: None,
+                offline_token: None,
+                ..
+            }
+        ));
+        for text in [
+            r#"{"type":"offlineKit","kit":"AA==","offlineToken":"AA=="}"#,
+            r#"{"type":"offlineKit","kitId":"k","kit":"AA==","offlineToken":"AA=="}"#,
+        ] {
+            ServerMessage::decode(text).unwrap_err();
+        }
+        for outcome in [r#""accepted""#, r#""tokenRefused""#, r#""stale""#] {
+            let text =
+                format!(r#"{{"type":"offlineKitAnswer","kitId":"{KIT}","outcome":{outcome}}}"#);
+            let back = AgentMessage::decode(&text).unwrap().encode().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&back).unwrap(),
+                serde_json::from_str::<Value>(&text).unwrap()
+            );
+        }
+        for text in [
+            r#"{"type":"offlineKitAnswer","kitId":"k","outcome":"accepted"}"#.to_owned(),
+            format!(r#"{{"type":"offlineKitAnswer","kitId":"{KIT}","outcome":"refused"}}"#),
+            format!(r#"{{"type":"offlineKitAnswer","kitId":"{KIT}"}}"#),
+        ] {
+            AgentMessage::decode(&text).unwrap_err();
+        }
     }
 
     #[test]

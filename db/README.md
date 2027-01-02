@@ -296,6 +296,15 @@ tenant to one marked plan; changes of one tenant's marks take the advisory lock
 since it says one thing of one row, the index holds the one-plan rule without a second copy of the
 kind, and who set it and when is in `audit_log`.
 
+**Issued offline kits: `offline_kits` (migration 0039, ADR-612, ADR-615)**
+One row per kit the server issued, keyed by the kit ID: the tenant, the agent and the operator it
+was issued to, the times of issue and expiry, the run limit, the identification plan's digest
+(NULL for a kit with none) and the digests of the documents the kit lists. The download route
+reads it to tell what a kit names; the documents of the plan come from
+`identification_plan_documents`. The digests are an array, since a kit is written once and read as
+a whole; the plan's digest has a foreign key to `ir_documents`, the array's elements have none.
+No part of the server writes the table yet.
+
 **IR documents: `ir_documents.extension_id` is nullable (migration 0015, ADR-500)**
 The document store route writes a row from the bytes of a document alone, and a document carries
 no ID of an extension package, so `extension_id` may be NULL; a placeholder would look like a real

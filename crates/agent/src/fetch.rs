@@ -1,8 +1,11 @@
 //! The agent's download leg (design 4.1, 8.2.6, 14.3, ADR-497 items 6 to 8): fetching what a
 //! verified job instruction names, a document by its hash or the artifact by its hash, from the
 //! object store through a presigned GET URL the server answers. An identification instruction also
-//! names its plan by its hash, and through the plan the documents the plan lists (ADR-600).
+//! names its plan by its hash, and through the plan the documents the plan lists (ADR-600). A
+//! delivered offline kit names its documents and plan the same way, and the route is then asked by
+//! the kit's ID in place of a job (ADR-615).
 //!
+//! - [`kit`]: the [`Fetcher`] as the source of an offline kit's documents
 //! - [`route`]: `POST /api/v1/agent/downloads`, its strict answer and its classes
 //! - [`store`]: the cache under `<state>/objects/`: the directory lock, the temporary area, the
 //!   rename into a name that is the digest, and the check at every load
@@ -24,11 +27,11 @@
 //!   length: the fetch ends and the job cannot start
 //! - [`FetchError::Local`]: the disk (or a cached name that is not a regular file): not retried by
 //!   the library, and nothing is deleted or evicted
-//! - [`FetchError::Mismatch`]: the full download's digest differs from the instruction's hash; the
+//! - [`FetchError::Mismatch`]: the full download's digest differs from the named hash; the
 //!   temporary file is deleted and one more attempt is allowed. A second mismatch in a row for
 //!   the object is [`FetchError::MismatchTwice`], and the object fails until a restart
-//! - [`FetchError::NotNamed`]: neither the instruction nor its plan names the digest; nothing is
-//!   sent
+//! - [`FetchError::NotNamed`]: neither the instruction or kit nor its plan names the digest;
+//!   nothing is sent
 //!
 //! The library classes and the caller bounds: [`Fetcher::fetch_retrying`] is the simple bounded
 //! loop with the control channel's back-off ([`Backoff`]). A stop is dropping the future: the
@@ -51,7 +54,7 @@ use std::sync::Arc;
 
 use diag_ir::plan::IdentificationPlan;
 use shared_crypto::{RandomError, Signer};
-use shared_proto::{JobInstruction, JobKind, MAX_ARTIFACT_BYTES, MAX_DOCUMENT_BYTES};
+use shared_proto::{JobInstruction, JobKind, MAX_ARTIFACT_BYTES, MAX_DOCUMENT_BYTES, OfflineKit};
 use tokio::sync::{Mutex, MutexGuard};
 
 use crate::answer_proof::Verifier;
@@ -66,11 +69,12 @@ use crate::registration::record::Record;
 use crate::server_http::retry_after_secs;
 use crate::uploader::http::{Client, Error as HttpError, GetBody};
 use crate::uploader::routes::{Class, Failure, transport};
-use route::{Downloads, Want};
+use route::{Downloads, Of, Want};
 use store::{HashingWriter, Load, ObjectStore, StoreError, Stored, hex};
 
 #[cfg(debug_assertions)]
 pub mod command;
+pub mod kit;
 pub mod route;
 pub mod store;
 
@@ -130,11 +134,70 @@ fn identification_plan(instruction: &JobInstruction) -> Option<&[u8; 32]> {
         .filter(|_| instruction.kind == JobKind::Identify)
 }
 
+/// What names the objects of a call, and what the route is asked by.
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    /// A verified instruction's job. The documents its plan lists are in [`State::planned`].
+    Job(&'a JobInstruction),
+    /// A verified offline kit, with the documents its plan lists once the plan was fetched.
+    Kit {
+        kit: &'a OfflineKit,
+        planned: &'a [[u8; 32]],
+    },
+}
+
+impl<'a> Scope<'a> {
+    fn job(instruction: &'a VerifiedInstruction) -> Self {
+        Scope::Job(instruction.instruction())
+    }
+
+    /// Whether the object is named; `planned` is what the job's plan lists.
+    fn names(self, kind: Kind, digest: &[u8; 32], planned: &HashSet<[u8; 32]>) -> bool {
+        match self {
+            Scope::Job(job) => match kind {
+                Kind::Document => job.document_hashes.contains(digest) || planned.contains(digest),
+                Kind::Artifact => job.artifact_hash.as_ref() == Some(digest),
+                Kind::Plan => identification_plan(job) == Some(digest),
+            },
+            Scope::Kit { kit, planned } => match kind {
+                Kind::Document => kit.document_hashes.contains(digest) || planned.contains(digest),
+                Kind::Artifact => false,
+                Kind::Plan => kit.plan_hash.as_ref() == Some(digest),
+            },
+        }
+    }
+
+    fn of(self) -> Of<'a> {
+        match self {
+            Scope::Job(job) => Of::Job {
+                job_id: &job.job_id.0,
+                generation: job.ownership_generation,
+            },
+            Scope::Kit { kit, .. } => Of::Kit {
+                kit_id: &kit.kit_id,
+            },
+        }
+    }
+}
+
+/// The plan's bytes and the documents they list; none when the bytes do not decode, which whoever
+/// loads the plan reports.
+async fn listed_documents(plan: Vec<u8>) -> Result<(Vec<u8>, Vec<[u8; 32]>), FetchError> {
+    tokio::task::spawn_blocking(move || {
+        let listed = IdentificationPlan::decode(&plan)
+            .map(|decoded| decoded.document_hashes())
+            .unwrap_or_default();
+        (plan, listed)
+    })
+    .await
+    .map_err(FetchError::Task)
+}
+
 /// Why an attempt gave no object. The class is the variant; no text holds a URL, a token, a
 /// digest or a body.
 #[derive(Debug, thiserror::Error)]
 pub enum FetchError {
-    #[error("the instruction does not name this object")]
+    #[error("neither the instruction nor the kit names this object")]
     NotNamed,
     #[error("try again: {why}")]
     Retry {
@@ -162,9 +225,9 @@ pub enum FetchError {
     /// A blocking task of the cache did not finish; the source says how it ended.
     #[error("local failure: task")]
     Task(#[source] tokio::task::JoinError),
-    #[error("the download's digest differs from the instruction's hash")]
+    #[error("the download's digest differs from the hash that names it")]
     Mismatch,
-    #[error("two downloads in a row did not match the instruction's hash; no more until a restart")]
+    #[error("two downloads in a row did not match the naming hash; no more until a restart")]
     MismatchTwice,
 }
 
@@ -382,7 +445,7 @@ impl Fetcher {
         let _gate = tests::gate();
         let mut state = self.begin_call().await;
         let got = self
-            .attempt(&mut state, instruction, kind, digest, false)
+            .attempt(&mut state, Scope::job(instruction), kind, digest, false)
             .await;
         state.holder.clear();
         got.map(|(object, _)| object)
@@ -398,14 +461,29 @@ impl Fetcher {
         digest: &[u8; 32],
         attempts: u32,
     ) -> Result<Fetched, FetchError> {
+        self.call(Scope::job(instruction), kind, digest, attempts, false)
+            .await
+            .map(|(object, _)| object)
+    }
+
+    /// One object of `scope` under a lock and a token of its own, up to `attempts` times; its
+    /// bytes are returned only with `keep`.
+    async fn call(
+        &self,
+        scope: Scope<'_>,
+        kind: Kind,
+        digest: &[u8; 32],
+        attempts: u32,
+        keep: bool,
+    ) -> Result<(Fetched, Vec<u8>), FetchError> {
         #[cfg(test)]
         let _gate = tests::gate();
         let mut state = self.begin_call().await;
         let got = self
-            .retrying(&mut state, instruction, kind, digest, attempts, false)
+            .retrying(&mut state, scope, kind, digest, attempts, keep)
             .await;
         state.holder.clear();
-        got.map(|(object, _)| object)
+        got
     }
 
     /// Every document the instruction names, then its artifact, then an identification
@@ -433,9 +511,10 @@ impl Fetcher {
         let mut state = self.begin_call().await;
         let mut fetched = Vec::new();
         let mut outcome = Ok(());
+        let scope = Scope::job(instruction);
         for (kind, digest) in wanted {
             match self
-                .retrying(&mut state, instruction, kind, digest, attempts, false)
+                .retrying(&mut state, scope, kind, digest, attempts, false)
                 .await
             {
                 Ok((object, _)) => fetched.push(object),
@@ -468,21 +547,10 @@ impl Fetcher {
         digest: &[u8; 32],
         attempts: u32,
     ) -> Result<Vec<u8>, FetchError> {
-        #[cfg(test)]
-        let _gate = tests::gate();
-        let mut state = self.begin_call().await;
-        let got = self
-            .retrying(
-                &mut state,
-                instruction,
-                Kind::Document,
-                digest,
-                attempts,
-                true,
-            )
-            .await;
-        state.holder.clear();
-        got.map(|(_, bytes)| bytes)
+        let scope = Scope::job(instruction);
+        self.call(scope, Kind::Document, digest, attempts, true)
+            .await
+            .map(|(_, bytes)| bytes)
     }
 
     /// The plan of an identification instruction and the documents it lists, fetched when the
@@ -512,25 +580,19 @@ impl Fetcher {
         keep: bool,
     ) -> Result<(Vec<Fetched>, PlanObjects), FetchError> {
         let hash = *identification_plan(instruction.instruction()).ok_or(FetchError::NotNamed)?;
+        let scope = Scope::job(instruction);
         let (object, plan) = self
-            .retrying(state, instruction, Kind::Plan, &hash, attempts, true)
+            .retrying(state, scope, Kind::Plan, &hash, attempts, true)
             .await?;
         // The bytes hashed to the signed plan hash, so the documents they list are named by the
-        // instruction. Bytes that do not decode list none: the plan's loader says why.
-        let (plan, listed) = tokio::task::spawn_blocking(move || {
-            let listed = IdentificationPlan::decode(&plan)
-                .map(|decoded| decoded.document_hashes())
-                .unwrap_or_default();
-            (plan, listed)
-        })
-        .await
-        .map_err(FetchError::Task)?;
+        // instruction.
+        let (plan, listed) = listed_documents(plan).await?;
         state.planned = listed.iter().copied().collect();
         let mut fetched = vec![object];
         let mut documents = Vec::new();
         for digest in listed {
             let (object, bytes) = self
-                .retrying(state, instruction, Kind::Document, &digest, attempts, keep)
+                .retrying(state, scope, Kind::Document, &digest, attempts, keep)
                 .await?;
             fetched.push(object);
             if keep {
@@ -544,7 +606,7 @@ impl Fetcher {
     async fn retrying(
         &self,
         state: &mut State,
-        instruction: &VerifiedInstruction,
+        scope: Scope<'_>,
         kind: Kind,
         digest: &[u8; 32],
         attempts: u32,
@@ -554,7 +616,7 @@ impl Fetcher {
         let mut backoff = Backoff::new();
         let mut attempt = 1;
         loop {
-            let error = match self.attempt(state, instruction, kind, digest, keep).await {
+            let error = match self.attempt(state, scope, kind, digest, keep).await {
                 Ok(object) => return Ok(object),
                 Err(error) => error,
             };
@@ -594,20 +656,12 @@ impl Fetcher {
     async fn attempt(
         &self,
         state: &mut State,
-        instruction: &VerifiedInstruction,
+        scope: Scope<'_>,
         kind: Kind,
         digest: &[u8; 32],
         keep: bool,
     ) -> Result<(Fetched, Vec<u8>), FetchError> {
-        let named = instruction.instruction();
-        let is_named = match kind {
-            Kind::Document => {
-                named.document_hashes.contains(digest) || state.planned.contains(digest)
-            }
-            Kind::Artifact => named.artifact_hash.as_ref() == Some(digest),
-            Kind::Plan => identification_plan(named) == Some(digest),
-        };
-        if !is_named {
+        if !scope.names(kind, digest, &state.planned) {
             return Err(FetchError::NotNamed);
         }
         let max = self.limits.of(kind);
@@ -642,8 +696,7 @@ impl Fetcher {
         }
         let sha = hex(digest);
         let want = Want {
-            job_id: &named.job_id.0,
-            generation: named.ownership_generation,
+            of: scope.of(),
             kind,
             sha256: &sha,
         };

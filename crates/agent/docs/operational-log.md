@@ -173,9 +173,8 @@ throughout.
   refused", with the kit ID and the answer's outcome for a refusal that the gate, the judgement or
   the store's `keep` does not log: an envelope that is missing or not base64, another kit than the
   message names, a refused token, an expired kit and documents that cannot be fetched, each but the
-  expired kit with the cause and its sources. An agent with no source of documents writes one
-  `warn` per offer, "offline kit refused: this agent has no source of its documents", with no
-  field. File work that does not finish is one `warn`, "the offline kit's task did not finish". The
+  expired kit with the cause and its sources. An object of a kit that is not fetched also writes the
+  fetcher's own `warn` ("The fetcher" below). File work that does not finish is one `warn`, "the offline kit's task did not finish". The
   control channel (`agent::control`) writes one `warn` for a waiting offer that a newer one
   replaces, "a waiting offline kit was dropped for a newer one", with the kit ID, and one for a kit's task that
   does not finish, "an offline kit's task did not finish", with the task's error.

@@ -437,17 +437,17 @@ pub(crate) mod tests {
     }
 
     /// The bytes of a document on UDS whose procedure is `procedure`.
-    pub(super) fn document(procedure: Option<&Program>) -> Vec<u8> {
+    pub(crate) fn document(procedure: Option<&Program>) -> Vec<u8> {
         let mut protocol = crate::document::tests::uds_on_can();
         protocol.negative_shape = Some(Box::new(crate::send_receive::tests::uds_shape()));
         crate::send_receive::tests::document_bytes(vec![protocol], procedure)
     }
 
-    pub(super) fn read_program() -> Program {
+    pub(crate) fn read_program() -> Program {
         program(vec![Op::PushBytes(0), Op::ServiceRequest { service: 0x22 }])
     }
 
-    pub(super) fn kit(document_hashes: Vec<[u8; 32]>) -> OfflineKit {
+    pub(crate) fn kit(document_hashes: Vec<[u8; 32]>) -> OfflineKit {
         let mut document_hashes = document_hashes;
         document_hashes.sort_unstable();
         OfflineKit {
@@ -463,7 +463,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(super) fn sealed(key: &SigningKey, kit: &OfflineKit) -> Vec<u8> {
+    pub(crate) fn sealed(key: &SigningKey, kit: &OfflineKit) -> Vec<u8> {
         envelope::seal(key, &kit.encode().unwrap()).unwrap()
     }
 

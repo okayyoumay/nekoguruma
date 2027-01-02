@@ -89,7 +89,8 @@ use crate::identity::{AgentKey, IdentityError, agent_key};
 use crate::intake;
 use crate::journal::{JobKey, dir_source};
 use crate::log_upload::LogUploader;
-use crate::offline_kit::receive::NoOfflineKits;
+use crate::offline_kit::receive::Receiver;
+use crate::offline_kit::store::{KitStore, StoreError as KitStoreError};
 use crate::on_site_decisions::{DecisionFileError, OnSiteDecisions};
 use crate::outbox::{Outbox, OutboxError};
 use crate::outcome_record::{OutcomeRecord, RecordError as OutcomeError};
@@ -397,6 +398,25 @@ fn object_store_error(error: &StoreError) -> ConnectError {
     }
 }
 
+/// The server's instruction key, which the record holds.
+fn instruction_key(record: &Record) -> Result<PublicKey, ControlError> {
+    PublicKey::from_spki_pem(&record.instruction_key_pem).map_err(|source| {
+        ControlError::Record(RecordError::Unparsed {
+            field: "instruction_key_pem",
+            source: Box::new(source),
+        })
+    })
+}
+
+/// The exit and the text of an error that ends the open of the offline kit store. The texts are
+/// NGR's own.
+fn kit_store_error(error: &KitStoreError) -> ConnectError {
+    fail(
+        Exit::Unavailable,
+        format!("the offline kit store cannot be opened: {error}; nothing changed, try again"),
+    )
+}
+
 /// The exit and the text of a key error that ends the load, as `register` reports it. The retried
 /// errors ([`IdentityError::retry_class`]) never get here.
 fn identity_error(error: &IdentityError) -> ConnectError {
@@ -557,6 +577,15 @@ async fn run_session<S: WorkerSupply>(
         .map_err(|error| upload_ledger_error(&error))?;
     let uploads = SharedLedger::new(uploads);
     let objects = ObjectStore::open(mode).map_err(|error| object_store_error(&error))?;
+    let kits = KitStore::open(
+        mode,
+        &opened.record().agent_id,
+        instruction_key(opened.record()).map_err(|error| control_error(&error))?,
+        marks.clone(),
+        Arc::new(SystemClock),
+    )
+    .map_err(|error| kit_store_error(&error))?;
+    let kits = Arc::new(kits);
     let vcis = vcis()?;
     let capabilities = match fixed_report {
         Some(report) => Reporter::fixed(Some(report)),
@@ -576,17 +605,10 @@ async fn run_session<S: WorkerSupply>(
         move || agent_key(mode),
         move |record, key| uploader::start(record, key, uploads),
         |opened, key| {
-            let fetcher = Fetcher::new(opened.record(), key, objects)?;
+            let fetcher = Arc::new(Fetcher::new(opened.record(), key, objects)?);
             let record = opened.record();
             let trust = intake::Trust {
-                instruction_key: PublicKey::from_spki_pem(&record.instruction_key_pem).map_err(
-                    |source| {
-                        ControlError::Record(RecordError::Unparsed {
-                            field: "instruction_key_pem",
-                            source: Box::new(source),
-                        })
-                    },
-                )?,
+                instruction_key: instruction_key(record)?,
                 agent_id: record.agent_id.clone(),
                 owner_id: record.owner_id.clone(),
                 preset: record.preset.clone(),
@@ -599,7 +621,7 @@ async fn run_session<S: WorkerSupply>(
                     decisions,
                     trust: Arc::new(trust),
                 },
-                objects: Arc::new(fetcher),
+                objects: Arc::<Fetcher>::clone(&fetcher),
                 vcis,
                 workers,
                 mode,
@@ -614,6 +636,12 @@ async fn run_session<S: WorkerSupply>(
             if let Some(port) = listener_port {
                 job_intake.listen_for_decisions(port, opened.record().server_origin.clone());
             }
+            let receiver = Receiver {
+                owner_id: opened.record().owner_id.clone(),
+                preset: opened.record().preset.clone(),
+                store: kits,
+                fetcher,
+            };
             let session = opened.start(
                 key,
                 Collaborators {
@@ -624,7 +652,7 @@ async fn run_session<S: WorkerSupply>(
                     ledger,
                     outcomes: session_outcomes,
                     log_uploads: Arc::new(log_uploads),
-                    offline_kits: Arc::new(NoOfflineKits),
+                    offline_kits: Arc::new(receiver),
                     capabilities,
                 },
             )?;

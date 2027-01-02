@@ -21,8 +21,10 @@ fn origin() -> ServerOrigin {
 
 fn want() -> Want<'static> {
     Want {
-        job_id: JOB,
-        generation: 3,
+        of: Of::Job {
+            job_id: JOB,
+            generation: 3,
+        },
         kind: Kind::Document,
         sha256: SHA,
     }
@@ -88,6 +90,24 @@ async fn the_request_is_a_post_with_the_bearer_and_the_four_members() {
     route.url("t", &artifact).await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&seen.lock().unwrap()[1].body).unwrap();
     assert_eq!(body["kind"], "artifact");
+}
+
+/// A kit is named in place of a job and its generation (ADR-615).
+#[tokio::test(start_paused = true)]
+async fn a_request_for_a_kit_names_the_kit_and_no_job() {
+    let (prover, verifier) = proving(&format!("http://127.0.0.1:{API}"), AGENT);
+    let (dial, seen) = scripted_served(prover, Served::new(200, &good_url()));
+    let kit = Want {
+        of: Of::Kit { kit_id: JOB },
+        kind: Kind::Plan,
+        ..want()
+    };
+    downloads(dial, verifier).url("tok", &kit).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&seen.lock().unwrap()[0].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"kitId": JOB, "kind": "plan", "sha256": SHA})
+    );
 }
 
 /// A5: the refusals the same request will meet again end the fetch.

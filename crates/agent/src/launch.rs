@@ -30,7 +30,7 @@ use crate::client::{ExitHow, WorkerExit, WorkerSource, WorkerStatus};
 use crate::host::HostError;
 
 /// The API a VCI's library implements, which decides the worker service that loads it. The
-/// names are those of a VCI profile's `standard.kind` (`schemas/vci-profile.schema.json`).
+/// names are those of a VCI profile's `[standard] kind` (`ngr_vci_profile::StandardKind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Api {
     /// J2534 v04.04, loaded by `j2534-0404-service`.

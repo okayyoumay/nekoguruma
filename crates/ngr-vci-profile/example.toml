@@ -1,0 +1,62 @@
+# An example VCI profile (design 9.3). The format is the `ngr-vci-profile` crate's types; see
+# docs/ngr-vci-profile.md. The tests read this file, so it stays valid.
+schema_version = 1
+
+[match]
+vendor = "Example Tool Co."
+name_pattern = '^EX-\d{4}$'
+
+[standard]
+kind = "j2534"
+version = "04.04"
+
+[abi]
+long_size = 4
+calling_convention = "stdcall"
+symbol_decoration = "stdcall_suffix"
+
+[capabilities]
+protocols = ["ISO15765", "CAN", "ISO14230"]
+baud_rates = [125000, 250000, 500000]
+max_channels = 2
+concurrent_open = false
+button_events = false
+reads_battery_voltage = true
+
+[[comparam_mapping]]
+comparam = "CP_CanPhysReqId"
+target = "connect_flag"
+flag_bit = 0
+
+[[comparam_mapping]]
+comparam = "CP_P2Max"
+target = "ioctl"
+ioctl_id = 2
+parameter_id = 65
+scale = 0.5
+
+[[comparam_mapping]]
+comparam = "CP_VendorSpecific"
+target = "ignore"
+
+[quirks]
+init_sequence = ["PassThruOpen", "PassThruReadVersion", "PassThruConnect"]
+reopen_after_error = [8]
+
+[[quirks.post_call_delays]]
+api = "PassThruConnect"
+delay_millis = 50
+
+[[quirks.unsupported_apis]]
+api = "PassThruStartPeriodicMsg"
+fallback = "polling_loop"
+
+[constraints]
+thread_affinity = "device_thread"
+min_monitor_period_millis = 20
+ring_buffer_default_seconds = 60
+
+[operations]
+machine_mode_supported = true
+signature_verifier = "ecu_only"
+firmware_update = "vendor_tool_only"

@@ -22,6 +22,7 @@ members = [
     "crates/ngr-local-guard",
     "crates/ngr-oplog",
     "crates/ngr-pinned-tls",
+    "crates/ngr-vci-profile",
     "crates/vci-service-config",
     "crates/vci-service-interface",
     "crates/vci-service-launcher",

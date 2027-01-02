@@ -1,4 +1,5 @@
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use shared_crypto::{Signer, SigningKey, offline_kit as kit_envelope};
 use shared_proto::AgentId;
@@ -11,11 +12,11 @@ const AGENT: &str = "0194f0a2-7c3e-7d11-8a52-3f6f9b1c2d4e";
 const OWNER: &str = "owner-7c1d";
 const LATER_KIT: &str = "0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a91";
 
-struct At(u64);
+struct At(AtomicU64);
 
 impl Clock for At {
     fn now_unix(&self) -> u64 {
-        self.0
+        self.0.load(Ordering::SeqCst)
     }
 }
 
@@ -24,16 +25,23 @@ struct FakeFetcher {
     held: Held,
     fails: bool,
     store: Arc<KitStore>,
+    clock: Arc<At>,
+    /// The time the clock reads once a fetch is done; 0 leaves it.
+    done_at: AtomicU64,
     kit_held_when_asked: Mutex<Vec<bool>>,
 }
 
 impl KitFetcher for FakeFetcher {
     fn fetch<'a>(&'a self, _kit: &'a OfflineKit) -> Fetching<'a> {
         Box::pin(async move {
-            let held = self.store.held().unwrap().is_some();
+            let held = matches!(self.store.held(), Ok(Some(_)));
             self.kit_held_when_asked.lock().unwrap().push(held);
             if self.fails {
                 return Err(KitFetchError("the server is gone".into()));
+            }
+            let done_at = self.done_at.load(Ordering::SeqCst);
+            if done_at != 0 {
+                self.clock.0.store(done_at, Ordering::SeqCst);
             }
             Ok(Box::new(self.held.clone()) as Box<dyn KitSources>)
         })
@@ -41,7 +49,7 @@ impl KitFetcher for FakeFetcher {
 }
 
 struct Fixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     key: SigningKey,
     fetcher: Arc<FakeFetcher>,
     receiver: Receiver,
@@ -54,12 +62,13 @@ fn fixture(fails: bool) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let key = SigningKey::generate().unwrap();
     let marks = IssueMark::open_in(dir.path(), AGENT).unwrap();
+    let clock = Arc::new(At(AtomicU64::new(1_500)));
     let store = KitStore::open_in(
         dir.path(),
         AGENT,
         key.public_key(),
         marks,
-        Arc::new(At(1_500)),
+        Arc::<At>::clone(&clock),
     );
     let store = Arc::new(store.unwrap());
     let mut held = Held::default();
@@ -72,18 +81,18 @@ fn fixture(fails: bool) -> Fixture {
         held,
         fails,
         store: Arc::clone(&store),
+        clock,
+        done_at: AtomicU64::new(0),
         kit_held_when_asked: Mutex::default(),
     });
     let receiver = Receiver {
-        trusted_key: key.public_key(),
-        agent_id: AGENT.to_owned(),
         owner_id: OWNER.to_owned(),
         preset: "personal".to_owned(),
         store,
         fetcher: Arc::<FakeFetcher>::clone(&fetcher),
     };
     Fixture {
-        _dir: dir,
+        dir,
         key,
         fetcher,
         receiver,
@@ -249,4 +258,98 @@ async fn a_kit_the_judgement_refuses_is_not_held() {
     let outcome = fx.answer(fx.offer(&not_mine)).await;
     assert_eq!(outcome, OfflineKitOutcome::OperatorNotAllowed);
     assert_eq!(fx.held_id(), None);
+}
+
+/// A later kit than `fx.good`, otherwise the same.
+fn later(fx: &Fixture) -> OfflineKit {
+    OfflineKit {
+        kit_id: LATER_KIT.to_owned(),
+        issued_at: 1_001,
+        ..fx.good.clone()
+    }
+}
+
+/// Has `fx.good` accepted and one run of it counted.
+async fn hold_the_good_kit_with_one_run(fx: &Fixture) {
+    let outcome = fx.answer(fx.offer(&fx.good)).await;
+    assert_eq!(outcome, OfflineKitOutcome::Accepted);
+    fx.receiver.store.begin_run().unwrap();
+}
+
+/// The held kit's ID and counted runs.
+fn held_with_runs(fx: &Fixture) -> (String, u32) {
+    let held = fx.receiver.store.held().unwrap().unwrap();
+    (held.kit().kit().kit_id.clone(), held.runs_used())
+}
+
+#[tokio::test]
+async fn a_later_kit_replaces_the_held_one_with_no_run_counted() {
+    let fx = fixture(false);
+    hold_the_good_kit_with_one_run(&fx).await;
+    let outcome = fx.answer(fx.offer(&later(&fx))).await;
+    assert_eq!(outcome, OfflineKitOutcome::Accepted);
+    assert_eq!(held_with_runs(&fx), (LATER_KIT.to_owned(), 0));
+}
+
+#[tokio::test]
+async fn a_refused_later_kit_leaves_the_held_one_and_its_count() {
+    let fx = fixture(false);
+    hold_the_good_kit_with_one_run(&fx).await;
+    let bad_token = KitOffer {
+        offline_token: None,
+        ..fx.offer(&later(&fx))
+    };
+    let outcome = fx.answer(bad_token).await;
+    assert_eq!(outcome, OfflineKitOutcome::TokenRefused);
+    let not_mine = OfflineKit {
+        operator_id: "someone-else".to_owned(),
+        ..later(&fx)
+    };
+    let outcome = fx.answer(fx.offer(&not_mine)).await;
+    assert_eq!(outcome, OfflineKitOutcome::OperatorNotAllowed);
+    assert_eq!(held_with_runs(&fx), (fx.good.kit_id.clone(), 1));
+}
+
+#[tokio::test]
+async fn a_kit_that_expires_during_the_fetch_is_refused_and_the_held_one_stays() {
+    let fx = fixture(false);
+    hold_the_good_kit_with_one_run(&fx).await;
+    let short = OfflineKit {
+        expires_at: 1_600,
+        ..later(&fx)
+    };
+    fx.fetcher.done_at.store(1_600, Ordering::SeqCst);
+    let outcome = fx.answer(fx.offer(&short)).await;
+    assert_eq!(outcome, OfflineKitOutcome::Expired);
+    assert_eq!(fx.fetches().len(), 2, "the kit was alive when it arrived");
+    assert_eq!(held_with_runs(&fx), (fx.good.kit_id.clone(), 1));
+}
+
+#[tokio::test]
+async fn the_gate_s_reasons_reach_the_answer() {
+    let fx = fixture(false);
+    let elsewhere = OfflineKit {
+        agent_id: AgentId("another-agent".to_owned()),
+        ..fx.good.clone()
+    };
+    let outcome = fx.answer(fx.offer(&elsewhere)).await;
+    assert_eq!(outcome, OfflineKitOutcome::NotForThisAgent);
+    let mut envelope = sealed(&fx.key, &fx.good);
+    envelope[0] = 2;
+    let newer = KitOffer {
+        kit: Some(STANDARD.encode(envelope)),
+        ..fx.offer(&fx.good)
+    };
+    let outcome = fx.answer(newer).await;
+    assert_eq!(outcome, OfflineKitOutcome::UnsupportedVersion);
+}
+
+#[tokio::test]
+async fn a_store_that_does_not_read_back_answers_store_failed() {
+    let fx = fixture(false);
+    let file = fx.dir.path().join(format!("{AGENT}.offline-kit.v1.json"));
+    std::fs::write(&file, b"not a store").unwrap();
+    let outcome = fx.answer(fx.offer(&fx.good)).await;
+    assert_eq!(outcome, OfflineKitOutcome::StoreFailed);
+    assert_eq!(std::fs::read(&file).unwrap(), b"not a store");
 }

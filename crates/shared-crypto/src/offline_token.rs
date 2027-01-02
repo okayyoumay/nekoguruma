@@ -41,5 +41,8 @@ mod tests {
         )
         .unwrap_err();
         open(&SigningKey::generate().unwrap().public_key(), &blob).unwrap_err();
+        crate::instruction::open(&public, &blob).unwrap_err();
+        let instruction = crate::instruction::seal(&key, b"payload").unwrap();
+        open(&public, &instruction).unwrap_err();
     }
 }

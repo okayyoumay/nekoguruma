@@ -538,7 +538,7 @@ A pre-fetched job needs its vehicle and operation planned while online. For the 
 
 The first check that fails refuses the whole kit. Expiry and the run limit are not part of this judgement.
 
-**Receiving a kit** (ADR-612). The `offlineKit` message carries the kit's ID, its envelope and the offline token's. The agent opens the kit, which must be the one the ID names, then verifies the token and matches it against the kit (11.1), refuses a kit that has expired already, fetches and caches every document the kit needs, judges it as above, and only then keeps it. It answers `offlineKitAnswer` with `accepted` or the reason of the first step that failed; a refused kit leaves the held one as it was (`api/asyncapi.yaml`).
+**Receiving a kit** (ADR-612). The `offlineKit` message carries the kit's ID, its envelope and the offline token's. The agent opens the kit, which must be the one the ID names, then verifies the token and matches it against the kit (11.1), refuses a kit that has expired already, fetches and caches every document the kit needs, judges it as above, refuses it if it has expired meanwhile, and only then keeps it. It answers `offlineKitAnswer` with `accepted` or the reason of the first step that failed; a refused kit leaves the held one as it was (`api/asyncapi.yaml`).
 
 ---
 

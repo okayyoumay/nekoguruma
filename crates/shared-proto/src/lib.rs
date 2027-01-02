@@ -1,7 +1,7 @@
 //! Protocol types shared by the server, agent, and worker.
 //!
 //! Design document sections: 5.1 job kinds / 5.3 handling disconnects / 9.5 capabilities /
-//! 11.1 job instructions / 5.7.2 offline kit / 5.2 control channel messages (ADR-466) / 6.4 answer proof header names (ADR-504)
+//! 11.1 job instructions / 5.7.2 offline kit and offline token / 5.2 control channel messages (ADR-466) / 6.4 answer proof header names (ADR-504)
 //!
 //! These types are also used for worker IPC, so only fixed-width types are used.
 //! `usize` / `isize` / `c_long` must not appear in public types (7.4).

@@ -7864,6 +7864,89 @@ async fn an_offered_kit_is_answered_in_turn_while_commands_go_on() {
     }
 }
 
+/// Tells when it is dropped.
+struct OnDrop(mpsc::UnboundedSender<()>);
+
+impl Drop for OnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Never finishes its first kit, and tells when that one's future is dropped. It panics on a kit
+/// named [`PANICS`], and accepts any other.
+struct StuckKits {
+    started: mpsc::UnboundedSender<()>,
+    dropped: mpsc::UnboundedSender<()>,
+}
+
+const STUCK: &str = "0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a90";
+const PANICS: &str = "0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a91";
+const FINE: &str = "0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a92";
+
+impl OfflineKits for StuckKits {
+    fn offer(&self, offer: KitOffer) -> Answering<'_> {
+        Box::pin(async move {
+            match offer.kit_id.as_str() {
+                STUCK => {
+                    let _tell = OnDrop(self.dropped.clone());
+                    self.started.send(()).unwrap();
+                    std::future::pending().await
+                }
+                PANICS => panic!("a scripted panic in a kit's task"),
+                _ => OfflineKitOutcome::Accepted,
+            }
+        })
+    }
+}
+
+fn offered_kit(id: &str) -> String {
+    format!(r#"{{"type":"offlineKit","kitId":"{id}"}}"#)
+}
+
+fn accepted_kit(id: &str) -> serde_json::Value {
+    serde_json::json!({"type": "offlineKitAnswer", "kitId": id, "outcome": "accepted"})
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kit_in_hand_when_the_connection_ends_is_dropped_and_not_answered() {
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let (dropped, mut drops) = mpsc::unbounded_channel();
+    let mut env = Env::with(Opts {
+        offline_kits: Some(Arc::new(StuckKits { started, dropped })),
+        ..Opts::default()
+    });
+    let (_, mut ws) = env.connected(60).await;
+    send(&mut ws, &offered_kit(STUCK)).await;
+    starts.recv().await.unwrap();
+    drop(ws);
+    let (_, mut ws) = env.connected(60).await;
+    tokio::time::timeout(DEADLINE, drops.recv())
+        .await
+        .expect("the kit's task was aborted")
+        .unwrap();
+    // The first answer on the new connection is the new kit's.
+    send(&mut ws, &offered_kit(FINE)).await;
+    let (_, message) = answer(&mut ws).await;
+    assert_eq!(message, accepted_kit(FINE));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kit_whose_task_panics_gets_a_warning_and_no_answer_and_the_next_is_taken() {
+    let (started, _starts) = mpsc::unbounded_channel();
+    let (dropped, _drops) = mpsc::unbounded_channel();
+    let mut env = Env::with(Opts {
+        offline_kits: Some(Arc::new(StuckKits { started, dropped })),
+        ..Opts::default()
+    });
+    let (_, mut ws) = env.connected(60).await;
+    send(&mut ws, &offered_kit(PANICS)).await;
+    send(&mut ws, &offered_kit(FINE)).await;
+    let (_, message) = answer(&mut ws).await;
+    assert_eq!(message, accepted_kit(FINE));
+    assert_eq!(env.log.warns("an offline kit's task did not finish"), 1);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Q. The reconciliation (ADR-520 items 2 and 3): which jobs `reconcile` names, and when it goes.
 

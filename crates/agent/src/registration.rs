@@ -44,6 +44,7 @@ use worker_host::service::OperatingMode;
 
 use crate::identity::{AgentKey, IdentityError, agent_key};
 use crate::journal::{JournalError, WriterLock};
+use crate::oplog::error_chain;
 use crate::server_http::{self, PostError, PostRequest, Reply, ReplyBody, Timeouts};
 use code_input::CodeSource;
 use origin::ServerOrigin;
@@ -58,18 +59,6 @@ const UNKNOWN: &str = "outcome unknown: if the same code is then refused, issue 
 /// An outcome that is unknown ([`UNKNOWN`]), followed by what is known of why, in parentheses.
 fn unknown(cause: impl fmt::Display) -> RegisterError {
     fail(Exit::Unavailable, format!("{UNKNOWN} ({cause})"))
-}
-
-/// `error` and its sources, joined by ": ".
-fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    text
 }
 
 /// The text of a refusal by the server (T2).

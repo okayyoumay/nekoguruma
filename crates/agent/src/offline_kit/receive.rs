@@ -11,12 +11,13 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use shared_crypto::{PublicKey, offline_token as token_envelope};
+use shared_crypto::offline_token as token_envelope;
 use shared_proto::{InstructionRejectReason, OfflineKit, OfflineKitOutcome, OfflineToken};
 
 use super::store::{KeepError, KitStore};
 use super::{KitDocuments, KitRefusal, VerifiedKit, judge, open};
 use crate::identification::PlanSource;
+use crate::oplog::error_chain;
 
 /// An `offlineKit` message: the kit ID it names and the two envelopes in base64, each `None`
 /// when the message had no string for it.
@@ -72,12 +73,11 @@ pub trait KitFetcher: Send + Sync {
 
 /// The handling of offered kits for one registered agent.
 pub struct Receiver {
-    /// The server's instruction key, which signs kits and offline tokens.
-    pub trusted_key: PublicKey,
-    pub agent_id: String,
     /// The registration record's owner and preset.
     pub owner_id: String,
     pub preset: String,
+    /// Holds the agent's ID and the server's instruction key, which signs kits and offline
+    /// tokens; a kit and its token are opened with both.
     pub store: Arc<KitStore>,
     pub fetcher: Arc<dyn KitFetcher>,
 }
@@ -104,7 +104,7 @@ impl Receiver {
         let kit = self.open_offer(&offer)?;
         let store = Arc::clone(&self.store);
         let (kit, expired) = blocking(move || {
-            let expired = store.expired_on_arrival(&kit);
+            let expired = store.expired(&kit);
             (kit, expired)
         })
         .await?;
@@ -114,7 +114,7 @@ impl Receiver {
         }
         let sources = self.fetcher.fetch(kit.kit()).await.map_err(|error| {
             let outcome = OfflineKitOutcome::DocumentUnavailable;
-            log_refused(&offer.kit_id, outcome, Some(&error.0.to_string()));
+            log_refused(&offer.kit_id, outcome, Some(&error_chain(&error)));
             outcome
         })?;
         let store = Arc::clone(&self.store);
@@ -122,6 +122,14 @@ impl Receiver {
         blocking(move || {
             judge(&kit, &preset, &owner_id, &*sources, &*sources)
                 .map_err(|refusal| OfflineKitOutcome::from(&refusal))?;
+            // Again: the kit may have expired while its documents were fetched.
+            if store
+                .expired(&kit)
+                .map_err(|_logged_by_the_store| OfflineKitOutcome::StoreFailed)?
+            {
+                log_refused(&kit.kit().kit_id, OfflineKitOutcome::Expired, None);
+                return Err(OfflineKitOutcome::Expired);
+            }
             match store.keep(&kit) {
                 Ok(_) => Ok(()),
                 Err(KeepError::Stale) => Err(OfflineKitOutcome::Stale),
@@ -136,33 +144,45 @@ impl Receiver {
 
     /// The verified kit of the offer, once its offline token is found to be the kit's.
     fn open_offer(&self, offer: &KitOffer) -> Result<VerifiedKit, OfflineKitOutcome> {
-        let decoded =
-            |text: &Option<String>| text.as_deref().and_then(|text| STANDARD.decode(text).ok());
         let refused = |outcome, cause: &str| {
             log_refused(&offer.kit_id, outcome, Some(cause));
             outcome
         };
-        let envelope = decoded(&offer.kit)
-            .ok_or_else(|| refused(OfflineKitOutcome::Malformed, "the kit is not base64"))?;
-        let kit = open(&envelope, &self.trusted_key, &self.agent_id).map_err(gate_outcome)?;
-        if kit.kit().kit_id != offer.kit_id {
-            return Err(refused(
-                OfflineKitOutcome::Malformed,
-                "the message names another kit",
-            ));
-        }
+        let refused_kit = |cause: &str| refused(OfflineKitOutcome::Malformed, cause);
         let refused_token = |cause: &str| refused(OfflineKitOutcome::TokenRefused, cause);
-        let token = decoded(&offer.offline_token)
-            .ok_or_else(|| refused_token("the token is not base64"))?;
-        let payload = token_envelope::open(&self.trusted_key, &token)
-            .map_err(|error| refused_token(&error.to_string()))?;
+        let (trusted_key, agent_id) = (self.store.trusted_key(), self.store.agent_id());
+        let envelope = decoded(offer.kit.as_deref())
+            .map_err(|error| refused_kit(&format!("the kit: {}", error_chain(&error))))?;
+        let kit = open(&envelope, trusted_key, agent_id).map_err(gate_outcome)?;
+        if kit.kit().kit_id != offer.kit_id {
+            return Err(refused_kit("the message names another kit"));
+        }
+        let token = decoded(offer.offline_token.as_deref())
+            .map_err(|error| refused_token(&format!("the token: {}", error_chain(&error))))?;
+        let payload = token_envelope::open(trusted_key, &token)
+            .map_err(|error| refused_token(&error_chain(&error)))?;
         let token =
-            OfflineToken::decode(payload).map_err(|error| refused_token(&error.to_string()))?;
+            OfflineToken::decode(payload).map_err(|error| refused_token(&error_chain(&error)))?;
         if !token.belongs_to(kit.kit()) {
             return Err(refused_token("the token is not this kit's"));
         }
         Ok(kit)
     }
+}
+
+/// Why an envelope of an offer gave no bytes.
+#[derive(Debug, thiserror::Error)]
+enum NoEnvelope {
+    #[error("the message has no string for it")]
+    Missing,
+    #[error("it is not base64")]
+    NotBase64(#[source] base64::DecodeError),
+}
+
+fn decoded(text: Option<&str>) -> Result<Vec<u8>, NoEnvelope> {
+    STANDARD
+        .decode(text.ok_or(NoEnvelope::Missing)?)
+        .map_err(NoEnvelope::NotBase64)
 }
 
 /// Runs file work off the runtime's threads. A task that does not finish counts as a store that

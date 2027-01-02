@@ -282,12 +282,22 @@ impl KitStore {
         self.read().inspect_err(log_store_error)
     }
 
-    /// Whether `kit`, just arrived, has expired already, judged as a run is (ADR-486). Its
+    /// The instruction key the store opens kits with.
+    pub(super) fn trusted_key(&self) -> &PublicKey {
+        &self.trusted_key
+    }
+
+    /// The agent whose kit the store holds.
+    pub(super) fn agent_id(&self) -> &str {
+        &self.agent_id
+    }
+
+    /// Whether `kit`, not yet held, has expired, judged as a run is (ADR-486). Its
     /// issue time raises the issue-time mark first, which is synced, so a kit refused on the
     /// way to [`KitStore::keep`] raises it too.
     ///
     /// Blocking (file syncs).
-    pub fn expired_on_arrival(&self, kit: &VerifiedKit) -> Result<bool, StoreError> {
+    pub fn expired(&self, kit: &VerifiedKit) -> Result<bool, StoreError> {
         self.marks.raise(kit.kit().issued_at);
         self.marks
             .sync()

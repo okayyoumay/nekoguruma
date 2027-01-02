@@ -1227,7 +1227,10 @@ impl KitAsks {
         } else if self.waiting.len() < MAX_WAITING_KITS {
             self.waiting.push_back(offer);
         } else {
-            tracing::warn!("an offline kit was dropped: too many are waiting");
+            tracing::warn!(
+                kit_id = %offer.kit_id,
+                "an offline kit was dropped: too many are waiting"
+            );
         }
     }
 

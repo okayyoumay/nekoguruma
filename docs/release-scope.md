@@ -16,7 +16,7 @@ grouping of the release artifacts and the place of the simulators are decided in
 | Product | The worker services `j2534-0404-service` and `iso22900-service`, one binary per worker ABI | design 7.3, `worker-crates.md` |
 | Local-profile bundle | PostgreSQL; RustFS pinned to one release, fetched and hash-checked by `scripts/fetch-rustfs.sh` | design 12, 13, ADR-491, ADR-492 |
 | SDK | The UI framework package (npm) and the types generated from `api/openapi.yaml` and `api/asyncapi.yaml` | design 9.6, 9.8 |
-| SDK | Schemas and templates (`schemas/`), the local validation CLI, IR dry runs | design 9.8 |
+| SDK | Schemas and templates (`schemas/`), the VCI profile's format and example (`ngr-vci-profile`, ADR-614), the local validation CLI, IR dry runs | design 9.8 |
 | SDK | The conformance test suite with the simulated VCI `sim-vci` and the simulated ECUs of `sim-ecu` it serves | design 9.8, 13.4, ADR-506 |
 
 ### Platforms

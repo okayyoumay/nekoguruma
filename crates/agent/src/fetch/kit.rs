@@ -82,12 +82,16 @@ impl KitDocuments for CachedKit {
 }
 
 impl PlanSource for CachedKit {
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "NotFound holds the plan's hash and has no source"
-    )]
     fn plan(&self, plan_hash: &[u8; 32]) -> Result<Vec<u8>, PlanSourceError> {
-        self.read(Kind::Plan, plan_hash)
-            .map_err(|_| PlanSourceError::NotFound(hex(plan_hash)))
+        self.read(Kind::Plan, plan_hash).map_err(|source| {
+            if source.kind() == io::ErrorKind::NotFound {
+                PlanSourceError::NotFound(hex(plan_hash))
+            } else {
+                PlanSourceError::Unreadable {
+                    hash: hex(plan_hash),
+                    source,
+                }
+            }
+        })
     }
 }

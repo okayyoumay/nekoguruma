@@ -744,21 +744,65 @@ async fn a_kit_offered_to_the_connected_agent_is_accepted() {
     assert_eq!(kept.kit().kit().kit_id, good.kit_id);
 }
 
+/// Names every kit store error, so that a new one fails to compile here until it is given an exit.
+fn kit_store_error_is_listed(error: &KitStoreError) {
+    match error {
+        KitStoreError::Io(_)
+        | KitStoreError::State(_)
+        | KitStoreError::Corrupt(..)
+        | KitStoreError::Unopenable { .. }
+        | KitStoreError::Mark(_)
+        | KitStoreError::ForeignMark
+        | KitStoreError::InUse
+        | KitStoreError::BadAgentId => {}
+    }
+}
+
 #[test]
 fn every_kit_store_error_has_the_documented_exit() {
-    for (error, exit, says) in [
+    let cases = [
         (KitStoreError::InUse, 3, "another process"),
         (KitStoreError::BadAgentId, 1, "register --replace"),
         (KitStoreError::ForeignMark, 1, "register --replace"),
+        (
+            KitStoreError::Corrupt("the kit file", None),
+            1,
+            "register --replace",
+        ),
         (
             KitStoreError::Io(io::Error::other("the disk went away")),
             3,
             "the disk went away",
         ),
-    ] {
+        (
+            KitStoreError::State(crate::state::StateDirError::new("no state directory here")),
+            3,
+            "no state directory here",
+        ),
+        (
+            KitStoreError::Unopenable {
+                code: "badSignature",
+                source: None,
+            },
+            3,
+            "badSignature",
+        ),
+        (
+            KitStoreError::Mark(crate::deadline::MarkError::Io(
+                io::ErrorKind::PermissionDenied,
+            )),
+            3,
+            "PermissionDenied",
+        ),
+    ];
+    for (error, _, _) in &cases {
+        kit_store_error_is_listed(error);
+    }
+    assert_eq!(cases.len(), 8, "one case per kit store error");
+    for (error, exit, says) in cases {
         let mapped = kit_store_error(&error);
         assert_eq!(mapped.exit_code(), exit, "{mapped}");
-        assert!(mapped.to_string().contains(says), "{mapped}");
+        assert!(mapped.to_string().contains(says), "{error:?}: {mapped}");
     }
 }
 

@@ -415,6 +415,13 @@ pub enum PlanSourceError {
     /// The source holds no plan with this hash.
     #[error("no identification plan with SHA-256 {0}")]
     NotFound(String),
+    /// The source holds the plan but cannot read it.
+    #[error("the identification plan with SHA-256 {hash} cannot be read")]
+    Unreadable {
+        hash: String,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// A source with no plans: every request is refused with [`PlanSourceError::NoSource`].

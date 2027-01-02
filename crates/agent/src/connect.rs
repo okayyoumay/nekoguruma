@@ -417,7 +417,10 @@ fn kit_store_error(error: &KitStoreError) -> ConnectError {
             KitStoreError::Corrupt(..) => StoreFault::Corrupt,
             KitStoreError::BadAgentId | KitStoreError::ForeignMark => StoreFault::BadAgentId,
             KitStoreError::InUse => StoreFault::InUse,
-            _ => StoreFault::Other(&chain),
+            KitStoreError::Io(_)
+            | KitStoreError::State(_)
+            | KitStoreError::Unopenable { .. }
+            | KitStoreError::Mark(_) => StoreFault::Other(&chain),
         },
     )
 }

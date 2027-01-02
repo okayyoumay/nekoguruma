@@ -214,6 +214,9 @@ impl KitRefusal {
                     Unavailable::Plan(PlanSourceError::NotFound(_)) => {
                         format!("{cause}: not found")
                     }
+                    Unavailable::Plan(PlanSourceError::Unreadable { source, .. }) => {
+                        format!("{cause}: {:?}", source.kind())
+                    }
                     Unavailable::HashMismatch => cause.to_string(),
                 };
                 (Some(text), None)
@@ -934,5 +937,24 @@ pub(crate) mod tests {
         {
             assert!(!text.contains(forbidden), "{forbidden} in {text}");
         }
+    }
+
+    #[test]
+    fn a_plan_the_cache_cannot_read_is_logged_apart_from_a_missing_one() {
+        let hash = "ab".repeat(32);
+        let missing = KitRefusal::DocumentUnavailable(Unavailable::Plan(
+            PlanSourceError::NotFound(hash.clone()),
+        ));
+        let unreadable =
+            KitRefusal::DocumentUnavailable(Unavailable::Plan(PlanSourceError::Unreadable {
+                hash,
+                source: io::Error::from(io::ErrorKind::PermissionDenied),
+            }));
+        assert_eq!(missing.code(), unreadable.code());
+        let (missing, _) = missing.log_cause();
+        let (unreadable, _) = unreadable.log_cause();
+        let unreadable = unreadable.expect("an unreadable plan logs its cause");
+        assert!(unreadable.contains("PermissionDenied"), "{unreadable}");
+        assert_ne!(missing.as_deref(), Some(unreadable.as_str()));
     }
 }

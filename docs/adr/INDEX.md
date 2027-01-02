@@ -529,7 +529,7 @@ The table lists every ADR by number. An ADR that later ADRs amended keeps its de
 | [ADR-520](ADR-520-on-reconnection-the-agent-names-the-jobs-it-holds-and-the-server-ends-only-what-it-no-longer-holds.md) | On Reconnection the Agent Names the Jobs It Holds, and the Server Ends Only What It No Longer Holds | Accepted (item 4 never ends an offline run, ADR-523 item 8; Decision items 2 and 4 amended by ADR-569: a poisoned ledger sends no reconcile, and it ends a cancelled unacknowledged job; item 6 does not apply to a job whose VIN was deleted, ADR-604) | design 5.3, 5.6, `api/asyncapi.yaml`, `crates/shared-proto`, `crates/agent`, `crates/server`, `db/migrations/`; amends ADR-481 item 3, ADR-487 item 3 | |
 | [ADR-521](ADR-521-the-agent-reports-its-capabilities-on-each-connection-and-the-server-delivers-only-what-they-allow.md) | The Agent Reports Its Capabilities on Each Connection, and the Server Delivers Only What They Allow | Accepted | design 9.5, 5.3, `api/asyncapi.yaml`, `api/openapi.yaml`, `crates/shared-proto`, `crates/agent`, `crates/server`, `db/migrations/`; annotates ADR-476 | |
 | [ADR-522](ADR-522-a-debug-agent-cuts-and-slows-its-own-connections-for-network-fault-tests.md) | A Debug Agent Cuts and Slows Its Own Connections for Network-Fault Tests | Accepted | design 13.4, `crates/agent` | |
-| [ADR-523](ADR-523-an-offline-agent-runs-read-only-procedures-from-a-signed-kit-and-the-server-records-the-runs-on-reconnection.md) | An Offline Agent Runs Read-Only Procedures From a Signed Kit, and the Server Records the Runs on Reconnection | Accepted (items 1 to 4 detailed by ADR-593; item 3 revised by ADR-594; items 1 to 3, 6 and 7 detailed by ADR-612) | design 5.7, 5.7.1, 5.7.2, 6.1, 9.5 | |
+| [ADR-523](ADR-523-an-offline-agent-runs-read-only-procedures-from-a-signed-kit-and-the-server-records-the-runs-on-reconnection.md) | An Offline Agent Runs Read-Only Procedures From a Signed Kit, and the Server Records the Runs on Reconnection | Accepted (items 1 to 4 detailed by ADR-593; item 3 revised by ADR-594; items 1 to 3, 6 and 7 detailed by ADR-612; item 6 detailed by ADR-615: the offline token is checked each time the browser presents it) | design 5.7, 5.7.1, 5.7.2, 6.1, 9.5 | |
 | [ADR-524](ADR-524-a-poll-task-makes-no-native-call-on-a-channel-the-service-has-closed.md) | A Poll Task Makes No Native Call on a Channel the Service Has Closed | Accepted | `crates/j2534-0404-service` (`src/service/native.rs`, `src/service.rs`, `src/service/`); ADR-080, ADR-110, ADR-131, ADR-519 | |
 | [ADR-525](ADR-525-three-cosmetic-lints-are-adopted-after-stage-3.md) | Three Cosmetic Lints Are Adopted After Stage 3 | Accepted | `Cargo.toml` (`[workspace.lints]`); ADR-502 | |
 | [ADR-526](ADR-526-begin-replaces-an-open-upload-of-another-declaration.md) | Begin Replaces an Open Upload of Another Declaration | Accepted (items 1 and 3 hold below the cap of ADR-531: a job's generation starts at most 8 uploads of a kind) | design 5.2, 14.3, `crates/server` (`uploads.rs`), `api/openapi.yaml`, `db/README.md`; amends ADR-493 items 3, 15, 17 and 30, ADR-508 item 3 | |
@@ -618,7 +618,7 @@ The table lists every ADR by number. An ADR that later ADRs amended keeps its de
 | [ADR-609](ADR-609-a-cancel-after-a-completed-rewrite-ends-cancelled.md) | A Cancel After a Completed Rewrite Ends the Job Cancelled | Accepted (Decision items 2 and 3 amended by ADR-610: the on-site end of a cancel with a pass open at a restart replaced by a hold, and a version answer that decides judged before a cancel that arrived with it) | design 5.6, 8.2.5; `crates/agent`; amends ADR-271, ADR-568, ADR-569 and ADR-607 | |
 | [ADR-610](ADR-610-a-cancel-is-held-while-a-section-pass-is-open.md) | A Cancel Is Held While a Section Pass Is Open | Accepted | design 5.6, 8.2.5; `crates/agent`; amends ADR-330, ADR-335, ADR-337, ADR-513, ADR-568, ADR-569, ADR-607, ADR-608 and ADR-609 | |
 | [ADR-611](ADR-611-ci-changes-aim-at-a-shorter-pull-request-wait.md) | CI Changes Aim at a Shorter Pull-Request Wait | Accepted | `.github/instructions/ci.instructions.md` | |
-| [ADR-612](ADR-612-an-administrator-marks-what-an-offline-kit-carries-and-the-kit-is-issued-and-recorded-per-procedure-run.md) | An Administrator Marks What an Offline Kit Carries, and the Kit Is Issued and Counted per Procedure Run | Accepted (item 5's set of served hashes detailed by ADR-615) | design 5.7.2 / 6.8 / 14.3, `crates/diag-ir`, `crates/agent`, `crates/server` (`offline_kit`), `db/`, `api/`; details ADR-523; revises ADR-497 item 2 | |
+| [ADR-612](ADR-612-an-administrator-marks-what-an-offline-kit-carries-and-the-kit-is-issued-and-recorded-per-procedure-run.md) | An Administrator Marks What an Offline Kit Carries, and the Kit Is Issued and Counted per Procedure Run | Accepted (item 5 detailed by ADR-615: the offline token, the receive order, the answer and the documents served) | design 5.7.2 / 6.8 / 14.3, `crates/diag-ir`, `crates/agent`, `crates/server` (`offline_kit`), `db/`, `api/`; details ADR-523; revises ADR-497 item 2 | |
 | [ADR-613](ADR-613-the-adr-index-is-grouped-by-part-of-the-system-and-points-to-the-current-design.md) | The ADR Index Is Grouped by Part of the System and Points to the Current Design | Accepted | `docs/adr/INDEX.md`, `scripts/check-adr-index.sh` | |
 | [ADR-615](ADR-615-an-agent-refuses-what-it-can-of-an-offline-kit-before-it-fetches-a-document.md) | An Agent Refuses What It Can of an Offline Kit Before It Fetches a Document | Accepted | design 5.7.2 / 11.1 / 14.3, `crates/shared-proto`, `crates/shared-crypto`, `crates/agent`, `crates/server` (kit download), `api/asyncapi.yaml`; details ADR-612 item 5 | |
 
@@ -1155,10 +1155,10 @@ Each ADR is listed under the part of the system it decides for, and there under 
 - ADR-582 (Decision item 7 revised by ADR-595: the form also creates actuator-test jobs)
 
 #### Offline Kit
-- ADR-523 (items 1 to 4 detailed by ADR-593; item 3 revised by ADR-594; items 1 to 3, 6 and 7 detailed by ADR-612)
+- ADR-523 (items 1 to 4 detailed by ADR-593; item 3 revised by ADR-594; items 1 to 3, 6 and 7 detailed by ADR-612; item 6 detailed by ADR-615: the offline token is checked each time the browser presents it)
 - ADR-593
 - ADR-594
-- ADR-612 (item 5's set of served hashes detailed by ADR-615)
+- ADR-612 (item 5 detailed by ADR-615: the offline token, the receive order, the answer and the documents served)
 - ADR-615
 
 ### Server
@@ -1196,7 +1196,7 @@ Each ADR is listed under the part of the system it decides for, and there under 
 - ADR-591
 - ADR-596
 - ADR-603
-- ADR-612 (item 5's set of served hashes detailed by ADR-615)
+- ADR-612 (item 5 detailed by ADR-615: the offline token, the receive order, the answer and the documents served)
 - ADR-615
 
 #### Data Channel and Object Storage

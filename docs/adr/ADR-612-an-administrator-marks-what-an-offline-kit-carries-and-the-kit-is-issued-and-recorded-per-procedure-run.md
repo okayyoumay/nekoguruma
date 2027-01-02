@@ -1,7 +1,7 @@
 # ADR-612: An Administrator Marks What an Offline Kit Carries, and the Kit Is Issued and Counted per Procedure Run
 
 **Date:** 2027-01-01
-**Status:** Accepted (item 5's set of served hashes detailed by ADR-615)
+**Status:** Accepted (item 5 detailed by ADR-615: the offline token, the receive order, the answer and the documents served)
 **Affects:** design 5.7.2, 6.8, 14.3; `crates/diag-ir` (`policy`, `sources`, `link`, `plan_check`), `crates/agent`, `crates/server` (`offline_kit`, `audit`, `problem`; kit issue and run intake), `db/migrations/`, `db/README.md`, `api/openapi.yaml`, `api/asyncapi.yaml`; details ADR-523 items 1 to 3, 6 and 7; revises ADR-497 item 2
 
 ## Context

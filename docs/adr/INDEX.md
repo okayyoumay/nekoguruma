@@ -10,8 +10,8 @@ The table lists every ADR by number. An ADR that later ADRs amended keeps its de
 |------|------|----------------|
 | [Worker Crates](#worker-crates) | 229 | The J2534 v04.04 and D-PDU API worker services, their FFI and wrapper crates and `vci-service-*` (`docs/worker-crates.md`). Most of ADR-001 to ADR-226 are here. |
 | [Platform and Worker Launch](#platform-and-worker-launch) | 17 | Target platforms and ABIs, library resolution and signer checks, and how the agent launches a worker. |
-| [Agent](#agent) | 161 | `ngr-agent`: the job runner, the write journal and restart, the communication log, identity and installation. |
-| [Server](#server) | 69 | `ngr-server`: the control and data channels, jobs, object storage, datasets and the local profile. |
+| [Agent](#agent) | 162 | `ngr-agent`: the job runner, the write journal and restart, the communication log, identity and installation. |
+| [Server](#server) | 70 | `ngr-server`: the control and data channels, jobs, object storage, datasets and the local profile. |
 | [Diagnostic IR and Frontend](#diagnostic-ir-and-frontend) | 54 | The IR and its VM, Starlark and the CSV tables, lowering, vehicle definitions and the dry run. |
 | [Web UI](#web-ui) | 3 | The browser UI in `web/`. |
 | [Simulators, Mocks and Hardware Checks](#simulators-mocks-and-hardware-checks) | 20 | `sim-ecu`, `sim-vci`, the mock libraries and the real-hardware checks. |
@@ -618,8 +618,9 @@ The table lists every ADR by number. An ADR that later ADRs amended keeps its de
 | [ADR-609](ADR-609-a-cancel-after-a-completed-rewrite-ends-cancelled.md) | A Cancel After a Completed Rewrite Ends the Job Cancelled | Accepted (Decision items 2 and 3 amended by ADR-610: the on-site end of a cancel with a pass open at a restart replaced by a hold, and a version answer that decides judged before a cancel that arrived with it) | design 5.6, 8.2.5; `crates/agent`; amends ADR-271, ADR-568, ADR-569 and ADR-607 | |
 | [ADR-610](ADR-610-a-cancel-is-held-while-a-section-pass-is-open.md) | A Cancel Is Held While a Section Pass Is Open | Accepted | design 5.6, 8.2.5; `crates/agent`; amends ADR-330, ADR-335, ADR-337, ADR-513, ADR-568, ADR-569, ADR-607, ADR-608 and ADR-609 | |
 | [ADR-611](ADR-611-ci-changes-aim-at-a-shorter-pull-request-wait.md) | CI Changes Aim at a Shorter Pull-Request Wait | Accepted | `.github/instructions/ci.instructions.md` | |
-| [ADR-612](ADR-612-an-administrator-marks-what-an-offline-kit-carries-and-the-kit-is-issued-and-recorded-per-procedure-run.md) | An Administrator Marks What an Offline Kit Carries, and the Kit Is Issued and Counted per Procedure Run | Accepted | design 5.7.2 / 6.8 / 14.3, `crates/diag-ir`, `crates/agent`, `crates/server` (`offline_kit`), `db/`, `api/`; details ADR-523; revises ADR-497 item 2 | |
+| [ADR-612](ADR-612-an-administrator-marks-what-an-offline-kit-carries-and-the-kit-is-issued-and-recorded-per-procedure-run.md) | An Administrator Marks What an Offline Kit Carries, and the Kit Is Issued and Counted per Procedure Run | Accepted (item 5's set of served hashes detailed by ADR-615) | design 5.7.2 / 6.8 / 14.3, `crates/diag-ir`, `crates/agent`, `crates/server` (`offline_kit`), `db/`, `api/`; details ADR-523; revises ADR-497 item 2 | |
 | [ADR-613](ADR-613-the-adr-index-is-grouped-by-part-of-the-system-and-points-to-the-current-design.md) | The ADR Index Is Grouped by Part of the System and Points to the Current Design | Accepted | `docs/adr/INDEX.md`, `scripts/check-adr-index.sh` | |
+| [ADR-615](ADR-615-an-agent-refuses-what-it-can-of-an-offline-kit-before-it-fetches-a-document.md) | An Agent Refuses What It Can of an Offline Kit Before It Fetches a Document | Accepted | design 5.7.2 / 11.1 / 14.3, `crates/shared-proto`, `crates/shared-crypto`, `crates/agent`, `crates/server` (kit download), `api/asyncapi.yaml`; details ADR-612 item 5 | |
 
 ## Status Legend
 
@@ -1157,7 +1158,8 @@ Each ADR is listed under the part of the system it decides for, and there under 
 - ADR-523 (items 1 to 4 detailed by ADR-593; item 3 revised by ADR-594; items 1 to 3, 6 and 7 detailed by ADR-612)
 - ADR-593
 - ADR-594
-- ADR-612
+- ADR-612 (item 5's set of served hashes detailed by ADR-615)
+- ADR-615
 
 ### Server
 
@@ -1194,7 +1196,8 @@ Each ADR is listed under the part of the system it decides for, and there under 
 - ADR-591
 - ADR-596
 - ADR-603
-- ADR-612
+- ADR-612 (item 5's set of served hashes detailed by ADR-615)
+- ADR-615
 
 #### Data Channel and Object Storage
 - ADR-474 (items 1, 4 and 5 describe the test store only; superseded in part by ADR-492)

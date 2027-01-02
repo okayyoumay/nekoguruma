@@ -1135,7 +1135,7 @@ Every read opens the stored envelope with the gate's checks. A file that does no
 
 ## Receiving an offline kit
 
-The control loop hands each `offlineKit` message to the `offline_kit::receive::OfflineKits` seam (`control::Collaborators::offline_kits`) as a task beside its reads and heartbeats, one at a time in the order received, and writes the `offlineKitAnswer` when the task is done. At most four offers wait; a further one is dropped with no answer. When the connection ends the task is aborted (file work already started finishes), and no answer is sent.
+The control loop hands each `offlineKit` message to the `offline_kit::receive::OfflineKits` seam (`control::Collaborators::offline_kits`) as a task beside its reads and heartbeats, one at a time, and writes the `offlineKitAnswer` when the task is done. One more offer waits; a newer one replaces it, and the replaced one gets no answer (ADR-615). The kit in hand is not interrupted. When the connection ends the task is aborted (file work already started finishes), and no answer is sent.
 
 `offline_kit::receive::Receiver` is the handling for a registered agent (design 5.7.2, "Receiving a kit"). It takes the documents from a `KitFetcher`, whose `fetch` returns only once everything the kit needs (its document hashes, its plan and the documents the plan names) is fetched and cached. `ngr-agent connect` connects `NoOfflineKits`, which refuses every offer as `documentUnavailable` without reading it, since no `KitFetcher` fetches from a server yet.
 

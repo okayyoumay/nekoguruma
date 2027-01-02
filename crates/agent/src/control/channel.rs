@@ -1194,18 +1194,15 @@ impl LogAsks {
     }
 }
 
-/// The most offered kits that wait behind the one in hand. A further one is dropped: the server
-/// issues another at its next renewal.
-const MAX_WAITING_KITS: usize = 4;
-
-/// The offered kits of one connection. One is taken at a time, in the order offered, as a task
-/// beside the loop, which writes its answer when it is done. When the connection ends the task is
-/// aborted; file work already started finishes on its own.
+/// The offered kits of one connection (ADR-615). One is taken at a time, as a task beside the
+/// loop, which writes its answer when it is done. One more waits: a newer offer replaces it, and
+/// the replaced one gets no answer, since a later kit would replace it anyway (ADR-594). When the
+/// connection ends the task is aborted; file work already started finishes on its own.
 struct KitAsks {
     kits: Arc<dyn OfflineKits>,
     /// The kit in hand, with its ID in the result.
     tasks: tokio::task::JoinSet<(String, OfflineKitOutcome)>,
-    waiting: VecDeque<KitOffer>,
+    waiting: Option<KitOffer>,
 }
 
 impl KitAsks {
@@ -1213,7 +1210,7 @@ impl KitAsks {
         Self {
             kits,
             tasks: tokio::task::JoinSet::new(),
-            waiting: VecDeque::new(),
+            waiting: None,
         }
     }
 
@@ -1224,12 +1221,10 @@ impl KitAsks {
     fn offer(&mut self, offer: KitOffer) {
         if self.tasks.is_empty() {
             self.start(offer);
-        } else if self.waiting.len() < MAX_WAITING_KITS {
-            self.waiting.push_back(offer);
-        } else {
+        } else if let Some(replaced) = self.waiting.replace(offer) {
             tracing::warn!(
-                kit_id = %offer.kit_id,
-                "an offline kit was dropped: too many are waiting"
+                kit_id = %replaced.kit_id,
+                "a waiting offline kit was dropped for a newer one"
             );
         }
     }
@@ -1246,7 +1241,7 @@ impl KitAsks {
     /// waiting one is then started.
     async fn next(&mut self) -> Option<Option<AgentMessage>> {
         let done = self.tasks.join_next().await?;
-        if let Some(offer) = self.waiting.pop_front() {
+        if let Some(offer) = self.waiting.take() {
             self.start(offer);
         }
         let answer = match done {

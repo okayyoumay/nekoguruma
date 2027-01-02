@@ -227,6 +227,10 @@ async fn a_kit_not_later_than_the_held_one_is_refused_and_the_held_one_stays() {
     };
     let outcome = fx.answer(fx.offer(&same_second)).await;
     assert_eq!(outcome, OfflineKitOutcome::Stale);
+    assert_eq!(fx.fetches().len(), 1, "a stale kit fetches nothing");
+    // The held kit delivered again is not stale.
+    let outcome = fx.answer(fx.offer(&fx.good)).await;
+    assert_eq!(outcome, OfflineKitOutcome::Accepted);
     assert_eq!(fx.held_id(), Some(fx.good.kit_id.clone()));
 }
 
@@ -258,6 +262,17 @@ async fn a_kit_the_judgement_refuses_is_not_held() {
     let outcome = fx.answer(fx.offer(&not_mine)).await;
     assert_eq!(outcome, OfflineKitOutcome::OperatorNotAllowed);
     assert_eq!(fx.held_id(), None);
+    assert!(fx.fetches().is_empty());
+}
+
+#[tokio::test]
+async fn an_agent_whose_preset_takes_no_kit_fetches_nothing() {
+    let mut fx = fixture(false);
+    fx.receiver.preset = "shared".to_owned();
+    let outcome = fx.answer(fx.offer(&fx.good)).await;
+    assert_eq!(outcome, OfflineKitOutcome::PresetTakesNoKit);
+    assert_eq!(fx.held_id(), None);
+    assert!(fx.fetches().is_empty());
 }
 
 /// A later kit than `fx.good`, otherwise the same.

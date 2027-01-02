@@ -1,10 +1,11 @@
 //! A delivered offline kit, from the control message to the answer (design 5.7.2; ADR-593,
 //! ADR-594, ADR-612).
 //!
-//! [`Receiver`] opens the kit ([`super::open`]), checks its offline token, refuses an expired
-//! kit, has a [`KitFetcher`] fetch and cache the documents, judges the kit ([`super::judge`]) and
-//! only then keeps it ([`KitStore::keep`]). The first step that fails decides the answer, and a
-//! refused kit leaves the held one as it was.
+//! [`Receiver`] opens the kit ([`super::open`]), checks its offline token, and refuses an expired
+//! kit, one this agent takes from nobody or from another operator, and a stale one, before any
+//! document is fetched (ADR-615). It then has a [`KitFetcher`] fetch and cache the documents,
+//! judges the kit ([`super::judge`]) and only then keeps it ([`KitStore::keep`]). The first step
+//! that fails decides the answer, and a refused kit leaves the held one as it was.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use shared_crypto::offline_token as token_envelope;
 use shared_proto::{InstructionRejectReason, OfflineKit, OfflineKitOutcome, OfflineToken};
 
 use super::store::{KeepError, KitStore};
-use super::{KitDocuments, KitRefusal, VerifiedKit, judge, open};
+use super::{KitDocuments, KitRefusal, VerifiedKit, judge, judge_holder, open};
 use crate::identification::PlanSource;
 use crate::oplog::error_chain;
 
@@ -103,41 +104,33 @@ impl Receiver {
     async fn receive(&self, offer: KitOffer) -> Result<(), OfflineKitOutcome> {
         let kit = self.open_offer(&offer)?;
         let store = Arc::clone(&self.store);
-        let (kit, expired) = blocking(move || {
-            let expired = store.expired(&kit);
-            (kit, expired)
+        let (owner_id, preset) = (self.owner_id.clone(), self.preset.clone());
+        // Everything that can refuse the kit without a document comes before the fetch.
+        let (kit, owner_id, preset) = blocking(move || {
+            refuse_expired(&store, &kit)?;
+            judge_holder(&kit, &preset, &owner_id)
+                .map_err(|refusal| OfflineKitOutcome::from(&refusal))?;
+            store
+                .check_later(&kit)
+                .map_err(|error| keep_outcome(&error))?;
+            Ok::<_, OfflineKitOutcome>((kit, owner_id, preset))
         })
-        .await?;
-        if expired.map_err(|_logged_by_the_store| OfflineKitOutcome::StoreFailed)? {
-            log_refused(&offer.kit_id, OfflineKitOutcome::Expired, None);
-            return Err(OfflineKitOutcome::Expired);
-        }
+        .await??;
         let sources = self.fetcher.fetch(kit.kit()).await.map_err(|error| {
             let outcome = OfflineKitOutcome::DocumentUnavailable;
             log_refused(&offer.kit_id, outcome, Some(&error_chain(&error)));
             outcome
         })?;
         let store = Arc::clone(&self.store);
-        let (owner_id, preset) = (self.owner_id.clone(), self.preset.clone());
         blocking(move || {
             judge(&kit, &preset, &owner_id, &*sources, &*sources)
                 .map_err(|refusal| OfflineKitOutcome::from(&refusal))?;
             // Again: the kit may have expired while its documents were fetched.
-            if store
-                .expired(&kit)
-                .map_err(|_logged_by_the_store| OfflineKitOutcome::StoreFailed)?
-            {
-                log_refused(&kit.kit().kit_id, OfflineKitOutcome::Expired, None);
-                return Err(OfflineKitOutcome::Expired);
-            }
-            match store.keep(&kit) {
-                Ok(_) => Ok(()),
-                Err(KeepError::Stale) => Err(OfflineKitOutcome::Stale),
-                // The kit opened under the store's key above, so what is left is the store.
-                Err(KeepError::Unopenable { .. } | KeepError::Store(_)) => {
-                    Err(OfflineKitOutcome::StoreFailed)
-                }
-            }
+            refuse_expired(&store, &kit)?;
+            store
+                .keep(&kit)
+                .map(|_| ())
+                .map_err(|error| keep_outcome(&error))
         })
         .await?
     }
@@ -183,6 +176,27 @@ fn decoded(text: Option<&str>) -> Result<Vec<u8>, NoEnvelope> {
     STANDARD
         .decode(text.ok_or(NoEnvelope::Missing)?)
         .map_err(NoEnvelope::NotBase64)
+}
+
+/// Refuses a kit that has expired, as the store judges it now.
+fn refuse_expired(store: &KitStore, kit: &VerifiedKit) -> Result<(), OfflineKitOutcome> {
+    if store
+        .expired(kit)
+        .map_err(|_logged_by_the_store| OfflineKitOutcome::StoreFailed)?
+    {
+        log_refused(&kit.kit().kit_id, OfflineKitOutcome::Expired, None);
+        return Err(OfflineKitOutcome::Expired);
+    }
+    Ok(())
+}
+
+/// The answer for a kit the store does not take. The store has logged why.
+fn keep_outcome(error: &KeepError) -> OfflineKitOutcome {
+    match error {
+        KeepError::Stale => OfflineKitOutcome::Stale,
+        // The kit opened under the store's key, so what is left is the store.
+        KeepError::Unopenable { .. } | KeepError::Store(_) => OfflineKitOutcome::StoreFailed,
+    }
 }
 
 /// Runs file work off the runtime's threads. A task that does not finish counts as a store that

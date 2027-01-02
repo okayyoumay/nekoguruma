@@ -253,16 +253,26 @@ pub fn judge(
             Some(digest) => check_identification(documents, plans, digest, &kit.document_hashes),
             None => Ok(()),
         })
-        .inspect_err(|refusal| {
-            let (error, external) = refusal.log_cause();
-            tracing::warn!(
-                kit_id = %kit.kit_id,
-                reason = refusal.code(),
-                error,
-                external,
-                "offline kit refused"
-            );
-        })
+        .inspect_err(|refusal| log_judged_refusal(&kit.kit_id, refusal))
+}
+
+/// [`judge`]'s first two checks alone, which need no document: a caller can refuse a kit before
+/// it fetches one. A refusal is logged as [`judge`] logs it.
+fn judge_holder(kit: &VerifiedKit, preset: &str, owner_id: &str) -> Result<(), KitRefusal> {
+    let kit = kit.kit();
+    check_holder(kit, preset, owner_id)
+        .inspect_err(|refusal| log_judged_refusal(&kit.kit_id, refusal))
+}
+
+fn log_judged_refusal(kit_id: &str, refusal: &KitRefusal) {
+    let (error, external) = refusal.log_cause();
+    tracing::warn!(
+        kit_id = %kit_id,
+        reason = refusal.code(),
+        error,
+        external,
+        "offline kit refused"
+    );
 }
 
 /// The preset takes a kit, and the kit's operator is the owner, byte for byte (ADR-483). A name

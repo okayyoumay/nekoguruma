@@ -176,8 +176,8 @@ throughout.
   expired kit with the cause and its sources. An agent with no source of documents writes one
   `warn` per offer, "offline kit refused: this agent has no source of its documents", with no
   field. File work that does not finish is one `warn`, "the offline kit's task did not finish". The
-  control channel (`agent::control`) writes one `warn` for an offer beyond the four that wait, "an
-  offline kit was dropped: too many are waiting", with the kit ID, and one for a kit's task that
+  control channel (`agent::control`) writes one `warn` for a waiting offer that a newer one
+  replaces, "a waiting offline kit was dropped for a newer one", with the kit ID, and one for a kit's task that
   does not finish, "an offline kit's task did not finish", with the task's error.
 
 - **The jobs a restarted agent holds** (`agent::intake`, ADR-513): the entries are under the job's

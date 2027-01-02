@@ -677,9 +677,10 @@ components:
       description: |
         `kit` is the signed kit envelope and `offlineToken` the signed offline token that goes
         with it, each in base64 (11.1); the server sends both, and a message that lacks one is
-        answered with a refusal (`malformed` or `tokenRefused`). The agent takes one kit at a time, in the order received,
-        and answers each with `offlineKitAnswer`; at most four wait, and a further one is dropped
-        with no answer. A connection that ends leaves a kit unanswered.
+        answered with a refusal (`malformed` or `tokenRefused`). The agent takes one kit at a
+        time and answers it with `offlineKitAnswer`. One more waits; a newer one replaces it, and
+        the replaced kit is dropped with no answer. A connection that ends leaves a kit
+        unanswered.
       payload:
         type: object
         additionalProperties: false

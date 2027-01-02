@@ -7864,6 +7864,41 @@ async fn an_offered_kit_is_answered_in_turn_while_commands_go_on() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn of_a_burst_of_kits_only_the_one_in_hand_and_the_last_are_taken_and_answered() {
+    let ids: Vec<String> = (0..10)
+        .map(|n| format!("0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a9{n}"))
+        .collect();
+    let kits = Arc::new(HeldKits {
+        offered: Mutex::default(),
+        go: tokio::sync::Semaphore::new(0),
+    });
+    let mut env = Env::with(Opts {
+        offline_kits: Some(Arc::<HeldKits>::clone(&kits)),
+        ..Opts::default()
+    });
+    let (_, mut ws) = env.connected(60).await;
+    for id in &ids {
+        send(&mut ws, &offered_kit(id)).await;
+    }
+    // Answered once every offer before it has been read.
+    send(&mut ws, &job_command("after-the-burst")).await;
+    let (_, message) = answer(&mut ws).await;
+    assert_eq!(message["commandId"], "after-the-burst");
+    kits.go.add_permits(10);
+    for id in [&ids[0], &ids[9]] {
+        let (_, message) = answer(&mut ws).await;
+        assert_eq!(message, accepted_kit(id));
+    }
+    // Nothing else is answered: the next answer is the next command's.
+    send(&mut ws, &job_command("last")).await;
+    let (_, message) = answer(&mut ws).await;
+    assert_eq!(message["commandId"], "last");
+    assert_eq!(*kits.offered.lock().unwrap(), [&*ids[0], &*ids[9]]);
+    assert_eq!(env.log.warns("a waiting offline kit was dropped"), 8);
+    assert_eq!(env.log.warns(&ids[8]), 1, "the drop names the kit");
+}
+
 /// Tells when it is dropped.
 struct OnDrop(mpsc::UnboundedSender<()>);
 

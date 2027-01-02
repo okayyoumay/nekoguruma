@@ -169,6 +169,16 @@ throughout.
   `warn` for a store it cannot use, "offline kit store failed" with the code and the cause's
   class (for a corrupt file the rule it breaks, and for a JSON error its class, line and column).
   Neither carries an operator, an agent ID, a time, a digest or any text of the file.
+  Receiving a delivered kit (`agent::offline_kit::receive`, ADR-612) adds one `warn`, "offline kit
+  refused", with the kit ID and the answer's outcome for a refusal that the gate, the judgement or
+  the store's `keep` does not log: an envelope that is missing or not base64, another kit than the
+  message names, a refused token, an expired kit and documents that cannot be fetched, each but the
+  expired kit with the cause and its sources. An agent with no source of documents writes one
+  `warn` per offer, "offline kit refused: this agent has no source of its documents", with no
+  field. File work that does not finish is one `warn`, "the offline kit's task did not finish". The
+  control channel (`agent::control`) writes one `warn` for a waiting offer that a newer one
+  replaces, "a waiting offline kit was dropped for a newer one", with the kit ID, and one for a kit's task that
+  does not finish, "an offline kit's task did not finish", with the task's error.
 
 - **The jobs a restarted agent holds** (`agent::intake`, ADR-513): the entries are under the job's
   span, so they carry the job ID and the generation, and nothing else of the instruction: never an

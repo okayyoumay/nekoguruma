@@ -1,7 +1,7 @@
 //! Protocol types shared by the server, agent, and worker.
 //!
 //! Design document sections: 5.1 job kinds / 5.3 handling disconnects / 9.5 capabilities /
-//! 11.1 job instructions / 5.7.2 offline kit / 5.2 control channel messages (ADR-466) / 6.4 answer proof header names (ADR-504)
+//! 11.1 job instructions / 5.7.2 offline kit and offline token / 5.2 control channel messages (ADR-466) / 6.4 answer proof header names (ADR-504)
 //!
 //! These types are also used for worker IPC, so only fixed-width types are used.
 //! `usize` / `isize` / `c_long` must not appear in public types (7.4).
@@ -27,8 +27,8 @@ pub use control::{
     HEARTBEAT_MISSED_LIMIT, HmiRequestBody, LogUploadOutcome, MAX_CAPABILITY_SCHEMA_VERSIONS,
     MAX_CAPABILITY_TEXT_LEN, MAX_CAPABILITY_VCIS, MAX_CAPABILITY_WORKERS, MAX_CONTROL_MESSAGE_LEN,
     MAX_HEARTBEAT_SECS, MAX_PROGRESS_PERMILLE, MAX_RECONCILE_HELD_JOBS, MIN_HEARTBEAT_SECS,
-    ReportedMode, ReportedOs, ReportedPlatform, ReportedSigner, ReportedVci, ReportedWorker,
-    ServerMessage, VciApi, VciReason, WorkerReason, close_reason,
+    OfflineKitOutcome, ReportedMode, ReportedOs, ReportedPlatform, ReportedSigner, ReportedVci,
+    ReportedWorker, ServerMessage, VciApi, VciReason, WorkerReason, close_reason,
 };
 mod instruction;
 pub use instruction::{
@@ -39,6 +39,10 @@ mod offline_kit;
 pub use offline_kit::{
     MAX_KIT_RUNS, MAX_KIT_VALIDITY_SECS, MAX_OFFLINE_KIT_LEN, OFFLINE_KIT_VERSION, OfflineKit,
     OfflineKitError,
+};
+mod offline_token;
+pub use offline_token::{
+    MAX_OFFLINE_TOKEN_LEN, OFFLINE_TOKEN_VERSION, OfflineToken, OfflineTokenError,
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;

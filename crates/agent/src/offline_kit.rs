@@ -5,7 +5,8 @@
 //! signature tag. [`judge`] then decides whether this agent may hold the kit: the preset and the
 //! operator first, then every document and the identification plan. It refuses the kit whole and
 //! keeps no state, so it judges neither the expiry nor the run limit, and it opens no link.
-//! [`store`] keeps the held kit and judges those two.
+//! [`store`] keeps the held kit and judges those two. [`receive`] takes a delivered kit through
+//! all of it.
 
 use std::io;
 
@@ -23,6 +24,7 @@ use crate::oplog::{ExternalField, LogSafe, external};
 use crate::runner::{JobError, refused};
 use diag_ir::policy::{KitProcedureRefusal, check_kit_procedure};
 
+pub mod receive;
 pub mod store;
 
 /// A kit whose envelope passed [`open`]. It has no public constructor, so holding one means the
@@ -251,16 +253,26 @@ pub fn judge(
             Some(digest) => check_identification(documents, plans, digest, &kit.document_hashes),
             None => Ok(()),
         })
-        .inspect_err(|refusal| {
-            let (error, external) = refusal.log_cause();
-            tracing::warn!(
-                kit_id = %kit.kit_id,
-                reason = refusal.code(),
-                error,
-                external,
-                "offline kit refused"
-            );
-        })
+        .inspect_err(|refusal| log_judged_refusal(&kit.kit_id, refusal))
+}
+
+/// [`judge`]'s first two checks alone, which need no document: a caller can refuse a kit before
+/// it fetches one. A refusal is logged as [`judge`] logs it.
+fn judge_holder(kit: &VerifiedKit, preset: &str, owner_id: &str) -> Result<(), KitRefusal> {
+    let kit = kit.kit();
+    check_holder(kit, preset, owner_id)
+        .inspect_err(|refusal| log_judged_refusal(&kit.kit_id, refusal))
+}
+
+fn log_judged_refusal(kit_id: &str, refusal: &KitRefusal) {
+    let (error, external) = refusal.log_cause();
+    tracing::warn!(
+        kit_id = %kit_id,
+        reason = refusal.code(),
+        error,
+        external,
+        "offline kit refused"
+    );
 }
 
 /// The preset takes a kit, and the kit's operator is the owner, byte for byte (ADR-483). A name
@@ -379,12 +391,12 @@ pub(crate) mod tests {
     const KIT: &str = "0193c8a0-7b1e-7c2d-9a4f-3e5d6c7b8a90";
 
     /// Documents and plans by the digest they are asked by.
-    #[derive(Default)]
-    struct Held(HashMap<[u8; 32], Vec<u8>>);
+    #[derive(Clone, Default)]
+    pub(super) struct Held(HashMap<[u8; 32], Vec<u8>>);
 
     impl Held {
         /// Holds `bytes` under its own digest, which it returns.
-        fn put(&mut self, bytes: Vec<u8>) -> [u8; 32] {
+        pub(super) fn put(&mut self, bytes: Vec<u8>) -> [u8; 32] {
             let digest = sha2::Sha256::digest(&bytes).into();
             self.0.insert(digest, bytes);
             digest
@@ -425,13 +437,13 @@ pub(crate) mod tests {
     }
 
     /// The bytes of a document on UDS whose procedure is `procedure`.
-    fn document(procedure: Option<&Program>) -> Vec<u8> {
+    pub(super) fn document(procedure: Option<&Program>) -> Vec<u8> {
         let mut protocol = crate::document::tests::uds_on_can();
         protocol.negative_shape = Some(Box::new(crate::send_receive::tests::uds_shape()));
         crate::send_receive::tests::document_bytes(vec![protocol], procedure)
     }
 
-    fn read_program() -> Program {
+    pub(super) fn read_program() -> Program {
         program(vec![Op::PushBytes(0), Op::ServiceRequest { service: 0x22 }])
     }
 

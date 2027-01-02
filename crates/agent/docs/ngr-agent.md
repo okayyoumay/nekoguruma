@@ -1127,9 +1127,17 @@ Each procedure is judged in turn (the third to sixth rows), then the plan. A ref
 | `keep(kit)` | for every kit that opens under the store's key and agent ID, kept or not, raises and syncs the issue-time mark (5.3) before reading the store, so a stale kit raises it too; then: with no kit held, holds it with no runs; the same envelope again keeps the count; a kit issued later replaces the held one, with no runs; any other is refused as stale |
 | `begin_run` | reads the file again, refuses when no kit is held, when the expiry is at or before the later of the clock and the issue-time mark, or when the runs reach the kit's limit; otherwise writes the count plus one and then returns the permit |
 
+`expired(kit)` raises and syncs the mark the same way and says whether the kit's expiry is at or before the later of the clock and the mark.
+
 The caller judges a kit (`judge`) before `keep`; `keep` itself refuses only a stale kit and one that does not open under the store's key and agent ID, and does not judge the expiry.
 
 Every read opens the stored envelope with the gate's checks. A file that does not parse, is not a regular file or is over 128 KiB, has another version or agent ID, or whose envelope does not open is an error for every call and is left as it is. Registering again (a new agent ID, a new file) or removing the file clears it; removing it also forgets the count.
+
+## Receiving an offline kit
+
+The control loop hands each `offlineKit` message to the `offline_kit::receive::OfflineKits` seam (`control::Collaborators::offline_kits`) as a task beside its reads and heartbeats, one at a time, and writes the `offlineKitAnswer` when the task is done. One more offer waits; a newer one replaces it, and the replaced one gets no answer (ADR-615). The kit in hand is not interrupted. When the connection ends the task is aborted (file work already started finishes), and no answer is sent.
+
+`offline_kit::receive::Receiver` is the handling for a registered agent (design 5.7.2, "Receiving a kit"). It takes the documents from a `KitFetcher`, whose `fetch` returns only once everything the kit needs (its document hashes, its plan and the documents the plan names) is fetched and cached. `ngr-agent connect` connects `NoOfflineKits`, which refuses every offer as `documentUnavailable` without reading it, since no `KitFetcher` fetches from a server yet.
 
 ## Operational log
 

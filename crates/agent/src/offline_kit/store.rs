@@ -282,6 +282,31 @@ impl KitStore {
         self.read().inspect_err(log_store_error)
     }
 
+    /// The instruction key the store opens kits with.
+    pub(super) fn trusted_key(&self) -> &PublicKey {
+        &self.trusted_key
+    }
+
+    /// The agent whose kit the store holds.
+    pub(super) fn agent_id(&self) -> &str {
+        &self.agent_id
+    }
+
+    /// Whether `kit`, not yet held, has expired, judged as a run is (ADR-486). Its
+    /// issue time raises the issue-time mark first, which is synced, so a kit refused on the
+    /// way to [`KitStore::keep`] raises it too.
+    ///
+    /// Blocking (file syncs).
+    pub fn expired(&self, kit: &VerifiedKit) -> Result<bool, StoreError> {
+        self.marks.raise(kit.kit().issued_at);
+        self.marks
+            .sync()
+            .map_err(StoreError::from)
+            .inspect_err(log_store_error)?;
+        let judged = self.marks.judge(&*self.clock, kit.kit().expires_at);
+        Ok(matches!(judged, Verdict::Expired { .. }))
+    }
+
     /// Keeps `kit`, which the caller has judged ([`super::judge`]). With no kit held, or the
     /// same envelope again, it is held with the count so far; a kit issued later than the held
     /// one replaces it and starts at no runs; any other is refused. The kit's issue time raises
@@ -291,23 +316,21 @@ impl KitStore {
     /// Blocking (file syncs).
     pub fn keep(&self, kit: &VerifiedKit) -> Result<Kept, KeepError> {
         let io = self.lock_io();
-        self.keep_locked(&io, kit).inspect_err(|error| match error {
-            KeepError::Store(error) => log_store_error(error),
-            KeepError::Stale => log_refused(Some(&kit.kit().kit_id), "stale"),
-            KeepError::Unopenable {
-                code,
-                offered,
-                source,
-            } => tracing::warn!(
-                kit_id = %kit.kit().kit_id,
-                reason = code,
-                offered_key = offered.map(|fingerprint| tracing::field::display(hex(&fingerprint))),
-                error = source
-                    .as_deref()
-                    .map(|source| source as &(dyn std::error::Error + 'static)),
-                "offline kit refused"
-            ),
-        })
+        self.keep_locked(&io, kit)
+            .inspect_err(|error| log_keep_error(kit, error))
+    }
+
+    /// Refuses `kit` as [`KitStore::keep`] would for the held one, writing nothing: a caller can
+    /// refuse a stale kit before it fetches a document. The mark is not raised here.
+    ///
+    /// Blocking (file reads).
+    pub(super) fn check_later(&self, kit: &VerifiedKit) -> Result<(), KeepError> {
+        let _io = self.lock_io();
+        self.read()
+            .map_err(KeepError::from)
+            .and_then(|held| standing(held.as_ref(), kit))
+            .map(|_| ())
+            .inspect_err(|error| log_keep_error(kit, error))
     }
 
     fn keep_locked(&self, probe: &Probe, kit: &VerifiedKit) -> Result<Kept, KeepError> {
@@ -323,15 +346,9 @@ impl KitStore {
                 source,
             },
         )?;
-        let offered = kit.kit();
-        self.marks.raise(offered.issued_at);
+        self.marks.raise(kit.kit().issued_at);
         self.marks.sync().map_err(StoreError::from)?;
-        let (kept, runs_used) = match self.read()? {
-            None => (Kept::Kept, 0),
-            Some(held) if held.kit.envelope() == kit.envelope() => (Kept::Kept, held.runs_used),
-            Some(held) if offered.issued_at > held.kit.kit().issued_at => (Kept::Replaced, 0),
-            Some(_) => return Err(KeepError::Stale),
-        };
+        let (kept, runs_used) = standing(self.read()?.as_ref(), kit)?;
         // A redelivery writes too: an earlier write may have failed after its rename, and
         // success means the file is durable.
         self.write(probe, kit, runs_used)?;
@@ -425,6 +442,37 @@ impl KitStore {
         let tmp = self.dir.join(format!("{}{FILE_SUFFIX}.tmp", self.agent_id));
         record::replace_private(&self.dir, &self.path(), &tmp, &bytes, &**probe)?;
         Ok(())
+    }
+}
+
+/// What keeping `kit` with `held` in the store comes to: what is done, and the runs it then has.
+fn standing(held: Option<&HeldKit>, kit: &VerifiedKit) -> Result<(Kept, u32), KeepError> {
+    match held {
+        None => Ok((Kept::Kept, 0)),
+        Some(held) if held.kit.envelope() == kit.envelope() => Ok((Kept::Kept, held.runs_used)),
+        Some(held) if kit.kit().issued_at > held.kit.kit().issued_at => Ok((Kept::Replaced, 0)),
+        Some(_) => Err(KeepError::Stale),
+    }
+}
+
+/// The entry of why `kit` is not kept.
+fn log_keep_error(kit: &VerifiedKit, error: &KeepError) {
+    match error {
+        KeepError::Store(error) => log_store_error(error),
+        KeepError::Stale => log_refused(Some(&kit.kit().kit_id), "stale"),
+        KeepError::Unopenable {
+            code,
+            offered,
+            source,
+        } => tracing::warn!(
+            kit_id = %kit.kit().kit_id,
+            reason = code,
+            offered_key = offered.map(|fingerprint| tracing::field::display(hex(&fingerprint))),
+            error = source
+                .as_deref()
+                .map(|source| source as &(dyn std::error::Error + 'static)),
+            "offline kit refused"
+        ),
     }
 }
 

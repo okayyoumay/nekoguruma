@@ -54,8 +54,8 @@ use shared_proto::{
     AgentMessage, CLOSE_CODE_BINARY, CLOSE_CODE_GOING_AWAY, CLOSE_CODE_IDLE, CLOSE_CODE_PROTOCOL,
     CLOSE_CODE_REPLACED, CLOSE_CODE_REVOKED, CLOSE_CODE_TOO_BIG, CONTROL_SUBPROTOCOL,
     CapabilitiesReport, FailureCode, HEARTBEAT_MISSED_LIMIT, JobId, JobState,
-    MAX_CONTROL_MESSAGE_LEN, MAX_RECONCILE_HELD_JOBS, NONCE_HEADER, PROOF_HEADER, ServerMessage,
-    close_reason,
+    MAX_CONTROL_MESSAGE_LEN, MAX_RECONCILE_HELD_JOBS, NONCE_HEADER, OfflineKitOutcome,
+    PROOF_HEADER, ServerMessage, close_reason,
 };
 use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
@@ -74,6 +74,7 @@ use crate::deadline::{MarkError, Verdict};
 use crate::instruction::VerifiedInstruction;
 use crate::journal::JobKey;
 use crate::log_upload::{LogUploadError, LogUploads};
+use crate::offline_kit::receive::{KitOffer, OfflineKits};
 use crate::outbox::{Kind, OutboxError};
 use crate::received_jobs::LedgerError;
 use crate::server_http;
@@ -537,6 +538,7 @@ async fn connected(
     let w = state.wiring;
     let mut sender = Sender::new(&w.outbox);
     let mut asks = LogAsks::new(Arc::clone(&w.log_uploads));
+    let mut kits = KitAsks::new(Arc::clone(&w.offline_kits));
     let interval = Duration::from_secs(u64::from(secs));
     let idle = interval * HEARTBEAT_MISSED_LIMIT;
     let hello_at = Instant::now();
@@ -642,6 +644,10 @@ async fn connected(
                         last_frame_at = Instant::now();
                         asks.ask(job_id.0, generation);
                     }
+                    Ok(ServerMessage::OfflineKit { kit_id, kit, offline_token }) => {
+                        last_frame_at = Instant::now();
+                        kits.offer(KitOffer { kit_id, kit, offline_token });
+                    }
                     Ok(ServerMessage::CancelCommand { job_id }) => {
                         last_frame_at = Instant::now();
                         w.intake.cancel(&job_id.0);
@@ -679,6 +685,15 @@ async fn connected(
                 // The answer is written only now, after the work has made its entry durable.
                 let Ok(text) = answer.encode() else {
                     tracing::debug!("a log answer is over the size limit and is not sent");
+                    continue;
+                };
+                if let Err(end) = write_or_stop(socket, &text, state.stop, lived_now).await {
+                    return end;
+                }
+            }
+            Some(answer) = kits.next(), if !kits.is_idle() => {
+                // A task that panicked or was cancelled answers nothing.
+                let Some(Ok(text)) = answer.map(|answer| answer.encode()) else {
                     continue;
                 };
                 if let Err(end) = write_or_stop(socket, &text, state.stop, lived_now).await {
@@ -1176,5 +1191,66 @@ impl LogAsks {
             self.start(job_id, generation);
         }
         Some(finished)
+    }
+}
+
+/// The offered kits of one connection (ADR-615). One is taken at a time, as a task beside the
+/// loop, which writes its answer when it is done. One more waits: a newer offer replaces it, and
+/// the replaced one gets no answer, since a later kit would replace it anyway (ADR-594). When the
+/// connection ends the task is aborted; file work already started finishes on its own.
+struct KitAsks {
+    kits: Arc<dyn OfflineKits>,
+    /// The kit in hand, with its ID in the result.
+    tasks: tokio::task::JoinSet<(String, OfflineKitOutcome)>,
+    waiting: Option<KitOffer>,
+}
+
+impl KitAsks {
+    fn new(kits: Arc<dyn OfflineKits>) -> Self {
+        Self {
+            kits,
+            tasks: tokio::task::JoinSet::new(),
+            waiting: None,
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    fn offer(&mut self, offer: KitOffer) {
+        if self.tasks.is_empty() {
+            self.start(offer);
+        } else if let Some(replaced) = self.waiting.replace(offer) {
+            tracing::warn!(
+                kit_id = %replaced.kit_id,
+                "a waiting offline kit was dropped for a newer one"
+            );
+        }
+    }
+
+    fn start(&mut self, offer: KitOffer) {
+        let kits = Arc::clone(&self.kits);
+        self.tasks.spawn(async move {
+            let kit_id = offer.kit_id.clone();
+            (kit_id, kits.offer(offer).await)
+        });
+    }
+
+    /// The answer of the kit in hand, `None` inside when its task did not finish. The next
+    /// waiting one is then started.
+    async fn next(&mut self) -> Option<Option<AgentMessage>> {
+        let done = self.tasks.join_next().await?;
+        if let Some(offer) = self.waiting.take() {
+            self.start(offer);
+        }
+        let answer = match done {
+            Ok((kit_id, outcome)) => Some(AgentMessage::OfflineKitAnswer { kit_id, outcome }),
+            Err(error) => {
+                tracing::warn!(%error, "an offline kit's task did not finish");
+                None
+            }
+        };
+        Some(answer)
     }
 }

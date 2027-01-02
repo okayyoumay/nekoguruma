@@ -65,6 +65,7 @@ use crate::deadline::{Clock, IssueMark, MarkError};
 use crate::identity::AgentKey;
 use crate::journal::{JournalError, WriterLock};
 use crate::log_upload::{LogUploadError, LogUploads};
+use crate::offline_kit::receive::OfflineKits;
 use crate::outbox::OutboxError;
 use crate::outcome_record::OutcomeRecord;
 use crate::received_jobs::{LedgerError, ReceivedJobs};
@@ -357,6 +358,8 @@ struct Wiring {
     outcomes: OutcomeRecord,
     /// What a `logUploadCommand` goes to (ADR-508).
     log_uploads: Arc<dyn LogUploads>,
+    /// What an `offlineKit` goes to (ADR-612).
+    offline_kits: Arc<dyn OfflineKits>,
     /// The latest capabilities report, which each connection sends after `hello` and whenever it
     /// changes (ADR-521 item 3).
     capabilities: Reporter,
@@ -540,6 +543,7 @@ struct Seams {
     ledger: ReceivedJobs,
     outcomes: OutcomeRecord,
     log_uploads: Arc<dyn LogUploads>,
+    offline_kits: Arc<dyn OfflineKits>,
     capabilities: Reporter,
 }
 
@@ -560,6 +564,8 @@ pub struct Collaborators {
     pub outcomes: OutcomeRecord,
     /// Takes every `logUploadCommand` (ADR-508).
     pub log_uploads: Arc<dyn LogUploads>,
+    /// Takes every `offlineKit` (ADR-612).
+    pub offline_kits: Arc<dyn OfflineKits>,
     /// The capabilities report each connection sends (ADR-521).
     pub capabilities: Reporter,
 }
@@ -594,6 +600,7 @@ impl Opened {
             ledger: with.ledger,
             outcomes: with.outcomes,
             log_uploads: with.log_uploads,
+            offline_kits: with.offline_kits,
             capabilities: with.capabilities,
         };
         self.start_with(&key.public_key(), seams)
@@ -628,6 +635,7 @@ impl Opened {
             ledger,
             outcomes,
             log_uploads: Arc::new(crate::log_upload::NoLogUploads),
+            offline_kits: Arc::new(crate::offline_kit::receive::NoOfflineKits),
             capabilities: Reporter::fixed(None),
         };
         self.start_with(&key.public_key(), seams)
@@ -664,6 +672,7 @@ impl Opened {
             ledger: seams.ledger,
             outcomes: seams.outcomes,
             log_uploads: seams.log_uploads,
+            offline_kits: seams.offline_kits,
             capabilities: seams.capabilities,
             instruction_key: verifier.key,
             record: self.record,

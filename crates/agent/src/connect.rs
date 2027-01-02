@@ -89,6 +89,7 @@ use crate::identity::{AgentKey, IdentityError, agent_key};
 use crate::intake;
 use crate::journal::{JobKey, dir_source};
 use crate::log_upload::LogUploader;
+use crate::offline_kit::receive::NoOfflineKits;
 use crate::on_site_decisions::{DecisionFileError, OnSiteDecisions};
 use crate::outbox::{Outbox, OutboxError};
 use crate::outcome_record::{OutcomeRecord, RecordError as OutcomeError};
@@ -623,6 +624,7 @@ async fn run_session<S: WorkerSupply>(
                     ledger,
                     outcomes: session_outcomes,
                     log_uploads: Arc::new(log_uploads),
+                    offline_kits: Arc::new(NoOfflineKits),
                     capabilities,
                 },
             )?;

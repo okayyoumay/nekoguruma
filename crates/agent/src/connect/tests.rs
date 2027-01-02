@@ -106,6 +106,7 @@ fn start_session(
                 ledger: ledger_in(dir),
                 outcomes: outcomes_in(dir),
                 log_uploads: Arc::new(NoLogUploads),
+                offline_kits: Arc::new(NoOfflineKits),
                 capabilities: Reporter::fixed(None),
             },
         )

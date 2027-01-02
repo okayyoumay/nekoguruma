@@ -34,7 +34,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent::guards::{GuardSetup, JobGuards};
-use agent::inputs::ServiceSources;
 use agent::journal::{JobKey, Journal};
 use agent::launch::Api;
 use agent::{
@@ -45,6 +44,7 @@ use diag_ir::declaration::{
     DataKind, EcuDocumentT, EcuVariantT, FieldT, FlashSegmentT, FlashSessionT, Placement,
     PositiveResponseT, ProtocolT, RequestT, ServiceT, encode_ecu_document,
 };
+use diag_ir::sources::ServiceSources;
 use diag_ir::{
     FlashRecovery, IR_SCHEMA_VERSION, IdentitySources, Op, Program, RecoveryBoundaries,
     RecoveryRequired, RecoveryTiming, Source, Value,

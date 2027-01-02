@@ -84,7 +84,6 @@ use crate::fetch::{FetchError, Fetched, Fetcher, Kind as ObjectKind, PlanObjects
 use crate::identification::{
     CheckedPlan, IdentificationReport, PlanRefused, check_plan, load_plan, run_identification,
 };
-use crate::inputs::ServiceSources;
 use crate::instruction::VerifiedInstruction;
 use crate::job_report::{self, JobOutcome, JournalReading, JournalStanding};
 use crate::journal::{DirSource, JobKey, Vin};
@@ -106,6 +105,7 @@ use crate::vci_shell::{
     LaunchedWorkers, ShellRun, VciLookup, VciShell, VciShellError, WorkerEnd, WorkerSupply,
     run_on_vci_with,
 };
+use diag_ir::sources::ServiceSources;
 
 /// How many attempts one fetch makes (with the back-off between them) before the server counts
 /// as unavailable for this round.

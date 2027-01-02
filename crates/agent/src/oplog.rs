@@ -233,7 +233,7 @@ mod tests {
             JobError::VehicleLock(GuardError::Io(std::io::Error::other(REASON))),
             JobError::Journal(JournalError::Io(std::io::Error::other(REASON))),
             JobError::Journal(JournalError::InvalidJobId(REASON.to_owned())),
-            JobError::Sources(crate::inputs::TableError::Document {
+            JobError::Sources(diag_ir::sources::TableError::Document {
                 service_id: 1,
                 field_id: 2,
                 reason: REASON.to_owned(),

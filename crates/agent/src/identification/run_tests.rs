@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use diag_ir::declaration::DataKind;
 use vci_service_interface::event_item::Data;
 use vci_service_interface::event_notification::EventData;
 use vci_service_interface::{

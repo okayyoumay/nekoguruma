@@ -27,13 +27,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent::guards::{GuardSetup, JobGuards};
-use agent::inputs::ServiceSources;
 use agent::journal::JobKey;
 use agent::launch::Api;
 use agent::{
     Job, JobDocument, JobError, JobLimits, JobRun, JournalSetup, LinkConfig, VciFacts, run_program,
     run_program_journaled,
 };
+use diag_ir::sources::ServiceSources;
 use diag_ir::{IR_SCHEMA_VERSION, Op, Program, Value};
 use worker_host::client::{ConnectOptions, WorkerClient};
 use worker_host::service::{LaunchOptions, OperatingMode, ServiceKind, WorkerProcess};

@@ -60,12 +60,12 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent::guards::{GuardSetup, JobGuards};
-use agent::inputs::ServiceSources;
 use agent::journal::{JobKey, Journal, JournalState, Vin};
 use agent::{
     Artifact, JobDocument, JobError, JobLimits, JobRun, JournalSetup, LinkConfig,
     resume_program_journaled, run_program_journaled,
 };
+use diag_ir::sources::ServiceSources;
 use diag_ir::{Program, VmState};
 use j2534_0404::{ChannelId, FLOW_CONTROL_FILTER, ISO15765, J2534Api0404, PassThruMessage};
 use worker_host::client::ConnectOptions;
